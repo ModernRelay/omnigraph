@@ -7,6 +7,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance::index::DatasetIndexExt;
 use lance_table::format::IndexMetadata;
 use omnigraph_compiler::types::PropIndexKind;
+use omnigraph_core::dataset_index::ScalarIndexFamily;
 
 pub(super) async fn graph_index(db: &Omnigraph) -> Result<Arc<crate::graph_index::GraphIndex>> {
     let (resolved, catalog) = db.capture_current_read_view().await?;
@@ -78,8 +79,8 @@ pub(super) async fn ensure_indices_on_as(
 /// physical acceleration changes cost, never an answer), from the same
 /// enumeration (`declared_indexes`) and the same segment rules `index build`
 /// plans with, so report and build cannot drift.
-/// RFC 0046's `degraded` is split in two because the remedies differ: lag costs
-/// time, an incompatible full-text index refuses queries.
+/// RFC 0046's `degraded` is `Lagging`. No state says an index refuses a query:
+/// no query reads a full-text index, so none can refuse one.
 ///
 /// Every state but `Current` and `Unsupported` is one an Omnigraph command
 /// (or, for `Unbuildable`, the data) clears; `Unsupported` is a fact about the
@@ -93,26 +94,21 @@ pub enum IndexState {
     /// Built, but entities written since are not covered (or coverage is
     /// unknown): those are read by a scan beside the index.
     Lagging,
-    /// Built, and must be rebuilt before it serves: a full-text index whose
-    /// analyzer certificate does not verify for this engine, decided by the
-    /// verifier the search gate uses.
-    Incompatible,
     /// Declared, and cannot be built yet because of the data (a vector
     /// property with no vectors to train on). Clears when the data allows and
     /// `index build` runs.
     Unbuildable,
     /// Declared, and Omnigraph builds no such index: a multi-property
-    /// `@index`, or a property whose type has no index kind. No command
+    /// `@index`, or an `@index` on an edge property. No command
     /// clears it; the schema declaration does. A standing fact, not an alarm.
     Unsupported,
 }
 
 impl IndexState {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Current,
         Self::Missing,
         Self::Lagging,
-        Self::Incompatible,
         Self::Unbuildable,
         Self::Unsupported,
     ];
@@ -122,7 +118,6 @@ impl IndexState {
             Self::Current => "current",
             Self::Missing => "missing",
             Self::Lagging => "lagging",
-            Self::Incompatible => "incompatible",
             Self::Unbuildable => "unbuildable",
             Self::Unsupported => "unsupported",
         }
@@ -141,8 +136,9 @@ pub enum IndexRemedy {
     /// `index build` (a served cluster: the `optimize` operation).
     IndexBuild,
     /// `index rebuild --kind full-text`. Ordinary builds never fold a
-    /// full-text index, so a key's full-text index reads `lagging` after every
-    /// later load until this runs: that is its steady state.
+    /// full-text index, so an `@index(fulltext)` reads `lagging` after every
+    /// later load until this runs: that is its steady state, and it costs no
+    /// query anything, since none reads it.
     FullTextRebuild,
     /// Load vectors for the property, then `index build`.
     LoadVectors,
@@ -171,7 +167,6 @@ pub struct IndexStateCounts {
     pub current: u64,
     pub missing: u64,
     pub lagging: u64,
-    pub incompatible: u64,
     pub unbuildable: u64,
     pub unsupported: u64,
 }
@@ -182,7 +177,6 @@ impl IndexStateCounts {
             IndexState::Current => &mut self.current,
             IndexState::Missing => &mut self.missing,
             IndexState::Lagging => &mut self.lagging,
-            IndexState::Incompatible => &mut self.incompatible,
             IndexState::Unbuildable => &mut self.unbuildable,
             IndexState::Unsupported => &mut self.unsupported,
         }
@@ -268,8 +262,6 @@ fn fragment_entities(fragment: &lance_table::format::Fragment) -> Option<u64> {
 pub(super) enum UnsupportedIndex {
     /// A multi-property `@index`.
     Composite,
-    /// A property whose type has no index kind.
-    TypeUnindexable,
     /// An `@index` on an edge property: edges receive only the identity and
     /// endpoint BTREEs.
     EdgeProperty,
@@ -279,7 +271,6 @@ impl UnsupportedIndex {
     fn reason(self) -> &'static str {
         match self {
             Self::Composite => "composite_unsupported",
-            Self::TypeUnindexable => "type_unindexable",
             Self::EdgeProperty => "edge_index_unsupported",
         }
     }
@@ -289,7 +280,6 @@ impl UnsupportedIndex {
             Self::Composite => {
                 "multi-property indexes are not built; declare single-property indexes"
             }
-            Self::TypeUnindexable => "the property's type has no index kind",
             Self::EdgeProperty => {
                 "indexes on edge properties are not built; edges index only their identity and endpoints"
             }
@@ -308,6 +298,9 @@ pub(super) struct DeclaredIndex {
     /// logical `@id`, `@src`, `@dst`); equal to `property` for a declared one.
     pub(super) column: String,
     pub(super) kind: BuiltIndexKind,
+    /// The declared distance of a vector index: an index built for another
+    /// distance is never used, so it does not count as built.
+    pub(super) distance: Option<omnigraph_compiler::schema::vector::VectorDistance>,
     pub(super) unsupported: Option<UnsupportedIndex>,
 }
 
@@ -315,7 +308,9 @@ pub(super) struct DeclaredIndex {
 /// that `index build` plans from ([`plan_index_work_on_dataset_for_catalog`])
 /// and `index status` reports on. Every table has an identity BTREE, and an
 /// edge its endpoint BTREEs, under the logical names `@id`, `@src`, `@dst`. A
-/// node type's declared `@index` and `@key` properties follow; the ones
+/// node type's declared `@index` and `@key` properties follow, one entry for
+/// each index kind the declaration builds (`NodeType::property_index_kinds`:
+/// a plain `@index` on a free-text String is an NGRAM and a BTREE); the ones
 /// Omnigraph does not build are marked `unsupported`. Not declared, so not
 /// listed: the composite entry a multi-property `@key` implies (an identity,
 /// not an index the user wrote).
@@ -325,12 +320,14 @@ pub(super) fn declared_indexes(catalog: &Catalog, table_key: &str) -> Vec<Declar
         property: logical.to_string(),
         column: column.to_string(),
         kind: BuiltIndexKind::Btree,
+        distance: None,
         unsupported: None,
     };
     let declared_index = |property: String, kind, unsupported| DeclaredIndex {
         column: property.clone(),
         property,
         kind,
+        distance: None,
         unsupported,
     };
     if let Some(type_name) = table_key.strip_prefix("edge:") {
@@ -372,19 +369,20 @@ pub(super) fn declared_indexes(catalog: &Catalog, table_key: &str) -> Vec<Declar
             continue;
         }
         let property = &index_cols[0];
-        let Some(prop_type) = node_type.properties.get(property) else {
+        if !node_type.properties.contains_key(property) {
             continue;
-        };
-        let (kind, unsupported) = match prop_type.index_kind() {
-            Some(PropIndexKind::FullText) => (BuiltIndexKind::FullText, None),
-            Some(PropIndexKind::Vector) => (BuiltIndexKind::Vector, None),
-            Some(PropIndexKind::Btree) => (BuiltIndexKind::Btree, None),
-            None => (
-                BuiltIndexKind::Btree,
-                Some(UnsupportedIndex::TypeUnindexable),
-            ),
-        };
-        declared.push(declared_index(property.clone(), kind, unsupported));
+        }
+        // Every type a single-property `@index` may name builds at least one
+        // kind: the schema refuses an `@index` on a `Blob`, and a list holds
+        // neither a `Blob` nor a `Vector`.
+        for kind in node_type.property_index_kinds(property) {
+            let kind = BuiltIndexKind::from(*kind);
+            declared.push(DeclaredIndex {
+                distance: (kind == BuiltIndexKind::Vector)
+                    .then(|| node_type.vector_distance(property)),
+                ..declared_index(property.clone(), kind, None)
+            });
+        }
     }
     declared
 }
@@ -409,22 +407,38 @@ pub(super) fn logical_index_property(catalog: &Catalog, column: &str) -> String 
 fn is_segment_of_kind(kind: BuiltIndexKind, segment: &IndexMetadata) -> bool {
     match kind {
         BuiltIndexKind::Btree => crate::dataset_index::is_btree_details(segment),
+        BuiltIndexKind::Bitmap => ScalarIndexFamily::of(segment) == Some(ScalarIndexFamily::Bitmap),
+        BuiltIndexKind::LabelList => {
+            ScalarIndexFamily::of(segment) == Some(ScalarIndexFamily::LabelList)
+        }
+        BuiltIndexKind::NGram => ScalarIndexFamily::of(segment) == Some(ScalarIndexFamily::NGram),
         BuiltIndexKind::FullText => is_full_text_index(segment),
         BuiltIndexKind::Vector => crate::dataset_index::is_vector_index(segment),
     }
 }
 
-/// Whether the declared index exists at all, by the rule the planner builds by
-/// (`has_btree_index_on`, `has_fts_postings_on`, `has_vector_index_on`): a
-/// segment of the kind, an untrained full-text segment (which only declares
-/// the analyzer) excepted. A segment that covers no fragment still exists; its
-/// lag is a coverage fact, which a build repairs by folding.
-fn index_present(kind: BuiltIndexKind, segments: &[&IndexMetadata]) -> bool {
-    match kind {
+/// Whether the declared index exists at all, by the rule the planner builds
+/// by: a segment of the kind, an untrained full-text segment (which only
+/// declares the analyzer) excepted, and for a vector index only segments
+/// built for its declared distance (`TableStore::has_vector_index_for`: one
+/// built for another distance is never used, so a build replaces it). A
+/// segment that covers no fragment still exists; its lag is a coverage fact,
+/// which a build repairs by folding.
+fn index_present(declared: &DeclaredIndex, segments: &[&IndexMetadata]) -> bool {
+    match declared.kind {
         BuiltIndexKind::FullText => segments
             .iter()
             .any(|segment| !crate::dataset_index::is_untrained_full_text(segment)),
-        BuiltIndexKind::Btree | BuiltIndexKind::Vector => !segments.is_empty(),
+        BuiltIndexKind::Vector => {
+            !segments.is_empty()
+                && segments.iter().all(|segment| {
+                    crate::table_store::exact_vector_index_distance(segment) == declared.distance
+                })
+        }
+        BuiltIndexKind::Btree
+        | BuiltIndexKind::Bitmap
+        | BuiltIndexKind::LabelList
+        | BuiltIndexKind::NGram => !segments.is_empty(),
     }
 }
 
@@ -445,16 +459,13 @@ struct IndexFacts<'a> {
     /// The current fragments: id and live entities (`None` when the metadata
     /// does not say).
     fragments: Vec<(u64, Option<u64>)>,
-    /// The search gate's verdict over the property's full-text segments: the
-    /// refusal reason when it would refuse a search on the property.
-    verification: std::result::Result<(), String>,
     /// Whether a vector property has a vector to train on. Read only when a
     /// vector index is absent; `false` otherwise.
     vector_trainable: bool,
 }
 
-/// Classify one declared index. The order is the contract: what the gate
-/// refuses comes before any coverage or emptiness rule.
+/// Classify one declared index. The order is the contract: a declaration no
+/// index is built for comes before any emptiness or coverage rule.
 fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'_>) -> IndexStatus {
     let kind = declared.kind;
     let total = facts.total_entities;
@@ -479,16 +490,6 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
             None,
         );
     }
-    if let Err(reason) = &facts.verification {
-        return status(
-            IndexState::Incompatible,
-            Some("full_text_index_rebuild_required"),
-            Some(IndexRemedy::FullTextRebuild),
-            Some(format!("{reason}; run {FULL_TEXT_REMEDY} on this branch")),
-            None,
-            None,
-        );
-    }
     // An empty table has nothing to cover: vacuously current.
     if total == 0 {
         return status(IndexState::Current, None, None, None, Some(0), Some(0));
@@ -503,7 +504,19 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
             Some(total),
         );
     }
-    if !index_present(kind, &facts.segments) {
+    if !index_present(declared, &facts.segments) {
+        if kind == BuiltIndexKind::Vector && !facts.segments.is_empty() {
+            return status(
+                IndexState::Missing,
+                Some("other_distance"),
+                Some(IndexRemedy::IndexBuild),
+                Some(format!(
+                    "the index was built for another distance than the property's, so no search uses it; run {BUILD_REMEDY}"
+                )),
+                Some(0),
+                Some(total),
+            );
+        }
         if kind == BuiltIndexKind::Vector && !facts.vector_trainable {
             return status(
                 IndexState::Unbuildable,
@@ -527,11 +540,14 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
     let coverage =
         crate::dataset_index::SegmentCoverage::of(facts.segments.iter().copied(), &current);
     // The command that clears a lag depends on the kind: an ordinary build
-    // folds a BTREE or vector index and never a full-text one.
-    let lag_remedy = if kind == BuiltIndexKind::FullText {
-        FULL_TEXT_REMEDY
+    // folds every kind but full text, which no query reads, so its lag costs
+    // nothing.
+    let lag = if kind == BuiltIndexKind::FullText {
+        format!(
+            "entities written since the index was built are not in it; no query reads a full-text index, so answers and cost are unchanged; run {FULL_TEXT_REMEDY} to cover them"
+        )
     } else {
-        BUILD_REMEDY
+        format!("entities written since the index was built are read by a scan; run {BUILD_REMEDY}")
     };
     if !coverage.known {
         // `index build` skips unknown coverage ("not evidence of work"), so
@@ -571,9 +587,7 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
             } else {
                 IndexRemedy::IndexBuild
             }),
-            Some(format!(
-                "entities written since the index was built are read by a scan; run {lag_remedy}"
-            )),
+            Some(lag),
             uncovered.map(|uncovered| total.saturating_sub(uncovered)),
             uncovered,
         );
@@ -633,10 +647,7 @@ pub enum TrainabilityProbe {
     Skip,
 }
 
-/// Read what [`classify_index`] decides from. The gate's verdict comes from
-/// the gate's own selection and verifier
-/// ([`crate::dataset_index::verify_full_text_for_fields`]) over the table's
-/// whole inventory, before and independent of any coverage.
+/// Read what [`classify_index`] decides from.
 async fn index_facts<'a>(
     db: &Omnigraph,
     ds: &SnapshotHandle,
@@ -647,24 +658,11 @@ async fn index_facts<'a>(
 ) -> Result<IndexFacts<'a>> {
     let dataset = ds.dataset();
     let (field_id, segments) = declared_segments(dataset, inventory, declared);
-    let mut verification = Ok(());
-    if let (Some(field_id), None) = (field_id, declared.unsupported) {
-        let fields = std::collections::HashSet::from([field_id]);
-        match crate::dataset_index::verify_full_text_for_fields(dataset, inventory, false, &fields)
-            .await
-        {
-            Ok(()) => {}
-            Err(OmniError::FullTextIndexRebuildRequired { reason, .. }) => {
-                verification = Err(reason)
-            }
-            Err(error) => return Err(error),
-        }
-    }
     let needs_training_answer = declared.kind == BuiltIndexKind::Vector
         && declared.unsupported.is_none()
         && field_id.is_some()
         && total_entities > 0
-        && !index_present(declared.kind, &segments);
+        && segments.is_empty();
     let vector_trainable = needs_training_answer
         && match probe {
             TrainabilityProbe::Probe => vector_column_trainable(db, ds, &declared.column).await?,
@@ -680,7 +678,6 @@ async fn index_facts<'a>(
             .iter()
             .map(|fragment| (fragment.id, fragment_entities(fragment)))
             .collect(),
-        verification,
         vector_trainable,
     })
 }
@@ -768,6 +765,9 @@ pub struct BuiltIndex {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BuiltIndexKind {
     Btree,
+    Bitmap,
+    LabelList,
+    NGram,
     FullText,
     Vector,
 }
@@ -776,8 +776,35 @@ impl BuiltIndexKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Btree => "btree",
+            Self::Bitmap => "bitmap",
+            Self::LabelList => "label_list",
+            Self::NGram => "ngram",
             Self::FullText => "full_text",
             Self::Vector => "vector",
+        }
+    }
+}
+
+impl From<PropIndexKind> for BuiltIndexKind {
+    fn from(kind: PropIndexKind) -> Self {
+        match kind {
+            PropIndexKind::Btree => Self::Btree,
+            PropIndexKind::Bitmap => Self::Bitmap,
+            PropIndexKind::LabelList => Self::LabelList,
+            PropIndexKind::NGram => Self::NGram,
+            PropIndexKind::FullText => Self::FullText,
+            PropIndexKind::Vector => Self::Vector,
+        }
+    }
+}
+
+impl From<ScalarIndexFamily> for BuiltIndexKind {
+    fn from(family: ScalarIndexFamily) -> Self {
+        match family {
+            ScalarIndexFamily::BTree => Self::Btree,
+            ScalarIndexFamily::Bitmap => Self::Bitmap,
+            ScalarIndexFamily::LabelList => Self::LabelList,
+            ScalarIndexFamily::NGram => Self::NGram,
         }
     }
 }
@@ -1038,7 +1065,18 @@ async fn maintain_indices_for_branch(
             }
             IndexMaintenanceMode::RebuildFullText => {
                 let node = &catalog.node_types[type_name];
-                plan_full_text_rebuild(&table_key, &node.properties, &node.indices, &ds).await?
+                let declared: Vec<String> = declared_full_text_columns(&catalog, &table_key)?
+                    .into_iter()
+                    .map(|column| column.column)
+                    .collect();
+                plan_full_text_rebuild(
+                    &table_key,
+                    &node.properties,
+                    &declared,
+                    &|column| full_text_build(node, column),
+                    &ds,
+                )
+                .await?
             }
         };
         if !work.pending.is_empty() {
@@ -1078,7 +1116,14 @@ async fn maintain_indices_for_branch(
                 // Ensure only builds edge id/src/dst BTREEs; edge declarations
                 // must not introduce FTS during migration. Existing physical
                 // edge FTS inventory is still replaced for SDK reads.
-                plan_full_text_rebuild(&table_key, &edge.properties, &[], &ds).await?
+                plan_full_text_rebuild(
+                    &table_key,
+                    &edge.properties,
+                    &[],
+                    &|column| edge_full_text_build(edge, column),
+                    &ds,
+                )
+                .await?
             }
         };
         if work.needs_commit() {
@@ -1285,7 +1330,7 @@ async fn maintain_indices_for_branch(
                     ds,
                     staged,
                     &witness,
-                    &declared_full_text_columns(&catalog, &target.table_key),
+                    &declared_full_text_columns(&catalog, &target.table_key)?,
                 )
                 .await?;
             let state = db
@@ -1348,7 +1393,7 @@ async fn maintain_indices_for_branch(
     if mode == IndexMaintenanceMode::RebuildFullText && graph_commit_id.is_some() {
         for target in &targets {
             for spec in &work_by_table[&target.table_key].specs {
-                if let crate::storage_layer::IndexBuildSpec::FullText { column } = spec {
+                if let crate::storage_layer::IndexBuildSpec::FullText { column, .. } = spec {
                     rebuilt_indexes.push(RebuiltFullTextIndex {
                         type_key: target.table_key.clone(),
                         property: column.clone(),
@@ -1366,10 +1411,13 @@ async fn maintain_indices_for_branch(
                     crate::storage_layer::IndexBuildSpec::BTree { column, .. } => {
                         (column, BuiltIndexKind::Btree)
                     }
-                    crate::storage_layer::IndexBuildSpec::FullText { column } => {
+                    crate::storage_layer::IndexBuildSpec::Scalar { column, family } => {
+                        (column, BuiltIndexKind::from(*family))
+                    }
+                    crate::storage_layer::IndexBuildSpec::FullText { column, .. } => {
                         (column, BuiltIndexKind::FullText)
                     }
-                    crate::storage_layer::IndexBuildSpec::Vector { column } => {
+                    crate::storage_layer::IndexBuildSpec::Vector { column, .. } => {
                         (column, BuiltIndexKind::Vector)
                     }
                 };
@@ -1380,10 +1428,10 @@ async fn maintain_indices_for_branch(
                 .unwrap_or_default()
                 .into_iter()
                 .map(|index| {
-                    let kind = if index.vector {
-                        BuiltIndexKind::Vector
-                    } else {
-                        BuiltIndexKind::Btree
+                    let kind = match index.family {
+                        _ if index.vector => BuiltIndexKind::Vector,
+                        Some(family) => BuiltIndexKind::from(family),
+                        None => BuiltIndexKind::Btree,
                     };
                     (index.column, kind, BuiltIndexAction::Refreshed)
                 });
@@ -1415,7 +1463,7 @@ fn full_text_columns(specs: &[crate::storage_layer::IndexBuildSpec]) -> Vec<&str
     specs
         .iter()
         .filter_map(|spec| match spec {
-            crate::storage_layer::IndexBuildSpec::FullText { column } => Some(column.as_str()),
+            crate::storage_layer::IndexBuildSpec::FullText { column, .. } => Some(column.as_str()),
             _ => None,
         })
         .collect()
@@ -1453,6 +1501,9 @@ pub(super) async fn append_deferred_full_text_indexes(
         .collect();
     let remedy = crate::error::FULL_TEXT_REBUILD_COMMAND.replace("<branch>", branch);
     for (name, index) in full_text {
+        if !full_text_index_serves_reads(index) {
+            continue;
+        }
         let coverage_unknown = indices
             .iter()
             .any(|segment| segment.name == name && segment.fragment_bitmap.is_none());
@@ -1483,30 +1534,96 @@ pub(super) async fn append_deferred_full_text_indexes(
     Ok(())
 }
 
+/// Whether a read uses the full-text index `index`. None does: the exact
+/// lexical scan answers every lexical call until a read is admitted to a
+/// certified index (lance-fences.md, full-text compatibility). An index no
+/// read uses is no pending work, so maintenance never recommends the
+/// full-text rebuild for it, a step binaries before this release cannot
+/// read back.
+fn full_text_index_serves_reads(_index: &lance_table::format::IndexMetadata) -> bool {
+    false
+}
+
 /// The columns of `table_key` that carry a declared full-text index: every
-/// one-column `@index`/`@key` node property [`PropType::index_kind`] maps to
-/// full text, the same rule the index builder follows. Edges declare none.
+/// node property declaring `@index(fulltext, ...)`, the one declaration
+/// [`PropType::index_kinds`] gives full text, the same rule the index builder
+/// follows. Edges declare none.
 /// Every detached commit a writer publishes declares them
 /// (`TableStore::commit_staged_detached`).
-pub(crate) fn declared_full_text_columns(catalog: &Catalog, table_key: &str) -> Vec<String> {
+pub(crate) fn declared_full_text_columns(
+    catalog: &Catalog,
+    table_key: &str,
+) -> Result<Vec<crate::storage_layer::FullTextColumn>> {
     let Some(node_type) = table_key
         .strip_prefix("node:")
         .and_then(|type_name| catalog.node_types.get(type_name))
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let mut columns: Vec<String> = node_type
+    let mut columns: Vec<&String> = node_type
         .indices
         .iter()
         .filter_map(|index_cols| match index_cols.as_slice() {
-            [property] if node_type.has_full_text_index(property) => Some(property),
+            [property] if node_type.builds_full_text_index(property) => Some(property),
             _ => None,
         })
-        .cloned()
         .collect();
     columns.sort();
     columns.dedup();
     columns
+        .into_iter()
+        .map(|column| {
+            Ok(crate::storage_layer::FullTextColumn {
+                column: column.clone(),
+                analysis: full_text_build(node_type, column)?,
+            })
+        })
+        .collect()
+}
+
+/// The analysis `column`'s full-text segments are built with: the profile its
+/// accepted schema applies, with the fingerprint the certificate records.
+pub(crate) fn full_text_build(
+    node_type: &omnigraph_compiler::catalog::NodeType,
+    column: &str,
+) -> Result<crate::storage_layer::FullTextBuild> {
+    let missing = || {
+        OmniError::manifest_internal(format!(
+            "`{}.{column}` carries no full-text profile and fingerprint in its accepted schema",
+            node_type.name
+        ))
+    };
+    Ok(crate::storage_layer::FullTextBuild {
+        profile: node_type.full_text_profile(column).ok_or_else(missing)?,
+        fingerprint: node_type
+            .full_text_fingerprints
+            .get(column)
+            .cloned()
+            .ok_or_else(missing)?,
+    })
+}
+
+/// The analysis an edge property's full-text segments are built with: an
+/// edge property declares none, so it is `english_v1`, with the fingerprint
+/// its accepted schema records.
+pub(crate) fn edge_full_text_build(
+    edge_type: &omnigraph_compiler::catalog::EdgeType,
+    column: &str,
+) -> Result<crate::storage_layer::FullTextBuild> {
+    let fingerprint = edge_type
+        .full_text_fingerprints
+        .get(column)
+        .cloned()
+        .ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "`{}.{column}` carries no full-text fingerprint in its accepted schema",
+                edge_type.name
+            ))
+        })?;
+    Ok(crate::storage_layer::FullTextBuild {
+        profile: omnigraph_compiler::schema::analysis::AnalyzerProfile::DEFAULT,
+        fingerprint,
+    })
 }
 
 /// Whether a vector column currently has at least one non-null vector — the
@@ -1546,11 +1663,14 @@ pub(super) struct IndexWorkStatus {
 /// zero commits and must NOT become publication targets).
 ///
 /// Per `build_indices_on_dataset_for_catalog`, nodes get BTree (id) plus, for
-/// each one-column `@index`/`@key` property, the index `PropType::index_kind`
-/// assigns: a scalar BTREE for enums and orderable scalars
-/// (DateTime/Date/numeric/Bool), FTS for free-text Strings, or a Vector
-/// index. Edges get BTree only (id, src, dst). This helper and the builder
-/// share `PropType::index_kind` so they cannot drift — see its doc comment.
+/// each one-column `@index`/`@key` property, the indexes
+/// `PropType::index_kinds` assigns its declaration: a BITMAP for enums and
+/// `Bool`, a LABEL_LIST for lists, for free-text Strings a BTREE (a `@key`
+/// alone), NGRAM and BTREE (`@index`) or FTS, NGRAM and BTREE
+/// (`@index(fulltext, ...)`), a BTREE for the other orderable scalars
+/// (DateTime/Date/numeric), or a Vector index. Edges get BTree only (id, src,
+/// dst). This helper and the builder share `PropType::index_kinds` so they
+/// cannot drift — see its doc comment.
 #[derive(Default)]
 pub(super) struct PlannedIndexWork {
     pub(super) specs: Vec<crate::storage_layer::IndexBuildSpec>,
@@ -1579,23 +1699,19 @@ impl PlannedIndexWork {
 
 /// Full rebuilds use schema declarations plus the actual physical inventory.
 /// An externally named FTS index on a supported property is still replaced;
-/// names and the table writer version are not compatibility evidence.
+/// names and the table writer version are not compatibility evidence. So is
+/// a full-text index the schema no longer declares on a free-text String (a
+/// plain `@index` whose earlier build gave it full text): the rebuild replaces
+/// what exists, never removes it, and builds full text anew only for
+/// `declared` columns.
 async fn plan_full_text_rebuild(
     table_key: &str,
     properties: &HashMap<String, PropType>,
-    declarations: &[Vec<String>],
+    declared: &[String],
+    build: &(dyn Fn(&str) -> Result<crate::storage_layer::FullTextBuild> + Sync),
     ds: &SnapshotHandle,
 ) -> Result<PlannedIndexWork> {
-    let mut columns = BTreeSet::new();
-    for declaration in declarations {
-        if let [column] = declaration.as_slice()
-            && properties
-                .get(column)
-                .is_some_and(|property| property.index_kind() == Some(PropIndexKind::FullText))
-        {
-            columns.insert(column.clone());
-        }
-    }
+    let mut columns: BTreeSet<String> = declared.iter().cloned().collect();
 
     let dataset = ds.dataset();
     let store = dataset
@@ -1649,7 +1765,7 @@ async fn plan_full_text_rebuild(
         let Some(field) = field.filter(|field| {
             properties
                 .get(&field.name)
-                .is_some_and(|property| property.index_kind() == Some(PropIndexKind::FullText))
+                .is_some_and(PropType::is_free_text_string)
         }) else {
             return Err(OmniError::manifest(format!(
                 "cannot rebuild full-text index '{}' on {}: only single, non-list, \
@@ -1668,8 +1784,13 @@ async fn plan_full_text_rebuild(
     Ok(PlannedIndexWork {
         specs: columns
             .into_iter()
-            .map(|column| crate::storage_layer::IndexBuildSpec::FullText { column })
-            .collect(),
+            .map(|column| {
+                Ok(crate::storage_layer::IndexBuildSpec::FullText {
+                    analysis: build(&column)?,
+                    column,
+                })
+            })
+            .collect::<Result<_>>()?,
         pending: Vec::new(),
         refresh: false,
     })
@@ -1710,7 +1831,7 @@ pub(super) async fn plan_index_work_on_dataset_for_catalog(
         }
         // "Built" is `index_present` over the segments `index status` reads.
         let (_, segments) = declared_segments(ds.dataset(), &inventory, &declared);
-        if index_present(declared.kind, &segments) {
+        if index_present(&declared, &segments) {
             continue;
         }
         let column = &declared.column;
@@ -1719,14 +1840,27 @@ pub(super) async fn plan_index_work_on_dataset_for_catalog(
             // (`TableStore::commit_staged_detached`); the postings are built
             // here once no segment covers a fragment.
             BuiltIndexKind::FullText => {
+                let node_type = table_key
+                    .strip_prefix("node:")
+                    .and_then(|type_name| catalog.node_types.get(type_name))
+                    .ok_or_else(|| {
+                        OmniError::manifest(format!(
+                            "full-text index declared on '{table_key}', which is not a node type"
+                        ))
+                    })?;
                 work.push_spec(crate::storage_layer::IndexBuildSpec::FullText {
                     column: column.clone(),
+                    analysis: full_text_build(node_type, column)?,
                 });
             }
+            // A vector index is built for the field's declared distance; one
+            // built for another distance (the field's distance changed) is
+            // never used, so it is built anew, replacing the old one.
             BuiltIndexKind::Vector => {
                 if vector_column_trainable(db, ds, column).await? {
                     work.push_spec(crate::storage_layer::IndexBuildSpec::Vector {
                         column: column.clone(),
+                        distance: declared.distance.unwrap_or_default(),
                     });
                 } else {
                     work.pending.push(PendingIndex {
@@ -1736,10 +1870,34 @@ pub(super) async fn plan_index_work_on_dataset_for_catalog(
                     });
                 }
             }
+            // A free-text String's BTREE is named explicitly: a full-text
+            // index takes the default name, whether built in the same batch
+            // or before (a plain `@index` built full text before only
+            // `@index(fulltext, ...)` did), and a replacing build under that
+            // name would remove it.
             BuiltIndexKind::Btree => {
+                let free_text = table_key
+                    .strip_prefix("node:")
+                    .and_then(|type_name| catalog.node_types.get(type_name))
+                    .and_then(|node_type| node_type.properties.get(column))
+                    .is_some_and(PropType::is_free_text_string);
+                let name = free_text.then(|| {
+                    crate::table_store::scalar_index_name(column, ScalarIndexFamily::BTree)
+                });
                 work.push_spec(crate::storage_layer::IndexBuildSpec::BTree {
                     column: column.clone(),
-                    name: None,
+                    name,
+                });
+            }
+            BuiltIndexKind::Bitmap | BuiltIndexKind::LabelList | BuiltIndexKind::NGram => {
+                let family = match declared.kind {
+                    BuiltIndexKind::Bitmap => ScalarIndexFamily::Bitmap,
+                    BuiltIndexKind::LabelList => ScalarIndexFamily::LabelList,
+                    _ => ScalarIndexFamily::NGram,
+                };
+                work.push_spec(crate::storage_layer::IndexBuildSpec::Scalar {
+                    column: column.clone(),
+                    family,
                 });
             }
         }
@@ -2478,6 +2636,7 @@ mod index_status_tests {
             property: "p".into(),
             column: "p".into(),
             kind,
+            distance: None,
             unsupported: None,
         }
     }
@@ -2492,7 +2651,6 @@ mod index_status_tests {
             field_present: true,
             segments: segments.iter().collect(),
             fragments: fragments.to_vec(),
-            verification: Ok(()),
             vector_trainable: false,
         }
     }
@@ -2514,7 +2672,6 @@ mod index_status_tests {
     fn a_declaration_no_index_is_built_for_is_unsupported_whatever_else_is_true() {
         for (unsupported, reason) in [
             (UnsupportedIndex::Composite, "composite_unsupported"),
-            (UnsupportedIndex::TypeUnindexable, "type_unindexable"),
             (UnsupportedIndex::EdgeProperty, "edge_index_unsupported"),
         ] {
             let declaration = DeclaredIndex {
@@ -2535,39 +2692,72 @@ mod index_status_tests {
         assert!(IndexState::Unbuildable.needs_attention());
     }
 
-    // The gate refuses a search whatever the table holds and whatever the
-    // segment covers, so the verdict comes before the emptiness and the
-    // missing-index rules.
+    // No query reads a full-text index, so none refuses one: a full-text
+    // index is classified by whether it exists and what it covers, as every
+    // other kind is, and its lag names the rebuild without claiming a scan.
     #[test]
-    fn what_the_search_gate_refuses_is_incompatible_before_any_other_rule() {
-        let refused =
-            |facts: &mut IndexFacts<'_>| facts.verification = Err("stale analyzer".into());
-        // An empty type.
-        let mut empty = facts(0, &[], &[]);
-        refused(&mut empty);
-        // An untrained (declaration-only) segment on a table with rows.
+    fn a_full_text_index_is_classified_by_coverage_alone() {
+        // An untrained (declaration-only) segment holds no postings: missing.
         let untrained = [segment("InvertedIndexDetails", Some(&[]))];
-        let mut declaration_only = facts(3, &untrained, &[(0, Some(3))]);
-        refused(&mut declaration_only);
-        // No segment at all.
-        let mut none = facts(3, &[], &[(0, Some(3))]);
-        refused(&mut none);
-        for facts in [&empty, &declaration_only, &none] {
-            let status = classify(BuiltIndexKind::FullText, facts);
+        let status = classify(
+            BuiltIndexKind::FullText,
+            &facts(3, &untrained, &[(0, Some(3))]),
+        );
+        assert_eq!(
+            shape(&status),
+            (IndexState::Missing, Some("not_built"), Some(0), Some(3))
+        );
+        let covering = [segment("InvertedIndexDetails", Some(&[0]))];
+        let status = classify(
+            BuiltIndexKind::FullText,
+            &facts(3, &covering, &[(0, Some(3))]),
+        );
+        assert_eq!(
+            shape(&status),
+            (IndexState::Current, None, Some(3), Some(0))
+        );
+        let status = classify(
+            BuiltIndexKind::FullText,
+            &facts(5, &covering, &[(0, Some(3)), (1, Some(2))]),
+        );
+        assert_eq!(
+            shape(&status),
+            (
+                IndexState::Lagging,
+                Some("uncovered_entities"),
+                Some(3),
+                Some(2)
+            )
+        );
+        assert_eq!(status.remedy, Some(IndexRemedy::FullTextRebuild));
+        let message = status.message.unwrap();
+        assert!(
+            message.contains("no query reads a full-text index"),
+            "{message}"
+        );
+        assert!(
+            message.contains("index rebuild --kind full-text"),
+            "{message}"
+        );
+    }
+
+    // A scalar family counts only its own segments: an NGRAM beside a
+    // property's BTREE does not make the BTREE built.
+    #[test]
+    fn each_scalar_family_counts_only_its_own_segments() {
+        let ngram = segment("NGramIndexDetails", Some(&[0]));
+        for (kind, family) in [
+            (BuiltIndexKind::Btree, "BTreeIndexDetails"),
+            (BuiltIndexKind::Bitmap, "BitmapIndexDetails"),
+            (BuiltIndexKind::LabelList, "LabelListIndexDetails"),
+            (BuiltIndexKind::NGram, "NGramIndexDetails"),
+        ] {
+            let own = segment(family, Some(&[0]));
+            assert!(is_segment_of_kind(kind, &own), "{kind:?}");
             assert_eq!(
-                shape(&status),
-                (
-                    IndexState::Incompatible,
-                    Some("full_text_index_rebuild_required"),
-                    None,
-                    None
-                )
-            );
-            assert!(
-                status
-                    .message
-                    .unwrap()
-                    .contains("index rebuild --kind full-text")
+                is_segment_of_kind(kind, &ngram),
+                kind == BuiltIndexKind::NGram,
+                "{kind:?}"
             );
         }
     }
@@ -2825,11 +3015,10 @@ mod index_status_tests {
                 counts.current,
                 counts.missing,
                 counts.lagging,
-                counts.incompatible,
                 counts.unbuildable,
                 counts.unsupported
             ),
-            (1, 1, 2, 1, 1, 1)
+            (1, 1, 2, 1, 1)
         );
         let mut sum = IndexStateCounts::default();
         sum.add(counts);

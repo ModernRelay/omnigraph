@@ -1,0 +1,202 @@
+# issue: none
+# notes: A `nearest` pre-pass narrows its ranked scan to the rows every row of its population
+# notes: needs: a hop of the population's own pattern. A hop that only an `optional`, a
+# notes: `not exists`, a block read as a value or a correlated read writes constrains no row,
+# notes: so it narrows nothing. Before the fix an `optional { $d knows $t }` made the gate rank
+# notes: only the five docs with a `Knows` edge (d027, d030, d020 came back) instead of the
+# notes: population's nearest (d025, d026, d024). 50 docs on a line; `Knows` leaves d010, d020,
+# notes: d027, d030 and d040, `Cites` leaves d021, d023, d027 and d029, each under a tenth of
+# notes: the type, so a hop the gate takes is always narrow enough to prefilter. The required
+# notes: `cites` beside an optional `knows` still narrows the scan to its four sources
+# notes: (`sent <= 4`), where before the fix it ranked their intersection, d027 alone.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    n: I64 @index
+    embedding: Vector(2)
+}
+edge Knows: Doc -> Doc {
+}
+edge Cites: Doc -> Doc {
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"d000","n":0,"embedding":[0.0,0.0]}}
+{"type":"Doc","data":{"slug":"d001","n":1,"embedding":[1.0,0.0]}}
+{"type":"Doc","data":{"slug":"d002","n":2,"embedding":[2.0,0.0]}}
+{"type":"Doc","data":{"slug":"d003","n":3,"embedding":[3.0,0.0]}}
+{"type":"Doc","data":{"slug":"d004","n":4,"embedding":[4.0,0.0]}}
+{"type":"Doc","data":{"slug":"d005","n":5,"embedding":[5.0,0.0]}}
+{"type":"Doc","data":{"slug":"d006","n":6,"embedding":[6.0,0.0]}}
+{"type":"Doc","data":{"slug":"d007","n":7,"embedding":[7.0,0.0]}}
+{"type":"Doc","data":{"slug":"d008","n":8,"embedding":[8.0,0.0]}}
+{"type":"Doc","data":{"slug":"d009","n":9,"embedding":[9.0,0.0]}}
+{"type":"Doc","data":{"slug":"d010","n":10,"embedding":[10.0,0.0]}}
+{"type":"Doc","data":{"slug":"d011","n":11,"embedding":[11.0,0.0]}}
+{"type":"Doc","data":{"slug":"d012","n":12,"embedding":[12.0,0.0]}}
+{"type":"Doc","data":{"slug":"d013","n":13,"embedding":[13.0,0.0]}}
+{"type":"Doc","data":{"slug":"d014","n":14,"embedding":[14.0,0.0]}}
+{"type":"Doc","data":{"slug":"d015","n":15,"embedding":[15.0,0.0]}}
+{"type":"Doc","data":{"slug":"d016","n":16,"embedding":[16.0,0.0]}}
+{"type":"Doc","data":{"slug":"d017","n":17,"embedding":[17.0,0.0]}}
+{"type":"Doc","data":{"slug":"d018","n":18,"embedding":[18.0,0.0]}}
+{"type":"Doc","data":{"slug":"d019","n":19,"embedding":[19.0,0.0]}}
+{"type":"Doc","data":{"slug":"d020","n":20,"embedding":[20.0,0.0]}}
+{"type":"Doc","data":{"slug":"d021","n":21,"embedding":[21.0,0.0]}}
+{"type":"Doc","data":{"slug":"d022","n":22,"embedding":[22.0,0.0]}}
+{"type":"Doc","data":{"slug":"d023","n":23,"embedding":[23.0,0.0]}}
+{"type":"Doc","data":{"slug":"d024","n":24,"embedding":[24.0,0.0]}}
+{"type":"Doc","data":{"slug":"d025","n":25,"embedding":[25.0,0.0]}}
+{"type":"Doc","data":{"slug":"d026","n":26,"embedding":[26.0,0.0]}}
+{"type":"Doc","data":{"slug":"d027","n":27,"embedding":[27.0,0.0]}}
+{"type":"Doc","data":{"slug":"d028","n":28,"embedding":[28.0,0.0]}}
+{"type":"Doc","data":{"slug":"d029","n":29,"embedding":[29.0,0.0]}}
+{"type":"Doc","data":{"slug":"d030","n":30,"embedding":[30.0,0.0]}}
+{"type":"Doc","data":{"slug":"d031","n":31,"embedding":[31.0,0.0]}}
+{"type":"Doc","data":{"slug":"d032","n":32,"embedding":[32.0,0.0]}}
+{"type":"Doc","data":{"slug":"d033","n":33,"embedding":[33.0,0.0]}}
+{"type":"Doc","data":{"slug":"d034","n":34,"embedding":[34.0,0.0]}}
+{"type":"Doc","data":{"slug":"d035","n":35,"embedding":[35.0,0.0]}}
+{"type":"Doc","data":{"slug":"d036","n":36,"embedding":[36.0,0.0]}}
+{"type":"Doc","data":{"slug":"d037","n":37,"embedding":[37.0,0.0]}}
+{"type":"Doc","data":{"slug":"d038","n":38,"embedding":[38.0,0.0]}}
+{"type":"Doc","data":{"slug":"d039","n":39,"embedding":[39.0,0.0]}}
+{"type":"Doc","data":{"slug":"d040","n":40,"embedding":[40.0,0.0]}}
+{"type":"Doc","data":{"slug":"d041","n":41,"embedding":[41.0,0.0]}}
+{"type":"Doc","data":{"slug":"d042","n":42,"embedding":[42.0,0.0]}}
+{"type":"Doc","data":{"slug":"d043","n":43,"embedding":[43.0,0.0]}}
+{"type":"Doc","data":{"slug":"d044","n":44,"embedding":[44.0,0.0]}}
+{"type":"Doc","data":{"slug":"d045","n":45,"embedding":[45.0,0.0]}}
+{"type":"Doc","data":{"slug":"d046","n":46,"embedding":[46.0,0.0]}}
+{"type":"Doc","data":{"slug":"d047","n":47,"embedding":[47.0,0.0]}}
+{"type":"Doc","data":{"slug":"d048","n":48,"embedding":[48.0,0.0]}}
+{"type":"Doc","data":{"slug":"d049","n":49,"embedding":[49.0,0.0]}}
+{"edge":"Knows","id":"k10","from":"d010","to":"d011","data":{}}
+{"edge":"Knows","id":"k20","from":"d020","to":"d021","data":{}}
+{"edge":"Knows","id":"k30","from":"d030","to":"d031","data":{}}
+{"edge":"Knows","id":"k40","from":"d040","to":"d041","data":{}}
+{"edge":"Cites","id":"c21","from":"d021","to":"d022","data":{}}
+{"edge":"Cites","id":"c23","from":"d023","to":"d024","data":{}}
+{"edge":"Cites","id":"c27","from":"d027","to":"d028","data":{}}
+{"edge":"Cites","id":"c29","from":"d029","to":"d030","data":{}}
+{"edge":"Knows","id":"k27","from":"d027","to":"d028","data":{}}
+
+--- query
+query an_optional_hop($q: Vector(2)) {
+    match {
+      let $pop = { match { $d: Doc, optional { $t: Doc, $d knows $t } } return { $d } },
+      from nearest($pop, $d.embedding, $q, k: 3) as $distance,
+    }
+    return { $d.slug }
+    order { $distance }
+    limit 3
+}
+
+--- params
+{"q": [25.3, 0.0]}
+
+--- expect ordered
+{"d.slug":"d025"}
+{"d.slug":"d026"}
+{"d.slug":"d024"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query a_required_hop_beside_an_optional_one($q: Vector(2)) {
+    match {
+      let $pop = { match { $d: Doc, $c: Doc, $d cites $c, optional { $t: Doc, $d knows $t } } return { $d } },
+      from nearest($pop, $d.embedding, $q, k: 3) as $distance,
+    }
+    return { $d.slug }
+    order { $distance }
+    limit 3
+}
+
+--- params
+{"q": [25.3, 0.0]}
+
+--- expect ordered
+{"d.slug":"d027"}
+{"d.slug":"d023"}
+{"d.slug":"d029"}
+
+--- expect shape
+d.slug: String
+
+--- expect plan
+scan Doc as $d: sent <= 4
+
+--- query
+query a_negated_hop($q: Vector(2)) {
+    match {
+      let $pop = { match { $d: Doc } where not exists { $t: Doc, $d knows $t } return { $d } },
+      from nearest($pop, $d.embedding, $q, k: 3) as $distance,
+    }
+    return { $d.slug }
+    order { $distance }
+    limit 3
+}
+
+--- params
+{"q": [25.3, 0.0]}
+
+--- expect ordered
+{"d.slug":"d025"}
+{"d.slug":"d026"}
+{"d.slug":"d024"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query a_hop_in_a_block_read_as_a_value($q: Vector(2)) {
+    match {
+      let $pop = { match { $d: Doc, let $k = count { $t: Doc, $d knows $t } } return { $d } },
+      from nearest($pop, $d.embedding, $q, k: 3) as $distance,
+    }
+    return { $d.slug }
+    order { $distance }
+    limit 3
+}
+
+--- params
+{"q": [25.3, 0.0]}
+
+--- expect ordered
+{"d.slug":"d025"}
+{"d.slug":"d026"}
+{"d.slug":"d024"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query a_hop_in_a_correlated_read($q: Vector(2)) {
+    match {
+      let $pop = { match { $d: Doc, from { match { $t: Doc, $d knows $t } return { count($t) as m } } } return { $d } },
+      from nearest($pop, $d.embedding, $q, k: 3) as $distance,
+    }
+    return { $d.slug }
+    order { $distance }
+    limit 3
+}
+
+--- params
+{"q": [25.3, 0.0]}
+
+--- expect ordered
+{"d.slug":"d025"}
+{"d.slug":"d026"}
+{"d.slug":"d024"}
+
+--- expect shape
+d.slug: String

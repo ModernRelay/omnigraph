@@ -197,6 +197,8 @@ impl Streamed for Batches {
             self.windows = Some(SourceWindows::new(
                 Arc::clone(&self.input_schema),
                 Arc::clone(memory),
+                WindowSize::Traversal,
+                EXPAND_WINDOW_LABELS,
             )?);
             Ok(true)
         })
@@ -237,6 +239,35 @@ impl Streamed for Batches {
 /// Exact source windows make scan admission independent of upstream batches.
 const SOURCE_WINDOW_ROWS: usize = ORDERED_SCAN_EXECUTION_BATCH_ROWS;
 
+/// The memory labels of an expansion's windows: the window, then the input
+/// batch it is cut from.
+pub(super) const EXPAND_WINDOW_LABELS: WindowLabels = WindowLabels {
+    window: "expand source window",
+    pending: "expand pending source batch",
+};
+
+/// What a window holds and what each row charges.
+pub(super) enum WindowSize {
+    /// An expansion's exact windows of `SOURCE_WINDOW_ROWS`, every row
+    /// charged to the traversal budget as it is cut.
+    Traversal,
+    /// A fixed number of rows.
+    Rows(usize),
+    /// A number of rows set again from each input batch as it is fed, for a
+    /// body whose window follows what the query pool has free.
+    PerBatch(Box<WindowRows>),
+}
+
+/// The rows a window holds, read from the input batch about to be fed.
+pub(super) type WindowRows = dyn FnMut(&RecordBatch) -> Result<usize> + Send + Sync;
+
+/// The memory labels a window and its pending input are held under.
+#[derive(Clone, Copy)]
+pub(super) struct WindowLabels {
+    pub(super) window: &'static str,
+    pub(super) pending: &'static str,
+}
+
 pub(super) struct SourceWindow {
     pub(super) batch: RecordBatch,
     _memory: WorkMemory,
@@ -246,7 +277,8 @@ pub(super) struct SourceWindow {
 /// hands out each window as it fills (`next_full`), charged piece by piece
 /// so a consumer that stops admits no more, and the last on `flush`. The
 /// shape drives it (`Streamed::windows`), so the body that owns it sends
-/// nothing once its input has ended.
+/// nothing once its input has ended. Its `size` says how many rows a window
+/// holds: an expansion's exact windows, or a body's own slice.
 pub(super) struct SourceWindows {
     schema: SchemaRef,
     memory: Arc<WorkMemory>,
@@ -254,11 +286,25 @@ pub(super) struct SourceWindows {
     pieces: Vec<RecordBatch>,
     rows: usize,
     work: WorkMemory,
+    size: WindowSize,
+    /// The rows the window being gathered holds when full.
+    target: usize,
+    labels: WindowLabels,
 }
 
 impl SourceWindows {
-    fn new(schema: SchemaRef, memory: Arc<WorkMemory>) -> Result<Self> {
-        let work = memory.child("expand source window")?;
+    pub(super) fn new(
+        schema: SchemaRef,
+        memory: Arc<WorkMemory>,
+        size: WindowSize,
+        labels: WindowLabels,
+    ) -> Result<Self> {
+        let work = memory.child(labels.window)?;
+        let target = match &size {
+            WindowSize::Traversal => SOURCE_WINDOW_ROWS,
+            WindowSize::Rows(rows) => (*rows).max(1),
+            WindowSize::PerBatch(_) => 1,
+        };
         Ok(Self {
             schema,
             memory,
@@ -266,6 +312,9 @@ impl SourceWindows {
             pieces: Vec::new(),
             rows: 0,
             work,
+            size,
+            target,
+            labels,
         })
     }
 
@@ -280,7 +329,10 @@ impl SourceWindows {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        let lease = self.memory.child("expand pending source batch")?;
+        if let WindowSize::PerBatch(size) = &mut self.size {
+            self.target = size(&batch)?.max(1);
+        }
+        let lease = self.memory.child(self.labels.pending)?;
         lease.hold(&batch)?;
         self.pending = Some((batch, 0, lease));
         Ok(())
@@ -289,13 +341,15 @@ impl SourceWindows {
     /// The next full window cut from the pending input, `None` once the
     /// pending input is used up with the window still short.
     pub(super) fn next_full(&mut self) -> Result<Option<SourceWindow>> {
-        while self.rows < SOURCE_WINDOW_ROWS {
+        while self.rows < self.target {
             let Some((batch, offset, lease)) = self.pending.take() else {
                 return Ok(None);
             };
             self.memory.check()?;
-            let take = (SOURCE_WINDOW_ROWS - self.rows).min(batch.num_rows() - offset);
-            self.work.charge_traversal(take as u64)?;
+            let take = (self.target - self.rows).min(batch.num_rows() - offset);
+            if let WindowSize::Traversal = self.size {
+                self.work.charge_traversal(take as u64)?;
+            }
             self.work.entries::<RecordBatch>(1)?;
             let piece = batch.slice(offset, take);
             self.work.hold(&piece)?;
@@ -320,7 +374,7 @@ impl SourceWindows {
     fn cut(&mut self) -> Result<SourceWindow> {
         let pieces = std::mem::take(&mut self.pieces);
         let batch = self.work.concat(&self.schema, &pieces)?;
-        let work = std::mem::replace(&mut self.work, self.memory.child("expand source window")?);
+        let work = std::mem::replace(&mut self.work, self.memory.child(self.labels.window)?);
         self.rows = 0;
         Ok(SourceWindow {
             batch,
@@ -470,6 +524,9 @@ pub(super) fn align_sources(
     columns.push(destination);
     columns.extend(edges.iter().cloned());
     let output = RecordBatch::try_new(Arc::clone(schema), columns)?;
+    // Every expansion's rows count against the read's work budget, so a
+    // chain of hops whose rows multiply is bounded where memory is not.
+    memory.charge_produced(output.num_rows() as u64)?;
     memory.output(&output)?;
     Ok(output)
 }

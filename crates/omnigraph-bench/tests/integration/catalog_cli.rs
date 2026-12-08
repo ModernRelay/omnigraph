@@ -892,7 +892,7 @@ fn check_relaxes_data_expectations_and_drops_the_fixture_loads() {
     let directory = tempfile::tempdir().unwrap();
     copy_pair(directory.path());
     let fixture = fs::read_to_string(directory.path().join("fixtures/tiny_graph.gqt")).unwrap()
-        + "\n--- mutate\nload csv \"file:///nonexistent/check/items.csv\" into node:Item mode append header\n--- expect ok\n";
+        + "\n--- mutate\nload csv \"file:///nonexistent/check/items.csv\" into node:Item mode insert header\n--- expect ok\n";
     fs::write(directory.path().join("fixtures/loading_graph.gqt"), fixture).unwrap();
     let workload = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt"))
         .unwrap()
@@ -949,14 +949,14 @@ fn check_sources_probes_every_load_csv_source_once_by_the_engine() {
     let bucket = "s3://absent-bucket/items.csv";
     let fixture = fs::read_to_string(directory.path().join("fixtures/tiny_graph.gqt")).unwrap()
         + &format!(
-            "\n--- mutate\nload csv \"{present}\" into node:Item mode append header\n--- expect ok\n"
+            "\n--- mutate\nload csv \"{present}\" into node:Item mode insert header\n--- expect ok\n"
         );
     fs::write(directory.path().join("fixtures/loading_graph.gqt"), fixture).unwrap();
     let read = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt")).unwrap();
     fs::write(
         directory.path().join("workloads/loading_read.gqt"),
         read + &format!(
-            "\n--- csv extra.csv\nkey,val\nd,4\n\n--- mutate\nload csv \"extra.csv\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{missing}\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{elsewhere}\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{bucket}\" into node:Item mode append header\n--- expect ok\n"
+            "\n--- csv extra.csv\nkey,val\nd,4\n\n--- mutate\nload csv \"extra.csv\" into node:Item mode insert header\n--- expect ok\n\n--- mutate\nload csv \"{missing}\" into node:Item mode insert header\n--- expect ok\n\n--- mutate\nload csv \"{elsewhere}\" into node:Item mode insert header\n--- expect ok\n\n--- mutate\nload csv \"{bucket}\" into node:Item mode insert header\n--- expect ok\n"
         ),
     )
     .unwrap();

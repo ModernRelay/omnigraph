@@ -12,7 +12,7 @@ use omnigraph_api_types::{
     HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, IngestRequest, QueryRequest, ReadOutput,
     SchemaOutput, SnapshotOutput,
 };
-use omnigraph_compiler::query::ast::{BranchCreateFrom, show_statement_name};
+use omnigraph_compiler::query::file::{BranchCreateFrom, show_statement_name};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -211,12 +211,13 @@ async fn execute_served_inner<H: ExecutionHost, O: Observer>(
                     Step::Concurrent(block) if block.measured && measured == Some(ordinal) => {
                         host.served_block(target, case, block).await
                     }
-                    Step::Settings(_) | Step::Restart { .. } | Step::Concurrent(_) => {
-                        Err(StepFail::new(
-                            step_label(ordinal, step_kind(step), binding),
-                            "unsupported_environment: refused by served admission".into(),
-                        ))
-                    }
+                    Step::Settings(_)
+                    | Step::Restart { .. }
+                    | Step::Concurrent(_)
+                    | Step::ApplySchema(_) => Err(StepFail::new(
+                        step_label(ordinal, step_kind(step), binding),
+                        "unsupported_environment: refused by served admission".into(),
+                    )),
                 };
                 observer.measure_step_end(ordinal as u64);
                 observer.record("assertion", || match &outcome {
@@ -544,7 +545,7 @@ async fn seed(client: &ServerClient, fixture: &Fixture) -> Result<(), String> {
             .map_err(|error| format!("seed load failed: {error}")),
         Seed::Generated(generated) => {
             client
-                .load_generated(generated, MAIN_BRANCH, LoadMode::Append)
+                .load_generated(generated, MAIN_BRANCH, LoadMode::Insert)
                 .await
         }
     }?;
@@ -574,7 +575,7 @@ async fn seed(client: &ServerClient, fixture: &Fixture) -> Result<(), String> {
             })?;
         if let Some(generated) = branches.recipe(&name)? {
             client
-                .load_generated(&generated, &name, LoadMode::Append)
+                .load_generated(&generated, &name, LoadMode::Insert)
                 .await
                 .map_err(|error| format!("branches fixture: load {name}: {error}"))?;
         }

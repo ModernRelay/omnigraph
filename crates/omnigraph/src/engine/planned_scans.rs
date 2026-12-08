@@ -24,6 +24,9 @@ pub(crate) struct ScanPlanKey {
     pub(super) dataset_uri: String,
     pub(super) dataset_version: u64,
     pub(super) filter: Option<Expr>,
+    /// The pushed conjuncts rechecked on an identity probe's rows, which the
+    /// plan applies above Lance's read and whose columns it reads.
+    pub(super) recheck: Option<Expr>,
     pub(super) projection: Option<Vec<String>>,
     pub(super) scalar_index: Option<bool>,
     /// Rows and bytes per Lance batch.
@@ -65,6 +68,7 @@ mod tests {
             dataset_uri: "memory://person".to_string(),
             dataset_version: 7,
             filter: Some(col("age").eq(lit(30))),
+            recheck: None,
             projection: Some(vec!["age".to_string()]),
             scalar_index: Some(true),
             batch: (8192, 1 << 20),

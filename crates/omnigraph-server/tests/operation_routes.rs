@@ -332,7 +332,7 @@ async fn seed_optimize_fragments(root: &Path) {
     for name in ["Ada", "Grace", "Edsger"] {
         db.load_jsonl(
             &json!({"type": "Person", "data": {"name": name}}).to_string(),
-            omnigraph::loader::LoadMode::Merge,
+            omnigraph::loader::LoadMode::Replace,
         )
         .await
         .unwrap();

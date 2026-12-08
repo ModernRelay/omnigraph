@@ -3,7 +3,10 @@
 # notes: A ranked scan's pre-pass reads the destination's filter only over an exact single hop,
 # notes: where the first neighbor is the destination. Over `cites{2,2}` and `cites{1,2}` the
 # notes: destination is the path's end: p01 reaches p03 (mat 3) through p02 and has no neighbor of mat 3.
-# notes: 40 passages, so the two one-hop sources of p03 are under a tenth of the type.
+# notes: 40 passages, so the two one-hop sources of p03 are under a tenth of the type. In GQ 3
+# notes: the bm25 is an exact score over its population, so every hop keeps every path's rows and
+# notes: no step pins the pre-pass's work bound, which belonged to the ranked bm25 scan GQ 3 removed;
+# notes: planner/nearest_scoped_by_a_filtered_single_hop_ranks_only_the_scope.gqt pins it for `nearest`.
 
 --- runner
 timeout_ms: 10000
@@ -14,7 +17,7 @@ environments:
 --- schema
 node Passage {
     slug: String @key
-    text: String @index
+    text: String @index(fulltext)
     mat: I64 @index
 }
 edge Cites: Passage -> Passage
@@ -66,13 +69,9 @@ edge Cites: Passage -> Passage
 
 --- query
 query two_hops($q: String) {
-    match {
-        $p: Passage
-        $p cites{2,2} $c
-        $c: Passage { mat: 3 }
-    }
+    match { let $pop = { match { $p: Passage, $p cites{2,2} $c, $c: Passage } where $c.mat = 3 return { $p, $c } }, from bm25($pop, $p.text, $q) as $score }
     return { $p.slug, $c.slug }
-    order { bm25($p.text, $q) }
+    order { $score desc }
     limit 10
 }
 --- params
@@ -85,13 +84,9 @@ c.slug: String
 
 --- query
 query one_or_two_hops($q: String) {
-    match {
-        $p: Passage
-        $p cites{1,2} $c
-        $c: Passage { mat: 3 }
-    }
+    match { let $pop = { match { $p: Passage, $p cites{1,2} $c, $c: Passage } where $c.mat = 3 return { $p, $c } }, from bm25($pop, $p.text, $q) as $score }
     return { $p.slug, $c.slug }
-    order { bm25($p.text, $q) }
+    order { $score desc }
     limit 10
 }
 --- params
@@ -106,13 +101,9 @@ c.slug: String
 
 --- query
 query one_hop($q: String) {
-    match {
-        $p: Passage
-        $p cites $c
-        $c: Passage { mat: 3 }
-    }
+    match { let $pop = { match { $p: Passage, $p cites $c, $c: Passage } where $c.mat = 3 return { $p, $c } }, from bm25($pop, $p.text, $q) as $score }
     return { $p.slug, $c.slug }
-    order { bm25($p.text, $q) }
+    order { $score desc }
     limit 10
 }
 --- params
@@ -124,5 +115,5 @@ query one_hop($q: String) {
 p.slug: String
 c.slug: String
 --- expect plan
-scan Passage as $p: ranked bm25
-scan Passage as $p: sent <= 2
+score $p: bm25
+

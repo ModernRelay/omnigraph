@@ -39,6 +39,7 @@ pub(crate) async fn run_load(
         max_rejected,
         json,
     } = args;
+    let mode = mode.resolve()?;
     let settings = client::parse_set_flags(&settings)?;
     let skip_max = (on_error == CliOnError::Skip).then_some(max_rejected);
     let client = GraphClient::from_target(

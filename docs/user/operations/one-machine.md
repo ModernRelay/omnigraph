@@ -135,7 +135,7 @@ Choose by what the data is, then follow the steps.
 | Case | Route |
 |---|---|
 | Whole types, first load or full replacement | `load csv … mode overwrite`, the fast path |
-| Increments of at most 8,192 rows per type | `load --mode append` or `merge`, or `load csv` in those modes |
+| Increments of at most 8,192 rows per type | `load --mode insert`, `upsert` or `replace`, or `load csv` in those modes |
 | Larger increments | Split them, one commit per chunk |
 
 ### The fast path
@@ -160,13 +160,13 @@ endpoint exists. `explain load csv …` prints the plan and reads no payload
 
 ### The 8,192-row cap and why
 
-Append and merge, and every insert or update mutation, stage at most 8,192 rows
+Insert, upsert and replace loads, and every keyed write mutation, stage at most 8,192 rows
 per touched type in one commit, and at most `write_max_bytes` of row data. The
 engine fences each keyed chunk in both rows and materialized bytes: the byte
 bound limits the staging memory, and the row bound stops filter expressions over
 very small rows from growing without limit (`KEYED_WRITE_MAX_ROWS` in
 `crates/omnigraph/src/storage_layer.rs`). Lance also plans its existence probe
-for a merge once per uncovered fragment over the batch's ids, so a larger batch
+for an upsert or replace once per uncovered fragment over the batch's ids, so a larger batch
 multiplies that work ([write path](../../dev/writes.md#keyed-writes)). Overwrite
 is exempt from the row cap and takes its size from the settings below.
 
@@ -192,7 +192,7 @@ single run, not a benchmark):
 |---|---|
 | `load csv … mode overwrite` of one 22.8 MB CSV, with `--set query_memory_bytes=2147483648` | 2.1 s wall, 609 MiB peak resident memory |
 | The same CSV at the default `query_memory_bytes` | refused before any write: `resource limit exceeded for query_memory_bytes`, `actual 588618359`, `limit 157286400`; a limit a little above `actual` was still refused, because the shares change with the limit |
-| 123 CLI `load --mode append` commands of 8,192 JSONL rows each (one process per commit) | 217 s wall in total, 764 MiB peak resident memory in the largest process; a commit took 0.15 s for the first chunk, 1.1 s for the 30th and about 2.5 s for the 60th and 90th |
+| 123 CLI `load --mode append` commands, the mode now spelled `insert`, of 8,192 JSONL rows each (one process per commit) | 217 s wall in total, 764 MiB peak resident memory in the largest process; a commit took 0.15 s for the first chunk, 1.1 s for the 30th and about 2.5 s for the 60th and 90th |
 
 The default memory pool is the setting to raise for a CSV overwrite of a
 million rows; see the [settings table](../queries/settings.md) for its shares.

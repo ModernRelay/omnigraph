@@ -395,7 +395,11 @@ graph written under Lance 11 is served as it is.
 Experimental V2_3, spilled row lineage and stable-row-ID fragment-reuse indexes
 remain outside the graph contract. Retaining V2_2 alone is not a general rollback
 guarantee: qualify old readers against actual new writes using the predecessor
-journey in [test ownership](test-ownership.md#lance-compatibility).
+journey in [test ownership](test-ownership.md#lance-compatibility). Rollback in place after
+the current build has built or rebuilt an index is not supported: the older
+binary must refuse or answer as the current one does, and the supported
+rollback restores the backup taken before the upgrade
+([upgrade guide](../user/operations/upgrade.md#lance-substrate-upgrades-v010-v014)).
 
 Current compatibility fences are in
 [Lance compatibility fences](lance-fences.md); the required upstream reading
@@ -414,8 +418,9 @@ Data, vectors and blobs are preserved; commit history and branches are not. See
 ## Storage upgrade support matrix
 
 The `storage_upgrade_compatibility` CI job (Storage Upgrade Compatibility)
-provisions the genuine predecessors `stamp-13`, `lance-11`, `release-0.10.0`
-and `release-0.11.0` of the [predecessor registry](testing.md#predecessor-binaries), and requires the
+provisions the genuine predecessors `stamp-13`, `lance-11`, `release-0.10.0`,
+`release-0.11.0` and `gq-2` of the
+[predecessor registry](testing.md#predecessor-binaries), and requires the
 `storage_upgrade` cases of `crossversion_upgrade.rs`, the engine
 `db::upgrade::tests`, Lance version qualification and protocol guards on
 every change. Missing test cases, empty runs, a missing predecessor binary

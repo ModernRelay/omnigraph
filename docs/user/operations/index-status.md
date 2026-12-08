@@ -6,10 +6,14 @@
 A load builds no index, and nothing builds one in the background
 ([invariant 7](../../dev/invariants.md)), so a type loaded into an empty graph
 has no index on its `@key` or `@index` properties until `index build` runs;
-every lookup on it scans. Omnigraph says so in five places, all derived from
+every lookup on it scans. Omnigraph says so in four places, all derived from
 one read of each type's published state. `index status` and `index build` take
 their list of declared indexes from the same enumeration, so what a build
-builds on a freshly loaded graph is what the status calls `missing`.
+builds on a freshly loaded graph is what the status calls `missing`. A
+property has one row for each index kind its declaration builds: a plain
+`@index` on a `String` is a BTREE and an NGRAM, `@index(fulltext)` adds a
+full-text index, an enum or `Bool` is a BITMAP, a list a LABEL_LIST, and a
+vector property a vector index for its declared distance.
 
 ## The states
 
@@ -17,10 +21,9 @@ builds on a freshly loaded graph is what the status calls `missing`.
 |---|---|---|---|
 | `current` | Built, and covers every entity | none | none |
 | `missing` | Declared, never built | a scan | `index build` (a served cluster: the `optimize` operation) |
-| `lagging` | Built, but entities written since are not covered, a vector index is split into segments, or the index records no coverage | a scan of the uncovered entities | `index build` or `optimize` for a BTREE or vector index; `index rebuild --kind full-text` for a full-text index. Unknown coverage (`coverage_unknown`, legacy metadata) is cleared only by `index rebuild --kind full-text`: `index build` skips it, and no command repairs a BTREE or vector index yet |
-| `incompatible` | Built or declared, and must be rebuilt before it serves: a full-text index whose analyzer does not match this binary. Decided by the verifier a search uses, before any coverage or emptiness rule, so an empty type or an untrained declaration segment is `incompatible` too | a full-text search is refused | `index rebuild --kind full-text` |
+| `lagging` | Built, but entities written since are not covered, a vector index is split into segments, or the index records no coverage | a scan of the uncovered entities; none for a full-text index, which no query reads | `index build` or `optimize` for every kind but full text; `index rebuild --kind full-text` for a full-text index. Unknown coverage (`coverage_unknown`, legacy metadata) is cleared only by `index rebuild --kind full-text`: `index build` skips it, and no command repairs another kind yet |
 | `unbuildable` | Declared, and cannot be built yet because of the data: a vector property with no vectors | a scan | load vectors, then `index build` |
-| `unsupported` | Declared, and Omnigraph builds no such index: a multi-property `@index`, an `@index` on an edge property, or a property whose type has no index kind (a list, through a type-level `@index`). The composite entry a multi-property `@key` implies is not a declaration and has no row | a scan | none: change the schema declaration |
+| `unsupported` | Declared, and Omnigraph builds no such index: a multi-property `@index` or an `@index` on an edge property. The composite entry a multi-property `@key` implies is not a declaration and has no row | a scan | none: change the schema declaration |
 
 `unsupported` is a fact about the schema, not a condition to alarm on: no
 command clears it, so it stands until the declaration changes. It is therefore
@@ -28,22 +31,25 @@ counted apart. A load receipt does not list it, and `/readyz` reports it in its
 own count, which an alert should leave out. Every other non-`current` state is
 one a command or the data clears.
 
-Answers are the same in every state; only cost differs, except that an
-`incompatible` full-text index refuses the search. Each row names the index by its logical property: a declared property, or `@id`,
+Answers are the same in every state; only cost differs. No state refuses a
+query: no query reads a full-text index, so one whose analyzer certificate no
+longer qualifies is still reported by what it covers. A vector index built for
+another [distance](../search/distances.md) than its property's is `missing`
+(reason `other_distance`), since no search uses it. Each row names the index by its logical property: a declared property, or `@id`,
 `@src` and `@dst` for the identity and endpoint indexes every table has, never a
 physical column. Each row carries a `reason`
 token (an open set: `not_built`, `uncovered_entities`, `coverage_unknown`,
-`multiple_segments`, `full_text_index_rebuild_required`, `no_trainable_vectors`,
-`composite_unsupported`, `type_unindexable`, `edge_index_unsupported`), a
+`multiple_segments`, `other_distance`, `no_trainable_vectors`,
+`composite_unsupported`, `edge_index_unsupported`), a
 `remedy` token (`index_build`, `full_text_rebuild`, `load_vectors`,
 `schema_change` or `none`) a script can act on, a `message` for people, and
 `entities_indexed` and `entities_unindexed` (absent when coverage is unknown).
 An empty type is `current`: it has nothing to cover.
 
-A `String` key carries a full-text index. An ordinary build never folds a
-full-text index, so after the first build every later load leaves it
-`lagging` with remedy `full_text_rebuild`, until `index rebuild --kind full-text`
-runs. That is its steady state, not a fault, and answers are unchanged.
+An ordinary build never folds a full-text index, so after the first build
+every later load leaves an `@index(fulltext)` index `lagging` with remedy
+`full_text_rebuild`, until `index rebuild --kind full-text` runs. That is its
+steady state, not a fault: answers and cost are unchanged.
 
 ## Where it is reported
 
@@ -72,12 +78,6 @@ runs. That is its steady state, not a fault, and answers are unchanged.
   be probed. A probe never starts less than a minute after the previous one, whether
   it succeeded or failed, so an unreadable graph cannot make the endpoint drive
   repeated reads. The `unsupported` count is a standing figure; alert on the others.
-- `omnigraph upgrade --check` adds an `indexes` section with one entry per
-  branch (`main` first): the same state counts `/readyz` carries, and any
-  `incompatible` index this binary will refuse to serve on that branch, so a
-  rebuild can be planned before the upgrade. A graph this binary cannot yet open
-  reports `checked: false`; a branch that cannot be read reports it on its own
-  entry.
 
 ## What it does not do
 

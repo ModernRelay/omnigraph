@@ -1,0 +1,1 @@
+- Full-text analysis is unchanged on Lance 15: `english_v1` still removes `not`, `no` and `nor`, so existing indexes keep qualifying and need no rebuild.

@@ -7,21 +7,20 @@ pub(crate) enum IndexCommand {
     /// Build the declared indexes a branch lacks and rebuild any BTREE or
     /// vector index that leaves its rows uncovered
     ///
-    /// Full-text coverage and vector properties without vectors stay pending;
-    /// `index rebuild --kind full-text` refreshes full-text coverage.
+    /// Vector properties without vectors stay pending; full-text coverage,
+    /// which no query reads, is not pending.
     Build(IndexBuildArgs),
     /// Report each declared index's state (current, missing, lagging,
-    /// incompatible or unbuildable) and the entities it covers
+    /// unbuildable or unsupported) and the entities it covers
     ///
     /// A read: it builds nothing. A load builds no index, so loaded types
     /// report `missing` until `index build` (a served cluster: its `optimize`
-    /// operation) runs. An incompatible full-text index needs
-    /// `index rebuild --kind full-text`. Works against a server.
+    /// operation) runs. Works against a server.
     Status(IndexStatusArgs),
     /// Rebuild one kind of index from a branch's current rows
     ///
-    /// `--kind full-text` uses the default English analyzer and replaces any
-    /// custom tokenizer settings.
+    /// `--kind full-text` uses each property's analyzer profile (`english_v1`
+    /// where none is declared) and replaces any custom tokenizer settings.
     Rebuild(IndexRebuildArgs),
 }
 
