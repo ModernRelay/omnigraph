@@ -13,6 +13,8 @@
 - Branch statements
 - Naming convention
 - Aliases over raw queries
+- Grammar facts
+- Edge selections and traversal work
 
 Writing `.gq` query files in Omnigraph.
 
@@ -507,3 +509,46 @@ Outcome and receipt semantics differ from data mutations; see
 ## Aliases Over Raw Queries
 
 For anything an agent or script will call repeatedly, define an operator alias. See [`aliases.md`](aliases.md).
+
+## Grammar Facts
+
+The non-obvious facts that bite, then the full grammar:
+
+- **Scalar param types**: `String Bool I32 I64 U32 U64 F32 F64 DateTime Date Blob`. Modifiers: `T?` (optional), `[T]` (list), `Vector(N)`. There is **no `Int`** — use `I64`. An integer parameter takes its type's whole range (`U64` up to `18446744073709551615`); send a 64-bit value above 2^53 in `--params` as a decimal string so no client rounds it through a double.
+- **A read query needs `match` *and* `return`** (`order`/`limit` optional); a mutation has neither — only `insert`/`update`/`delete`.
+- **`limit` takes an integer literal, not a param** — `limit 50`, never `limit $n`.
+- **Variable-hop traversal**: `$p knows{1,3} $f` — bounds are **required to be finite** (`{1,}` is rejected: "unbounded traversal is disabled"), and an edge whose endpoint types differ allows only one hop (`T5`). Hops are shortest-path distances; each `$_` is a distinct anonymous node; variables beginning `__` are reserved.
+- **Undirected traversal**: `$p <knows> $f` matches the edge in either direction, deduplicated (a pair connected both ways appears once). Same-endpoint-type edges only (e.g. `Related: Issue -> Issue`) — asymmetric edges are rejected (T22). Composes with bounds (`$p <knows>{1,3} $f`) and correlated blocks (`not { }`, `exists { }`, `count { } > 2`).
+- **Edge bindings**: an optional `$var:` prefix on the edge word — `$src $w:knows $dst`, undirected `$a $w:<related> $b` — binds the matched edge row, so edge properties work in filters (`$w.confidence = "asserted"`), projections (`return { $w.role }`), aggregates, and ordering. A bound traversal returns one row per edge (parallel edges stay distinct); binding a `{min,max}` multi-hop, rebinding a taken name, or projecting bare `$w` is rejected (T23).
+- **Literals & calls**: numbers with an optional leading minus (`-1`, `-0.5`; an integer up to `18446744073709551615`), `now()`, `date("2026-04-29")`, `datetime("…T00:00:00Z")`, list `[…]`.
+- **Filter operators**, the complete set: `starts_with`, `contains`, `in`, `>=`, `<=`, `!=`, `>`, `<`, `=`, `is null`, `is not null` (`$m.number in $numbers` tests membership in a list parameter or literal); conditions compose with `and`, `or`, `not`, parentheses and `is null` / `is not null`, and a filter keeps only rows whose expression is true (a comparison with a null operand is null). String predicates are exact and case-sensitive.
+- **Aggregates** are `count/sum/avg/min/max` (`count($f) as n`, `count(distinct $f.city) as cities`); `min`/`max` also accept String, Bool, Date, and DateTime. Alias aggregates and order by the alias. `return distinct { … }` keeps one row per distinct projected tuple.
+- **Result column names must be distinct** (`T25`): alias projections that would collide.
+- **Stored-query metadata**: `@description("…")` / `@instruction("…")` may follow the param list.
+- **Casing**: type names uppercase-initial (`Signal`); idents/edges lowercase-initial (`formsPattern`); variables `$`-prefixed. `//` and `/* */` comments only.
+
+The compiler grammar in `crates/omnigraph-compiler/src/query/query.pest` is the
+single source of truth.
+
+## Edge Selections and Traversal Work
+
+`$a (knows | likes) $b` selects named edge types; `$a * $b` selects compatible
+types from the captured schema and requires declared endpoint node types.
+Omitted bounds always mean `{1,1}`; recursive traversal needs finite bounds
+such as `{1,3}`, and a bound above one (like undirected traversal) needs the
+same node type at both ends: `$p worksAt{1,2} $c` over `Person -> Company` is
+refused with `T5`. `$a $e:(knows | likes) $b` binds one-hop concrete edges, exposing
+`$e.@type` and `$e.@id`. Common properties must exist with compatible base types
+on every member; nullability and enum domains widen.
+
+`set traversal_work_limit = 1000000;` controls shared traversal row work in
+statements using selections. Full selected-table sizes count before scans, even
+for selective neighborhoods. A result limit cannot replace this cap. Exhaustion
+terminates the query with an error; received rows do not become partial success.
+On a server a request cannot raise it past the server's ceiling (the larger of
+its process default and 1000000); ask the operator to raise
+`OMNIGRAPH_TRAVERSAL_WORK_LIMIT` instead.
+Historical wildcard targets are refused. Stored-query validation can refuse a
+schema addition that would invalidate a wildcard common-property reference.
+See [traversal](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/queries/traversal.md) and
+[session settings](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/queries/settings.md).
