@@ -2,7 +2,10 @@
 //! 10, "Type-check tests"), the RFC's examples type-checked, and one repair
 //! per type-level refusal shape.
 
-use super::{BlockAgg, CheckedDecl, SExpr, SKind, Step, check_source, count_rows, type_source};
+use super::{
+    BlockAgg, CLAUSE_KEYWORDS, CheckedDecl, SExpr, SKind, Step, T74_NAMES, check_source,
+    count_rows, is_registry_name, shadows_a_registry_row, type_source,
+};
 use crate::catalog::{Catalog, build_catalog};
 use crate::ir::core::*;
 use crate::query::syntax::parse::parse_source;
@@ -3302,4 +3305,87 @@ fn integer_literals_take_the_integer_range_and_lists_meet_in_one_type() {
             "{src}"
         );
     }
+}
+
+/// `T74`'s names are a list of their own, fixed at release B (the GQ 3 RFC,
+/// section 5 and rule 7): B's registry rows and the element keywords, as
+/// the RFC lists them. A row the registry gains later is not one of them,
+/// so a stored read named like it keeps compiling and shadows the row in
+/// its source unit, which lint reports (`L219`).
+#[test]
+fn t74_refuses_bs_names_only_and_a_later_row_is_shadowed() {
+    assert_eq!(
+        T74_NAMES,
+        &[
+            "distance",
+            "nearest",
+            "bm25",
+            "rrf",
+            "union",
+            "contains",
+            "starts_with",
+            "match_terms",
+            "terms",
+            "now",
+            "if",
+            "coalesce",
+            "concat",
+            "lower",
+            "upper",
+            "trim",
+            "ltrim",
+            "rtrim",
+            "length",
+            "left",
+            "right",
+            "substring",
+            "abs",
+            "floor",
+            "ceil",
+            "round",
+            "sqrt",
+            "power",
+            "exp",
+            "ln",
+            "log10",
+            "size",
+            "cast",
+            "count",
+            "sum",
+            "avg",
+            "min",
+            "max",
+            "collect",
+            "stddev",
+            "percentile",
+            "let",
+            "from",
+            "optional",
+            "exists",
+            "not",
+        ],
+        "T74's names are fixed at B; a new registry row never joins them"
+    );
+    for name in T74_NAMES {
+        assert!(
+            is_registry_name(name) || CLAUSE_KEYWORDS.contains(name),
+            "{name}: a row of B is never removed"
+        );
+    }
+    for name in CLAUSE_KEYWORDS {
+        assert!(
+            !is_registry_name(name),
+            "{name}: no row is an element keyword"
+        );
+    }
+    // A row added after B, here `history`: a read of its name shadows it.
+    let later = |name: &str| is_registry_name(name) || name == "history";
+    assert!(shadows_a_registry_row("history", later));
+    assert!(!shadows_a_registry_row("count", later));
+    assert!(!shadows_a_registry_row("history", is_registry_name));
+    ok("query history() { match { $p: Person } return { $p } }");
+    refused(
+        "query count() { match { $p: Person } return { $p } }",
+        "T74",
+    );
 }

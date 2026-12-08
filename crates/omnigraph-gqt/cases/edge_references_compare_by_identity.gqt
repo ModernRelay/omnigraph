@@ -1,0 +1,82 @@
+# issue: none
+# notes: An edge reference compares by its identity, as a node reference does: two bindings
+# notes: of edges are equal exactly when they bind the same edge, whatever their endpoints or
+# notes: properties. Two triples over one edge type may match the same edge (read:1), and
+# notes: `!=` between their bindings says they are two edges; parallel edges between the
+# notes: same two nodes are different edges. A triple returns one row per pair of ends however many
+# notes: edges join them; binding its edge makes the unit the edge.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Person {
+    handle: String @key
+}
+edge Knows: Person -> Person {
+    since: I32
+}
+
+--- seed
+{"type":"Person","data":{"handle":"ada"}}
+{"type":"Person","data":{"handle":"bob"}}
+{"edge":"Knows","id":"k1","from":"ada","to":"bob","data":{"since":2020}}
+{"edge":"Knows","id":"k2","from":"ada","to":"bob","data":{"since":2020}}
+
+--- query
+query the_same_edge_twice() {
+    match { $a: Person, $b: Person, $a $k:knows $b, $a $j:knows $b, $k = $j }
+    return { $k.@id as $edge }
+}
+
+--- expect unordered
+{"edge":"k1"}
+{"edge":"k2"}
+
+--- expect shape
+edge: String
+
+--- query
+query two_parallel_edges() {
+    match { $a: Person, $b: Person, $a $k:knows $b, $a $j:knows $b, $k != $j }
+    return { $k.@id as $first, $j.@id as $second }
+}
+
+--- expect unordered
+{"first":"k1","second":"k2"}
+{"first":"k2","second":"k1"}
+
+--- expect shape
+first: String
+second: String
+
+--- query
+query a_triple_is_one_row_per_pair() {
+    match { $a: Person, $b: Person, $a knows $b }
+    return { $a.handle, $b.handle }
+}
+
+--- expect unordered
+{"a.handle":"ada","b.handle":"bob"}
+
+--- expect shape
+a.handle: String
+b.handle: String
+
+--- query
+query an_edge_binding_is_one_row_per_edge() {
+    match { $a: Person, $b: Person, $a $k:knows $b }
+    return { $a.handle, $b.handle, $k.@id as $edge }
+}
+
+--- expect unordered
+{"a.handle":"ada","b.handle":"bob","edge":"k1"}
+{"a.handle":"ada","b.handle":"bob","edge":"k2"}
+
+--- expect shape
+a.handle: String
+b.handle: String
+edge: String

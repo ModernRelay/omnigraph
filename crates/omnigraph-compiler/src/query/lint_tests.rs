@@ -846,3 +846,77 @@ fn every_reported_fix_carries_the_edits_lint_fix_applies() {
         );
     }
 }
+
+/// `L220` (the GQ 3 RFC, section 5): two single-hop triples of one element
+/// list over one edge selection that meet at one node, at the same end,
+/// may match one edge; lint warns unless a test says their other ends, or
+/// their edges, differ. No fix: which inequality is meant is the author's.
+#[test]
+fn l220_warns_when_two_triples_may_match_one_edge() {
+    let catalog = catalog(
+        "node Person { name: String @key }\nedge Knows: Person -> Person\nedge Likes: Person -> Person\n",
+    );
+    let warned = |source: &str| -> Vec<String> {
+        lint_query_file(
+            &catalog,
+            source,
+            "/tmp/queries.gq",
+            QueryLintSchemaSource::file("/tmp/schema.pg"),
+        )
+        .findings
+        .into_iter()
+        .filter(|f| f.code == "L220")
+        .map(|f| {
+            assert_eq!(f.severity, QueryLintSeverity::Warning);
+            assert!(f.fix.is_none() && f.suggestion.is_none());
+            f.message
+        })
+        .collect()
+    };
+    for source in [
+        "query q() { match { $a: Person, $a knows $b, $a knows $c } return { $b.name, $c.name } }",
+        "query q() { match { $a: Person, $b knows $a, $c knows $a } return { $b.name, $c.name } }",
+        "query q() { match { $a: Person, $a <knows> $b, $c <knows> $a } return { $b.name, $c.name } }",
+        "query q() { match { $a: Person, exists { $a knows $b, $a knows $c } } return { $a.name } }",
+        "query q() { match { $a: Person, $a $k:knows $b, $a $j:knows $c, $k != $k } return { $b.name } }",
+    ] {
+        let found = warned(source);
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert!(found[0].contains("may match one edge"), "{}", found[0]);
+    }
+    for source in [
+        "query q() { match { $a: Person, $a knows $b, $a knows $c, $b != $c } return { $b.name } }",
+        "query q() { match { $a: Person, $a knows $b, $a knows $c, $c != $b and $a.name = \"x\" } return { $b.name } }",
+        "query q() { match { $a: Person, $a $k:knows $b, $a $j:knows $c, $k != $j } return { $b.name } }",
+        "query q() { match { $a: Person, $a knows $b, $a likes $c } return { $b.name } }",
+        "query q() { match { $a: Person, $a knows $b, $b knows $c } return { $c.name } }",
+        "query q() { match { $a: Person, $a knows $_, $a knows $c } return { $c.name } }",
+        "query q() { match { $a: Person, $a knows{1,2} $b, $a knows $c } return { $b.name } }",
+    ] {
+        assert_eq!(warned(source), Vec::<String>::new(), "{source}");
+    }
+}
+
+/// `L219` (the GQ 3 RFC, section 5 and rule 7): a read named like a
+/// registry row added after release B shadows the row in its file; lint
+/// warns, with no fix. Today's registry is B's, whose names are `T74`, so
+/// no read named like a row compiles, and none is warned.
+#[test]
+fn l219_warns_only_for_a_row_added_after_b() {
+    let catalog = catalog("node Person { name: String @key }\n");
+    let output = lint_query_file(
+        &catalog,
+        "query history() { match { $p: Person } return { $p.name } }\nquery count() { match { $p: Person } return { $p.name } }\n",
+        "/tmp/queries.gq",
+        QueryLintSchemaSource::file("/tmp/schema.pg"),
+    );
+    assert!(
+        output.findings.iter().all(|f| f.code != "L219"),
+        "{:?}",
+        output.findings
+    );
+    assert!(crate::query::check::shadows_a_registry_row(
+        "history",
+        |name| name == "history"
+    ));
+}

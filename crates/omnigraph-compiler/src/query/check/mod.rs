@@ -1264,6 +1264,67 @@ pub(crate) fn is_registry_name(name: &str) -> bool {
     RELATION_ROWS.contains(&name) || SCALAR_ROWS.contains(&name) || AGGREGATES.contains(&name)
 }
 
+/// The names a declared read may not take (`T74`): release B's registry
+/// rows and the element keywords (the GQ 3 RFC, section 5). A list of its
+/// own, not a reading of the registry: it is fixed at B and never grows, so
+/// a row added later refuses no stored read; a read named like one shadows
+/// it in its source unit, and lint warns (`L219`, rule 7).
+pub(crate) const T74_NAMES: &[&str] = &[
+    "distance",
+    "nearest",
+    "bm25",
+    "rrf",
+    "union",
+    "contains",
+    "starts_with",
+    "match_terms",
+    "terms",
+    "now",
+    "if",
+    "coalesce",
+    "concat",
+    "lower",
+    "upper",
+    "trim",
+    "ltrim",
+    "rtrim",
+    "length",
+    "left",
+    "right",
+    "substring",
+    "abs",
+    "floor",
+    "ceil",
+    "round",
+    "sqrt",
+    "power",
+    "exp",
+    "ln",
+    "log10",
+    "size",
+    "cast",
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "collect",
+    "stddev",
+    "percentile",
+    "let",
+    "from",
+    "optional",
+    "exists",
+    "not",
+];
+
+/// Whether a declared read named `name` shadows a registry row in its
+/// source unit: `is_row` names a row and `T74` does not refuse the name, so
+/// the row was added after B (`L219`, rule 7). Today's registry is B's, so
+/// nothing does yet.
+pub(crate) fn shadows_a_registry_row(name: &str, is_row: impl Fn(&str) -> bool) -> bool {
+    is_row(name) && !T74_NAMES.contains(&name)
+}
 /// The default an omitted option of a registry row takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OptionDefault {
@@ -1304,6 +1365,7 @@ pub(crate) const REGISTRY_OPTIONS: &[(&str, &[(&str, OptionDefault)])] = &[
 ];
 
 /// Words a registry row may never be named (section 5).
+#[cfg(test)]
 const CLAUSE_KEYWORDS: &[&str] = &["let", "from", "optional", "exists", "not"];
 /// Annotations retained as pure metadata.
 const METADATA_ANNOTATIONS: &[&str] = &["description", "instruction", "example", "rename_from"];
@@ -2260,7 +2322,7 @@ impl Ctx<'_> {
         // of the body. A called read's body stops at its first refusal.
         let top = self.frames.len() == 1;
         let mark = self.refusals.len();
-        if is_registry_name(&decl.name) || CLAUSE_KEYWORDS.contains(&decl.name.as_str()) {
+        if T74_NAMES.contains(&decl.name.as_str()) {
             let refused = E::D(renamed_declaration(
                 QueryDiagnostic::typecheck(
                     T74,

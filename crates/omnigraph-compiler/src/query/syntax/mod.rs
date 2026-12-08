@@ -975,3 +975,109 @@ pub enum Arg {
     Expr(Expr),
     Inline(Box<ReadBody>),
 }
+
+/// Every element list of `decl`, each once, an enclosing list before the
+/// lists inside it: a read's `match` and each write group's, and those of
+/// the blocks, `optional`s, inline reads and `let` relations within them.
+pub fn each_pattern<'a>(decl: &'a Decl, f: &mut dyn FnMut(&'a Pattern)) {
+    match &decl.body {
+        DeclBody::Read(body) => body_patterns(body, f),
+        DeclBody::Write(body) => {
+            for group in &body.groups {
+                pattern_patterns(&group.pattern, f);
+                for stmt in &group.statements {
+                    if let Stmt::Insert { assignments, .. } | Stmt::Update { assignments, .. } =
+                        stmt
+                    {
+                        for a in assignments {
+                            expr_patterns(&a.value, f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn body_patterns<'a>(body: &'a ReadBody, f: &mut dyn FnMut(&'a Pattern)) {
+    pattern_patterns(&body.pattern, f);
+    for p in &body.projections {
+        expr_patterns(&p.expr, f);
+    }
+    for o in &body.order {
+        expr_patterns(&o.expr, f);
+    }
+}
+
+fn pattern_patterns<'a>(p: &'a Pattern, f: &mut dyn FnMut(&'a Pattern)) {
+    f(p);
+    for e in &p.elements {
+        match e {
+            Element::Let { value, .. } => match value {
+                LetValue::Relation(body) => body_patterns(body, f),
+                LetValue::Expr(e) => expr_patterns(e, f),
+            },
+            Element::From { rel, .. } => match rel {
+                RelExpr::Inline(body) => body_patterns(body, f),
+                RelExpr::Call(c) => call_patterns(c, f),
+                RelExpr::Variable(_) => {}
+            },
+            Element::Optional(inner) => pattern_patterns(inner, f),
+            Element::Test(e) => expr_patterns(e, f),
+            Element::Binding { .. } | Element::Traversal(_) => {}
+        }
+    }
+}
+
+fn call_patterns<'a>(c: &'a Call, f: &mut dyn FnMut(&'a Pattern)) {
+    for a in &c.args {
+        match a {
+            Arg::Expr(e) => expr_patterns(e, f),
+            Arg::Inline(body) => body_patterns(body, f),
+        }
+    }
+    for (_, e) in &c.options {
+        expr_patterns(e, f);
+    }
+}
+
+fn expr_patterns<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Pattern)) {
+    crate::stack::deep(|| match e {
+        Expr::Literal(_)
+        | Expr::Variable(_)
+        | Expr::List { .. }
+        | Expr::Prop { .. }
+        | Expr::Meta(_)
+        | Expr::Ident(_) => {}
+        Expr::Call(c) => call_patterns(c, f),
+        Expr::AggDistinct { arg, fraction, .. } => {
+            expr_patterns(arg, f);
+            if let Some(p) = fraction {
+                expr_patterns(p, f);
+            }
+        }
+        Expr::Block(b) => {
+            for a in b.arg.iter().chain(&b.fraction) {
+                expr_patterns(a, f);
+            }
+            pattern_patterns(&b.pattern, f);
+        }
+        Expr::Neg(inner) | Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => {
+            expr_patterns(inner, f)
+        }
+        Expr::Arith { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::InfixString { left, right, .. } => {
+            expr_patterns(left, f);
+            expr_patterns(right, f);
+        }
+        Expr::In { needle, list, .. } => {
+            expr_patterns(needle, f);
+            expr_patterns(list, f);
+        }
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            expr_patterns(l, f);
+            expr_patterns(r, f);
+        }
+    })
+}
