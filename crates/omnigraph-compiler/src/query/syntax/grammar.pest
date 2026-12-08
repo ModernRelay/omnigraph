@@ -143,7 +143,7 @@ expr_ident        = @{ !reserved ~ ident }
 meta_field = @{ "@" ~ ident }
 
 
-// `<>` is `!=`, a non-canonical spelling lint names (section 6).
+// `<>` is recognised to print `!=` (`Q014`).
 comp_op = { ">=" | "<=" | "!=" | "<>" | ">" | "<" | "=" }
 
 // Terminals
@@ -154,12 +154,12 @@ ident_chars = @{ (ASCII_ALPHA_LOWER | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 // engine-owned like the `@` meta-fields; a user schema cannot declare one.
 type_name = @{ "@"? ~ ASCII_ALPHA_UPPER ~ (ASCII_ALPHANUMERIC | "_")* }
 ident = @{ (ASCII_ALPHA_LOWER | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
-// A registry row in any letter case (`LOWER(…)`, section 7); the builder
-// reads it in lower case and lint names the spelling.
+// A registry row in any letter case (`LOWER(…)`), recognised to print the
+// lower-case name (`Q014`).
 call_word = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 
-// Single or double quotes, with the same escapes (section 7); a
-// single-quoted string is a non-canonical spelling lint names.
+// A string is double-quoted; a single-quoted one is recognised to print the
+// double-quoted string (`Q014`).
 string_lit = @{ "\"" ~ string_char* ~ "\"" | "'" ~ sq_string_char* ~ "'" }
 string_char = @{ !("\"" | "\\") ~ ANY | "\\" ~ ANY }
 sq_string_char = @{ !("'" | "\\") ~ ANY | "\\" ~ ANY }
@@ -202,9 +202,11 @@ param_untyped_rec = { variable ~ &("," | ")") }
 annotation = { annotation_name ~ (empty_args_rec | "(" ~ annotation_arg ~ ("," ~ annotation_arg)* ~ ")")? }
 empty_args_rec = { "(" ~ ")" }
 annotation_name = @{ "@" ~ ident }
-annotation_arg = { annotation_kwarg | annotation_colon_rec | annotation_value }
-annotation_kwarg = { ident ~ "=" ~ annotation_value }
-annotation_colon_rec = { ident ~ ":" ~ annotation_value }
+// A named argument is `name: value`, as in calls and schemas; `name = value`
+// is recognised to print that fix (`Q023`).
+annotation_arg = { annotation_kwarg | annotation_eq_rec | annotation_value }
+annotation_kwarg = { ident ~ ":" ~ annotation_value }
+annotation_eq_rec = { ident ~ !"==" ~ "=" ~ annotation_value }
 annotation_value = { literal | variable | meta_field | ident }
 
 // A missing comma between two items of a list: the separator matches no
@@ -238,7 +240,10 @@ retrieve_rec = { fw_retrieve ~ "{" ~ brace_body ~ "}" }
 return_clause = { kw_return ~ kw_distinct? ~ "{" ~ projection ~ (("," | missing_comma_rec) ~ projection)* ~ ","? ~ "}" }
 return_nobrace_rec = { kw_return ~ kw_distinct? ~ !"{" ~ projection ~ ("," ~ projection)* }
 projection = { sql_alias_rec | distinct_item_rec | star_item_rec | expr ~ alias? }
-alias = { kw_as ~ (reserved_alias | expr_ident | alias_string_rec) }
+// An alias is written `$name`, the result column the name without `$`; a
+// bare name is recognised to print `as $name` (`Q026`).
+alias = { kw_as ~ (variable | reserved_alias | bare_alias_rec | alias_string_rec) }
+bare_alias_rec = { expr_ident }
 alias_string_rec = { string_lit }
 sql_alias_rec = { !bool_lit ~ expr_ident ~ (!"==" ~ "=" | ":") ~ expr }
 distinct_item_rec = { kw_distinct ~ !"(" ~ expr }
@@ -268,7 +273,7 @@ element = { arrow_traversal | cypher_pattern | list_to_rows | prefix_rec | with_
 let_clause     = { kw_let ~ variable ~ "=" ~ (inline_read | expr) }
 // `from` is the element when the next token is `{`, `$` or a call; `as`
 // names a ranking's score.
-from_clause    = { kw_from ~ &("{" | "$" | call_name ~ "(") ~ relation_expr ~ (kw_as ~ variable)? }
+from_clause    = { kw_from ~ &("{" | "$" | call_name ~ "(") ~ relation_expr ~ (kw_as ~ (variable | bare_alias_rec))? }
 relation_expr  = { inline_read | call | variable }
 from_paren_rec = { kw_from ~ "(" ~ relation_expr ~ ")" }
 inline_read    = { "{" ~ (read_body ~ &"}" | matchless_read_rec) ~ "}" }
@@ -283,17 +288,21 @@ star_mark = { "*" }
 traversal = { !(variable ~ edge_binding? ~ (undirected_edge | edge_sel) ~ traversal_bounds? ~ variable ~ continuation) ~ variable ~ edge_binding? ~ (undirected_edge | edge_sel) ~ traversal_bounds? ~ variable }
 continuation = { "." | concat_bars | sum_op | product_op | comp_op | infix_string_op | kw_in | kw_is | kw_and | kw_or }
 undirected_edge = { "<" ~ (edge_alternatives | edge_sel) ~ ">" }
-edge_sel = { edge_alternation | edge_group_rec | edge_wildcard | catalogue_edge | edge_ident | string_lit }
+edge_sel = { edge_alternation | edge_group_rec | edge_wildcard | catalogue_edge | edge_ident | quoted_edge_rec }
 // `(knows)`: a group of one edge name, which is that name.
 edge_group_rec = { "(" ~ edge_name ~ ")" }
 // Inside `match` any word but a reserved word is an edge name, other
 // keywords included, so `$a from $b` is a triple while `$d in $x` is the
 // membership test and `$a and $b` a conjunction: a schema may not declare
-// an edge whose triple spelling is reserved (section 3).
-edge_ident = @{ !reserved ~ ident }
+// an edge whose triple spelling is reserved (section 3). A word in another
+// letter case than the edge's triple spelling (`Knows`) is read here so the
+// type checker refuses it with that spelling (`T4`); a quoted name is
+// recognised to print the bare one (`Q012`).
+edge_ident = @{ !reserved ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+quoted_edge_rec = { string_lit }
 edge_alternation = { "(" ~ edge_alternatives ~ ")" }
 edge_alternatives = { edge_name ~ ("|" ~ edge_name)+ }
-edge_name = _{ catalogue_edge | edge_ident | string_lit }
+edge_name = _{ catalogue_edge | edge_ident | quoted_edge_rec }
 catalogue_edge = @{ "@" ~ ident }
 
 // A test: any Boolean expression; another type is the type checker's
@@ -327,7 +336,7 @@ list_to_rows = { (kw_for ~ variable ~ kw_in ~ (inline_read | expr)) | (kw_unwind
 // Words from other languages at element start (section 5's table).
 prefix_rec = { fw_filter ~ element }
 with_rec = { fw_with ~ with_item ~ ("," ~ with_item)* }
-with_item = { expr ~ (kw_as ~ expr_ident)? }
+with_item = { expr ~ (kw_as ~ (variable | expr_ident))? }
 call_block_rec = { fw_call ~ &"{" ~ (inline_read | "{" ~ elements ~ "}") }
 match_prefix_rec = { fw_match ~ !"{" ~ element }
 optional_rec = { fw_optional ~ fw_match? ~ ("{" ~ elements ~ "}" | !"{" ~ element) }
@@ -418,7 +427,7 @@ infix_string_op = @{ (^"contains" | ^"starts_with") ~ !(ASCII_ALPHANUMERIC | "_"
 // are one subtraction.
 sum        = { product ~ (sum_op ~ product)* }
 sum_op     = { "+" | "-" | concat_bars }
-// `a || b` is `concat(a, b)`, a non-canonical spelling lint names.
+// `a || b` is recognised to print `concat(a, b)` (`Q014`).
 concat_bars = { "||" }
 product    = { unary ~ (product_op ~ unary)* }
 product_op  = { "*" | "/" | "%" }

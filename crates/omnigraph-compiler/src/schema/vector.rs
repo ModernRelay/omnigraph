@@ -1,5 +1,5 @@
 //! The distance a vector property declares:
-//! `Vector(n, distance = "l2" | "cosine" | "dot")`
+//! `Vector(n, distance: l2 | "cosine" | "dot")`
 //! (the GQ 3 RFC, section 4, Schema: Vectors).
 //!
 //! `distance(…)` and `nearest(…)` both read the field's declared distance;

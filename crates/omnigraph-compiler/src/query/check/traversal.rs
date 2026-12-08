@@ -106,7 +106,7 @@ pub(crate) fn resolve_traversal(
         .transpose()?;
     let (edges, src_type, dst_type) = match &traversal.selector {
         EdgeSelector::Named(name) => {
-            let edge = lookup_traversal_edge(catalog, name)?;
+            let edge = lookup_triple_edge(catalog, name)?;
             let (member, src_type, dst_type) = resolve_member(edge, traversal, src, dst)?;
             (EdgeSelection::Named(member), src_type, dst_type)
         }
@@ -117,10 +117,10 @@ pub(crate) fn resolve_traversal(
                     "edge alternation must name at least one edge type".to_string(),
                 ));
             };
-            let edge = lookup_traversal_edge(catalog, first)?;
+            let edge = lookup_triple_edge(catalog, first)?;
             if src.is_none() && dst.is_none() {
                 for name in rest {
-                    let other = lookup_traversal_edge(catalog, name)?;
+                    let other = lookup_triple_edge(catalog, name)?;
                     if edge.from_type != other.from_type || edge.to_type != other.to_type {
                         return Err(CompilerError::typed(T5, "an edge alternation with mixed endpoint orientations requires a declared endpoint type".to_string(),
                         ));
@@ -131,7 +131,7 @@ pub(crate) fn resolve_traversal(
             let mut seen = HashSet::from([member.edge_type.clone()]);
             let mut members = vec![member];
             for name in rest {
-                let edge = lookup_traversal_edge(catalog, name)?;
+                let edge = lookup_triple_edge(catalog, name)?;
                 if seen.insert(edge.name.clone()) {
                     let (member, _, _) =
                         resolve_member(edge, traversal, Some(&src_type), Some(&dst_type))?;
@@ -235,6 +235,28 @@ pub(crate) fn resolve_traversal(
             .filter(|name| *name != "_")
             .map(str::to_string),
     })
+}
+
+/// The edge a triple names: its declared name with the first letter
+/// lower-cased, matched exactly (the GQ 3 RFC, section 3, letter case); an
+/// engine catalogue edge (`@…`) by its name. Another casing of a declared
+/// edge is `T4` with the triple spelling as the fix.
+fn lookup_triple_edge<'a>(catalog: &'a Catalog, name: &str) -> Result<&'a EdgeType> {
+    let edge = lookup_traversal_edge(catalog, name)?;
+    let spelled = crate::schema::parser::triple_spelling(&edge.name);
+    if name.starts_with('@') || name == spelled {
+        return Ok(edge);
+    }
+    Err(CompilerError::query(
+        crate::query::diagnostic::QueryDiagnostic::typecheck(
+            T4,
+            format!(
+                "unknown edge type `{name}`: a triple writes the edge `{}` as `{spelled}`, its declared name with the first letter lower-cased",
+                edge.name
+            ),
+        )
+        .with_fix(spelled),
+    ))
 }
 
 fn lookup_traversal_edge<'a>(catalog: &'a Catalog, name: &str) -> Result<&'a EdgeType> {

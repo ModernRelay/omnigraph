@@ -95,18 +95,18 @@ fn the_rfc_examples_type_check() {
   match {
     from union(
       { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q } },
-      { match { from reachable($from), $r: Person, $q knows $r } return { $r as q } }),
+      { match { from reachable($from), $r: Person, $q knows $r } return { $r as $q } }),
   }
   return distinct { $q }
 }
 
-query hops($from: String) @budget(rounds = 50) {
+query hops($from: String) @budget(rounds: 50) {
   match {
     from union(
-      { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q, 1 as d } },
-      { match { from hops($from), $r: Person, $q knows $r } return { $r as q, $d + 1 as d } }),
+      { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q, 1 as $d } },
+      { match { from hops($from), $r: Person, $q knows $r } return { $r as $q, $d + 1 as $d } }),
   }
-  return { $q, min($d) as d }
+  return { $q, min($d) as $d }
 }",
         "query close_company($slug: String) {
   match { $c: Company, $p $k:worksAt $c, $c.slug = $slug }
@@ -129,7 +129,7 @@ query relocate_staff($slug: String) {
 }",
         "query big_employers() {
   match {
-    from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as headcount } },
+    from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as $headcount } },
     $headcount >= 100,
   }
   return { $c.name, $headcount }
@@ -141,7 +141,7 @@ query relocate_staff($slug: String) {
     from nearest($pop, $d.embedding, $q, k: 20) as $distance,
     $d cites $other,
   }
-  return { $d.title, $distance, count($other) as cites }
+  return { $d.title, $distance, count($other) as $cites }
   order { $distance }
 }",
         "query retire($h: String) as commit {
@@ -159,8 +159,7 @@ query relocate($h: String) {
 }
 
 /// A block correlates on the variables in scope where it is written
-/// (section 3): in `where`, every element's, since the `where` is evaluated
-/// after all of them; in a `let`, the elements before it.
+/// (section 3): the elements written before it, in a test as in a `let`.
 #[test]
 fn a_block_correlates_on_the_names_in_scope_where_it_is_written() {
     let c = ok(
@@ -230,9 +229,9 @@ fn an_inner_scope_binds_a_name_new_to_it_and_reads_an_outer_one() {
         "query q() { match { $c: Company, let $n = count { $p: Person, $p worksAt $c } } return { $c, $n } }",
     );
     repaired(
-        "query q() { match { from { match { $p worksAt $c } return { $c, count($p) as n } } } return { $c, $n } }",
+        "query q() { match { from { match { $p worksAt $c } return { $c, count($p) as $n } } } return { $c, $n } }",
         "T84",
-        "query q() { match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as n } } } return { $c, $n } }",
+        "query q() { match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as $n } } } return { $c, $n } }",
     );
     // Every name the scope's triples introduce is bound by the one fix.
     repaired(
@@ -331,7 +330,7 @@ fn an_inner_scope_binds_a_name_new_to_it_and_reads_an_outer_one() {
     );
     // An inline read may not rebind an outer name.
     refused(
-        "query q() { match { $p: Person, from { match { $p: Person } return { $p as q } } } return { $p } }",
+        "query q() { match { $p: Person, from { match { $p: Person } return { $p as $q } } } return { $p } }",
         "T68",
     );
 }
@@ -356,31 +355,31 @@ fn t68_on_a_collision_with_each_kind_of_name_in_scope() {
     for (kind, src) in [
         (
             "node binding",
-            "query q() { match { $c: Company, from { match { $x: Company } return { $x as c } } } return { $c } }",
+            "query q() { match { $c: Company, from { match { $x: Company } return { $x as $c } } } return { $c } }",
         ),
         (
             "edge binding",
-            "query q() { match { $p $k:worksAt $c, from { match { $x: Company } return { $x as k } } } return { $p } }",
+            "query q() { match { $p $k:worksAt $c, from { match { $x: Company } return { $x as $k } } } return { $p } }",
         ),
         (
             "let value",
-            "query q() { match { $p: Person, let $n = 1, from { match { $x: Company } return { $x as n } } } return { $p } }",
+            "query q() { match { $p: Person, let $n = 1, from { match { $x: Company } return { $x as $n } } } return { $p } }",
         ),
         (
             "let relation",
-            "query q() { match { let $r = { match { $x: Company } return { $x } }, from { match { $y: Company } return { $y as r } } } return { $y } }",
+            "query q() { match { let $r = { match { $x: Company } return { $x } }, from { match { $y: Company } return { $y as $r } } } return { $y } }",
         ),
         (
             "from column",
-            "query q() { match { from { match { $x: Company } return { $x } }, from { match { $y: Company } return { $y as x } } } return { $x } }",
+            "query q() { match { from { match { $x: Company } return { $x } }, from { match { $y: Company } return { $y as $x } } } return { $x } }",
         ),
         (
             "parameter",
-            "query q($h: String) { match { from { match { $p: Person } return { $p.handle as h } } } return { $h } }",
+            "query q($h: String) { match { from { match { $p: Person } return { $p.handle as $h } } } return { $h } }",
         ),
         (
             "ranking output",
-            "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d, $d.year as distance } }, from distance($pop, $d.embedding, $v) as $distance } return { $d } }",
+            "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d, $d.year as $distance } }, from distance($pop, $d.embedding, $v) as $distance } return { $d } }",
         ),
         (
             "let reusing a column",
@@ -399,12 +398,12 @@ fn t68_on_a_collision_with_each_kind_of_name_in_scope() {
     assert!(m.contains("silently become a filter"), "{m}");
     // A `from` inside an inner read drawing a name the enclosing scope holds.
     refused(
-        "query q($v: Vector(3)) { match { let $docs = { match { $d: Doc } return { $d } }, $d: Doc, from { match { from distance($docs, $d.embedding, $v) as $distance } return { $d as e } } } return { $e } }",
+        "query q($v: Vector(3)) { match { let $docs = { match { $d: Doc } return { $d } }, $d: Doc, from { match { from distance($docs, $d.embedding, $v) as $distance } return { $d as $e } } } return { $e } }",
         "T68",
     );
     // The fix the code prints, an alias on the inner return, is accepted.
     ok(
-        "query q() { match { $c: Company, from { match { $x: Company } return { $x as c2 } } } return { $c, $c2 } }",
+        "query q() { match { $c: Company, from { match { $x: Company } return { $x as $c2 } } } return { $c, $c2 } }",
     );
     // A traversal inside an inner read that names an outer variable is a
     // correlation, not a binding.
@@ -417,10 +416,10 @@ fn t68_on_a_collision_with_each_kind_of_name_in_scope() {
 fn t69_both_ways() {
     // A relation where a scalar is read.
     for src in [
-        "query q() { match { let $r = { match { $p: Person } return { $p } }, $r = 1 } return { 1 as one } }",
+        "query q() { match { let $r = { match { $p: Person } return { $p } }, $r = 1 } return { 1 as $one } }",
         "query q() { match { let $r = { match { $p: Person } return { $p } }, $x: Person } return { $r } }",
         "query c($h: String) { match { $p: Person, $p.handle = $h } return { $p } }\nquery q() { match { $x: Person, c($x.handle) } return { $x } }",
-        "query q() { match { $x: Person, union({ match { $a: Person } return { $a } }, { match { $b: Person } return { $b as a } }) } return { $x } }",
+        "query q() { match { $x: Person, union({ match { $a: Person } return { $a } }, { match { $b: Person } return { $b as $a } }) } return { $x } }",
     ] {
         let m = refused(src, "T69");
         assert!(m.contains("relation"), "{m}");
@@ -429,8 +428,8 @@ fn t69_both_ways() {
     for src in [
         "query q() { match { $p: Person, from $p } return { $p } }",
         "query q() { match { let $v = 1, from $v } return { $v } }",
-        "query q($h: String) { match { from $h } return { 1 as one } }",
-        "query c($h: String) { match { $p: Person, $p.handle = $h } return { $p } }\nquery q() { match { from c({ match { $x: Person } return { $x.handle as h } }) } return { $p } }",
+        "query q($h: String) { match { from $h } return { 1 as $one } }",
+        "query c($h: String) { match { $p: Person, $p.handle = $h } return { $p } }\nquery q() { match { from c({ match { $x: Person } return { $x.handle as $h } }) } return { $p } }",
     ] {
         refused(src, "T69");
     }
@@ -441,7 +440,7 @@ pub(crate) const REACHABLE: &str = "query reachable($from: String) {
   match {
     from union(
       { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q } },
-      { match { from reachable($from), $r: Person, $q knows $r } return { $r as q } }),
+      { match { from reachable($from), $r: Person, $q knows $r } return { $r as $q } }),
   }
   return distinct { $q }
 }";
@@ -459,62 +458,62 @@ fn t70_for_a_non_monotone_cycle_and_a_budget_overrun() {
     ] {
         ok(&format!(
             "query members($from: String) {{ match {{ from union(
-               {{ match {{ $p: Person, $p.handle = $from }} return {{ $p as m }} }},
-               {{ match {{ $q: Person, {form} }} return {{ $q as m }} }}) }} return distinct {{ $m }} }}"
+               {{ match {{ $p: Person, $p.handle = $from }} return {{ $p as $m }} }},
+               {{ match {{ $q: Person, {form} }} return {{ $q as $m }} }}) }} return distinct {{ $m }} }}"
         ));
     }
     // A `not` over the recursive read.
     let m = refused(
         "query bad($from: String) { match { from union(
-           { match { $p: Person, $p.handle = $from } return { $p as m } },
-           { match { $q: Person, not exists { from bad($from), $m knows $q } } return { $q as m } }) } return distinct { $m } }",
+           { match { $p: Person, $p.handle = $from } return { $p as $m } },
+           { match { $q: Person, not exists { from bad($from), $m knows $q } } return { $q as $m } }) } return distinct { $m } }",
         "T70",
     );
     assert!(m.contains("not") && m.contains("bad"), "{m}");
     // A `count` over it.
     let m = refused(
         "query bad($from: String) { match { from union(
-           { match { $p: Person, $p.handle = $from } return { $p as m } },
-           { match { $q: Person, count { from bad($from), $m knows $q } > 2 } return { $q as m } }) } return distinct { $m } }",
+           { match { $p: Person, $p.handle = $from } return { $p as $m } },
+           { match { $q: Person, count { from bad($from), $m knows $q } > 2 } return { $q as $m } }) } return distinct { $m } }",
         "T70",
     );
     assert!(m.contains("count"), "{m}");
     // An invented value without `min`.
     let m = refused(
-        "query dist($from: String) @budget(rounds = 50) { match { from union(
-           { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q, 1 as d } },
-           { match { from dist($from), $r: Person, $q knows $r } return { $r as q, $d + 1 as d } }) } return distinct { $q, $d } }",
+        "query dist($from: String) @budget(rounds: 50) { match { from union(
+           { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q, 1 as $d } },
+           { match { from dist($from), $r: Person, $q knows $r } return { $r as $q, $d + 1 as $d } }) } return distinct { $q, $d } }",
         "T70",
     );
     assert!(m.contains("computed column") || m.contains("invent"), "{m}");
     // An invented value under `min` without a round budget.
     let m = refused(
         "query dist($from: String) { match { from union(
-           { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q, 1 as d } },
-           { match { from dist($from), $r: Person, $q knows $r } return { $r as q, $d + 1 as d } }) } return { $q, min($d) as d } }",
+           { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q, 1 as $d } },
+           { match { from dist($from), $r: Person, $q knows $r } return { $r as $q, $d + 1 as $d } }) } return { $q, min($d) as $d } }",
         "T70",
     );
     assert!(m.contains("round budget"), "{m}");
     // ... and with one, the RFC's `distance` example compiles.
-    let d = ok("query dist($from: String) @budget(rounds = 50) { match { from union(
-           { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q, 1 as d } },
-           { match { from dist($from), $r: Person, $q knows $r } return { $r as q, $d + 1 as d } }) } return { $q, min($d) as d } }");
+    let d = ok("query dist($from: String) @budget(rounds: 50) { match { from union(
+           { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q, 1 as $d } },
+           { match { from dist($from), $r: Person, $q knows $r } return { $r as $q, $d + 1 as $d } }) } return { $q, min($d) as $d } }");
     assert!(
         matches!(read_of(&d).term, Term::Fix { rounds: Some(50), ref lattice, .. } if lattice == &vec!["d".to_string()])
     );
     // A filter on the `min` column inside the cycle.
     let m = refused(
-        "query dist($from: String) @budget(rounds = 50) { match { from union(
-           { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q, 1 as d } },
-           { match { from dist($from), $r: Person, $q knows $r, $d < 3 } return { $r as q, $d + 1 as d } }) } return { $q, max($d) as d } }",
+        "query dist($from: String) @budget(rounds: 50) { match { from union(
+           { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q, 1 as $d } },
+           { match { from dist($from), $r: Person, $q knows $r, $d < 3 } return { $r as $q, $d + 1 as $d } }) } return { $q, max($d) as $d } }",
         "T70",
     );
     assert!(m.contains("filter reads the `min`/`max` column"), "{m}");
     // An order and a limit over the recursive rows.
     let m = refused(
         "query cut($from: String) { match { from union(
-           { match { $p: Person, $p.handle = $from } return { $p as q } },
-           { match { from { match { from cut($from) } return { $q } order { $q.handle } limit 1 }, $r: Person, $q knows $r } return { $r as q } }) } return distinct { $q } }",
+           { match { $p: Person, $p.handle = $from } return { $p as $q } },
+           { match { from { match { from cut($from) } return { $q } order { $q.handle } limit 1 }, $r: Person, $q knows $r } return { $r as $q } }) } return distinct { $q } }",
         "T70",
     );
     assert!(m.contains("order") || m.contains("limit"), "{m}");
@@ -534,8 +533,8 @@ fn t70_for_a_non_monotone_cycle_and_a_budget_overrun() {
     // A recursion through two declared reads.
     let two = check(
         "query a($from: String) { match { from union(
-           { match { $p: Person, $p.handle = $from } return { $p as q } },
-           { match { from b($from), $r: Person, $r: Person, $q knows $r } return { $r as q } }) } return distinct { $q } }
+           { match { $p: Person, $p.handle = $from } return { $p as $q } },
+           { match { from b($from), $r: Person, $r: Person, $q knows $r } return { $r as $q } }) } return distinct { $q } }
          query b($x: String) { match { from a($x) } return distinct { $q } }",
     );
     assert!(two.iter().all(|(_, r)| r.is_ok()), "{two:?}");
@@ -543,7 +542,7 @@ fn t70_for_a_non_monotone_cycle_and_a_budget_overrun() {
     let m = refused(
         "query leaf() { match { $p: Person } return { $p } }
          query mid() { match { from union(leaf(), leaf()) } return { $p } }
-         query top() @budget(plan = 20) { match { from union(mid(), mid()) } return { $p } }",
+         query top() @budget(plan: 20) { match { from union(mid(), mid()) } return { $p } }",
         "T70",
     );
     assert!(m.contains("plan budget") && m.contains("mid → leaf"), "{m}");
@@ -553,13 +552,13 @@ fn t70_for_a_non_monotone_cycle_and_a_budget_overrun() {
 fn a_relation_function_over_zero_and_two_node_columns() {
     // Zero node columns: the ranked column is not one.
     let m = refused(
-        "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d.title as t } }, from nearest($pop, $d.embedding, $v, k: 3) as $distance } return { $t } }",
+        "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d.title as $t } }, from nearest($pop, $d.embedding, $v, k: 3) as $distance } return { $t } }",
         "T79",
     );
     assert!(m.contains("none"), "{m}");
     // A scalar column named as the ranked one.
     refused(
-        "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d.title as d } }, from nearest($pop, $d.embedding, $v, k: 3) as $distance } return { $d } }",
+        "query q($v: Vector(3)) { match { let $pop = { match { $x: Doc } return { $x.title as $d } }, from nearest($pop, $d.embedding, $v, k: 3) as $distance } return { $d } }",
         "T79",
     );
     // Two node columns: the call names which (the RFC's `passages` shape);
@@ -581,7 +580,7 @@ fn a_relation_function_over_zero_and_two_node_columns() {
         "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, embedding, $v, k: 3) as $distance } return { $d } }",
     )
     .unwrap_err();
-    assert_eq!(e.code.as_str(), "Q018", "{e}");
+    assert_eq!(e.code.as_str(), "Q024", "{e}");
     assert_eq!(e.fix.as_deref(), Some("$d.embedding"), "{e:?}");
 }
 
@@ -607,7 +606,7 @@ fn a_ranked_column_whose_property_is_not_declared() {
     );
 }
 
-/// `scorer = "none"` allows matching and makes a ranking call on the field a
+/// `scorer: none` allows matching and makes a ranking call on the field a
 /// type error, `T87`, wherever the ranking is written (the GQ 3 RFC
 /// section 4, Errors). No call takes an analyzer: analysis comes from the
 /// accepted schema alone, so an analyzer option is an unknown option (`T71`).
@@ -617,9 +616,9 @@ fn a_ranking_over_an_unranked_full_text_field_and_no_query_analyzer() {
         &parse_schema(
             r#"node Doc {
     slug: String @key
-    body: String @index(fulltext, analyzer = "english_v1", scorer = "none")
-    title: String @index(fulltext, scorer = "none")
-    text: String @index(fulltext, analyzer = "standard_v1")
+    body: String @index(fulltext, analyzer: english_v1, scorer: none)
+    title: String @index(fulltext, scorer: none)
+    text: String @index(fulltext, analyzer: standard_v1)
     embedding: Vector(3)?
 }"#,
         )
@@ -644,11 +643,11 @@ fn a_ranking_over_an_unranked_full_text_field_and_no_query_analyzer() {
         ] {
             let e = first(&src).unwrap_or_else(|| panic!("accepted:\n{src}"));
             assert_eq!(e.code.as_str(), "T87", "{e}\n{src}");
-            assert!(e.to_string().contains("scorer = \"none\""), "{e}");
+            assert!(e.to_string().contains("scorer: none"), "{e}");
         }
         // Matching on the same field is admitted.
         let src = format!(
-            "query q($s: String) {{ match {{ $d: Doc, match_terms($d.{field}, terms($s)) and match_terms($d.{field}, terms($s, mode: any)) }} return {{ $d.slug }} }}"
+            "query q($s: String) {{ match {{ $d: Doc, match_terms($d.{field}, terms($s, mode: all)) and match_terms($d.{field}, terms($s, mode: any)) }} return {{ $d.slug }} }}"
         );
         assert!(first(&src).is_none(), "{src}");
     }
@@ -657,9 +656,9 @@ fn a_ranking_over_an_unranked_full_text_field_and_no_query_analyzer() {
     );
     assert!(first(&ranked).is_none(), "{ranked}");
     for src in [
-        "query q($s: String) { match { $d: Doc, match_terms($d.text, terms($s, analyzer: \"english_v1\")) } return { $d.slug } }".to_string(),
+        "query q($s: String) { match { $d: Doc, match_terms($d.text, terms($s, mode: all, analyzer: \"english_v1\")) } return { $d.slug } }".to_string(),
         format!(
-            "query q($s: String) {{ match {{ {pop}, from bm25($pop, $d.text, terms($s, analyzer: \"english_v1\")) as $score }} return {{ $score }} }}"
+            "query q($s: String) {{ match {{ {pop}, from bm25($pop, $d.text, terms($s, mode: all, analyzer: \"english_v1\")) as $score }} return {{ $score }} }}"
         ),
     ] {
         let e = first(&src).unwrap_or_else(|| panic!("accepted:\n{src}"));
@@ -700,7 +699,7 @@ fn t65_with_the_from_fix() {
             "from nearest(",
         ),
         (
-            "query q($s: String) { match { $d: Doc } return { $d.title, bm25($d.body, $s) as s } }",
+            "query q($s: String) { match { $d: Doc } return { $d.title, bm25($d.body, $s) as $s } }",
             "from bm25(",
         ),
         (
@@ -879,7 +878,7 @@ fn a_called_read_is_typed_once_however_often_it_is_called() {
         .collect();
     let m = refused(
         &format!(
-            "query q() @budget(plan = 1000) {{ match {{ $p: Person, let $r = {{ match {{ $q0: Person, {} }} return {{ $q0 }} }} }} return {{ $p.handle }} }}",
+            "query q() @budget(plan: 1000) {{ match {{ $p: Person, let $r = {{ match {{ $q0: Person, {} }} return {{ $q0 }} }} }} return {{ $p.handle }} }}",
             optionals.join(", ")
         ),
         "T70",
@@ -1052,13 +1051,13 @@ fn an_unknown_annotation_is_refused_and_metadata_is_retained() {
         "query q() @description(\"d\") @example(\"e\") @rename_from(\"old\") { match { $p: Person } return { $p } }",
     );
     let m = refused(
-        "query q() @cache(ttl = 5) { match { $p: Person } return { $p } }",
+        "query q() @cache(ttl: 5) { match { $p: Person } return { $p } }",
         "T80",
     );
     assert!(m.contains("@description"), "{m}");
-    ok("query q() @budget(plan = 100) { match { $p: Person } return { $p } }");
+    ok("query q() @budget(plan: 100) { match { $p: Person } return { $p } }");
     let m = refused(
-        "query q() @budget(rows = 10) { match { $p: Person } return { $p } }",
+        "query q() @budget(rows: 10) { match { $p: Person } return { $p } }",
         "T80",
     );
     assert!(
@@ -1074,7 +1073,7 @@ fn an_unknown_annotation_is_refused_and_metadata_is_retained() {
 fn arithmetic_widens_and_propagates_null() {
     let ty = |e: &str| {
         let c = ok(&format!(
-            "query q($i: I32, $l: I64, $f: F32, $g: F64, $u: U32) {{ match {{ $p: Person }} return {{ {e} as v }} }}"
+            "query q($i: I32, $l: I64, $f: F32, $g: F64, $u: U32) {{ match {{ $p: Person }} return {{ {e} as $v }} }}"
         ));
         cols(&c)[0].1.clone()
     };
@@ -1114,20 +1113,20 @@ fn arithmetic_widens_and_propagates_null() {
     assert_eq!(ty("if($p.age > 3, $p.age, $g)"), "F64?");
     for e in ["$p.name + 1", "$p + 1", "-$p.name", "$p.age + true"] {
         refused(
-            &format!("query q() {{ match {{ $p: Person }} return {{ {e} as v }} }}"),
+            &format!("query q() {{ match {{ $p: Person }} return {{ {e} as $v }} }}"),
             "T72",
         );
     }
     refused(
-        "query q($u: U64, $i: I32) { match { $p: Person } return { $u + $i as v } }",
+        "query q($u: U64, $i: I32) { match { $p: Person } return { $u + $i as $v } }",
         "T72",
     );
     refused(
-        "query q($u: U64, $i: I32) { match { $p: Person } return { coalesce($u, $i) as v } }",
+        "query q($u: U64, $i: I32) { match { $p: Person } return { coalesce($u, $i) as $v } }",
         "T7",
     );
     refused(
-        "query q($u: U32) { match { $p: Person } return { -$u as v } }",
+        "query q($u: U32) { match { $p: Person } return { -$u as $v } }",
         "T72",
     );
     // The term carries `can_fail`, so the planner keeps it behind its guards.
@@ -1144,7 +1143,7 @@ fn arithmetic_widens_and_propagates_null() {
     assert!(find_filter(&read_of(&c).term).unwrap().can_fail());
 }
 
-/// The value a read's `return { … as v }` stores for `v`, through the
+/// The value a read's `return { … as $v }` stores for `v`, through the
 /// alias a computed item is projected under.
 fn returned(c: &CoreDecl) -> crate::ir::expr::IRExpr {
     use crate::ir::expr::IRExpr;
@@ -1177,7 +1176,7 @@ fn arithmetic_stores_widening_casts_and_typed_literals() {
     use crate::types::{ExprType, ScalarType};
     let value = |e: &str| {
         returned(&ok(&format!(
-            "query q($l: I64) {{ match {{ $p: Person }} return {{ {e} as v }} }}"
+            "query q($l: I64) {{ match {{ $p: Person }} return {{ {e} as $v }} }}"
         )))
     };
     let ty = |scalar, nullable| ExprType::Value {
@@ -1289,7 +1288,7 @@ fn every_numeric_operand_pair_types_to_a_term_the_planner_accepts() {
     let mut accepted = 0;
     let mut refused: std::collections::BTreeMap<String, usize> = Default::default();
     for e in &expressions {
-        let src = format!("query q({params}) {{ match {{ $p: Person }} return {{ {e} as v }} }}");
+        let src = format!("query q({params}) {{ match {{ $p: Person }} return {{ {e} as $v }} }}");
         for (_, result) in check(&src) {
             match result {
                 Ok(c) => {
@@ -1356,7 +1355,7 @@ fn the_ranking_functions_type_their_result_columns() {
     // `rrf` yields the target and `score` only: the population's other
     // columns are gone after fusion.
     let fused = "let $docs = { match { $p: Person, $d: Doc, $p authored $d } return { $p, $d } },
-                 from rrf(nearest($docs, $d.embedding, $v, k: 50), bm25($docs, $d.body, $s), k: 60, weights: [2.0, 1.0]) as $score";
+                 from rrf(nearest($docs, $d.embedding, $v, k: 50), bm25($docs, $d.body, $s), rank_constant: 60, weights: [2.0, 1.0]) as $score";
     let c = ok(&format!(
         "query q($s: String, $v: Vector(3)) {{ match {{ {fused} }} return {{ $d.title, $score }} }}"
     ));
@@ -1426,26 +1425,26 @@ fn rrf_refusals() {
 #[test]
 fn union_matches_by_name_and_widens_nullability() {
     let c = ok(
-        "query q() { match { from union({ match { $p: Person } return { $p.city as c } }, { match { $x: Company } return { $x.name as c } }) } return { $c } }",
+        "query q() { match { from union({ match { $p: Person } return { $p.city as $c } }, { match { $x: Company } return { $x.name as $c } }) } return { $c } }",
     );
     assert_eq!(cols(&c)[0], ("c".into(), "String?".into()));
     let m = refused(
-        "query q() { match { from union({ match { $p: Person } return { $p.age as c } }, { match { $x: Company } return { $x.name as c } }) } return { $c } }",
+        "query q() { match { from union({ match { $p: Person } return { $p.age as $c } }, { match { $x: Company } return { $x.name as $c } }) } return { $c } }",
         "T73",
     );
     assert!(m.contains("union arm 2's column `c` is String"), "{m}");
     refused(
-        "query q() { match { from union({ match { $p: Person } return { $p } }, { match { $x: Company } return { $x as p } }) } return { $p } }",
+        "query q() { match { from union({ match { $p: Person } return { $p } }, { match { $x: Company } return { $x as $p } }) } return { $p } }",
         "T73",
     );
     refused(
-        "query q() { match { from union({ match { $p: Person } return { $p, $p.age as a } }, { match { $x: Person } return { $x as p } }) } return { $p } }",
+        "query q() { match { from union({ match { $p: Person } return { $p, $p.age as $a } }, { match { $x: Person } return { $x as $p } }) } return { $p } }",
         "T73",
     );
     // Columns in another order match by name, in the first arm's order:
     // two Strings a positional match would swap, and two nodes.
     let c = ok(
-        "query q() { match { from union({ match { $p: Person } return { $p.name as n, $p.city as t } }, { match { $x: Company } return { $x.slug as t, $x.name as n } }) } return { $n, $t } }",
+        "query q() { match { from union({ match { $p: Person } return { $p.name as $n, $p.city as $t } }, { match { $x: Company } return { $x.slug as $t, $x.name as $n } }) } return { $n, $t } }",
     );
     assert_eq!(
         cols(&c),
@@ -1455,12 +1454,12 @@ fn union_matches_by_name_and_widens_nullability() {
         ]
     );
     ok(
-        "query q() { match { from union({ match { $a: Person, $b: Company, $a worksAt $b } return { $a, $b } }, { match { $c: Company, $d: Person, $d worksAt $c } return { $c as b, $d as a } }) } return { $a.name, $b.name } }",
+        "query q() { match { from union({ match { $a: Person, $b: Company, $a worksAt $b } return { $a, $b } }, { match { $c: Company, $d: Person, $d worksAt $c } return { $c as $b, $d as $a } }) } return { $a.name, $b.name } }",
     );
     // An arm missing a name or holding another is refused, the fix
     // aliasing it.
     let d = refused_with(
-        "query q() { match { from union({ match { $p: Person } return { $p.name as n, $p.handle as h } }, { match { $c: Company } return { $c.name as n, $c.slug as s } }) } return { $n } }",
+        "query q() { match { from union({ match { $p: Person } return { $p.name as $n, $p.handle as $h } }, { match { $c: Company } return { $c.name as $n, $c.slug as $s } }) } return { $n } }",
         "T73",
     );
     assert!(
@@ -1468,13 +1467,17 @@ fn union_matches_by_name_and_widens_nullability() {
             .contains("has no column `h` and a column `s` the first arm does not have"),
         "{d}"
     );
-    assert_eq!(d.fix.as_deref(), Some("return `s` as `h`: `… as h`"), "{d}");
+    assert_eq!(
+        d.fix.as_deref(),
+        Some("return `s` as `h`: `… as $h`"),
+        "{d}"
+    );
     // A flat union and a nested one are one term (the formatter flattens).
     let flat = ok(
-        "query q() { match { from union({ match { $p: Person } return { $p } }, { match { $q: Person } return { $q as p } }, { match { $r: Person } return { $r as p } }) } return { $p } }",
+        "query q() { match { from union({ match { $p: Person } return { $p } }, { match { $q: Person } return { $q as $p } }, { match { $r: Person } return { $r as $p } }) } return { $p } }",
     );
     let nested = ok(
-        "query q() { match { from union(union({ match { $p: Person } return { $p } }, { match { $q: Person } return { $q as p } }), { match { $r: Person } return { $r as p } }) } return { $p } }",
+        "query q() { match { from union(union({ match { $p: Person } return { $p } }, { match { $q: Person } return { $q as $p } }), { match { $r: Person } return { $r as $p } }) } return { $p } }",
     );
     assert_eq!(read_of(&flat).term, read_of(&nested).term);
 }
@@ -1509,7 +1512,7 @@ fn a_call_binds_its_arguments_and_never_substitutes() {
     // A read cannot draw from a write (A7), and a write calls no declared
     // read until stage W2.
     refused(
-        "query w($h: String) { insert Person { handle: $h, name: $h } }\nquery q() { match { from w(\"a\") } return { 1 as one } }",
+        "query w($h: String) { insert Person { handle: $h, name: $h } }\nquery q() { match { from w(\"a\") } return { 1 as $one } }",
         "T74",
     );
     let m = refused(
@@ -1614,12 +1617,12 @@ fn t83_names_both_declarations_and_renames_the_later() {
 #[test]
 fn a_column_drawn_from_must_be_variable_shaped() {
     let e = check(
-        "query q() { match { from { match { $p: Person } return { $p.name } } } return { 1 as one } }",
+        "query q() { match { from { match { $p: Person } return { $p.name } } } return { 1 as $one } }",
     );
     let e = e[0].1.as_ref().unwrap_err();
     assert_eq!(e.code.as_str(), "T74");
     assert!(
-        e.message.contains("`p.name`") && e.fix.as_deref().unwrap().contains("as p_name"),
+        e.message.contains("`p.name`") && e.fix.as_deref().unwrap().contains("as $p_name"),
         "{e:?}"
     );
 }
@@ -1876,23 +1879,23 @@ fn the_reference_interpreter_probes() {
     let dist = |ret: &str, budget: &str, filter: &str| {
         format!(
             "query dist($from: String) {budget} {{ match {{ from union(
-               {{ match {{ $p: Person, $q: Person, $p knows $q, $p.handle = $from }} return {{ $q, 1 as d }} }},
-               {{ match {{ from dist($from), $r: Person, $q knows $r{filter} }} return {{ $r as q, $d + 1 as d }} }}) }} return {{ {ret} }} }}"
+               {{ match {{ $p: Person, $q: Person, $p knows $q, $p.handle = $from }} return {{ $q, 1 as $d }} }},
+               {{ match {{ from dist($from), $r: Person, $q knows $r{filter} }} return {{ $r as $q, $d + 1 as $d }} }}) }} return {{ {ret} }} }}"
         )
     };
     let probes: Vec<(&str, String, &str)> = vec![
         ("inner_rebinding_in_not", "query x() { match { $p: Person, not exists { $p: Person, $p.handle = \"bob\" } } return { $p.name } }".into(), "T68"),
         ("future_name_in_block", "query x() { match { $p: Person, let $n = count { $x: Person, $p knows $x }, $x: Person, $x.handle = \"q\" and $n = 0 } return { $p.name } }".into(), "ok"),
-        ("from_collision", "query x() { match { $c: Company, from { match { $x: Company } return { $x as c } } } return { $c } }".into(), "T68"),
-        ("union_mismatch", "query x() { match { from union({ match { $p: Person } return { $p.age as c } }, { match { $x: Company } return { $x.name as c } }) } return { $c } }".into(), "T73"),
-        ("union_nullable", "query x() { match { from union({ match { $p: Person } return { $p.city as c } }, { match { $x: Company } return { $x.name as c } }) } return { $c } }".into(), "ok"),
-        ("not_over_recursion", "query bad($from: String) { match { from union({ match { $p: Person, $p.handle = $from } return { $p as m } }, { match { $q: Person, not exists { from bad($from), $m knows $q } } return { $q as m } }) } return distinct { $m } }".into(), "T70"),
-        ("exists_over_recursion", "query members($from: String) { match { from union({ match { $p: Person, $p.handle = $from } return { $p as m } }, { match { $q: Person, exists { from members($from), $m knows $q } } return { $q as m } }) } return distinct { $m } }".into(), "ok"),
+        ("from_collision", "query x() { match { $c: Company, from { match { $x: Company } return { $x as $c } } } return { $c } }".into(), "T68"),
+        ("union_mismatch", "query x() { match { from union({ match { $p: Person } return { $p.age as $c } }, { match { $x: Company } return { $x.name as $c } }) } return { $c } }".into(), "T73"),
+        ("union_nullable", "query x() { match { from union({ match { $p: Person } return { $p.city as $c } }, { match { $x: Company } return { $x.name as $c } }) } return { $c } }".into(), "ok"),
+        ("not_over_recursion", "query bad($from: String) { match { from union({ match { $p: Person, $p.handle = $from } return { $p as $m } }, { match { $q: Person, not exists { from bad($from), $m knows $q } } return { $q as $m } }) } return distinct { $m } }".into(), "T70"),
+        ("exists_over_recursion", "query members($from: String) { match { from union({ match { $p: Person, $p.handle = $from } return { $p as $m } }, { match { $q: Person, exists { from members($from), $m knows $q } } return { $q as $m } }) } return distinct { $m } }".into(), "ok"),
         ("computed_recursive_arg", "query down($n: I64) { match { from union({ match { $p: Person } return { $p } }, { match { from down($n - 1) } return { $p } }) } return distinct { $p } }".into(), "T70"),
-        ("invented_value_without_min", dist("$q, $d", "@budget(rounds = 50)", "").replace("return { $q, $d }", "return distinct { $q, $d }"), "T70"),
-        ("min_without_rounds", dist("$q, min($d) as d", "", ""), "T70"),
-        ("min_with_rounds", dist("$q, min($d) as d", "@budget(rounds = 50)", ""), "ok"),
-        ("filter_on_max_column", dist("$q, max($d) as d", "@budget(rounds = 50)", ", $d < 3"), "T70"),
+        ("invented_value_without_min", dist("$q, $d", "@budget(rounds: 50)", "").replace("return { $q, $d }", "return distinct { $q, $d }"), "T70"),
+        ("min_without_rounds", dist("$q, min($d) as $d", "", ""), "T70"),
+        ("min_with_rounds", dist("$q, min($d) as $d", "@budget(rounds: 50)", ""), "ok"),
+        ("filter_on_max_column", dist("$q, max($d) as $d", "@budget(rounds: 50)", ", $d < 3"), "T70"),
         ("age_times_two_into_age", "query w($h: String) { match { $p: Person, $p.handle = $h }  update $p set { age: $p.age * 2 } }".into(), "ok"),
         ("update_and_delete_one_write", "query w($h: String) { match { $p: Person, $p $k:worksAt $c, $p.handle = $h }  delete $k  update $p set { city: null } }".into(), "T76"),
     ];
@@ -1953,26 +1956,26 @@ fn weighted_type_checks_with_the_population_renamed_before_d_is_bound() {
     ok("query weighted($q: String, $v: Vector(3)) {
   match {
     let $docs = { match { $d: Doc } return { $d } },
-    let $docs2 = { match { from $docs } return { $d as d2 } },
-    from { match { from distance($docs, $d.embedding, $v) as $distance } return { $d, $distance as vec } },
-    from { match { from bm25($docs2, $d2.body, $q) as $score } return { $d2, $score as lex } },
+    let $docs2 = { match { from $docs } return { $d as $d2 } },
+    from { match { from distance($docs, $d.embedding, $v) as $distance } return { $d, $distance as $vec } },
+    from { match { from bm25($docs2, $d2.body, $q) as $score } return { $d2, $score as $lex } },
     $d = $d2,
   }
-  return { $d.title, 0.7 * (1.0 / (1.0 + $vec)) + 0.3 * $lex as s }
-  order { s desc }
+  return { $d.title, 0.7 * (1.0 / (1.0 + $vec)) + 0.3 * $lex as $s }
+  order { $s desc }
   limit 10
 }");
     // The section 8 form: each `from` names its own score with `as`.
     ok("query weighted($q: String, $v: Vector(3)) {
   match {
     let $docs = { match { $d: Doc } return { $d } },
-    let $docs2 = { match { from $docs } return { $d as d2 } },
+    let $docs2 = { match { from $docs } return { $d as $d2 } },
     from distance($docs, $d.embedding, $v) as $vec,
     from bm25($docs2, $d2.body, $q) as $lex,
     $d = $d2,
   }
-  return { $d.title, 0.7 * (1.0 / (1.0 + $vec)) + 0.3 * $lex as s }
-  order { s desc }
+  return { $d.title, 0.7 * (1.0 / (1.0 + $vec)) + 0.3 * $lex as $s }
+  order { $s desc }
   limit 10
 }");
 }
@@ -2005,9 +2008,9 @@ fn t74_names_the_return_item_behind_an_unshaped_column() {
     assert!(d.message.contains("`count($p)`"), "{d}");
     assert_eq!(
         d.fix.as_deref(),
-        Some("alias it on the inner `return`: `count($p) as count_p`")
+        Some("alias it on the inner `return`: `count($p) as $count_p`")
     );
-    let fixed = "query q() { match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as count_p } } } return { $c, $count_p } }";
+    let fixed = "query q() { match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as $count_p } } } return { $c, $count_p } }";
     ok(fixed);
 }
 
@@ -2029,7 +2032,7 @@ fn t8_prints_the_block_an_aggregate_filter_means() {
         "query q() { match { $p: Person, count($p) > 3 } return { $p.name } }",
         "T8",
     );
-    assert_eq!(d.fix.as_deref(), Some("return { count($p) as count_p }"));
+    assert_eq!(d.fix.as_deref(), Some("return { count($p) as $count_p }"));
 }
 
 /// Every aggregate of `c`'s groups, in the order the walk reaches them.
@@ -2055,7 +2058,7 @@ fn aggregates(c: &CoreDecl) -> Vec<Agg> {
 fn stddev_and_percentile_type_their_fraction() {
     use crate::query::value::AggFunc;
     let c = ok(
-        "query q($p: I32?) { match { $p2: Person } return { stddev($p2.age) as sd, percentile($p2.age, -0) as low, percentile($p2.age, $p) as at } }",
+        "query q($p: I32?) { match { $p2: Person } return { stddev($p2.age) as $sd, percentile($p2.age, -0) as $low, percentile($p2.age, $p) as $at } }",
     );
     assert_eq!(
         cols(&c),
@@ -2088,7 +2091,7 @@ fn stddev_and_percentile_type_their_fraction() {
     assert_eq!(low.1.spelling(), "F64");
     // A block value holds its fraction too, and is nullable.
     let c = ok(
-        "query q() { match { $c: Company } return { percentile($p.age, 0.25) { $p: Person, $p worksAt $c } as quartile } }",
+        "query q() { match { $c: Company } return { percentile($p.age, 0.25) { $p: Person, $p worksAt $c } as $quartile } }",
     );
     assert_eq!(cols(&c), vec![("quartile".into(), "F64?".into())]);
     assert!(
@@ -2281,7 +2284,7 @@ fn a_ranked_from_names_its_score() {
     // a ranking over a population with a `distance` column is admitted, as
     // an `rrf` arm and bound to a name, and the fix names the score afresh.
     let wide =
-        "let $wide = { match { $d: Doc } return { $d, $d.year as distance, $d.title as score } }";
+        "let $wide = { match { $d: Doc } return { $d, $d.year as $distance, $d.title as $score } }";
     ok(&format!(
         "query q($v: Vector(3)) {{ match {{ {wide}, let $near = nearest($wide, $d.embedding, $v, k: 3), from $near as $dd }} return {{ $d.title, $distance, $dd }} }}"
     ));
@@ -2332,26 +2335,26 @@ fn t65_suggests_an_applicable_edit() {
         ),
         (
             "query q($s: String) { match { $p: Person, $p authored $d } return { $d.title, bm25($d.body, $s) } order { bm25($d.body, $s) } limit 3 }",
-            "query q($s: String) { match { let $pop = { match { $p: Person, $d: Doc, $p authored $d } return { $p, $d } }, from bm25($pop, $d.body, $s) as $score } return { $d.title, $score as _score } order { $score desc } limit 3 }",
+            "query q($s: String) { match { let $pop = { match { $p: Person, $d: Doc, $p authored $d } return { $p, $d } }, from bm25($pop, $d.body, $s) as $score } return { $d.title, $score as $_score } order { $score desc } limit 3 }",
         ),
         (
             "query q($s: String, $v: Vector(3)) { match { $d: Doc } return { $d.title } order { rrf(nearest($d.embedding, $v), bm25($d.body, $s)) } limit 3 }",
-            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s), k: 60) as $score, $d: Doc } return { $d.title } order { $score desc } limit 3 }",
+            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score, $d: Doc } return { $d.title } order { $score desc } limit 3 }",
         ),
         // GQ 2's third positional argument is the fusion constant.
         (
             "query q($s: String, $v: Vector(3)) { match { $d: Doc } return { $d.title } order { rrf(nearest($d.embedding, $v), bm25($d.body, $s), 60) } limit 3 }",
-            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s), k: 60) as $score, $d: Doc } return { $d.title } order { $score desc } limit 3 }",
+            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score, $d: Doc } return { $d.title } order { $score desc } limit 3 }",
         ),
         (
             "query q($s: String, $v: Vector(3), $c: I64) { match { $d: Doc } return { $d.title } order { rrf(nearest($d.embedding, $v), bm25($d.body, $s), $c) } limit 3 }",
-            "query q($s: String, $v: Vector(3), $c: I64) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s), k: $c) as $score, $d: Doc } return { $d.title } order { $score desc } limit 3 }",
+            "query q($s: String, $v: Vector(3), $c: I64) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s), rank_constant: $c) as $score, $d: Doc } return { $d.title } order { $score desc } limit 3 }",
         ),
         // The ranked binding introduced by a triple alone has the type the
         // edge declares for that end.
         (
             "query q($s: String, $v: Vector(3)) { match { $p: Person, $p authored $d } return { $d.title } order { rrf(nearest($d.embedding, $v), bm25($d.body, $s)) } limit 3 }",
-            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s), k: 60) as $score, $p: Person, $p authored $d } return { $d.title } order { $score desc } limit 3 }",
+            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score, $p: Person, $p authored $d } return { $d.title } order { $score desc } limit 3 }",
         ),
     ] {
         let d = refused_with(written, "T65");
@@ -2378,9 +2381,9 @@ fn t65_suggests_an_applicable_edit() {
 #[test]
 fn a_grouped_order_key_after_a_refused_item_is_refused_with_its_code() {
     for src in [
-        "query q() { match { $p: Person } return { $zz, $p.name, count($zz) as a0 } order { $p.name desc } }",
-        "query q() { match { $p: Person } return { $zz, $p.name, count($p) as a0 } order { $p.name desc } }",
-        "query q() { match { $p: Person } return { $zz, $p.name, count($p) as a0 } order { a0 desc, $p.name } }",
+        "query q() { match { $p: Person } return { $zz, $p.name, count($zz) as $a0 } order { $p.name desc } }",
+        "query q() { match { $p: Person } return { $zz, $p.name, count($p) as $a0 } order { $p.name desc } }",
+        "query q() { match { $p: Person } return { $zz, $p.name, count($p) as $a0 } order { $a0 desc, $p.name } }",
     ] {
         let refusals = crate::query::check::check_source_all(&catalog(), src);
         assert_eq!(
@@ -2390,7 +2393,7 @@ fn a_grouped_order_key_after_a_refused_item_is_refused_with_its_code() {
         );
     }
     ok(
-        "query q() { match { $p: Person } return { $p.name, count($p) as a0 } order { $p.name desc } }",
+        "query q() { match { $p: Person } return { $p.name, count($p) as $a0 } order { $p.name desc } }",
     );
 }
 
@@ -2524,8 +2527,8 @@ edge Knows: Person -> Person
     .into_iter()
     .map(|(written, intended, message)| (read(written), read(intended), message))
     .collect();
-    // The same check in a block's, an `optional`'s and a write group's
-    // `where` and in a `let`.
+    // The same check in a test of a block, an `optional` and a write
+    // group, and in a `let`.
     for (written, intended) in [
         (
             "query q() { match { $p: Person, exists { $q: Person, $p knows $q, $q.status = \"retird\" } } return { $p.slug } }",
@@ -2902,7 +2905,7 @@ fn a_defaulted_parameter_is_followed_only_by_defaulted_ones() {
 #[test]
 fn a_null_literal_takes_the_type_its_context_fixes() {
     let c = ok(
-        "query q() { match { $p: Person, let $n = coalesce($p.age, 0), let $r = if($n > 0, 72 / $n, null) } return { $r, if($p.age > 3, null, \"x\") as band, coalesce(null, $p.city, null) as town } }",
+        "query q() { match { $p: Person, let $n = coalesce($p.age, 0), let $r = if($n > 0, 72 / $n, null) } return { $r, if($p.age > 3, null, \"x\") as $band, coalesce(null, $p.city, null) as $town } }",
     );
     assert_eq!(
         cols(&c),
@@ -2916,9 +2919,9 @@ fn a_null_literal_takes_the_type_its_context_fixes() {
         "query w() { match { $p: Person } update $p set { city: if($p.age > 3, null, null), age: coalesce(null, $p.age) } }",
     );
     for text in [
-        "query q() { match { $p: Person } return { null as n } }",
-        "query q() { match { $p: Person } return { if($p.age > 3, null, null) as n } }",
-        "query q() { match { $p: Person } return { $p.age + null as n } }",
+        "query q() { match { $p: Person } return { null as $n } }",
+        "query q() { match { $p: Person } return { if($p.age > 3, null, null) as $n } }",
+        "query q() { match { $p: Person } return { $p.age + null as $n } }",
         "query q() { match { $p: Person, let $x = null } return { $p } }",
     ] {
         let m = refused(text, "T7");
@@ -3055,7 +3058,7 @@ fn an_insert_targets_the_edge_type_sharing_a_node_types_name_by_its_endpoints_is
 /// the outer join into an inner one; its fix moves the triple inside the
 /// `optional`, with a binding for each name it introduces and every later
 /// triple reading one of those. A later `optional` from the name, a block
-/// over it, a `where` on its properties and a return of it stay legal.
+/// over it, a test on its properties and a return of it stay legal.
 #[test]
 fn t90_refuses_a_triple_outside_the_optional_that_introduced_its_end() {
     use crate::query::diagnostic::Applicability;
@@ -3065,7 +3068,7 @@ fn t90_refuses_a_triple_outside_the_optional_that_introduced_its_end() {
             "query q() { match { $p: Person, optional { $f: Person, $p knows $f }, $f worksAt $c } return { $p.name, $c.name } }",
             "query q() { match { $p: Person, optional { $f: Person, $p knows $f, $c: Company, $f worksAt $c } } return { $p.name, $c.name } }",
         ),
-        // The destination end too, a chain of triples, and a `where`.
+        // The destination end too, a chain of triples, and a test.
         (
             "query q() { match { $p: Person, optional { $c: Company, $p worksAt $c }, $f: Person, $f worksAt $c, $f knows $g, $p.age > 3 } return { $p.name, $g.name } }",
             "query q() { match { $p: Person, optional { $c: Company, $p worksAt $c }, $f: Person, $f worksAt $c, $f knows $g, $p.age > 3 } return { $p.name, $g.name } }",
@@ -3109,10 +3112,10 @@ fn t90_refuses_a_triple_outside_the_optional_that_introduced_its_end() {
     // Each legal reading of the nullable name, an inline read correlating on
     // it included: it is evaluated once per outer row, as a block is.
     for legal in [
-        "query q() { match { $p: Person, optional { $f: Person, $p knows $f }, from { match { $g: Person, $f knows $g } return { count($g) as n } } } return { $p.name, $n } }",
+        "query q() { match { $p: Person, optional { $f: Person, $p knows $f }, from { match { $g: Person, $f knows $g } return { count($g) as $n } } } return { $p.name, $n } }",
         "query q() { match { $p: Person, optional { $f: Person, $p knows $f }, optional { $c: Company, $f worksAt $c } } return { $p.name, $c.name } }",
         "query q() { match { $p: Person, optional { $f: Person, $p knows $f }, exists { $c: Company, $f worksAt $c } } return { $p.name } }",
-        "query q() { match { $p: Person, optional { $f: Person, $p knows $f }, not exists { $c: Company, $f worksAt $c } and $f.age > 3 } return { $p.name, count { $g: Person, $f knows $g } as n } }",
+        "query q() { match { $p: Person, optional { $f: Person, $p knows $f }, not exists { $c: Company, $f worksAt $c } and $f.age > 3 } return { $p.name, count { $g: Person, $f knows $g } as $n } }",
         "query q() { match { $p: Person, optional { $f: Person, $p knows $f } } return { $p.name, $f.name } }",
     ] {
         ok(legal);
@@ -3149,19 +3152,19 @@ node Task { slug: String @key  phase: enum(draft, closed) }",
     };
     assert_eq!(
         column(
-            "query q() { match { from union({ match { $t: Ticket } return { $t.state as s } }, { match { $u: Ticket } return { $u.slug as s } }) } return { $s } }"
+            "query q() { match { from union({ match { $t: Ticket } return { $t.state as $s } }, { match { $u: Ticket } return { $u.slug as $s } }) } return { $s } }"
         ),
         string(false)
     );
     assert_eq!(
         column(
-            "query q() { match { from union({ match { $t: Ticket } return { $t.state as s } }, { match { $k: Task } return { $k.phase as s } }) } return { $s } }"
+            "query q() { match { from union({ match { $t: Ticket } return { $t.state as $s } }, { match { $k: Task } return { $k.phase as $s } }) } return { $s } }"
         ),
         members(&["closed", "draft", "open"])
     );
     assert_eq!(
         column(
-            "query q() { match { $t: Ticket } return { case when $t.note is null then $t.state else $t.note end as s } }"
+            "query q() { match { $t: Ticket } return { case when $t.note is null then $t.state else $t.note end as $s } }"
         ),
         string(true)
     );
@@ -3264,11 +3267,11 @@ fn integer_literals_take_the_integer_range_and_lists_meet_in_one_type() {
     const MIXED: &str = "list literal mixes a negative member with one above 9223372036854775807; no integer type holds both";
     for (src, message) in [
         (
-            "query q() { match { $p: Person } return { 18446744073709551616 as v } }",
+            "query q() { match { $p: Person } return { 18446744073709551616 as $v } }",
             OUTSIDE,
         ),
         (
-            "query q() { match { $p: Person } return { -9223372036854775809 as v } }",
+            "query q() { match { $p: Person } return { -9223372036854775809 as $v } }",
             OUTSIDE,
         ),
         (
@@ -3292,7 +3295,7 @@ fn integer_literals_take_the_integer_range_and_lists_meet_in_one_type() {
         ("[18446744073709551615, 0.5]", "[F64]"),
         ("[-1, 0.5]", "[F64]"),
     ] {
-        let src = format!("query q() {{ match {{ $p: Person }} return {{ {literal} as v }} }}");
+        let src = format!("query q() {{ match {{ $p: Person }} return {{ {literal} as $v }} }}");
         assert_eq!(
             cols(&ok(&src)),
             [("v".to_string(), ty.to_string())],

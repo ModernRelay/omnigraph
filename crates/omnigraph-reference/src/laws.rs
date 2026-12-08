@@ -793,7 +793,7 @@ fn union_sample(c: &mut Choices, schema: &GenSchema) -> (String, Result<Vec<Col>
             if i == 0 {
                 sources.push((name.to_string(), (text.clone(), ty.clone())));
             }
-            items.push(format!("{text} as {name}"));
+            items.push(format!("{text} as ${name}"));
             types.push((name.to_string(), ty));
         }
         arms.push((
@@ -958,7 +958,8 @@ fn rec_graph(c: &mut Choices) -> String {
 
 /// The base and step reads of a recursion over [`REC_SCHEMA`]: the base
 /// returns the start nodes as `q`, the step one traversal from `$q` to
-/// `$r`, returned as `q`.
+/// `$r`, returned as `next` (a return alias names no variable in scope,
+/// `T68`), which [`fixpoint_laws`] reads as the recursion's column `q`.
 fn rec_reads(c: &mut Choices) -> (String, String) {
     let filter = |c: &mut Choices, var: &str| match c.below(4) {
         0 => String::new(),
@@ -979,10 +980,28 @@ fn rec_reads(c: &mut Choices) -> (String, String) {
         "$q e1{2,3} $r",
     ]);
     let step = format!(
-        "query step() {{ match {{ $q: A, $r: A, {traversal}{} }} return {{ $r as q }} }}\n",
+        "query step() {{ match {{ $q: A, $r: A, {traversal}{} }} return {{ $r as $next }} }}\n",
         filter(c, "$r")
     );
     (base, step)
+}
+
+/// The output column `from` of `term`'s top projection renamed `to`:
+/// whether there was one.
+pub(crate) fn renamed_output(term: &mut Term, from: &str, to: &str) -> bool {
+    match term {
+        Term::Project { items, .. } => match items.iter_mut().find(|(n, _)| n == from) {
+            Some((name, _)) => {
+                *name = to.to_string();
+                true
+            }
+            None => false,
+        },
+        Term::Order { input, .. } | Term::Cut { input, .. } => {
+            renamed_output(Arc::make_mut(input), from, to)
+        }
+        _ => false,
+    }
 }
 
 /// Replace every scan of `var` in `term` with the recursive relation `name`.
@@ -1040,6 +1059,9 @@ fn fixpoint_laws(export: &str, base_src: &str, step_src: &str) -> Result<(), Str
     let base = checked(&catalog, base_src)?;
     let mut step = checked(&catalog, step_src)?.term;
     scan_to_rec_ref(&mut step, "q", "reachable");
+    if !renamed_output(&mut step, "next", "q") {
+        return Err("the step returns no column `next`".into());
+    }
     if rec_refs(&step) != 1 {
         return Err(format!(
             "the step reads the recursion {} times",

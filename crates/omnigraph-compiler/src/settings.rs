@@ -144,7 +144,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         env: "OMNIGRAPH_PLAN_BUDGET_LIMIT",
         limits: &[],
-        doc: "the largest plan budget a declaration may declare with `@budget(plan = n)`, the work units its compile and plan may charge; a declaration declaring more is refused (`T89`) before it is compiled, never clamped",
+        doc: "the largest plan budget a declaration may declare with `@budget(plan: n)`, the work units its compile and plan may charge; a declaration declaring more is refused (`T89`) before it is compiled, never clamped",
     },
     SettingSpec {
         name: "write_max_bytes",
@@ -674,7 +674,7 @@ impl SessionSettings {
     }
 
     /// The largest plan budget a declaration may declare,
-    /// `@budget(plan = n)`; one declaring more is refused before it is
+    /// `@budget(plan: n)`; one declaring more is refused before it is
     /// compiled.
     pub fn plan_budget_limit(&self) -> u64 {
         self.plan_budget_limit

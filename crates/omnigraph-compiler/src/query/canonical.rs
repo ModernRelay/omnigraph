@@ -15,14 +15,18 @@
 //!   default dropped;
 //! - `L211`: `bm25` over `terms(q, mode: any)` is `bm25` over the String `q`;
 //! - `L212`: `case … end` is nested `if`, a missing `else` meaning `null`;
-//! - `L213`: `a || b` is `concat(a, b)`;
-//! - `L214`: `<>` is `!=`;
-//! - `L215`: a single-quoted string is the double-quoted one;
-//! - `L216`: a keyword or registry name in another letter case is the
-//!   lowercase one.
+//! - `L217`: an `is null` key followed by the key it tests is that key with
+//!   its nulls placed, `$x is null desc, $x` to `$x nulls first` and
+//!   `$x is null, $x desc` to `$x desc nulls last`, the sugar canonical as
+//!   `exists` is over `count { } > 0`;
+//! - `L218`: the hop range `{1,1}` dropped, since `knows{1,1}` is the single
+//!   hop `knows`.
 //!
-//! The parser records `L212` to `L216` as it lowers them
-//! ([`crate::query::syntax::Respelling`]); the others are read from the tree.
+//! `L213` to `L216` (`||`, `<>`, a single-quoted string, another letter
+//! case) were canonical forms until 2026-12-04; they are refusals now
+//! (`Q014`), so the list holds constructs only. The parser records `L212`
+//! and `L218` as it lowers them ([`crate::query::syntax::Respelling`]); the
+//! others are read from the tree.
 //! Every form carries its fix as one byte-range edit of the source, which
 //! `omnigraph lint --fix` applies.
 //!
@@ -169,7 +173,7 @@ fn read_body(body: &ReadBody, out: &mut Vec<CanonicalForm>) {
                 out,
                 "L209",
                 at,
-                format!("{} as {alias}", print::expr(&p.expr)),
+                format!("{} as ${alias}", print::expr(&p.expr)),
                 print::expr(&p.expr),
                 true,
                 body.spans.projections.get(i).and_then(range),
@@ -178,6 +182,53 @@ fn read_body(body: &ReadBody, out: &mut Vec<CanonicalForm>) {
     }
     for (i, o) in body.order.iter().enumerate() {
         let at = body.spans.order.get(i).map(|s| s.position);
+        // `L217`: an `is null` key then the key it tests.
+        if let (
+            Expr::IsNull {
+                expr: tested,
+                negated: false,
+            },
+            None,
+            Some(next),
+        ) = (&o.expr, o.nulls_first, body.order.get(i + 1))
+            && next.expr == **tested
+            && next.nulls_first.is_none()
+        {
+            let placement = if o.descending == Some(true) {
+                "first"
+            } else {
+                "last"
+            };
+            let direction = if next.descending == Some(true) {
+                " desc"
+            } else {
+                ""
+            };
+            let written = |k: &crate::query::syntax::Ordering| {
+                let dir = match k.descending {
+                    Some(true) => " desc",
+                    Some(false) => " asc",
+                    None => "",
+                };
+                format!("{}{dir}", print::order_key(&k.expr))
+            };
+            let edit = match (body.spans.order.get(i), body.spans.order.get(i + 1)) {
+                (Some(a), Some(b)) => range(a).zip(range(b)).map(|((s, _), (_, e))| (s, e)),
+                _ => None,
+            };
+            push(
+                out,
+                "L217",
+                at,
+                format!("{}, {}", written(o), written(next)),
+                format!(
+                    "{}{direction} nulls {placement}",
+                    print::order_key(&next.expr)
+                ),
+                true,
+                edit,
+            );
+        }
         expr(&o.expr, at, out);
         if o.descending == Some(false) {
             let nulls = match o.nulls_first {
@@ -189,8 +240,8 @@ fn read_body(body: &ReadBody, out: &mut Vec<CanonicalForm>) {
                 out,
                 "L208",
                 at,
-                format!("{} asc{nulls}", print::expr(&o.expr)),
-                format!("{}{nulls}", print::expr(&o.expr)),
+                format!("{} asc{nulls}", print::order_key(&o.expr)),
+                format!("{}{nulls}", print::order_key(&o.expr)),
                 true,
                 body.spans.order.get(i).and_then(range),
             );
@@ -421,7 +472,6 @@ fn canonical_options(c: &Call) -> Call {
 fn is_default(default: OptionDefault, value: &Expr, positional: usize) -> bool {
     match (default, value) {
         (OptionDefault::Integer(d), Expr::Literal(Literal::Integer(v))) => d == *v,
-        (OptionDefault::Word(d), Expr::Ident(v)) => d == v,
         (OptionDefault::OnePerArgument, Expr::Literal(Literal::List(items))) => {
             items.len() == positional
                 && items.iter().all(|i| match i {

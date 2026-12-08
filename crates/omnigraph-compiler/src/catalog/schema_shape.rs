@@ -608,7 +608,7 @@ mod tests {
     fn shape_hash_ignores_source_order_comments_and_rename_hints() {
         let left = parse_schema("node Person {\n name: String @key\n age: I32?\n}\n").unwrap();
         let right = parse_schema(
-            "// noise\nnode Person @rename_from(\"OldPerson\") {\n age: I32?\n name: String @key @rename_from(\"old_name\")\n}\n",
+            "// noise\nnode Person @rename_from(OldPerson) {\n age: I32?\n name: String @key @rename_from(old_name)\n}\n",
         )
         .unwrap();
         let left = compile_schema_shape(&left).unwrap();
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn shape_compilation_revalidates_rename_hint_structure() {
-        let mut schema = parse_schema("node Person @rename_from(\"OldPerson\") {}").unwrap();
+        let mut schema = parse_schema("node Person @rename_from(OldPerson) {}").unwrap();
         let SchemaDecl::Node(node) = &mut schema.declarations[0] else {
             unreachable!()
         };

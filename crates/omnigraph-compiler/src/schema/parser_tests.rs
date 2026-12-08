@@ -858,7 +858,7 @@ fn test_parse_embed_annotation_with_model_kwarg() {
     let input = r#"
 node Doc {
 title: String
-embedding: Vector(3) @embed("title", model="openai/text-embedding-3-large")
+embedding: Vector(3) @embed(title, model:"openai/text-embedding-3-large")
 }
 "#;
     let schema = parse_schema(input).unwrap();
@@ -881,7 +881,7 @@ fn test_parse_embed_annotation_without_model_has_empty_kwargs() {
     let input = r#"
 node Doc {
 title: String
-embedding: Vector(3) @embed("title")
+embedding: Vector(3) @embed(title)
 }
 "#;
     let schema = parse_schema(input).unwrap();
@@ -903,7 +903,7 @@ fn test_parse_embed_annotation_rejects_unknown_kwarg() {
     let input = r#"
 node Doc {
 title: String
-embedding: Vector(3) @embed("title", provider="openai")
+embedding: Vector(3) @embed(title, provider:"openai")
 }
 "#;
     let err = parse_schema(input).unwrap_err();
@@ -930,11 +930,11 @@ fn test_parse_edge_no_body() {
 #[test]
 fn test_parse_type_rename_annotation() {
     let input = r#"
-node Account @rename_from("User") {
-full_name: String @rename_from("name")
+node Account @rename_from(User) {
+full_name: String @rename_from(name)
 }
 
-edge ConnectedTo: Account -> Account @rename_from("Knows")
+edge ConnectedTo: Account -> Account @rename_from(Knows)
 "#;
     let schema = parse_schema(input).unwrap();
     match &schema.declarations[0] {
@@ -967,17 +967,17 @@ fn test_reject_malformed_rename_annotations_on_types_and_properties() {
     for input in [
         "node Account @rename_from {}",
         "node Account @rename_from(\"\") {}",
-        "node Account @rename_from(\"User\", \"Member\") {}",
-        "node Account @rename_from(\"User\", typo=\"ignored\") {}",
-        "node Account @rename_from(\"User\") @rename_from(\"Member\") {}",
+        "node Account @rename_from(User, Member) {}",
+        "node Account @rename_from(User, typo:\"ignored\") {}",
+        "node Account @rename_from(User) @rename_from(Member) {}",
         "node Account { name: String @rename_from }",
         "node Account { name: String @rename_from(\"\") }",
-        "node Account { name: String @rename_from(\"old\", typo=\"ignored\") }",
-        "node Account { name: String @rename_from(\"old\") @rename_from(\"legacy\") }",
+        "node Account { name: String @rename_from(old, typo:\"ignored\") }",
+        "node Account { name: String @rename_from(old) @rename_from(legacy) }",
         "node Account {} edge Connected: Account -> Account @rename_from",
         "node Account {} edge Connected: Account -> Account @rename_from(\"\")",
-        "node Account {} edge Connected: Account -> Account @rename_from(\"Old\", typo=\"ignored\")",
-        "node Account {} edge Connected: Account -> Account @rename_from(\"Old\") @rename_from(\"Legacy\")",
+        "node Account {} edge Connected: Account -> Account @rename_from(Old, typo:\"ignored\")",
+        "node Account {} edge Connected: Account -> Account @rename_from(Old) @rename_from(Legacy)",
     ] {
         let error = parse_schema(input).unwrap_err();
         assert!(
@@ -1349,7 +1349,7 @@ embedding: Vector(3)
     }
 }
 
-/// `Vector(n, distance = "l2" | "cosine" | "dot")` declares the distance
+/// `Vector(n, distance: l2 | "cosine" | "dot")` declares the distance
 /// `distance` and `nearest` read; an omitted or written `l2` is recorded
 /// absent, so it means what `Vector(n)` means.
 #[test]
@@ -1357,16 +1357,16 @@ fn vector_type_declares_its_distance() {
     use crate::schema::vector::VectorDistance;
     let input = r#"
 interface Embedded {
-    embedding: Vector(4, distance = "cosine")?
+    embedding: Vector(4, distance: cosine)?
 }
 node Doc implements Embedded {
     slug: String @key
     plain: Vector(4)
-    l2: Vector(4, distance = "l2")
-    dot: Vector(4, distance = "dot") @index
+    l2: Vector(4, distance: l2)
+    dot: Vector(4, distance: dot) @index
 }
 edge Similar: Doc -> Doc {
-    signal: Vector(2, distance = "cosine")
+    signal: Vector(2, distance: cosine)
 }
 "#;
     let schema = parse_schema(input).unwrap();
@@ -1402,25 +1402,25 @@ edge Similar: Doc -> Doc {
 
     for (source, needle) in [
         (
-            r#"node Doc { e: Vector(3, distance = "euclidean") }"#,
-            r#"unknown distance "euclidean"; the distances are "l2", "cosine", "dot""#,
+            r#"node Doc { e: Vector(3, distance: euclidean) }"#,
+            "unknown distance `euclidean`; the distances are l2, cosine, dot",
         ),
         (
-            r#"node Doc { e: Vector(3, metric = "cosine") }"#,
-            "unknown option 'metric ='; it admits distance",
+            r#"node Doc { e: Vector(3, metric: "cosine") }"#,
+            "unknown option 'metric'; it admits distance",
         ),
         (
-            r#"node Doc { e: Vector(3, distance = "dot", distance = "dot") }"#,
+            r#"node Doc { e: Vector(3, distance: dot, distance: dot) }"#,
             "repeats the option 'distance'",
         ),
         (
-            r#"node Doc { e: Vector(3, distance = 2) }"#,
-            "distance takes a quoted name",
+            r#"node Doc { e: Vector(3, distance: 2) }"#,
+            "unknown distance `2`",
         ),
         (
-            r#"interface I { e: Vector(3, distance = "cosine") }
+            r#"interface I { e: Vector(3, distance: cosine) }
 node Doc implements I { e: Vector(3) }"#,
-            r#"interface I declares it as Vector(3) with distance "cosine""#,
+            "interface I declares it as Vector(3) with distance cosine",
         ),
     ] {
         let error = parse_schema(source).unwrap_err().to_string();
@@ -1826,10 +1826,10 @@ fn full_text_index_declares_its_analyzer_and_scorer() {
         r#"
 node Doc {
     slug: String @key
-    title: String @index(fulltext, analyzer = "english_v1")
-    body: String @index(fulltext, analyzer = "standard_v1", scorer = "bm25_v1")
-    note: String @index(fulltext, analyzer = "standard_folded_v1", scorer = "none")
-    tag: String @index(fulltext, scorer = "none")
+    title: String @index(fulltext, analyzer: english_v1)
+    body: String @index(fulltext, analyzer: standard_v1, scorer: bm25_v1)
+    note: String @index(fulltext, analyzer: standard_folded_v1, scorer: none)
+    tag: String @index(fulltext, scorer: none)
     plain: String @index(fulltext)
     legacy: String @index
 }
@@ -1895,23 +1895,23 @@ node Doc {
 fn full_text_index_refuses_unknown_options_profiles_scorers_and_types() {
     for (schema, needle) in [
         (
-            r#"node Doc { body: String @index(fulltext, analyzer = "english") }"#,
+            r#"node Doc { body: String @index(fulltext, analyzer: english) }"#,
             r#"unknown analyzer "english"; the profiles are "standard_v1", "standard_folded_v1", "english_v1""#,
         ),
         (
-            r#"node Doc { body: String @index(fulltext, analyzer = "english_v2") }"#,
+            r#"node Doc { body: String @index(fulltext, analyzer: english_v2) }"#,
             "unknown analyzer \"english_v2\"",
         ),
         (
-            r#"node Doc { body: String @index(fulltext, scorer = "bm25") }"#,
+            r#"node Doc { body: String @index(fulltext, scorer: bm25) }"#,
             r#"unknown scorer "bm25"; the scorers are "bm25_v1", "none""#,
         ),
         (
-            r#"node Doc { body: String @index(fulltext, tokenizer = "simple") }"#,
+            r#"node Doc { body: String @index(fulltext, tokenizer: "simple") }"#,
             "unknown option 'tokenizer ='; it admits analyzer and scorer",
         ),
         (
-            r#"node Doc { body: String @index(fulltext, analyzer = "english_v1", analyzer = "standard_v1") }"#,
+            r#"node Doc { body: String @index(fulltext, analyzer: english_v1, analyzer: standard_v1) }"#,
             "repeats the option 'analyzer'",
         ),
         (
@@ -1931,11 +1931,11 @@ fn full_text_index_refuses_unknown_options_profiles_scorers_and_types() {
             "declares @index multiple times",
         ),
         (
-            "node A { k: String @key }\nedge E: A -> A { note: String @index(fulltext, analyzer = \"english_v1\") }",
+            "node A { k: String @key }\nedge E: A -> A { note: String @index(fulltext, analyzer: english_v1) }",
             "full-text analysis is declared on node properties",
         ),
         (
-            "interface Named { name: String @index(fulltext, analyzer = \"english_v1\") }\nnode A implements Named { k: String @key }",
+            "interface Named { name: String @index(fulltext, analyzer: english_v1) }\nnode A implements Named { k: String @key }",
             "declare the full-text index on the implementing node's property",
         ),
     ] {
@@ -1978,7 +1978,7 @@ fn an_edge_named_with_a_reserved_word_is_refused_at_admission_and_opens_when_acc
         let refused = parse_schema(&source).unwrap_err().to_string();
         assert!(
             refused.contains(&format!("edge `{word}` is named with a reserved word"))
-                && refused.contains(&format!("@rename_from(\"{word}\")")),
+                && refused.contains(&format!("@rename_from({word})")),
             "{word}: {refused}"
         );
         parse_persisted_schema_contract(&source).unwrap_or_else(|e| panic!("{word}: {e}"));
@@ -1990,4 +1990,54 @@ fn an_edge_named_with_a_reserved_word_is_refused_at_admission_and_opens_when_acc
     ] {
         parse_schema(admitted).unwrap_or_else(|e| panic!("{admitted}: {e}"));
     }
+}
+
+/// A schema writes a named argument `name: value` and an enumerated value or
+/// a name bare (the GQ 3 RFC, its 2026-12-05 entry). A schema being admitted
+/// with `name = value`, a quoted enumerated value or a quoted name is
+/// refused, naming the spelling it is written with now; an accepted schema
+/// written the old way still opens, to the same declarations.
+#[test]
+fn an_old_argument_spelling_is_refused_at_admission_and_opens_when_accepted() {
+    for (old, written, canonical) in [
+        (
+            r#"node D { k: String @key  t: String @index(fulltext, analyzer = "english_v1") }"#,
+            r#"analyzer = "english_v1""#,
+            r#"node D { k: String @key  t: String @index(fulltext, analyzer: english_v1) }"#,
+        ),
+        (
+            r#"node D { k: String @key  t: String @index(fulltext, scorer: "none") }"#,
+            r#"scorer: "none""#,
+            r#"node D { k: String @key  t: String @index(fulltext, scorer: none) }"#,
+        ),
+        (
+            r#"node D { k: String @key  v: Vector(2, distance = "cosine") }"#,
+            r#"distance = "cosine""#,
+            r#"node D { k: String @key  v: Vector(2, distance: cosine) }"#,
+        ),
+        (
+            r#"node D { k: String @key  t: String  v: Vector(2) @embed("t", model = "m") }"#,
+            r#""t""#,
+            r#"node D { k: String @key  t: String  v: Vector(2) @embed(t, model: "m") }"#,
+        ),
+        (
+            r#"node D @rename_from("Old") { k: String @key }"#,
+            r#""Old""#,
+            r#"node D @rename_from(Old) { k: String @key }"#,
+        ),
+    ] {
+        let refused = parse_schema(old).unwrap_err().to_string();
+        assert!(
+            refused.contains(&format!("`{written}` is written `"))
+                && refused.contains("still opens"),
+            "{old}: {refused}"
+        );
+        let opened = parse_persisted_schema_contract(old).unwrap_or_else(|e| panic!("{old}: {e}"));
+        let now = parse_schema(canonical).unwrap_or_else(|e| panic!("{canonical}: {e}"));
+        assert_eq!(opened, now, "{old}");
+    }
+    // A model name is a String value, quoted; every other value of a
+    // named argument keeps its literal.
+    parse_schema(r#"node D { k: String @key  t: String  v: Vector(2) @embed(t, model: "openai/text-embedding-3-small") }"#)
+        .unwrap();
 }

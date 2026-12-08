@@ -211,7 +211,7 @@ fn independent_type_refusals_in_a_block_are_all_reported() {
 /// type refusals of its declaration that it does not depend on.
 #[test]
 fn the_lowering_refusal_and_the_product_rule_stand_beside_other_type_refusals() {
-    let src = r#"query q($h: String) { match { $p: Person, $p knows $q, $p.hndle = $h } return { $p.name, collect($q) as qs } }"#;
+    let src = r#"query q($h: String) { match { $p: Person, $p knows $q, $p.hndle = $h } return { $p.name, collect($q) as $qs } }"#;
     assert_eq!(
         codes_at(src),
         [("T6", "$p.hndle = $h"), ("T86", "collect($q)")]
@@ -253,10 +253,10 @@ fn an_unknown_name_lists_the_nearest_names_of_its_kind_with_their_types() {
         m,
         "variable `$q` is not bound; nearest: $h (String), $p (node Person)"
     );
-    let m = message("query q() { match { $p: Person } return { $p.name as n } order { nn } }");
+    let m = message("query q() { match { $p: Person } return { $p.name as $n } order { $nn } }");
     assert_eq!(
         m,
-        "`nn` in `order` names no return alias; nearest: n (String)"
+        "`$nn` in `order` names no return alias and no variable in scope; nearest: $n (String), $p (node Person)"
     );
     // The grammar refuses an unknown parameter type, with the same listing.
     let m = message("query q($n: Str) { match { $p: Person } return { $p } }");
@@ -361,7 +361,7 @@ fn non_ascii_mutations_never_panic_and_position_at_characters() {
     use proptest::test_runner::{Config, TestRunner};
 
     const SOURCES: &[&str] = &[
-        r#"query q($h: String) { match { $p: Person, $p knows $f, optional { $f worksAt $c }, $p.handle = $h and $f.age > 3 } return { $p.name, $f.name as friend, count($c) as n } order { n desc } limit 5 }"#,
+        r#"query q($h: String) { match { $p: Person, $p knows $f, optional { $f worksAt $c }, $p.handle = $h and $f.age > 3 } return { $p.name, $f.name as $friend, count($c) as $n } order { $n desc } limit 5 }"#,
         r#"query q() { match { $d: Doc, let $t = $d.title, not exists { $d cites $e }, $d.title = "Zoë" } // café
  return { $t } }"#,
         r#"query w($h: String) { insert Person { handle: $h, name: "Ünïcode" } match { $p: Person, $p.handle = "x" } update $p set { city: "Köln" } }"#,

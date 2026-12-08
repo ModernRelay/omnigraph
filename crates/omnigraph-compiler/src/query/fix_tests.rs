@@ -258,8 +258,8 @@ fn gq_2_shapes_converge_to_a_fixed_point() {
         // A block of tests alone is a test of the row it is written on:
         // the comma is the one edit, which no rule moves back.
         (
-            "query q() {\n  match {\n    $d: Doc\n    count { $d.n > 2 } != 0\n  }\n  return { max($d.n) as a0 }\n}\n",
-            "query q() {\n  match { $d: Doc, count { $d.n > 2 } != 0 }\n  return { max($d.n) as a0 }\n}\n",
+            "query q() {\n  match {\n    $d: Doc\n    count { $d.n > 2 } != 0\n  }\n  return { max($d.n) as $a0 }\n}\n",
+            "query q() {\n  match { $d: Doc, count { $d.n > 2 } != 0 }\n  return { max($d.n) as $a0 }\n}\n",
         ),
         // The `insert` after `update … where` runs once, not once per
         // updated row.

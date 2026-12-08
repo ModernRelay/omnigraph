@@ -139,7 +139,7 @@ pub fn check_query_decl(
     check_syntax_decl(catalog, &decl.syntax).map_err(CompilerError::query)
 }
 
-/// The plan budget `decl` declares with `@budget(plan = n)` and the
+/// The plan budget `decl` declares with `@budget(plan: n)` and the
 /// annotation declaring it; `None` when it declares none, or declares one
 /// the type checker refuses as malformed.
 fn declared_plan_budget(decl: &Decl) -> Option<(u64, &Annotation)> {
@@ -158,12 +158,12 @@ fn declared_plan_budget(decl: &Decl) -> Option<(u64, &Annotation)> {
     })
 }
 
-/// The plan budget a query declaration declares, `@budget(plan = n)`.
+/// The plan budget a query declaration declares, `@budget(plan: n)`.
 pub fn declared_plan(decl: &crate::query::file::QueryDecl) -> Option<u64> {
     declared_plan_budget(decl.syntax.decl()).map(|(n, _)| n)
 }
 
-/// Refuse (`T89`) a declaration whose `@budget(plan = n)` is above
+/// Refuse (`T89`) a declaration whose `@budget(plan: n)` is above
 /// `ceiling`, the session's `plan_budget_limit`, before it is typed: a
 /// client never sets the server's resource bounds (invariant 11), so the
 /// budget is refused rather than clamped, and the refused declaration costs
@@ -178,12 +178,12 @@ pub fn admit_plan_budget(
             let mut d = QueryDiagnostic::typecheck(
                 T89,
                 format!(
-                    "`{}` declares `@budget(plan = {declared})`, above this session's ceiling `plan_budget_limit` = {ceiling}; a declared budget is refused, never clamped",
+                    "`{}` declares `@budget(plan: {declared})`, above this session's ceiling `plan_budget_limit` = {ceiling}; a declared budget is refused, never clamped",
                     decl.name
                 ),
             )
             .with_fix(format!(
-                "declare `@budget(plan = {ceiling})` or less, or have the operator raise `plan_budget_limit` (`OMNIGRAPH_PLAN_BUDGET_LIMIT`)"
+                "declare `@budget(plan: {ceiling})` or less, or have the operator raise `plan_budget_limit` (`OMNIGRAPH_PLAN_BUDGET_LIMIT`)"
             ));
             if a.at.end > a.at.start {
                 d.position = Some(a.at.position);
@@ -857,7 +857,7 @@ fn ranking_as_scalar(name: &str) -> QueryDiagnostic {
             "from nearest(<population>, $x.field, $q, k: <limit>) as $distance  and  order { $distance }"
         }
         "bm25" => "from bm25(<population>, $x.field, $q) as $score  and  order { $score desc }",
-        "rrf" => "from rrf(<arm>, <arm>, k: 60) as $score  and  order { $score desc }",
+        "rrf" => "from rrf(<arm>, <arm>, rank_constant: 60) as $score  and  order { $score desc }",
         _ => "from distance(<population>, $x.field, $q) as $distance  and  order { $distance }",
     };
     QueryDiagnostic::typecheck(
@@ -1041,7 +1041,7 @@ fn ranking_edits(
             let mut arms = Vec::new();
             let mut ranked: Option<String> = None;
             // GQ 2 wrote the fusion constant as a third positional
-            // argument, `rrf(a, b, 60)`; it is the `k` option.
+            // argument, `rrf(a, b, 60)`; it is the `rank_constant` option.
             let mut positional_k = None;
             for (i, a) in call.args.iter().enumerate() {
                 let arm = match a {
@@ -1098,18 +1098,28 @@ fn ranking_edits(
                         .flat_map(|(_, binds)| binds)
                         .find_map(|(n, t)| (n == ranked).then_some(t))
                 })?;
-            let named_k = call.options.iter().find(|(o, _)| o == "k");
+            let named_k = call
+                .options
+                .iter()
+                .find(|(o, _)| o == "k" || o == "rank_constant");
             if positional_k.is_some() && named_k.is_some() {
                 return None;
             }
             let k = named_k
                 .map(|(_, v)| print::expr(v))
                 .or(positional_k)
-                .unwrap_or_else(|| "60".into());
+                .unwrap_or_else(|| RRF_DEFAULT_K.to_string());
+            // The constant is written where it is not the default (lint's
+            // canonical form drops the default, `L210`).
+            let constant = if k == RRF_DEFAULT_K.to_string() {
+                String::new()
+            } else {
+                format!(", rank_constant: {k}")
+            };
             let score = fresh("score");
             (
                 format!(
-                    " let {all} = {{ match {{ ${ranked}: {type_name} }} return {{ ${ranked} }} }}, from rrf({}, k: {k}) as {score}, ",
+                    " let {all} = {{ match {{ ${ranked}: {type_name} }} return {{ ${ranked} }} }}, from rrf({}{constant}) as {score}, ",
                     arms.join(", ")
                 ),
                 String::new(),
@@ -1147,8 +1157,8 @@ fn ranking_edits(
     for (p, span) in body.projections.iter().zip(&spans.items) {
         if p.expr == this {
             let alias = match (p.alias.is_none(), call.name.as_str()) {
-                (true, "nearest" | "distance") => " as _distance",
-                (true, _) => " as _score",
+                (true, "nearest" | "distance") => " as $_distance",
+                (true, _) => " as $_score",
                 _ => "",
             };
             edits.push(TextEdit {
@@ -1249,10 +1259,11 @@ const AGGREGATES: &[&str] = &[
 ];
 
 /// Whether `name` (in lower case) names a registry row: a relation, scalar
-/// or aggregate row, which the parser reads in any letter case.
+/// or aggregate row.
 pub(crate) fn is_registry_name(name: &str) -> bool {
     RELATION_ROWS.contains(&name) || SCALAR_ROWS.contains(&name) || AGGREGATES.contains(&name)
 }
+
 /// The default an omitted option of a registry row takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OptionDefault {
@@ -1260,8 +1271,6 @@ pub(crate) enum OptionDefault {
     /// no written value does.
     None,
     Integer(i128),
-    /// An enumerated word, written bare.
-    Word(&'static str),
     /// A list of one `1` per positional argument (`rrf`'s `weights`).
     OnePerArgument,
 }
@@ -1278,14 +1287,17 @@ pub(crate) const REGISTRY_OPTIONS: &[(&str, &[(&str, OptionDefault)])] = &[
     (
         "rrf",
         &[
-            ("k", OptionDefault::Integer(RRF_DEFAULT_K as i128)),
+            (
+                "rank_constant",
+                OptionDefault::Integer(RRF_DEFAULT_K as i128),
+            ),
             ("weights", OptionDefault::OnePerArgument),
         ],
     ),
     (
         "terms",
         &[
-            ("mode", OptionDefault::Word("all")),
+            ("mode", OptionDefault::None),
             ("max_edits", OptionDefault::Integer(0)),
         ],
     ),
@@ -1512,6 +1524,10 @@ struct Scope {
     /// it passes the key-pin check of the product rule, so `T81` does not
     /// follow from it.
     loose_pins: HashSet<String>,
+    /// The columns a `from` drew into this scope: a return alias may name
+    /// one, re-emitting the relation's column under its own name, as a
+    /// `union` arm and a recursion's step do.
+    drawn: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -1561,6 +1577,7 @@ impl Scope {
             opaque: false,
             refused: false,
             loose_pins: HashSet::new(),
+            drawn: HashSet::new(),
         }
     }
 
@@ -1712,6 +1729,38 @@ impl Scope {
     }
 }
 
+/// The order keys with each `is null` key followed by the key it tests
+/// read as that key with its nulls placed (the GQ 3 RFC, section 6):
+/// `$x is null desc, $x` is `$x nulls first` and `$x is null, $x desc` is
+/// `$x desc nulls last`, so the sugar and its desugaring are one typed term.
+fn null_keys_folded(order: Vec<(SExpr, bool, Option<bool>)>) -> Vec<(SExpr, bool, Option<bool>)> {
+    let mut out: Vec<(SExpr, bool, Option<bool>)> = Vec::with_capacity(order.len());
+    for key in order {
+        if let Some((
+            SExpr {
+                kind:
+                    SKind::IsNull {
+                        expr,
+                        negated: false,
+                    },
+                ..
+            },
+            null_desc,
+            None,
+        )) = out.last()
+            && key.2.is_none()
+            && **expr == key.0
+        {
+            let nulls_first = *null_desc;
+            out.pop();
+            out.push((key.0, key.1, Some(nulls_first)));
+            continue;
+        }
+        out.push(key);
+    }
+    out
+}
+
 /// An identifier for a return item as written: its words joined by `_`
 /// (`count($p)` is `count_p`, `$p.name` is `p_name`).
 fn alias_for(written: &str) -> String {
@@ -1861,7 +1910,7 @@ struct Budget {
 }
 
 /// The annotations of a declaration (section 5): the metadata allow-list is
-/// retained unread, `@budget(plan = n, rounds = n)` is typed, and every other
+/// retained unread, `@budget(plan: n, rounds: n)` is typed, and every other
 /// name is refused; a name a later stage types is refused as not supported
 /// yet, never naming the stage.
 fn annotations(decl: &Decl) -> R<Budget> {
@@ -1917,7 +1966,7 @@ fn annotation(a: &Annotation, budget: &mut Budget) -> R<()> {
                 return Err(err(
                     T80,
                     format!(
-                        "`@{other}` is not an annotation the language reads; the metadata annotations are @{}, and `@budget(plan = n, rounds = n)` is typed",
+                        "`@{other}` is not an annotation the language reads; the metadata annotations are @{}, and `@budget(plan: n, rounds: n)` is typed",
                         METADATA_ANNOTATIONS.join(", @")
                     ),
                 ));
@@ -1926,14 +1975,14 @@ fn annotation(a: &Annotation, budget: &mut Budget) -> R<()> {
         let Some(args) = a.args.as_deref().filter(|args| !args.is_empty()) else {
             return Err(err(
                 T80,
-                "`@budget` takes `plan = n` and `rounds = n`, each a positive integer",
+                "`@budget` takes `plan: n` and `rounds: n`, each a positive integer",
             ));
         };
         for arg in args {
             let AnnotationArg::Named(key, value) = arg else {
                 return Err(err(
                     T80,
-                    "`@budget` takes `plan = n` and `rounds = n`, each a positive integer",
+                    "`@budget` takes `plan: n` and `rounds: n`, each a positive integer",
                 ));
             };
             match key.as_str() {
@@ -2438,6 +2487,28 @@ impl Ctx<'_> {
                 self.set_at(span);
             }
             let name = item_name(&p.expr, p.alias.as_deref());
+            // A return alias is read as `$n` in `order`, so it names one
+            // thing: never a variable in scope other than its own item. A
+            // column a `from` drew is the relation's, and an item may emit
+            // the column under that name again (a `union` arm, a
+            // recursion's step); `order` then reads the alias.
+            if let Some(alias) = &p.alias
+                && sc.in_scope(alias)
+                && !sc.drawn.contains(alias)
+                && p.expr != Expr::Variable(alias.clone())
+            {
+                let refused = Err(err_fix(
+                    T68,
+                    format!(
+                        "the return alias `${alias}` names `${alias}`, which is already in scope; `${alias}` in `order` would name two things"
+                    ),
+                    format!("another alias: `as ${alias}_2`"),
+                ));
+                self.guard::<()>(top, refused)?;
+                sc.refused = true;
+                refused_columns.push(name);
+                continue;
+            }
             if seen.contains(&name) {
                 let refused = Err(err(
                     T25,
@@ -2595,7 +2666,7 @@ impl Ctx<'_> {
             if !order.is_empty() {
                 term = Term::Order {
                     input: term.boxed(),
-                    keys: order
+                    keys: null_keys_folded(order)
                         .into_iter()
                         .map(|(k, descending, nulls_first)| IROrdering {
                             expr: k.to_ir(),
@@ -2639,6 +2710,27 @@ impl Ctx<'_> {
                             ),
                         )),
                     },
+                    // A whole key `$v` naming nothing: the return aliases are
+                    // the nearest names too, since `$n` reads one.
+                    Expr::Variable(v)
+                        if sc.col(v).is_none()
+                            && !sc.params.contains_key(v)
+                            && !sc.rels.contains_key(v)
+                            && !sc.is_error(v) =>
+                    {
+                        let mut names: Vec<(String, String)> = ext
+                            .iter()
+                            .map(|(n, e)| (format!("${}", &n[1..]), e.ty.display()))
+                            .collect();
+                        names.extend(sc.names_in_scope(&self.made_up));
+                        Err(err(
+                            T42,
+                            format!(
+                                "`${v}` in `order` names no return alias and no variable in scope{}",
+                                nearest::listing(&format!("${v}"), names)
+                            ),
+                        ))
+                    }
                     e => self.order_key(&mut sc, e),
                 };
                 let Some(k) = self.guard(top, key)? else {
@@ -2657,7 +2749,7 @@ impl Ctx<'_> {
             if !order.is_empty() {
                 term = Term::Order {
                     input: term.boxed(),
-                    keys: order
+                    keys: null_keys_folded(order)
                         .into_iter()
                         .map(|(k, descending, nulls_first)| IROrdering {
                             expr: k.to_ir(),
@@ -2792,7 +2884,7 @@ impl Ctx<'_> {
             {
                 return Err(err(
                     T43,
-                    "a comparison in return needs an alias; write `… as <name>`",
+                    "a comparison in return needs an alias; write `… as $name`",
                 ));
             }
             items.push(Some((self.item(name), e)));
@@ -3341,6 +3433,28 @@ impl Ctx<'_> {
         }
     }
 
+    /// A triple's edge written in another letter case than its triple
+    /// spelling (`T4`, whose fix is that spelling): the edit that writes it
+    /// over the name, where the parse recorded the name's place.
+    fn spelled_edge(&self, error: CompilerError, written: &Traversal) -> E {
+        let mut e = E::from(error);
+        if let E::D(d) = &mut e
+            && d.code == T4
+            && let (Some(fix), EdgeSelector::Named(_)) = (d.fix.clone(), &written.selector)
+            && let Some(&(start, end)) = self.element_span.as_ref().and_then(|s| s.ranges.get(2))
+        {
+            *d = d.clone().with_suggestion(Suggestion {
+                applicability: Applicability::MachineApplicable,
+                edits: vec![TextEdit {
+                    start,
+                    end,
+                    replacement: fix,
+                }],
+            });
+        }
+        e
+    }
+
     fn binding(&mut self, sc: &mut Scope, var: &str, type_name: &str) -> R<()> {
         let ty = self.binding_type(type_name)?;
         if let Some(existing) = sc.local(var) {
@@ -3521,7 +3635,8 @@ impl Ctx<'_> {
                 "wildcard traversal requires explicitly declared source and destination node bindings",
             ));
         }
-        let resolved = resolve_traversal(self.catalog, &t, &bindings, &sc.declared)?;
+        let resolved = resolve_traversal(self.catalog, &t, &bindings, &sc.declared)
+            .map_err(|e| self.spelled_edge(e, written))?;
         let mut resolved = resolved;
         if let Some(d) =
             reversed_triple(self.catalog, written, &resolved, self.element_span.as_ref())
@@ -3797,7 +3912,7 @@ impl Ctx<'_> {
                         c.name
                     ),
                     format!(
-                        "alias it on the inner `return`: `{written} as {}`",
+                        "alias it on the inner `return`: `{written} as ${}`",
                         alias_for(written)
                     ),
                 ));
@@ -3809,7 +3924,7 @@ impl Ctx<'_> {
                         "`from` draws the column `{0}` into a scope that already holds `${0}`",
                         c.name
                     ),
-                    format!("alias it on the inner `return`: `${0} as {0}2`", c.name),
+                    format!("alias it on the inner `return`: `${0} as ${0}2`", c.name),
                 ));
             }
         }
@@ -3817,6 +3932,7 @@ impl Ctx<'_> {
             sc.col(f);
         }
         let cols = r.ty.cols.clone();
+        sc.drawn.extend(cols.iter().map(|c| c.name.clone()));
         sc.push_binder(Step::Leaf(r.term), &cols);
         Ok(())
     }
@@ -4260,7 +4376,7 @@ impl Ctx<'_> {
                     missing
                         .iter()
                         .zip(&extra)
-                        .map(|(want, have)| format!("return `{have}` as `{want}`: `… as {want}`"))
+                        .map(|(want, have)| format!("return `{have}` as `{want}`: `… as ${want}`"))
                         .collect::<Vec<_>>()
                         .join("; ")
                 } else {
@@ -4532,10 +4648,10 @@ impl Ctx<'_> {
                 return Err(err_fix(
                     T87,
                     format!(
-                        "`bm25` ranks `{type_name}.{property}`, whose full-text index declares `scorer = \"none\"`: the field matches but does not rank"
+                        "`bm25` ranks `{type_name}.{property}`, whose full-text index declares `scorer: none`: the field matches but does not rank"
                     ),
                     format!(
-                        "match without a score, `match_terms(${}.{property}, terms(…))` as a test, or declare `scorer = \"bm25_v1\"` on the index",
+                        "match without a score, `match_terms(${}.{property}, terms(…, mode: all))` as a test, or declare `scorer: bm25_v1` on the index",
                         column
                     ),
                 ));
@@ -4737,12 +4853,12 @@ impl Ctx<'_> {
         }
         let text = self.expr(sc, t, At::Value)?;
         lexical_text(&text)?;
-        let mut mode_all = true;
+        let mut mode_all = None;
         let mut max_edits = int_lit(0);
         for (o, v) in &c.options {
             match (o.as_str(), v) {
-                ("mode", Expr::Ident(m)) if m == "all" => mode_all = true,
-                ("mode", Expr::Ident(m)) if m == "any" => mode_all = false,
+                ("mode", Expr::Ident(m)) if m == "all" => mode_all = Some(true),
+                ("mode", Expr::Ident(m)) if m == "any" => mode_all = Some(false),
                 ("max_edits", Expr::Literal(Literal::Integer(n))) if (0..=2).contains(n) => {
                     max_edits = int_lit(*n)
                 }
@@ -4765,6 +4881,15 @@ impl Ctx<'_> {
                 }
             }
         }
+        // `mode` has no default: a `terms` value states its membership, so
+        // wrapping a String in `terms` never narrows it silently.
+        let Some(mode_all) = mode_all else {
+            return Err(err_fix(
+                T71,
+                "`terms` needs `mode:`: `all` keeps a document holding every analyzed term, `any` one holding any of them; there is no default",
+                "terms(<text>, mode: all) or terms(<text>, mode: any)",
+            ));
+        };
         Ok(Terms {
             text,
             mode_all,
@@ -4824,14 +4949,16 @@ impl Ctx<'_> {
         }
         let mut k = Count::Literal(RRF_DEFAULT_K);
         let mut weights = vec![1.0; n];
-        for (o, v) in &c.options {
+        for (i, (o, v)) in c.options.iter().enumerate() {
             match (o.as_str(), v) {
-                ("k", Expr::Literal(Literal::Integer(x))) if *x >= 1 && *x <= RRF_MAX_K as i128 => {
+                ("rank_constant", Expr::Literal(Literal::Integer(x)))
+                    if *x >= 1 && *x <= RRF_MAX_K as i128 =>
+                {
                     k = Count::Literal(*x as u64)
                 }
                 // An integer parameter: the engine refuses a value outside
                 // the range as it runs.
-                ("k", Expr::Variable(p))
+                ("rank_constant", Expr::Variable(p))
                     if sc
                         .params
                         .get(p)
@@ -4839,11 +4966,31 @@ impl Ctx<'_> {
                 {
                     k = Count::Param(p.clone())
                 }
-                ("k", _) => {
+                ("rank_constant", _) => {
                     return Err(err(
                         T71,
-                        "`rrf`'s `k:` is an integer literal in 1..=1000000 or an integer parameter",
+                        "`rrf`'s `rank_constant:` is an integer literal in 1..=1000000 or an integer parameter",
                     ));
+                }
+                // `k` names `nearest`'s window; `rrf`'s constant is
+                // `rank_constant` (one name, one meaning).
+                ("k", _) => {
+                    let mut d = QueryDiagnostic::typecheck(
+                        T71,
+                        "`rrf` has no option `k`: its fusion constant is `rank_constant:`, and `k:` is a `nearest` arm's window",
+                    )
+                    .with_fix("rank_constant");
+                    if let Some(&(start, end)) = c.at.ranges.get(i) {
+                        d = d.with_suggestion(Suggestion {
+                            applicability: Applicability::MachineApplicable,
+                            edits: vec![TextEdit {
+                                start,
+                                end,
+                                replacement: "rank_constant".into(),
+                            }],
+                        });
+                    }
+                    return Err(E::D(d));
                 }
                 ("weights", Expr::Literal(Literal::List(ws))) => {
                     if ws.len() != n {
@@ -4870,7 +5017,7 @@ impl Ctx<'_> {
                     return Err(err(
                         T71,
                         format!(
-                            "`rrf` has no option `{other}`; it admits k (integer), weights (a list of numbers)"
+                            "`rrf` has no option `{other}`; it admits rank_constant (integer), weights (a list of numbers)"
                         ),
                     ));
                 }
@@ -6875,7 +7022,7 @@ impl Ctx<'_> {
                 "terms" => {
                     return Err(err(
                         T19,
-                        "`terms(…)` is a lexical query; it is read by `match_terms` and `bm25` only",
+                        "`terms(…, mode: all)` is a lexical query; it is read by `match_terms` and `bm25` only",
                     ));
                 }
                 "now" => {
@@ -7924,7 +8071,7 @@ fn monotone(name: &str, body: &Term, rounds: Option<u64>) -> R<Vec<String>> {
                             a.func
                         ),
                     )
-                    .with_fix(format!("declare `@budget(rounds = n)` on `{name}`")),
+                    .with_fix(format!("declare `@budget(rounds: n)` on `{name}`")),
                 ));
             }
         }
@@ -9105,7 +9252,7 @@ fn lexical_text(text: &SExpr) -> R<()> {
         (_, other) => Err(err(
             T20,
             format!(
-                "a lexical query is a String or `terms(…)`, got {}",
+                "a lexical query is a String or `terms(…, mode: all)`, got {}",
                 other.display()
             ),
         )),
@@ -9189,7 +9336,7 @@ fn aggregate_filter_fix(catalog: &Catalog, pattern: &Pattern, in_write: bool) ->
         return Some(err_fix(
             T8,
             format!("`{written}` is an aggregate over the read's own rows; it belongs in `return`"),
-            format!("return {{ {written} as {} }}", alias_for(&written)),
+            format!("return {{ {written} as ${} }}", alias_for(&written)),
         ));
     }
     // The block binds every name its triples introduce (`T84`).
@@ -9453,7 +9600,7 @@ fn reversed_triple(
     if let Some(span) = span {
         d.position = Some(span.position);
         d.end = Some(span.end_position);
-        if let [(ss, se), (ds, de)] = span.ranges.as_slice() {
+        if let [(ss, se), (ds, de), ..] = span.ranges.as_slice() {
             d = d.with_suggestion(Suggestion {
                 applicability: Applicability::MachineApplicable,
                 edits: vec![

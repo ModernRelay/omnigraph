@@ -96,13 +96,15 @@ pub struct Decl {
 }
 
 /// A non-canonical spelling the parser admits and lowers to its canonical
-/// form's typed IR (the GQ 3 RFC, sections 3 and 6): `case` for nested
-/// `if`, `||` for `concat`, `<>` for `!=`, a single-quoted string, and a
-/// keyword or registry name in another letter case. Lint names each one with
-/// `fix` replacing `start..end` as its byte-range fix.
+/// form's typed IR (the GQ 3 RFC, section 6): `case` for nested `if` and a
+/// hop range `{1,1}` for the single hop. Lint names each one with `fix`
+/// replacing `start..end` as its byte-range fix. The parser records `||`,
+/// `<>`, a single-quoted string and another letter case here too, only to
+/// refuse them (`Q014`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Respelling {
-    /// The lint code (`L212` to `L216`).
+    /// The lint code (`L212`, `L218`; `L213` to `L216` for a spelling
+    /// refused).
     pub code: &'static str,
     pub start: usize,
     pub end: usize,

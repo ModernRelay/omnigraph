@@ -334,7 +334,7 @@ pub enum Term {
     Fix {
         name: String,
         body: Arc<Term>,
-        /// `@budget(rounds = n)`.
+        /// `@budget(rounds: n)`.
         rounds: Option<u64>,
         /// The column `min` or `max` orders, if any (the lattice columns).
         lattice: Vec<String>,
@@ -697,7 +697,7 @@ pub struct CoreRead {
     pub defaults: Vec<(String, Literal)>,
     pub term: Term,
     pub result: RelTy,
-    /// `@budget(plan = n)`, or the compiler's constant.
+    /// `@budget(plan: n)`, or the compiler's constant.
     pub plan_budget: usize,
     /// The plan budget and the work typing charged to it, which shaping and
     /// planning go on charging ([`crate::budget`]).

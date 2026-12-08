@@ -1204,14 +1204,14 @@ pub(crate) fn render_prop_type(prop_type: &omnigraph_compiler::PropType) -> Stri
     }
 }
 
-/// `analyzer = "english_v1", scorer = "none"`: the profile and scorer the
-/// index resolves to, an omitted analyzer or scorer named by its default.
+/// `analyzer: english_v1, scorer: none`: the profile and scorer the index
+/// resolves to, an omitted analyzer or scorer named by its default.
 fn render_full_text_analysis(
     analysis: Option<&omnigraph_compiler::schema::analysis::FullTextAnalysis>,
 ) -> String {
     let resolved = omnigraph_compiler::schema::analysis::FullTextAnalysis::resolved(analysis);
     format!(
-        "analyzer = \"{}\", scorer = \"{}\"",
+        "analyzer: {}, scorer: {}",
         resolved.profile(),
         resolved.scorer
     )
@@ -1222,25 +1222,7 @@ pub(crate) fn render_annotations(
 ) -> String {
     annotations
         .iter()
-        .map(|annotation| {
-            let mut args: Vec<String> = Vec::new();
-            // Values are parsed via `decode_string_literal` (quotes stripped), so
-            // re-quote them as string literals on render — otherwise a value with
-            // non-ident chars (e.g. `model=openai/text-embedding-3-large`) fails to
-            // round-trip back through the schema parser (`annotation_kwarg` wants a
-            // quoted `literal`, not a bare token).
-            if let Some(value) = &annotation.value {
-                args.push(format!("\"{}\"", value));
-            }
-            for (key, val) in &annotation.kwargs {
-                args.push(format!("{}=\"{}\"", key, val));
-            }
-            if args.is_empty() {
-                format!("@{}", annotation.name)
-            } else {
-                format!("@{}({})", annotation.name, args.join(", "))
-            }
-        })
+        .map(omnigraph_compiler::schema::parser::annotation_text)
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -2256,7 +2238,7 @@ mod tests {
         let rendered = render_annotations(std::slice::from_ref(&embed));
         assert_eq!(
             rendered,
-            r#"@embed("title", model="openai/text-embedding-3-large")"#
+            r#"@embed(title, model: "openai/text-embedding-3-large")"#
         );
 
         // The bug: an unquoted `model=openai/text-embedding-3-large` is not a

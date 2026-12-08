@@ -134,7 +134,7 @@ pub enum PropTy {
     Enum,
     /// `[String]`.
     ListStr,
-    /// `Vector(3, distance = …)`.
+    /// `Vector(3, distance: …)`.
     Vector(&'static str),
     /// A `String @index(fulltext)` field.
     FullText,
@@ -334,9 +334,9 @@ fn prop_decl(p: &Prop, enum_ty: &str) -> String {
         PropTy::Scalar(s) => format!("{}{q}", s.spelling()),
         PropTy::Enum => format!("enum({enum_ty}){q}"),
         PropTy::ListStr => format!("[String]{q}"),
-        PropTy::Vector(d) => format!("Vector(3, distance = \"{d}\"){q}"),
+        PropTy::Vector(d) => format!("Vector(3, distance: {d}){q}"),
         PropTy::FullText => {
-            return format!("String{q} @index(fulltext, analyzer = \"english_v1\")");
+            return format!("String{q} @index(fulltext, analyzer: english_v1)");
         }
         PropTy::Blob => format!("Blob{q}"),
     };
@@ -876,7 +876,7 @@ impl ReadGen<'_, '_, '_> {
                     let a = self.c.pick(&aliases).clone();
                     let dir = *self.c.pick(&["", " asc", " desc"]);
                     let nulls = *self.c.pick(&["", "", " nulls first", " nulls last"]);
-                    format!("{a}{dir}{nulls}")
+                    format!("${a}{dir}{nulls}")
                 })
                 .collect();
             let _ = write!(text, "\n  order {{ {} }}", keys.join(", "));
@@ -1087,7 +1087,7 @@ impl ReadGen<'_, '_, '_> {
                     let s = self.var("s");
                     elements.push(format!(
                         "from {{ match {{ {t} }} return {{ sum({arg}) as {} }} }}",
-                        &s[1..]
+                        s
                     ));
                     scope.push(Var {
                         name: s,
@@ -1142,7 +1142,7 @@ impl ReadGen<'_, '_, '_> {
         });
     }
 
-    /// `from { match { $x: T } return { $x.p as g, count($x) as n } }`.
+    /// `from { match { $x: T } return { $x.p as $g, count($x) as $n } }`.
     fn grouped_from(&mut self, scope: &mut Vec<Var>, elements: &mut Vec<String>) {
         let t = self.c.below(self.schema.nodes.len());
         let x = self.var("g");
@@ -1160,14 +1160,14 @@ impl ReadGen<'_, '_, '_> {
         let gname = self.var("k");
         let kname = self.var("m");
         let key_sc = if props.is_empty() || self.c.flag(30) {
-            items.push(format!("{x}.k as {}", &gname[1..]));
+            items.push(format!("{x}.k as {gname}"));
             Sc::Str
         } else {
             let p = self.c.pick(&props).clone();
-            items.push(format!("{x}.{} as {}", p.name, &gname[1..]));
+            items.push(format!("{x}.{} as {gname}", p.name));
             p.scalar().unwrap()
         };
-        items.push(format!("count({x}) as {}", &kname[1..]));
+        items.push(format!("count({x}) as {kname}"));
         let w = if self.c.flag(40) {
             self.pure = true;
             let w = self.expr(Class::Bool, &inner, 1);
@@ -1224,11 +1224,11 @@ impl ReadGen<'_, '_, '_> {
             2 => bm25,
             3 => {
                 let k2 = 1 + self.c.below(60);
-                format!("rrf({nearest}, {bm25}, k: {k2})")
+                format!("rrf({nearest}, {bm25}, rank_constant: {k2})")
             }
             _ => {
                 let (a, b) = (1 + self.c.below(3), 1 + self.c.below(3));
-                format!("rrf({nearest}, {bm25}, k: 60, weights: [{a}.0, {b}.0])")
+                format!("rrf({nearest}, {bm25}, rank_constant: 60, weights: [{a}.0, {b}.0])")
             }
         };
         elements.push(format!("from {call} as {s}"));
@@ -1293,7 +1293,7 @@ impl ReadGen<'_, '_, '_> {
             1 => format!("distance({pop}, {d}.v, {qv})"),
             2 => format!("bm25({pop}, {d}.t, {text})"),
             _ => format!(
-                "rrf(nearest({pop}, {d}.v, {qv}, k: {k}), bm25({pop}, {d}.t, {text}), k: {})",
+                "rrf(nearest({pop}, {d}.v, {qv}, k: {k}), bm25({pop}, {d}.t, {text}), rank_constant: {})",
                 1 + self.c.below(60)
             ),
         };
@@ -1591,12 +1591,11 @@ impl ReadGen<'_, '_, '_> {
         } else {
             String::new()
         };
-        let un = &u[1..];
         // Each arm may return a value beside its node, and the correlated
         // first arm may keep its own cut.
         let value = self.c.flag(30).then(|| self.var("v"));
         let (v1, v2) = match &value {
-            Some(v) => (format!(", 1 as {}", &v[1..]), format!(", 2 as {}", &v[1..])),
+            Some(v) => (format!(", 1 as {v}"), format!(", 2 as {v}")),
             None => (String::new(), String::new()),
         };
         let cut = if self.c.flag(20) {
@@ -1605,7 +1604,7 @@ impl ReadGen<'_, '_, '_> {
             String::new()
         };
         elements.push(format!(
-            "from union({{ match {{ {t1}{w1} }} return {{ {x1} as {un}{v1} }}{cut} }}, {{ match {{ {x2}: {}{w2} }} return {{ {x2} as {un}{v2} }} }})",
+            "from union({{ match {{ {t1}{w1} }} return {{ {x1} as {u}{v1} }}{cut} }}, {{ match {{ {x2}: {}{w2} }} return {{ {x2} as {u}{v2} }} }})",
             self.schema.nodes[ty].name
         ));
         scope.push(Var {
@@ -1646,9 +1645,8 @@ impl ReadGen<'_, '_, '_> {
                 format!("{a1}: {from_ty}, {b1}: {to_ty}, {a1} {k1}:{name} {b1}")
             }
         };
-        let un = &u[1..];
         elements.push(format!(
-            "from union({{ match {{ {first} }} return {{ {k1} as {un} }} }}, {{ match {{ {a2}: {from_ty}, {b2}: {to_ty}, {a2} {k2}:{name} {b2} }} return {{ {k2} as {un} }} }})"
+            "from union({{ match {{ {first} }} return {{ {k1} as {u} }} }}, {{ match {{ {a2}: {from_ty}, {b2}: {to_ty}, {a2} {k2}:{name} {b2} }} return {{ {k2} as {u} }} }})"
         ));
         scope.push(Var {
             name: u,
@@ -1676,12 +1674,12 @@ impl ReadGen<'_, '_, '_> {
             _ => None,
         };
         let extra = match &count {
-            Some((n, c)) => format!(", count({n}) as {}", &c[1..]),
+            Some((n, c)) => format!(", count({n}) as {c}"),
             None => String::new(),
         };
         elements.push(format!(
             "from {{ match {{ {t} }} return {{ {o} as {}{extra} }} }}",
-            &a[1..]
+            a
         ));
         // The alias is the outer node, null where an `optional` left it so.
         if self.nullable_nodes.contains(&o) {
@@ -1784,7 +1782,7 @@ impl ReadGen<'_, '_, '_> {
             let item = if aggregate && (i > 0 || self.c.flag(30)) {
                 let item = self.aggregate(scope);
                 if item.starts_with("collect(") {
-                    items.push(format!("{item} as {alias}"));
+                    items.push(format!("{item} as ${alias}"));
                     continue;
                 }
                 item
@@ -1796,7 +1794,7 @@ impl ReadGen<'_, '_, '_> {
             {
                 // A list per row is no group key and no `distinct` item, so
                 // the read stays a plain projection.
-                items.push(format!("{block} as {alias}"));
+                items.push(format!("{block} as ${alias}"));
                 continue;
             } else if self.options.search
                 && self.c.flag(5)
@@ -1819,7 +1817,7 @@ impl ReadGen<'_, '_, '_> {
             } else {
                 self.any_expr(scope, self.options.max_depth)
             };
-            items.push(format!("{item} as {alias}"));
+            items.push(format!("{item} as ${alias}"));
             aliases.push(alias);
         }
         self.pure_blocks = false;
@@ -2551,49 +2549,56 @@ pub fn typed_exprs(
 
 // ---------------------------------------------------------------- spellings
 
-/// A non-canonical spelling the GQ 3 RFC admits (section 3, "Added:
-/// arithmetic"), each of which lowers to its canonical form's tree and is
-/// on lint's canonical-forms list (section 6).
+/// A second spelling of a canonical form (the GQ 3 RFC, section 3, and its
+/// 2026-12-05 entry). `case` is admitted as sugar: it lowers to its
+/// canonical form's tree and is on lint's canonical-forms list (section
+/// 6). The others are spellings from other languages, refused (`Q014`)
+/// with the canonical form as a machine-applicable fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Spelling {
     /// `case when c then a else b end` for `if(c, a, b)`, the simple
     /// `case x when v then a else b end` for `if(x = v, a, b)`, and no
     /// `else` for `if(c, a, null)` (`L212`).
     Case,
-    /// `(a) || (b) || …` for `concat(a, b, …)` (`L213`).
+    /// `(a) || (b) || …` for `concat(a, b, …)`.
     Bars,
-    /// `<>` for `!=` (`L214`).
+    /// `<>` for `!=`.
     NotEqual,
-    /// A single-quoted string for a double-quoted one (`L215`).
+    /// A single-quoted string for a double-quoted one.
     SingleQuote,
-    /// A keyword or registry name in upper or mixed case (`L216`).
+    /// A keyword or registry name in upper or mixed case.
     LetterCase,
 }
 
 impl Spelling {
-    pub const ALL: [Spelling; 5] = [
-        Spelling::Case,
+    /// The second spellings the language admits, each lowering to its
+    /// canonical form's tree.
+    pub const ADMITTED: [Spelling; 1] = [Spelling::Case];
+
+    /// The second spellings the language refuses (`Q014`), each with its
+    /// canonical form as the fix.
+    pub const REFUSED: [Spelling; 4] = [
         Spelling::Bars,
         Spelling::NotEqual,
         Spelling::SingleQuote,
         Spelling::LetterCase,
     ];
 
-    /// Lint's code for the spelling.
+    /// The spelling's label: lint's code for the admitted one, the code
+    /// of the refusal and the form for the others.
     pub fn code(self) -> &'static str {
         match self {
             Spelling::Case => "L212",
-            Spelling::Bars => "L213",
-            Spelling::NotEqual => "L214",
-            Spelling::SingleQuote => "L215",
-            Spelling::LetterCase => "L216",
+            Spelling::Bars => "Q014 ||",
+            Spelling::NotEqual => "Q014 <>",
+            Spelling::SingleQuote => "Q014 single quote",
+            Spelling::LetterCase => "Q014 letter case",
         }
     }
 }
 
-/// `text` written with the non-canonical spellings of `forms` at places a
-/// seeded stream picks, each of which parses to the tree its canonical
-/// form does: some keywords and registry names in upper or mixed case,
+/// `text` written with the second spellings of `forms` at places a seeded
+/// stream picks: some keywords and registry names in upper or mixed case,
 /// `<>` for `!=`, single-quoted strings, `||` for a `concat` of two or more
 /// arguments, and `case` for a three-argument `if` (the simple form for an
 /// equality condition, no `else` for a `null` one). Driven by the parse

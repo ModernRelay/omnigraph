@@ -13,7 +13,7 @@
 //!   (any literal, a list among them, under an optional `-`), annotations
 //!   with no parentheses or one argument at least, positional and `name = value`
 //!   arguments over literals, `$params`, `@meta` fields and bare words
-//!   (`@budget(plan = 3)` among them), and a write's `as commit` and
+//!   (`@budget(plan: 3)` among them), and a write's `as commit` and
 //!   `as unattached branch` with no base, a quoted base or a `$param` base;
 //! - read bodies: `match { … }` and its `where`, `return` and
 //!   `return distinct` with aliases, `order` with no direction, `asc` and
@@ -567,13 +567,45 @@ fn read_body(depth: u32) -> BoxedStrategy<ReadBody> {
         proptest::collection::vec(ordering, 0..3),
         limit,
     )
-        .prop_map(|(pattern, distinct, projections, order, limit)| ReadBody {
-            spans: Default::default(),
-            pattern: Box::new(pattern),
-            distinct,
-            projections,
-            order,
-            limit,
+        .prop_map(|(pattern, distinct, projections, order, limit)| {
+            // A whole `order` key is written `$n` for a return alias and a
+            // variable alike, and names the alias when one is called `n`
+            // and no item is the variable `$n` itself.
+            let aliases: Vec<&str> = projections
+                .iter()
+                .filter_map(|p| p.alias.as_deref())
+                .filter(|a| {
+                    !projections
+                        .iter()
+                        .any(|p| p.expr == Expr::Variable(a.to_string()))
+                })
+                .collect();
+            let order = order
+                .into_iter()
+                .map(|mut o| {
+                    let swapped = match &o.expr {
+                        Expr::Ident(n) if !aliases.contains(&n.as_str()) => {
+                            Some(Expr::Variable(n.clone()))
+                        }
+                        Expr::Variable(n) if aliases.contains(&n.as_str()) => {
+                            Some(Expr::Ident(n.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some(e) = swapped {
+                        o.expr = e;
+                    }
+                    o
+                })
+                .collect();
+            ReadBody {
+                spans: Default::default(),
+                pattern: Box::new(pattern),
+                distinct,
+                projections,
+                order,
+                limit,
+            }
         })
         .boxed()
 }
@@ -855,7 +887,7 @@ pub(crate) fn round_trip(file: &SourceFile, seed: u64) -> Result<(), String> {
         return Err(format!("printing is not a fixed point\n{text}\n{again}"));
     }
     let respelled = respell(
-        &crate::arbitrary::respell_spellings(&text, seed, &crate::arbitrary::Spelling::ALL).0,
+        &crate::arbitrary::respell_spellings(&text, seed, &crate::arbitrary::Spelling::ADMITTED).0,
         seed,
     );
     match parse_source(&respelled) {
@@ -1132,7 +1164,7 @@ fn every_grammar_rule_the_generator_is_meant_to_cover_is_produced() {
                 &crate::arbitrary::respell_spellings(
                     &print_file(&f),
                     seed,
-                    &crate::arbitrary::Spelling::ALL,
+                    &crate::arbitrary::Spelling::ADMITTED,
                 )
                 .0,
                 seed,
@@ -1184,7 +1216,7 @@ fn call_keywords() -> Vec<String> {
 fn a_keyword_is_never_a_call_name() {
     for word in call_keywords() {
         for text in [
-            format!("query q() {{ match {{ $p: Person }} return {{ {word}($p.a, $p.b) as x }} }}"),
+            format!("query q() {{ match {{ $p: Person }} return {{ {word}($p.a, $p.b) as $x }} }}"),
             format!("query q() {{ match {{ $p: Person, {word}($p.a) }} return {{ $p }} }}"),
             format!(
                 "query q() {{ match {{ $p: Person }} return {{ $p }} order {{ {word}($p.a) }} }}"
@@ -1207,7 +1239,8 @@ fn a_keyword_is_never_a_call_name() {
         }
     }
     for word in CALLS {
-        let text = format!("query q() {{ match {{ $p: Person }} return {{ {word}($p.a) as x }} }}");
+        let text =
+            format!("query q() {{ match {{ $p: Person }} return {{ {word}($p.a) as $x }} }}");
         parse_source(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
     }
     // `where` after the pattern is the refused clause, parenthesized or not.
@@ -1275,7 +1308,7 @@ fn whitespace_may_follow_a_minus_sign() {
 /// parameters.
 fn ir_query(params: &str, node: &str, predicate: Option<&str>, value: &str) -> String {
     let test = predicate.map_or(String::new(), |p| format!(", {p}"));
-    format!("query q({params}) {{ match {{ $x: {node}{test} }} return {{ {value} as v }} }}")
+    format!("query q({params}) {{ match {{ $x: {node}{test} }} return {{ {value} as $v }} }}")
 }
 
 /// The one declaration of `source`, checked; `None` when it is refused.

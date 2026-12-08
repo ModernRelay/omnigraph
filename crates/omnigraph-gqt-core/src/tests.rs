@@ -1855,7 +1855,7 @@ fn refuses_ordered_expect_without_an_order_clause() {
 /// resolves one and stays refused.
 #[test]
 fn accepts_embed_schema() {
-    let schema = "--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n--- schema\nnode Doc {\n    slug: String @key\n    text: String\n    vec: Vector(4) @embed(\"text\")\n}\n";
+    let schema = "--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n--- schema\nnode Doc {\n    slug: String @key\n    text: String\n    vec: Vector(4) @embed(text)\n}\n";
     let seed = "--- seed\n";
     let text = format!("{HDR}{schema}{seed}{QUERY}{EXPECT}")
         .replace("$p: Person", "$p: Doc")
@@ -2115,7 +2115,7 @@ mod result_contract {
 
     fn decl() -> QueryDecl {
         parse_query(
-            "query q() { match { $p: Person } return { sum($p.age) as total, $p as person } }",
+            "query q() { match { $p: Person } return { sum($p.age) as $total, $p as $person } }",
         )
         .unwrap()
         .single_decl()
@@ -3321,18 +3321,18 @@ async fn assert_csr_pin_runs(session: &Session, step: &QueryStep, stage: &str) {
 #[test]
 fn refuses_ordered_expect_with_an_aggregate_in_return() {
     let query = "--- query\nquery q($t: String) {\n    match { let $pop = { match { $p: Person, match_terms($p.name, terms($t, mode: any)) } return { $p } }, from bm25($pop, $p.name, $t) as $score }\n    \
-                 return { count($p) as total }\n}\n";
+                 return { count($p) as $total }\n}\n";
     let text = format!("{HDR}{SCHEMA}{SEED}{query}--- expect ordered\n");
     assert!(refusal("x", &text).contains("order` clause"));
     let unranked = "--- query\nquery q() {\n    match { $p: Person }\n    \
-                    return { $p.name, count($p) as total }\n    order { total desc }\n}\n";
+                    return { $p.name, count($p) as $total }\n    order { $total desc }\n}\n";
     let text = format!("{HDR}{SCHEMA}{SEED}{unranked}--- expect ordered\n");
     assert!(refusal("x", &text).contains("aggregate in its `return` list"));
     let text =
         format!("{HDR}{SCHEMA}{SEED}{query}--- expect unordered\n--- expect shape\ntotal: I64?\n");
     parse_case("x", &text).unwrap();
     let query = "--- query\nquery q($t: String) {\n    match { let $pop = { match { $p: Person } return { $p } }, from bm25($pop, $p.name, $t) as $score }\n    \
-                 return { $p.name, count($p) as total }\n    order { total desc }\n    limit 3\n}\n";
+                 return { $p.name, count($p) as $total }\n    order { $total desc }\n    limit 3\n}\n";
     let text = format!(
         "{HDR}{SCHEMA}{SEED}{query}--- expect ordered\n--- expect shape\np.name: String\ntotal: I64?\n"
     );
@@ -3351,7 +3351,7 @@ fn refuses_ordered_expect_with_rank_only_distinct_issue_953() {
             "$score desc",
         ),
         (
-            "let $all = { match { $p: Person } return { $p } }, from rrf(nearest($all, $p.vec, $v, k: 3), bm25($all, $p.name, $t), k: 60) as $score",
+            "let $all = { match { $p: Person } return { $p } }, from rrf(nearest($all, $p.vec, $v, k: 3), bm25($all, $p.name, $t), rank_constant: 60) as $score",
             "$score desc",
         ),
     ] {
@@ -4328,7 +4328,7 @@ async fn every_read_step_is_compared_with_the_reference() {
     let skipped = format!("{rows_step}--- reference skipped: the host answers bob\n");
     with_reference(&skipped, bob()).await.unwrap();
 
-    let divide = "--- query\nquery q($d: I64) {\n    match { $p: Person }\n    return { 1 / $d as x }\n}\n--- params\n{\"d\": 0}\n--- expect error: E2\n";
+    let divide = "--- query\nquery q($d: I64) {\n    match { $p: Person }\n    return { 1 / $d as $x }\n}\n--- params\n{\"d\": 0}\n--- expect error: E2\n";
     let error_step = format!("{HDR}{SCHEMA}{SEED}{divide}");
     with_reference(&error_step, e2()).await.unwrap();
     for (reference, needle) in [
@@ -4383,7 +4383,7 @@ fn apply_schema_is_a_step_with_a_schema_body() {
     }
     parse_case(
         "apply_schema",
-        &text.replace("age: I32?", "e: Vector(2) @embed(\"name\")"),
+        &text.replace("age: I32?", "e: Vector(2) @embed(name)"),
     )
     .unwrap();
 }

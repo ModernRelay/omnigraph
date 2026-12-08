@@ -97,7 +97,7 @@ pub fn header(d: &Decl) -> String {
                 match arg {
                     AnnotationArg::Positional(v) => out.push_str(&annotation_value(v)),
                     AnnotationArg::Named(k, v) => {
-                        let _ = write!(out, "{k} = {}", annotation_value(v));
+                        let _ = write!(out, "{k}: {}", annotation_value(v));
                     }
                 }
             }
@@ -163,7 +163,7 @@ pub fn read_body(body: &ReadBody) -> String {
         .projections
         .iter()
         .map(|p| match &p.alias {
-            Some(a) => format!("{} as {a}", expr(&p.expr)),
+            Some(a) => format!("{} as ${a}", expr(&p.expr)),
             None => expr(&p.expr),
         })
         .collect();
@@ -173,10 +173,11 @@ pub fn read_body(body: &ReadBody) -> String {
             .order
             .iter()
             .map(|o| {
+                let written = order_key(&o.expr);
                 let key = match o.descending {
-                    None => expr(&o.expr),
-                    Some(true) => format!("{} desc", expr(&o.expr)),
-                    Some(false) => format!("{} asc", expr(&o.expr)),
+                    None => written,
+                    Some(true) => format!("{written} desc"),
+                    Some(false) => format!("{written} asc"),
                 };
                 match o.nulls_first {
                     None => key,
@@ -538,4 +539,13 @@ pub(crate) fn string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// An `order` key as written: a return alias is read as `$n` there, as
+/// every name the query binds is.
+pub fn order_key(key: &Expr) -> String {
+    match key {
+        Expr::Ident(alias) => format!("${alias}"),
+        e => expr(e),
+    }
 }

@@ -87,11 +87,97 @@ fn parse_schema_diagnostic_with_mode(
     parse_schema_diagnostic_with_modes(input, constraint_mode, name_rules)
 }
 
+thread_local! {
+    /// The old spellings the parse of one schema read, each as written and
+    /// as it is spelled now: `name = value`, and a quoted enumerated value
+    /// or name. A schema being admitted is refused with them; an accepted
+    /// one opens.
+    static OLD_SPELLINGS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record that `written` is spelled `canonical` now.
+fn old_spelling(written: &str, canonical: String) {
+    OLD_SPELLINGS.with(|o| o.borrow_mut().push((written.trim().to_string(), canonical)));
+}
+
+/// The option keys whose value is a member of a closed set the language
+/// defines, written as a bare word.
+const ENUMERATED_OPTIONS: [&str; 3] = ["analyzer", "scorer", "distance"];
+
+/// The annotations whose positional argument is a name, written bare.
+const NAME_ARGUMENTS: [&str; 2] = ["embed", "rename_from"];
+
+/// A word the grammar reads bare: a letter or `_`, then letters, digits and
+/// `_`.
+fn is_bare_word(s: &str) -> bool {
+    s.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// An annotation as a schema writes it: a name argument (`@embed`'s
+/// property, `@rename_from`'s former name) and an enumerated option value
+/// bare, every other value a quoted String, a named argument `key: value`.
+/// The parser reads the text back to the same annotation.
+pub fn annotation_text(annotation: &Annotation) -> String {
+    let quoted = |v: &str| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut args: Vec<String> = Vec::new();
+    if let Some(value) = &annotation.value {
+        args.push(
+            if NAME_ARGUMENTS.contains(&annotation.name.as_str()) && is_bare_word(value) {
+                value.clone()
+            } else {
+                quoted(value)
+            },
+        );
+    }
+    for (key, value) in &annotation.kwargs {
+        let value = if ENUMERATED_OPTIONS.contains(&key.as_str()) && is_bare_word(value) {
+            value.clone()
+        } else {
+            quoted(value)
+        };
+        args.push(format!("{key}: {value}"));
+    }
+    if args.is_empty() {
+        format!("@{}", annotation.name)
+    } else {
+        format!("@{}({})", annotation.name, args.join(", "))
+    }
+}
+
+/// One named argument, `key: value` (`kwarg_sep` `=` and a quoted
+/// enumerated value recorded as old spellings), as its key and its value.
+fn named_argument(pair: pest::iterators::Pair<Rule>) -> Result<(String, String)> {
+    let written = pair.as_str();
+    let mut kw = pair.into_inner();
+    let key = kw.next().unwrap().as_str().to_string();
+    let sep = kw.next().unwrap().as_str();
+    let raw = kw.next().unwrap();
+    let value = decode_string_literal(raw.as_str())?;
+    let quoted_word = raw.as_rule() == Rule::literal
+        && raw.as_str().starts_with('"')
+        && ENUMERATED_OPTIONS.contains(&key.as_str())
+        && is_bare_word(&value);
+    if sep == "=" || quoted_word {
+        let shown = if quoted_word || raw.as_rule() == Rule::bare_word {
+            value.clone()
+        } else {
+            raw.as_str().to_string()
+        };
+        old_spelling(written, format!("{key}: {shown}"));
+    }
+    Ok((key, value))
+}
+
 fn parse_schema_diagnostic_with_modes(
     input: &str,
     constraint_mode: ConstraintValidationMode,
     name_rules: PropertyNameRules,
 ) -> std::result::Result<SchemaFile, ParseDiagnostic> {
+    OLD_SPELLINGS.with(|o| o.borrow_mut().clear());
     let pairs = SchemaParser::parse(Rule::schema_file, input).map_err(pest_error_to_diagnostic)?;
 
     let mut declarations = Vec::new();
@@ -127,6 +213,19 @@ fn parse_schema_diagnostic_with_modes(
 
     let schema = SchemaFile { declarations };
     if constraint_mode == ConstraintValidationMode::Admission {
+        let old = OLD_SPELLINGS.with(|o| std::mem::take(&mut *o.borrow_mut()));
+        if let Some((written, canonical)) = old.first() {
+            let more = match old.len() {
+                1 => String::new(),
+                n => format!(" ({} more like it)", n - 1),
+            };
+            return Err(ParseDiagnostic::new(
+                format!(
+                    "`{written}` is written `{canonical}`{more}: a named argument is `name: value`, and an enumerated value or a name is a bare word; a schema already accepted with the old spelling still opens and is respelled at its next apply"
+                ),
+                None,
+            ));
+        }
         validate_edge_names(&schema).map_err(compiler_error_to_diagnostic)?;
     }
     validate_property_names(&schema, name_rules).map_err(compiler_error_to_diagnostic)?;
@@ -161,7 +260,7 @@ fn validate_edge_names(schema: &SchemaFile) -> Result<()> {
             && RESERVED_WORDS.contains(&triple_spelling(&edge.name).as_str())
         {
             return Err(CompilerError::Parse(format!(
-                "edge `{name}` is named with a reserved word: a triple writes it `{word}`, which a query reads as the operator `{word}`; rename it, keeping its identity and data, as `edge <NewName>: {from} -> {to} @rename_from(\"{name}\")`, for example `edge {name}{to}: …`",
+                "edge `{name}` is named with a reserved word: a triple writes it `{word}`, which a query reads as the operator `{word}`; rename it, keeping its identity and data, as `edge <NewName>: {from} -> {to} @rename_from({name})`, for example `edge {name}{to}: …`",
                 name = edge.name,
                 word = triple_spelling(&edge.name),
                 from = edge.from_type,
@@ -816,14 +915,14 @@ fn parse_type_ref(
 fn declared_type_name(property: &PropDecl) -> String {
     match property.distance {
         Some(distance) => format!(
-            "{} with distance \"{distance}\"",
+            "{} with distance {distance}",
             property.prop_type.display_name()
         ),
         None => property.prop_type.display_name(),
     }
 }
 
-/// The options of `Vector(<dim>, ...)`: `distance = "l2" | "cosine" | "dot"`
+/// The options of `Vector(<dim>, ...)`: `distance: l2 | cosine | dot`
 /// and nothing else. Returns the declared distance as a shape records it,
 /// `None` for `l2`, written or omitted.
 fn parse_vector_options(
@@ -836,12 +935,11 @@ fn parse_vector_options(
         if option.as_rule() != Rule::annotation_kwarg {
             continue;
         }
-        let mut kw = option.into_inner();
-        let key = kw.next().unwrap().as_str();
-        let raw = kw.next().unwrap().as_str();
+        let (key, name) = named_argument(option)?;
+        let key = key.as_str();
         if key != DISTANCE_OPTION {
             return Err(CompilerError::Parse(format!(
-                "Vector({dim}) has unknown option '{key} ='; it admits {DISTANCE_OPTION}"
+                "Vector({dim}) has unknown option '{key}'; it admits {DISTANCE_OPTION}"
             )));
         }
         if distance.is_some() {
@@ -849,23 +947,10 @@ fn parse_vector_options(
                 "Vector({dim}) repeats the option '{DISTANCE_OPTION}'"
             )));
         }
-        let names = VectorDistance::NAMES
-            .iter()
-            .map(|name| format!("\"{name}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let name = raw
-            .starts_with('"')
-            .then(|| decode_string_literal(raw))
-            .transpose()?
-            .ok_or_else(|| {
-                CompilerError::Parse(format!(
-                    "Vector({dim}) {DISTANCE_OPTION} takes a quoted name: {names}"
-                ))
-            })?;
+        let names = VectorDistance::NAMES.join(", ");
         let parsed = VectorDistance::parse(&name).ok_or_else(|| {
             CompilerError::Parse(format!(
-                "Vector({dim}) names the unknown distance \"{name}\"; the distances are {names}"
+                "Vector({dim}) names the unknown distance `{name}`; the distances are {names}"
             ))
         })?;
         distance = Some(parsed);
@@ -880,17 +965,25 @@ fn parse_annotation(pair: pest::iterators::Pair<Rule>) -> Result<Annotation> {
     let mut kwargs = std::collections::BTreeMap::new();
     if let Some(args) = inner.next() {
         // `annotation_args`: one positional arg followed by zero or more
-        // `key = literal` kwargs (e.g. `@embed("source", model="…")`).
+        // `key: value` kwargs (e.g. `@embed(source, model: "…")`). A name
+        // argument (`@embed`'s property, `@rename_from`'s former name) is a
+        // bare word; quoted, it is an old spelling.
         for arg in args.into_inner() {
             match arg.as_rule() {
                 Rule::annotation_arg => {
-                    value = Some(decode_string_literal(arg.as_str())?);
+                    let raw = arg.as_str();
+                    let decoded = decode_string_literal(raw)?;
+                    if raw.starts_with('"')
+                        && NAME_ARGUMENTS.contains(&name.as_str())
+                        && is_bare_word(&decoded)
+                    {
+                        old_spelling(raw, decoded.clone());
+                    }
+                    value = Some(decoded);
                 }
                 Rule::annotation_kwarg => {
-                    let mut kw = arg.into_inner();
-                    let key = kw.next().unwrap().as_str().to_string();
-                    let raw = kw.next().unwrap().as_str();
-                    kwargs.insert(key, decode_string_literal(raw)?);
+                    let (key, value) = named_argument(arg)?;
+                    kwargs.insert(key, value);
                 }
                 _ => {}
             }
@@ -904,7 +997,7 @@ fn parse_annotation(pair: pest::iterators::Pair<Rule>) -> Result<Annotation> {
     })
 }
 
-/// `@index(fulltext, key = "value", ...)` on a property: an `index` annotation
+/// `@index(fulltext, key: value, ...)` on a property: an `index` annotation
 /// whose value is the index kind, its options as keyword arguments. A repeated
 /// option is refused here, before the map would keep the last one.
 fn parse_index_annotation(pair: pest::iterators::Pair<Rule>) -> Result<Annotation> {
@@ -914,13 +1007,8 @@ fn parse_index_annotation(pair: pest::iterators::Pair<Rule>) -> Result<Annotatio
         match arg.as_rule() {
             Rule::index_kind => value = Some(arg.as_str().to_string()),
             Rule::annotation_kwarg => {
-                let mut kw = arg.into_inner();
-                let key = kw.next().unwrap().as_str().to_string();
-                let raw = kw.next().unwrap().as_str();
-                if kwargs
-                    .insert(key.clone(), decode_string_literal(raw)?)
-                    .is_some()
-                {
+                let (key, value) = named_argument(arg)?;
+                if kwargs.insert(key.clone(), value).is_some() {
                     return Err(CompilerError::Parse(format!(
                         "@index(fulltext, ...) repeats the option '{key}'"
                     )));
@@ -1278,7 +1366,7 @@ fn refuse_ambiguous_full_text_index(type_name: &str, properties: &[PropDecl]) ->
     Ok(())
 }
 
-/// `@index(fulltext, analyzer = "...", scorer = "...")`: a full-text index on
+/// `@index(fulltext, analyzer: ..., scorer: ...)`: a full-text index on
 /// a free-text String property, with options naming a known profile and
 /// scorer. Analysis is declared on node properties, the ones whose full-text
 /// index the engine builds.

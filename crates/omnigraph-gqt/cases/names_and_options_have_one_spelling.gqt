@@ -1,0 +1,148 @@
+# issue: none
+# notes: A name and an option have one spelling (the GQ 3 RFC, its 2026-12-04 and 2026-12-05
+# notes: entries). An edge is written bare as its triple spelling, the declared name with the first
+# notes: letter lower-cased: a quoted edge name is `Q012` and another letter case `T4`, each fixed
+# notes: to the bare name. A named argument is `name: value`, so `@budget(plan = 100)` is `Q023`.
+# notes: `terms` states its `mode:` (`T71` without one), and `rrf`'s constant is `rank_constant:`,
+# notes: `k:` being a `nearest` arm's window (`T71`). The sugar admitted beside the canonical forms
+# notes: answers their rows: an `is null` key followed by the key it tests is that key with its
+# notes: nulls placed, and the hop range `{1,1}` is the single hop.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Person {
+    handle: String @key
+    bio: String @index(fulltext)
+    age: I32?
+}
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"handle":"ada","bio":"graph engines","age":36}}
+{"type":"Person","data":{"handle":"bob","bio":"graph people","age":null}}
+{"type":"Person","data":{"handle":"cy","bio":"people","age":20}}
+{"edge":"Knows","from":"ada","to":"bob"}
+{"edge":"Knows","from":"bob","to":"cy"}
+
+--- query
+query a_quoted_edge_name() {
+    match { $p: Person, $p "knows" $f }
+    return { $f.handle }
+}
+
+--- expect error: Q012: an edge name is written bare: `knows`, not `"knows"`
+
+--- query
+query an_edge_in_another_letter_case() {
+    match { $p: Person, $p Knows $f }
+    return { $f.handle }
+}
+
+--- expect error: T4: unknown edge type `Knows`: a triple writes the edge `Knows` as `knows`
+
+--- query
+query a_named_argument_with_equals() @budget(plan = 100) {
+    match { $p: Person }
+    return { $p.handle }
+}
+
+--- expect error: Q023: a named argument is written `name: value`
+
+--- query
+query a_named_argument() @budget(plan: 40000) {
+    match { $p: Person, $p.handle = "ada" }
+    return { $p.handle }
+}
+
+--- expect unordered
+{"p.handle":"ada"}
+
+--- expect shape
+p.handle: String
+
+--- query
+query terms_without_a_mode() {
+    match { $p: Person, match_terms($p.bio, terms("graph")) }
+    return { $p.handle }
+}
+
+--- expect error: T71: `terms` needs `mode:`
+
+--- query
+query terms_with_a_mode() {
+    match { $p: Person, match_terms($p.bio, terms("graph people", mode: any)) }
+    return { $p.handle }
+}
+
+--- expect unordered
+{"p.handle":"ada"}
+{"p.handle":"bob"}
+{"p.handle":"cy"}
+
+--- expect shape
+p.handle: String
+
+--- query
+query an_is_null_key_then_its_key() {
+    match { $p: Person }
+    return { $p.handle, $p.age }
+    order { $p.age is null desc, $p.age }
+}
+
+--- expect ordered
+{"p.handle":"bob"}
+{"p.handle":"cy","p.age":20}
+{"p.handle":"ada","p.age":36}
+
+--- expect shape
+p.handle: String
+p.age: I32?
+
+--- query
+query the_key_with_its_nulls_placed() {
+    match { $p: Person }
+    return { $p.handle, $p.age }
+    order { $p.age nulls first }
+}
+
+--- expect ordered
+{"p.handle":"bob"}
+{"p.handle":"cy","p.age":20}
+{"p.handle":"ada","p.age":36}
+
+--- expect shape
+p.handle: String
+p.age: I32?
+
+--- query
+query a_one_hop_range() {
+    match { $p: Person, $p knows{1,1} $f }
+    return { $p.handle, $f.handle }
+}
+
+--- expect unordered
+{"p.handle":"ada","f.handle":"bob"}
+{"p.handle":"bob","f.handle":"cy"}
+
+--- expect shape
+p.handle: String
+f.handle: String
+
+--- query
+query the_single_hop() {
+    match { $p: Person, $p knows $f }
+    return { $p.handle, $f.handle }
+}
+
+--- expect unordered
+{"p.handle":"ada","f.handle":"bob"}
+{"p.handle":"bob","f.handle":"cy"}
+
+--- expect shape
+p.handle: String
+f.handle: String

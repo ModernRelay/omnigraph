@@ -38,11 +38,17 @@ codes! {
     Q016 = "two items of a list are separated by whitespace alone; the fix is the comma";
     // Q017 is retired: it moved a filter out of the `match` list into a
     // `where`, which GQ 3 no longer has (`Q025` moves it the other way).
-    Q018 = "a bare name where a value is read; a bare name is a return alias in order only";
+    // Q018 is retired: it admitted a bare return alias as an `order` key;
+    // an alias is read as `$n` there as everywhere (`Q024`).
     Q019 = "a call named by a keyword or a reserved word, or `from` over a parenthesized relation";
     Q020 = "a read body's parts are missing, misplaced or unbraced";
-    Q021 = "an annotation's named argument is written `name: value`; the fix is `name = value`";
+    // Q021 is retired: it asked for `name = value`; a named argument is
+    // `name: value` everywhere (`Q023`). Q022, allocated and reversed on
+    // 2026-12-05, is never reused either.
+    Q023 = "a named argument written `name = value`; the fix is `name: value`";
+    Q024 = "a bare name where a value is read, `order` included; the fix is `$name` where a return alias or a variable bears that name";
     Q025 = "a `where` clause, in any scope; the fix moves its expression into the `match` list as the last element";
+    Q026 = "an alias written bare after `as`; the fix is `as $name`";
 
     // Typechecker.
     T1 = "unknown node type";
@@ -108,16 +114,16 @@ codes! {
     T84 = "a name an inner scope, a block, an optional or an inline read, uses in a triple without binding it";
     T85 = "a `from` over a relation carrying an unnamed score without `as`, or an `as` on a `from` whose relation carries none";
     T86 = "a term this release's planner does not lower; the message names the construct";
-    // The GQ 3 RFC, section 4, Errors: `scorer = "none"`
+    // The GQ 3 RFC, section 4, Errors: `scorer: none`
     // allows matching and makes a ranking call on the field a type error.
-    T87 = "a ranking call on a field whose full-text index declares `scorer = \"none\"`";
+    T87 = "a ranking call on a field whose full-text index declares `scorer: none`";
     // The GQ 3 RFC, section 6, the freeze list's Parameters row: arguments
     // bind by position, so a defaulted parameter is followed only by
     // defaulted ones.
     T88 = "a parameter with a default is followed by one without; the fix moves it after them";
     // The GQ 3 RFC, section 2, Recursion: a declared plan budget above the
     // server's ceiling is refused, never clamped (invariant 11).
-    T89 = "a declared `@budget(plan = n)` is above the ceiling `plan_budget_limit` sets";
+    T89 = "a declared `@budget(plan: n)` is above the ceiling `plan_budget_limit` sets";
     // The GQ 3 RFC, section 3, Scope and correlation: the names an
     // `optional` introduces enter the enclosing scope nullable, and a triple
     // reading one outside it drops the rows where it is null.
@@ -154,7 +160,7 @@ codes! {
     E5 = "a registry row's argument is outside its domain";
     E6 = "a value does not convert to the cast's type";
     // A recursion (`Fix`, stage Rec) whose last round its declared
-    // `@budget(rounds = n)` admits still changed a row (the GQ 3 RFC,
+    // `@budget(rounds: n)` admits still changed a row (the GQ 3 RFC,
     // section 2, the `Fix` row): the read fails rather than returning a
     // relation short of its fixpoint.
     E7 = "a recursion's round budget ran out before its fixpoint";

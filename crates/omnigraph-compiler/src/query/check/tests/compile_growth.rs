@@ -24,7 +24,7 @@
 //! of `optional`s (F3), nested blocks (F4), nested guarded blocks that can
 //! fail (F5), nested inline reads holding an `optional` (F6), nested `if`s
 //! (F7), nested `union`s (F9), nested parentheses (F10), an `or` chain of
-//! blocks that can fail (F11) and a run of `where` conjuncts reading `let`s
+//! blocks that can fail (F11) and a run of tests reading `let`s
 //! (F12). A chain of declared reads each calling the next twice (F8) is
 //! exponential by the RFC's own rule, the expanded tree of every `Call`
 //! charged to the plan budget, and is refused rather than measured.
@@ -43,7 +43,7 @@ const SIZES: [usize; 5] = [1, 2, 3, 4, 5];
 pub(super) enum Family {
     /// `let $a{i} = $a{i-1} + $a{i-1}`, the last returned.
     LetDoubling,
-    /// `let $s{i} = concat($s{i-1}, $s{i-1})`, the last read by `where`
+    /// `let $s{i} = concat($s{i-1}, $s{i-1})`, the last read by a test
     /// and `order`.
     LetFiltered,
     /// `optional { …, optional { … } }`, each binding the next person.
@@ -509,7 +509,7 @@ const REFUSAL_BUDGETS: [usize; 3] = [256, 1024, 4096];
 /// `returned`, then `decls`.
 fn declared(budget: usize, elements: &str, returned: &str, decls: &[String]) -> String {
     let mut source = format!(
-        "query q() @budget(plan = {budget}) {{ match {{ {elements} }} return {{ {returned} }} }}"
+        "query q() @budget(plan: {budget}) {{ match {{ {elements} }} return {{ {returned} }} }}"
     );
     for d in decls {
         source.push('\n');

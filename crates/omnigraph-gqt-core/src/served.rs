@@ -661,7 +661,7 @@ pub async fn provision_served(
         } = seeded;
         let request = QueryRequest {
             query: format!(
-                "query seeded_rows() {{ match {{ $r: {table} }} return {{ count($r) as n }} }}"
+                "query seeded_rows() {{ match {{ $r: {table} }} return {{ count($r) as $n }} }}"
             ),
             name: Some("seeded_rows".into()),
             params: None,

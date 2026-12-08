@@ -1,0 +1,122 @@
+# issue: none
+# notes: A name the query binds is written `$n` where it is declared and where it is used, a return
+# notes: alias and a ranked `from`'s score included; the result column keeps the name without `$`. A
+# notes: whole `order` key `$n` that names a return alias reads the alias's column. A bare alias is
+# notes: `Q026` and a bare `order` key `Q024`, each fixed with the `$`. A return alias that names a
+# notes: binding or a parameter in scope other than its own item is `T68`, so `$n` in `order` names
+# notes: one thing; a column a `from` drew may be emitted again under its own name, as a `union` arm
+# notes: does. An `order` key `$n` naming no alias and no variable is `T42`.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node Person {
+    handle: String @key
+    name: String
+    age: I32?
+}
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"handle":"ada","name":"Ada","age":36}}
+{"type":"Person","data":{"handle":"bob","name":"Bob","age":41}}
+{"type":"Person","data":{"handle":"cy","name":"Cy","age":null}}
+{"edge":"Knows","from":"ada","to":"bob"}
+{"edge":"Knows","from":"bob","to":"cy"}
+
+--- query
+query an_alias_is_read_in_order() {
+    match { $p: Person }
+    return { $p.name as $n, $p.age as $years }
+    order { $years desc, $n }
+}
+
+--- expect ordered
+{"n":"Cy"}
+{"n":"Bob","years":41}
+{"n":"Ada","years":36}
+
+--- expect shape
+n: String
+years: I32?
+
+--- query
+query an_alias_equal_to_its_variable() {
+    match { $p: Person, $p.handle = "ada" }
+    return { $p as $p }
+}
+
+--- expect unordered
+{"p":{"@id":"ada","handle":"ada","name":"Ada","age":36}}
+
+--- expect shape
+p: Person
+
+--- query
+query a_drawn_column_emitted_under_its_name() {
+    match {
+        from union(
+            { match { $p: Person, $p.handle = "ada" } return { $p as $q } },
+            { match { $a: Person, $r: Person, $a knows $r, $a.handle = "ada" } return { $r as $q } })
+    }
+    return distinct { $q.handle as $handle }
+    order { $handle }
+}
+
+--- expect ordered
+{"handle":"ada"}
+{"handle":"bob"}
+
+--- expect shape
+handle: String
+
+--- query
+query a_bare_alias() {
+    match { $p: Person }
+    return { $p.name as n }
+}
+
+--- expect error: Q026: an alias is written `$n`, as every name the query binds is; the result column is still `n`
+
+--- query
+query a_bare_order_key() {
+    match { $p: Person }
+    return { $p.name as $n }
+    order { n }
+}
+
+--- expect error: Q024: `n` in `order` is a bare name; a return alias is read as `$n`, as every name the query binds is
+
+--- query
+query an_alias_naming_a_binding() {
+    match { $p: Person, $q: Person, $p knows $q }
+    return { $q.name as $p }
+}
+
+--- expect error: T68: the return alias `$p` names `$p`, which is already in scope
+
+--- query
+query an_alias_naming_a_parameter($h: String) {
+    match { $p: Person, $p.handle = $h }
+    return { $p.name as $h }
+}
+
+--- params
+{"h": "ada"}
+
+--- expect error: T68: the return alias `$h` names `$h`, which is already in scope
+
+--- query
+query an_order_key_naming_nothing() {
+    match { $p: Person }
+    return { $p.name as $n }
+    order { $nn }
+}
+
+--- expect error: T42: `$nn` in `order` names no return alias and no variable in scope; nearest: $n (String)

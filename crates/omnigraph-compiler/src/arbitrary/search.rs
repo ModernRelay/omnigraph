@@ -255,12 +255,12 @@ fn rrf_call(arms: &[Arm], k: usize, weights: Option<&[usize]>) -> String {
         Some(w) => {
             let w: Vec<String> = w.iter().map(|w| format!("{w}.0")).collect();
             format!(
-                "rrf({}, k: {k}, weights: [{}])",
+                "rrf({}, rank_constant: {k}, weights: [{}])",
                 arms.join(", "),
                 w.join(", ")
             )
         }
-        None => format!("rrf({}, k: {k})", arms.join(", ")),
+        None => format!("rrf({}, rank_constant: {k})", arms.join(", ")),
     }
 }
 
@@ -346,7 +346,7 @@ impl SearchCase {
     /// The schema as `.pg` text.
     pub fn schema(&self) -> String {
         format!(
-            "node D {{\n    k: String @key\n    n: I64? @index\n    s: enum({})? @index\n    tags: [String]? @index\n    name: String? @index\n    t: String? @index(fulltext, analyzer = \"{}\")\n    v: Vector(4, distance = \"{}\")? @index\n}}\n",
+            "node D {{\n    k: String @key\n    n: I64? @index\n    s: enum({})? @index\n    tags: [String]? @index\n    name: String? @index\n    t: String? @index(fulltext, analyzer: {})\n    v: Vector(4, distance: {})? @index\n}}\n",
             MEMBERS.join(", "),
             self.profile,
             self.distance

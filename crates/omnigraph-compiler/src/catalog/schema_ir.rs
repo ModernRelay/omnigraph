@@ -58,12 +58,12 @@ pub const FEATURE_EDGE_KEYS: &str = "edge-keys";
 /// a scorer (`@index(fulltext, analyzer = ..., scorer = ...)`,
 /// the GQ 3 RFC, section 4). Derived from the declarations at
 /// every accept; a binary that does not know it would build and certify the
-/// field's index with GQ 2's analysis and rank a `scorer = "none"` field,
+/// field's index with GQ 2's analysis and rank a `scorer: none` field,
 /// so it refuses the IR instead.
 pub const FEATURE_FULL_TEXT_ANALYSIS: &str = "full-text-analysis";
 
 /// Feature name: a vector property declares a distance other than `l2`
-/// (`Vector(n, distance = "cosine" | "dot")`, the GQ 3 RFC
+/// (`Vector(n, distance: cosine | "dot")`, the GQ 3 RFC
 /// section 4). Derived from the declarations at every accept; a binary that
 /// does not know it would score, rank and index the field by `l2` and admit
 /// a zero vector into a `cosine` field, so it refuses the IR instead.
@@ -727,7 +727,7 @@ fn resolve(
                 let candidates = accepted_by_name.get(hint).cloned().unwrap_or_default();
                 if candidates.is_empty() {
                     return resolution_error(format!(
-                        "{} '{name}' declares @rename_from(\"{hint}\") but no accepted declaration has that name",
+                        "{} '{name}' declares @rename_from({hint}) but no accepted declaration has that name",
                         kind.label()
                     ));
                 }
@@ -822,7 +822,7 @@ fn resolve(
                                 "no accepted property with that name exists under the stable owner"
                             };
                             return resolution_error(format!(
-                                "property '{owner_name}.{}' declares @rename_from(\"{hint}\"): {detail}",
+                                "property '{owner_name}.{}' declares @rename_from({hint}): {detail}",
                                 property.name
                             ));
                         }
@@ -835,7 +835,7 @@ fn resolve(
                     if let Some(hint) = &property.rename_from {
                         if evolving {
                             return resolution_error(format!(
-                                "new owner '{}:{owner_name}' cannot import property identity with @rename_from(\"{hint}\")",
+                                "new owner '{}:{owner_name}' cannot import property identity with @rename_from({hint})",
                                 kind.label()
                             ));
                         }
@@ -2158,7 +2158,7 @@ mod tests {
                 .clone()
         };
         let accepted = initialize(
-            r#"node Doc { slug: String @key body: String @index(fulltext, analyzer = "english_v1") }"#,
+            r#"node Doc { slug: String @key body: String @index(fulltext, analyzer: english_v1) }"#,
         );
         assert!(accepted.features.contains(FEATURE_FULL_TEXT_ANALYSIS));
         let body = property(&accepted, "body");
@@ -2178,14 +2178,14 @@ mod tests {
             resolve_schema_ir(&accepted, &shape).unwrap().schema_ir
         };
         let renamed = evolve(
-            r#"node Doc { slug: String @key text: String @rename_from("body") @index(fulltext, analyzer = "english_v1") }"#,
+            r#"node Doc { slug: String @key text: String @rename_from(body) @index(fulltext, analyzer: english_v1) }"#,
         );
         assert_eq!(
             property(&renamed, "text").full_text_fingerprint(),
             fingerprint
         );
         let readded = evolve(
-            r#"node Doc { slug: String @key text: String @index(fulltext, analyzer = "english_v1") }"#,
+            r#"node Doc { slug: String @key text: String @index(fulltext, analyzer: english_v1) }"#,
         );
         let readded_fingerprint = property(&readded, "text").full_text_fingerprint();
         assert_ne!(readded_fingerprint, fingerprint);
@@ -2250,9 +2250,8 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        let accepted = initialize(
-            r#"node Doc { slug: String @key e: Vector(3, distance = "cosine") @index }"#,
-        );
+        let accepted =
+            initialize(r#"node Doc { slug: String @key e: Vector(3, distance: cosine) @index }"#);
         assert!(accepted.features.contains(FEATURE_VECTOR_DISTANCE));
         assert_eq!(
             property(&accepted, "e").distance,
@@ -2277,7 +2276,7 @@ mod tests {
             resolve_schema_ir(&accepted, &shape).unwrap().schema_ir
         };
         let renamed = evolve(
-            r#"node Doc { slug: String @key f: Vector(3, distance = "cosine") @rename_from("e") @index }"#,
+            r#"node Doc { slug: String @key f: Vector(3, distance: cosine) @rename_from(e) @index }"#,
         );
         assert_eq!(
             property(&renamed, "f").distance,
@@ -2285,7 +2284,7 @@ mod tests {
         );
 
         let omitted = initialize(r#"node Doc { slug: String @key e: Vector(3) }"#);
-        let written = initialize(r#"node Doc { slug: String @key e: Vector(3, distance = "l2") }"#);
+        let written = initialize(r#"node Doc { slug: String @key e: Vector(3, distance: l2) }"#);
         assert!(!omitted.features.contains(FEATURE_VECTOR_DISTANCE));
         assert!(!schema_ir_json(&omitted).unwrap().contains("distance"));
         assert_eq!(
@@ -2325,7 +2324,7 @@ mod tests {
     fn explicit_renames_preserve_type_property_and_incarnation_ids() {
         let accepted = initialize("node Person { name: String age: I32? }");
         let desired = parse_schema(
-            "node Human @rename_from(\"Person\") { full_name: String @rename_from(\"name\") age: I32? }",
+            "node Human @rename_from(Person) { full_name: String @rename_from(name) age: I32? }",
         )
         .unwrap();
         let desired = compile_schema_shape(&desired).unwrap();
@@ -2363,8 +2362,8 @@ node Pair {
             &parse_schema(
                 r#"
 node Pair {
-  aaaa: String @rename_from("zeta")
-  zzzz: String @rename_from("alpha")
+  aaaa: String @rename_from(zeta)
+  zzzz: String @rename_from(alpha)
   @key(aaaa, zzzz)
 }
 "#,
@@ -2409,10 +2408,9 @@ node Pair {
     #[test]
     fn exact_name_wins_and_stale_hint_is_diagnostic_only() {
         let accepted = initialize("node Person { name: String }");
-        let desired = parse_schema(
-            "node Person @rename_from(\"Missing\") { name: String @rename_from(\"old\") }",
-        )
-        .unwrap();
+        let desired =
+            parse_schema("node Person @rename_from(Missing) { name: String @rename_from(old) }")
+                .unwrap();
         let resolution =
             resolve_schema_ir(&accepted, &compile_schema_shape(&desired).unwrap()).unwrap();
         assert_eq!(resolution.diagnostics.len(), 2);
@@ -2424,17 +2422,17 @@ node Pair {
         let accepted = initialize(
             r#"
 interface Named { name: String }
-node Person implements Named { vector: Vector(3) @embed("name") }
+node Person implements Named { vector: Vector(3) @embed(name) }
 edge Knows: Person -> Person { @unique(@src, @dst) }
 "#,
         );
         let desired = parse_schema(
             r#"
 interface Named { name: String }
-node Human @rename_from("Person") implements Named {
-  vector: Vector(3) @embed("name")
+node Human @rename_from(Person) implements Named {
+  vector: Vector(3) @embed(name)
 }
-edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
+edge Relates: Human -> Human @rename_from(Knows) { @unique(@src, @dst) }
 "#,
         )
         .unwrap();
@@ -2486,13 +2484,13 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
     fn rejects_cross_kind_and_cross_owner_renames() {
         let accepted = initialize("node A { p: String } node B { q: String }");
         let cross_kind = compile_schema_shape(
-            &parse_schema("node B { q: String } edge E: B -> B @rename_from(\"A\") {}").unwrap(),
+            &parse_schema("node B { q: String } edge E: B -> B @rename_from(A) {}").unwrap(),
         )
         .unwrap();
         assert!(resolve_schema_ir(&accepted, &cross_kind).is_err());
 
         let cross_owner = compile_schema_shape(
-            &parse_schema("node A {} node B { moved: String @rename_from(\"p\") }").unwrap(),
+            &parse_schema("node A {} node B { moved: String @rename_from(p) }").unwrap(),
         )
         .unwrap();
         assert!(resolve_schema_ir(&accepted, &cross_owner).is_err());
@@ -2921,10 +2919,9 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
 
     #[test]
     fn initialization_rename_hints_are_inert_and_not_persisted() {
-        let source = parse_schema(
-            "node Person @rename_from(\"Old\") { name: String @rename_from(\"old_name\") }",
-        )
-        .unwrap();
+        let source =
+            parse_schema("node Person @rename_from(Old) { name: String @rename_from(old_name) }")
+                .unwrap();
         let shape = compile_schema_shape(&source).unwrap();
         let resolution = initialize_schema_ir(domain(), &shape).unwrap();
         assert_eq!(resolution.diagnostics.len(), 2);

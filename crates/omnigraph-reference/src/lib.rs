@@ -1118,7 +1118,7 @@ impl<'a> Interpreter<'a> {
                     // round that adds no row. Without a budget the rounds
                     // end: every round but the last adds a row, and the
                     // rows are drawn from the graph's references and stored
-                    // values, a finite domain. With `@budget(rounds = n)`
+                    // values, a finite domain. With `@budget(rounds: n)`
                     // an n-th round that still adds a row fails the read
                     // (`E7`), never returning a relation short of the
                     // fixpoint.

@@ -37,8 +37,8 @@ fn test_embed_source_records_model_kwarg() {
         r#"
 node Doc {
 title: String
-embedding: Vector(3) @embed("title", model="openai/text-embedding-3-large")
-plain: Vector(3) @embed("title")
+embedding: Vector(3) @embed(title, model:"openai/text-embedding-3-large")
+plain: Vector(3) @embed(title)
 }
 "#,
     )

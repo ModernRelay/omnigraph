@@ -1,5 +1,5 @@
 //! Full-text analysis declared on a String property:
-//! `@index(fulltext, analyzer = "<profile>", scorer = "<scorer>")`
+//! `@index(fulltext, analyzer: <profile>, scorer: <scorer>)`
 //! (the GQ 3 RFC, section 4, Schema: Text).
 //!
 //! A profile names one immutable pipeline. Every setting of it is spelled

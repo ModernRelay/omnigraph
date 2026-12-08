@@ -1,7 +1,7 @@
 //! The product rule (the GQ 3 RFC, the derived forms and
 //! "Added: two elements of `match`"): two patterns that share no variable
 //! multiply their rows by a product only when every component but one is
-//! pinned to one row by a `@key` equality in `where`, and are otherwise
+//! pinned to one row by a `@key` equality test, and are otherwise
 //! `T81`, whose fix joins the components through a triple or writes the
 //! product as a named relation.
 
@@ -186,7 +186,7 @@ fn every_scope_applies_the_rule() {
 
 /// What joins two components: an element that reads a variable of each. A
 /// `from` correlated on a variable joins its component, and one that reads
-/// nothing is the product written out; a `let` value, the `where` and a block
+/// nothing is the product written out; a `let` value, a test and a block
 /// in it read rows rather than produce them, so they join nothing.
 #[test]
 fn only_an_element_that_produces_rows_joins_components() {

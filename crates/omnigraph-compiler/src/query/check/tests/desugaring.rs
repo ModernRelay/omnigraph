@@ -24,7 +24,7 @@ use crate::types::{Direction, ExprType, PropType, ScalarType};
 /// full-text index declares an analyzer.
 fn catalog() -> Catalog {
     let schema = format!(
-        "{}\nedge Likes: Person -> Person\nnode Note {{ slug: String @key  text: String @index(fulltext, analyzer = \"english_v1\") }}\n",
+        "{}\nedge Likes: Person -> Person\nnode Note {{ slug: String @key  text: String @index(fulltext, analyzer: english_v1) }}\n",
         super::SCHEMA
     );
     build_catalog(&parse_schema(&schema).unwrap()).unwrap()
@@ -443,7 +443,7 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
         ),
         (
             "union(rel, rel, …): Union, folded from the left",
-            "query f() { match { from union({ match { $c: Company } return { $c } }, { match { $d: Company } return { $d as c } }, { match { $e: Company } return { $e as c } }) } return { $c } }",
+            "query f() { match { from union({ match { $c: Company } return { $c } }, { match { $d: Company } return { $d as $c } }, { match { $e: Company } return { $e as $c } }) } return { $c } }",
             {
                 let arm = |v: &str| Term::Project {
                     fails: false,
@@ -671,11 +671,11 @@ const FORMS: &[(&str, &str)] = &[
     ),
     (
         "union_flat",
-        "query f() { match { from union({ match { $c: Company } return { $c } }, { match { $d: Company } return { $d as c } }, { match { $e: Company } return { $e as c } }) } return { $c } }",
+        "query f() { match { from union({ match { $c: Company } return { $c } }, { match { $d: Company } return { $d as $c } }, { match { $e: Company } return { $e as $c } }) } return { $c } }",
     ),
     (
         "union_nested",
-        "query f() { match { from union(union({ match { $c: Company } return { $c } }, { match { $d: Company } return { $d as c } }), { match { $e: Company } return { $e as c } }) } return { $c } }",
+        "query f() { match { from union(union({ match { $c: Company } return { $c } }, { match { $d: Company } return { $d as $c } }), { match { $e: Company } return { $e as $c } }) } return { $c } }",
     ),
     (
         "alternation",
@@ -719,7 +719,7 @@ const FORMS: &[(&str, &str)] = &[
     ),
     (
         "alias_same_name",
-        "query f() { match { $p: Person } return { $p as p } }",
+        "query f() { match { $p: Person } return { $p as $p } }",
     ),
     (
         "no_alias",
@@ -739,7 +739,7 @@ const FORMS: &[(&str, &str)] = &[
     ),
     (
         "bm25_terms_all",
-        "query f($s: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, terms($s)) as $score } return { $d } }",
+        "query f($s: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, terms($s, mode: all)) as $score } return { $d } }",
     ),
     (
         "rrf_default_k",
@@ -747,7 +747,7 @@ const FORMS: &[(&str, &str)] = &[
     ),
     (
         "rrf_k_60",
-        "query f($s: String, $v: Vector(3)) { match { let $docs = { match { $d: Doc } return { $d } }, from rrf(nearest($docs, $d.embedding, $v, k: 5), bm25($docs, $d.body, $s), k: 60) as $score } return { $d } }",
+        "query f($s: String, $v: Vector(3)) { match { let $docs = { match { $d: Doc } return { $d } }, from rrf(nearest($docs, $d.embedding, $v, k: 5), bm25($docs, $d.body, $s), rank_constant: 60) as $score } return { $d } }",
     ),
     (
         "let_rel_then_from",
@@ -775,7 +775,7 @@ const FORMS: &[(&str, &str)] = &[
     ),
     (
         "return_expression",
-        "query f() { match { $p: Person } return { $p.age as a } }",
+        "query f() { match { $p: Person } return { $p.age as $a } }",
     ),
     (
         "match_terms_any",
@@ -922,7 +922,7 @@ fn two_forms_share_a_term_only_when_lint_names_one_canonical() {
 
 /// A grouped relation: a derived relation for every row to consume.
 const GROUPED: &str =
-    "{ match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as n } }";
+    "{ match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as $n } }";
 
 #[test]
 fn the_closure_table() {
@@ -948,14 +948,14 @@ fn the_closure_table() {
     rows.insert(
         "Union arms, types disagree",
         refuse(
-            &format!("query q() {{ match {{ from union({{ match {{ from {GROUPED} }} return {{ $c, $n }} }}, {{ match {{ $x: Company }} return {{ $x as c, $x.name as n }} }}) }} return {{ $c }} }}"),
+            &format!("query q() {{ match {{ from union({{ match {{ from {GROUPED} }} return {{ $c, $n }} }}, {{ match {{ $x: Company }} return {{ $x as $c, $x.name as $n }} }}) }} return {{ $c }} }}"),
             "T73",
             "union arm 2's column `n`",
         ),
     );
     rows.insert(
         "Group, Project, Filter, Order, Cut input",
-        accept(&format!("query q() {{ match {{ from {GROUPED}, $n > 1 }} return {{ avg($n) as mean, max($n) as largest, count($c) as k }} order {{ mean desc }} limit 1 }}")),
+        accept(&format!("query q() {{ match {{ from {GROUPED}, $n > 1 }} return {{ avg($n) as $mean, max($n) as $largest, count($c) as $k }} order {{ $mean desc }} limit 1 }}")),
     );
     rows.insert(
         "Expand source, a node column",
@@ -966,14 +966,14 @@ fn the_closure_table() {
     rows.insert(
         "Expand source, no node column",
         refuse(
-            "query q() { match { from { match { $p: Person } return { $p.handle as h } }, $h knows $x } return { $x } }",
+            "query q() { match { from { match { $p: Person } return { $p.handle as $h } }, $h knows $x } return { $x } }",
             "T23",
             "nothing to traverse from",
         ),
     );
     rows.insert(
         "Score, ApproxTopK population, ranked column named",
-        accept("query q($v: Vector(3)) { match { let $pop = { match { from { match { $p: Person, $d: Doc, $p authored $d } return { $d, count($p) as authors } }, $authors > 1 } return { $d, $authors } }, from nearest($pop, $d.embedding, $v, k: 5) as $distance } return { $d, $authors, $distance } }"),
+        accept("query q($v: Vector(3)) { match { let $pop = { match { from { match { $p: Person, $d: Doc, $p authored $d } return { $d, count($p) as $authors } }, $authors > 1 } return { $d, $authors } }, from nearest($pop, $d.embedding, $v, k: 5) as $distance } return { $d, $authors, $distance } }"),
     );
     rows.insert(
         "Score population, ranked column not a node column",
@@ -985,7 +985,7 @@ fn the_closure_table() {
     );
     rows.insert(
         "Fuse arms, scored, over one node column",
-        accept("query q($s: String, $v: Vector(3)) { match { let $docs = { match { from { match { $p: Person, $d: Doc, $p authored $d } return { $d, count($p) as a } } } return { $d } }, from rrf(nearest($docs, $d.embedding, $v, k: 5), bm25($docs, $d.body, $s)) as $score } return { $d, $score } }"),
+        accept("query q($s: String, $v: Vector(3)) { match { let $docs = { match { from { match { $p: Person, $d: Doc, $p authored $d } return { $d, count($p) as $a } } } return { $d } }, from rrf(nearest($docs, $d.embedding, $v, k: 5), bm25($docs, $d.body, $s)) as $score } return { $d, $score } }"),
     );
     rows.insert(
         "Fuse arms over two node columns",
@@ -1011,7 +1011,7 @@ fn the_closure_table() {
     rows.insert(
         "Fix body, a negation over it",
         refuse(
-            "query bad($from: String) { match { from union({ match { $p: Person, $p.handle = $from } return { $p as m } }, { match { $q: Person, not exists { from bad($from), $m knows $q } } return { $q as m } }) } return distinct { $m } }",
+            "query bad($from: String) { match { from union({ match { $p: Person, $p.handle = $from } return { $p as $m } }, { match { $q: Person, not exists { from bad($from), $m knows $q } } return { $q as $m } }) } return distinct { $m } }",
             "T70",
             "not monotone",
         ),
@@ -1044,14 +1044,14 @@ fn the_closure_table() {
         "a sink inside a read, in the body",
         refuse(
             "query q() { match { $p: Person, delete $p } return { $p } }",
-            "Q018",
+            "Q024",
             "`delete` is a bare name",
         ),
     );
     rows.insert(
         "a sink inside a read, through a call",
         refuse(
-            "query w($h: String) { insert Person { handle: $h, name: $h } }\nquery q() { match { from w(\"a\") } return { 1 as one } }",
+            "query w($h: String) { insert Person { handle: $h, name: $h } }\nquery q() { match { from w(\"a\") } return { 1 as $one } }",
             "T74",
             "never from a write",
         ),

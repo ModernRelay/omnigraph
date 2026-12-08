@@ -30,8 +30,8 @@ use super::statement::{
 use super::*;
 use super::{QueryParser, Rule};
 use crate::query::codes::{
-    Q001, Q002, Q004, Q005, Q007, Q008, Q009, Q010, Q011, Q012, Q013, Q014, Q015, Q016, Q018, Q019,
-    Q020, Q021, Q025, T83,
+    Q001, Q002, Q004, Q005, Q007, Q008, Q009, Q010, Q011, Q012, Q013, Q014, Q015, Q016, Q019, Q020,
+    Q023, Q024, Q025, Q026, T83,
 };
 use crate::query::diagnostic::{
     Applicability, LineIndex, Position, QueryCode, QueryDiagnostic, Suggestion, TextEdit,
@@ -379,8 +379,21 @@ fn respellings_within(span: (usize, usize)) -> Respellings {
 fn lexical_respellings(input: &str, file: &Pair<Rule>) -> String {
     let mut normalized = input.as_bytes().to_vec();
     let mut found: Vec<(&'static str, (usize, usize), String)> = Vec::new();
+    // A recognized construct of another language (`LIKE`, `BETWEEN … AND`)
+    // is refused whole, its fix writing its keywords in GQ's spelling: its
+    // letter case is no refusal of its own.
+    let recognized: Vec<(usize, usize)> = file
+        .clone()
+        .into_inner()
+        .flatten()
+        .filter(|p| format!("{:?}", p.as_rule()).ends_with("_rec"))
+        .map(|p| (p.as_span().start(), p.as_span().end()))
+        .collect();
     for p in file.clone().into_inner().flatten() {
         let (s, e) = (p.as_span().start(), p.as_span().end());
+        if recognized.iter().any(|&(rs, re)| rs <= s && e <= re) {
+            continue;
+        }
         let text = p.as_str();
         let rule = p.as_rule();
         let keyword = matches!(
@@ -417,10 +430,37 @@ fn lexical_respellings(input: &str, file: &Pair<Rule>) -> String {
             _ => {}
         }
     }
+    // Each is a spelling another language gives a GQ form, refused with the
+    // form as its fix (`Q014`); the builder reads the normalized source so
+    // the refusals of the same text that do not follow from it are found too.
     for (code, span, fix) in found {
-        respelled(code, input, span, fix);
+        recovered::<()>(Err(second_spelling(code, input, span, fix)));
     }
     String::from_utf8(normalized).expect("ASCII case and `<>` edits keep UTF-8")
+}
+
+/// `Q014` for a second spelling of a form the language spells once (the GQ
+/// 3 RFC, 2026-12-04 and 2026-12-05): `||` for `concat`, `<>` for `!=`, a
+/// single-quoted string, and a keyword or registry name in another letter
+/// case; `code` names which, as the respelling records it.
+fn second_spelling(code: &str, input: &str, span: (usize, usize), fix: String) -> Refusal {
+    let written = &input[span.0..span.1];
+    let message = match code {
+        "L213" => format!("`||` is not GQ; a joined string is `{fix}`"),
+        "L214" => "`<>` is not GQ; inequality is `!=`".to_string(),
+        "L215" => "a string is double-quoted; a single-quoted one is not GQ".to_string(),
+        _ => {
+            format!("`{written}` is not GQ's spelling: keywords and registry names are lower case")
+        }
+    };
+    refusal(
+        input,
+        Q014,
+        message,
+        span,
+        vec![edit(span.0, span.1, fix)],
+        MACHINE,
+    )
 }
 
 /// A boundary of the builder (a declaration, an element, a return item, an
@@ -786,6 +826,23 @@ fn structural_scoped(input: &str) -> std::result::Result<(SourceFile, Vec<DeclNa
         }
         built => {
             refusals.extend(built.err());
+            // A second spelling inside another one's construct is no refusal
+            // of its own: the outer fix prints the construct from the tree,
+            // in GQ's spelling (`Upper($p.name) || '!'` is fixed whole to
+            // `concat(upper($p.name), "!")`).
+            let second: Vec<(usize, usize)> = refusals
+                .iter()
+                .filter(|r| r.diagnostic.code.as_str() == "Q014")
+                .filter_map(|r| r.span)
+                .collect();
+            refusals.retain(|r| {
+                r.diagnostic.code.as_str() != "Q014"
+                    || !r.span.is_some_and(|(s, e)| {
+                        second
+                            .iter()
+                            .any(|&(os, oe)| os <= s && e <= oe && (os, oe) != (s, e))
+                    })
+            });
             refusals.sort_by_key(|r| r.span.map_or(0, |(start, _)| start));
             Err(Refused::Builder(refusals.into_iter().map(keep).collect()))
         }
@@ -1229,7 +1286,23 @@ fn decl(pair: Pair<Rule>) -> R<Decl> {
         annotations,
         write_mode,
         body,
-        respellings: respellings_within(decl_span),
+        respellings: {
+            // `||` runs are refused (`Q014`); `case` stays a lint finding.
+            let mut found = respellings_within(decl_span);
+            found.0.retain(|r| {
+                if r.code == "L213" {
+                    recovered::<()>(Err(second_spelling(
+                        r.code,
+                        input,
+                        (r.start, r.end),
+                        r.fix.clone(),
+                    )));
+                    return false;
+                }
+                true
+            });
+            found
+        },
     })
 }
 
@@ -1317,7 +1390,7 @@ fn annotation(pair: Pair<Rule>) -> R<Annotation> {
                 let key = kv.next().unwrap().as_str().to_string();
                 AnnotationArg::Named(key, annotation_value(kv.next().unwrap())?)
             }
-            Rule::annotation_colon_rec => {
+            Rule::annotation_eq_rec => {
                 let mut kv = a.clone().into_inner();
                 let key = kv.next().unwrap();
                 let value = kv.next().unwrap();
@@ -1325,10 +1398,10 @@ fn annotation(pair: Pair<Rule>) -> R<Annotation> {
                 let (vs, _) = span_of(&value);
                 return Err(refusal(
                     input,
-                    Q021,
-                    "an annotation's named argument is written `name = value`, as in `.pg`",
+                    Q023,
+                    "a named argument is written `name: value`, as in calls and schemas; `=` is comparison and `let`'s binder",
                     whole,
-                    vec![edit(ke, vs, " = ")],
+                    vec![edit(ke, vs, ": ")],
                     MACHINE,
                 ));
             }
@@ -1585,7 +1658,20 @@ fn read_tail(input: &str, body: &mut ReadBody, tail: Vec<Pair<Rule>>) -> R<()> {
                 for o in section.clone().into_inner() {
                     if o.as_rule() == Rule::ordering {
                         body.spans.order.push(source_span(&o));
-                        body.order.extend(recovered(ordering(o)));
+                        // `$x as $x` names the variable's own column: a
+                        // key `$x` reads the variable, as without the alias.
+                        let aliases: Vec<String> = body
+                            .projections
+                            .iter()
+                            .filter_map(|p| p.alias.clone())
+                            .filter(|a| {
+                                !body
+                                    .projections
+                                    .iter()
+                                    .any(|p| p.expr == Expr::Variable(a.clone()))
+                            })
+                            .collect();
+                        body.order.extend(recovered(ordering(o, &aliases)));
                     }
                 }
                 order_pair = Some(section);
@@ -1678,7 +1764,7 @@ fn read_tail(input: &str, body: &mut ReadBody, tail: Vec<Pair<Rule>>) -> R<()> {
                     Q014,
                     "`having` is SQL's; a grouped result is filtered by drawing it with `from` and filtering its rows",
                     span,
-                    "match { from { match { … } return { $c, count($p) as n } }, $n > 3 } return { … }",
+                    "match { from { match { … } return { $c, count($p) as $n } }, $n > 3 } return { … }",
                 ));
             }
             other => unreachable!("grammar: read_tail holds no {other:?}"),
@@ -1687,7 +1773,26 @@ fn read_tail(input: &str, body: &mut ReadBody, tail: Vec<Pair<Rule>>) -> R<()> {
     Ok(())
 }
 
-fn ordering(pair: Pair<Rule>) -> R<Ordering> {
+/// `Q026` for an alias written bare after `as`: a name the query binds is
+/// written `$n` where it is declared, the result column keeping the bare
+/// name.
+fn bare_alias(name: &Pair<Rule>) -> Refusal {
+    let input = input_of(name);
+    let (s, e) = span_of(name);
+    refusal(
+        input,
+        Q026,
+        format!(
+            "an alias is written `${0}`, as every name the query binds is; the result column is still `{0}`",
+            name.as_str()
+        ),
+        (s, e),
+        vec![edit(s, s, "$")],
+        MACHINE,
+    )
+}
+
+fn ordering(pair: Pair<Rule>, aliases: &[String]) -> R<Ordering> {
     let input = input_of(&pair);
     let first = pair.clone().into_inner().next().unwrap();
     if first.as_rule() == Rule::dir_first_rec {
@@ -1710,10 +1815,32 @@ fn ordering(pair: Pair<Rule>) -> R<Ordering> {
     }
     let mut parts = pair.into_inner();
     let key = parts.next().unwrap();
-    // A whole key that is a bare name is a return alias.
-    let expr = match lone(&key, Rule::bare_name_rec) {
-        Some(name) => Expr::Ident(name.as_str().to_string()),
-        None => expr(key)?,
+    // A whole key `$n` naming a return alias reads the alias's column; a
+    // bare name is no value, in `order` as anywhere (`Q024`).
+    let bare = lone(&key, Rule::bare_name_rec).or_else(|| {
+        lone(&key, Rule::reserved_property).filter(|w| !w.as_str().eq_ignore_ascii_case("null"))
+    });
+    let expr = match (bare, lone(&key, Rule::variable)) {
+        (Some(name), _) => {
+            let word = name.as_str();
+            let (s, e) = span_of(&name);
+            let message = format!(
+                "`{word}` in `order` is a bare name; a return alias is read as `${word}`, as every name the query binds is"
+            );
+            let known = aliases.iter().any(|a| a == word)
+                || with_ctx(|c| {
+                    c.params.iter().any(|p| p == word) || c.bindings.iter().any(|(v, _)| v == word)
+                });
+            return Err(if known {
+                refusal(input, Q024, message, (s, e), vec![edit(s, s, "$")], MACHINE)
+            } else {
+                refusal_note(input, Q024, message, (s, e), format!("${word}"))
+            });
+        }
+        (None, Some(v)) if aliases.iter().any(|a| *a == v.as_str()[1..]) => {
+            Expr::Ident(v.as_str()[1..].to_string())
+        }
+        _ => expr(key)?,
     };
     let mut descending = None;
     let mut nulls_first = None;
@@ -1751,12 +1878,16 @@ fn projection(pair: Pair<Rule>) -> R<Projection> {
             return Err(refusal(
                 input,
                 Q014,
-                format!("{sep} is written `value as alias` in GQ"),
+                format!("{sep} is written `value as $alias` in GQ"),
                 span,
                 vec![edit(
                     span.0,
                     span.1,
-                    format!("{} as {}", token_text(&value).trim(), name.as_str()),
+                    format!(
+                        "{} as ${}",
+                        token_text(&value).trim(),
+                        name.as_str().trim_start_matches('$')
+                    ),
                 )],
                 MACHINE,
             ));
@@ -1797,7 +1928,7 @@ fn projection(pair: Pair<Rule>) -> R<Projection> {
             Rule::reserved_alias => {
                 let (s, e) = span_of(&name);
                 let word = name.as_str();
-                let renamed = format!("{word}_");
+                let renamed = format!("${word}_");
                 let mut edits = vec![edit(s, e, renamed.clone())];
                 // The alias's uses as whole `order` keys are renamed too.
                 edits.extend(with_ctx(|c| {
@@ -1842,11 +1973,12 @@ fn projection(pair: Pair<Rule>) -> R<Projection> {
                     Q014,
                     "an alias is a name, not a string",
                     span_of(&part),
-                    vec![edit(s, e, snake)],
+                    vec![edit(s, e, format!("${snake}"))],
                     MACHINE,
                 ));
             }
-            _ => alias = Some(name.as_str().to_string()),
+            Rule::bare_alias_rec => return Err(bare_alias(&name)),
+            _ => alias = Some(name.as_str()[1..].to_string()),
         }
     }
     Ok(Projection { expr: e, alias })
@@ -2774,10 +2906,7 @@ fn children<'i>(p: &Pair<'i, Rule>, rule: Rule) -> Vec<Pair<'i, Rule>> {
 /// its last element's last token.
 fn list_end(m: &Pair<Rule>) -> Option<usize> {
     let list = child(m, Rule::elements)?;
-    let last = list
-        .into_inner()
-        .filter(|c| c.as_rule() == Rule::element)
-        .last()?;
+    let last = list.into_inner().rfind(|c| c.as_rule() == Rule::element)?;
     Some(token_end(&last))
 }
 
@@ -3139,11 +3268,22 @@ fn element_span(p: &Pair<Rule>) -> SourceSpan {
     let c = kind(p);
     if c.as_rule() == Rule::traversal {
         let ends: Vec<Pair<Rule>> = c
+            .clone()
             .into_inner()
             .filter(|e| e.as_rule() == Rule::variable)
             .collect();
         if let [src, dst] = ends.as_slice() {
             span.ranges = vec![written_range(src), written_range(dst)];
+            // The edge's name, where one is named alone: a fix of its
+            // spelling replaces it.
+            let names: Vec<Pair<Rule>> = c
+                .into_inner()
+                .flatten()
+                .filter(|e| e.as_rule() == Rule::edge_ident)
+                .collect();
+            if let [name] = names.as_slice() {
+                span.ranges.push(written_range(name));
+            }
         }
     } else if c.as_rule() == Rule::from_clause
         && let Some(rel) = c.into_inner().find(|e| e.as_rule() == Rule::relation_expr)
@@ -3166,8 +3306,7 @@ fn where_refusal(list: &Pair<Rule>, where_recs: &[Pair<Rule>], region: (usize, u
     let last = list
         .clone()
         .into_inner()
-        .filter(|c| c.as_rule() == Rule::element)
-        .last()
+        .rfind(|c| c.as_rule() == Rule::element)
         .expect("grammar: a list holds an element");
     let at = token_end(&last);
     let appended: String = where_recs
@@ -3334,7 +3473,7 @@ fn keyword_filter(k: &Pair<Rule>) -> Option<Refusal> {
         ),
         _ => return None,
     };
-    Some(refusal_note(input, Q018, message, span, note))
+    Some(refusal_note(input, Q024, message, span, note))
 }
 
 /// `$a knows*{1,3} $b` drops the star; `$a knows* $b` has no bounds to keep,
@@ -3368,11 +3507,19 @@ fn star_range(input: &str, triple: &Pair<Rule>) -> Refusal {
 /// Cypher's `… WITH x, agg AS n …`: the elements before it become an inline
 /// read whose `return` is the `with` items, drawn with `from`.
 fn with_clause(input: &str, before: &[Pair<Rule>], with: &Pair<Rule>) -> Refusal {
-    let items: Vec<&str> = with
+    // Each item as a return item: a bare alias is written `$n`.
+    let items: Vec<String> = with
         .clone()
         .into_inner()
         .filter(|p| p.as_rule() == Rule::with_item)
-        .map(|p| token_text(&p).trim())
+        .map(|p| {
+            let mut parts = p.clone().into_inner();
+            let value = parts.next().expect("grammar: a with item's value");
+            match parts.find(|a| a.as_rule() == Rule::expr_ident) {
+                Some(alias) => format!("{} as ${}", token_text(&value).trim(), alias.as_str()),
+                None => token_text(&p).trim().to_string(),
+            }
+        })
         .collect();
     let message = "`with` is Cypher's; GQ draws an intermediate result with `from { match { … } return { … } }`";
     let Some(first) = before.first() else {
@@ -3446,9 +3593,15 @@ fn element(pair: Pair<Rule>, before: &[Pair<Rule>]) -> R<Element> {
             Rule::from_clause => {
                 let mut inner = c.into_inner();
                 let rel = inner.find(|p| p.as_rule() == Rule::relation_expr).unwrap();
-                let score = inner
-                    .find(|p| p.as_rule() == Rule::variable)
-                    .map(|v| v.as_str()[1..].to_string());
+                let named =
+                    inner.find(|p| matches!(p.as_rule(), Rule::variable | Rule::bare_alias_rec));
+                if let Some(bare) = named
+                    .as_ref()
+                    .filter(|p| p.as_rule() == Rule::bare_alias_rec)
+                {
+                    return Err(bare_alias(bare));
+                }
+                let score = named.map(|v| v.as_str()[1..].to_string());
                 Ok(Element::From {
                     rel: relation(rel)?,
                     score,
@@ -3921,7 +4074,15 @@ fn traversal(pair: Pair<Rule>) -> R<Traversal> {
     let mut max_hops = Some(1);
     let mut next = inner.next().unwrap();
     if next.as_rule() == Rule::traversal_bounds {
+        let input = input_of(&next);
+        let bounds = span_of(&next);
         let (min, max) = parse_traversal_bounds(next).map_err(into_diagnostic)?;
+        // `knows{1,1}` is the single hop `knows`: lint names the range
+        // (`L218`) with its removal as the fix.
+        if (min, max) == (1, Some(1)) {
+            let end = input[..bounds.1].trim_end().len();
+            respelled("L218", input, (bounds.0, end), String::new());
+        }
         min_hops = min;
         max_hops = max;
         next = inner.next().unwrap();
@@ -3967,8 +4128,50 @@ fn edge_selector(pair: Pair<Rule>) -> R<EdgeSelector> {
 fn edge_name(pair: Pair<Rule>) -> R<String> {
     match pair.as_rule() {
         Rule::catalogue_edge | Rule::edge_ident => Ok(pair.as_str().to_string()),
+        Rule::quoted_edge_rec => Err(quoted_edge(&pair)),
         _ => parse_edge_name(pair).map_err(into_diagnostic),
     }
+}
+
+/// `Q012` for a quoted edge name: an edge has one spelling, its triple
+/// spelling written bare. A quoted reserved word names an edge a schema
+/// declared before the rule; it is reached through an edge binding until
+/// the schema renames it.
+fn quoted_edge(pair: &Pair<Rule>) -> Refusal {
+    let input = input_of(pair);
+    let span = span_of(pair);
+    let lit = pair
+        .clone()
+        .into_inner()
+        .next()
+        .expect("grammar: a quoted name");
+    let name = parse_string_lit(&lit).unwrap_or_default();
+    let bare = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let reserved = crate::schema::parser::RESERVED_WORDS.contains(&name.as_str());
+    if bare && !reserved {
+        return refusal(
+            input,
+            Q012,
+            format!("an edge name is written bare: `{name}`, not `\"{name}\"`"),
+            span,
+            vec![edit(span.0, span.1, name)],
+            MACHINE,
+        );
+    }
+    let declared = upper_first(&name);
+    refusal_note(
+        input,
+        Q012,
+        format!(
+            "an edge name is written bare, and `{name}` is a reserved word, which names no edge: bind its edges with `$k: {declared}` until the schema renames it under `@rename_from`"
+        ),
+        span,
+        format!("$k: {declared}"),
+    )
 }
 
 fn into_diagnostic(error: CompilerError) -> Refusal {
@@ -4012,7 +4215,9 @@ fn relation(pair: Pair<Rule>) -> R<RelExpr> {
 
 fn call(pair: Pair<Rule>) -> R<Call> {
     let span = pair.as_span();
-    let at = SourceSpan::of(span.get_input(), span.start(), span.end());
+    // `ranges` holds each option's name, in order: where a fix of the name
+    // writes.
+    let mut at = SourceSpan::of(span.get_input(), span.start(), span.end());
     let mut name = String::new();
     let mut args = Vec::new();
     let mut options = Vec::new();
@@ -4045,7 +4250,9 @@ fn call(pair: Pair<Rule>) -> R<Call> {
                         }
                         _ => {
                             let mut kv = a.into_inner();
-                            let key = kv.next().unwrap().as_str().to_string();
+                            let key = kv.next().unwrap();
+                            at.ranges.push(span_of(&key));
+                            let key = key.as_str().to_string();
                             let value = kv.next().unwrap();
                             // A whole option value may be a bare word, the
                             // option's enumerated value (`terms($q, mode: any)`,
@@ -4419,7 +4626,9 @@ fn arithmetic(input: &str, pair: Pair<Rule>) -> R<Expr> {
                     at: SourceSpan::of(input, start, right_end),
                 };
                 left = Expr::Call(call);
-                // The run's latest extent replaces the earlier record.
+                // The run's latest extent replaces the earlier record; the
+                // run is refused with its `concat` (`second_spelling`) when
+                // its declaration is built.
                 RESPELLINGS.with(|r| {
                     r.borrow_mut()
                         .retain(|x| !(x.code == "L213" && x.start == start && x.end <= right_end))
@@ -4474,7 +4683,7 @@ fn bare_name(word: Pair<Rule>) -> Refusal {
         return refusal_note(
             input,
             Q014,
-            "`as` names a return item's column (`<item> as name`); a binding names its variable with `$`, `$p: Person`",
+            "`as` names a return item's column (`<item> as $name`); a binding names its variable with `$`, `$p: Person`",
             span,
             "remove it",
         );
@@ -4502,12 +4711,12 @@ fn bare_name(word: Pair<Rule>) -> Refusal {
         )
     });
     let message = format!(
-        "`{w}` is a bare name, which is not a value in a read: a property is `$x.{w}`, a parameter `${w}`, a string `\"{w}\"`; a bare name is a return alias in `order` only"
+        "`{w}` is a bare name, which is not a value in a read: a property is `$x.{w}`, a parameter or a return alias `${w}`, a string `\"{w}\"`"
     );
     if param {
         return refusal(
             input,
-            Q018,
+            Q024,
             message,
             span,
             vec![edit(span.0, span.0, "$")],
@@ -4517,14 +4726,14 @@ fn bare_name(word: Pair<Rule>) -> Refusal {
     if let Some(v) = single {
         return refusal(
             input,
-            Q018,
+            Q024,
             message,
             span,
             vec![edit(span.0, span.0, format!("${v}."))],
             REVIEW,
         );
     }
-    refusal_note(input, Q018, message, span, format!("$x.{w}"))
+    refusal_note(input, Q024, message, span, format!("$x.{w}"))
 }
 
 fn operand(pair: Pair<Rule>) -> R<Expr> {

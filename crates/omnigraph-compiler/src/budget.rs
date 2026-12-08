@@ -1,7 +1,7 @@
 //! The plan budget's meter (the GQ 3 RFC, section 2, `Call` and the plan
 //! budget; invariant 11).
 //!
-//! A declaration's plan budget, `@budget(plan = n)` or
+//! A declaration's plan budget, `@budget(plan: n)` or
 //! [`DEFAULT_PLAN_BUDGET`](crate::ir::core::DEFAULT_PLAN_BUDGET), bounds the
 //! work of turning it into a plan, counted in one unit and charged to one
 //! counter as the work happens:
