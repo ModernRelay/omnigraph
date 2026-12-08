@@ -72,15 +72,14 @@ fix.
 | Older form | GQ 3 | Code |
 |---|---|---|
 | `mutation name(…) { … }` | `query name(…) { … }` | `Q009` |
-| a filter clause in `match`, `match { $p: Person  $p.age > 30 }` | a conjunct of the `where` after the braces, in written order, joined by `and`: `match { $p: Person } where $p.age > 30` | `Q017` |
-| `$x: T { p: v }` | `$x: T` and the conjunct `$x.p = v`, leading the `where`; over a list property, the next pass's `"v" in $x.p` | `Q010`, then `T7` |
+| a filter clause in `match` or a block, `match { $p: Person  $p.age > 30 }` | the same clause in its place, a test of the list, with commas: `match { $p: Person, $p.age > 30 }` | `Q016` |
+| `$x: T { p: v }` | `$x: T` and the test after it, `$x: T, $x.p = v`; over a list property, the next pass's `"v" in $x.p` | `Q010`, then `T7` |
 | elements, `return` items, order keys, arguments or assignments separated by whitespace | commas | `Q016` |
-| `not { P }` | `not exists { P }` in `where` | `Q012` |
+| `not { P }` | `not exists { P }`, a test where it stands | `Q012` |
 | `not { φ }`, a block holding only filters, `not { $p.age > 30 }` | `not coalesce(φ, false)`, which keeps the rows a null `φ` kept | `Q012` |
-| a block whose only element re-mentions an outer binding to filter it, `not exists { $p: Person where $p.name = "bob" }` | that filter, `not ($p.name = "bob")`, or `not coalesce($p.age > 30, false)` where the predicate can be null; under `count` or an aggregate, the scalar the block folds to, as in the next row | `T68` |
-| a block holding only filters under `exists`, `count` or an aggregate, `count { $p.age > 30 } > 0` | the scalar the block folds to over the one row it tests: `coalesce(φ, false)` for `exists`, `if(coalesce(φ, false), 1, 0)` for `count`, `if(coalesce(φ, false) and e is not null, 1, 0)` for `count(e)`, `if(coalesce(φ, false), e, null)` for `min` and `max`, and the same over `cast(e, F64)` for `sum` and `avg`; `collect`, `stddev` and `percentile` print no edit | `Q017` |
-| a block's filter clauses, beside its other elements | the block's own `where`, inside its braces | `Q017` |
-| a block among the elements naming a variable that only a later element binds, `$p: Person  exists { $p knows $x }  $x: Company` | the block kept where it was written as `let $block = exists { … }`, and the conjunct `$block`: a block among the elements correlated only on the names bound before it, and in the `where` it would read the later binding | `Q017` |
+| a block whose only element re-mentions an outer binding to filter it, `not exists { $p: Person, $p.name = "bob" }` | that filter, `not ($p.name = "bob")`, or `not coalesce($p.age > 30, false)` where the predicate can be null; under `count` or an aggregate, the scalar the block folds to over the one row it tests, `if(φ, 1, 0)` for `count` | `T68` |
+| a block holding only filters under `exists`, `count` or an aggregate, `count { $p.age > 30 } > 0` | the same block: a block of tests alone tests the row it is written on, and answers as before | none |
+| a block among the elements naming a variable that only a later element binds, `$p: Person  exists { $p knows $x }  $x: Company` | the block kept where it was written, a test: a test correlates only on the names bound before it, as the block did, and its new name is bound inside it | `Q016`, then `T84` |
 | a block, `optional` or inline read naming a new variable only in a triple, `count { $p worksAt $c }` | the binding inserted with the edge's end type, `count { $c: Company, $p worksAt $c }` | `T84` |
 | a triple written against its edge's declared direction, `$c worksAt $p` | the ends swapped, `$p worksAt $c` | `T82` |
 | two pattern components that share no variable, neither key-pinned | a triple joining them, or the product as a named relation drawn with `from` | `T81` |
@@ -89,15 +88,16 @@ fix.
 | `$x.title starts_with "O"` | `starts_with($x.title, "O")` | `T7` |
 | `search($x.t, $q)`, `match_text($x.t, $q)` | `match_terms($x.t, terms($q, mode: any))` | `T6` |
 | `fuzzy($x.t, $q)`, `fuzzy($x.t, $q, n)` | `match_terms($x.t, terms($q, mode: any, max_edits: 2))`, or `max_edits: n` for the third argument (none for `0`); every removed lexical call's fix is a machine edit | `T6` |
-| `delete T where φ` | `match { $x: T } where φ′  delete $x`: each bare property is written `$x.p`, and an edge's `from` and `to` are `$x.@src` and `$x.@dst` | `Q008` |
-| `update T set { … } where φ` | `match { $x: T } where φ′  update $x set { … }`, a bare property in an assignment written `$x.p` | `Q008` |
+| `delete T where φ` | `match { $x: T, φ′ }  delete $x`: each bare property is written `$x.p`, and an edge's `from` and `to` are `$x.@src` and `$x.@dst` | `Q008` |
+| `update T set { … } where φ` | `match { $x: T, φ′ }  update $x set { … }`, a bare property in an assignment written `$x.p` | `Q008` |
 | a body of several statements | one group per `update … where` and `delete … where`, in order, each opening with its `match`; a statement that selects nothing of its own (an `insert`) stays in the group it was written in, ahead of the groups the fix opens, so it runs once rather than once per selected row. A later group that selects a type an earlier statement changes is refused (`T91`, below), and so is the fix's own move where the moved statement changes the type the group selects: `update Doc … where …` then `insert Doc { … }` writes the `insert` first, and the `update`'s group then selects `Doc`, which it changed. Write the two statements as two writes | `Q008` |
 | `insert T { … }` over a type with `@key` | `replace T { … }`, which means what that `insert` meant; narrow it to `insert` where only creation is meant, or `upsert` where only the named properties should change | none: it compiles, and on an existing key, or on a key an earlier statement of the same write inserted (where the older release kept the last row), fails at run time with `key_conflict`, naming `upsert` and `replace`, changing no data |
 | `from:` and `to:` in an edge insert | `@src:` and `@dst:` | `T11` |
 | an `order` key with no `nulls` over a value that can be null, where the read depends on the older placement | the key with that placement written: `nulls first` ascending, `nulls last` descending | none: it compiles, and returns its null rows at the other end |
 | `omnigraph load --mode append`, `load csv … mode append` | `insert` | the CLI's and HTTP's mode refusal, `Q004` |
 | `--mode merge`, `mode merge` | `replace` | the same |
-| a quoted edge name, `$d "in" $x` | the bare name, `$d in $x` (the quoted name is still accepted) | none |
+| a quoted edge name, `$d "knows" $x` | the bare name, `$d knows $x` (the quoted name is still accepted) | none |
+| an edge declared `In`, `And`, `Or`, `Not`, `Is` or `Null`, read as `$d in $x` | the edge renamed in the schema under `@rename_from`, its identity and data kept; until then, an edge binding `$k: In` reaches it, and `$d in $x` is membership | refused when the schema is admitted; `T7` for the triple |
 | a read named after a registry function or an element keyword, `query count()`; a read named `search`, `match_text` or `fuzzy` whose body makes that call | the read renamed to the first `<name>_<n>` from 2 no declaration uses, `count_2`, printed for review since a caller invokes a read by its name; renamed, the call is the older function again and prints its own fix | `T74`; `T69` for the call |
 
 The fix for `$x` picks a name the declaration does not use. A rewrite reads
@@ -107,8 +107,8 @@ the schema: `contains` over a list and over a `String` are different tests.
 
 A ranking is a relation drawn with `from`, never a call in `order` or
 `return` (`T65`); see [Search](../search/index.md). The population is named
-first, the score is named where it is drawn, and the filters move to the
-population's `where`. This older read:
+first, the score is named where it is drawn, and the filters move into the
+population's `match`. This older read:
 
 ```text
 query near($v: Vector(3)) {
@@ -124,7 +124,7 @@ becomes, as `T65`'s edit writes it:
 ```gq
 query near($v: Vector(3)) {
   match {
-    let $pop = { match { $d: Doc } where $d.year > 2000 return { $d } },
+    let $pop = { match { $d: Doc, $d.year > 2000 } return { $d } },
     from nearest($pop, $d.embedding, $v, k: 3) as $distance,
   }
   return { $d.title, $distance as _distance }
@@ -159,13 +159,13 @@ code. Scripts and agents that match codes need these changes.
 | Before | Situation | GQ 3 |
 |---|---|---|
 | `T2` | a property the type does not declare, read in a query (`$p.id`) | `T6` |
-| `T11` | a property or meta-field the type does not have, in a write's `where` | `T6`; an assignment of one stays `T11` |
+| `T11` | a property or meta-field the type does not have, in a write's filter | `T6`; an assignment of one stays `T11` |
 | `T3` | list equality written in property braces | `Q010`, then `T7` on the fixed text |
-| `T7` | an aggregate call in a filter, `where count($m) > 2` | `T8`, whose fix is a block |
+| `T7` | an aggregate call in a filter, `count($m) > 2` | `T8`, whose fix is a block |
 | `T40` | a block aggregate compared with a value of another type | `T7` |
 | `T40` | a block compared with a property of the outer row | accepted |
-| `T44` | an aggregate in a write's `where` or an assignment | `T8` |
-| `T44` | a full-text predicate (`match_terms`) in a write's `where` | accepted |
+| `T44` | an aggregate in a write's filter or an assignment | `T8` |
+| `T44` | a full-text predicate (`match_terms`) in a write's filter | accepted |
 | `T45`, `T36` | a bare property name in an assignment or a filter; an alias projected again in `return` | `Q018` |
 | `T23` | an edge binding returned whole, `return { $k }` | runs: its edge object (`@id`, `@src`, `@dst`, `@type` over several types, its properties) |
 | `T23` | an edge binding inside a block, `optional` or inline read reusing an outer name | `T68` |
@@ -178,7 +178,7 @@ code. Scripts and agents that match codes need these changes.
 | `T14` | a write's variable that is not a declared parameter | `T6` |
 | `T16` | an `update` of an edge type | runs: `update $k set { … }` over a bound edge |
 | `T21` | `rrf` in `order` without a `limit`, or an arm that is not `nearest` or `bm25` | `T65`: a ranking is drawn with `from`, and any ranking is an arm |
-| `T46` | `true` or `false` on a type declaring a property of that name, in a write's `where` | no longer arises: a property is always read as `$x.p` |
+| `T46` | `true` or `false` on a type declaring a property of that name, in a write's filter | no longer arises: a property is always read as `$x.p` |
 
 `T23` still refuses an edge binding over a multi-hop traversal, one reusing
 a name bound in `match`, and one named like its own endpoint. `T40` still
@@ -237,10 +237,11 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   `insert Doc { … }` becomes an `insert Doc` and then a group selecting `Doc`.
   Split it into two writes, the `update` first, or write the final row in one
   keyed statement.
-- A list of elements that holds predicates only, with no binding, is refused
-  with no edit (`Q017`): `match { $p.age > 3 }`, and `optional { $p.age > 3 }`,
-  which binds nothing and keeps every row whether its test holds or not. Move
-  the test to the `where` if it should filter, or delete the `optional`.
+- A `where`, in any scope, is refused (`Q025`); its fix moves the expression
+  into the `match` list as the last element, which `lint --fix` applies. An
+  `optional` of tests alone, `optional { $p.age > 3 }`, binds nothing and keeps
+  every row whether its test holds or not: move the test out of it if it
+  should filter, or delete the `optional`.
 - `fuzzy(f, q, n)` with `n` above 2 is refused: its `T6` edit writes
   `max_edits: n`, which is then `T71` (`max_edits` is 0 to 2) with no edit. The older release searched with any budget, and no GQ 3 form
   matches more than two edits; choose a budget of 2 or less by hand, which

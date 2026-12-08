@@ -27,7 +27,7 @@ edge WorksAt: Person -> Company @card(0..1)
 edge Knows: Person -> Person
 edge Authored: Person -> Doc
 edge Cites: Doc -> Doc
-edge In: Doc -> Collection        // edition 2 quotes it, "in"; edition 3 writes in
+edge InCollection: Doc -> Collection   // a reserved word names no edge, so not `In`
 ```
 
 The schema is `.pg` text and is the same in both editions; the `analyzer`
@@ -49,8 +49,7 @@ query person($h: String) {
 ```gq
 // edition 3
 query person($h: String) {
-  match { $p: Person }
-  where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   return { $p.name, $p.city }
 }
 ```
@@ -70,8 +69,7 @@ query adults($min: I32) {
 ```gq
 // edition 3
 query adults($min: I32) {
-  match { $p: Person }
-  where $p.age >= $min
+  match { $p: Person, $p.age >= $min }
   return { $p.name }
   order { $p.age desc }
 }
@@ -90,8 +88,7 @@ query titled() {
 ```gq
 // edition 3
 query titled() {
-  match { $d: Doc }
-  where contains($d.title, "graph") and starts_with($d.title, "The")
+  match { $d: Doc, contains($d.title, "graph") and starts_with($d.title, "The") }
   return { $d.title }
 }
 ```
@@ -110,8 +107,7 @@ query in_cities() {
 ```gq
 // edition 3
 query in_cities() {
-  match { $p: Person }
-  where $p.city in ["Berlin", "Paris"]
+  match { $p: Person, $p.city in ["Berlin", "Paris"] }
   return { $p.name }
 }
 ```
@@ -130,8 +126,7 @@ query tagged() {
 ```gq
 // edition 3
 query tagged() {
-  match { $d: Doc }
-  where "rust" in $d.tags
+  match { $d: Doc, "rust" in $d.tags }
   return { $d.title }
 }
 ```
@@ -150,8 +145,7 @@ query homeless() {
 ```gq
 // edition 3
 query homeless() {
-  match { $p: Person }
-  where $p.city is null
+  match { $p: Person, $p.city is null }
   return { $p.name }
 }
 ```
@@ -174,8 +168,7 @@ operators.
 ```gq
 // edition 3
 query doubled($min: I32) {
-  match { $p: Person }
-  where $p.age * 2 >= $min
+  match { $p: Person, $p.age * 2 >= $min }
   return { $p.name, $p.age * 2 as twice, (2026 - $p.age) as born_about }
 }
 ```
@@ -207,8 +200,7 @@ query employer($h: String) {
 ```gq
 // edition 3
 query employer($h: String) {
-  match { $p: Person, $p $k:worksAt $c }
-  where $p.handle = $h
+  match { $p: Person, $p $k:worksAt $c, $p.handle = $h }
   return { $c.name, $k.@src, $k.@dst }
 }
 ```
@@ -240,8 +232,8 @@ query around($h: String) {
     $p knows{2,2} $second,
     $near: Person,
     $p *{1,3} $near,
+    $p.handle = $h,
   }
-  where $p.handle = $h
   return { $friend.name, count($second) as seconds, count($near) as near }
 }
 ```
@@ -254,7 +246,7 @@ needs a bound.
 query reachable($from: String) {
   match {
     from union(
-      { match { $p: Person, $q: Person, $p knows $q } where $p.handle = $from return { $q } },
+      { match { $p: Person, $q: Person, $p knows $q, $p.handle = $from } return { $q } },
       { match { from reachable($from), $r: Person, $q knows $r } return { $r as q } }),
   }
   return distinct { $q }
@@ -268,7 +260,7 @@ moves the key equality to `where`.
 ```gq
 // edition 2
 query in_collection($slug: String) {
-  match { $x: Collection { slug: $slug }  $d "in" $x }
+  match { $x: Collection { slug: $slug }  $d inCollection $x }
   return { $d.title }
 }
 ```
@@ -276,8 +268,7 @@ query in_collection($slug: String) {
 ```gq
 // edition 3
 query in_collection($slug: String) {
-  match { $x: Collection, $d in $x }
-  where $x.slug = $slug
+  match { $x: Collection, $d inCollection $x, $x.slug = $slug }
   return { $d.title }
 }
 ```
@@ -297,8 +288,7 @@ query boss($slug: String) {
 ```gq
 // edition 3
 query boss($slug: String) {
-  match { $c: Company, $p worksAt $c }   // `$c worksAt $p` is T82
-  where $c.slug = $slug
+  match { $c: Company, $p worksAt $c, $c.slug = $slug }
   return { $p.name }
 }
 ```
@@ -347,8 +337,7 @@ query distinct_cities() {
 ```gq
 // edition 3
 query reach($h: String) {
-  match { $p: Person, $p knows{1,2} $q }
-  where $p.handle = $h
+  match { $p: Person, $p knows{1,2} $q, $p.handle = $h }
   return distinct { $q.name }
 }
 
@@ -368,8 +357,7 @@ filter cannot see a `return` column.
 ```gq
 // edition 3
 query big_employers() {
-  match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as n } } }
-  where $n >= 100
+  match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as n } }, $n >= 100 }
   return { $c.name, $n }
   order { $n desc }
 }
@@ -403,8 +391,7 @@ query well_connected($min: I64) {
 ```gq
 // edition 3
 query well_connected($min: I64) {
-  match { $p: Person }
-  where count { $q: Person, $p knows $q } >= $min
+  match { $p: Person, count { $q: Person, $p knows $q } >= $min }
   return { $p.name }
 }
 ```
@@ -416,8 +403,7 @@ parameter).
 ```gq
 // edition 3
 query full_collections() {
-  match { $x: Collection }
-  where count { $d: Doc, $d in $x } >= $x.min_docs
+  match { $x: Collection, count { $d: Doc, $d inCollection $x } >= $x.min_docs }
   return { $x.slug }
 }
 ```
@@ -429,8 +415,7 @@ ordered on.
 ```gq
 // edition 3
 query degrees($min: I64) {
-  match { $p: Person, let $degree = count { $q: Person, $p knows $q } }
-  where $degree >= $min
+  match { $p: Person, let $degree = count { $q: Person, $p knows $q }, $degree >= $min }
   return { $p.name, $degree }
   order { $degree desc }
 }
@@ -454,9 +439,8 @@ query authors_without_citations() {
 ```gq
 // edition 3
 query authors_without_citations() {
-  match { $p: Person }
-  where exists { $d: Doc, $p authored $d }
-    and not exists { $d2: Doc, $other: Doc, $p authored $d2, $other cites $d2 }
+  match { $p: Person, exists { $d: Doc, $p authored $d }
+    and not exists { $d2: Doc, $other: Doc, $p authored $d2, $other cites $d2 } }
   return { $p.name }
 }
 ```
@@ -494,8 +478,7 @@ Each stored query is self-contained.
 ```gq
 // edition 3
 query colleagues($of: String) {
-  match { $p: Person, $p worksAt $c, $q worksAt $c }
-  where $p.handle = $of and $q != $p
+  match { $p: Person, $p worksAt $c, $q worksAt $c, $p.handle = $of and $q != $p }
   return { $q }
 }
 
@@ -554,7 +537,7 @@ query similar($q: Vector(3)) {
 // edition 3
 query similar($q: Vector(3)) {
   match {
-    let $pop = { match { $d: Doc } where $d.year >= 2025 return { $d } },
+    let $pop = { match { $d: Doc, $d.year >= 2025 } return { $d } },
     from nearest($pop, $d.embedding, $q, k: 20) as $distance,
   }
   return { $d.title }
@@ -595,7 +578,7 @@ documents.
 // edition 3
 query cited_near($coll: String, $q: Vector(3)) {
   match {
-    let $pop = { match { $d: Doc, $x: Collection, $d in $x } where $x.slug = $coll return { $d } },
+    let $pop = { match { $d: Doc, $x: Collection, $d inCollection $x, $x.slug = $coll } return { $d } },
     from nearest($pop, $d.embedding, $q, k: 20) as $distance,
     $d cites $other,
   }
@@ -612,10 +595,10 @@ form answers a different question.
 // edition 3
 query within_radius($q: Vector(3), $r: F32) {
   match {
-    let $pop = { match { $d: Doc } where $d.year >= 2025 return { $d } },
+    let $pop = { match { $d: Doc, $d.year >= 2025 } return { $d } },
     from distance($pop, $d.embedding, $q) as $distance,
+    $distance <= $r,
   }
-  where $distance <= $r
   return { $d.title, $distance }
   order { $distance, $d.id }
   limit 10
@@ -661,8 +644,7 @@ query mentions($q: String) {
 ```gq
 // edition 3
 query mentions($q: String) {
-  match { $d: Doc }
-  where match_terms($d.body, terms($q, mode: any)) and match_terms($d.body, terms($q, mode: any, max_edits: 2))
+  match { $d: Doc, match_terms($d.body, terms($q, mode: any)) and match_terms($d.body, terms($q, mode: any, max_edits: 2)) }
   return { $d.title }
 }
 ```
@@ -704,8 +686,8 @@ query weighted($q: String, $v: Vector(3)) {
     let $docs2 = { match { from $docs } return { $d as d2 } },              // the second arm's column renamed before it is ranked (T68)
     from distance($docs, $d.embedding, $v) as $vec,
     from bm25($docs2, $d2.body, $q) as $lex,
+    $d = $d2,
   }
-  where $d = $d2
   return { $d.title, 0.7 * (1.0 / (1.0 + $vec)) + 0.3 * $lex as s }
   order { s desc }
   limit 10
@@ -771,12 +753,12 @@ query relocate($h: String) {
 ```gq
 // edition 3
 query retire($h: String) as commit {
-  match { $p: Person, $p $k:worksAt $c } where $p.handle = $h
+  match { $p: Person, $p $k:worksAt $c, $p.handle = $h }
   delete $k
 }
 
 query relocate($h: String) {
-  match { $p: Person } where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   update $p set { city: null }
 }
 ```
@@ -789,8 +771,7 @@ the ids first and writes `in [ids]` on a second snapshot.
 ```gq
 // edition 3
 query close_office($slug: String, $city: String) {
-  match { $c: Company, $p: Person, $p $k:worksAt $c }
-  where $c.slug = $slug and $p.city = $city
+  match { $c: Company, $p: Person, $p $k:worksAt $c, $c.slug = $slug and $p.city = $city }
   delete $k
 }
 ```
@@ -800,7 +781,7 @@ query close_office($slug: String, $city: String) {
 ```gq
 // edition 3
 query birthday($h: String) {
-  match { $p: Person } where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   update $p set { age: $p.age + 1 }
 }
 ```
@@ -861,8 +842,7 @@ query people_over($cutoff: I32)
 query people_over($cutoff: I32)
   @description("People over a given age")
   @instruction("Pass the age as an integer") {
-  match { $p: Person }
-  where $p.age > $cutoff
+  match { $p: Person, $p.age > $cutoff }
   return { $p.name }
 }
 ```
@@ -882,7 +862,7 @@ query schema_types() {
 }
 
 query retract($h: String, $c: Commit) @if_commit($c) {      // the writes RFC
-  match { $p: Person } where $p.handle = $h
+  match { $p: Person, $p.handle = $h }
   delete $p
   returning { @id }
 }

@@ -82,7 +82,7 @@ with `as`: `from nearest(rel, $c.embedding, $q, k: n) as $distance` (add
 `terms($q, mode: all)` asks for every term, `terms($q, mode: any, max_edits: n)`
 an edit budget; `terms` always names its `mode`, which has no default),
 `from rrf(arm, arm, …, k: 60, weights: [1.0, 1.0, …]) as $score`. `rel` is the population, a relation
-named with `let` before the ranking, `let $pop = { match { … } where … return { $c } }`,
+named with `let` before the ranking, `let $pop = { match { …, φ } return { $c } }`,
 whose `return` lists every binding the rest of the query reads (an inline read
 in its place also works). `from` adds the population's columns and the score
 under the name `as` writes; a `from` over a ranking (or a `let` name bound to
@@ -96,8 +96,8 @@ Order by the score: `order { $distance }` (ascending distance) or
 `order { $score desc }` (descending relevance), or put another key first;
 entity IDs break the remaining ties. This order also holds through
 traversals. `nearest` requires its window `k` (`T17`): the `k` nearest
-targets, every row of each; `limit` is a separate cut, and elements or a
-`where` after the `from` remove rows without a refill. BM25 alone needs neither, though a limit keeps output
+targets, every row of each; `limit` is a separate cut, and elements or
+tests after the `from` remove rows without a refill. BM25 alone needs neither, though a limit keeps output
 bounded. A `bm25` ranking reads every text match before the final sort, so
 equal-score rows at a `limit` cutoff are chosen by the secondary keys and then
 entity ID, not by scan order.
@@ -127,12 +127,11 @@ and it scans the population: every row of `rel` with its exact distance to
 covers; a row whose vector is null (or a zero vector on a `cosine` field) is
 dropped, and a non-finite component or distance is refused (`E3`).
 `order { $distance }` with `limit n` is the exact window, ties to the smaller
-ID; `where $distance < $r` is a radius.
+ID; a test `$distance < $r` after it is a radius.
 
 ```gq
 query within($q: Vector(1536), $r: F64) {
-    match { let $pop = { match { $c: Chunk } return { $c } }, from distance($pop, $c.embedding, $q) as $distance }
-    where $distance < $r
+    match { let $pop = { match { $c: Chunk } return { $c } }, from distance($pop, $c.embedding, $q) as $distance, $distance < $r }
     return { $c.text, $distance }
     order { $distance }
 }
@@ -231,10 +230,9 @@ draws from no ranking has no `ranking`.
 ### Text filter (not ranking — no `limit` required)
 
 ```gq fragment
-match { $d: Doc }
-where match_terms($d.title, terms($q, mode: any))                 // any analyzed term of $q
+match { $d: Doc, match_terms($d.title, terms($q, mode: any))                 // any analyzed term of $q
   and match_terms($d.title, terms($q, mode: any, max_edits: 2))   // within 2 edits
-  and match_terms($d.body, terms($q, mode: all))                  // every analyzed term
+  and match_terms($d.body, terms($q, mode: all)) }                  // every analyzed term
 ```
 
 `match_terms` is the one lexical predicate. `search`, `match_text` and `fuzzy`
@@ -245,7 +243,7 @@ are refused (`T6`) with their fix: `match_terms(f, terms(q, mode: any))`, and
 no call needs one built. A call on any other property, an enum included, is
 refused at type checking (`T27`); compare enums with `=`.
 The field's analyzer decides what matches (next section). `match_terms` is a
-Boolean operand like any other in a `where`: true where the row is among the
+Boolean operand like any other in a test: true where the row is among the
 call's matches, false elsewhere, never null. Write `not match_terms(...)`,
 `match_terms(...) or ...` or `match_terms(...) = false`; the rows are the same
 whether or not the index covers them yet. Read as a value in `return`,
@@ -272,7 +270,7 @@ nothing and `"human beings"` analyzes to `human`; a query of only stop words
 matches nothing (`match_terms` false, `bm25` no row), never an error. Only an
 empty or punctuation-only literal is `T20`. `scorer = "none"` keeps the field matchable and
 makes `bm25` over it `T87`, also as an `rrf` arm;
-use a `where` filter there. No call takes an analyzer (`terms(…)` with one is
+use a `match_terms` test there. No call takes an analyzer (`terms(…)` with one is
 `T71`).
 
 Every full-text call is exact and reads no index: the exact lexical scan
@@ -307,7 +305,7 @@ Filter with graph traversal inside the ranking's population. Constrain the ranke
 ```gq
 query related_chunks($artifact_slug: String, $q: Vector(1536)) {
     match {
-      let $pop = { match { $c: Chunk, $a: InformationArtifact, $c partOfArtifact $a } where $a.slug = $artifact_slug return { $c, $a } },
+      let $pop = { match { $c: Chunk, $a: InformationArtifact, $c partOfArtifact $a, $a.slug = $artifact_slug } return { $c, $a } },
       from nearest($pop, $c.embedding, $q, k: 10) as $distance,
     }
     return { $c.text }

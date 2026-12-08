@@ -401,8 +401,7 @@ needs the same query for conclusions:
 ```gq
 // GraphPolicy pol-assertion-has-span, check_query: assertions_without_span
 query assertions_without_span() {
-    match { $a: Assertion }
-    where not exists { $s: TranscriptSegment, $a extractedFrom $s }
+    match { $a: Assertion, not exists { $s: TranscriptSegment, $a extractedFrom $s } }
     return { $a.slug }
 }
 ```
@@ -424,8 +423,7 @@ well supported an assertion is instead of storing a `support_count`.
 
 ```gq
 query support_count($slug: String) {
-    match { $a: Assertion, $s supports $a }
-    where $a.slug = $slug
+    match { $a: Assertion, $s supports $a, $a.slug = $slug }
     return { count($s) as supporting }
 }
 ```
@@ -528,8 +526,7 @@ query:
 ```gq
 // GraphPolicy pol-strategic-has-owner, check_query: strategic_without_owner
 query strategic_without_owner() {
-    match { $c: Customer }
-    where $c.tier = "strategic" and not exists { $p: Person, $c accountOwner $p }
+    match { $c: Customer, $c.tier = "strategic" and not exists { $p: Person, $c accountOwner $p } }
     return { $c.slug }
 }
 ```
@@ -621,7 +618,7 @@ unit you want back, not on a whole document.
 ```gq
 query customer_evidence($slug: String, $q: String) {
     match {
-      let $pop = { match { $c: Customer, $a: Assertion, $a about $c } where $c.slug = $slug return { $c, $a } },
+      let $pop = { match { $c: Customer, $a: Assertion, $a about $c, $c.slug = $slug } return { $c, $a } },
       from nearest($pop, $a.embedding, $q, k: 10) as $distance,
     }
     return { $a.statement }

@@ -46,8 +46,7 @@ query joins them:
 
 ```gq
 query jobs_naming_no_operator() {
-  match { $j: Job }
-  where not exists { $o: @Operator where $o.name = $j.uses }
+  match { $j: Job, not exists { $o: @Operator, $o.name = $j.uses } }
   return { $j.name }
 }
 ```

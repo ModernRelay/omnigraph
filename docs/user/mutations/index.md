@@ -31,15 +31,15 @@ insert Person { email: $email, display_name: $name }
 upsert Person { email: $email, display_name: $name }
 replace Person { email: $email, display_name: $name }
 
-match { $x: Person } where $x.email = $email
+match { $x: Person, $x.email = $email }
 update $x set { display_name: $name }
 
-match { $x: Person } where $x.email = $email
+match { $x: Person, $x.email = $email }
 delete $x
 ```
 
 A write body is one or more groups. A group selects its rows with a read's
-`match { ... }` and `where`, and its statements run once per row: `update $x
+`match { ... }`, tests included, and its statements run once per row: `update $x
 set { ... }` and `delete $x` name a bound node or edge variable (another is
 `T77`), and `insert`, `upsert` and `replace` write one entity per row, once with no `match`.
 A later group opens with its own `match`, and every group selects on the graph

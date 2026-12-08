@@ -75,6 +75,8 @@ refused.
 
 On edge types the names `from` and `to` are also reserved, since GQ 2
 assigned endpoints with them; a write assigns them as `@src` and `@dst`. A node type and an edge type may share a name; a write's `@src`/`@dst` assignments then select the edge type ([mutations](../mutations/index.md)).
+An edge type may not be named `In`, `And`, `Or`, `Not`, `Is` or `Null`, since its triple spelling would be a [reserved word](../queries/index.md#boolean-expressions-and-nulls).
+`init`, `schema plan`, `schema apply` and `cluster plan` refuse such a schema, naming the edge, with the fix that renames it under `@rename_from`; an accepted schema that declares one still opens.
 
 ## Constraints
 
@@ -197,8 +199,7 @@ rebuilds the graph from an export refuses it. An orphan query lists them:
 
 ```gq
 query people_without_employer() {
-    match { $p: Person }
-    where not exists { $c: Company, $p worksAt $c }
+    match { $p: Person, not exists { $c: Company, $p worksAt $c } }
     return { $p.email }
 }
 ```

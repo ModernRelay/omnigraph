@@ -32,8 +32,8 @@ argument, such as an `rrf` arm, a score stays unnamed: nothing reads it, and
 `rrf` consumes it as the arm's ranking. Return the score by the name `as` gave
 it, aliased or not, and order by it, `order { $distance }` for a distance and
 `order { $score desc }` for a relevance score. The score is an ordinary
-column: it may be any `order` key, in either direction, or none. Elements and
-a `where` written after the `from` run over the rows the ranking selected; a
+column: it may be any `order` key, in either direction, or none. Elements,
+tests included, written after the `from` run over the rows the ranking selected; a
 row they remove is not replaced by the next candidate. A ranking written as a
 call in `order` or `return`, such as `order { nearest($d.embedding, $q) }`, is
 refused (`T65`) with the `from` form as its fix.
@@ -82,15 +82,14 @@ query similar($q: Vector(4)) {
 `distance` is the exact form: it reads no index and scans the population's
 vectors, so its rows are the same whatever the index covers, including rows
 written after the index was built. `order { $distance }` with `limit n` is the
-exact window, ties going to the smaller identity; a `where $distance < r` is a
+exact window, ties going to the smaller identity; a test `$distance < r` after it is a
 radius. A stored component, query component or distance that is not finite
 is refused (`E3`). Prefer `nearest` for an unqualified request for the most
 similar targets: `distance` reads every row of its population.
 
 ```gq
 query within($q: Vector(4), $r: F64) {
-  match { let $pop = { match { $d: Document } return { $d } }, from distance($pop, $d.embedding, $q) as $distance }
-  where $distance < $r
+  match { let $pop = { match { $d: Document } return { $d } }, from distance($pop, $d.embedding, $q) as $distance, $distance < $r }
   return { $d.slug, $distance }
   order { $distance }
 }
@@ -163,7 +162,7 @@ takes `english_v1`, and `scorer = "none"` keeps a field matchable but refuses
 `bm25` over it (`T87`). `english_v1` folds case, stems and folds accents, so
 `"deep"` matches `"Deep Learning"`. See [Full-text analyzers](analyzers.md).
 
-`match_terms` is a Boolean operand like any other in a `where`: true where the
+`match_terms` is a Boolean operand like any other in a test: true where the
 row is among the call's matches, false elsewhere, and never null, so a row
 whose property is null is false. `not match_terms(...)`, `match_terms(...) or
 ...`, `match_terms(...) = false` and `not coalesce(match_terms(...), false)`
@@ -250,7 +249,7 @@ does, and keeps the rows of its `k` nearest targets:
 ```gq
 query passages($matter: String, $q: String) {
   match {
-    let $pop = { match { $r: SourceRevision, $p: Passage, $r hasPassage $p } where $r.matter_number = $matter return { $r, $p } },
+    let $pop = { match { $r: SourceRevision, $p: Passage, $r hasPassage $p, $r.matter_number = $matter } return { $r, $p } },
     from bm25($pop, $p.text, $q) as $score,
   }
   return { $r.path, $p.locator }

@@ -117,9 +117,8 @@ query team_contributors($team: String) {
     match {
         $t: Team,                     // bindings name a type, no property braces
         $t owns $proj,                // edge Owns, written lowerCamelCase
-        $p worksOn $proj              // elements are separated by commas
+        $p worksOn $proj, $t.slug = $team, $p.level >= 3   // commas; tests are elements
     }
-    where $t.slug = $team and $p.level >= 3   // every filter goes in where
     return distinct { $p.name }
     order { $p.name }
     limit 50
@@ -127,10 +126,10 @@ query team_contributors($team: String) {
 ```
 
 - Every block is a named `query`, even with no parameters: `query q() { … }`.
-  A read is `match { … }`, an optional `where`, then `return`; `order` and
-  `limit` are optional, and `limit` takes a number or a parameter.
-- `match` holds elements: bindings `$x: Type`, triples and blocks, separated
-  by commas. `where` holds the predicate; a filter inside `match`,
+  A read is `match { … }`, then `return`; `order` and `limit` are
+  optional, and `limit` takes a number or a parameter.
+- `match` holds comma-separated elements, run in written order: bindings
+  `$x: Type`, triples, blocks and tests (`$p.level > 3`). A `where` (`Q025`),
   `$t: Team { slug: $team }` and `not { … }` are refused, each with its fix.
 - Filters: `=`, `!=`, `<`, `>`, `<=`, `>=`, `contains($p.name, "an")`,
   `starts_with($p.name, "A")`, `in` (a list parameter `$slugs: [String]` or
@@ -177,22 +176,22 @@ query log_hours($p: String, $j: String, $h: I32) {
     insert WorksOn { @src: $p, @dst: $j, hours: $h } // edge properties inline
 }
 query set_level($slug: String, $level: I32) {
-    match { $x: Person } where $x.slug = $slug       // select, then write
+    match { $x: Person, $x.slug = $slug }       // select, then write
     update $x set { level: $level }
 }
 query leave_teams($slug: String) {
-    match { $m: MemberOf } where $m.@src = $slug     // edges by endpoint
+    match { $m: MemberOf, $m.@src = $slug }     // edges by endpoint
     delete $m
 }
 query remove_person($slug: String) {
-    match { $x: Person } where $x.slug = $slug
+    match { $x: Person, $x.slug = $slug }
     delete $x                                        // its edges go too
 }
 ```
 
 - There is no `mutation` keyword: a write is a named `query` whose body ends
   in write statements. `insert`, `upsert` and `replace T { … }` stand alone;
-  `update $x set { … }` and `delete $x` follow a `match { … } where …` that
+  `update $x set { … }` and `delete $x` follow a `match { … }` that
   selects `$x`, as a read's does. Run it with `omnigraph mutate`, not `query`.
 - One intent per statement: `insert` creates and refuses an existing key
   (`key_conflict`); `upsert` creates, or sets only the properties it names;
@@ -279,7 +278,7 @@ More: `references/changes.md`, `references/data.md`.
 
 ## Search
 
-- Full text: `match_terms($d.description, terms($q, mode: any))` in `where`
+- Full text: `match_terms($d.description, terms($q, mode: any))` as a test
   (`mode: all` for every term, `max_edits: 2` to tolerate typos); the
   property needs `@index`. `search`, `match_text` and `fuzzy` are refused,
   each with its `match_terms` fix.
@@ -362,8 +361,8 @@ command and flag: `references/commands.md`. Targets, storage and credentials: `r
 | Standalone `enum Foo { ... }` block | `parse error: expected EOI or schema_decl` | Inline: `kind: enum(a, b)` |
 | `[Category]` (list of enum) | compile error | Use `[String]`; lists must contain scalars |
 | `mutation` keyword or wrapper in `.gq` | `Q009` (`mutation` is not a declaration keyword), or a parse error at its `{` | Use `query <name>(...) { insert T { ... } }` |
-| Clause-list habits: a filter inside `match { }`, `$p: Person { name: $n }`, `not { … }`, elements without commas, a write's bindings written without `match { }` | `Q017`, `Q010`, `Q012`, `Q016`, `Q013` | `match { $p: Person, $p knows $q } where $p.name = $n and not exists { … }`; each diagnostic prints the fix |
-| `update T set { … } where …`, `delete T where …` | `Q008` | `match { $x: T } where $x.prop = $v  update $x set { … }` / `delete $x`; the diagnostic prints it |
+| Habits from other languages: a `where`, `$p: Person { name: $n }`, `not { … }`, elements without commas, a write's bindings written without `match { }` | `Q025`, `Q010`, `Q012`, `Q016`, `Q013` | `match { $p: Person, $p knows $q, $p.name = $n, not exists { … } }`; each diagnostic prints the fix |
+| `update T set { … } where …`, `delete T where …` | `Q008` | `match { $x: T, $x.prop = $v }  update $x set { … }` / `delete $x`; the diagnostic prints it |
 | Mixing `delete` with `insert`/`upsert`/`replace`/`update` in one query | `T76` | Split into two mutations |
 | `insert` of a key that exists | `key_conflict`; nothing published | `upsert` to set the named properties, `replace` to write the whole row |
 | Missing required field in `insert` | ``T12: insert for `X` must provide non-nullable property `Y` `` | Accept the param in the mutation signature |

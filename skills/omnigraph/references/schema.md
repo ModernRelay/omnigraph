@@ -63,7 +63,9 @@ key). Name rules depend on the graph's vintage:
   `schema upgrade-system-columns`.
 - **All vintages:** `from` and `to` are reserved edge property names (GQ 2's
   endpoint assignments; writes assign `@src` and `@dst`), and
-  `_distance`/`_score` are refused as property names.
+  `_distance`/`_score` are refused as property names. An edge named `In`,
+  `And`, `Or`, `Not`, `Is` or `Null` is refused at admission (its triple
+  would be a reserved word); the fix renames it under `@rename_from`.
 
 Inspect `system_columns` in `schema show --json` rather than inferring the
 graph vintage from the binary. Writing bare `src` in an edge constraint on a

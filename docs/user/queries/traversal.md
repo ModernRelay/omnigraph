@@ -1,7 +1,7 @@
 # Traversal and match patterns
 
-Inside `match { ... }` the elements are separated by commas; after the
-braces, `where` holds one Boolean expression:
+Inside `match { ... }` the elements are separated by commas and joined by
+`and`; a test, any Boolean expression, is an element like the others:
 
 | Pattern | Meaning |
 |---|---|
@@ -14,36 +14,35 @@ braces, `where` holds one Boolean expression:
 | `$a *{1,3} $b` | Follow one through three hops across compatible edge types; declare both endpoint node types. |
 | `$a <knows \| likes> $b` or `$a <*> $b` | Follow the selected edges in either direction. |
 | `$a $e:(knows \| likes) $b` or `$a $e:* $b` | Bind each concrete selected edge. |
-| `where $p.age >= 18` | Apply a filter expression. |
-| `where not exists { $o: Person, $p blocked $o }` | Keep rows for which the inner pattern has no match. |
-| `where exists { $o: Person, $p blocked $o }` | Keep rows for which the inner pattern has at least one match. |
-| `where count { $p: Post, $a authored $p } > 2` | Keep rows whose inner pattern matches more than two times. |
-| `where sum($d.size) { $d: File, $p owns $d } > 100` | Aggregate a property over the inner matches, then compare. |
+| `$p.age >= 18` | A test: keep the rows on which it is true. |
+| `not exists { $o: Person, $p blocked $o }` | Keep rows for which the inner pattern has no match. |
+| `exists { $o: Person, $p blocked $o }` | Keep rows for which the inner pattern has at least one match. |
+| `count { $p: Post, $a authored $p } > 2` | Keep rows whose inner pattern matches more than two times. |
+| `sum($d.size) { $d: File, $p owns $d } > 100` | Aggregate a property over the inner matches, then compare. |
 
 ```gq
 query colleagues($h: String) {
-  match { $p: Person, $p worksAt $c, $q worksAt $c }
-  where $p.handle = $h and $q != $p and not exists { $q blocked $p }
+  match { $p: Person, $p worksAt $c, $q worksAt $c, $p.handle = $h and $q != $p and not exists { $q blocked $p } }
   return { $q.name }
 }
 ```
 
-The elements are bindings `$x: Type`, triples, `optional { ... }`, `let` and
-`from`, separated by commas with a trailing comma allowed; a newline is not a
-separator. `where` sees every variable the elements bind and is evaluated
-after all of them, so a `let`, a `from` or an `optional` whose expression can
-fail runs on every row the elements before it produce, rows `where` then
-removes included; guard it with `if(...)` or compute it in `return`. `and` and `or` guard left to right: `where`'s conjuncts filter in
-written order, each on the rows the ones before it keep, so `$n != 0 and
-$t / $n > 1` never divides by zero. A block such as `exists { ... }` is a
-conjunct like any other: written first, it guards the conjuncts after it.
-Under a guard (the later operand of `and` or `or`, an `if` branch, a later
+The elements are bindings `$x: Type`, triples, `optional { ... }`, `let`,
+`from` and tests, separated by commas with a trailing comma allowed; a newline
+is not a separator. The parser tells them apart by their tokens: `$x: T` is a
+binding, an element that is exactly a triple is a triple, and anything else
+is a test, which must type as `Bool`. The elements run in written order, and
+each sees only the elements before it: a test, a `let`, a `from` and an
+`optional` run only on the rows the tests written before them keep. So
+`$n != 0, $t / $n > 1` never divides by zero, while `let $r = $t / $n,
+$n != 0` fails where `$n` is 0: write the test first or guard the value with
+`if(...)`. The order decides only whether a read fails, never its rows; `and`
+and `or` guard left to right the same way. A block such as `exists { ... }`
+is a test like any other, and written first it guards the elements after it. Under
+a guard (the later operand of `and` or `or`, an `if` branch, a later
 `coalesce` argument), a block runs only on the rows that guard selects, its
-own `where`, a `let` inside it and its aggregate's argument included. A filter, a `where` or a
-comparison inside the braces is refused (`Q017`), and so is a missing comma
-(`Q016`); a property map `$p: Person { handle: $h }` is refused (`Q010`) with
-the binding and the conjunct `$p.handle = $h`, and `not { ... }` with
-`not exists { ... }` (`Q012`). Each refusal prints the corrected text.
+own tests, a `let` inside it and its aggregate's argument included. A
+`where`, after the braces or inside them, is refused (`Q025`) with the fix that moves its expression into the list as the last element, and so is a missing comma (`Q016`); a property map `$p: Person { handle: $h }` is refused (`Q010`) with the binding and the test after it, `$p: Person, $p.handle = $h`, and `not { ... }` with `not exists { ... }` (`Q012`). Each refusal prints the corrected text.
 
 Omitted bounds always mean exactly `{1,1}`. Explicit `{1,1}` is equivalent.
 Multiple hops require a finite `{min,max}` with `1 <= min <= max`; `*` selects
@@ -53,8 +52,7 @@ All members must connect the same source and destination node types, with
 direction resolved separately for each member. Wildcards require explicit node
 declarations for both endpoint variables in the same lexical block or a visible
 outer scope. A declaration in the same block may follow the traversal. A block
-in `where` sees every element of the enclosing `match`; a block in a `let` sees
-the elements before it. Undirected
+correlates on the elements written before it. Undirected
 traversal and any hop bound above one, on a named edge or a selection, require
 the same node type at both ends: a hop ends on the destination type and the
 next one must start on the source type, so `$p worksAt{1,2} $c` over
@@ -87,7 +85,7 @@ node through its own self-loop; a range such as `{1,3}` never returns it.
 An unbound traversal has set semantics for endpoint pairs. Binding the edge
 returns one result per matching edge, so parallel edges remain distinct. Two triples of one pattern can match the same edge, so in `$a worksAt $c, $b worksAt $c` `$b` can be `$a`: write `$a != $b` when two different ends are meant. An
 edge-type binding, `$k: Knows`, binds every edge of the type, one row per edge
-with neither end named: `match { $k: Knows } where $k.since > 2020 return {
+with neither end named: `match { $k: Knows, $k.since > 2020 } return {
 $k.@src, $k.@dst }`. Edge bindings are available only for a single hop.
 Alternatives share the same deduplication and shortest-distance search across
 all members. Bound edges are identified by canonical type plus ID, so equal
@@ -131,14 +129,15 @@ rows. Binding a variable a second time in `match` (`$p: Person` after `$p` is
 already bound there) constrains the same rows; it never introduces a second
 `$p`. Inside a block, an `optional` or an inline read, binding a name the
 enclosing scope holds is `T68` ([inner scopes](#inner-scopes)): `not exists {
-$p: Person where $p.name = "bob" }` is refused with the fix `not ($p.name =
+$p: Person, $p.name = "bob" }` is refused with the fix `not ($p.name =
 "bob")`, or `not coalesce(…, false)` when the test can be null. Variable names
 beginning with `__` are reserved.
 
 Bare traversal names begin with a lowercase letter (`worksAt` for the declared
-edge `WorksAt`); edge lookup itself is case-insensitive. Any word is an edge
-name inside `match`, keywords included (`$d in $c` follows an edge `In`), and a
-quoted name is accepted too.
+edge `WorksAt`); edge lookup itself is case-insensitive, and a quoted name is
+accepted too. A reserved word never names an edge, so `$d in $c` is membership;
+an edge an accepted schema declares as `In` is reached through `$k: In` until
+the schema renames it ([reserved words](index.md#boolean-expressions-and-nulls)).
 
 ## Patterns that share no variable
 
@@ -148,18 +147,17 @@ counts as the variables it reads. Two components that share no variable
 multiply their rows, every row of one with every row of the other. A pattern
 holds such a product only when every component but one is key-pinned: a
 single node binding whose `@key` (every column of a composite key), or whose
-`@id`, a top-level conjunct of `where` equates with a literal or a parameter.
+`@id`, a top-level equality of a test equates with a literal or a parameter.
 A component of two or more elements is never pinned, nor is a triple between
 two names of the enclosing scope. Otherwise the type checker refuses it with
-`T81` at the second component. The
-`where` and its blocks do not join components, so `where $p.name = $c.name`
-is a filtered product and is refused too. The rule holds in every scope: a
+`T81` at the second component. Tests
+and their blocks do not join components, so `$p.name = $c.name` is a filtered
+product and is refused too. The rule holds in every scope: a
 read's or a write group's `match`, an inline read, a block and an `optional`.
 
 ```gq
 query staff_beside($slug: String) {
-  match { $p: Person, $c: Company }
-  where $c.slug = $slug
+  match { $p: Person, $c: Company, $c.slug = $slug }
   return { $p.name, $c.name }
 }
 ```
@@ -190,13 +188,13 @@ the fix inserts the binding before the triple, with the type the edge
 declares for that end. An anonymous end, `$_`, and an edge binding,
 `$k:knows`, need none. A binding of a name already in scope is `T68`: beside
 other elements the fix drops it, so the scope reads the outer name. A block
-that only binds an outer name to filter its row, `not exists { $p: Person
-where $p.name = "bob" }`, is that filter, and the fix writes it in the
+that only binds an outer name to filter its row, `not exists { $p: Person,
+$p.name = "bob" }`, is that filter, and the fix writes it in the
 block's place, `not ($p.name = "bob")`, or `not coalesce($p.age > 30, false)`
 where the predicate can be null, which keeps the rows whose test is null. A
 text search is written the same way, `not (match_terms($d.title, terms($q, mode: any)))`: a
 full-text call is a Boolean operand, never null. An `optional` whose only
-element re-mentions an outer name, `optional { $p: Person where ... }`, keeps
+element re-mentions an outer name, `optional { $p: Person, ... }`, keeps
 every row, matched or not, and introduces no name: it is `T68` with no edit.
 The names a block or an inline read introduces stay inside it; those an
 `optional` introduces enter the enclosing scope, nullable. `match` itself is
@@ -210,13 +208,14 @@ optional introduces null on it. The names it introduces are in scope after it
 and nullable, so `$c.name` read from `optional { $c: Company, $p worksAt $c }` is
 `String?`, `$c is null` tests whether the row had a match, and `count($c)`
 counts the matches. A `let` inside the braces is a column of the matches,
-null on a row with none whatever it reads (`let $one = 1` too). A `where`
-inside the braces decides which rows match; a `where` after `match` filters
-the joined rows:
+null on a row with none whatever it reads (`let $one = 1` too). A test
+inside the braces decides which rows match; a test after the `optional`
+filters the joined rows, and drops those where its side is null unless it
+says what null means (`$c is null or …`):
 
 ```gq
 query employers() {
-  match { $p: Person, optional { $c: Company, $p worksAt $c where $c.slug = "acme" } }
+  match { $p: Person, optional { $c: Company, $p worksAt $c, $c.slug = "acme" } }
   return { $p.handle, $c.name }
 }
 ```
@@ -225,7 +224,7 @@ A triple written after the optional that reads a name it introduces, at
 either end, is `T90`: it would drop every row where the name is null and turn
 the outer join into an inner one. The fix moves the triple inside the
 optional; drop the optional instead where only its matches were meant. A
-later optional, a block, an inline read and a `where` read the name and keep
+later optional, a block, an inline read and a test read the name and keep
 the row. A node or edge it introduces, returned whole (`return { $c }`), is a
 null object where it matched nothing, left out of that JSON row like any null.
 
@@ -244,15 +243,14 @@ never clamped.
 ## Values and inline reads
 
 `let $v = <expression>` names a value computed for every row of the elements
-before it; `where`, later elements, the blocks of `where`, `return` and
-`order` read it as `$v`. A value whose expression cannot fail is read where
-its name is. One that can fail (arithmetic: overflow `E1`, a zero divisor
-`E2`) runs on every row the elements before it produce, as the core states:
-it fails the read on a row that `where`, or an element written after it,
-would remove. No conjunct of `where` runs below it. To keep such a row from
-failing, guard the value with `if`, whose branch not taken is never
-evaluated (`let $r = if($n != 0, $t / $n, 0)`), or write the expression in
-`return`, which runs after `where`.
+before it; later elements, their blocks, `return` and `order` read it as
+`$v`. A value whose expression cannot fail is read where its name is. One
+that can fail (arithmetic: overflow `E1`, a zero divisor `E2`) runs on
+exactly the rows the tests written before it keep: it fails the read on a row
+that only a test written after it would remove. To keep such a row from
+failing, write the test first, guard the value with `if`, whose branch not
+taken is never evaluated (`let $r = if($n != 0, $t / $n, 0)`), or write the
+expression in `return`, which runs after every element.
 
 Arithmetic is `+ - * / %` and unary `-` over numbers. Operands of two numeric
 types meet in their common type through an explicit widening: a narrower
@@ -275,7 +273,7 @@ binds without returning stays its own variable.
 An inline read with its own aggregate, `distinct`, `order` or `limit` keeps
 them: its rows are grouped, ordered and cut as written, per outer row when it
 reads a name of the enclosing scope and once otherwise, before they are
-joined. An outer `where` never widens the inner cut and an outer `limit`
+joined. An outer test never widens the inner cut and an outer `limit`
 never becomes it. A read grouped by no key is one row per outer row, its
 `count` 0 where nothing matches:
 
@@ -293,7 +291,7 @@ query friends_and_oldest() {
 A ranking (`nearest`, `bm25`, `rrf`, `distance`) may stand wherever a
 relation may, correlated on an outer name too. Its window is its own: a
 correlated `nearest($pop, $d.embedding, $q, k: 2)` keeps the two nearest
-documents of each outer row, whatever the outer `where` or `limit`, and an
+documents of each outer row, whatever the outer tests or `limit`, and an
 `rrf` whose arms read an outer name fuses each outer row's arms on their own.
 
 `from union(a, b, …)` joins the bag union of its arms, each an inline read:
@@ -307,7 +305,7 @@ another is `T73`, whose fix aliases it:
 query older_or_known() {
   match {
     from union(
-      { match { $p: Person } where $p.age > 30 return { $p } },
+      { match { $p: Person, $p.age > 30 } return { $p } },
       { match { $a: Person, $q: Person, $a knows $q } return { $q as p } }),
   }
   return { $p.handle }
@@ -334,8 +332,7 @@ argument, computed per outer row. An inline read's `return { $p as r }` makes
 
 ```gq
 query colleagues($h: String) {
-  match { $p: Person, $p worksAt $c, $q worksAt $c }
-  where $p.handle = $h
+  match { $p: Person, $p worksAt $c, $q worksAt $c, $p.handle = $h }
   return { $q }
 }
 

@@ -24,7 +24,7 @@ A query runs against one resolved `ReadTarget`:
    other ranking is a `PatternStep::Rank` over its population: `nearest`
    lowers to its ranked scan with `RankScope::Window`, a `Sort` by distance
    then the target's identity, and a `TargetCut` that keeps every row of the
-   first `k` targets; the elements and `where` after it are steps above the
+   first `k` targets; the elements after it, tests included, are steps above the
    cut, which selects over the whole relation, so the placement law moves no
    conjunct below it (law 2). The overfetch ladder fills the cut's `k`
    targets, read from its `selected_targets` counter, instead of the read's
@@ -146,7 +146,7 @@ A query runs against one resolved `ReadTarget`:
    drawn as a step: its population placed first, then a
    `PatternStep::Score`, the logical and physical `Score` (a new node kind:
    no existing one appends a per-row score without an index or a cut), then
-   the elements and `where` after it; its `order` and `limit` are the read's
+   the elements after it, tests included; its `order` and `limit` are the read's
    own `Sort` and `Limit` over the `_distance` column, and the node selects
    over the whole relation for the placement law, so no conjunct moves below
    it. Binding resolves its query vector by node id as it does a `nearest`
@@ -185,7 +185,8 @@ A query runs against one resolved `ReadTarget`:
    `let`s that each read the one before twice compiles in linear work. The
    shaper records where the `let` was written among the scope's facts and
    places the facts before it, the `Let`, then the rest; the type checker
-   writes every `where` conjunct of the scope above it. The `Let` carries its
+   writes each test where it is written, so a test written after the `let`
+   is above it. The `Let` carries its
    binding for the placement law, so a conjunct that reads its column runs
    above it, and it declares that it can fail exactly when its value can, so
    the law moves nothing below one that can (A3) and moves a conjunct that
@@ -244,7 +245,7 @@ core term; nothing re-derives types from the text.
 A compile returns every independent refusal of its earliest refusing stage:
 parsing, then name resolution and typing (`T83`, `T81` and `T86` among the
 latter). Parsing recovers at element, item, assignment, argument, parameter,
-`where`, statement and declaration boundaries (`query/syntax/recover.rs`):
+refused `where` (`Q025`), statement and declaration boundaries (`query/syntax/recover.rs`):
 the grammar has no recovery, so a lexical scan of balanced brackets finds
 the unit holding a grammar refusal, which is replaced byte for byte by
 spaces or by a placeholder the grammar accepts there, and the text is parsed
@@ -263,12 +264,12 @@ rest unlowered, so a `T86` found there stands beside the other refusals.
 
 Each scope's elements form components (`check/components.rs`): a binding, a
 triple, an `optional` or a `from` joins the components of every variable it
-binds or reads; a `let` value stands for the variables it reads, and the
-`where` with its blocks joins nothing. Two components multiply their rows by
+binds or reads; a `let` value stands for the variables it reads, and a test
+with its blocks joins nothing. Two components multiply their rows by
 the `Correlate` of an inner term with no free variables, a product, which the
 type checker admits only when every component but one is key-pinned, a
-single node binding whose `@key` columns, or whose `@id`, a top-level `where`
-conjunct equates with a literal or a parameter (a component of two or more
+single node binding whose `@key` columns, or whose `@id`, a top-level
+equality of a test of the scope equates with a literal or a parameter (a component of two or more
 elements, or of a triple, an `optional` or a correlated `from`, never is);
 otherwise it refuses with `T81`, whose fix text names the triple when
 exactly one edge type joins the two and whose suggestion, for review, writes
@@ -752,11 +753,12 @@ A read query runs from a plan. The doors
 query shape the planner refuses (`UnsupportedQuery`) is a `BadRequest` user
 error on execute, the error `explain_query` gives for it.
 
-Where a `where` conjunct runs is decided by one law, applied once, in the
+Where a test's conjunct runs is decided by one law, applied once, in the
 planner's `placement` module (`crates/omnigraph-planner/src/placement.rs`,
-the `predicate_pushdown` pass on a query plan; the GQ 3 RFC states it after
-`where`'s written-order passage in section 2). The type checker writes every
-conjunct of a scope after the scope's elements, in written order, each a
+the `predicate_pushdown` pass on a query plan; the GQ 3 RFC states it in
+section 2, after the passage on the written order of `match`'s elements). The
+type checker writes each test where it is written among the scope's elements,
+a test whose top-level operator is `and` one conjunct per operand, each a
 `Filter` with one typed fact computed once, `fails`: whether it can fail where
 it is evaluated (arithmetic, or a block it reads as a value that can fail). It
 writes the same fact on every element that can fail: a `let`, a `from`, an
@@ -769,9 +771,10 @@ scan of the one binding it reads (`ScanSpec.filter`, a `Predicate::Gq`, when
 `QuerySource::filter_pushable` accepts it; the dependent scan that hydrates an
 expansion destination included), or to just above the lowest node whose
 passing inputs do not carry every binding it reads. It never moves below a
-node that can fail, so the conjuncts written before the scope's first one that
-can fail are the ones that move, and that one and every one after it keep their
-written order above every element. A node that selects rows within a group (a
+node that can fail: the planner pushes and reorders the conjuncts written
+before the scope's first term that can fail, and none written after it, so a
+term that can fail is evaluated on exactly the rows the tests written before
+it keep. A node that selects rows within a group (a
 `limit`, a sort with a fetch, a ranking's `TargetCut`, a `Nearest`, a `Score`,
 and later `shortest`) declares its group key, and a conjunct crosses it only
 when every binding it reads belongs to that key; each of today's declares an
@@ -791,8 +794,8 @@ later conjunct before one that can fail. Plan acceptance holds the plan to the
 law independently (`validate/placement.rs`): it reads each scope's conjuncts
 and their facts from the checked core read, not from the shape or the
 optimizer, and refuses a plan that tests a conjunct written at or after the
-scope's first one that can fail in a scan, below an element of its scope, or
-before a conjunct written ahead of it.
+scope's first term that can fail in a scan, below an element written before
+it, or before a conjunct written ahead of it.
 
 A scan with a
 SQL-string filter inspects its planned filter for full-text demand (a
@@ -958,7 +961,7 @@ reference interpreter's `registry.rs` states each row independently:
 | `Sort` | `SortExec`: with a `fetch`, a streaming top-k (every input batch merged into the retained best `fetch` rows and released, so the pool holds one batch and `fetch` rows at a time); without one, the whole input held under the query pool (no spill) and sorted once. Keys are `lexsort_to_indices` over the node's `order_by` (a written key that is a reference arrives as its identity: the shaper's `reference_key` writes `$x.@id`, with `@type` first for an edge over several types, and over group rows a returned node's object, whose first member is `@id`; an inline read's own `order` gets the same identity keys, `reference_identity`), each key's written `nulls first` or `nulls last`, else `nulls_first = !descending` (`IROrdering::places_nulls_first`), then the metadata columns of the node's declared `tiebreak`, ascending; the `~` columns are dropped on the way out. The planner (`optimizer::tie_rule`, then `sort_tiebreak`) declares the tie rule: every named binding's identity in column order, the order the pattern binds it (a traversal's destination before its edge, a selected bound edge's type before its ID), then in column order a correlated read's or a union's value columns (`values.column`, a tie-break key the sort resolves like an identity) and the identities of names the lowering made up (anonymous ends, an inlined read's unreturned bindings, which stand for the values that read computes from them); a correlated read's own tie rule counts its unreturned bindings where they are bound. Each metadata key already explicitly ordered is omitted independently; a `return` whose every expression is an order key needs no hidden ties; group rows append none but are sorted by every group key the query did not write (`with_group_keys`: bare nodes first, then values, each in column order). A `limit` with no `order` plans this sort with no written key, over pattern rows and group rows alike, so it reads every row below it; `projection_pushdown` reads an id only for a declared tie-break, a traversal, a dependent scan, an anti-join, a ranked scan or an expression naming `@id`. The planner writes a search order's score key (`$d._score desc`, `$d._distance asc`) first and the query's plain keys after it, with the limit as `fetch`; a fusion adds no score key, so the read's own `order` sorts the fused rows (an arm ranked by a score sorts its own rows; see [Fusion](#fusion-one-operator-over-any-ranked-arm)), and over group rows a search leads no key: with no written key and no `limit` the groups leave unordered (`sort_keys`) | omnigraph |
 | `TargetCut` | `TargetCutExec` (`operators/target_cut.rs`): passes the rows of the first `targets` distinct identities of its binding in input order, every row of each kept target, and counts them in `selected_targets`, which the overfetch ladder reads | omnigraph |
 | `Limit` (`Page` in explain JSON; the push pipeline's own `Page` node is refused by the read lowering) | `LimitExec`: passes batches and cuts the last one at the bound; a limit of zero executes nothing below it unless an expression below it can fail (`PhysicalPlan::can_fail_below`), when it pulls its input to the end and keeps no row, so a failing return item, order key or filter refuses the read under `limit 0` as under any other limit (the core computes them on every row before the cut); a `Sort` with a fetch of zero does the same | omnigraph |
-| `Aggregate` | `AggregateExec` (`Single`) with the group keys and aggregate arguments as `GqProjectionExpr`s over the wide batch (the compiler stores `AggSignature`, the planner selects `AggregateSpec`, and lowering executes it; integer `sum` and `avg` use the exact 128-bit accumulator (`ExactIntegerUdaf`, `ExactIntegerAvgUdaf`) and convert once to `Float64`; a float `sum` or `avg` uses `ExactFloatUdaf`, the compiler's long accumulator (`ExactSum`), whose partial state is its bytes and merges exactly, and rounds once to `Float64` (the mean divided once by the count); grouped, it is a `GroupsAccumulator` holding one 32-byte `ExactSum` per group inline: a 128-bit window times a power of two, promoted one way to the 560-byte long accumulator on the heap when a group's values span more than the window holds, and its size counts each promoted group's heap as it promotes, so a grouped float sum charges the pool 32 bytes a group in each of its partial and final aggregation where `F64` addition charged 8 (136.5 MiB at a million groups against 88.5 MiB; 1,220 MiB when every group promotes) and spills past `query_memory_bytes` somewhat more often (`integration/float_aggregate_cost.rs`); a block's float `sum` or `avg` folds into the same accumulator, which the block charges as its entry before it allocates it and again when a total promotes; `collect` uses `CollectUdaf`, the `list` accumulator, which keeps each batch's non-null values as an owned copy, sorts them in the value order (dropping repeats under `distinct`) when it folds or emits, and reports their bytes as its size, so `AggregateExec` reserves them in the query pool and a list past `query_memory_bytes` refuses the read; a keyless correlated group pads an outer row with no inner rows with `count`'s 0 and `collect`'s empty list, and a `collect` block in `where` is read as a value, never folded by a `SubqueryPredicate`; `stddev` and `percentile` hold their values in the same accumulator and finish them in `F64` on GQ kernels over the values sorted in the value order (`collect_aggregate.rs`), so the answer does not depend on arrival order, `percentile`'s bound fraction is checked as the plan is lowered (`E5`), and their blocks are read as values too); `count($v)` counts the identity column (`expr::identity_column`: a node's or an edge's id, and for an edge over several types its type and id joined by a NUL, whose type column `projection_pushdown` then reads); DataFusion emits group keys before aggregate leaves. A group key whose type holds a float (`F32`, `F64`, inside a list too) groups by its bit pattern (`adapters::FloatIdentityKey`), the identity `distinct` and grouping read, since DataFusion's grouping folds `-0.0` into `0.0`; the node's one operator is then `IdentityKeyAggregateExec`, which owns the `AggregateExec` and maps those keys back to their values as batches leave, and a correlated read's group is built the same way. An upper `Projection` computes the public results from those columns; without one, `run_plan` restores return order through `lower::in_order` | DataFusion |
+| `Aggregate` | `AggregateExec` (`Single`) with the group keys and aggregate arguments as `GqProjectionExpr`s over the wide batch (the compiler stores `AggSignature`, the planner selects `AggregateSpec`, and lowering executes it; integer `sum` and `avg` use the exact 128-bit accumulator (`ExactIntegerUdaf`, `ExactIntegerAvgUdaf`) and convert once to `Float64`; a float `sum` or `avg` uses `ExactFloatUdaf`, the compiler's long accumulator (`ExactSum`), whose partial state is its bytes and merges exactly, and rounds once to `Float64` (the mean divided once by the count); grouped, it is a `GroupsAccumulator` holding one 32-byte `ExactSum` per group inline: a 128-bit window times a power of two, promoted one way to the 560-byte long accumulator on the heap when a group's values span more than the window holds, and its size counts each promoted group's heap as it promotes, so a grouped float sum charges the pool 32 bytes a group in each of its partial and final aggregation where `F64` addition charged 8 (136.5 MiB at a million groups against 88.5 MiB; 1,220 MiB when every group promotes) and spills past `query_memory_bytes` somewhat more often (`integration/float_aggregate_cost.rs`); a block's float `sum` or `avg` folds into the same accumulator, which the block charges as its entry before it allocates it and again when a total promotes; `collect` uses `CollectUdaf`, the `list` accumulator, which keeps each batch's non-null values as an owned copy, sorts them in the value order (dropping repeats under `distinct`) when it folds or emits, and reports their bytes as its size, so `AggregateExec` reserves them in the query pool and a list past `query_memory_bytes` refuses the read; a keyless correlated group pads an outer row with no inner rows with `count`'s 0 and `collect`'s empty list, and a `collect` block in a test is read as a value, never folded by a `SubqueryPredicate`; `stddev` and `percentile` hold their values in the same accumulator and finish them in `F64` on GQ kernels over the values sorted in the value order (`collect_aggregate.rs`), so the answer does not depend on arrival order, `percentile`'s bound fraction is checked as the plan is lowered (`E5`), and their blocks are read as values too); `count($v)` counts the identity column (`expr::identity_column`: a node's or an edge's id, and for an edge over several types its type and id joined by a NUL, whose type column `projection_pushdown` then reads); DataFusion emits group keys before aggregate leaves. A group key whose type holds a float (`F32`, `F64`, inside a list too) groups by its bit pattern (`adapters::FloatIdentityKey`), the identity `distinct` and grouping read, since DataFusion's grouping folds `-0.0` into `0.0`; the node's one operator is then `IdentityKeyAggregateExec`, which owns the `AggregateExec` and maps those keys back to their values as batches leave, and a correlated read's group is built the same way. An upper `Projection` computes the public results from those columns; without one, `run_plan` restores return order through `lower::in_order` | DataFusion |
 
 A traversal's destination is reached one of two ways, chosen when the
 planner lowers a `TableScan` with an input (pass `access_path`). `id_lookup`
@@ -1245,12 +1248,12 @@ Measured 2026-11-21 with release CLIs and `--stats` on the migration matrix's
 |---|---|---|
 | scan, no `order` | 24.3 ms | 72.5 ms |
 | scan, `order { $d.year desc }` | 75.5 ms | 81.9 ms |
-| `where $d.year > 2005`, no `order` | 26.6 ms | 88.1 ms |
-| `where $d.year > 2005`, `order { $d.year desc }` | 77.4 ms | 89.9 ms |
+| a test `$d.year > 2005`, no `order` | 26.6 ms | 88.1 ms |
+| a test `$d.year > 2005`, `order { $d.year desc }` | 77.4 ms | 89.9 ms |
 
 Peak RSS was 269 to 276 MB for GQ 2 and 282 to 283 MB for GQ 3 in every
 row: the top-k holds ten rows. A read that wants the first rows cheaply and
-can name them orders by an indexed key or narrows them in `where`.
+can name them orders by an indexed key or narrows them with a test.
 
 ## V2 plan lowering: one node, one operator
 
@@ -1659,8 +1662,8 @@ its `Rank` window, the steps `Shaper::ranking_steps` writes for the same
 `nearest` standing alone), `distance` and `bm25` (an exact `Score` step),
 `ordered` (an inline read with an `order`, one uncorrelated `Correlate`) and
 `rrf` (a nested `Fuse`). Every arm binds the target under one name; the names
-an arm binds without returning are renamed apart. The elements and `where`
-after the `from` are steps over the fused targets.
+an arm binds without returning are renamed apart. The elements after the
+`from`, tests included, are steps over the fused targets.
 
 `resolve_pipeline` folds each arm and puts it in rank order
 (`optimizer::ranked_arm`): a `nearest` arm's `TargetCut` over its window's

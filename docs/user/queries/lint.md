@@ -42,7 +42,7 @@ them.
 | `L213` | `a \|\| b \|\| c` | `concat(a, b, c)` |
 | `L214` | `$p.age <> 3` | `$p.age != 3` |
 | `L215` | `'Ada'` | `"Ada"` |
-| `L216` | `WHERE`, `IS NULL`, `LOWER($p.name)` | `where`, `is null`, `lower($p.name)`: keywords and function names in lower case |
+| `L216` | `MATCH`, `IS NULL`, `LOWER($p.name)` | `match`, `is null`, `lower($p.name)`: keywords and function names in lower case |
 
 Two findings have the rows of a canonical form but not its meaning, since a
 count compared with a number is not a test of existence; replacing them is

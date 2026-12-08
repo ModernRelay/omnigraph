@@ -4,12 +4,11 @@ A query computes values with operators and registry functions, written
 `name(arguments, option: value)`. Each function below is pure: it reads only
 its arguments. Every scalar function here except `if` and `coalesce` returns
 null when any argument is null. A function may appear wherever an expression
-is written: `where`, `let`, `return`, `order` and a write's assignments.
+is written: a test, `let`, `return`, `order` and a write's assignments.
 
 ```gq
 query deal_spread($region: String) {
-  match { $d: Deal }
-  where lower($d.region) = lower($region)
+  match { $d: Deal, lower($d.region) = lower($region) }
   return { $d.stage, count($d) as deals, stddev($d.amount) as spread,
            percentile($d.amount, 0.5) as median }
   order { spread nulls last }
@@ -103,9 +102,9 @@ execution code: `E1` integer overflow, `E3` a float result that is not
 finite, `E5` an argument outside the function's domain, `E6` a value that
 `cast` does not convert ([execution codes](diagnostics.md#execution-codes)).
 It never returns `NaN`, an infinity or a silent null. In `return` the
-function runs only on the rows `where` keeps. In a `let` it runs on every row
-before `where`, so guard it with `if`:
-`let $r = if($x.n >= 0, sqrt($x.n), null)`
+function runs only on the rows the tests keep. In a test or a `let` it runs
+on the rows the tests written before it keep, so write the guarding test
+first or guard it with `if`: `let $r = if($x.n >= 0, sqrt($x.n), null)`
 ([values](traversal.md#values-and-inline-reads)).
 
 ## Indexes
@@ -114,7 +113,7 @@ An index covers a column, never a function of it, and no function call is
 sent to the storage scan. So a filter over a function of a column, such as
 `lower($p.email) = $q`, `abs($x.n) < 3` or `contains(lower($d.title), $q)`,
 is tested on each row the scan reads; no index narrows it. A conjunct over a
-bare column in the same `where` can still use its index, and the rows are the
+bare column in the same `match` can still use its index, and the rows are the
 same with or without one. To use an index, compare the bare column:
 `$p.email = $q`, `$x.n < 3` or `contains($d.title, $q)`. For a
 case-insensitive lookup that needs an index,

@@ -13,8 +13,7 @@ compiles: see [Upgrading queries to GQ 3](upgrading-to-gq3.md).
 
 ```gq
 query engineers($title: String) @description("People with a title") {
-  match { $p: Person, $p worksAt $c }
-  where $p.title = $title
+  match { $p: Person, $p worksAt $c, $p.title = $title }
   return { $p.name, $c.name as company }
   order { company, $p.name }
   limit 50
@@ -46,10 +45,12 @@ second declaration is `T83`, naming both: rename or delete the later one.
 
 ## Match patterns
 
-A read is `match { ... }`, an optional `where`, then `return`, `order` and
-`limit`. `match` holds the elements that produce rows (bindings, triples,
-`optional { ... }`, `let` and `from`), separated by commas; `where` holds one
-Boolean expression, evaluated after every element, that removes rows. A triple
+A read is `match { ... }`, then `return`, `order` and `limit`. `match` holds
+the elements, separated by commas and joined by `and`: bindings, triples,
+`optional { ... }`, `let` and `from`, which produce rows, and tests, any
+Boolean expression, which remove the rows on which they are not true. The
+elements run in written order. There is no `where`: one is refused (`Q025`),
+and its fix moves the expression into the list as the last element. A triple
 is written source first (`T82`). Elements that share no variable are a
 product, refused (`T81`) unless all but one are single bindings pinned to a
 row by their `@key` or `@id`. For the elements, edges, hops, products and inner scopes, with their
@@ -58,14 +59,14 @@ draws a ranking's rows in, and `let` names a relation; see [Search](../search/in
 
 ### Boolean expressions and nulls
 
-A `where` combines its tests with `and`, `or`, `not` and parentheses. `or` binds
+A test combines its operands with `and`, `or`, `not` and parentheses. `or` binds
 loosest, then `and`, `not`, comparison and arithmetic, so `not $p.email is null`
 reads as `not ($p.email is null)`. Comparisons do not chain: `$a < $b < $c` is a
 parse error. Operands of `and`, `or` and `not` must be `Bool` (`T41`), as in
 `($d.stage = "open" or $d.stage = "paused") and not $d.amount < $cut`.
 
 A comparison or string test (`contains(...)`, `starts_with(...)`) with a null
-operand is null, and `not null` is null. A `where` keeps only rows whose
+operand is null, and `not null` is null. A test keeps only rows whose
 expression is true, so `not ($p.age > 30)` skips rows whose `age` is null.
 
 Numeric comparisons choose their types before execution: an integer literal
@@ -95,18 +96,16 @@ to `null` makes every comparison on it null, and `is null` refuses a `Blob`.
 Keywords and function names are read in any letter case, and `case`, `||`, `<>` and single-quoted strings are accepted as [other spellings](functions.md#other-accepted-spellings) of `if`, `concat`, `!=` and double-quoted strings; lint names each. `$p.and` after a dot and `and: 1` in an assignment stay legal; `nothing` and `android` are ordinary identifiers. Whitespace may follow a minus sign: `- $p.age`, `[- 1, 2]` and a default `= - 3` read as `-$p.age`, `[-1, 2]` and `= -3`.
 A bare name is never a value in a read (`Q018`): a property is `$x.name`, a
 parameter `$name` and a string `"name"`; the one bare name is an `order` alias.
-Inside `match` any word is an edge name, reserved words included: `$i in $b`
-follows the edge `In` there and tests membership in `where` (`T7` for the
-wrong side); a [write](../mutations/index.md) selects the same way.
+A reserved word never names an edge, so `$i in $b` is always membership. A schema declaring `edge In` (or `And`, `Or`, `Not`, `Is`, `Null`) is refused when it is admitted, with the fix that renames the edge under `@rename_from`; an accepted one still opens, its edge reached through an edge binding `$k: In`, and a triple over it is `T7` with that fix. A [write](../mutations/index.md) selects the same way.
 
 ### Correlated blocks
 
 `exists { ... }`, `not exists { ... }`, `count { ... } op value` and
 `sum(expr) { ... } op value` (also `min`, `max`, `avg`, `stddev` and `percentile(expr, p)`) match a pattern once
-per outer row; a block holds elements and its own `where`, `count { $q:
-Person, $p knows $q where $q.age > 30 }`, reads an outer variable (`T39`, `T9`
+per outer row; a block holds the same element list, tests included, `count {
+$q: Person, $p knows $q, $q.age > 30 }`, reads an outer variable (`T39`, `T9`
 under `not`) and binds every name new to it (`T84`, [inner
-scopes](traversal.md#inner-scopes)). In `where` the row is kept when the
+scopes](traversal.md#inner-scopes)). In a test the row is kept when the
 comparison is true (`not exists` is `count = 0`, `exists` `count > 0`) against
 any scalar of the outer row or another block's value (`count { … } >=
 $p.quota`), by the [comparison rules](#boolean-expressions-and-nulls), and
@@ -132,18 +131,16 @@ connects to the outer row is reached through it, or the block runs once from a
 node it binds by key if that is cheaper (`strategy` in [explain](explain.md));
 a binding correlated only through a filter, or read by a text search, is
 scanned. A single-hop, filter-free `count { ... }` over a directed, unbound
-edge is answered from the graph index's degree. A bare aggregate in `where`,
+edge is answered from the graph index's degree. A bare aggregate in a test,
 `count($d) > 2` without a block, is refused (`T8`) with the block over the
 elements it counts as the fix.
 
 ```gq
 query prolific($least: I64) {
-    match { $a: Author }
-    where count {
+    match { $a: Author, count {
         $p: Post,
-        $a authored $p
-        where $p.published = true
-    } >= $least
+        $a authored $p, $p.published = true
+    } >= $least }
     return { $a.name }
     order { $a.name }
     limit 20

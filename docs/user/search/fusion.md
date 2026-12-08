@@ -48,7 +48,7 @@ different populations of the same node column:
 ```gq
 query recent_or_relevant($q: Vector(4), $text: String) {
   match {
-    let $recent = { match { $d: Document } where $d.year >= 2025 return { $d } },
+    let $recent = { match { $d: Document, $d.year >= 2025 } return { $d } },
     let $all = { match { $d: Document } return { $d } },
     from rrf(nearest($recent, $d.embedding, $q, k: 10), bm25($all, $d.body, $text), { match { $d: Document } return { $d } order { $d.year desc } limit 20 }, weights: [2.0, 1.0, 0.5]) as $score,
   }
@@ -59,7 +59,7 @@ query recent_or_relevant($q: Vector(4), $text: String) {
 ```
 
 The result is one row per target with the target column and the fused score,
-and no other column of any population. Elements and a `where` written after
+and no other column of any population. Elements, tests included, written after
 the `from` run over those rows and refill nothing; a read that needs a
 population column draws it again there, correlated on the target:
 

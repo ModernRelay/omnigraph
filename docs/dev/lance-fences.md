@@ -467,7 +467,7 @@ null; no DataFusion that Lance uses has it). `ir_expr_to_df_expr` splits a
 predicate on each nullable column that two or more such tests read,
 `(c IS NOT NULL AND p) OR (c IS NULL AND p[c := NULL])`, at most
 `MAX_NULL_SPLIT_COLUMNS` (4) columns, beyond which the predicate is not pushed
-(a read evaluates it in memory, a mutation `where` refuses). When `p[c := NULL]`
+(a read evaluates it in memory, a write's selection refuses). When `p[c := NULL]`
 reads no other column it is folded to a constant first, giving `c IS NULL OR p`
 or `c IS NOT NULL AND p`: Lance has no index for a literal, so a
 `c IS NULL AND NULL` branch carries a refine expression, and

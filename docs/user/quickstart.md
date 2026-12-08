@@ -68,8 +68,7 @@ Write a query (`.gq`) — save as `queries.gq`:
 
 ```gq
 query sources_for_claim($claim: String) {
-  match { $source: Source, $claim_node: Claim, $source supports $claim_node }
-  where $claim_node.slug = $claim
+  match { $source: Source, $claim_node: Claim, $source supports $claim_node, $claim_node.slug = $claim }
   return { $source.title as source }
   order { source }
 }
