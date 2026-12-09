@@ -752,8 +752,21 @@ async fn dispatch(
         Command::Skill { command } => commands::local::run_skill(command, stdout)?,
         Command::Version { json } => commands::local::run_version(json, stdout)?,
         Command::Embed(args) => commands::local::run_embed(args, stdout).await?,
-        Command::Init(args) => {
-            commands::schema::run_init(args, required_target(), stdout).await?;
+        Command::Init(args) => match args.cookbook.as_deref() {
+            Some(cookbook) => {
+                return commands::cookbook::run_init(
+                    cookbook,
+                    args.uri.as_deref(),
+                    args.json,
+                    stdout,
+                    stderr,
+                )
+                .await;
+            }
+            None => commands::schema::run_init(args, required_target(), stdout).await?,
+        },
+        Command::Cookbook { command } => {
+            return commands::cookbook::run(command, stdout, stderr).await;
         }
         Command::Load(args) => {
             commands::transfer::run_load(

@@ -45,6 +45,16 @@ puts each changed path in one class:
 The catalogue reference, `docs/user/queries/catalogue.md`, is engine input
 because `Test Workspace` checks its inventories against the built CLI.
 
+`Test Workspace` also runs every cookbook at the commit of
+ModernRelay/omnigraph-cookbooks the CLI pins (`COMMIT` in
+`crates/omnigraph-cli/src/commands/cookbook/archive.rs`) through the built
+CLI with `scripts/check-pinned-cookbooks.py`: `init --cookbook` into a fresh
+directory, no admission lock left, `lint` of each query file against the
+applied schema, and each featured question of its `site.json` returning rows
+from the seed. A pin bump is a Rust change, so it runs this check; a cookbook
+it breaks fails the job. The step fetches the pinned tarball from GitHub and
+compiles nothing.
+
 A class exists only when the set of jobs reading its paths is closed; a path
 outside every class is engine input and runs every job. The `.gqt` corpus is
 read by the `omnigraph-gqt` crate (its `include_str!` cases and its harness,

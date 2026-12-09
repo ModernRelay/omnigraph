@@ -1466,8 +1466,10 @@ async fn init_output_failure_preserves_the_initialized_graph() {
         let result = run_init(
             InitArgs {
                 uri: Some(uri.clone()),
-                schema: schema.clone(),
+                schema: Some(schema.clone()),
+                cookbook: None,
                 force: false,
+                json: false,
             },
             &direct_test_target(&uri, false),
             &mut stdout,
@@ -1503,8 +1505,10 @@ async fn init_output_failure_preserves_the_initialized_graph() {
             run_init(
                 InitArgs {
                     uri: Some(uri.clone()),
-                    schema,
-                    force: true
+                    schema: Some(schema),
+                    cookbook: None,
+                    force: true,
+                    json: false,
                 },
                 &direct_test_target(&uri, false),
                 &mut Vec::new()

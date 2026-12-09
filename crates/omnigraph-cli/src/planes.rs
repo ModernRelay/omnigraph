@@ -99,6 +99,10 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
 
             catalogue: false,
         },
+        // A cookbook's destination is a local directory it names itself, never
+        // a target; fetching the cookbook reaches no target either.
+        Command::Init(args) if args.cookbook.is_some() => Local,
+        Command::Cookbook { .. } => Local,
         Command::Init(_)
         | Command::Upgrade(_)
         | Command::Schema {
@@ -451,6 +455,7 @@ fn accepts_actor(command: &Command) -> bool {
         | Command::Policy { .. }
         | Command::Organization { .. }
         | Command::Init(_)
+        | Command::Cookbook { .. }
         | Command::Upgrade(_)
         | Command::Lint(_)
         | Command::Alias(_)
@@ -703,7 +708,11 @@ pub(crate) fn command_label(cmd: &Command) -> &'static str {
             SkillCommand::Show { .. } => "skill show",
         },
         Command::Embed(_) => "embed",
+        Command::Init(args) if args.cookbook.is_some() => "init --cookbook",
         Command::Init(_) => "init",
+        Command::Cookbook { command } => match command {
+            CookbookCommand::List { .. } => "cookbook list",
+        },
         Command::Load(_) => "load",
         Command::Branch { command } => match command {
             BranchCommand::Create { .. } => "branch create",

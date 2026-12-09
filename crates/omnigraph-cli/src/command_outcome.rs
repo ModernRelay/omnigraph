@@ -117,6 +117,7 @@ pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
         },
         Command::Organization { .. }
         | Command::Init(_)
+        | Command::Cookbook { .. }
         | Command::Upgrade(_)
         | Command::Optimize(_)
         | Command::Index { .. }

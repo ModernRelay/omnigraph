@@ -6,7 +6,7 @@
 - Inspect and copy state (snapshot, export)
 - Branches · commits · changes · graphs
 - Blob values (get, stat, put, clear)
-- Schema · offline storage upgrade · lint · embed · init
+- Schema · offline storage upgrade · lint · embed · init · cookbooks
 - Load (bulk JSONL)
 - Query / mutate
 - Maintenance (optimize, index status, build and rebuild, cleanup)
@@ -42,7 +42,8 @@ prints the exact flags of the installed binary.
 | `changes` | `poll` `baseline` | Follow a branch's change feed |
 | `schema` | `show` `plan` `apply` `upgrade-system-columns` | Read, plan or apply a schema; respell legacy system columns |
 | `graphs` | `list` | List the graphs a multi-graph server serves |
-| `init` | — | Create a graph from a `.pg` schema |
+| `init` | — | Create a graph from a `.pg` schema, or a working local graph from a cookbook with `--cookbook` |
+| `cookbook` | `list` | List the cookbooks at the commit of the cookbooks repository this CLI pins |
 | `upgrade` | — | Convert a standalone graph's storage offline |
 | `optimize` | — | Compact data and reconcile declared indexes on `main` |
 | `index` | `status` `build` `rebuild` | Report each declared index's state (a read, also served); build a branch's missing or lagging indexes; replace its full-text indexes |
@@ -266,7 +267,42 @@ Creates a new graph at `$REPO` with the given schema. Declare the deployment in 
 replaces orphan schema artifacts after proving there is no `__manifest`; it
 never overwrites an initialized graph or purges Lance datasets.
 
-**Note:** `init` does not accept `--json`. Drop the flag if you see `unexpected argument --json`.
+**Note:** `init --schema` does not accept `--json`. Drop the flag if you see `unexpected argument --json`.
+
+### From a cookbook
+
+A cookbook is a complete example graph: a cluster source, a seed and the
+featured questions it answers. Its one source is
+[ModernRelay/omnigraph-cookbooks](https://github.com/ModernRelay/omnigraph-cookbooks);
+the CLI reads it at the one commit it pins.
+
+```bash
+omnigraph cookbook list [--json]                     # name, graph, category, blurb, questions
+omnigraph init --cookbook second-brain [DIR] [--json] # DIR defaults to ./second-brain
+omnigraph init --cookbook ./my-cookbook [DIR]         # a local folder, read as it is
+```
+
+A value with a `/` (or `.`, `..`) is a local folder; any other value names a
+cookbook at the pinned commit, which is fetched over HTTPS (`cookbook list`
+fetches too). A name not there is refused with `cookbook_unknown` and the list
+of names.
+
+`init --cookbook` writes `DIR`, which must be absent or empty
+(`init_destination_not_empty`, `effects: none`): the cookbook's `cluster.yaml`
+without its policies (one person on one computer), its schema, queries and
+seed, a `.gitignore` for the cluster's storage, and that storage, with the
+seed loaded once (`--mode append`) under the same admission as the apply. No
+admission lock is left behind, so the server starts without an unlock. It
+registers no target and starts no server. Its output gives each featured
+question as a command (`omnigraph query <name> --query DIR/queries/<file>.gq
+--target DIR --graph <id>`), the server command on `127.0.0.1:8080` with
+`--unauthenticated`, and the `target add` and `studio` commands that open it
+in Studio. A failed apply or load keeps its own code with `effects: partial`
+and the `directory` to delete; it keeps the admission lock too, so delete the
+directory rather than repairing it. A cookbook that breaks the layout (one
+graph with relative schema and query paths, no `embedding_provider`,
+`seed.jsonl` beside `cluster.yaml`, a `site.json` with `name`, `category` and
+`blurb`) is refused with `cookbook_invalid` before anything is written.
 
 ## Load (bulk JSONL)
 

@@ -667,6 +667,10 @@ pub const CLI_ONLY_OPERATIONS: &[CliOnlyOperation] = &[
     cli_only("schema apply", STORAGE),
     cli_only("schema upgrade-system-columns", STORAGE),
     cli_only("init", STORAGE),
+    cli_only(
+        "cookbook list",
+        "Reads the cookbooks repository at the commit the CLI pins; it reaches no graph or server.",
+    ),
     cli_only("upgrade", STORAGE),
     cli_only("index build", STORAGE),
     cli_only("index rebuild", STORAGE),

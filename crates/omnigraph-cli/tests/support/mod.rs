@@ -1147,6 +1147,26 @@ policies:
     .unwrap();
 }
 
+/// A cookbook folder: the cluster fixture (one graph, an explicit query map
+/// and a policy binding), a seed beside it and the `site.json` that names it
+/// and features one question.
+pub fn write_cookbook_fixture(folder: &std::path::Path) {
+    fs::create_dir_all(folder).unwrap();
+    write_cluster_config_fixture(folder);
+    fs::write(
+        folder.join("seed.jsonl"),
+        "{\"type\":\"Person\",\"data\":{\"name\":\"Alice\",\"age\":30}}\n\
+         {\"type\":\"Person\",\"data\":{\"name\":\"Bob\",\"age\":41}}\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("site.json"),
+        r#"{"order": 1, "name": "People", "category": "Company", "blurb": "Two people.",
+            "questions": [{"q": "How old is Alice?", "query": "find_person", "params": {"name": "Alice"}}]}"#,
+    )
+    .unwrap();
+}
+
 pub fn write_cluster_lock(root: &std::path::Path, lock_id: &str, operation: &str) {
     let state_dir = root.join("__cluster");
     fs::create_dir_all(&state_dir).unwrap();

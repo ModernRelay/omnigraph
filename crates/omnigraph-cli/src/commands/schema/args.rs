@@ -2,11 +2,25 @@ use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("source").required(true).args(["schema", "cookbook"])))]
 pub(crate) struct InitArgs {
-    #[arg(long)]
-    pub(crate) schema: PathBuf,
+    /// Create an empty standalone graph from this `.pg` schema.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) schema: Option<PathBuf>,
+    /// Create a working local graph from a cookbook: the NAME of one at the
+    /// commit of the cookbooks repository this CLI pins (`omnigraph cookbook
+    /// list`), fetched over HTTPS, or the PATH of a cookbook folder, read as
+    /// it is (a value with a `/`, or `.` or `..`). Writes DIR (default
+    /// `./<NAME>`, which must be absent or empty): the cookbook's
+    /// `cluster.yaml` without policies, schema, queries and seed, a
+    /// `.gitignore`, and the cluster's storage, its seed loaded once. Registers
+    /// no target and starts no server; the output says how to query, serve and
+    /// open it.
+    #[arg(long, value_name = "NAME|PATH", conflicts_with = "force")]
+    pub(crate) cookbook: Option<String>,
     /// Local graph path or `file://` URI. Inline access supports local
     /// storage only; a graph in a cluster is created by `cluster apply`.
+    /// With --cookbook, the directory to write, by default `./<NAME>`.
     pub(crate) uri: Option<String>,
     /// Replace orphan schema artifacts only after proving that the URI
     /// has no `__manifest`. Without this flag, init refuses a URI that
@@ -14,6 +28,9 @@ pub(crate) struct InitArgs {
     /// overwrites an initialized graph or purges its Lance datasets.
     #[arg(long)]
     pub(crate) force: bool,
+    /// With --cookbook, report the outcome as one JSON object.
+    #[arg(long, requires = "cookbook")]
+    pub(crate) json: bool,
 }
 
 #[derive(Debug, Args)]

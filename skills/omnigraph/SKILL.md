@@ -326,7 +326,10 @@ prints its resolved target on stderr and results on stdout.
 | Studio | `studio --target NAME [--graph G] [--json]` opens Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link and prints it, sending no request; the graph is `--graph`, else `default_graph`, else it refuses `graph_required`; direct targets refuse; without Studio it refuses `studio_unavailable` |
 
 `init --schema schema.pg ./graph.omni` is the one command that takes its graph
-address as a positional argument; every other command uses `--target`. Every
+address as a positional argument; every other command uses `--target`.
+`init --cookbook NAME [DIR]` makes a working local graph from an example
+(`cookbook list` names them): it applies and seeds a one-graph cluster in `DIR`
+and prints how to query, serve and open it in Studio. Every
 command and flag: `references/commands.md`. Targets, storage and credentials: `references/targets.md`.
 
 ## Common gotchas

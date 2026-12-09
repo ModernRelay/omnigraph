@@ -56,6 +56,7 @@ pub use authorization::{
     AuthorizedEffect, AuthorizedPlanOutput, IdentityAuthorization, PlanAuthorization,
     PlanReadAuthorization, PolicyAuthorizationCheck, authorize_apply_plan, authorize_plan_read,
 };
+pub use config::{DeclaredGraphFiles, DeclaredSource};
 use config::{
     QueriesDecl, graph_address, load_desired, observe_declared_graphs, parse_cluster_config,
     schema_address, state_resource_digests, validate_cluster_header,

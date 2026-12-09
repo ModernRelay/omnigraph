@@ -6885,3 +6885,256 @@ fn inline_s3_root_without_one_key_is_refused_before_any_request_issue_1527() {
         "the one spelling reaches the endpoint: {output:?}"
     );
 }
+
+/// `init --cookbook PATH DIR` makes a working local graph in one command: the
+/// folder's files without its policies, the cluster's storage with the seed
+/// loaded once under the deployment's own admission, released afterwards, and
+/// an output whose featured question runs as printed. Running it again on the
+/// same directory is refused before anything moves, so the seed is never
+/// loaded twice.
+#[test]
+fn init_cookbook_folder_creates_a_seeded_cluster_and_releases_its_admission() {
+    let root = tempdir().unwrap();
+    let folder = root.path().join("people");
+    write_cookbook_fixture(&folder);
+    let directory = root.path().join("graph");
+    let output = output_success(
+        cli()
+            .current_dir(root.path())
+            .args(["init", "--cookbook", "./people"])
+            .arg(&directory)
+            .arg("--json"),
+    );
+    let report = parse_stdout_json(&output);
+    let directory = fs::canonicalize(&directory).unwrap();
+    assert_eq!(report["cookbook"], "people", "{report}");
+    assert_eq!(report["graph"], "knowledge", "{report}");
+    assert_eq!(report["origin"]["kind"], "folder", "{report}");
+    assert_eq!(report["directory"], directory.display().to_string());
+    assert_eq!(report["load"]["status"], "published", "{report}");
+    assert_eq!(report["load"]["mode"], "append", "{report}");
+    assert_eq!(report["load"]["total_entities"], 2, "{report}");
+    let commit = report["load"]["commit"]["graph_commit_id"].clone();
+    assert!(commit.is_string(), "{report}");
+
+    // The cookbook's files, its cluster.yaml without policies, and storage.
+    let config = fs::read_to_string(directory.join("cluster.yaml")).unwrap();
+    assert!(
+        !config.lines().any(|line| line.starts_with("policies:")),
+        "{config}"
+    );
+    assert!(!config.contains("base.policy.yaml"), "{config}");
+    for file in ["people.pg", "people.gq", "seed.jsonl", ".gitignore"] {
+        assert!(directory.join(file).is_file(), "{file} missing");
+    }
+    for file in ["base.policy.yaml", "site.json"] {
+        assert!(!directory.join(file).exists(), "{file} copied");
+    }
+    let ignored = fs::read_to_string(directory.join(".gitignore")).unwrap();
+    assert!(ignored.contains("__cluster/") && ignored.contains("graphs/"));
+
+    // One admission for the apply and the load, released: nothing to unlock.
+    let status = parse_stdout_json(&output_success(
+        cli()
+            .args(["cluster", "status", "--target"])
+            .arg(&directory)
+            .arg("--json"),
+    ));
+    assert_eq!(status["lock_id"], Value::Null, "{status}");
+
+    // The featured question runs as the output gives it.
+    let question = &report["next"]["questions"][0];
+    assert_eq!(question["query"], "find_person", "{report}");
+    let file = question["file"].as_str().unwrap();
+    assert_eq!(file, directory.join("people.gq").display().to_string());
+    assert!(
+        question["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("omnigraph query find_person --query "),
+        "{question}"
+    );
+    let rows = parse_stdout_json(&output_success(
+        cli()
+            .args(["query", "find_person", "--query", file, "--params"])
+            .arg(question["params"].to_string())
+            .arg("--target")
+            .arg(&directory)
+            .args(["--graph", "knowledge", "--json"]),
+    ));
+    assert_eq!(rows["rows"][0]["p.name"], "Alice", "{rows}");
+    let serve = report["next"]["serve"].as_str().unwrap();
+    assert!(serve.contains("--bind 127.0.0.1:8080"), "{serve}");
+    assert!(
+        report["next"]["studio"][1]
+            .as_str()
+            .unwrap()
+            .ends_with("omnigraph studio --target people --graph knowledge"),
+        "{report}"
+    );
+
+    // Again on the same directory: refused, nothing moves.
+    let before = tree_bytes(&directory);
+    for json in [true, false] {
+        let mut command = cli();
+        command
+            .current_dir(root.path())
+            .args(["init", "--cookbook", "./people"])
+            .arg(&directory);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        if json {
+            let failure = parse_stdout_json(&output);
+            assert_eq!(failure["code"], "init_destination_not_empty", "{failure}");
+            assert_eq!(failure["disposition"]["effects"], "none", "{failure}");
+            assert_eq!(failure["disposition"]["action"], "fix", "{failure}");
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("error[init_destination_not_empty]"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("effects: none"), "{stderr}");
+        }
+    }
+    assert_eq!(
+        tree_bytes(&directory),
+        before,
+        "a refused init changed the graph"
+    );
+
+    // The text report says how to query, serve and open the graph.
+    let text = root.path().join("text");
+    let output = output_success(
+        cli()
+            .current_dir(root.path())
+            .args(["init", "--cookbook", "./people"])
+            .arg(&text),
+    );
+    let stdout = stdout_string(&output);
+    for expected in [
+        "from cookbook people",
+        "# How old is Alice?",
+        "omnigraph query find_person --query ",
+        "omnigraph-server --cluster ",
+        "omnigraph target add people",
+        "omnigraph studio --target people --graph knowledge",
+    ] {
+        assert!(stdout.contains(expected), "{expected}: {stdout}");
+    }
+}
+
+/// A seed the load refuses fails `init` after it wrote the directory: the
+/// load's own code passes through with `effects: partial` and the directory
+/// to delete. A cookbook the layout refuses, and a destination named beside
+/// `--target`, are refused before anything is written.
+#[test]
+fn init_cookbook_reports_partial_effects_after_writing_and_none_before() {
+    let root = tempdir().unwrap();
+    let folder = root.path().join("people");
+    write_cookbook_fixture(&folder);
+    // A second row under the same key: the strict append refuses the batch.
+    fs::write(
+        folder.join("seed.jsonl"),
+        "{\"type\":\"Person\",\"data\":{\"name\":\"Alice\"}}\n\
+         {\"type\":\"Person\",\"data\":{\"name\":\"Alice\"}}\n",
+    )
+    .unwrap();
+    let directory = root.path().join("graph");
+    let output = cli()
+        .args(["init", "--cookbook"])
+        .arg(&folder)
+        .arg(&directory)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let failure = parse_stdout_json(&output);
+    let code = failure["code"].as_str().unwrap();
+    assert!(!code.is_empty() && code != "load_failed", "{failure}");
+    assert!(
+        failure["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("loading seed.jsonl failed"),
+        "{failure}"
+    );
+    assert_eq!(failure["disposition"]["effects"], "partial", "{failure}");
+    assert_eq!(
+        failure["directory"],
+        fs::canonicalize(&directory).unwrap().display().to_string()
+    );
+    assert!(directory.join("cluster.yaml").is_file());
+    // Unfinished work keeps the admission: the directory is to be deleted.
+    let status = parse_stdout_json(&output_success(
+        cli()
+            .args(["cluster", "status", "--target"])
+            .arg(&directory)
+            .arg("--json"),
+    ));
+    assert!(status["lock_id"].is_string(), "{status}");
+
+    // The load's code is the one a plain load of the same seed reports.
+    let plain = root.path().join("plain");
+    write_cookbook_fixture(&plain);
+    fs::remove_file(plain.join("base.policy.yaml")).unwrap();
+    let config = fs::read_to_string(plain.join("cluster.yaml")).unwrap();
+    fs::write(
+        plain.join("cluster.yaml"),
+        &config[..config.find("policies:").unwrap()],
+    )
+    .unwrap();
+    output_success(
+        cli()
+            .args(["cluster", "apply", "--target"])
+            .arg(&plain)
+            .arg("--config")
+            .arg(&plain)
+            .arg("--json"),
+    );
+    let load = cli()
+        .args(["load", "--graph", "knowledge", "--mode", "append", "--data"])
+        .arg(folder.join("seed.jsonl"))
+        .arg("--target")
+        .arg(&plain)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(parse_stdout_json(&load)["code"], code, "{load:?}");
+
+    // Refused before any effect: nothing is written.
+    fs::remove_file(folder.join("site.json")).unwrap();
+    let untouched = root.path().join("untouched");
+    let output = cli()
+        .args(["init", "--cookbook"])
+        .arg(&folder)
+        .arg(&untouched)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let failure = parse_stdout_json(&output);
+    assert_eq!(failure["code"], "cookbook_invalid", "{failure}");
+    assert_eq!(failure["disposition"]["effects"], "none", "{failure}");
+    assert!(!untouched.exists());
+    let leftovers: Vec<_> = fs::read_dir(root.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".omnigraph-init-"))
+        .collect();
+    assert!(leftovers.is_empty(), "staging left behind: {leftovers:?}");
+
+    let output = cli()
+        .args(["--target", "somewhere", "init", "--cookbook"])
+        .arg(&folder)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("does not accept --target"),
+        "{output:?}"
+    );
+}
