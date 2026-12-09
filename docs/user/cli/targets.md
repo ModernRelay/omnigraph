@@ -174,15 +174,13 @@ Refresh verifies the same incarnation before changing the route pin; a missing
 endpoint preserves the old pin and reports `endpoint_available: false`.
 Normal requests never adopt changed endpoints or follow redirects.
 
-`target list` shows each destination, its managed profile, and the default marker.
-`target list`, `target inspect NAME [--resolved]` and `config validate` are offline, with optional
-`--json`. `target inspect --json` also reports `home` and, for a server target, `binding`: the digests
-a [Studio link](studio.md#the-link) carries. `target add NAME` without `--cluster` reads a complete
-target JSON object from piped stdin (64 KiB limit); terminal or empty input produces setup guidance.
-Managed add uses `--profile` or `defaults.profile`. `target remove NAME` preserves credentials and
-journals; references must remain valid. Add/remove never switch defaults.
-Discovery-backed add and refresh contact the service. Resolved inspection expands
-the profile and provider; identity is unknown and transport availability is not checked.
+`target list` shows each destination, its managed profile, and the default marker. `target list`,
+`target inspect NAME [--resolved]` and `config validate` are offline, with optional `--json`. `target add NAME`
+without `--cluster` reads a complete target JSON object from piped stdin (64 KiB limit); terminal or empty input
+produces setup guidance. Managed add uses `--profile` or `defaults.profile`. `target remove NAME` preserves
+credentials and journals; references must remain valid. Add/remove never switch defaults. Discovery-backed add and
+refresh contact the service. Resolved inspection expands the profile and provider; identity is unknown and transport
+availability is not checked.
 
 Logout clears local session and derived credentials and reports whether remote
 revocation was confirmed; independently valid data tokens may remain usable.
@@ -297,25 +295,27 @@ shorthand is not a built-in target; catalogue reads through a registered server 
 
 ## Read aliases
 
-An alias has `target`, `query`, optional `params`, and required explicit `graph` for multi-graph targets. A
-direct-graph alias must omit `graph`, but execution still refuses because the stored-query registry is served-only.
-Aliases never inherit `default_graph`, contain source code or mutate data. Caller target/graph overrides refuse.
-Aliases use their target's authentication; managed aliases keep the target's pinned profile. `--params` and
-`--params-file` must contain a JSON object. Its fields shallowly replace defaults as typed values, never source
-interpolation. Arrays, scalars and null are refused. Alias `args`/`format` fields and positional arguments are unsupported.
+An alias has `target`, `query`, optional `params`, and required explicit `graph` for multi-graph targets. A direct-graph
+alias must omit `graph`, but execution still refuses because the stored-query registry is served-only. Aliases never
+inherit `default_graph`, contain source code or mutate data. Caller target/graph overrides refuse. Aliases use their
+target's authentication; managed aliases keep the target's pinned profile. `--params` and `--params-file` must contain a
+JSON object. Its fields shallowly replace defaults as typed values, never source interpolation. Arrays, scalars and null
+are refused. Alias `args`/`format` fields and positional arguments are unsupported.
 
 ## Compatibility
 
 `version` is the file's compatibility contract; the `omnigraph-config` crate is its one reader. A reader refuses a
-`version` it does not read before any other rule, naming the version it reads, and ignores fields it does not know at
-any depth, so a field a newer release added does not break an older one. A change an older reader must understand,
-such as a new target kind or provider or a new meaning for a field, changes `version`; a field it can skip does not.
-`config validate` refuses and names each unknown field. So does every command that rewrites the file
-(`target add/refresh/remove`, `login --create-profile`, `config rename-*`, M2M application profiles), before any
-change, as it would drop them, as does a target piped to `target add`. Update the CLI or remove the fields. Fields of
-earlier formats (`operator`, `connections`, `servers`, `default_auth`, `credential`, `connection`) are retired, not
-unknown, and always refuse. The [JSON Schema](operator-config.schema.json) describes version 1 as `config validate`
-checks it.
+`version` it does not read before any other rule, naming the one it reads, and ignores unknown fields at any depth. A
+change an older reader must understand (a new target kind, provider or meaning) changes `version`; a field it can skip
+does not. Every rule of the file is the reader's, so the CLI and Studio accept the same files: graph ids by the server's
+rule (`og_catalog` too for a served target's `default_graph` or an alias's `graph`), control-plane ids
+(`organization_id`, `cluster_id`, `cluster_incarnation`: 1–128 ASCII letters, digits, `_` or `-`) and a
+client-credentials grant. `config validate` names each unknown field and refuses, as does every command that rewrites
+the file (`target add/refresh/remove`, `login --create-profile`, `config rename-*`, M2M application profiles) before it
+signs in, sends a request or changes anything, and a target piped to `target add`, which also refuses a repeated key.
+Update the CLI or remove the fields. Retired fields always refuse: `operator`, `connections`, `servers`,
+`target_config_version`, `defaults.connection`, a profile's or target's `default_auth`, a target's `credential` and
+`connection`, an alias's `args` and `format`.
 
 ## Upgrade from the old format
 
