@@ -56,10 +56,11 @@ fn client_credentials_are_explicit_managed_only_and_never_inline() {
 
 #[test]
 fn managed_id_boundaries_match_execution_issue_1115() {
-    for (field, original, max_len) in [
-        ("organization_id", "org_issued-123", 128),
-        ("cluster_id", "123-issued-id", 256),
-        ("cluster_incarnation", "456-issued-incarnation", 256),
+    let max_len = omnigraph_config::MANAGED_ID_MAX_LEN;
+    for (field, original) in [
+        ("organization_id", "org_issued-123"),
+        ("cluster_id", "123-issued-id"),
+        ("cluster_incarnation", "456-issued-incarnation"),
     ] {
         for (value, accepted) in [
             ("A".to_owned(), true),
@@ -84,7 +85,7 @@ fn managed_id_boundaries_match_execution_issue_1115() {
             let result = decode(&text);
             assert_eq!(result.is_ok(), accepted, "{field}={value:?}: {result:?}");
             assert_eq!(
-                crate::helpers::valid_managed_identifier(&value, max_len),
+                omnigraph_config::is_managed_id(&value),
                 accepted,
                 "{field}={value:?}"
             );
@@ -166,4 +167,14 @@ fn graph_id_boundaries_and_catalogue_scope_match_execution_issue_1115() {
             .replace("graph: alias-graph", &format!("graph: {encoded}"));
         assert_eq!(decode(&server_alias).is_ok(), served_graph, "{value:?}");
     }
+}
+
+/// The reader names the catalogue scope a served graph may be; it is the
+/// scope the compiler serves the catalogue as.
+#[test]
+fn the_catalogue_scope_a_file_names_is_the_one_served() {
+    assert_eq!(
+        omnigraph_config::CATALOGUE_SCOPE,
+        omnigraph_compiler::CATALOGUE_SCOPE
+    );
 }

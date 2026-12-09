@@ -1,6 +1,5 @@
-//! The operator file, read through `omnigraph-config`, plus the checks whose
-//! rules this CLI owns: graph ids, by the server's rule, and OAuth client
-//! credentials, by the credential layer's.
+//! The operator file, read through `omnigraph-config`, which owns every rule
+//! of the file, so this CLI and Studio refuse the same files.
 //!
 //! [`parse`] reads as every command does: fields this CLI does not know are
 //! ignored. [`parse_strict`] refuses them, for `config validate` and for an
@@ -15,20 +14,16 @@ mod tests;
 
 /// Read an operator file, ignoring fields this CLI does not know.
 pub(crate) fn parse(text: &str, base_dir: &Path) -> Result<OperatorConfig, ConfigError> {
-    let config = omnigraph_config::read(text, base_dir)
-        .map_err(explained)?
-        .config;
-    check(&config)?;
-    Ok(config)
+    omnigraph_config::read(text, base_dir)
+        .map(|reading| reading.config)
+        .map_err(explained)
 }
 
 /// Read an operator file, refusing a field this CLI does not know.
 pub(crate) fn parse_strict(text: &str, base_dir: &Path) -> Result<OperatorConfig, ConfigError> {
-    let config = omnigraph_config::read(text, base_dir)
+    omnigraph_config::read(text, base_dir)
         .and_then(omnigraph_config::Reading::strict)
-        .map_err(explained)?;
-    check(&config)?;
-    Ok(config)
+        .map_err(explained)
 }
 
 /// [`parse_strict`] of the operator file at `path`, refused as an invalid
@@ -59,59 +54,4 @@ fn explained(error: ConfigError) -> ConfigError {
         )),
         error => error,
     }
-}
-
-fn invalid(path: &str, message: impl std::fmt::Display) -> ConfigError {
-    ConfigError::Invalid(format!("{path}: {message}"))
-}
-
-fn check(config: &OperatorConfig) -> Result<(), ConfigError> {
-    for (key, profile) in &config.profiles {
-        if let AuthProfile::OauthClientCredentials {
-            token_endpoint,
-            client_id,
-            scope,
-            ..
-        } = &profile.auth
-        {
-            crate::credential_sources::validate_client_credentials(
-                token_endpoint,
-                client_id,
-                scope.as_deref(),
-            )
-            .map_err(|_| {
-                invalid(
-                    &format!("profiles.{key}.auth"),
-                    "invalid client-credentials endpoint, client ID or scope",
-                )
-            })?;
-        }
-    }
-    for (key, target) in &config.targets {
-        if let Some(graph) = target.default_graph() {
-            let served = !matches!(target, Target::Direct { .. });
-            graph_id(graph, served, &format!("targets.{key}.default_graph"))?;
-        }
-    }
-    for (key, alias) in &config.aliases {
-        if let Some(graph) = &alias.graph {
-            let served = !matches!(
-                config.targets.get(&alias.target),
-                Some(Target::Direct { .. })
-            );
-            graph_id(graph, served, &format!("aliases.{key}.graph"))?;
-        }
-    }
-    Ok(())
-}
-
-/// A served graph may also be the system scope `og_catalog`; a graph of a
-/// direct root may not.
-fn graph_id(value: &str, served: bool, path: &str) -> Result<(), ConfigError> {
-    let result = if served {
-        crate::helpers::require_graph_segment(value)
-    } else {
-        omnigraph_server::GraphId::try_from(value).map(|_| ())
-    };
-    result.map_err(|error| invalid(path, error))
 }

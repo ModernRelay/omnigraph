@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+mod ids;
 mod unknown;
 mod validation;
 mod yaml;
@@ -45,7 +46,21 @@ const HOME_DIR: &str = ".omnigraph";
 /// The operator file's name in the operator home.
 pub const CONFIG_FILE: &str = "config.yaml";
 
+pub use ids::{
+    CATALOGUE_SCOPE, GRAPH_ID_MAX_LEN, MANAGED_ID_MAX_LEN, graph_id_violation, is_managed_id,
+    served_graph_violation,
+};
 pub use unknown::ignored_fields;
+pub use validation::is_client_credentials;
+
+/// The query text a Studio link may fill in, at most: a longer one is
+/// refused rather than cut.
+pub const STUDIO_LINK_QUERY_TEXT_MAX: usize = 64 * 1024;
+
+/// The longest `omnigraph-studio://` link, in bytes, that Studio reads: the
+/// longest query text with each of its bytes percent-encoded as three, and
+/// room for the rest. A program that makes links refuses a longer one.
+pub const STUDIO_LINK_MAX: usize = STUDIO_LINK_QUERY_TEXT_MAX * 3 + 4 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OperatorConfig {

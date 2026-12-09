@@ -4,7 +4,9 @@ use super::ConfigError;
 
 /// The document as a YAML value. Anchors, aliases and tags refuse before the
 /// text is parsed. The version is checked before any rule of version 1, so a
-/// file of another version is refused for its version alone.
+/// file of another version is refused for its version alone; a file with no
+/// `version` that has the legacy `target_config_version` is pointed to the
+/// upgrade guide.
 pub(super) fn parse(text: &str) -> Result<Value, ConfigError> {
     reject_yaml_extensions(text)?;
     let value: Value = yaml_serde::from_str(text)
@@ -12,12 +14,12 @@ pub(super) fn parse(text: &str) -> Result<Value, ConfigError> {
     let Some(mapping) = value.as_mapping() else {
         return Err(invalid("operator document must be a mapping".into()));
     };
-    if mapping.contains_key(Value::String("target_config_version".into())) {
-        return Err(invalid(
-            "legacy target_config_version is unsupported; write a version: 1 operator document using docs/user/cli/targets.md#upgrade-from-the-old-format; there is no automatic importer".into(),
-        ));
-    }
     match mapping.get(Value::String("version".into())) {
+        None if mapping.contains_key(Value::String("target_config_version".into())) => {
+            return Err(invalid(
+                "legacy target_config_version is unsupported; write a version: 1 operator document using docs/user/cli/targets.md#upgrade-from-the-old-format; there is no automatic importer".into(),
+            ));
+        }
         None => return Err(invalid("version: required".into())),
         Some(version) => match version.as_u64() {
             Some(found) if found == u64::from(crate::VERSION) => {}
@@ -31,53 +33,75 @@ pub(super) fn parse(text: &str) -> Result<Value, ConfigError> {
 }
 
 /// Fields earlier operator formats gave a meaning that version 1 dropped, by
-/// where they sit: the document, each profile, each target. They are known
-/// to this reader, not unknown, so they refuse rather than being ignored: a
-/// file that still carries one means something version 1 cannot do, such as
-/// an `operator.actor` its direct writes would no longer record.
-const RETIRED: [(&str, &[&str]); 3] = [
-    ("", &["operator", "connections", "servers"]),
-    ("profiles", &["default_auth"]),
-    ("targets", &["default_auth", "credential", "connection"]),
+/// where they sit: a path of keys from the document, `*` standing for each
+/// entry of a section, and the fields retired there. They are known to this
+/// reader, not unknown, so they refuse rather than being ignored: a file that
+/// still carries one means something version 1 cannot do, such as an
+/// `operator.actor` its direct writes would no longer record. Each is one the
+/// upgrade guide (docs/user/cli/targets.md#upgrade-from-the-old-format) says
+/// to rewrite.
+const RETIRED: [(&[&str], &[&str]); 5] = [
+    (
+        &[],
+        &[
+            "operator",
+            "connections",
+            "servers",
+            "target_config_version",
+        ],
+    ),
+    (&["defaults"], &["connection"]),
+    (&["profiles", "*"], &["default_auth"]),
+    (
+        &["targets", "*"],
+        &["default_auth", "credential", "connection"],
+    ),
+    (&["aliases", "*"], &["args", "format"]),
 ];
 
 fn retired(document: &yaml_serde::Mapping) -> Result<(), ConfigError> {
-    let refuse = |path: String| {
-        invalid(format!(
-            "{path}: retired before operator file version 1; rewrite it as \
-             docs/user/cli/targets.md#upgrade-from-the-old-format describes"
-        ))
-    };
-    for (section, fields) in RETIRED {
-        if section.is_empty() {
+    for (at, fields) in RETIRED {
+        let mut found = Vec::new();
+        mappings_at(document, at, &mut Vec::new(), &mut found);
+        for (path, mapping) in found {
             if let Some(field) = fields
                 .iter()
-                .find(|field| document.contains_key(Value::String(field.to_string())))
+                .find(|field| mapping.contains_key(Value::String(field.to_string())))
             {
-                return Err(refuse((*field).to_owned()));
-            }
-            continue;
-        }
-        let Some(entries) = document
-            .get(Value::String(section.to_owned()))
-            .and_then(Value::as_mapping)
-        else {
-            continue;
-        };
-        for (name, entry) in entries {
-            let Some(entry) = entry.as_mapping() else {
-                continue;
-            };
-            if let Some(field) = fields
-                .iter()
-                .find(|field| entry.contains_key(Value::String(field.to_string())))
-            {
-                let name = name.as_str().unwrap_or_default();
-                return Err(refuse(format!("{section}.{name}.{field}")));
+                let mut path = path;
+                path.push((*field).to_owned());
+                return Err(invalid(format!(
+                    "{}: retired before operator file version 1; rewrite it as \
+                     docs/user/cli/targets.md#upgrade-from-the-old-format describes",
+                    path.join(".")
+                )));
             }
         }
     }
     Ok(())
+}
+
+/// Every mapping at `at` below `mapping`, with its path of keys.
+fn mappings_at<'a>(
+    mapping: &'a yaml_serde::Mapping,
+    at: &[&str],
+    path: &mut Vec<String>,
+    found: &mut Vec<(Vec<String>, &'a yaml_serde::Mapping)>,
+) {
+    let Some((first, rest)) = at.split_first() else {
+        found.push((path.clone(), mapping));
+        return;
+    };
+    for (key, value) in mapping {
+        let (Some(key), Some(value)) = (key.as_str(), value.as_mapping()) else {
+            continue;
+        };
+        if *first == "*" || *first == key {
+            path.push(key.to_owned());
+            mappings_at(value, rest, path, found);
+            path.pop();
+        }
+    }
 }
 
 fn invalid(message: String) -> ConfigError {
@@ -180,5 +204,20 @@ mod tests {
         assert!(error.contains("target_config_version"));
         assert!(error.contains("docs/user/cli/targets.md#upgrade-from-the-old-format"));
         assert!(error.contains("no automatic importer"));
+    }
+
+    /// `version` is read first: the legacy hint is for a file without one.
+    #[test]
+    fn the_legacy_hint_is_for_a_document_without_a_version() {
+        for (text, legacy) in [
+            ("target_config_version: 1\n", true),
+            ("version: 2\ntarget_config_version: 1\n", false),
+            ("version: 1\ntarget_config_version: 1\n", false),
+        ] {
+            let error = crate::read(text, std::path::Path::new("/operator"))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error.starts_with("legacy"), legacy, "{text}: {error}");
+        }
     }
 }

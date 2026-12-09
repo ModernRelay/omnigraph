@@ -43,11 +43,7 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
     for (key, profile) in &mut config.profiles {
         let path = format!("profiles.{key}");
         name(key, &path)?;
-        managed_identifier(
-            &profile.organization_id,
-            128,
-            &format!("{path}.organization_id"),
-        )?;
+        managed_identifier(&profile.organization_id, &format!("{path}.organization_id"))?;
         profile.api = endpoint(&profile.api, false, &format!("{path}.api"))?;
         auth_provider(&mut profile.auth, true, base, &format!("{path}.auth"))?;
         transport(&mut profile.transport, base, &path)?;
@@ -62,14 +58,15 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
                 cluster_incarnation,
                 endpoint: route,
                 transport: network,
-                default_graph: _,
+                default_graph,
             } => {
                 reference(profile, &config.profiles, &format!("{path}.profile"))?;
-                managed_identifier(cluster_id, 256, &format!("{path}.cluster_id"))?;
-                managed_identifier(
-                    cluster_incarnation,
-                    256,
-                    &format!("{path}.cluster_incarnation"),
+                managed_identifier(cluster_id, &format!("{path}.cluster_id"))?;
+                managed_identifier(cluster_incarnation, &format!("{path}.cluster_incarnation"))?;
+                graph(
+                    default_graph.as_deref(),
+                    true,
+                    &format!("{path}.default_graph"),
                 )?;
                 if let Some(route) = route {
                     *route = endpoint(route, false, &format!("{path}.endpoint"))?;
@@ -80,8 +77,13 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
                 endpoint: route,
                 auth,
                 transport: network,
-                default_graph: _,
+                default_graph,
             } => {
+                graph(
+                    default_graph.as_deref(),
+                    true,
+                    &format!("{path}.default_graph"),
+                )?;
                 auth_provider(auth, false, base, &format!("{path}.auth"))?;
                 let anonymous = matches!(auth, AuthProfile::Anonymous);
                 *route = endpoint(route, anonymous, &format!("{path}.endpoint"))?;
@@ -95,6 +97,11 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
                 if *scope == DirectScope::Graph && default_graph.is_some() {
                     return Err(invalid(&path, "direct graph targets forbid default_graph"));
                 }
+                graph(
+                    default_graph.as_deref(),
+                    false,
+                    &format!("{path}.default_graph"),
+                )?;
                 *uri = local_uri(uri, &format!("{path}.uri"))?;
             }
         }
@@ -104,13 +111,16 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
         name(key, &path)?;
         reference(&alias.target, &config.targets, &format!("{path}.target"))?;
         nonempty(&alias.query, &format!("{path}.query"))?;
+        let direct = config.targets.get(&alias.target);
         let direct_graph = matches!(
-            config.targets.get(&alias.target),
+            direct,
             Some(Target::Direct {
                 scope: DirectScope::Graph,
                 ..
             })
         );
+        let served = !matches!(direct, Some(Target::Direct { .. }));
+        graph(alias.graph.as_deref(), served, &format!("{path}.graph"))?;
         match (&alias.graph, direct_graph) {
             (Some(_), true) => return Err(invalid(&path, "direct graph aliases forbid graph")),
             (None, false) => return Err(invalid(&path, "multi-graph aliases require graph")),
@@ -129,19 +139,32 @@ pub(super) fn validate(config: &mut OperatorConfig, base: &Path) -> Result<(), C
     Ok(())
 }
 
-fn managed_identifier(value: &str, max_len: usize, path: &str) -> Result<(), ConfigError> {
-    let valid = !value.is_empty()
-        && value.len() <= max_len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    if !valid {
+fn managed_identifier(value: &str, path: &str) -> Result<(), ConfigError> {
+    if !crate::is_managed_id(value) {
         return Err(invalid(
             path,
-            &format!("must contain 1–{max_len} ASCII letters, digits, underscores, or hyphens"),
+            &format!(
+                "must contain 1–{} ASCII letters, digits, underscores, or hyphens",
+                crate::MANAGED_ID_MAX_LEN
+            ),
         ));
     }
     Ok(())
+}
+
+/// A graph a target or alias names: a served one by the server's rule, which
+/// admits the catalogue scope; a direct root's by the graph id rule alone.
+fn graph(value: Option<&str>, served: bool, path: &str) -> Result<(), ConfigError> {
+    let Some(value) = value else { return Ok(()) };
+    let violation = if served {
+        crate::served_graph_violation(value)
+    } else {
+        crate::graph_id_violation(value)
+    };
+    match violation {
+        Some(violation) => Err(invalid(path, &violation)),
+        None => Ok(()),
+    }
 }
 
 fn auth_provider(
@@ -194,11 +217,22 @@ fn auth_provider(
                 ));
             }
         }
-        AuthProfile::OauthClientCredentials { client_secret, .. } => {
+        AuthProfile::OauthClientCredentials {
+            token_endpoint,
+            client_id,
+            client_secret,
+            scope,
+        } => {
             if !managed {
                 return Err(invalid(
                     path,
                     "oauth_client_credentials requires a managed profile",
+                ));
+            }
+            if !is_client_credentials(token_endpoint, client_id, scope.as_deref()) {
+                return Err(invalid(
+                    path,
+                    "invalid client-credentials endpoint, client ID or scope",
                 ));
             }
             match client_secret {
@@ -374,4 +408,40 @@ fn local_uri(value: &str, path: &str) -> Result<String, ConfigError> {
         ));
     }
     Ok(parsed.to_string())
+}
+
+/// Whether an OAuth client-credentials grant is well formed: an HTTPS token
+/// endpoint of at most 4096 bytes with a host and no user, query, fragment,
+/// backslash, whitespace or control character; a client ID of 1–512 visible
+/// ASCII characters; and a scope, when given, of 1–4096 bytes of
+/// space-separated RFC 6749 scope tokens.
+pub fn is_client_credentials(token_endpoint: &str, client_id: &str, scope: Option<&str>) -> bool {
+    let Ok(url) = url::Url::parse(token_endpoint) else {
+        return false;
+    };
+    let endpoint = token_endpoint.len() <= 4096
+        && url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !token_endpoint.contains('\\')
+        && !token_endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control());
+    let client = !client_id.is_empty()
+        && client_id.len() <= 512
+        && client_id.bytes().all(|c| (0x21..=0x7e).contains(&c));
+    let scope = scope.is_none_or(|scope| {
+        !scope.is_empty()
+            && scope.len() <= 4096
+            && scope.split(' ').all(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|b| {
+                        b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b)
+                    })
+            })
+    });
+    endpoint && client && scope
 }

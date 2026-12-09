@@ -13,26 +13,27 @@ fn schema() -> Value {
 fn schema_id_grammars_and_scope_references_match_execution_issue_1115() {
     let schema = schema();
     let defs = &schema["$defs"];
-    for (name, pattern) in [
-        ("organizationId", r"^[A-Za-z0-9_-]{1,128}$(?![\s\S])"),
-        ("managedId", r"^[A-Za-z0-9_-]{1,256}$(?![\s\S])"),
-    ] {
-        assert_eq!(defs[name], json!({"type": "string", "pattern": pattern}));
-    }
+    assert_eq!(
+        defs["managedId"],
+        json!({
+            "type": "string",
+            "pattern": format!(r"^[A-Za-z0-9_-]{{1,{MANAGED_ID_MAX_LEN}}}$(?![\s\S])")
+        })
+    );
     assert_eq!(
         defs["graphId"],
         json!({
             "type": "string",
-            "pattern": r"^[A-Za-z0-9-]{1,64}$(?![\s\S])",
+            "pattern": format!(r"^[A-Za-z0-9-]{{1,{GRAPH_ID_MAX_LEN}}}$(?![\s\S])"),
             "not": {"enum": ["policies", "healthz", "openapi", "graphs"]}
         })
     );
     assert_eq!(
         defs["servedGraphId"]["oneOf"],
-        json!([{"$ref": "#/$defs/graphId"}, {"const": "og_catalog"}])
+        json!([{"$ref": "#/$defs/graphId"}, {"const": CATALOGUE_SCOPE}])
     );
     for (record, field, definition) in [
-        ("profile", "organization_id", "organizationId"),
+        ("profile", "organization_id", "managedId"),
         ("managedTarget", "cluster_id", "managedId"),
         ("managedTarget", "cluster_incarnation", "managedId"),
         ("managedTarget", "default_graph", "servedGraphId"),

@@ -856,6 +856,8 @@ fn a_version_this_reader_does_not_read_is_refused_by_its_version_alone() {
             7,
         ),
         ("version: 0\n", 0),
+        // The legacy key beside a version is no reason to read it as legacy.
+        ("version: 2\ntarget_config_version: 1\n", 2),
     ] {
         let error = lenient(text).unwrap_err();
         assert_eq!(error, ConfigError::UnsupportedVersion { found }, "{text}");
@@ -1018,11 +1020,133 @@ fn retired_fields_refuse_without_strictness() {
             "    cluster_id: other\n    connection: account\n",
             "targets.control.connection",
         ),
+        (
+            "version: 1\n",
+            "version: 1\ntarget_config_version: 1\n",
+            "target_config_version",
+        ),
+        (
+            "defaults: {profile: service,",
+            "defaults: {connection: account, profile: service,",
+            "defaults.connection",
+        ),
+        (
+            "    query: read_query\n",
+            "    query: read_query\n    args: [one]\n",
+            "aliases.cluster-query.args",
+        ),
+        (
+            "    query: registry/query:1\n",
+            "    query: registry/query:1\n    format: json\n",
+            "aliases.graph-query.format",
+        ),
     ] {
         let text = COMPLETE.replacen(needle, replacement, 1);
         assert_ne!(text, COMPLETE, "{needle}");
         let error = lenient(&text).unwrap_err().to_string();
         assert!(error.starts_with(&format!("{path}: retired")), "{error}");
         assert!(error.contains("upgrade-from-the-old-format"), "{error}");
+    }
+}
+
+/// Every rule of the file that does not need a program's own context is the
+/// reader's, so each program that reads through it refuses the same files:
+/// graph ids by the server's rule (a served target's admitting the catalogue
+/// scope), a control plane's ids, and an OAuth client-credentials grant.
+#[test]
+fn graph_ids_managed_ids_and_client_credentials_are_rules_of_the_file() {
+    let long = "a".repeat(MANAGED_ID_MAX_LEN + 1);
+    let longest = "a".repeat(MANAGED_ID_MAX_LEN);
+    for (needle, replacement, path) in [
+        (
+            "default_graph: 123-exact-graph",
+            "default_graph: under_score",
+            Some("targets.cluster.default_graph"),
+        ),
+        (
+            "default_graph: 123-exact-graph",
+            "default_graph: policies",
+            Some("targets.cluster.default_graph"),
+        ),
+        (
+            "default_graph: 123-exact-graph",
+            "default_graph: og_catalog",
+            None,
+        ),
+        (
+            "default_graph: stored-graph",
+            "default_graph: og_catalog",
+            Some("targets.root.default_graph"),
+        ),
+        (
+            "    auth: {provider: anonymous}\n",
+            "    auth: {provider: anonymous}\n    default_graph: a/b\n",
+            Some("targets.server.default_graph"),
+        ),
+        (
+            "graph: alias-graph",
+            "graph: alias.graph",
+            Some("aliases.cluster-query.graph"),
+        ),
+        (
+            "graph: pinned-graph",
+            "graph: og_catalog",
+            Some("aliases.root-query.graph"),
+        ),
+        (
+            "cluster_id: other\n",
+            &format!("cluster_id: {long}\n"),
+            Some("targets.control.cluster_id"),
+        ),
+        (
+            "cluster_incarnation: other-generation\n",
+            &format!("cluster_incarnation: {long}\n"),
+            Some("targets.control.cluster_incarnation"),
+        ),
+        (
+            "organization_id: org_stored\n",
+            &format!("organization_id: {long}\n"),
+            Some("profiles.stored.organization_id"),
+        ),
+        (
+            "cluster_id: other\n",
+            &format!("cluster_id: {longest}\n"),
+            None,
+        ),
+    ] {
+        let text = COMPLETE.replacen(needle, replacement, 1);
+        assert_ne!(text, COMPLETE, "{needle}");
+        match path {
+            Some(path) => {
+                let error = lenient(&text).unwrap_err().to_string();
+                assert!(error.starts_with(&format!("{path}: ")), "{error}");
+            }
+            None => {
+                lenient(&text).unwrap();
+            }
+        }
+    }
+    let credentials = |token_endpoint: &str, client_id: &str, scope: &str| {
+        format!(
+            "version: 1\nprofiles:\n  ci:\n    api: https://platform.example\n    \
+             organization_id: org\n    auth:\n      provider: oauth_client_credentials\n      \
+             token_endpoint: {token_endpoint:?}\n      client_id: {client_id:?}\n      \
+             client_secret: {{env: CI_SECRET}}\n{scope}"
+        )
+    };
+    lenient(&credentials("https://auth.example/token", "client", "")).unwrap();
+    for text in [
+        credentials("http://auth.example/token", "client", ""),
+        credentials("https://auth.example/token?x=1", "client", ""),
+        credentials("https://auth.example/token", "", ""),
+        credentials("https://auth.example/token", "has space", ""),
+        credentials(
+            "https://auth.example/token",
+            "client",
+            "      scope: \"a  b\"\n",
+        ),
+    ] {
+        let error = lenient(&text).unwrap_err().to_string();
+        assert!(error.starts_with("profiles.ci.auth: "), "{error}");
     }
 }

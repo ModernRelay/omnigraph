@@ -49,13 +49,9 @@
       "type": "string",
       "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$(?![\\s\\S])"
     },
-    "organizationId": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,128}$(?![\\s\\S])"
-    },
     "managedId": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{1,256}$(?![\\s\\S])"
+      "pattern": "^[A-Za-z0-9_-]{1,128}$(?![\\s\\S])"
     },
     "graphId": {
       "type": "string",
@@ -280,7 +276,7 @@
           "$ref": "#/$defs/httpsUrl"
         },
         "organization_id": {
-          "$ref": "#/$defs/organizationId"
+          "$ref": "#/$defs/managedId"
         },
         "auth": {
           "$ref": "#/$defs/profileAuth"

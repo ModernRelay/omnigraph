@@ -160,19 +160,21 @@ jobs:
           }
 
           # Order matters: each crate must precede anything that depends on it.
-          # omnigraph-compiler, omnigraph-policy, omnigraph-storage and
-          # omnigraph-seams have no internal deps; omnigraph-core depends on
+          # omnigraph-compiler, omnigraph-policy, omnigraph-storage,
+          # omnigraph-seams and omnigraph-config have no internal deps;
+          # omnigraph-core depends on
           # compiler, storage and seams; omnigraph-catalog adds core; planner
-          # depends on compiler; engine depends on all of the above;
-          # omnigraph-api-types and omnigraph-cluster depend on engine
-          # (+ compiler); omnigraph-skill and omnigraph-config have no
-          # internal deps; omnigraph-mcp
+          # depends on compiler; engine depends on all of the above but config;
+          # omnigraph-api-types depends on engine (+ compiler), and
+          # omnigraph-cluster on engine, compiler and config; omnigraph-skill
+          # has no internal deps; omnigraph-mcp
           # depends on skill; server adds engine + api-types + cluster + mcp;
           # cli depends on everything above it.
           publish_if_new omnigraph-compiler
           publish_if_new omnigraph-policy
           publish_if_new omnigraph-storage
           publish_if_new omnigraph-seams
+          publish_if_new omnigraph-config
           publish_if_new omnigraph-core
           publish_if_new omnigraph-catalog
           publish_if_new omnigraph-planner
@@ -180,7 +182,6 @@ jobs:
           publish_if_new omnigraph-api-types
           publish_if_new omnigraph-cluster
           publish_if_new omnigraph-skill
-          publish_if_new omnigraph-config
           publish_if_new omnigraph-mcp
           publish_if_new omnigraph-server
           publish_if_new omnigraph-cli
