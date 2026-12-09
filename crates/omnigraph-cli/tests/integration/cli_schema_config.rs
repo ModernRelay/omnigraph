@@ -1491,6 +1491,28 @@ fn operator_file_fields_this_cli_does_not_know_are_read_but_never_validated_or_e
     assert!(String::from_utf8_lossy(&output.stderr).contains("colour"));
     assert_eq!(fs::read_to_string(&config).unwrap(), "version: 1\n");
 
+    // A key given twice is refused, at any depth, rather than read as its
+    // last value.
+    for duplicated in [
+        target.replace(
+            r#""endpoint""#,
+            r#""endpoint":"https://first.example","endpoint""#,
+        ),
+        target.replace(
+            r#""provider":"anonymous""#,
+            r#""provider":"anonymous","provider":"anonymous""#,
+        ),
+    ] {
+        let output = invoke(&["target", "add", "t"])
+            .write_stdin(duplicated.clone())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{duplicated}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("duplicate field"), "{duplicated}: {stderr}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "version: 1\n");
+    }
+
     fs::write(&config, "version: 2\ntargets: {s: {kind: satellite}}\n").unwrap();
     let output = output_failure(&mut invoke(&["target", "list"]));
     let stderr = String::from_utf8_lossy(&output.stderr);

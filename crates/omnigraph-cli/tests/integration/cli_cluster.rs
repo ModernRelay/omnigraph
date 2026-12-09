@@ -6134,6 +6134,32 @@ fn managed_organization_m2m_application_create_refuses_unsafe_destinations_befor
     assert!(!fresh.exists());
     let after: Value = yaml_serde::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
     assert_eq!(after, config);
+
+    // The profile is written from the types this CLI knows, so a file with a
+    // field it does not know refuses before the application is created.
+    let mut unknown = config.clone();
+    unknown["profiles"]["managed-account"]["colour"] = Value::from("blue");
+    let unknown = yaml_serde::to_string(&unknown).unwrap();
+    fs::write(&config_path, &unknown).unwrap();
+    let output = organization_cli(temp.path(), &api.origin)
+        .args(["m2m-applications", "create", "ci", "--json"])
+        .args(["--client-secret-file", fresh.to_str().unwrap()])
+        .args(["--create-profile", "ci", "--idempotency-key", "unknown-key"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let refusal = parse_stdout_json(&output);
+    assert_eq!(refusal["type"], "operator_config_invalid", "{refusal}");
+    assert!(
+        refusal["detail"]
+            .as_str()
+            .unwrap()
+            .contains("profiles.managed-account.colour"),
+        "{refusal}"
+    );
+    assert!(api.workflow_requests().is_empty());
+    assert!(!fresh.exists());
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), unknown);
     api.assert_complete();
 }
 
