@@ -7271,16 +7271,25 @@ fn studio_opens_a_graph_of_a_server_or_managed_target_by_its_address() {
     let encoded = |url: &str| url.replace(':', "%3A").replace('/', "%2F");
     let temp = tempdir().unwrap();
     let absent = temp.path().join("absent");
+    // The profile's and the server's CA files do not exist: the command sends
+    // no request, so it reads no transport.
+    let ca = absent.join("ca.pem");
+    let ca = ca.display();
     let document = format!(
-        "version: 1\nprofiles:\n  work: {{api: '{endpoint}', organization_id: org, auth: {{provider: omnigraph}}}}\n\
+        "version: 1\nprofiles:\n  work: {{api: '{endpoint}', organization_id: org, auth: {{provider: omnigraph}}, \
+         transport: {{tls: {{ca: {{mode: append, file: '{ca}'}}}}}}}}\n\
          targets:\n  staging:\n    kind: server\n    endpoint: '{endpoint}/graph'\n    \
-         auth: {{provider: token, source: {{env: OMNIGRAPH_STAGING_TOKEN}}}}\n    default_graph: knowledge\n  \
+         auth: {{provider: token, source: {{env: OMNIGRAPH_STAGING_TOKEN}}}}\n    default_graph: knowledge\n    \
+         transport: {{tls: {{ca: {{mode: replace, file: '{ca}'}}}}}}\n  \
+         long:\n    kind: server\n    endpoint: 'https://graph.example/{long}'\n    auth: {{provider: anonymous}}\n    \
+         default_graph: notes\n  \
          local:\n    kind: server\n    endpoint: 'http://127.0.0.1:9'\n    auth: {{provider: anonymous}}\n  \
          scratch:\n    kind: direct\n    scope: graph\n    uri: 'file://{graph}'\n  \
          managed:\n    kind: managed\n    profile: work\n    cluster_id: c\n    cluster_incarnation: i\n    \
          endpoint: '{endpoint}/data'\n    default_graph: knowledge\n  \
          control:\n    kind: managed\n    profile: work\n    cluster_id: c2\n    cluster_incarnation: i2\n",
         graph = absent.join("graph.omni").display(),
+        long = "a".repeat(omnigraph_config::STUDIO_LINK_MAX),
     );
     let home = tempdir().unwrap();
     fs::write(home.path().join("config.yaml"), &document).unwrap();
@@ -7383,6 +7392,8 @@ fn studio_opens_a_graph_of_a_server_or_managed_target_by_its_address() {
 
     let inline = absent.join("inline.omni");
     for (target, code) in [
+        // A link longer than Studio reads is refused before any opener runs.
+        ("long", "target_incompatible"),
         ("scratch", "target_kind_unsupported"),
         (inline.to_str().unwrap(), "target_kind_unsupported"),
         ("local", "graph_required"),

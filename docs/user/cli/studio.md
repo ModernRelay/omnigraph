@@ -20,6 +20,7 @@ a graph. Studio connects to the graph itself and obtains its own credential.
 | Server | Opens Studio on the graph at the server's endpoint |
 | Managed, with an `endpoint` | Opens Studio on the graph in the target's cluster |
 | Managed without an `endpoint` (control-only) | Refuses with `target_incompatible`; `target refresh NAME` adds the endpoint once the cluster serves data |
+| A link longer than Studio reads (200,704 bytes, `omnigraph_config::STUDIO_LINK_MAX`), as an endpoint with a very long path makes | Refuses with `target_incompatible` before running anything |
 | Direct graph or root, or an inline path | Refuses with `target_kind_unsupported` |
 
 Select the target with `--target NAME` or `defaults.target`. The graph is

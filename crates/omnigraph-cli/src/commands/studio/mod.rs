@@ -125,11 +125,23 @@ fn prepare(scope: &StudioScope<'_>) -> Result<StudioLink> {
             ));
         }
     };
+    let link = link(&address, graph);
+    if link.len() > omnigraph_config::STUDIO_LINK_MAX {
+        return Err(refusal(
+            "target_incompatible",
+            format!(
+                "target '{name}' makes a Studio link of {} bytes, and Studio reads links of at \
+                 most {} bytes; give the target a shorter endpoint",
+                link.len(),
+                omnigraph_config::STUDIO_LINK_MAX
+            ),
+        ));
+    }
     Ok(StudioLink {
         protocol: STUDIO_PROTOCOL,
         target: name.clone(),
         graph: graph.to_owned(),
-        link: link(&address, graph),
+        link,
     })
 }
 

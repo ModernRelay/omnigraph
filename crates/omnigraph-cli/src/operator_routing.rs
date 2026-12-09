@@ -677,6 +677,11 @@ pub(crate) fn freeze_transports(
     let Some(target) = target else {
         return Ok(());
     };
+    // A transport's CA file and proxy environment are read when it is
+    // captured; an operation that sends no request needs neither.
+    if !crate::planes::requirement(&cli.command).sends_requests() {
+        return Ok(());
+    }
     match &target.binding {
         TargetBinding::Managed(binding) => {
             if matches!(&cli.command, Command::Logout { .. }) {

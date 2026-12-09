@@ -35,6 +35,15 @@ pub(crate) enum Requirement {
     Credential,
 }
 
+impl Requirement {
+    /// Whether an operation of this requirement sends a request to its
+    /// target: every one but a local one and one that names a served graph to
+    /// another client. Only those capture the target's transport.
+    pub(crate) fn sends_requests(&self) -> bool {
+        !matches!(self, Self::Local | Self::ServedTarget)
+    }
+}
+
 pub(crate) fn requirement(command: &Command) -> Requirement {
     use Requirement::*;
     match command {
