@@ -3937,8 +3937,9 @@ async fn direct_cli_reads_preserve_admission_and_applied_state() {
         "cluster_graph_root_mismatch"
     );
     assert!(!lock_path.exists());
-    // Reads leave the writer door usable; writers still retain their own lock.
-    output_success(
+    // Reads leave the writer door usable. A writer stamps the ledger with its
+    // own admission and releases it once its storage has settled.
+    let created = output_success(
         cli()
             .args([
                 "branch",
@@ -3950,10 +3951,16 @@ async fn direct_cli_reads_preserve_admission_and_applied_state() {
             ])
             .arg(&graph),
     );
+    let stderr = String::from_utf8_lossy(&created.stderr);
+    let released = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("cluster admission released: "))
+        .and_then(|line| line.split("lock_id=").nth(1))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(!lock_path.exists(), "{stderr}");
     let previous: Value = serde_json::from_slice(&before).unwrap();
     let mut written: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    let lock: Value = serde_json::from_slice(&fs::read(&lock_path).unwrap()).unwrap();
-    assert_eq!(written["admission_stamp"]["lock_id"], lock["lock_id"]);
+    assert_eq!(written["admission_stamp"]["lock_id"], released);
     assert_ne!(
         written["admission_stamp"]["lock_id"],
         previous["admission_stamp"]["lock_id"]

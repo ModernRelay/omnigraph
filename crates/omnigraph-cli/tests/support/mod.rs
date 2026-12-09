@@ -69,9 +69,9 @@ pub fn apply_schema_outside_deployment(root: &Path, graph: &str, schema: &str) {
     });
 }
 
-/// Only call after the fixture's writer has stopped: completed direct writers
-/// other than a converged apply retain admission, and serving restarts need an
-/// explicit exact-ID handoff.
+/// Only call after the fixture's writer has stopped: a writer whose storage
+/// outcome is uncertain, an unconverged apply and a stopped server retain
+/// admission, and serving restarts need an explicit exact-ID handoff.
 pub fn unlock_storage_fixture(root: &str) {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);

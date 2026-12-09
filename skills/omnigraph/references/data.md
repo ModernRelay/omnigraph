@@ -287,12 +287,10 @@ omnigraph commit list --target $REPO --branch main --json        # history
 > **Cluster note:** `cluster apply` owns schema/queries/policies; rows,
 > loads and branches use the same data commands with a registered server or
 > managed target and `--graph ID` (or its default graph). For direct local
-> access, stop the server, select the cluster root with `--target ROOT --graph
-> ID`, and before restarting the server release the lock the direct write
-> keeps: once that write has finished and its I/O has settled, read its
-> `lock_id` from `cluster status --target ROOT --json`, then
-> `cluster force-unlock <LOCK_ID> --target ROOT`. A direct write refused with
-> `effects: none` releases its own lock and needs no unlock. Data commands refuse an
+> access, stop the server and select the cluster root with `--target ROOT --graph
+> ID`. The direct write releases the cluster lock when it ends; only one that
+> reports `cluster admission retained` on stderr leaves it for
+> [exact-ID recovery](cluster.md). Data commands refuse an
 > inline cloud URI; an `s3://` root reaches only cluster and maintenance
 > commands, except a graph shallow clone: `--base s3://BASE` with an inline
 > `s3://` clone root reaches graph reads and writes, and every reopen of the

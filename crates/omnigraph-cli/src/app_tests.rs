@@ -404,7 +404,6 @@ async fn output_failures_retain_dispatch_evidence_without_leaking_to_the_next_in
             Some(MachineErrors::Json),
             false,
             &mut stdout,
-            &mut None,
             &mut stderr,
         )
         .unwrap_err();
@@ -439,7 +438,6 @@ async fn output_failures_retain_dispatch_evidence_without_leaking_to_the_next_in
             Some(MachineErrors::Json),
             false,
             &mut stdout,
-            &mut None,
             &mut stderr,
         )
         .unwrap();
@@ -475,7 +473,6 @@ async fn output_failures_retain_dispatch_evidence_without_leaking_to_the_next_in
             machine,
             false,
             &mut stdout,
-            &mut None,
             &mut stderr,
         )
         .unwrap_err();
@@ -505,7 +502,6 @@ async fn output_failures_retain_dispatch_evidence_without_leaking_to_the_next_in
         None,
         false,
         &mut stdout,
-        &mut None,
         &mut stderr,
     )
     .unwrap_err();
@@ -548,7 +544,6 @@ async fn a_failure_after_part_of_a_json_result_goes_to_stderr() {
             Some(MachineErrors::Json),
             result_started,
             &mut stdout,
-            &mut None,
             &mut stderr,
         )
         .unwrap();
@@ -614,7 +609,6 @@ async fn delivered_refusals_keep_their_exit_status_when_unused_stdout_cannot_flu
             None,
             false,
             &mut stdout,
-            &mut None,
             &mut stderr,
         )
         .unwrap();
@@ -650,7 +644,6 @@ fn handled_nonzero_completions_do_not_flush_an_unrelated_or_failed_stream() {
                 None,
                 false,
                 stdout,
-                &mut None,
                 stderr,
             )
             .unwrap();
@@ -938,7 +931,6 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                         json.then_some(MachineErrors::Json),
                         false,
                         &mut stdout,
-                        &mut None,
                         &mut stderr,
                     );
                     if json || matches!(fault, OutputFault::Flush) {
@@ -1050,7 +1042,6 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
             Some(MachineErrors::Json),
             false,
             &mut stdout,
-            &mut None,
             &mut stderr,
         )
         .unwrap();
@@ -1211,7 +1202,6 @@ async fn transfer_reads_use_the_supplied_sink_and_propagate_delivery_errors() {
                     None,
                     false,
                     &mut stdout,
-                    &mut None,
                     &mut stderr,
                 )
                 .unwrap_err();
@@ -1342,7 +1332,6 @@ async fn schema_apply_delivery_failure_retains_publication_and_actor() {
                 json.then_some(MachineErrors::Json),
                 false,
                 &mut stdout,
-                &mut None,
                 &mut stderr,
             );
             if json || matches!(fault, OutputFault::Flush) {
@@ -1491,7 +1480,6 @@ async fn init_output_failure_preserves_the_initialized_graph() {
             None,
             false,
             &mut stdout,
-            &mut None,
             &mut stderr,
         )
         .unwrap_err();
@@ -1629,7 +1617,6 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                 json.then_some(MachineErrors::Json),
                 false,
                 &mut stdout,
-                &mut None,
                 &mut stderr,
             )
             .unwrap_err();

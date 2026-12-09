@@ -46,27 +46,25 @@ pub(crate) async fn scope<F: Future>(explicit_claim: bool, future: F) -> (F::Out
 pub(crate) struct Admissions(Vec<ClusterAdmission>);
 
 impl Admissions {
-    /// Settle the invocation's admissions once its output is written.
-    /// `refused_without_effects` says the command failed and its disposition
-    /// is `effects: none`: it changed nothing, so its admission is released
-    /// as soon as its storage has settled, and the next writer is admitted
-    /// without `cluster force-unlock`. Release proves that settlement itself
+    /// Settle the invocation's admissions once its output is written: each
+    /// is released as soon as the command's storage has settled, whatever
+    /// the command's outcome, so the next writer is admitted without
+    /// `cluster force-unlock`. The command has ended and dropped every graph
+    /// handle, and any state it left (a commit, a refusal, a detached version
+    /// or staged file no manifest names) is one a successor takes over as it
+    /// would after a crash. What the command cannot see for itself is whether
+    /// its storage requests have all landed; release proves that
     /// ([`ClusterAdmission::release_after_settlement`]): it closes the
     /// command's storage scope, waits for every accepted request, and keeps
-    /// the lock (`cluster_admission_io_uncertain`) while any is uncertain. A
-    /// backend with no tracked scope (Azure) keeps its lock. Any other
-    /// outcome keeps the lock too; the custody line the command printed when
-    /// it took the admission says how to recover it. Every kept lock is
-    /// reported on `stderr`; a write error there is ignored, since the
-    /// command's own outcome is already delivered.
-    pub(crate) async fn end(self, refused_without_effects: bool, stderr: &mut dyn Write) {
+    /// the lock (`cluster_admission_io_uncertain`) while any is uncertain.
+    /// A backend with no tracked scope (Azure) keeps its lock. Every release
+    /// and every kept lock is reported on `stderr`; a write error there is
+    /// ignored, since the command's own outcome is already delivered.
+    pub(crate) async fn end(self, stderr: &mut dyn Write) {
         for owner in self.0 {
             let root = omnigraph::storage::redacted_storage_uri(owner.canonical_root());
             let lock_id = owner.lock_id().to_owned();
-            let kept = if !refused_without_effects {
-                "only a refusal that changed nothing releases a direct writer's admission"
-                    .to_owned()
-            } else if owner.io_scope().is_none() {
+            let kept = if owner.io_scope().is_none() {
                 "this storage tracks no settlement".to_owned()
             } else {
                 match owner.release_after_settlement().await {
@@ -361,11 +359,11 @@ async fn ensure_graph_with_binding(
     if acquired {
         // Report before dispatch as well as before any command-local exit or
         // lost output: a process that stops before its end leaves the lock.
-        // Success of an arbitrary CLI command is not a qualified native
-        // settlement proof; its persisted lock deliberately survives. Only a
-        // refusal that changed nothing is released ([`Admissions::end`]).
+        // Completion alone is not a settlement proof; the command's end
+        // releases the lock only once its tracked storage scope proves every
+        // request settled ([`Admissions::end`]).
         let custody = format!(
-            "cluster admission acquired: root={} lock_id={}. Unless this command reports its release, stop the owner and establish graph/control I/O quiescence, then use exact-ID cluster force-unlock.",
+            "cluster admission acquired: root={} lock_id={}. The command releases it once its storage requests settle; unless it reports that release, stop the owner and establish graph/control I/O quiescence, then use exact-ID cluster force-unlock.",
             omnigraph::storage::redacted_storage_uri(owner.canonical_root()),
             owner.lock_id(),
         );
