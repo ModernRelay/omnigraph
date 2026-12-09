@@ -118,12 +118,13 @@ async fn execute(
         stdout_is_terminal,
         stderr,
     ));
-    let (result, evidence) = if let Some(kind) = observe {
-        let (result, evidence) =
+    let ((result, evidence), admissions) = if let Some(kind) = observe {
+        let ((result, evidence), admissions) =
             admission::scope(explicit_claim, command_outcome::observe(kind, invocation)).await;
-        (result, Some(evidence))
+        ((result, Some(evidence)), admissions)
     } else {
-        (admission::scope(explicit_claim, invocation).await, None)
+        let (result, admissions) = admission::scope(explicit_claim, invocation).await;
+        ((result, None), admissions)
     };
     let (evidence, observed) = if kind.is_some() {
         (evidence, None)
@@ -131,15 +132,26 @@ async fn execute(
         (None, evidence)
     };
     let result_started = stdout.started;
-    finish(
+    let mut effects = None;
+    let completion = finish(
         result,
         evidence,
         observed,
         machine,
         result_started,
         &mut stdout,
+        &mut effects,
         stderr,
-    )
+    );
+    // The disposition the caller was given decides: a failure that changed
+    // nothing leaves no admission behind (contract E4, E6). Boxed, as the
+    // invocation is: the release keeps its storage state off callers' stacks.
+    Box::pin(admissions.end(
+        effects == Some(omnigraph_api_types::DispositionEffects::None),
+        stderr,
+    ))
+    .await;
+    completion
 }
 
 /// A command's stdout, noting whether any of its result reached it. A failure
@@ -172,7 +184,9 @@ impl Write for StartedOutput<'_> {
 }
 
 /// `evidence` classifies a data command's failure; `observed` only decides
-/// whether another command's refused `--as` assertion exits 4.
+/// whether another command's refused `--as` assertion exits 4. `effects`
+/// receives the effects of the disposition a classified failure reports.
+#[allow(clippy::too_many_arguments)] // The completion's inputs and its two report channels.
 fn finish(
     result: Result<Completion>,
     evidence: Option<command_outcome::Evidence>,
@@ -180,6 +194,7 @@ fn finish(
     machine: Option<MachineErrors>,
     result_started: bool,
     stdout: &mut dyn Write,
+    effects: &mut Option<omnigraph_api_types::DispositionEffects>,
     stderr: &mut dyn Write,
 ) -> Result<Completion> {
     let error = match result {
@@ -233,6 +248,7 @@ fn finish(
             if disposition.effects == omnigraph_api_types::DispositionEffects::None {
                 disposition.action = omnigraph_api_types::DispositionAction::Fix;
             }
+            *effects = Some(disposition.effects);
             body["disposition"] = serde_json::to_value(disposition)?;
             exit = failure.exit;
         }
@@ -250,6 +266,7 @@ fn finish(
     }
     if let Some(evidence) = evidence {
         let failure = command_outcome::Failure::classify(error, evidence);
+        *effects = Some(failure.disposition().effects);
         let delivered = (|| -> Result<()> {
             match machine {
                 // Part of the result already reached stdout, so the failure

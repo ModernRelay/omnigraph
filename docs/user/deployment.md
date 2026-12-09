@@ -298,7 +298,7 @@ admits only reconciliation of its exact original ID.
 Keep older binaries, raw storage tools and embedded writers outside this
 cooperating boundary stopped; the lock cannot fence their native storage I/O.
 
-Ordinary direct writes retain admission. A converged local or S3 direct `cluster apply` closes its storage scope
+Ordinary direct writes retain admission; one refused with `effects: none`, such as a policy denial, releases it on local storage and S3 once its storage requests settle, and says on stderr why it keeps it otherwise. A converged local or S3 direct `cluster apply` closes its storage scope
 and waits for accepted writes to settle before releasing admission. A clean server shutdown bounds that wait by its deadline.
 For an unconfirmed release, see [direct apply recovery](clusters/index.md#bootstrap-a-cluster). Writable Azure operations retain admission.
 A completed read-only preflight refusal during new deployment, conversion or admission construction
