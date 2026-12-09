@@ -7852,12 +7852,24 @@ query insert_person($name: String, $age: I32) {
             .into_iter()
             .map(|mut command| {
                 let output = command.output().unwrap();
-                // A direct write keeps its cluster admission; release it so
-                // the next command is admitted.
-                unlock_cluster_fixture(&root);
+                // A direct write that published keeps its cluster admission;
+                // release it so the next command is admitted. A refused one
+                // must already have released its own.
+                if output.status.success() {
+                    unlock_cluster_fixture(&root);
+                }
                 output
             })
             .collect()
+    };
+    let held_lock = || {
+        let status = parse_stdout_json(&output_success(
+            cli()
+                .args(["cluster", "status", "--target"])
+                .arg(&root)
+                .arg("--json"),
+        ));
+        status["lock_id"].clone()
     };
 
     for actor in [Some("act-outsider"), Some("act-reader"), None] {
@@ -7866,6 +7878,14 @@ query insert_person($name: String, $age: I32) {
             let before = manifest_dataset_version(&store);
             for output in writes(actor, by_store) {
                 assert!(!output.status.success(), "{actor:?}: {output:?}");
+                // A refusal that changed nothing leaves no admission behind
+                // (contract E6), so the next write needs no force-unlock.
+                assert_eq!(held_lock(), Value::Null, "{actor:?}: {output:?}");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("cluster admission released"),
+                    "{actor:?}: {stderr}"
+                );
                 let refusal = parse_stdout_json(&output);
                 assert_eq!(refusal["code"], "forbidden", "{actor:?}: {refusal}");
                 assert_eq!(
