@@ -16,9 +16,8 @@ use crate::operator::OperatorConfig;
 pub(crate) const TARGET_PROTOCOL: u32 = 2;
 pub(crate) const CREDENTIAL_PROTOCOL: u32 = 2;
 pub(crate) const ACCESS_PROTOCOL: u32 = 2;
-/// The `omnigraph-studio://open` link and `studio --json`, with the `home`
-/// and `binding` digests `target inspect --json` reports for recomputing them.
-pub(crate) const STUDIO_PROTOCOL: u32 = 1;
+/// The `omnigraph-studio://graph` link `studio` sends, and `studio --json`.
+pub(crate) const STUDIO_PROTOCOL: u32 = 2;
 
 #[derive(Debug)]
 pub(crate) struct TargetError {
@@ -45,13 +44,7 @@ fn invalid(name: &str, why: impl std::fmt::Display) -> color_eyre::Report {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum TargetKind {
-    Direct,
-    Server,
-    Managed,
-}
+pub(crate) use omnigraph_config::TargetKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TargetScope {

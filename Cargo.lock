@@ -5536,6 +5536,7 @@ dependencies = [
  "omnigraph-api-types",
  "omnigraph-cluster",
  "omnigraph-compiler",
+ "omnigraph-config",
  "omnigraph-engine",
  "omnigraph-policy",
  "omnigraph-server",
@@ -5566,6 +5567,7 @@ dependencies = [
  "async-trait",
  "ctor",
  "omnigraph-compiler",
+ "omnigraph-config",
  "omnigraph-engine",
  "omnigraph-policy",
  "omnigraph-seams",
@@ -5600,6 +5602,17 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror",
  "ulid",
+]
+
+[[package]]
+name = "omnigraph-config"
+version = "0.18.1"
+dependencies = [
+ "libyaml-rs",
+ "serde",
+ "serde_json",
+ "url",
+ "yaml_serde",
 ]
 
 [[package]]
