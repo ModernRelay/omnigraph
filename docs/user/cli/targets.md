@@ -55,7 +55,7 @@ The whole document must be valid, including unselected entries. Duplicate keys, 
 keys and implicit null defaults refuse; on [compatibility](#compatibility), other versions and unknown fields.
 
 Organization IDs contain 1–128 ASCII letters, digits, underscores or hyphens;
-cluster IDs and incarnations use the same characters with a 256-character limit.
+so do cluster IDs and incarnations.
 Graph IDs use the server's rule: 1–64 ASCII letters, digits or hyphens, excluding
 `policies`, `healthz`, `openapi` and `graphs`; a graph `cluster.yaml` declares must also start with a letter
 ([cluster configuration](../clusters/config.md)). Served targets additionally accept the system scope `og_catalog`;
