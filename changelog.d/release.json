@@ -1,6 +1,6 @@
 {
-  "version": "v0.18.1",
-  "base": "refs/tags/v0.18.0",
+  "version": "v0.18.2",
+  "base": "refs/tags/v0.18.1",
   "legacy": null,
   "format": 2
 }
