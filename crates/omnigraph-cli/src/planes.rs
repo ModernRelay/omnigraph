@@ -19,8 +19,8 @@ pub(crate) enum Requirement {
     /// One graph of an existing server, reached only over HTTP: a client of
     /// the server, never of its storage.
     ServedGraph,
-    /// An existing server as a whole, handed to another client: `--graph` may
-    /// name one of its graphs but is not required, and no request is sent.
+    /// A graph of an existing server or managed cluster, named to another
+    /// client by its address; no request is sent.
     ServedTarget,
     Registry,
     Root,
@@ -33,6 +33,15 @@ pub(crate) enum Requirement {
     ManagedOperation,
     Authentication,
     Credential,
+}
+
+impl Requirement {
+    /// Whether an operation of this requirement sends a request to its
+    /// target: every one but a local one and one that names a served graph to
+    /// another client. Only those capture the target's transport.
+    pub(crate) fn sends_requests(&self) -> bool {
+        !matches!(self, Self::Local | Self::ServedTarget)
+    }
 }
 
 pub(crate) fn requirement(command: &Command) -> Requirement {
@@ -466,25 +475,15 @@ pub(crate) fn validate_target(
     use Requirement::*;
     use TargetBinding::*;
     let need = requirement(&cli.command);
-    if (need == ServedGraph && !matches!(target.binding, Server { .. } | Managed(_)))
-        || (need == ServedTarget && !matches!(target.binding, Server { .. }))
+    if matches!(need, ServedGraph | ServedTarget)
+        && !matches!(target.binding, Server { .. } | Managed(_))
     {
-        let label = command_label(&cli.command);
-        let why = match &target.binding {
-            Managed(_) => {
-                format!("{label} does not open a managed target; it opens a server target")
-            }
-            _ => format!(
-                "{label} connects to an existing server, and target '{}' is direct storage; \
-                 select a {} target for a server that serves the graph",
-                target.label(),
-                if need == ServedGraph {
-                    "served"
-                } else {
-                    "server"
-                }
-            ),
-        };
+        let why = format!(
+            "{} connects to an existing server, and target '{}' is direct storage; \
+             select a served target for a server that serves the graph",
+            command_label(&cli.command),
+            target.label(),
+        );
         return Err(crate::targets::refusal("target_kind_unsupported", why));
     }
     let allowed = match (&need, &target.binding) {
@@ -518,6 +517,7 @@ pub(crate) fn validate_target(
                 direct_only: false, ..
             }
             | ServedGraph
+            | ServedTarget
             | RootOrServedGraph
             | Registry
             | Deployment

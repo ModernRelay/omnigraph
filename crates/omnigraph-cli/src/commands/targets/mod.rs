@@ -19,22 +19,46 @@ fn path(input: &InvocationConfig) -> Result<std::path::PathBuf> {
         .ok_or_else(|| eyre!("no operator configuration path"))
 }
 
-/// Change the operator config under its edit lock, validating the result.
-pub(crate) fn edit(
-    input: &InvocationConfig,
-    change: impl FnOnce(&mut crate::operator_schema::OperatorConfig) -> Result<()>,
-) -> Result<()> {
-    let path = path(input)?;
-    let _lock = targets::ConfigEditLock::acquire(&path)?;
-    let _state_lock = crate::operator_routing::lock_auth_state(input)?;
-    input.check_rename_pending()?;
-    let before = crate::operator::read_operator_file(&path, "operator config")?
-        .unwrap_or_else(|| "version: 1\n".into());
-    let mut config = crate::operator_schema::parse(&before, path.parent().unwrap())?;
-    change(&mut config)?;
-    let after = yaml_serde::to_string(&config)?;
-    crate::operator_schema::parse(&after, path.parent().unwrap())?;
-    targets::replace_file(&path, &after)
+/// The operator file of a command that will rewrite it. The file is
+/// rewritten from the types this CLI knows, so a file with a field it does
+/// not know would lose it: [`Editable::open`] refuses such a file, and a
+/// command opens it before its first side effect (a request, a sign-in, a
+/// file written), so a refusal leaves nothing done. [`Editable::edit`] is the
+/// only way to change the file, and it reads the file strictly again under
+/// the edit lock.
+pub(crate) struct Editable<'a> {
+    input: &'a InvocationConfig,
+}
+
+impl<'a> Editable<'a> {
+    /// The operator file, refused if it has a field this CLI does not know.
+    pub(crate) fn open(input: &'a InvocationConfig) -> Result<Self> {
+        let path = path(input)?;
+        input.check_rename_pending()?;
+        let text = crate::operator::read_operator_file(&path, "operator config")?
+            .unwrap_or_else(|| "version: 1\n".into());
+        crate::operator_schema::parse_file_strict(&text, &path)?;
+        Ok(Self { input })
+    }
+
+    /// Change the operator file under its edit lock, validating the result.
+    pub(crate) fn edit(
+        &self,
+        change: impl FnOnce(&mut crate::operator_schema::OperatorConfig) -> Result<()>,
+    ) -> Result<()> {
+        let input = self.input;
+        let path = path(input)?;
+        let _lock = targets::ConfigEditLock::acquire(&path)?;
+        let _state_lock = crate::operator_routing::lock_auth_state(input)?;
+        input.check_rename_pending()?;
+        let before = crate::operator::read_operator_file(&path, "operator config")?
+            .unwrap_or_else(|| "version: 1\n".into());
+        let mut config = crate::operator_schema::parse_file_strict(&before, &path)?;
+        change(&mut config)?;
+        let after = yaml_serde::to_string(&config)?;
+        crate::operator_schema::parse_strict(&after, path.parent().unwrap())?;
+        targets::replace_file(&path, &after)
+    }
 }
 
 /// Creates the profile `name` after a verified sign-in. Without
@@ -53,6 +77,7 @@ pub(crate) async fn onboard(
     if !targets::valid_name(name) {
         bail!("profile names must start with an ASCII letter");
     }
+    let editable = Editable::open(input)?;
     let configured = input.get(stderr)?;
     if configured
         .schema
@@ -87,7 +112,7 @@ pub(crate) async fn onboard(
                 .as_str()
                 .ok_or_else(|| eyre!("verified login response has no organization"))?;
             profile.organization_id = organization.to_owned();
-            if let Err(error) = edit(input, |config| {
+            if let Err(error) = editable.edit(|config| {
                 if config.profiles.contains_key(name) {
                     bail!("profile was registered concurrently");
                 }
@@ -183,12 +208,23 @@ pub(crate) fn run_config(
                 Ok(())
             }
         }
-        ConfigCommand::Validate { json: true } => {
-            crate::output::write_json(&serde_json::json!({"valid":true,"version":1}), stdout)
-        }
-        ConfigCommand::Validate { json: false } => {
-            writeln!(stdout, "operator configuration is valid")?;
-            Ok(())
+        ConfigCommand::Validate { json } => {
+            // Validation is strict where reading is not: a field this CLI
+            // does not know refuses here, though commands ignore it.
+            if let Some(path) = input.config_path() {
+                if let Some(text) = crate::operator::read_operator_file(&path, "operator config")? {
+                    crate::operator_schema::parse_file_strict(&text, &path)?;
+                }
+            }
+            if json {
+                crate::output::write_json(
+                    &serde_json::json!({"valid":true,"version":omnigraph_config::VERSION}),
+                    stdout,
+                )
+            } else {
+                writeln!(stdout, "operator configuration is valid")?;
+                Ok(())
+            }
         }
     }
 }
@@ -261,12 +297,6 @@ pub(crate) async fn run_target(
                 .get(&name)
                 .ok_or_else(|| eyre!("unknown target '{name}'"))?;
             let mut output = serde_json::json!({"name":name,"target":target});
-            // The digests a Studio link carries, recomputed for this home, so
-            // a client resolving the target itself can compare them.
-            if let Some(binding) = crate::target_identity::binding_digest(target)? {
-                output["binding"] = binding.into();
-            }
-            output["home"] = crate::target_identity::home_digest(input)?.into();
             if resolved {
                 if let Target::Managed { profile, .. } = target {
                     output["profile"] = serde_json::to_value(&source.profiles[profile])?;
@@ -286,6 +316,7 @@ pub(crate) async fn run_target(
             cluster,
             json,
         } => {
+            let editable = Editable::open(input)?;
             let frozen = input.get(stderr)?;
             if !targets::valid_name(&name) {
                 bail!(
@@ -338,9 +369,22 @@ pub(crate) async fn run_target(
                         "no target JSON on stdin; pipe a target object to target add NAME, or use --cluster ID for managed discovery"
                     );
                 }
-                serde_json::from_slice::<Target>(&bytes)?
+                // Read as a target, a key given twice refuses; read as a value,
+                // the keys it ignored are named. The target is written as read,
+                // so a field it would drop refuses.
+                let target: Target = serde_json::from_slice(&bytes)?;
+                let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let ignored = omnigraph_config::ignored_fields(&value, &target);
+                if !ignored.is_empty() {
+                    bail!(
+                        "{}: not fields of a version-{} target as this omnigraph knows it",
+                        ignored.join(", "),
+                        omnigraph_config::VERSION
+                    );
+                }
+                target
             };
-            edit(input, |config| {
+            editable.edit(|config| {
                 if let Some(profile) = profile {
                     if config.profiles.get(profile) != expected_profile {
                         bail!("profile changed during registration");
@@ -360,6 +404,7 @@ pub(crate) async fn run_target(
             }
         }
         TargetCommand::Refresh { name, json } => {
+            let editable = Editable::open(input)?;
             let config = input.get(stderr)?;
             let source = config
                 .schema
@@ -401,7 +446,7 @@ pub(crate) async fn run_target(
             };
             let endpoint_available = endpoint.is_some();
             let endpoint = endpoint.or_else(|| previous.clone());
-            edit(input, |current| {
+            editable.edit(|current| {
                 if current.profiles.get(profile) != source.profiles.get(profile) {
                     bail!("profile changed during refresh");
                 }
@@ -429,7 +474,7 @@ pub(crate) async fn run_target(
             }
         }
         TargetCommand::Remove { name, json } => {
-            edit(input, |config| {
+            Editable::open(input)?.edit(|config| {
                 if config.targets.remove(&name).is_none() {
                     bail!("unknown target");
                 }

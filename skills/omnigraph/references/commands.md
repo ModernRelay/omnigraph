@@ -3,7 +3,7 @@
 ## Contents
 - Command index
 - Version-matched skill (skill export, skill show)
-- Inspect state (snapshot, export)
+- Inspect and copy state (snapshot, export)
 - Branches · commits · changes · graphs
 - Blob values (get, stat, put, clear)
 - Schema · offline storage upgrade · lint · embed · init
@@ -35,7 +35,7 @@ prints the exact flags of the installed binary.
 | `load` | — | Bulk-load JSONL; `--mode` is required. CSV loads are `load csv` statements run through `mutate` |
 | `branch` | `create` `list` `delete` `merge` `diff` `merge-base` | Manage graph branches; `diff` reviews what a branch changed since its merge base, `merge-base` prints that base |
 | `snapshot` | — | Show one branch's types, entity counts and dataset versions |
-| `export` | — | Stream a branch as JSONL |
+| `export` | — | Stream a branch as JSONL, for backup or moving a graph |
 | `diff` | — | Net entity changes between two read targets (branch heads or graph commit ids) |
 | `blob` | `get` `stat` `put` `clear` | Read, inspect, replace or clear one Blob cell |
 | `commit` | `list` `show` `changes` `publish` `drop` | Read history; publish or drop an unpublished commit |
@@ -60,7 +60,7 @@ prints the exact flags of the installed binary.
 | `config` | `validate` `rename-profile` `rename-target` `recover-rename` `recover-operations` | Validate/edit operator bindings or preserve legacy operation evidence |
 | `access` | — | Say who you are at a target and which actions its policy grants, graph-wide and on a branch |
 | `mcp` | — | Relay an agent's stdio MCP to an existing server or managed target's `/mcp`, bound to one graph; read-only tools unless `--write` |
-| `studio` | — | Open Omnigraph Studio on an existing server target through an `omnigraph-studio://open` link, and print the link |
+| `studio` | — | Open Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link, and print the link |
 | `skill` | `export` `show` | Export or print this skill as built into the CLI |
 | `version` | — | Print the CLI version, the HTTP contract it speaks and the storage formats it writes and serves; `--json` prints them as one object |
 
@@ -83,7 +83,7 @@ in the directory is touched. `--json` reports the `files` written,
 `skill_version`, `cli_version` and `http_contract`. The command reads no
 configuration and needs no graph, server or network.
 
-## Inspect State
+## Inspect and Copy State
 
 ### `snapshot` — node/edge types and entity counts
 
@@ -94,13 +94,16 @@ omnigraph snapshot --target $REPO --branch main --json
 Returns every node/edge type with entity counts and published dataset versions.
 Use it to verify a load or inspect the graph shape.
 
-### `export` — full JSONL dump
+### `export` — full JSONL copy
 
 ```bash
 omnigraph export --target $REPO --branch main > graph.jsonl
 ```
 
-Streams all nodes and edges as JSONL. The right tool for large-snapshot inspection. Don't try to page through the whole graph with read queries.
+Streams every node and edge as JSONL: a backup, or the input for loading the
+graph elsewhere. Never export to answer a question or check a result, and never
+read an export from the screen or a pipe: a graph can hold millions of records.
+Query instead, and select, count and order in the query.
 
 Filter by type:
 
@@ -541,12 +544,18 @@ bridge never starts a server. A lost answer is never resent: an
 omnigraph studio --target staging --graph knowledge --json
 ```
 
-`omnigraph studio` opens Omnigraph Studio on an existing server target with an
-`omnigraph-studio://open?target=NAME&binding=…&home=…[&graph=G]` link, prints
-the link and exits. It sends no request and reads no credential; Studio
-resolves the target itself and refuses a link whose `binding` or `home`
-digest differs from what `target inspect NAME --json` reports in its own
-operator home. Direct and managed targets refuse with
+`omnigraph studio` opens Omnigraph Studio on a graph of a server or managed
+target, prints the link and exits. The graph is `--graph`, else the target's
+`default_graph`; with neither it refuses with `graph_required`. The
+`omnigraph-studio://graph` link names the graph by its address, so it opens on
+any computer whose Studio can reach it:
+`server=URL&graph=G` for a server target, and
+`api=URL&organization=ORG&cluster=ID&incarnation=ID&graph=G` for a managed
+target, whose profile gives the control plane's `api` (any route) and the
+organization. URLs are canonical: lower-case host, no default port, no
+trailing `/`. It sends no request,
+reads no credential and carries no secret. A control-only managed target (no
+`endpoint`) refuses with `target_incompatible`; direct targets refuse with
 `target_kind_unsupported`. Where nothing opens Studio's links it prints the
 link and refuses with `studio_unavailable`; it never opens a browser. See
 [Open Studio](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/studio.md).
