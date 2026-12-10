@@ -253,9 +253,12 @@ query reachable($from: String) {
 }
 ```
 
-**Edge whose name is a reserved word.** Edition 2 quotes it; edition 3
-writes the bare name, since no expression is written inside `match`, and
-moves the key equality to `where`.
+**Edge whose name is a reserved word.** Edition 2 quotes it, `$d "in" $x`.
+Edition 3 refuses a schema being admitted that names an edge with a reserved
+word, so the edge is renamed `InCollection` under `@rename_from`, keeping its
+identity and data, and the triple writes the bare name; a schema already
+accepted with `edge In` still opens, and the edge is reached as `$k: In`
+until that rename. The key equality is a test in the `match` list.
 
 ```gq
 // edition 2
