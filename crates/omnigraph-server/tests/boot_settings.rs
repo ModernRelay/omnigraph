@@ -2630,7 +2630,7 @@ async fn deletion_of_missing_registry_entry_refuses_before_effects() {
     live_deployment_fixture("missing_peer").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_query_deployment_closes_admission_before_waiting_for_a_merge_issue_1280() {
     live_deployment_fixture("merge").await;
 }
