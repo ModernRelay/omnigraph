@@ -295,14 +295,17 @@ fn with_trailing_ws(input: &str, start: usize, end: usize) -> (usize, usize) {
     (start, end + ws)
 }
 
-/// The per-declaration facts a fix needs: the parameter names, the node and
-/// edge bindings in written order, every variable name used, and whether a
-/// bare name is admitted (inside the old `where` predicate only, to print
-/// its fix).
+/// The per-declaration facts a fix needs: the node and edge bindings in
+/// written order, every name the declaration binds, and whether a bare name
+/// is admitted (inside the old `where` predicate only, to print its fix).
 #[derive(Default)]
 struct Ctx {
-    params: Vec<String>,
     bindings: Vec<(String, String)>,
+    /// Every name the declaration writes as a variable, wherever it binds
+    /// it (a parameter, a binding, a triple's ends, `let`, `from … as`, a
+    /// return alias), and every name it declares in another spelling (bare
+    /// or a string after `as`, SQL's `name = value`), as the refusal of that
+    /// spelling writes it.
     vars: BTreeSet<String>,
     allow_bare: bool,
     /// The whole `order` keys of the read being built that are bare names,
@@ -1163,11 +1166,6 @@ fn collect_ctx(pair: &Pair<Rule>) -> Ctx {
     let mut ctx = Ctx::default();
     for p in pair.clone().into_inner().flatten() {
         match p.as_rule() {
-            Rule::param | Rule::param_untyped_rec => {
-                if let Some(v) = p.clone().into_inner().next() {
-                    ctx.params.push(v.as_str()[1..].to_string());
-                }
-            }
             Rule::binding
             | Rule::binding_brace_filter
             | Rule::binding_braces_rec
@@ -1190,6 +1188,18 @@ fn collect_ctx(pair: &Pair<Rule>) -> Ctx {
             }
             Rule::variable => {
                 ctx.vars.insert(p.as_str()[1..].to_string());
+            }
+            // A name declared in another spelling, as its fix writes it.
+            Rule::bare_alias_rec => {
+                ctx.vars.insert(p.as_str().to_string());
+            }
+            Rule::alias_string_rec => {
+                ctx.vars.insert(string_alias_name(p.as_str()));
+            }
+            Rule::sql_alias_rec => {
+                if let Some(name) = p.clone().into_inner().next() {
+                    ctx.vars.insert(name.as_str().to_string());
+                }
             }
             _ => {}
         }
@@ -1827,10 +1837,10 @@ fn ordering(pair: Pair<Rule>, aliases: &[String]) -> R<Ordering> {
             let message = format!(
                 "`{word}` in `order` is a bare name; a return alias is read as `${word}`, as every name the query binds is"
             );
-            let known = aliases.iter().any(|a| a == word)
-                || with_ctx(|c| {
-                    c.params.iter().any(|p| p == word) || c.bindings.iter().any(|(v, _)| v == word)
-                });
+            // A name the declaration binds anywhere, or a return alias: a
+            // return item refused for its alias's spelling is no column, so
+            // its alias is known through the names, however it is spelled.
+            let known = aliases.iter().any(|a| a == word) || with_ctx(|c| c.vars.contains(word));
             return Err(if known {
                 refusal(input, Q024, message, (s, e), vec![edit(s, s, "$")], MACHINE)
             } else {
@@ -1950,23 +1960,7 @@ fn projection(pair: Pair<Rule>) -> R<Projection> {
                 ));
             }
             Rule::alias_string_rec => {
-                let lit = name.as_str();
-                let snake: String = lit[1..lit.len() - 1]
-                    .trim()
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() {
-                            c.to_ascii_lowercase()
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                let snake = if snake.starts_with(|c: char| c.is_ascii_digit()) || snake.is_empty() {
-                    format!("_{snake}")
-                } else {
-                    snake
-                };
+                let snake = string_alias_name(name.as_str());
                 let (s, e) = span_of(&name);
                 return Err(refusal(
                     input,
@@ -1982,6 +1976,28 @@ fn projection(pair: Pair<Rule>) -> R<Projection> {
         }
     }
     Ok(Projection { expr: e, alias })
+}
+
+/// The name `Q014` writes for a string alias (`as "Full Name"`): the
+/// string's text in snake case, led by `_` where it would start with a digit
+/// or be empty.
+fn string_alias_name(lit: &str) -> String {
+    let snake: String = lit[1..lit.len() - 1]
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if snake.starts_with(|c: char| c.is_ascii_digit()) || snake.is_empty() {
+        format!("_{snake}")
+    } else {
+        snake
+    }
 }
 
 fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
@@ -4704,16 +4720,18 @@ fn bare_name(word: Pair<Rule>) -> Refusal {
             "remove it",
         );
     }
-    let (param, single) = with_ctx(|c| {
+    // A name the declaration binds is read as `$w` before a guess at a
+    // property of its one binding.
+    let (bound, single) = with_ctx(|c| {
         (
-            c.params.iter().any(|p| p == w),
+            c.vars.contains(w),
             (c.bindings.len() == 1).then(|| c.bindings[0].0.clone()),
         )
     });
     let message = format!(
         "`{w}` is a bare name, which is not a value in a read: a property is `$x.{w}`, a parameter or a return alias `${w}`, a string `\"{w}\"`"
     );
-    if param {
+    if bound {
         return refusal(
             input,
             Q024,

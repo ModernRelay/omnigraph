@@ -227,6 +227,65 @@ fn fixes_that_loop_or_never_settle_do_not_converge() {
     assert_eq!(out.fixed, None);
 }
 
+/// The GQ 2 spellings of a name and of its reads are fixed in one pass: an
+/// alias written bare, as a string or as SQL's or GraphQL's `name = value`,
+/// and an `order` key naming it, and a key naming any other name the
+/// declaration binds (a triple's end, an edge binding, a `let`).
+#[test]
+fn an_order_key_naming_a_name_the_query_binds_is_fixed_to_it() {
+    let catalog = catalog();
+    for (source, fixed, passes) in [
+        (
+            "query q() { match { $p: Person } return { $p.name as n } order { n } }",
+            "query q() { match { $p: Person } return { $p.name as $n } order { $n } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person } return { $p.name as n, $p.age as a } order { a desc, n } }",
+            "query q() { match { $p: Person } return { $p.name as $n, $p.age as $a } order { $a desc, $n } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person } return { $p.name as \"Full Name\" } order { full_name } }",
+            "query q() { match { $p: Person } return { $p.name as $full_name } order { $full_name } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person } return { n: $p.name } order { n } }",
+            "query q() { match { $p: Person } return { $p.name as $n } order { $n } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person, $p knows $f } return { $f.name } order { f } }",
+            "query q() { match { $p: Person, $p knows $f } return { $f.name } order { $f } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person, $p $k:knows $f } return { $p.name } order { k } }",
+            "query q() { match { $p: Person, $p $k:knows $f } return { $p.name } order { $k } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person, let $a = $p.age } return { $p.name, $a } order { a } }",
+            "query q() { match { $p: Person, let $a = $p.age } return { $p.name, $a } order { $a } }",
+            1,
+        ),
+    ] {
+        for review in [false, true] {
+            let out = fix_source(&catalog, source, FixOptions { review });
+            assert_eq!(
+                out.report.status,
+                FixStatus::Fixed,
+                "{source}\n{:?}",
+                out.report
+            );
+            assert_eq!(out.report.passes, passes, "{source}");
+            assert!(out.report.applied_for_review.is_empty(), "{source}");
+            assert_eq!(out.fixed.as_deref(), Some(fixed), "{source}");
+        }
+    }
+}
+
 /// A refusal whose suggestion has no edits is a refusal with no fix.
 #[test]
 fn a_suggestion_without_edits_is_no_fix() {

@@ -15,7 +15,8 @@
 //!   one compile pass at once reparses, strictly shrinks the refusals, never
 //!   undoes an earlier pass's edit and reaches a fixed point within three
 //!   passes, over every row and every corpus step that expects a compile
-//!   refusal;
+//!   refusal; where those passes reach a compiling text, the fix driver
+//!   (`lint --fix`) reports the source fixed;
 //! - a refusal raised while the query runs (an `E` code) or by the planner
 //!   (a `P` code) is raised by the engine, and the reference interpreter
 //!   refuses a read where the engine does, with the same code
@@ -717,11 +718,32 @@ const INTENDED: &[(&str, &str)] = &[
     ),
 ];
 
+/// Where the passes of [`converge`] repair `source` to a compiling text,
+/// the fix driver, which applies the same printed edits, fixes it too. The
+/// driver stops at a refusal that prints no edit, so every refusal prints
+/// its edit in the pass that finds it, never only once a fix beside it lands
+/// (an `order` key naming an alias whose spelling the same pass fixes).
+fn driver_fixes(cat: &Catalog, source: &str, repaired: &str) -> Result<(), String> {
+    use omnigraph_compiler::{FixOptions, FixStatus, fix_source};
+    if !check_source_all(cat, repaired).is_empty() {
+        return Ok(());
+    }
+    let out = fix_source(cat, source, FixOptions::default());
+    if out.report.status == FixStatus::Fixed {
+        return Ok(());
+    }
+    Err(format!(
+        "the printed fixes repair it to\n{repaired}\nbut `lint --fix` stops: {:?}",
+        out.report
+    ))
+}
+
 /// Every row and every corpus step the compiler refuses reaches a fixed
 /// point within three passes; a corpus step whose fixes move it is listed in
 /// [`INTENDED`] with the text they write, and the codes whose fixes are part
 /// of the break's contract (the GQ 3 RFC, section 6, "Stored sources at
-/// upgrade") each converge somewhere.
+/// upgrade") each converge somewhere. The fix driver fixes every source the
+/// passes repair to a compiling text ([`driver_fixes`]).
 #[test]
 fn every_refusal_reaches_a_fixed_point_within_three_passes() {
     let catalogs = catalogs();
@@ -745,7 +767,12 @@ fn every_refusal_reaches_a_fixed_point_within_three_passes() {
         let cat = &catalogs[&row.schema.as_ptr()];
         let source = row.text();
         match converge(cat, &source) {
-            Ok((passes, _)) if passes > 0 => mark(&check_source_all(cat, &source)),
+            Ok((passes, repaired)) if passes > 0 => {
+                mark(&check_source_all(cat, &source));
+                if let Err(violation) = driver_fixes(cat, &source, &repaired) {
+                    violations.push(format!("{} {}: {violation}", row.code, row.shape));
+                }
+            }
             Ok(_) => {}
             Err(violation) => violations.push(format!("{} {}: {violation}", row.code, row.shape)),
         }
@@ -772,6 +799,9 @@ fn every_refusal_reaches_a_fixed_point_within_three_passes() {
             (Ok((passes, repaired)), Some(intended)) if passes > 0 => {
                 fixed.push(step.origin.clone());
                 mark(&first);
+                if let Err(violation) = driver_fixes(&cat, &step.source, &repaired) {
+                    violations.push(format!("{}: {violation}", step.origin));
+                }
                 if repaired.trim_end() != intended {
                     violations.push(format!(
                         "{}: the fixes repair the source to\n{repaired}\nnot the intended\n{intended}",

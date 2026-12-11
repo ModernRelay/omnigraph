@@ -197,7 +197,7 @@ expected format instead, without an edit.
 | `Q019` | A call named by a keyword or a reserved word (`exists(x)`, `where(…)`, `and(a, b)`), or `from` over a parenthesized relation. |
 | `Q020` | A read body's parts are missing, misplaced or unbraced. |
 | `Q023` | A named argument written `name = value`, `@budget(plan = 100)`; the fix is `name: value`, as in calls and schemas. |
-| `Q024` | A bare name where a value is read, `order` included: a property is `$x.name`, a parameter or a return alias `$name`, a string `"name"`; the fix is `$name` where a return alias, a parameter or a binding bears the name. |
+| `Q024` | A bare name where a value is read, `order` included: a property is `$x.name`, a parameter or a return alias `$name`, a string `"name"`; the fix is `$name` where a name the query binds bears it, however its declaration is spelled: a return alias (also `as n` or `as "n"`), a parameter, a binding, a triple's end, `let` or `from … as`. |
 | `Q025` | A `where`, after `match { }` or inside a scope's braces; the fix moves its expression into the `match` list as the last element, the same term, and `lint --fix` applies it. |
 | `Q026` | An alias written bare after `as`, `return { $p.name as n }` or `from … as dist`; the fix is `as $n`. The result column keeps the name without `$`. |
 
