@@ -1096,39 +1096,40 @@ fn application_profile(
 /// Add or replace one profile under the operator config's edit lock. An equal
 /// profile, written by an earlier attempt of the same request, is accepted.
 fn write_profile(
-    input: &crate::operator::InvocationConfig,
+    editable: &crate::commands::targets::Editable<'_>,
     name: &str,
     profile: crate::operator_schema::Profile,
     replace: bool,
 ) -> Result<()> {
     let mut exists = false;
-    crate::commands::targets::edit(input, |config| {
-        match config.profiles.get(name) {
-            Some(current) if *current == profile => {}
-            Some(_) if !replace => {
-                exists = true;
-                color_eyre::eyre::bail!("profile exists");
+    editable
+        .edit(|config| {
+            match config.profiles.get(name) {
+                Some(current) if *current == profile => {}
+                Some(_) if !replace => {
+                    exists = true;
+                    color_eyre::eyre::bail!("profile exists");
+                }
+                _ => {
+                    config.profiles.insert(name.into(), profile);
+                }
             }
-            _ => {
-                config.profiles.insert(name.into(), profile);
+            Ok(())
+        })
+        .map_err(|error| {
+            if exists {
+                Failure::refused(
+                    "m2m_application_profile_exists",
+                    "the profile already exists; choose another name or pass --replace-profile",
+                )
+            } else {
+                Failure::new(
+                    "m2m_application_profile_write_failed",
+                    &format!("could not write the M2M application profile: {error}"),
+                    1,
+                )
             }
-        }
-        Ok(())
-    })
-    .map_err(|error| {
-        if exists {
-            Failure::refused(
-                "m2m_application_profile_exists",
-                "the profile already exists; choose another name or pass --replace-profile",
-            )
-        } else {
-            Failure::new(
-                "m2m_application_profile_write_failed",
-                &format!("could not write the M2M application profile: {error}"),
-                1,
-            )
-        }
-    })
+        })
 }
 
 async fn create(
@@ -1144,6 +1145,16 @@ async fn create(
     }
     let permissions = validate_create_permissions(args.permissions)?;
     let file = ClientSecretFile::new(args.client_secret_file)?;
+    // The profile is written last, from the types this CLI knows: a file it
+    // could not rewrite refuses before the application exists.
+    let profile_destination = args
+        .profile
+        .map(|profile| {
+            crate::commands::targets::Editable::open(run.input)
+                .map(|editable| (profile, editable))
+                .map_err(|error| Failure::refused("operator_config_invalid", &error.to_string()))
+        })
+        .transpose()?;
     let config = schema(run.input, run.stderr)?;
     let (admin_name, admin) = admin_profile(config, run.admin_profile)?;
     if let Some(profile) = args.profile
@@ -1256,7 +1267,8 @@ async fn create(
     // --application-profile` recovers one that could not be delivered. It is
     // written at most once: an installed profile is never rewritten, so a
     // replay cannot overwrite a profile a later request changed.
-    if let (Some(profile), Some(endpoint)) = (args.profile, token_endpoint.as_deref())
+    if let (Some((profile, editable)), Some(endpoint)) =
+        (&profile_destination, token_endpoint.as_deref())
         && profile_step != Some(ProfileStep::Installed)
     {
         let replace = args.replace_profile && profile_step.is_none();
@@ -1269,7 +1281,7 @@ async fn create(
             &delivered,
         )?;
         write_profile(
-            run.input,
+            editable,
             profile,
             application_profile(admin, endpoint, client, &file.path),
             replace,

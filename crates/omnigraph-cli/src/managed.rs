@@ -470,7 +470,7 @@ pub(crate) async fn register_target(
     cluster: &str,
 ) -> color_eyre::Result<crate::operator_schema::Target> {
     let result = async {
-        identifier(cluster)?;
+        cluster_identifier(cluster)?;
         let api = binding.client().await?;
         let body = api.request(Method::GET, "/v1/clusters", None, None).await?;
         target_from_listing(binding, profile, cluster, &body)
@@ -485,7 +485,7 @@ fn target_from_listing(
     cluster: &str,
     body: &Value,
 ) -> Result<crate::operator_schema::Target> {
-    identifier(cluster)?;
+    cluster_identifier(cluster)?;
     let rows = body["data"]["clusters"]
         .as_array()
         .ok_or_else(Failure::protocol)?;
@@ -502,7 +502,7 @@ fn target_from_listing(
         return Err(Failure::protocol());
     }
     let incarnation = row["incarnation"].as_str().ok_or_else(Failure::protocol)?;
-    identifier(incarnation)?;
+    cluster_identifier(incarnation)?;
     if let Some(existing) = &binding.cluster {
         if existing.cluster_id != cluster || existing.cluster_incarnation != incarnation {
             return Err(Failure::refused(
@@ -584,10 +584,28 @@ fn identifier(value: &str) -> Result<()> {
 }
 
 fn organization_id(value: &str) -> Result<()> {
-    if !crate::helpers::valid_managed_identifier(value, 128) {
+    if !omnigraph_config::is_managed_id(value) {
         return Err(Failure::refused(
             "organization_invalid",
-            "organization IDs contain 1–128 ASCII letters, digits, underscores, or hyphens",
+            &format!(
+                "organization IDs contain 1–{} ASCII letters, digits, underscores, or hyphens",
+                omnigraph_config::MANAGED_ID_MAX_LEN
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A cluster's or incarnation's id, by the rule the operator file holds it to.
+fn cluster_identifier(value: &str) -> Result<()> {
+    if !omnigraph_config::is_managed_id(value) {
+        return Err(Failure::refused(
+            "identifier_invalid",
+            &format!(
+                "cluster and incarnation ids contain 1–{} ASCII letters, digits, hyphens, or \
+                 underscores",
+                omnigraph_config::MANAGED_ID_MAX_LEN
+            ),
         ));
     }
     Ok(())

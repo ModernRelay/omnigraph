@@ -1,0 +1,68 @@
+version: 1
+profiles:
+  service:
+    api: HTTPS://Platform.Example:443/Control/V1
+    organization_id: org_issued-123
+    auth: {provider: omnigraph}
+    transport:
+      tls: {ca: {mode: append, file: ca.pem}}
+      proxy: {mode: url, url: HTTP://Proxy.Example:80}
+  stored:
+    api: https://platform.example
+    organization_id: org_stored
+    auth: {provider: token, source: {store: {}}}
+  environment:
+    api: https://platform.example
+    organization_id: org_environment
+    auth: {provider: token, source: {env: _OG_TOKEN}}
+  mounted:
+    api: https://platform.example
+    organization_id: org_mounted
+    auth: {provider: token, source: {file: secrets/token}}
+  helper:
+    api: https://platform.example
+    organization_id: org_helper
+    auth: {provider: exec, command: [/missing/helper, get, ""]}
+targets:
+  cluster:
+    kind: managed
+    profile: service
+    cluster_id: 123-issued-id
+    cluster_incarnation: 456-issued-incarnation
+    endpoint: https://Private.Example/Data/V1
+    default_graph: 123-exact-graph
+  control:
+    kind: managed
+    profile: service
+    cluster_id: other
+    cluster_incarnation: other-generation
+  server:
+    kind: server
+    endpoint: https://server.example/prefix
+    auth: {provider: anonymous}
+    transport: {proxy: {mode: environment}}
+  local:
+    kind: direct
+    scope: graph
+    uri: file:///missing/graph.omni
+  root:
+    kind: direct
+    scope: root
+    uri: file:///missing/root
+    default_graph: stored-graph
+aliases:
+  graph-query:
+    target: local
+    query: registry/query:1
+    params:
+      nullable: null
+      nested: {values: [true, 1, 1.5, null, "value"]}
+  cluster-query:
+    target: cluster
+    graph: alias-graph
+    query: read_query
+  root-query:
+    target: root
+    graph: pinned-graph
+    query: read_query
+defaults: {profile: service, target: cluster, output: jsonl}

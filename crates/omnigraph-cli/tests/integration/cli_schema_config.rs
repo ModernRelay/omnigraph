@@ -69,7 +69,7 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
             "commit": commit,
             "http_contract": HTTP_API_CONTRACT,
             "gq_language": gq_language,
-            "protocols": {"studio": 1, "target": 2, "credential": 2, "access": 2},
+            "protocols": {"studio": 2, "target": 2, "credential": 2, "access": 2},
             "internal_schema": { "writes": WRITES, "serves": [LOWEST, WRITES] },
         }),
     );
@@ -252,6 +252,44 @@ fn skill_export_writes_the_built_in_skill_byte_for_byte() {
         "{}",
         String::from_utf8_lossy(&missing.stderr)
     );
+}
+
+/// Every failed invocation ends stderr with one line naming `omnigraph skill
+/// show`, after its own report in whichever format it chose; a refused command
+/// line carries it too. `skill`'s own refusal lists the skill's files instead,
+/// and a success carries none.
+#[test]
+fn a_failure_ends_with_the_skill_hint() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let graph = graph.to_str().unwrap();
+    let unknown_type = "query q() { match { $x: Nope } return { $x.name } }";
+    for (args, hinted) in [
+        (vec!["query", "--target", graph, "-e", unknown_type], true),
+        (
+            vec!["query", "--target", graph, "-e", unknown_type, "--json"],
+            true,
+        ),
+        (vec!["--unknown-option"], true),
+        (vec!["skill", "list"], true),
+        (vec!["skill", "show", "references/absent.md"], false),
+        (vec!["snapshot", "--target", graph], false),
+    ] {
+        let output = cli().args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if hinted {
+            assert!(!output.status.success(), "{args:?}: {output:?}");
+            assert_eq!(
+                stderr.lines().last(),
+                Some(SKILL_HINT),
+                "{args:?}: {stderr}"
+            );
+            assert_eq!(stderr.matches(SKILL_HINT).count(), 1, "{args:?}: {stderr}");
+        } else {
+            assert!(!stderr.contains(SKILL_HINT), "{args:?}: {stderr}");
+        }
+    }
 }
 
 #[test]
@@ -1529,6 +1567,92 @@ fn operator_config_clean_slate_refuses_legacy_and_ambiguous_documents() {
             .arg("--operator-config")
             .arg(home.path().join("missing.yaml"))
             .args(["config", "validate"]),
+    );
+}
+
+/// `version` is the operator file's contract. Commands read a file with
+/// fields this CLI does not know and ignore them; `config validate` refuses
+/// them, and so does every edit, which would otherwise drop them, leaving the
+/// file as it was. A file of another version refuses, naming the one read.
+#[test]
+fn operator_file_fields_this_cli_does_not_know_are_read_but_never_validated_or_edited() {
+    let home = tempdir().unwrap();
+    let config = home.path().join("config.yaml");
+    let source = "version: 1\nstudio: {theme: dark}\ntargets:\n  s:\n    kind: server\n    \
+                  endpoint: https://graph.example\n    auth: {provider: anonymous}\n    \
+                  colour: blue\n    default_graph: kb\n";
+    fs::write(&config, source).unwrap();
+    let invoke = |args: &[&str]| {
+        let mut command = cli();
+        command.env("OMNIGRAPH_HOME", home.path()).args(args);
+        command
+    };
+    let listed = parse_stdout_json(&output_success(&mut invoke(&["target", "list", "--json"])));
+    assert_eq!(
+        listed,
+        serde_json::json!({"s": {"kind": "server", "endpoint": "https://graph.example/",
+            "auth": {"provider": "anonymous"}, "default_graph": "kb"}})
+    );
+    let target =
+        r#"{"kind":"server","endpoint":"https://other.example","auth":{"provider":"anonymous"}}"#;
+    for (args, stdin) in [
+        (vec!["config", "validate"], None),
+        (vec!["config", "rename-target", "s", "t"], None),
+        (vec!["target", "add", "t"], Some(target)),
+    ] {
+        let output = invoke(&args)
+            .write_stdin(stdin.unwrap_or_default())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("studio, targets.s.colour"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("Update omnigraph"), "{args:?}: {stderr}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), source, "{args:?}");
+    }
+
+    // A target piped to `target add` is written as read, so one with a field
+    // this CLI does not know refuses too.
+    fs::write(&config, "version: 1\n").unwrap();
+    let output = invoke(&["target", "add", "t"])
+        .write_stdin(target.replace(r#""kind""#, r#""colour":"blue","kind""#))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("colour"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "version: 1\n");
+
+    // A key given twice is refused, at any depth, rather than read as its
+    // last value.
+    for duplicated in [
+        target.replace(
+            r#""endpoint""#,
+            r#""endpoint":"https://first.example","endpoint""#,
+        ),
+        target.replace(
+            r#""provider":"anonymous""#,
+            r#""provider":"anonymous","provider":"anonymous""#,
+        ),
+    ] {
+        let output = invoke(&["target", "add", "t"])
+            .write_stdin(duplicated.clone())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{duplicated}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("duplicate field"), "{duplicated}: {stderr}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "version: 1\n");
+    }
+
+    fs::write(&config, "version: 2\ntargets: {s: {kind: satellite}}\n").unwrap();
+    let output = output_failure(&mut invoke(&["target", "list"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the operator file is version 2, and this omnigraph reads version 1"),
+        "{stderr}"
     );
 }
 
