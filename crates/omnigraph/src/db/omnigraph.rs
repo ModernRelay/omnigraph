@@ -3525,8 +3525,16 @@ impl Omnigraph {
     /// no merge commit after it, walked from `to` in the lineage of the branch
     /// the side `to_side` names. Every page asks for its own two commits: the
     /// first page for what its sides resolve to, a later one for what its
-    /// token names, never the branch's head now. A side spelled as a commit,
-    /// or a `from` of unknown generation, answers `false`.
+    /// token names, never the branch's head now.
+    ///
+    /// A side spelled as a published commit id is walked in the lineage of
+    /// the branch that commit was published on: its first parents are fixed
+    /// when it is written, so the walk answers what the same commit answers as
+    /// that branch's head. When that branch no longer exists, or a deleted and
+    /// recreated incarnation's lineage does not hold the commit, the walk
+    /// answers `false`. An unpublished proposal or unattached snapshot is on
+    /// no branch's chain and answers `false`, as does a `from` of unknown
+    /// generation. `false` takes the exact merge, which needs no lineage.
     async fn diff_descends_linearly(
         &self,
         from: &str,
@@ -3534,20 +3542,31 @@ impl Omnigraph {
         to: &str,
         to_side: &DiffReadTarget,
     ) -> Result<bool> {
-        let DiffReadTarget::Branch(resolved) = to_side else {
-            return Ok(false);
+        let branch = match to_side {
+            DiffReadTarget::Branch(resolved) => resolved.branch.as_deref(),
+            DiffReadTarget::Commit(commit) if commit.published => commit.graph_branch.as_deref(),
+            DiffReadTarget::Commit(_) => return Ok(false),
         };
         if to == from {
             return Ok(true);
         }
-        let branch = resolved.branch.as_deref();
         {
             let coord = self.coordinator.load_full();
             if branch == coord.current_branch() {
                 return Self::descends_linearly_from(&coord, from, from_commit, to).await;
             }
         }
-        let cache = self.validated_cached_coordinator(branch).await?;
+        let cache = match self.validated_cached_coordinator(branch).await {
+            Ok(cache) => cache,
+            // The branch a published commit was written on was deleted since:
+            // no live lineage of that name holds it, so take the exact merge.
+            Err(OmniError::BranchNotFound { .. })
+                if matches!(to_side, DiffReadTarget::Commit(_)) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         let (_, coord) = cache
             .as_ref()
             .expect("validated authority cache entry is present");
