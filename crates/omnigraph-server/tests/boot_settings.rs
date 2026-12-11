@@ -2631,7 +2631,7 @@ async fn deletion_of_missing_registry_entry_refuses_before_effects() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn live_query_deployment_closes_admission_before_waiting_for_a_merge() {
+async fn live_query_deployment_closes_admission_before_waiting_for_a_merge_issue_1280() {
     live_deployment_fixture("merge").await;
 }
 
@@ -3194,6 +3194,35 @@ async fn live_deployment_fixture(mode: &str) {
         .await
         .expect("graph reads stay admitted during planning and the held merge");
         assert_eq!(code, StatusCode::OK);
+        let schema_id = initial_status.next_deployment_id();
+        let (code, refused) = tokio::time::timeout(
+            Duration::from_secs(5),
+            json_response(&app, submit(&schema_id, &candidate, "operator-token")),
+        )
+        .await
+        .expect("schema preflight must refuse while the merge remains held");
+        assert_eq!(code, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["code"], "conflict", "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("only main")),
+            "{refused}"
+        );
+        assert_eq!(
+            refused["disposition"],
+            serde_json::json!({"effects": "none", "action": "refresh"})
+        );
+        assert_eq!(
+            fs::read(temp.path().join("__cluster/state.json")).unwrap(),
+            before
+        );
+        let RegistryLookup::Ready(after_refusal) = state.routing().registry.get(&key) else {
+            panic!("schema preflight must leave graph admission ready");
+        };
+        assert!(Arc::ptr_eq(&original, &after_refusal));
+        assert!(!merger.is_finished());
+        assert!(!hold.timed_out());
         fs::write(&schema_path, original_source).unwrap();
         fs::write(temp.path().join("people.gq"), "// query-only deployment\nquery find_person($name: String) { match { $p: Person { name: $name } } return { $p.name } }\n").unwrap();
         let deployment = omnigraph_cluster::capture_deployment(temp.path()).unwrap();

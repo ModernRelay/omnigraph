@@ -274,6 +274,10 @@ omnigraph cluster apply --target production --config .
 With a direct-root target, `cluster apply --target ./cluster --config . --as <you>` writes storage directly: stop the server and transfer its cluster lock first (see
 [`cluster.md`](cluster.md)), then start the server to serve the new shape.
 
+If the server sees a non-main branch on a ready graph whose schema would change,
+it refuses with `effects: none` without pausing graph requests. Delete the branch
+before applying the schema change.
+
 Differences from direct `schema apply` (on a non-cluster store): out-of-band
 schema changes on the live graph are *drift* — the next `cluster apply`
 refuses with `applied_schema_drift`. Apply does not adopt drift; restore

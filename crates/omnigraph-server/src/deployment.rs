@@ -601,9 +601,20 @@ async fn execute(
                 .map_err(|error| ApiError::bad_request(error.to_string()))?,
         );
         match state.routing.registry.get(&key) {
-            RegistryLookup::Ready(_)
-            | RegistryLookup::Transitioning(_)
-            | RegistryLookup::Blocked(_) => keys.push(key),
+            RegistryLookup::Ready(view) => {
+                // An observation can refuse early, but it cannot replace
+                // the authoritative check after draining graph requests.
+                if preview.updated_schemas.contains(id)
+                    && let Some(error) =
+                        omnigraph_cluster::observe_schema_branch_refusal(id, &view.engine)
+                            .await
+                            .map_err(|error| admission_refusal(&state, error).applied_nothing())?
+                {
+                    return Err(refusal(error).applied_nothing());
+                }
+                keys.push(key);
+            }
+            RegistryLookup::Transitioning(_) | RegistryLookup::Blocked(_) => keys.push(key),
             RegistryLookup::Gone if desired.contains(id) => {} // new graph
             RegistryLookup::Gone => {
                 return Err(ApiError::conflict(format!(
@@ -954,7 +965,7 @@ fn abort_before_effects(
     refusal: ApiError,
 ) -> ApiError {
     match transition.abort_before_effects() {
-        Ok(_) => refusal,
+        Ok(_) => refusal.applied_nothing(),
         Err(_) if state.operations.snapshot().closed => ApiError::admission_closed(),
         Err(error) => uncertain(format!(
             "pre-effect refusal could not restore coherent serving: {error}"

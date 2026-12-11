@@ -1497,6 +1497,7 @@ fn verify_recorded_input(
 /// or schema-gate acquisition. Full engine preparation follows request drainage.
 pub struct DeploymentPreview {
     pub affected_graphs: Vec<String>,
+    pub updated_schemas: BTreeSet<String>,
     pub serving: ServingSnapshot,
 }
 
@@ -1507,13 +1508,45 @@ pub async fn prepare_deployment_preview(
 ) -> Result<DeploymentPreview, Diagnostic> {
     let (store, state, cas, affected_graphs) =
         capture_deployment_preview(bundle, admission, caller).await?;
+    let updated_schemas = affected_graphs
+        .iter()
+        .filter(|graph| schema_source_changed(&state, bundle, &schema_address(graph)))
+        .cloned()
+        .collect();
     let serving = serve::preview_snapshot_with_store(&store, bundle, &affected_graphs, state, cas)
         .await
         .map_err(|mut diagnostics| diagnostics.remove(0))?;
     Ok(DeploymentPreview {
         affected_graphs,
+        updated_schemas,
         serving,
     })
+}
+
+fn schema_source_changed(state: &ClusterState, bundle: &CapturedDeployment, address: &str) -> bool {
+    state
+        .applied_revision
+        .resources
+        .get(address)
+        .zip(bundle.resources.get(address))
+        .is_some_and(|(before, after)| before.digest != after.digest)
+}
+
+/// Observe the main-only schema rule without acquiring the schema gate.
+pub async fn observe_schema_branch_refusal(
+    graph: &str,
+    db: &Omnigraph,
+) -> Result<Option<Diagnostic>, Diagnostic> {
+    let branches = db
+        .branch_list()
+        .await
+        .map_err(|error| refusal("schema_preview_unavailable", error.to_string()))?;
+    Ok(branches.iter().any(|branch| branch != "main").then(|| {
+        refusal(
+            "schema_preflight_failed",
+            format!("graph {graph} schema apply requires only main"),
+        )
+    }))
 }
 
 async fn capture_deployment_preview(
@@ -1612,17 +1645,8 @@ pub async fn plan_captured_deployment(
                     "observed schema migration is unsupported",
                 ));
             }
-            if db
-                .branch_list()
-                .await
-                .map_err(|error| refusal("schema_preview_unavailable", error.to_string()))?
-                .iter()
-                .any(|branch| branch != "main")
-            {
-                diagnostics.push(refusal(
-                    "schema_preflight_failed",
-                    format!("graph {graph} schema apply requires only main"),
-                ));
+            if let Some(refusal) = observe_schema_branch_refusal(graph, db).await? {
+                diagnostics.push(refusal);
             }
             change.migration = Some(migration);
         }
@@ -2550,8 +2574,7 @@ async fn prepare_graphs(
             graphs.insert(graph, entry);
             continue;
         }
-        let schema_changed = state.applied_revision.resources[&schema_address].digest
-            != bundle.resources[&schema_address].digest;
+        let schema_changed = schema_source_changed(state, bundle, &schema_address);
         let db = match live_graphs.get(&graph) {
             Some(db) => db.clone(),
             None => std::sync::Arc::new(open_graph_read_only(store, state, &graph, policy).await?),
