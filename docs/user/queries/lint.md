@@ -88,7 +88,8 @@ suggestion; once the text compiles, a pass applies the canonical forms above.
 Of two suggestions whose edits overlap, the first in the text applies and the
 other waits for the next pass. `L204` and `L205` are never applied. A file
 stops, unchanged, at a refusal with no fix, and lint lists that refusal; its
-position counts into the text the earlier passes wrote (`stopped_at_pass`). A
+position counts into the text the earlier passes wrote (`stopped_at_pass`),
+and a fix it prints with no edit is marked `no edit; write it by hand`. A
 fix printed for review (`needs_review`) can change what a query means, such as
 dropping an `offset`, so it stops a file too unless `--review-fixes` is given.
 `T81`'s suggestion is for review too: it writes a product of two patterns as

@@ -2421,7 +2421,9 @@ query bad_update($slug: String) {
 /// `lint --fix` over a directory applies the printed fixes to every `.gq`
 /// file below it and writes each changed file in place; a file holding a
 /// refusal with no fix, or one printed for review, is left as it was and
-/// listed, and the exit status says so. `--dry-run` writes nothing.
+/// listed, a fix with no edit marked as one to write by hand, and the exit
+/// status says so. `--dry-run` writes nothing. An alias and the `order` key
+/// naming it, both in GQ 2's spelling, are fixed together.
 #[test]
 fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
     let temp = tempdir().unwrap();
@@ -2471,6 +2473,13 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
     let paged = dir.join("paged.gq");
     let review = "query page() { match { $p: Person } return { $p.name } offset 2 }\n";
     write_query_file(&paged, review);
+    let aliased = dir.join("aliased.gq");
+    let gq_2_alias =
+        "query sorted() { match { $p: Person } return { $p.name as n } order { n } }\n";
+    write_query_file(&aliased, gq_2_alias);
+    let unbound = dir.join("unbound.gq");
+    let unbound_key = "query sorted() { match { $p: Person } return { $p.name } order { m } }\n";
+    write_query_file(&unbound, unbound_key);
     write_file(&dir.join("notes.txt"), "not a query");
 
     let lint_fix = |extra: &[&str]| {
@@ -2493,7 +2502,17 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
         stdout.contains("respelled.gq: 2 passes; L208 ×1, Q009 ×1, Q016 ×2 [dry run, not written]"),
         "{stdout}"
     );
+    assert!(
+        stdout.contains("aliased.gq: 1 pass; Q024 ×1, Q026 ×1 [dry run, not written]"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("unbound.gq: a refusal prints no fix it can apply; nothing written")
+            && stdout.contains("  fix: $m (no edit; write it by hand)\n"),
+        "{stdout}"
+    );
     assert_eq!(fs::read_to_string(&respelled).unwrap(), gq_2);
+    assert_eq!(fs::read_to_string(&aliased).unwrap(), gq_2_alias);
 
     let output = output_failure(&mut lint_fix(&["--json"]));
     assert_eq!(output.status.code(), Some(1));
@@ -2508,11 +2527,11 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
             &run["written"]
         ),
         (
-            &Value::from(4),
-            &Value::from(1),
-            &Value::from(1),
+            &Value::from(6),
             &Value::from(2),
-            &Value::from(1)
+            &Value::from(1),
+            &Value::from(3),
+            &Value::from(2)
         ),
         "{run}"
     );
@@ -2541,6 +2560,11 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
         "query add($n: String) { insert Person { name: $n } }\n\
          query older() { match { $p: Person, $p.age > 30 } return { $p.name,  $p.age } order { $p.age } }\n"
     );
+    assert_eq!(
+        fs::read_to_string(&aliased).unwrap(),
+        "query sorted() { match { $p: Person } return { $p.name as $n } order { $n } }\n"
+    );
+    assert_eq!(file("unbound.gq")["fix"]["unfixed"][0]["code"], "Q024");
     assert_eq!(file("current.gq")["fix"]["status"], "unchanged");
     let stuck = file("unknown.gq");
     assert_eq!(stuck["fix"]["status"], "unfixed");
@@ -2554,12 +2578,17 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
         for_review["fix"]["unfixed"][0]["suggestion"]["applicability"],
         "needs_review"
     );
-    for (path, text) in [(&current, compiles), (&unknown, refused), (&paged, review)] {
+    for (path, text) in [
+        (&current, compiles),
+        (&unknown, refused),
+        (&paged, review),
+        (&unbound, unbound_key),
+    ] {
         assert_eq!(fs::read_to_string(path).unwrap(), text);
     }
     assert_eq!(
         fs::read_dir(&dir).unwrap().count(),
-        4,
+        6,
         "no temporary file is left beside the written one"
     );
 
@@ -2578,7 +2607,7 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("4 files: 1 fixed, 2 unchanged, 1 unfixed, 0 not converging; 1 written"),
+        stdout.contains("6 files: 1 fixed, 3 unchanged, 2 unfixed, 0 not converging; 1 written"),
         "{stdout}"
     );
     assert_eq!(
