@@ -305,7 +305,10 @@ cannot be undone. See [optimize](../operations/maintenance.md#optimize) and
 [cleanup](../operations/maintenance.md#cleanup).
 
 Cluster-managed graphs change schema through `omnigraph cluster apply`. Direct
-`omnigraph schema apply` refuses them.
+`omnigraph schema apply` refuses them. If the server sees a non-main branch on a
+ready graph whose schema would change, it refuses the deployment with
+`effects: none` without pausing requests to that graph. A branch created during
+the deployment can still cause a refusal at the final schema check.
 
 ## Diagnostic codes
 
