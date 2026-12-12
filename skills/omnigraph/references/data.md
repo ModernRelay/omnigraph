@@ -291,7 +291,8 @@ omnigraph commit list --target $REPO --branch main --json        # history
 > ID`, and before restarting the server release the lock the direct write
 > keeps: once that write has finished and its I/O has settled, read its
 > `lock_id` from `cluster status --target ROOT --json`, then
-> `cluster force-unlock <LOCK_ID> --target ROOT`. Data commands refuse an
+> `cluster force-unlock <LOCK_ID> --target ROOT`. A direct write refused with
+> `effects: none` releases its own lock and needs no unlock. Data commands refuse an
 > inline cloud URI; an `s3://` root reaches only cluster and maintenance
 > commands, except a graph shallow clone: `--base s3://BASE` with an inline
 > `s3://` clone root reaches graph reads and writes, and every reopen of the

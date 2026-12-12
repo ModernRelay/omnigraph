@@ -44,9 +44,10 @@ accept local paths and `file://` URIs and, with the server stopped, an inline
 [S3 cluster roots](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/s3-cluster-roots.md)); an
 inline `s3://` graph, without `--graph`, serves the direct reads and `init`,
 `schema apply` and `load` for a graph nobody serves.
-Every direct writer on the root (`cluster apply`, maintenance) takes the
-cluster's admission lock. Maintenance keeps it after it finishes; `cluster
-apply` releases it after convergence and settlement on local storage and S3.
+Every direct writer on the root (`cluster apply`, `load`, maintenance) takes the
+cluster's admission lock. A write that finishes keeps it, and so does maintenance; `cluster
+apply` releases it after convergence and settlement on local storage and S3, and a
+write refused with `effects: none` (a policy denial, for one) releases it too.
 If release is unconfirmed, compare the apply's admission ID with the current
 holder before taking any recovery action. Reading a recorded deployment ID
 leaves the lock unchanged. `cluster plan` and
