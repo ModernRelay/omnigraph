@@ -1302,6 +1302,218 @@ async fn graph_diff_of_diverged_heads_takes_the_exact_merge() {
     .await;
 }
 
+/// A two-point diff whose `to` is spelled as a commit id takes the route that
+/// commit's lineage allows, exactly as the same commit spelled as its branch's
+/// head: row identity when `from` is on its first-parent chain with no merge
+/// commit after it, the exact merge otherwise. A published commit is walked in
+/// the lineage of the branch it was written on; once that branch is deleted
+/// the diff takes the exact merge, and an unpublished proposal or unattached
+/// snapshot always does. Every case answers what `change_lineage = off` (the
+/// exact merge alone) answers, and `verify` checks each row-identity change
+/// against the exact merge, continuation pages included.
+#[tokio::test]
+async fn graph_diff_to_a_commit_id_takes_the_route_its_lineage_allows() {
+    use omnigraph::changes::{GraphDiffPage, GraphDiffRequest, GraphDiffSides};
+
+    async fn all_pages(
+        session: &omnigraph::Session,
+        from: &str,
+        to: &str,
+        page_size: Option<usize>,
+    ) -> (Vec<omnigraph::changes::GraphEntityChange>, Vec<(u64, u64)>) {
+        let mut request = GraphDiffRequest {
+            sides: GraphDiffSides::Between {
+                from: from.to_string(),
+                to: to.to_string(),
+            },
+            scope: ChangeFeedScope::default(),
+            page_token: None,
+            max_changes: page_size,
+            max_bytes: None,
+        };
+        let mut changes = Vec::new();
+        let mut routes = Vec::new();
+        loop {
+            let (page, io) = measure(session.diff_page(&request)).await;
+            let page: GraphDiffPage = page.unwrap_or_else(|error| {
+                panic!("diff {from} -> {to} (page size {page_size:?}): {error}")
+            });
+            routes.push((
+                io.change_intervals_row_identity,
+                io.change_intervals_exact_merge,
+            ));
+            changes.extend(page.changes);
+            match page.next_page_token {
+                Some(token) => request.page_token = Some(token),
+                None => return (changes, routes),
+            }
+        }
+    }
+
+    /// The diff under `off`, `on` and `verify`: the same changes each time,
+    /// and the route `on` took for every page.
+    async fn routes_of(
+        db: &omnigraph::Session,
+        from: &str,
+        to: &str,
+        page_size: Option<usize>,
+    ) -> (Vec<omnigraph::changes::GraphEntityChange>, Vec<(u64, u64)>) {
+        let off = helpers::with_setting(db, "change_lineage", "off");
+        let (exact, exact_routes) = all_pages(&off, from, to, page_size).await;
+        assert!(
+            exact_routes
+                .iter()
+                .all(|&(row_identity, _)| row_identity == 0),
+            "`off` never pairs rows: {exact_routes:?}"
+        );
+        let on = helpers::with_setting(db, "change_lineage", "on");
+        let (paired, routes) = all_pages(&on, from, to, page_size).await;
+        assert_eq!(paired, exact, "`on` answers what the exact merge answers");
+        let verify = helpers::with_setting(db, "change_lineage", "verify");
+        let (verified, _) = all_pages(&verify, from, to, page_size).await;
+        assert_eq!(
+            verified, exact,
+            "`verify` answers what the exact merge answers"
+        );
+        (exact, routes)
+    }
+
+    fn rows(names: impl Iterator<Item = u64>, age: u64) -> String {
+        names
+            .map(|index| {
+                format!(r#"{{"type":"Person","data":{{"name":"p{index:03}","age":{age}}}}}"#)
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    cost_harness(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Omnigraph::init(
+            dir.path().to_str().unwrap(),
+            "node Person {\n    name: String @key\n    age: I32?\n}\n",
+        )
+        .await
+        .unwrap();
+        let db = helpers::session(db);
+        let commit = |receipt: omnigraph::loader::LoadReceipt| receipt.commit.graph_commit_id;
+        let base = commit(
+            db.load_with_receipt("main", &rows(0..64, 0), LoadMode::Merge)
+                .await
+                .unwrap(),
+        );
+        db.branch_create("feature").await.unwrap();
+        let mut feature = Vec::new();
+        for (name, age) in [(1u64, 1u64), (2, 1), (900, 1)] {
+            feature.push(commit(
+                db.load_with_receipt("feature", &rows(std::iter::once(name), age), LoadMode::Merge)
+                    .await
+                    .unwrap(),
+            ));
+        }
+        let mut on_main = Vec::new();
+        for name in [10u64, 11] {
+            on_main.push(commit(
+                db.load_with_receipt("main", &rows(std::iter::once(name), 2), LoadMode::Merge)
+                    .await
+                    .unwrap(),
+            ));
+        }
+        let feature_head = feature[2].clone();
+        const ROW_IDENTITY: (u64, u64) = (1, 0);
+        const EXACT: (u64, u64) = (0, 1);
+
+        // `from` on the first-parent chain of `to`, no merge commit between.
+        for (case, from, to, changed) in [
+            ("a branch head by commit id", &base, &feature_head, 3),
+            ("an earlier commit of a branch", &base, &feature[1], 2),
+            ("a commit of main", &base, &on_main[1], 2),
+        ] {
+            let (changes, routes) = routes_of(&db, from, to, None).await;
+            assert_eq!(changes.len(), changed, "{case}");
+            assert_eq!(routes, vec![ROW_IDENTITY], "{case} pairs rows by identity");
+        }
+        let (by_id, _) = routes_of(&db, &base, &feature_head, None).await;
+        let (by_name, _) = routes_of(&db, &base, "feature", None).await;
+        assert_eq!(by_id, by_name, "a head spelled as its commit id or its branch");
+
+        // Every continuation page decides the route for the token's commits.
+        let (paged, routes) = routes_of(&db, &base, &feature_head, Some(1)).await;
+        assert_eq!(paged, by_id, "one change per page");
+        assert_eq!(routes, vec![ROW_IDENTITY; 3], "each page pairs rows by identity");
+
+        // `from` off the chain of `to`: diverged heads, and a reversed window.
+        for (case, from, to) in [
+            ("diverged commits", &on_main[1], &feature_head),
+            ("a window from a descendant to its ancestor", &feature_head, &base),
+        ] {
+            let (_, routes) = routes_of(&db, from, to, None).await;
+            assert_eq!(routes, vec![EXACT], "{case} takes the exact merge");
+        }
+
+        // A merge commit in the window: its pins can come from the merged branch.
+        let merged = db.branch_merge("feature", "main").await.unwrap();
+        assert_eq!(merged.outcome, omnigraph::db::MergeOutcome::Merged);
+        let merge_commit = merged
+            .commit
+            .expect("a merge reports its commit")
+            .graph_commit_id;
+        let (_, routes) = routes_of(&db, &base, &merge_commit, None).await;
+        assert_eq!(routes, vec![EXACT], "a window across a merge commit");
+
+        // The branch the commit was written on is deleted; main still reaches
+        // the commit through the merge, so it stays readable by its id.
+        db.branch_delete("feature").await.unwrap();
+        let (after_delete, routes) = routes_of(&db, &base, &feature_head, None).await;
+        assert_eq!(after_delete, by_id, "the commit's changes are unchanged");
+        assert_eq!(
+            routes,
+            vec![EXACT],
+            "no live branch of that name holds the commit's lineage"
+        );
+        // The name is reused by a new branch, whose lineage may or may not
+        // walk to the commit; either route answers the same changes.
+        db.branch_create("feature").await.unwrap();
+        let (after_reuse, _) = routes_of(&db, &base, &feature_head, None).await;
+        assert_eq!(after_reuse, by_id, "a reused branch name changes nothing");
+
+        // An unpublished proposal and an unattached snapshot are on no branch.
+        db.branch_create("next").await.unwrap();
+        for name in [20u64, 21] {
+            db.load_with_receipt("next", &rows(std::iter::once(name), 3), LoadMode::Merge)
+                .await
+                .unwrap();
+        }
+        let proposal = db
+            .branch_merge_as_with_options("next", "main", None, true)
+            .await
+            .unwrap()
+            .commit
+            .expect("a merge as commit records its proposal");
+        assert!(!proposal.published);
+        let snapshot = db
+            .mutate_with_receipt(
+                "main",
+                "query touch() as unattached branch {\n    update Person set { age: 9 } where name = \"p030\"\n}",
+                "touch",
+                &ParamMap::new(),
+            )
+            .await
+            .unwrap()
+            .commit
+            .expect("an unattached write reports its snapshot");
+        assert!(!snapshot.published);
+        for (case, to) in [
+            ("an unpublished proposal", &proposal.graph_commit_id),
+            ("an unattached snapshot", &snapshot.graph_commit_id),
+        ] {
+            let (_, routes) = routes_of(&db, &base, to, None).await;
+            assert_eq!(routes, vec![EXACT], "{case} takes the exact merge");
+        }
+    })
+    .await;
+}
+
 /// Issue #1264: an `update` that patches a column in place leaves the
 /// touched-fragment suffix empty, since no row moves, so a diff of that one
 /// commit pairs the touched fragment's rows by stable row id and reads only

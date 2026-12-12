@@ -7,7 +7,7 @@ implementation: in-progress
 authors:
   - Ragnor Comerford
 created: 2026-10-26
-updated: 2026-10-31
+updated: 2026-12-11
 discussion: https://github.com/ModernRelay/omnigraph/pull/1171
 supersedes: []
 superseded_by: []
@@ -308,9 +308,13 @@ no longer the merge base. The two-point form
 (`Omnigraph::diff_descends_linearly`) takes `to` equal to `from` as an empty
 window; otherwise it walks in the `to` branch's `GraphCoordinator`, the
 handle's own when `to` is its branch and the merge-authority cache's
-otherwise. A `to` spelled as a commit id, a `from` of unknown generation, or a
-commit of the chain that `__history` no longer holds answers `false` and takes
-the exact merge, which needs no lineage.
+otherwise. A `to` spelled as a published commit id is walked the same way, in
+the `GraphCoordinator` of the branch it was published on: its first parents
+are fixed when it is written, so it answers what it answers as that branch's
+head. A published commit whose branch was deleted since, an unpublished
+proposal or unattached snapshot (on no branch's chain), a `from` of unknown
+generation, or a commit of the chain that `__history` no longer holds answers
+`false` and takes the exact merge, which needs no lineage.
 
 Drop the restriction at the Lance bump whose stamp is the commit's own version;
 diverged heads then pair directly.
@@ -571,3 +575,10 @@ Follow-ups, each its own change:
   merge base now: a branch review's second page after the target
   fast-forwarded to the source had found the source head as the merge base
   and paired rows across the source's merge commit.
+- 2026-12-11: a two-point diff whose `to` is spelled as a published commit id
+  walks that commit's first parents in the lineage of the branch it was
+  published on, so it pairs rows where the same commit spelled as that
+  branch's head does. This supersedes "A `to` spelled as a commit id [...]
+  answers `false`" in Discovery: a reviewer that pins the head it read by its
+  commit id had paid the exact merge of every changed type for any change
+  size.
