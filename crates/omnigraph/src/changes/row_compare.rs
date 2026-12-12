@@ -397,6 +397,21 @@ impl OrderedRows {
         })
     }
 
+    /// Pass over every row whose id sorts below `target`, reading only the
+    /// walk's narrow keys for the rows it has not yet hydrated
+    /// ([`OrderedRowCursor::skip_below`]). The next row this walk answers
+    /// is the first whose id is `target` or above.
+    pub(crate) async fn skip_below(&mut self, target: &str) -> Result<u64> {
+        if let Some(row) = &self.pending {
+            if row.id.as_str() >= target {
+                return Ok(0);
+            }
+            self.pending = None;
+            return Ok(1 + self.rows.skip_below(target).await?);
+        }
+        self.rows.skip_below(target).await
+    }
+
     pub(crate) async fn peek(&mut self) -> Result<Option<&RawRow>> {
         self.fill().await?;
         Ok(self.pending.as_ref())
