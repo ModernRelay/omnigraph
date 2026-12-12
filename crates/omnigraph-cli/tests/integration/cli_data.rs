@@ -7768,7 +7768,8 @@ rules:
 /// applied to it, as `access` reports and as a server would judge it: through
 /// the root target and through the graph's own store, for loads, mutations
 /// and maintenance. A refused write publishes nothing; an actor the policy
-/// admits writes, and the commit records it.
+/// admits writes, and the commit records it. Either way the command releases
+/// its cluster admission once its storage settles.
 #[test]
 fn direct_writes_to_a_cluster_graph_obey_its_applied_policy_issue_1414() {
     let cluster = converged_loaded_cluster("knowledge", Some(WRITER_READER_POLICY_YAML));
@@ -7845,14 +7846,20 @@ query insert_person($name: String, $age: I32) {
         with_actor(&mut mutate, actor);
         [load, mutate]
             .into_iter()
-            .map(|mut command| {
-                let output = command.output().unwrap();
-                // A direct write keeps its cluster admission; release it so
-                // the next command is admitted.
-                unlock_cluster_fixture(&root);
-                output
-            })
+            .map(|mut command| command.output().unwrap())
             .collect()
+    };
+    // Every direct write releases its cluster admission once its storage
+    // has settled, whatever its outcome, so no command here needs
+    // `cluster force-unlock` before the next is admitted.
+    let held_lock = || {
+        let status = parse_stdout_json(&output_success(
+            cli()
+                .args(["cluster", "status", "--target"])
+                .arg(&root)
+                .arg("--json"),
+        ));
+        status["lock_id"].clone()
     };
 
     for actor in [Some("act-outsider"), Some("act-reader"), None] {
@@ -7861,6 +7868,14 @@ query insert_person($name: String, $age: I32) {
             let before = manifest_dataset_version(&store);
             for output in writes(actor, by_store) {
                 assert!(!output.status.success(), "{actor:?}: {output:?}");
+                // A refusal that changed nothing leaves no admission behind
+                // (contract E6).
+                assert_eq!(held_lock(), Value::Null, "{actor:?}: {output:?}");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains("cluster admission released"),
+                    "{actor:?}: {stderr}"
+                );
                 let refusal = parse_stdout_json(&output);
                 assert_eq!(refusal["code"], "forbidden", "{actor:?}: {refusal}");
                 assert_eq!(
@@ -7891,8 +7906,8 @@ query insert_person($name: String, $age: I32) {
         .arg(temp.path().join("row-1.jsonl"))
         .args(["--mode", "append", "--as", "act-outsider", "--json"]);
     let refused = load.output().unwrap();
-    unlock_cluster_fixture(&root);
     assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(held_lock(), Value::Null, "{refused:?}");
     let said = format!(
         "{}{}",
         String::from_utf8_lossy(&refused.stdout),
@@ -7913,6 +7928,12 @@ query insert_person($name: String, $age: I32) {
         let before = manifest_dataset_version(&store);
         for output in writes(Some("act-writer"), by_store) {
             assert!(output.status.success(), "{output:?}");
+            // A write that published releases its admission as well.
+            assert_eq!(held_lock(), Value::Null, "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("cluster admission released"),
+                "{output:?}"
+            );
             let report = parse_stdout_json(&output);
             assert_eq!(report["commit"]["actor_id"], "act-writer", "{report}");
         }
@@ -7935,7 +7956,7 @@ query insert_person($name: String, $age: I32) {
         addressed(&mut command, false);
         command.args(["--as", actor, "--json"]);
         let output = command.output().unwrap();
-        unlock_cluster_fixture(&root);
+        assert_eq!(held_lock(), Value::Null, "{args:?}: {output:?}");
         output
     };
     for (args, action) in maintenance {

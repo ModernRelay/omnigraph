@@ -5,7 +5,9 @@ use std::io::Write;
 use std::{future::Future, sync::Arc};
 
 use color_eyre::eyre::{Result, eyre};
-use omnigraph::storage::{CapturedStorageBinding, storage_for_binding};
+use omnigraph::storage::{
+    CapturedStorageBinding, StorageIoScope, storage_for_binding, storage_for_binding_scoped,
+};
 use omnigraph_cluster::{ClusterAdmission, DirectGraphAdmissions};
 use tokio::sync::Mutex;
 
@@ -21,12 +23,69 @@ tokio::task_local! {
     static COMMAND: CommandAdmission;
 }
 
-pub(crate) async fn scope<F: Future>(explicit_claim: bool, future: F) -> F::Output {
+/// Run one CLI invocation, returning its output and the cluster admissions
+/// its writable opens took, which [`Admissions::end`] then settles.
+pub(crate) async fn scope<F: Future>(explicit_claim: bool, future: F) -> (F::Output, Admissions) {
+    let owners = Arc::<Mutex<DirectGraphAdmissions>>::default();
     let command = CommandAdmission {
+        owners: Arc::clone(&owners),
         explicit_claim,
-        ..Default::default()
     };
-    COMMAND.scope(command, future).await
+    let output = COMMAND.scope(command, future).await;
+    // The scope has dropped the command's own reference, and every graph
+    // handle the command opened went with its future.
+    let owners = match Arc::try_unwrap(owners) {
+        Ok(owners) => owners.into_inner(),
+        Err(shared) => std::mem::take(&mut *shared.lock().await),
+    };
+    (output, Admissions(owners.into_admissions()))
+}
+
+/// The cluster admissions one invocation took, at its end.
+#[must_use = "an invocation's admissions are released or reported by `end`"]
+pub(crate) struct Admissions(Vec<ClusterAdmission>);
+
+impl Admissions {
+    /// Settle the invocation's admissions once its output is written: each
+    /// is released as soon as the command's storage has settled, whatever
+    /// the command's outcome, so the next writer is admitted without
+    /// `cluster force-unlock`. The command has ended and dropped every graph
+    /// handle, and any state it left (a commit, a refusal, a detached version
+    /// or staged file no manifest names) is one a successor takes over as it
+    /// would after a crash. What the command cannot see for itself is whether
+    /// its storage requests have all landed; release proves that
+    /// ([`ClusterAdmission::release_after_settlement`]): it closes the
+    /// command's storage scope, waits for every accepted request, and keeps
+    /// the lock (`cluster_admission_io_uncertain`) while any is uncertain.
+    /// A backend with no tracked scope (Azure) keeps its lock. Every release
+    /// and every kept lock is reported on `stderr`; a write error there is
+    /// ignored, since the command's own outcome is already delivered.
+    pub(crate) async fn end(self, stderr: &mut dyn Write) {
+        for owner in self.0 {
+            let root = omnigraph::storage::redacted_storage_uri(owner.canonical_root());
+            let lock_id = owner.lock_id().to_owned();
+            let kept = if owner.io_scope().is_none() {
+                "this storage tracks no settlement".to_owned()
+            } else {
+                match owner.release_after_settlement().await {
+                    Ok(()) => {
+                        let _ = writeln!(
+                            stderr,
+                            "cluster admission released: root={root} lock_id={lock_id}"
+                        )
+                        .and_then(|()| stderr.flush());
+                        continue;
+                    }
+                    Err(error) => format!("[{}] {}", error.code, error.message),
+                }
+            };
+            let _ = writeln!(
+                stderr,
+                "cluster admission retained: root={root} lock_id={lock_id}: {kept}. After stopping the owner and establishing graph/control I/O quiescence, use exact-ID cluster force-unlock."
+            )
+            .and_then(|()| stderr.flush());
+        }
+    }
 }
 
 pub(crate) fn explicit_claim() -> bool {
@@ -120,13 +179,18 @@ pub(crate) async fn claim_for_load(
 /// takes its clients from the standard `AWS_*` environment, as the engine's
 /// `open_clone` does. A root that holds a clone's `__clone/created` marker
 /// is a clone, and opening it without its base is refused by name.
+///
+/// `scope`, when given, is the storage lifetime of the admission the command
+/// writes under; every request the opened handle makes, its Lance writes
+/// included, is accounted to it.
 pub(crate) async fn embedded_storage(
     binding: &CapturedStorageBinding,
     base: Option<&str>,
+    scope: Option<StorageIoScope>,
 ) -> Result<Arc<dyn omnigraph::storage::StorageAdapter>> {
     match base {
         None => {
-            let storage = storage_for_binding(binding)?;
+            let storage = bound_storage(binding, scope)?;
             let root = binding.uri();
             if storage.exists(&clone_marker(root)).await? {
                 return Err(crate::targets::refusal(
@@ -146,9 +210,26 @@ pub(crate) async fn embedded_storage(
             if !storage_for_binding(binding)?.exists(&marker).await? {
                 record_prior_write(PriorWrite::StorageSetup);
             }
-            Ok(omnigraph::storage::storage_read_through(base, binding.uri()).await?)
+            Ok(match scope {
+                Some(scope) => {
+                    omnigraph::storage::storage_read_through_scoped(base, binding.uri(), scope)
+                        .await?
+                }
+                None => omnigraph::storage::storage_read_through(base, binding.uri()).await?,
+            })
         }
     }
+}
+
+/// The binding's own storage, accounted to `scope` when given.
+pub(crate) fn bound_storage(
+    binding: &CapturedStorageBinding,
+    scope: Option<StorageIoScope>,
+) -> Result<Arc<dyn omnigraph::storage::StorageAdapter>> {
+    Ok(match scope {
+        Some(scope) => storage_for_binding_scoped(binding, scope)?,
+        None => storage_for_binding(binding)?,
+    })
 }
 
 /// The object whose presence makes `root` a graph shallow clone's root.
@@ -169,7 +250,7 @@ pub(crate) async fn open_read_only_with_binding(
             .map_err(report)?;
     let db = omnigraph::db::Omnigraph::open_read_only_with_storage(
         binding.uri(),
-        embedded_storage(binding, base).await?,
+        embedded_storage(binding, base, None).await?,
     )
     .await?;
     if let Some(authority) = authority {
@@ -183,7 +264,9 @@ pub(crate) async fn open_read_only_with_binding(
 /// the applied revision binds to it is installed on the handle, so every
 /// `_as` writer judges the declared actor as a server judges a served one. A
 /// standalone graph has no policy. `storage` builds the adapter the caller
-/// opens the graph with; it runs only once the graph is admitted, since
+/// opens the graph with, within the admission's storage scope when it has
+/// one, so the admission's release can prove the command's writes settled
+/// ([`Admissions::end`]); it runs only once the graph is admitted, since
 /// building a read-through adapter under `--base` writes the clone marker.
 /// `external_blob_policy`, when given, is installed on the opened handle as
 /// part of the open. A base over the storage root that holds the graph is
@@ -194,9 +277,11 @@ pub(crate) async fn open_read_only_with_binding(
 /// so that refusal leaves nothing behind; the handle refuses a base over the
 /// graph's root again at install. Either refusal, like the open's own, is the
 /// engine's typed error, which says the write did not start.
-pub(crate) async fn open_writable(
+pub(crate) async fn open_writable<
+    S: Future<Output = Result<Arc<dyn omnigraph::storage::StorageAdapter>>>,
+>(
     binding: &CapturedStorageBinding,
-    storage: impl Future<Output = Result<Arc<dyn omnigraph::storage::StorageAdapter>>>,
+    storage: impl FnOnce(Option<StorageIoScope>) -> S,
     external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
     stderr: &mut dyn Write,
 ) -> Result<omnigraph::db::Omnigraph> {
@@ -212,7 +297,7 @@ pub(crate) async fn open_writable(
         None => None,
     };
     crate::command_outcome::writable_open();
-    let storage = storage.await?;
+    let storage = storage(owner.as_ref().and_then(ClusterAdmission::io_scope)).await?;
     // The open's own error says what the open did: a typed refusal, such as
     // a root that holds no graph, precedes every write the open makes, while
     // an untyped storage failure stays one whose effects are unknown.
@@ -273,10 +358,12 @@ async fn ensure_graph_with_binding(
     let (owner, acquired) = owners.acquire(binding, root).await.map_err(report)?;
     if acquired {
         // Report before dispatch as well as before any command-local exit or
-        // lost output. Success of an arbitrary CLI command is not a qualified
-        // native settlement proof; its persisted lock deliberately survives.
+        // lost output: a process that stops before its end leaves the lock.
+        // Completion alone is not a settlement proof; the command's end
+        // releases the lock only once its tracked storage scope proves every
+        // request settled ([`Admissions::end`]).
         let custody = format!(
-            "cluster admission retained: root={} lock_id={}. After stopping the owner and establishing graph/control I/O quiescence, use exact-ID cluster force-unlock; command completion alone does not release this lock.",
+            "cluster admission acquired: root={} lock_id={}. The command releases it once its storage requests settle; unless it reports that release, stop the owner and establish graph/control I/O quiescence, then use exact-ID cluster force-unlock.",
             omnigraph::storage::redacted_storage_uri(owner.canonical_root()),
             owner.lock_id(),
         );

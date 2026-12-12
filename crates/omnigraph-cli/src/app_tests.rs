@@ -1607,7 +1607,8 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                     &mut stderr,
                 ),
             )
-            .await;
+            .await
+            .0;
             assert_eq!(result.is_ok(), matches!(fault, OutputFault::Flush));
             let error = finish(
                 result.map(|()| Completion::success()),
@@ -1677,6 +1678,7 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                 .await
             })
             .await
+            .0
             .unwrap_err();
             assert_eq!(
                 error.downcast_ref::<io::Error>().unwrap().kind(),
@@ -1935,6 +1937,7 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
                 ),
             )
             .await
+            .0
             .unwrap_err();
             let message = format!("{error:#}");
             let retained: Value =

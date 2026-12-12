@@ -429,17 +429,13 @@ graphs:
 ```
 
 Create a served copy in `./served` and load the seed again, since
-`cluster apply` creates the graph empty. A finished `cluster apply` releases
-its lock, but a direct `load` keeps the cluster locked: once it has finished,
-release that lock with the `lock_id` from
-`omnigraph cluster status --target ./served --json` before the server starts.
+`cluster apply` creates the graph empty. Each command releases the cluster's
+lock when it finishes, so the server can start next.
 
 ```bash
 mkdir served
 omnigraph cluster apply --target ./served --config . --json
 omnigraph load --data seed.jsonl --mode merge --target ./served --graph knowledge
-omnigraph cluster status --target ./served --json   # note lock_id
-omnigraph cluster force-unlock <LOCK_ID> --target ./served
 ```
 
 The server must come from the same release as the CLI: an older

@@ -1210,6 +1210,44 @@ mod tests {
         assert!(lock.contains(&lock_id), "{lock}");
     }
 
+    /// A direct command's admission carries its own tracked scope, and a
+    /// graph write made through that scope and abandoned in flight keeps the
+    /// lock when the command's end releases it: a direct write releases its
+    /// admission only once its storage has settled.
+    #[tokio::test]
+    async fn direct_command_admission_keeps_its_lock_while_a_graph_write_is_uncertain() {
+        use omnigraph_storage::{CapturedStorageBinding, StorageAdapter, StorageDestination};
+
+        let dir = state_fixture(crate::types::STAMPED_LEDGER_VERSION, false);
+        let root = format!("file://{}", dir.path().display());
+        let graph = dir.path().join(KNOWLEDGE_ROOT);
+        let binding = CapturedStorageBinding::capture(
+            &format!("file://{}", graph.display()),
+            &StorageDestination::Local,
+        )
+        .unwrap();
+        let mut command = DirectGraphAdmissions::default();
+        let (owner, acquired) = command.acquire(&binding, &root).await.unwrap();
+        assert!(acquired);
+        let lock_id = owner.lock_id().to_owned();
+        let scope = owner
+            .io_scope()
+            .expect("a direct command's admission is scoped");
+        drop(owner);
+        let adapter = binding.adapter(Some(scope)).unwrap();
+        // A write to a mutable key, abandoned in flight: the payload is large
+        // enough that the local write cannot finish within its first poll.
+        let payload = "x".repeat(64 << 20);
+        let target = graph.join("_refs/probe.json");
+        let write = adapter.write_text(target.to_str().unwrap(), &payload);
+        let _ = tokio::time::timeout(std::time::Duration::ZERO, write).await;
+        let [owner] = <[_; 1]>::try_from(command.into_admissions()).unwrap();
+        let error = owner.release_after_settlement().await.unwrap_err();
+        assert_eq!(error.code, "cluster_admission_io_uncertain");
+        let lock = std::fs::read_to_string(dir.path().join("__cluster/lock.json")).unwrap();
+        assert!(lock.contains(&lock_id), "{lock}");
+    }
+
     #[tokio::test]
     async fn exclusive_wait_observes_actual_clone_drop_and_cancellation_keeps_lock() {
         use std::{future::Future, task::Poll, time::Duration};

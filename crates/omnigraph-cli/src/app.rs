@@ -139,12 +139,13 @@ async fn execute(
         stdout_is_terminal,
         stderr,
     ));
-    let (result, evidence) = if let Some(kind) = observe {
-        let (result, evidence) =
+    let ((result, evidence), admissions) = if let Some(kind) = observe {
+        let ((result, evidence), admissions) =
             admission::scope(explicit_claim, command_outcome::observe(kind, invocation)).await;
-        (result, Some(evidence))
+        ((result, Some(evidence)), admissions)
     } else {
-        (admission::scope(explicit_claim, invocation).await, None)
+        let (result, admissions) = admission::scope(explicit_claim, invocation).await;
+        ((result, None), admissions)
     };
     let (evidence, observed) = if kind.is_some() {
         (evidence, None)
@@ -152,7 +153,7 @@ async fn execute(
         (None, evidence)
     };
     let result_started = stdout.started;
-    finish(
+    let completion = finish(
         result,
         evidence,
         observed,
@@ -160,7 +161,12 @@ async fn execute(
         result_started,
         &mut stdout,
         stderr,
-    )
+    );
+    // The command has ended: release what it holds once its storage has
+    // settled. Boxed, as the invocation is: the release keeps its storage
+    // state off callers' stacks.
+    Box::pin(admissions.end(stderr)).await;
+    completion
 }
 
 /// A command's stdout, noting whether any of its result reached it. A failure
