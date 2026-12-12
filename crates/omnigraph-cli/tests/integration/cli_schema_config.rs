@@ -501,20 +501,28 @@ fn graph_vocabulary_help_exposes_only_canonical_export_selection() {
         "{cleanup_help}"
     );
 
-    // Inline init addresses local storage only; cloud URIs refuse.
+    // Inline init addresses local storage or an inline `s3://` graph; other
+    // cloud URIs refuse.
     let init_help = stdout_string(&output_success(cli().arg("init").arg("--help")));
     let uri_help = init_help
         .lines()
         .find(|line| line.trim_start().starts_with("[URI]"))
         .unwrap_or_else(|| panic!("[URI] missing from init --help:\n{init_help}"));
     assert!(
-        uri_help.contains("Local graph path or `file://` URI"),
+        uri_help.contains("Local graph path, `file://` URI or inline `s3://` graph address"),
         "{uri_help}"
     );
+    assert!(!uri_help.contains("az://"), "{uri_help}");
+
+    // Exit 4 describes the whole command, including any earlier effects.
+    let mutate_help = stdout_string(&output_success(cli().arg("mutate").arg("--help")));
     assert!(
-        !uri_help.contains("s3://") && !uri_help.contains("az://"),
-        "{uri_help}"
+        mutate_help.contains(
+            "In both embedded and served modes, a verified mismatch exits 4 only if the command had no earlier effects."
+        ),
+        "{mutate_help}"
     );
+    assert!(!mutate_help.contains("1 embedded"), "{mutate_help}");
 
     // Members are the organization's active members; nothing enrolls them.
     let cluster_help = stdout_string(&output_success(cli().arg("cluster").arg("--help")));
