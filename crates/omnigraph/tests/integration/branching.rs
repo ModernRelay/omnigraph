@@ -1524,12 +1524,16 @@ node Marker {
     );
 }
 
+/// A three-way branch merge carries the source's stored external references,
+/// normalized aliases included, as they are stored: under a policy that admits
+/// no source it neither refuses nor probes nor reads them (issue 1274), and the
+/// unadvanced Asset table is a pointer switch.
 #[tokio::test]
-async fn branch_merge_with_external_blob_uri_materializes_payload() {
-    Box::pin(branch_merge_with_external_blob_uri_materializes_payload_body()).await;
+async fn branch_merge_keeps_stored_external_references_unread_issue_1274() {
+    Box::pin(branch_merge_keeps_stored_external_references_unread_issue_1274_body()).await;
 }
 
-async fn branch_merge_with_external_blob_uri_materializes_payload_body() {
+async fn branch_merge_keeps_stored_external_references_unread_issue_1274_body() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let external_dir = tempfile::tempdir().unwrap();
@@ -1681,143 +1685,46 @@ async fn branch_merge_with_external_blob_uri_materializes_payload_body() {
         "precondition: source branch must retain the normalized external descriptor"
     );
 
-    let before = snapshot_main(&main).await.unwrap();
-    let before_manifest = before.graph_manifest_version();
-    let entry = before.dataset("node:Document").unwrap();
-    let before_table = entry.published_dataset_version;
-    let table_uri = format!(
-        "{}/{}",
-        main.uri().trim_end_matches('/'),
-        entry.dataset_path.trim_start_matches('/')
-    );
-    let before_head = Dataset::open(&table_uri).await.unwrap().version().version;
-    let before_commits = main.list_commits(Some("main")).await.unwrap().len();
-    let before_source_table = snapshot_branch(&main, "feature")
-        .await
-        .unwrap()
-        .dataset("node:Document")
-        .unwrap()
-        .published_dataset_version;
-
-    let error = main.branch_merge("feature", "main").await.unwrap_err();
-    assert!(
-        matches!(
-            error,
-            OmniError::ExternalBlobPolicy { ref uri, .. } if uri == &canonical_external_uri
-        ),
-        "default-deny merge must return typed ExternalBlobPolicy, got {error:?}"
-    );
-    let after = snapshot_main(&main).await.unwrap();
-    assert_eq!(
-        after.graph_manifest_version(),
-        before_manifest,
-        "denied merge moved manifest"
-    );
-    assert_eq!(
-        after
-            .dataset("node:Document")
-            .unwrap()
-            .published_dataset_version,
-        before_table,
-        "denied merge moved the target table pointer"
-    );
-    assert_eq!(
-        Dataset::open(&table_uri).await.unwrap().version().version,
-        before_head,
-        "denied merge moved target Lance HEAD"
-    );
-    assert_eq!(
-        main.list_commits(Some("main")).await.unwrap().len(),
-        before_commits,
-        "denied merge moved target lineage"
-    );
-    assert_eq!(
-        snapshot_branch(&main, "feature")
-            .await
-            .unwrap()
-            .dataset("node:Document")
-            .unwrap()
-            .published_dataset_version,
-        before_source_table,
-        "denied merge moved the source table pointer"
-    );
-    let recovery_dir = dir.path().join("__recovery");
-    assert!(
-        !recovery_dir.exists() || std::fs::read_dir(recovery_dir).unwrap().next().is_none(),
-        "denied merge must fail before recovery is armed"
-    );
-
-    drop(main);
-    let main = helpers::session(
-        Omnigraph::open(uri)
-            .await
-            .unwrap()
-            .with_external_blob_policy(policy.clone())
-            .unwrap(),
-    );
+    let before_manifest = snapshot_main(&main).await.unwrap().graph_manifest_version();
     let probes = MergeWriteProbes::default();
     let outcome = with_merge_write_probes(probes.clone(), main.branch_merge("feature", "main"))
         .await
-        .unwrap();
+        .expect("a merge carries stored external references unread under a denying policy");
     assert_eq!(outcome.outcome, MergeOutcome::Merged);
     assert_eq!(
-        probes.external_blob_probe_inputs(),
-        2,
-        "the three-way Document table's two selected URI cells join the external preflight; the unadvanced Asset table is a pointer switch"
+        (
+            probes.external_blob_probe_inputs(),
+            probes.external_blob_probe_calls(),
+            probes.external_blob_payload_read_calls()
+        ),
+        (0, 0, 0),
+        "a carried reference is neither admitted, probed nor read"
     );
-    assert_eq!(
-        probes.external_blob_probe_calls(),
-        1,
-        "normalized-equivalent URIs must cause one HEAD"
-    );
-    assert_eq!(
-        probes.external_blob_payload_read_calls(),
-        1,
-        "equivalent aliases must share one payload GET in the Document chunk; the switched Asset pin reads none"
+    assert_ne!(
+        snapshot_main(&main).await.unwrap().graph_manifest_version(),
+        before_manifest
     );
 
-    let external_bytes = read_managed_blob_bytes(
-        &main,
-        ReadTarget::branch("main"),
-        node_blob_cell("Document", "external", "content"),
-    )
-    .await;
-    assert_eq!(&external_bytes[..], b"External");
-    let asset = main
-        .read_blob_at(
-            ReadTarget::branch("main"),
-            node_blob_cell("Asset", "external-asset", "payload"),
-        )
-        .await
-        .unwrap();
-    let BlobContent::External(asset) = asset.content else {
-        panic!("a pointer switch keeps the Asset descriptor external on main")
-    };
-    assert_eq!(asset.uri, canonical_external_uri);
-    assert_eq!(asset.offset, 0);
-    assert_eq!(asset.length, None);
-    let external_two_bytes = read_managed_blob_bytes(
-        &main,
-        ReadTarget::branch("main"),
-        node_blob_cell("Document", "external-two", "content"),
-    )
-    .await;
-    assert_eq!(&external_two_bytes[..], b"External");
-    let converged = main
-        .read_blob_at(
-            ReadTarget::branch("main"),
-            node_blob_cell("Document", "converged", "content"),
-        )
-        .await
-        .unwrap();
-    let BlobContent::External(converged) = converged.content else {
-        panic!(
-            "the descriptor-only decision walk and row-staging walk must keep the identical target row out of the delta"
-        )
-    };
-    assert_eq!(converged.uri, canonical_external_uri);
-    assert_eq!(converged.offset, 0);
-    assert_eq!(converged.length, None);
+    for (type_name, title, property) in [
+        ("Document", "external", "content"),
+        ("Document", "external-two", "content"),
+        ("Document", "converged", "content"),
+        ("Asset", "external-asset", "payload"),
+    ] {
+        let read = main
+            .read_blob_at(
+                ReadTarget::branch("main"),
+                node_blob_cell(type_name, title, property),
+            )
+            .await
+            .unwrap();
+        let BlobContent::External(reference) = read.content else {
+            panic!("{type_name} {title}: the merge keeps the stored external descriptor")
+        };
+        assert_eq!(reference.uri, canonical_external_uri, "{type_name} {title}");
+        assert_eq!(reference.offset, 0);
+        assert_eq!(reference.length, None);
+    }
 }
 
 /// A pointer-only main -> named-branch adoption is not new ingress and does

@@ -51,7 +51,6 @@ impl RedactedCause {
             OmniError::ChangeSchemaBoundary { .. } => "ChangeSchemaBoundary",
             OmniError::ExternalBlobPolicy { .. } => "ExternalBlobPolicy",
             OmniError::ExternalBlobSource { .. } => "ExternalBlobSource",
-            OmniError::StoredExternalBlobDenied { .. } => "StoredExternalBlobDenied",
             OmniError::BlobIntegrity { .. } => "BlobIntegrity",
             OmniError::BlobRangeNotSatisfiable { .. } => "BlobRangeNotSatisfiable",
             OmniError::RecoveryRequired { .. } => "RecoveryRequired",

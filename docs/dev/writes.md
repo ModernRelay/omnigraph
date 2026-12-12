@@ -1025,13 +1025,16 @@ reference count and URI metadata, probes each source once, and charges selected
 payload ranges before reading bytes or staging any effect.
 
 Overwrite can preserve an allowed external descriptor through Lance
-`WriteParams`. Keyed writes and row-writing merge paths materialize selected
-external bytes under the operation's `write_max_bytes` Blob payload budget because Lance's MergeInsert
-surface has no equivalent reference-preservation hook. A pointer-only branch
-adoption does no source I/O. An update never reads the Blobs it assigns; a
-column-patch update keeps every other Blob unread; in a whole-row update a
-carried stored external reference the policy refuses fails as
-`StoredExternalBlobDenied` before effects. See [blob.md](blob.md).
+`WriteParams`. Keyed writes and row-writing merge paths materialize the
+external bytes a write supplies under the operation's `write_max_bytes` Blob
+payload budget. A stored external reference a write carries in a cell it does
+not assign is not its input: it is never admitted, probed, read or charged,
+and every keyed writer stores it back as the same descriptor, through
+`MergeInsertBuilder::with_params` with `allow_external_blob_outside_bases`
+(contract `write:9`). A pointer-only branch adoption does no source I/O. An
+update never reads the Blobs it assigns. A row rewrite that would carry a
+ranged reference is refused before effects, since Lance's merge-insert would
+store the whole object (`G17`). See [blob.md](blob.md).
 
 ## Failure outcomes
 

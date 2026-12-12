@@ -38,7 +38,10 @@ Write mode determines ownership:
 - `load --mode overwrite` preserves an allowed external URI as an external
   reference;
 - incremental inserts, upserts, updates, append/merge loads, and branch merges
-  that write entities copy allowed source bytes into graph-managed storage;
+  that write entities copy allowed source bytes into graph-managed storage
+  when the write supplies the URI;
+- a stored external reference that a write does not assign stays the same
+  reference, and its object is never read for it (below);
 - an existing external reference remains readable even when new external
   ingress is disabled, and exportable when it names its whole object (see
   below).
@@ -46,10 +49,9 @@ Write mode determines ownership:
 An `update` never reads the old value of a Blob it assigns. When it assigns no
 Blob and is the only statement of its mutation that writes the type, it can
 write just the assigned properties into the rows' existing storage: the row's
-Blob and vector values are neither read nor rewritten, and a stored external
-reference stays as it is. It does so whenever a matched row holds a stored
-external reference, and otherwise when it writes fewer bytes than rewriting
-the matched rows whole. That is the usual case when the rows hold large Blobs
+Blob and vector values are neither read nor rewritten. It does so whenever a
+matched row holds a stored reference to a byte range (below), and otherwise
+when it writes fewer bytes than rewriting the matched rows whole. That is the usual case when the rows hold large Blobs
 or vectors. A one-row update in a large table of small rows rewrites the row.
 Such an update is never refused for the Blobs it does not assign: when
 rewriting the rows would exceed `write_max_bytes`, or when the mutation also
@@ -58,19 +60,23 @@ admitted never depends on an index, and only the matched rows count toward
 `write_max_bytes`, not the other rows stored beside them.
 
 An update that rewrites whole rows carries every Blob cell of a matched row it
-does not assign: it reads the cell and rewrites it as managed bytes, and those
-bytes count toward `write_max_bytes`. Carrying a stored external reference
-therefore needs the graph's external Blob policy to admit the reference's
-source. Otherwise the update fails with a 400 that names the type, id, and
-property. Assign that property in the same update, to a new value or to null,
-to replace or clear the reference without reading it. An update rewrites whole
+does not assign. A managed value is read and rewritten, and its bytes count
+toward `write_max_bytes`. A stored external reference stays the same
+reference: its object is never probed or read, and the graph's external Blob
+policy is not consulted, so the update succeeds even when the policy no longer
+admits the reference's source or the object is gone. An update rewrites whole
 rows when it assigns a Blob, or when another statement of the same mutation
-writes the type.
+writes the type. The same holds for a Blob put or clear and for a branch merge
+that rewrites a row.
 
 Only a graph written outside Omnigraph can hold a stored reference to a byte
 range of an object. Export writes an external reference as a bare URI, which
 reloads as the whole object, so export refuses a ranged reference instead of
-widening it. Change-feed images, the change-feed baseline and entity reads by
+widening it. For the same reason a write that would rewrite a row holding a
+ranged reference it does not assign is refused with a 400 naming the type, id
+and property: assign that property, or update only properties other than Blobs
+in a mutation that writes nothing else to the type, which keeps the reference.
+Change-feed images, the change-feed baseline and entity reads by
 id describe it exactly, as `{"uri": …, "offset": …, "length": …}` with a
 positive `length`, without reading the object. The feed passes the commit that
 holds it like any other, and a baseline taken while the row exists succeeds;
@@ -102,11 +108,11 @@ Clearing a cell that is already null publishes nothing and returns no commit.
 Each write that changes the cell is one graph commit and needs the `change`
 action on the branch. Neither verb inserts a row: a missing entity is
 `NotFound` (404). Clearing a property that is not nullable is refused (400).
-The write never reads the cell's old value. Lance replaces whole rows, so the row's other cells
-are carried as an `update` carries them: a stored external reference among
-them needs the external Blob policy to admit its source, and their managed
-payloads count toward the operation's Blob payload allowance, `write_max_bytes`,
-together with the new value.
+The write never reads the cell's old value. Lance replaces whole rows, so the
+row's other cells are carried as an `update` carries them: a stored external
+reference among them stays as it is, unread, and their managed payloads count
+toward the operation's Blob payload allowance, `write_max_bytes`, together
+with the new value.
 
 A precondition makes the write conditional on the cell's current value: over
 HTTP an `If-Match` field, embedded a `BlobPrecondition`. A list of entity tags
@@ -260,9 +266,9 @@ and retry.
 | `write_max_bytes` row bytes per type and across all touched types | Incremental writes: `append` and `merge` loads, inserts and updates. Counts ordinary columns, Blob descriptors and Arrow bookkeeping; excludes logical Blob payload buffers | `keyed write bytes for <table>`, `keyed entity bytes for <table>`, `retained keyed batch bytes per operation`, `keyed parsed entity bytes for <table>`, `keyed parsed entity bytes per operation` |
 | `write_max_bytes` logical Blob payload bytes | One incremental write across all types: inline payloads, copied external payloads and Blob values carried by updates or by a Blob put count together | `materialized blob payload bytes`, `decoded blob input bytes per operation` |
 | `write_max_bytes` bytes, inclusive | The bytes of one Blob put, embedded or the body of an HTTP `PUT`, checked before the write opens a table | `Blob write payload bytes` |
-| `write_max_bytes` Blob payload bytes | One branch merge that writes rows, across all types, managed and external bytes together | `materialized blob payload bytes` |
-| 8,192 external references | One write operation or merge | `external Blob reference cells` |
-| 32 MiB of retained URI metadata | One write operation or merge. Every copy of a URI the operation keeps counts, plus 24 bytes per copy: admission keeps each reference's text twice and each distinct object's normalized URI twice, so distinct URIs reach the limit at about 8 MiB of text | `external Blob URI metadata bytes` |
+| `write_max_bytes` Blob payload bytes | One branch merge that writes rows, across all types: the managed bytes it carries (a stored external reference counts nothing) | `materialized blob payload bytes` |
+| 8,192 external references | The URIs one write operation supplies | `external Blob reference cells` |
+| 32 MiB of retained URI metadata | The URIs one write operation supplies. Every copy of a URI the operation keeps counts, plus 24 bytes per copy: admission keeps each reference's text twice and each distinct object's normalized URI twice, so distinct URIs reach the limit at about 8 MiB of text | `external Blob URI metadata bytes` |
 | 64 KiB | One external URI | `external Blob URI bytes` |
 | 4 MiB | One embedded managed range read | `Blob read range bytes` |
 
