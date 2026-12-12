@@ -1072,6 +1072,12 @@ fn read_existing_owner_ids(
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OWNER_IDS_AFTER_CAPTURE_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn owner_ids(
     input: &crate::operator::InvocationConfig,
     kind: OwnerKind,
@@ -1091,19 +1097,29 @@ fn owner_ids(
         }
     );
     let captured = input.get(&mut std::io::sink())?;
-    let current = crate::operator::load_operator_config_at(&config_path)?;
-    if current.schema != captured.schema {
-        bail!("configuration changed after invocation capture; retry with a fresh binding");
+    let check_capture = || -> Result<()> {
+        let current = crate::operator::load_operator_config_at(&config_path)?;
+        if current.schema != captured.schema {
+            bail!("configuration changed after invocation capture; retry with a fresh binding");
+        }
+        Ok(())
+    };
+    check_capture()?;
+    #[cfg(test)]
+    if let Some(hook) = OWNER_IDS_AFTER_CAPTURE_CHECK.with(|h| h.borrow_mut().take()) {
+        hook();
     }
     {
         let _shared = lock_state_shared(&path)?;
         input.check_rename_pending()?;
+        check_capture()?;
         if let Some(ids) = read_existing_owner_ids(&config_path, &path, &key, profile)? {
             return Ok(ids);
         }
     }
     let _lock = lock_state_exclusive(&path)?;
     input.check_rename_pending()?;
+    check_capture()?;
     let (text, mut state) = binding_state(&config_path, &path)?;
     let record = state
         .owners
