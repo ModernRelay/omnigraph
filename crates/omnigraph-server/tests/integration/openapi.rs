@@ -1845,6 +1845,7 @@ fn error_code_schema_has_expected_variants() {
             "cancelled",
             "deadline_exceeded",
             "result_too_large",
+            "configuration_busy",
         ]),
         "ErrorCode must match the closed HTTP contract, including its \
          explicit API admission and graph availability refusals",

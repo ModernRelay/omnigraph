@@ -789,10 +789,10 @@ fn replace_file_with_dir_sync(
     Ok(())
 }
 
-/// An exclusive advisory lock on `config.yaml.lock`, held across one edit's
-/// read, check and replace, so two edits never lose each other's entry. The
-/// lock file is a stable sibling, never removed. Unsupported file locking
-/// refuses rather than allowing an uncoordinated edit.
+/// Advisory lock on `config.yaml.lock` (shared for reads, exclusive for
+/// edits), held across one check or edit's read, check and replace. The lock
+/// file is a stable sibling, never removed. Unsupported file locking refuses
+/// rather than allowing an uncoordinated edit.
 pub(crate) struct ConfigEditLock {
     file: std::fs::File,
 }
@@ -803,8 +803,49 @@ impl Drop for ConfigEditLock {
     }
 }
 
+const CONFIG_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(40);
+const CONFIG_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+#[derive(Clone, Copy)]
+enum ConfigLockMode {
+    Shared,
+    Exclusive,
+}
+
 impl ConfigEditLock {
+    /// Non-blocking exclusive lock, retained for tests that expect immediate
+    /// failure when already held.
+    #[cfg(test)]
     pub(crate) fn acquire(config: &Path) -> Result<Self> {
+        Self::acquire_with(config, ConfigLockMode::Exclusive, std::time::Duration::ZERO).map_err(
+            |error| {
+                if error
+                    .downcast_ref::<crate::helpers::CodedRefusal>()
+                    .is_some()
+                {
+                    eyre!("could not lock operator configuration: {error}")
+                } else {
+                    error
+                }
+            },
+        )
+    }
+
+    /// Shared advisory lock with a bounded wait for read-only callers.
+    pub(crate) fn acquire_shared(config: &Path) -> Result<Self> {
+        Self::acquire_with(config, ConfigLockMode::Shared, CONFIG_LOCK_WAIT)
+    }
+
+    /// Exclusive advisory lock with a bounded wait for mutating callers.
+    pub(crate) fn acquire_exclusive(config: &Path) -> Result<Self> {
+        Self::acquire_with(config, ConfigLockMode::Exclusive, CONFIG_LOCK_WAIT)
+    }
+
+    fn acquire_with(
+        config: &Path,
+        mode: ConfigLockMode,
+        wait: std::time::Duration,
+    ) -> Result<Self> {
         if let Some(parent) = config.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -813,11 +854,31 @@ impl ConfigEditLock {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
+            .read(true)
             .write(true)
             .open(std::path::PathBuf::from(lock_path))?;
-        file.try_lock()
-            .map_err(|error| eyre!("could not lock operator configuration: {error}"))?;
-        Ok(Self { file })
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let attempt = match mode {
+                ConfigLockMode::Shared => file.try_lock_shared(),
+                ConfigLockMode::Exclusive => file.try_lock(),
+            };
+            match attempt {
+                Ok(()) => return Ok(Self { file }),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(CONFIG_LOCK_POLL);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(crate::helpers::CodedRefusal::report(
+                        omnigraph_api_types::ErrorCode::ConfigurationBusy,
+                        "another command is updating the operator configuration; retry when it finishes",
+                    ));
+                }
+                Err(error) => {
+                    return Err(eyre!("could not lock operator configuration: {error}"));
+                }
+            }
+        }
     }
 }
 

@@ -119,11 +119,15 @@ impl Store for ResourceStore<'_> {
         ) {
             return Err(Failure::protocol());
         }
-        auth.ensure_current().map_err(|_| {
-            Failure::refused(
-                "credential_generation_changed",
-                "stored-token binding changed; retry with a fresh invocation",
-            )
+        auth.ensure_current().map_err(|error| {
+            if let Some(refusal) = error.downcast_ref::<crate::helpers::CodedRefusal>() {
+                Failure::refused("configuration_busy", &refusal.message)
+            } else {
+                Failure::refused(
+                    "credential_generation_changed",
+                    "stored-token binding changed; retry with a fresh invocation",
+                )
+            }
         })?;
         Ok(true)
     }

@@ -2921,6 +2921,9 @@ error_codes! {
     DeadlineExceeded = "deadline_exceeded", [];
     /// MCP only: a tool result exceeds the result limit. Narrow the read.
     ResultTooLarge = "result_too_large", [];
+    /// CLI only: another command holds the operator configuration lock beyond
+    /// the bounded wait. Retry when it finishes.
+    ConfigurationBusy = "configuration_busy", [];
 }
 
 impl utoipa::PartialSchema for ErrorCode {
@@ -2971,9 +2974,10 @@ impl ErrorCode {
             | Self::StagedObjectExpired => DispositionAction::Retry,
             Self::RecoveryRequired => DispositionAction::Recover,
             Self::OutcomeUnknown => DispositionAction::Reconcile,
-            Self::RequestTimeout | Self::Cancelled | Self::DeadlineExceeded => {
-                DispositionAction::Retry
-            }
+            Self::RequestTimeout
+            | Self::Cancelled
+            | Self::DeadlineExceeded
+            | Self::ConfigurationBusy => DispositionAction::Retry,
             // The request itself is wrong; no state it could read changes that.
             Self::Unauthorized
             | Self::NotAdmitted

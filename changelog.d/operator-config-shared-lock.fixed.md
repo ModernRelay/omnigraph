@@ -1,0 +1,1 @@
+- Share the operator configuration lock across concurrent read-only CLI commands, and return `configuration_busy` (exit `75`, `action: retry`) on lock timeout.
