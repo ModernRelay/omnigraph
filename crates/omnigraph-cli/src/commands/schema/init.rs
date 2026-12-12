@@ -10,11 +10,8 @@ pub(crate) async fn run_init(
     target: &crate::targets::ResolvedTarget,
     stdout: &mut dyn Write,
 ) -> Result<()> {
-    let InitArgs {
-        schema,
-        uri: _,
-        force,
-    } = args;
+    let InitArgs { schema, force, .. } = args;
+    let schema = schema.ok_or_else(|| eyre!("init requires --schema or --cookbook"))?;
     let uri = crate::scope::direct_graph_uri(target, None).await?;
     let binding = crate::scope::capture_storage_binding(target)?.for_uri(&uri)?;
     // RFC-010 Slice 3: graphs inside an established cluster are created

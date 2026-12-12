@@ -2,6 +2,7 @@
 
 pub(crate) mod cluster;
 pub(crate) mod control;
+pub(crate) mod cookbook;
 pub(crate) mod history;
 pub(crate) mod local;
 pub(crate) mod maintenance;

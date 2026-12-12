@@ -1109,7 +1109,7 @@ async fn open_graph_read_only(
     })
 }
 
-async fn open_graph_engine(
+pub(crate) async fn open_graph_engine(
     store: &ClusterStore,
     uri: &str,
     read_only: bool,
@@ -1778,6 +1778,7 @@ pub async fn apply_deployment(
         requested_id,
         caller,
         report_id,
+        async |_| Ok(()),
     )
     .await
 }
@@ -1798,6 +1799,7 @@ pub async fn apply_deployment_at_root(
         requested_id,
         caller,
         report_id,
+        async |_| Ok(()),
     )
     .await
 }
@@ -1810,6 +1812,32 @@ pub async fn apply_deployment_with_binding(
     caller: &DeploymentCaller,
     report_id: impl FnOnce(&str, &str, &str),
 ) -> Result<DeploymentLookup, Diagnostic> {
+    apply_deployment_then_with_binding(
+        config_dir,
+        binding,
+        requested_id,
+        caller,
+        report_id,
+        async |_| Ok(()),
+    )
+    .await
+}
+
+/// [`apply_deployment_with_binding`], then `then` under the deployment's own
+/// admission once the deployment has converged, before that admission is
+/// released. Graphs `then` opens through [`ClusterAdmission::open_graph`]
+/// share the deployment's storage scope, so the release that follows proves
+/// their writes settled too. An error from `then` is returned as it is and
+/// retains the admission, as any unfinished work does; an unconverged
+/// deployment never runs it.
+pub async fn apply_deployment_then_with_binding(
+    config_dir: impl AsRef<Path>,
+    binding: &omnigraph_storage::CapturedStorageBinding,
+    requested_id: Option<&str>,
+    caller: &DeploymentCaller,
+    report_id: impl FnOnce(&str, &str, &str),
+    then: impl AsyncFnOnce(&ClusterAdmission) -> Result<(), Diagnostic>,
+) -> Result<DeploymentLookup, Diagnostic> {
     let bundle = capture_deployment_at_root(config_dir, binding.uri())?;
     apply_direct_bundle(
         ClusterStore::for_storage_binding(binding)?,
@@ -1817,6 +1845,7 @@ pub async fn apply_deployment_with_binding(
         requested_id,
         caller,
         report_id,
+        then,
     )
     .await
 }
@@ -1827,6 +1856,7 @@ async fn apply_direct_bundle(
     requested_id: Option<&str>,
     caller: &DeploymentCaller,
     report_id: impl FnOnce(&str, &str, &str),
+    then: impl AsyncFnOnce(&ClusterAdmission) -> Result<(), Diagnostic>,
 ) -> Result<DeploymentLookup, Diagnostic> {
     bootstrap_ledger(&store, &bundle, caller).await?;
     if let Some(id) = requested_id {
@@ -1896,10 +1926,11 @@ async fn apply_direct_bundle(
     // A writable deployment can hand the root to a successor only after
     // convergence on a backend with tracked I/O. Azure retains admission.
     match result {
-        Ok(DeploymentLookup::Complete { result })
-            if result.converged && admission.io_scope().is_some() =>
-        {
-            release_converged_deployment(admission, &result.id).await?;
+        Ok(DeploymentLookup::Complete { result }) if result.converged => {
+            then(&admission).await?;
+            if admission.io_scope().is_some() {
+                release_converged_deployment(admission, &result.id).await?;
+            }
             Ok(DeploymentLookup::Complete { result })
         }
         other => other,

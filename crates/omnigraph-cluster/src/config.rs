@@ -1636,3 +1636,112 @@ pub(crate) fn check_config_path(
     }
     true
 }
+
+/// The files one graph of a cluster source declares, spelled as the
+/// configuration spells them, relative to its directory unless absolute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredGraphFiles {
+    pub schema: PathBuf,
+    /// Every query file, a declared directory expanded to its `.gq` files.
+    pub queries: Vec<PathBuf>,
+    /// The `providers.embedding` profile the graph binds, if any.
+    pub embedding_provider: Option<String>,
+}
+
+/// A cluster source as `cluster.yaml` declares it, read by the one
+/// configuration reader: the files each graph reads, and the configuration
+/// text itself. Reading it validates nothing beyond what listing the files
+/// needs; `validate_config_dir` validates a source.
+#[derive(Debug)]
+pub struct DeclaredSource {
+    text: String,
+    graphs: BTreeMap<String, DeclaredGraphFiles>,
+}
+
+impl DeclaredSource {
+    /// Read the source in `config_dir`, or the diagnostics that stop its
+    /// files from being listed.
+    pub fn read(config_dir: &Path) -> Result<Self, Vec<Diagnostic>> {
+        let mut capture = SourceCapture::default();
+        let parsed = parse_cluster_config_captured(config_dir, &mut capture);
+        let mut diagnostics = parsed.diagnostics;
+        let Some(raw) = parsed.raw else {
+            return Err(diagnostics);
+        };
+        let mut graphs = BTreeMap::new();
+        for (graph_id, graph) in &raw.graphs {
+            let registry = resolve_query_decls(
+                config_dir,
+                graph_id,
+                &graph.queries,
+                &mut capture,
+                &mut diagnostics,
+            );
+            let mut queries: Vec<PathBuf> =
+                registry.into_values().map(|query| query.file).collect();
+            queries.sort();
+            queries.dedup();
+            // Every listed file is inside the directory, as a deployment
+            // requires: no `..` segment and no symbolic link on the way.
+            check_config_path(
+                config_dir,
+                &graph.schema,
+                &format!("graphs.{graph_id}.schema"),
+                &mut diagnostics,
+            );
+            for query in &queries {
+                check_config_path(
+                    config_dir,
+                    query,
+                    &format!("graphs.{graph_id}.queries"),
+                    &mut diagnostics,
+                );
+            }
+            graphs.insert(
+                graph_id.clone(),
+                DeclaredGraphFiles {
+                    schema: graph.schema.clone(),
+                    queries,
+                    embedding_provider: graph.embedding_provider.clone(),
+                },
+            );
+        }
+        if has_errors(&diagnostics) {
+            return Err(diagnostics);
+        }
+        let text = capture.read(&parsed.config_file).map_err(|err| {
+            vec![Diagnostic::error(
+                "cluster_config_read_error",
+                CLUSTER_CONFIG_FILE,
+                format!("could not read cluster.yaml: {err}"),
+            )]
+        })?;
+        Ok(Self {
+            text: text.to_string(),
+            graphs,
+        })
+    }
+
+    /// Each declared graph's files, by graph id.
+    pub fn graphs(&self) -> &BTreeMap<String, DeclaredGraphFiles> {
+        &self.graphs
+    }
+
+    /// The configuration with its `policies` bindings removed, so every
+    /// graph it declares has no policy installed. Every other setting is kept
+    /// as declared; comments are not.
+    pub fn yaml_without_policies(&self) -> Result<String, Diagnostic> {
+        let invalid = |err: yaml_serde::Error| {
+            Diagnostic::error(
+                "invalid_cluster_yaml",
+                CLUSTER_CONFIG_FILE,
+                format!("could not rewrite cluster.yaml: {err}"),
+            )
+        };
+        let mut value: yaml_serde::Value = yaml_serde::from_str(&self.text).map_err(invalid)?;
+        if let yaml_serde::Value::Mapping(mapping) = &mut value {
+            mapping.shift_remove("policies");
+        }
+        yaml_serde::to_string(&value).map_err(invalid)
+    }
+}

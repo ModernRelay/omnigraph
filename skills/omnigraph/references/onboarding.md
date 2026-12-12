@@ -22,7 +22,8 @@ without it. -->
    `SKILL.md`. `omnigraph skill show` prints it without installing anything
    (step 2).
 3. Find the use case. If the user has none in mind yet, show them what people
-   build: each use case has a cookbook you can load into a local graph for them
+   build: `omnigraph cookbook list` names a cookbook per use case, and
+   `omnigraph init --cookbook <NAME>` makes a working graph from one for them
    to try (step 3).
 4. Write the user's questions as `.gq` queries first, then the schema they
    need, and lint both before you create the graph, load it and query it
@@ -117,59 +118,43 @@ in mind for the graph, or would they like to see what people build with it?
 
 Ask what the graph should hold, who or what will read and write it, and two or
 three questions they want it to answer. The questions become the queries of
-step 4. If a cookbook in the table under 3b is close, say so: its schema is a
-starting point to trim, not a template to adopt whole.
+step 4. If a cookbook that `omnigraph cookbook list` names is close, say so: its
+schema is a starting point to trim, not a template to adopt whole.
 
 ### 3b. They want to see what is possible
 
-Show this table and ask them to pick one, or to describe their own once they
-have seen the options (then continue with 3a):
-
-| Use case | What it holds | A question it answers | Cookbook |
-|---|---|---|---|
-| Company brain | Teams, projects, what people said and decided, who owes what, with the exact quote behind each | Who owes what, and which words is each decision based on? | `company-brain` |
-| Second brain | People, places, projects, notes, tasks, habits and media | What did Sarah recommend that I haven't read yet? | `second-brain` |
-| Agent work queue | Issues for coding agents, what waits on what, who claimed it | What work is ready, and who has it? | `beads` |
-| Software project | Issues, epics, decisions, specs, PRs and releases | What's ready to work on, and what's blocking everything else? | `dev-graph` |
-| Market research | Signals and the patterns they form or contradict | Which signals contradict this pattern? | `industry-intel` |
-| Competitive intelligence | Trials, filings and deals, weighed against your own assumptions | Which signals contradict my thesis? | `pharma-intel` |
-| Venture capital | Deal flow, diligence, decisions, portfolio and network | Which questions are still open on this deal? | `vc-os` |
-| Hardware program | Requirements, architecture, budgets, tests, risks and reviews | Does the mass budget still close? | `hardware-program` |
-| Health record | One person's lab results, readings, targets, medication and vaccine doses | Which results are outside my own targets? | `health-record` |
-
-When they pick one, offer to load it so they can see a real graph before
-designing their own. Every [cookbook](https://github.com/ModernRelay/omnigraph-cookbooks)
-folder has `schema.pg`, `queries/` and `seed.jsonl`, with `seed.md` describing
-the seed. Copy the chosen one into a trial directory of its own, apart from the
-project, setting `COOKBOOK` to the folder named in the table:
+List the cookbooks: complete example graphs, one per use case.
 
 ```bash
-COOKBOOK=second-brain   # the cookbook the user picked
-SRC=$(mktemp -d)
-git clone --depth 1 https://github.com/ModernRelay/omnigraph-cookbooks "$SRC"
-mkdir omnigraph-trial && cd omnigraph-trial
-cp -R "$SRC/$COOKBOOK"/{schema.pg,queries,seed.jsonl,seed.md} .
+omnigraph cookbook list
 ```
 
-Then lint, create and load it as in steps 4 and 5, with the cookbook's files in
-place of new ones, and run two or three of its read queries that answer
-questions like the one in the table. Afterwards ask whether to keep it as the
-starting point, trimmed to what they need, or to start fresh in step 4 with
-what they have learned. Either way, ask the 3a questions before step 4, and
-build the user's graph in the project directory, not in `omnigraph-trial`.
+Show the user each one's name, what it holds and the question it answers, and
+ask them to pick one, or to describe their own once they have seen the options
+(then continue with 3a). `--json` gives the same list with every featured
+question.
 
-### Cookbook versions
+When they pick one, make a working graph from it in a trial directory of its
+own, apart from the project:
 
-The cookbooks are full cluster deployments with seed data, stored queries and
-policies. Start with the small local graph in this guide unless the user asks
-for the full deployment. The cookbooks repository's README names the CLI and
-server release they are checked against (under "Version"). Follow a
-cookbook's full setup only when `omnigraph version` reports that release, or
-after installing it
-([release channels](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/install.md#release-channels) shows how to pin a
-version). Its schema and queries can still be borrowed for a local graph; if
-`lint` refuses them on the installed CLI, tell the user and fix them or start
-from step 4.
+```bash
+omnigraph init --cookbook second-brain omnigraph-trial   # the cookbook the user picked
+```
+
+This one command fetches the cookbook at the commit the CLI pins, writes its
+schema, queries and seed into `omnigraph-trial`, creates the graph and loads
+the seed. Its output gives the command for each of the cookbook's featured
+questions: run two or three and show the user the results. It also gives the
+commands that serve the graph on this computer and open it in Studio (see
+[See the graph in Studio](#see-the-graph-in-studio)). `omnigraph-trial` must be absent or
+empty; if `init` refuses with `init_destination_not_empty`, pick another
+directory. If it fails with `effects: partial`, delete the directory it names
+and run it again.
+
+Afterwards ask whether to keep it as the starting point, trimmed to what they
+need, or to start fresh in step 4 with what they have learned. Either way, ask
+the 3a questions before step 4, and build the user's graph in the project
+directory, not in `omnigraph-trial`.
 
 Whichever path you took, note the use case and the user's questions: step 8
 writes them into the project's agent file.
@@ -415,6 +400,9 @@ Tell the user what they have, then offer the step that fits:
 ### See the graph in Studio
 
 Studio opens only a graph that `omnigraph-server` serves, not `./graph.omni`.
+A graph made with `omnigraph init --cookbook` is already served this way: run
+the server, `target add` and `studio` commands its output gives, and skip the
+rest of this section.
 The user installs Studio from its
 [releases](https://github.com/ModernRelay/omnigraph-studio/releases/latest);
 step 1's installer already put `omnigraph-server` beside the CLI. Declare the

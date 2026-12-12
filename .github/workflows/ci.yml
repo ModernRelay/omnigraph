@@ -720,6 +720,14 @@ jobs:
       - name: Verify catalogue inventories against the built CLI
         run: python3 scripts/check-catalogue-docs.py --binary target/debug/omnigraph
 
+      # The CLI pins one commit of ModernRelay/omnigraph-cookbooks. Every
+      # cookbook there must initialize, release its admission, lint against
+      # its applied schema and answer its featured questions from its seed,
+      # so a pin bump that breaks one fails here. It reuses the CLI built
+      # above and fetches the pinned tarball from GitHub.
+      - name: Run the pinned cookbooks through the built CLI
+        run: python3 scripts/check-pinned-cookbooks.py --binary target/debug/omnigraph
+
       # The two journeys the owner check below requires run against these
       # registry rows (.github/predecessors.toml); every other predecessor
       # case of the workspace graph skips here and runs in its own job.

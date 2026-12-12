@@ -3,6 +3,7 @@
 
 pub(crate) use crate::commands::cluster::{ClusterCommand, ClusterMembersCommand, ClusterRunArgs};
 pub(crate) use crate::commands::control::{GraphsCommand, PolicyCommand, QueriesCommand};
+pub(crate) use crate::commands::cookbook::CookbookCommand;
 pub(crate) use crate::commands::local::SkillCommand;
 pub(crate) use crate::commands::mcp::McpArgs;
 pub(crate) use crate::commands::studio::StudioArgs;
@@ -174,8 +175,13 @@ pub(crate) enum Command {
     },
 
     // ── Storage / local graph ops ── direct storage or local files.
-    /// Initialize a new graph from a schema
+    /// Initialize a new graph from a schema, or a working local graph from a cookbook
     Init(InitArgs),
+    /// List the cookbooks `init --cookbook` makes graphs from
+    Cookbook {
+        #[command(subcommand)]
+        command: CookbookCommand,
+    },
     /// Convert a standalone graph's storage offline from format v8, v9 or v13 to
     /// v19; create a fresh graph and load exported data to use v20
     Upgrade(UpgradeArgs),

@@ -77,7 +77,7 @@ pub(crate) fn resolve(
         return Ok(Some(target));
     }
     let init_uri = match &cli.command {
-        Command::Init(args) => args.uri.as_deref(),
+        Command::Init(args) if args.cookbook.is_none() => args.uri.as_deref(),
         _ => None,
     };
     if init_uri.is_some() && cli.target.is_some() {

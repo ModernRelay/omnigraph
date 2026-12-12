@@ -30,7 +30,7 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    pub(crate) fn error(
+    pub fn error(
         code: impl Into<String>,
         path: impl Into<String>,
         message: impl Into<String>,

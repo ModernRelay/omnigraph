@@ -521,6 +521,30 @@ impl ClusterAdmission {
         owner.store.release_settled(owner.guard.lock_id()).await
     }
 
+    /// Open the applied graph `graph` for writing under this admission. Its
+    /// storage carries this admission's storage scope, so a release after
+    /// settlement covers the handle's writes; the handle is bound to this
+    /// admission's writer generation, and carries the policy the applied
+    /// revision binds to the graph, so a write is judged as a served one is.
+    pub async fn open_graph(&self, graph: &str) -> Result<omnigraph::db::Omnigraph, Diagnostic> {
+        let store = self.store();
+        let state = store
+            .read_state(&mut store.observations())
+            .await?
+            .state
+            .ok_or_else(missing_state)?;
+        self.verify_ledger_stamp(&state)?;
+        let uri = store.applied_graph_root(&state, graph)?;
+        let db = crate::deployment::open_graph_engine(&store, &uri, false).await?;
+        let db = self.bind_validated_graph(db)?;
+        let policy =
+            crate::authorization::AppliedPolicies::load_graph(&store, &state, graph).await?;
+        Ok(match policy {
+            Some(policy) => db.with_policy(policy),
+            None => db,
+        })
+    }
+
     /// Verify a graph's current membership while this root remains excluded.
     /// Alias spellings are accepted only when they resolve inside this root's
     /// canonical graph layout; graph symlinks escaping that layout are refused.

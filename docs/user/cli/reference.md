@@ -61,7 +61,8 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 
 | Command | Purpose | Scope |
 |---|---|---|
-| `init` | Create an empty graph from a `.pg` schema | direct |
+| `init` | Create an empty graph from a `.pg` schema; with `--cookbook`, a working local graph from a cookbook ([cookbooks](cookbooks.md)) | direct; local directory |
+| `cookbook list` | List the cookbooks at the commit of the cookbooks repository this CLI pins; `--json` adds each one's graph and featured questions ([cookbooks](cookbooks.md)) | local, fetches over HTTPS |
 | `catalogue` | Query this binary's engine registries with `-e` or `--query`; optional `--json` | local, no operator config or graph storage |
 | `query` | Run a read query, or a branch read (`branch list`, `diff`, `merge-base`, `merge … dry run`), `show`, or `explain` statement | direct or served |
 | `mutate` | Run an insert/update/delete query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create` (refused with `branch_exists` when a branch holds the name), `branch delete` (also removes a [not-ready branch](../branching/index.md#branch-workflow) and finishes a pending retirement), `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |

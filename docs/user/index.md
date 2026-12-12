@@ -33,6 +33,7 @@ deployment.
 - [CLI reference](cli/reference.md)
 - [Operator profiles, targets and credentials](cli/targets.md)
 - [Open Studio on a server target](cli/studio.md)
+- [Start from a cookbook](cli/cookbooks.md)
 - [Managed data credentials and queries](cli/managed-data.md)
 - [Sign in to a managed profile](cli/login.md)
 - [Managed creation, configuration and deletion](cli/managed-lifecycle.md)
