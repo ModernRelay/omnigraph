@@ -1,1 +1,1 @@
-- `omnigraph init --help` names the inline `s3://` graph address it accepts, and `mutate --help` says a lost `--if-commit` race exits 4 embedded as well as served.
+- `omnigraph init --help` lists inline `s3://` addresses. `mutate --help` clarifies that a verified `--if-commit` mismatch exits 4 in either mode only when the command had no earlier effects.
