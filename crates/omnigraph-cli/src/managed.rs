@@ -1261,7 +1261,13 @@ pub(crate) async fn dispatch(
             }
             let result = cluster_command(cli, &context, command, stderr).await;
             Some(match result {
-                Ok((body, exit)) => Output::from_result(Ok(body), json, exit),
+                Ok((body, exit)) => {
+                    let mut output = Output::from_result(Ok(body), json, exit);
+                    if !json && exit == 1 && matches!(command, ClusterCommand::Plan { .. }) {
+                        output.human = deployment::human_failure(&output.body);
+                    }
+                    output
+                }
                 Err(error) => Output::from_result(Err(error), json, 1),
             })
         }
