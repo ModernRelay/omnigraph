@@ -288,7 +288,12 @@ policy. An admitted identity can discover every registered graph's ID and
 display name. Its access report describes the actions its credential may
 perform on a ready graph, including an empty set. The engine checks every
 write against the installed policy before the first lasting effect, so a
-denied write changes nothing. A direct CLI write to a cluster graph uses
+denied write changes nothing. A rule for branch creation or merge can
+constrain both the source and destination. Both must match the same rule.
+A fork from a commit uses its authoring branch as the source. A load that
+would fork, including a check, needs the same creation grant as an explicit
+fork as well as permission to change the target.
+A direct CLI write to a cluster graph uses
 that cluster's policy. Reads through the engine or the
 direct CLI are not checked `D9`, and a direct or embedded caller states its
 own actor. A served graph with no policy denies authenticated graph data

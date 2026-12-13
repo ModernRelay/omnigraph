@@ -28,7 +28,7 @@ pub enum PolicyAction {
     /// Target-branch scoped: the scope is the branch claimed.
     BranchClaim,
     /// Publish an unpublished graph commit onto its recorded target branch
-    /// (`commit publish "<id>"`). Target-branch scoped like `branch_merge`:
+    /// (`commit publish "<id>"`). Target-branch scoped:
     /// the scope is the branch the commit lands on.
     CommitPublish,
     /// Drop an unpublished graph commit (`commit drop "<id>"`). Target-branch
@@ -83,7 +83,12 @@ impl PolicyAction {
     fn uses_branch_scope(self) -> bool {
         matches!(
             self,
-            Self::Read | Self::Export | Self::Change | Self::Maintain
+            Self::Read
+                | Self::Export
+                | Self::Change
+                | Self::Maintain
+                | Self::BranchCreate
+                | Self::BranchMerge
         )
     }
 
@@ -432,12 +437,8 @@ impl PolicyConfig {
             if rule.allow.actions.is_empty() {
                 bail!("policy rule '{}' must include at least one action", rule.id);
             }
-            if rule.allow.branch_scope.is_some() && rule.allow.target_branch_scope.is_some() {
-                bail!(
-                    "policy rule '{}' may specify branch_scope or target_branch_scope, not both",
-                    rule.id
-                );
-            }
+            // A transfer can constrain both ends in one permit. Every
+            // action must supply every slot the rule constrains.
             if rule.allow.branch_scope.is_some() {
                 for action in &rule.allow.actions {
                     if !action.uses_branch_scope() {
@@ -679,11 +680,9 @@ impl PolicyEngine {
     }
 
     /// Whether `actor_id` holds any graph-scoped action on this graph, for
-    /// some branch. A rule's scope is the one its action uses (validation
-    /// refuses any other), and the request context a decision tests holds
-    /// only whether a branch is named and whether it is protected, never its
-    /// name. So each action is decided exactly by one protected and one
-    /// unprotected branch in its scope, or by no branch when it has none.
+    /// some choice of branches. The decision depends only on presence and
+    /// protection in each slot. Enumerate the two classes independently so
+    /// a transfer allowed only between different classes is counted too.
     pub fn may_act_on_graph(&self, actor_id: &str) -> Result<bool> {
         let classes = |scoped: bool| -> Vec<Option<bool>> {
             match (scoped, self.protected_branches.is_empty()) {
@@ -1409,14 +1408,66 @@ rules:
   - id: bad
     allow:
       actors: { group: team }
-      actions: [branch_merge]
+      actions: [branch_merge, branch_delete]
       branch_scope: protected
 "#,
         )
         .unwrap();
 
         let err = policy.validate().unwrap_err();
-        assert!(err.to_string().contains("unsupported action"));
+        assert!(
+            err.to_string()
+                .contains("unsupported action 'branch_delete'")
+        );
+        // Adding a valid transfer action cannot give the others a second slot.
+        let mut combined = policy;
+        combined.rules[0].allow.actions = vec![PolicyAction::BranchCreate, PolicyAction::Read];
+        combined.rules[0].allow.target_branch_scope = Some(super::PolicyBranchScope::Unprotected);
+        let err = combined.validate().unwrap_err();
+        assert!(err.to_string().contains("unsupported action 'read'"));
+    }
+
+    #[test]
+    fn transfer_scopes_must_match_together_within_one_grant() {
+        let source = r#"version: 1
+protected_branches: [main, release]
+groups:
+  publishers: [pat]
+rules:
+  - id: promote
+    allow:
+      actors: {group: publishers}
+      actions: [branch_create, branch_merge]
+      branch_scope: unprotected
+      target_branch_scope: protected
+  - id: fork
+    allow:
+      actors: {group: publishers}
+      actions: [branch_create, branch_merge]
+      branch_scope: protected
+      target_branch_scope: unprotected
+"#;
+        let engine = PolicyEngine::load_graph_from_source(source, "graph").unwrap();
+        assert!(engine.may_act_on_graph("pat").unwrap());
+        for action in [PolicyAction::BranchCreate, PolicyAction::BranchMerge] {
+            for (from, to, rule) in [
+                (Some("main"), Some("dev"), Some("fork")),
+                (Some("dev"), Some("release"), Some("promote")),
+                (Some("main"), Some("release"), None),
+                (Some("dev"), Some("other"), None),
+                (None, Some("release"), None),
+                (Some("main"), None, None),
+            ] {
+                let request = PolicyRequest {
+                    action,
+                    branch: from.map(String::from),
+                    target_branch: to.map(String::from),
+                };
+                let decision = engine.authorize("pat", &request).unwrap();
+                assert_eq!(decision.allowed, rule.is_some(), "{request:?}");
+                assert_eq!(decision.matched_rule_id.as_deref(), rule, "{request:?}");
+            }
+        }
     }
 
     #[test]
@@ -1834,6 +1885,14 @@ rules:
                 }),
                 "{policy}"
             );
+            // Restricting transfers to the visible class removes the
+            // indirect path without requiring access to any other source.
+            let restricted = policy.replace(
+                "target_branch_scope:",
+                &format!("branch_scope: {scope}, target_branch_scope:"),
+            );
+            let engine = PolicyEngine::load_graph_from_source(&restricted, "knowledge").unwrap();
+            assert_eq!(engine.indirect_read().unwrap(), None, "{restricted}");
         }
     }
 

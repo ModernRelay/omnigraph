@@ -31,8 +31,12 @@ that lands between the check and the load can still make the load refuse. A
 check reports no index state (`indexes_not_current` is absent): it builds
 nothing and reads the indexes of no commit.
 
-A check needs the same permission as the load. It does not confirm an
-`overwrite`, which it cannot make. Writing nothing is a promise about the graph:
+With a policy installed, a check needs `change` on the target branch. If
+`--from` names the base for a missing target, the check also needs
+[`branch_create` from that base to the target](../operations/policy.md#restrict-branch-creation-and-merge)
+before reading the base, even in the direct CLI. An existing target needs
+only `change`. A check does not confirm an `overwrite`, which it cannot make.
+Writing nothing is a promise about the graph:
 a direct CLI check still opens the graph for writing, which can run a crash
 recovery that an earlier interrupted write left pending.
 

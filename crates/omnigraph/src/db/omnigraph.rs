@@ -4305,26 +4305,17 @@ impl Omnigraph {
         self.branch_create_as(name, None).await
     }
 
-    /// Create a branch from the coordinator's currently-open snapshot,
-    /// with an explicit actor for engine-layer policy enforcement
-    /// (MR-722 fan-out). Scope is `TargetBranch(name)` — symmetric with
-    /// `branch_delete_as`: the branch being acted upon is the target.
-    /// Cedar rules using `target_branch_scope: protected` therefore see
-    /// the new-branch name and can deny e.g. creating any branch named
-    /// `main` from a non-privileged actor.
+    /// Create from the bound branch. Use the same source and destination
+    /// for authorization and capture as an explicit branch start.
     pub async fn branch_create_as(&self, name: &str, actor: Option<&str>) -> Result<()> {
-        self.enforce(
-            omnigraph_policy::PolicyAction::BranchCreate,
-            &omnigraph_policy::ResourceScope::TargetBranch(name.to_string()),
-            actor,
-        )?;
+        let source = self.active_branch().await;
+        self.enforce_branch_create_from(source.as_deref().unwrap_or("main"), name, actor)?;
         let target = normalize_branch_name(name)?
             .ok_or_else(|| OmniError::manifest("cannot create branch 'main'".to_string()))?;
         let _export_exclusion = self.reserve_export_destructive_control()?;
         self.ensure_schema_state_valid()
             .await
             .map_err(OmniError::before_effect)?;
-        let source = self.active_branch().await;
         fail(&BRANCH_CONTROL_PRE_GATES).map_err(OmniError::before_effect)?;
         let _schema_permit = self.write_queue().acquire_schema_exclusive().await?;
         let _branch_guards = self

@@ -189,9 +189,10 @@ cluster-scoped too and authorizes `cluster apply --target`; put it in a rule
 of its own. A stored read needs
 `invoke_query` plus `read`; a stored mutation needs `invoke_query` plus
 `change`. A denied and unknown stored-query name both appear as `404` to a
-caller lacking `invoke_query`. A load with `from` also needs `branch_create`
-for the fork, and a merge with `delete_branch` needs `branch_delete` for the
-cleanup step (a denied deletion leaves the merge successful).
+caller lacking `invoke_query`. A load needs `change` on the destination. For
+a missing destination, `from` also requires `branch_create` from the base to
+the new branch, even for `--check`. A merge with `delete_branch` needs
+`branch_delete` for cleanup (a denied deletion leaves the merge successful).
 
 ## Declare and test policy
 
@@ -226,12 +227,17 @@ rules:
       actions: [invoke_query]
 ```
 
-`branch_scope` is valid only with `read`, `export`, `change`, and `maintain`;
-`target_branch_scope` only with `branch_create`, `branch_delete`,
-`branch_merge`, `branch_claim`, `schema_apply`, `commit_publish`, and `commit_drop`. Any other pairing, or both scopes on one
-rule, is refused. Values are `any`, `protected`, or `unprotected`, where
-protected branches are the bundle's top-level `protected_branches: [main, …]`
-list. `invoke_query`, `reclaim`, `graph_list` and `config_manage` take no branch scope.
+Use `branch_scope` for `read`, `export`, `change` and `maintain`. Use
+`target_branch_scope` for `branch_delete`, `branch_claim`, `schema_apply`,
+`commit_publish` and `commit_drop`. Only `branch_create` and `branch_merge`
+accept either scope or both. All other actions take no branch scope.
+
+For creation or merge, set `branch_scope` on the source and
+`target_branch_scope` on the destination in **one rule** to require both.
+Separate rules grant independently. Omitting a scope means `any`. The other
+values are `protected` and `unprotected`, decided by exact membership in
+`protected_branches`, including for `main`. A start at a commit checks the
+branch that wrote it. Neither operation requires or grants source `read`.
 
 ```bash
 omnigraph policy validate --target ./company-data --graph knowledge

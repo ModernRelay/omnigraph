@@ -308,6 +308,104 @@ pub(super) async fn transfers() {
         .await;
     assert_eq!(receipt["branch_created"], false);
     assert!(names(&change.people("act-bruno", "loaded", Allowed).await).contains(&"Loaded"));
+
+    Box::pin(scoped_transfers()).await;
+}
+
+// contract: E6, branch:1, merge:1. A named fork uses the source head's
+// branch. A commit start uses the branch that wrote that same commit.
+async fn scoped_transfers() {
+    const SCOPED: &str = "
+version: 1
+groups: {team: [member]}
+protected_branches: [main, release]
+rules:
+  - id: read
+    allow: {actors: {group: team}, actions: [read], branch_scope: any}
+  - id: change
+    allow: {actors: {group: team}, actions: [change], branch_scope: unprotected}
+  - id: transfer
+    allow:
+      actors: {group: team}
+      actions: [branch_create, branch_merge]
+      branch_scope: unprotected
+      target_branch_scope: unprotected
+";
+    let case = Case::open("scoped", SCOPED).await;
+    case.fixture.branch_create("team").await.unwrap();
+    for (operation, request, expected) in [
+        ("create-default", json!({"name":"scratch"}), Forbidden),
+        (
+            "create-protected",
+            json!({"name":"release","from":"team"}),
+            Forbidden,
+        ),
+        ("create", json!({"name":"scratch","from":"team"}), Original),
+    ] {
+        case.check("member", operation, "/branches", request, expected)
+            .await;
+    }
+
+    // The start commit of both team and scratch was written on main.
+    // Addressing that commit by ID must not disclose a denied source.
+    let before = branch_heads(&case.fixture).await;
+    let id = &case.original;
+    for request in [
+        Case::post(
+            "member",
+            "/branches",
+            json!({"name":"copy","from_commit":id}),
+        ),
+        statement_request(
+            "/mutate",
+            "token-member",
+            &format!(r#"branch create copy from commit "{id}""#),
+        ),
+    ] {
+        let (status, body) = json_response(&case.app, request).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], format!("commit '{id}' not found"));
+    }
+    assert_eq!(branch_heads(&case.fixture).await, before);
+
+    case.check("member", "fork-main", "/load", load(), Forbidden)
+        .await;
+    let mut from_team = load();
+    from_team["from"] = json!("team");
+    let loaded = case
+        .check("member", "fork-team", "/load", from_team, Allowed)
+        .await;
+    assert_eq!(loaded["branch_created"], true);
+    assert_eq!(loaded["base_branch"], "team");
+    let preview = case
+        .check(
+            "member",
+            "preview",
+            "/branches/merge",
+            json!({"source":"main","target":"scratch","dry_run":true}),
+            Allowed,
+        )
+        .await;
+    assert_eq!(preview["dry_run"], true);
+    case.check(
+        "member",
+        "merge-main",
+        "/mutate",
+        json!({"query":"branch merge main into scratch"}),
+        Forbidden,
+    )
+    .await;
+    case.check(
+        "member",
+        "merge-loaded",
+        "/branches/merge",
+        json!({"source":"loaded","target":"scratch"}),
+        Allowed,
+    )
+    .await;
+    let merged = branch_heads(&case.fixture).await;
+    assert_ne!(merged["scratch"], before["scratch"]);
+    assert_eq!(merged["main"], before["main"]);
 }
 
 pub(super) async fn groups() {

@@ -7459,8 +7459,20 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
 
     // A cluster graph through a root target: its applied policy decides for
     // the declared actor.
-    let cluster = converged_loaded_cluster("knowledge", Some(POLICY_YAML));
-    let decide = |actor: Option<&str>, branch: &str| -> Value {
+    let policy = [
+        POLICY_YAML,
+        r#"
+  - id: team-transfers
+    allow:
+      actors: {group: team}
+      actions: [branch_create, branch_merge]
+      branch_scope: protected
+      target_branch_scope: unprotected
+"#,
+    ]
+    .concat();
+    let cluster = converged_loaded_cluster("knowledge", Some(&policy));
+    let access = |actor: Option<&str>, branch: &str, target: Option<&str>| -> Value {
         let mut command = cli();
         command
             .arg("access")
@@ -7470,8 +7482,34 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
         if let Some(actor) = actor {
             command.args(["--as", actor]);
         }
+        if let Some(target) = target {
+            command.args(["--target-branch", target]);
+        }
         parse_stdout_json(&output_success(&mut command))
     };
+    // Contract E6. A rule constraining both ends grants only that pair
+    // of classes and never appears as graph-wide access.
+    for (source, target, allowed) in [
+        ("main", "review", true),
+        ("feature", "review", false),
+        ("main", "main", false),
+        ("review", "main", false),
+    ] {
+        let report = access(Some("act-bruno"), source, Some(target));
+        for action in ["branch_create", "branch_merge"] {
+            let action = action.to_string();
+            assert_eq!(
+                actions(&report, "actions").contains(&action),
+                allowed,
+                "{report}"
+            );
+            assert!(
+                !actions(&report, "graph_wide").contains(&action),
+                "{report}"
+            );
+        }
+    }
+    let decide = |actor: Option<&str>, branch: &str| access(actor, branch, None);
     let feature = decide(Some("act-bruno"), "feature");
     assert_eq!(feature["protocol"], 2, "{feature}");
     assert_eq!(feature["source"], "direct", "{feature}");

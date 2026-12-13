@@ -8,7 +8,7 @@ theorem actions_complete (a : Action) : a ∈ actions.map Prod.fst := by
 
 theorem allows_iff (p : Policy) (who : Actor) (a : Action) (s t : Slot) :
     allows p who a s t ↔ ∃ g ∈ p, who ∈ g.members ∧ a = g.action ∧
-      g.scope.admits (a.axis.select s t) := by
+      g.source.admits s ∧ g.target.admits t := by
   simp [allows, List.any_eq_true, and_assoc]
 
 private theorem valid_grant {r : Rule} {k : Kind} {a : Action}
@@ -18,41 +18,35 @@ private theorem valid_grant {r : Rule} {k : Kind} {a : Action}
   · simp_all
   · exact (List.all_eq_true.mp (Bool.and_eq_true_iff.mp hr).2 a ha |> Bool.and_eq_true_iff.mp).2
 
-private theorem scope_correct {r : Rule} {k : Kind} {a : Action} (s t : Slot)
-    (h : r.validFor k a) :
-    (r.expand a).scope.admits (a.axis.select s t) =
-      ((r.source.getD .any).admits s && (r.target.getD .any).admits t) := by
-  unfold Rule.validFor at h
-  unfold Rule.expand
-  cases hs : r.source <;> cases ht : r.target <;> cases ha : a.axis <;>
-    simp [hs, ht, ha, Axis.select, Scope.admits] at h ⊢
+/-- Every action in a rule specifying both scopes supports both slots. -/
+theorem combined_actions {r : Rule} {k : Kind} {a : Action}
+    (valid : r.valid k) (source : r.source ≠ none) (target : r.target ≠ none)
+    (member : a ∈ r.actions) : a = .branchCreate ∨ a = .branchMerge := by
+  have ok := valid_grant valid member
+  cases a <;> simp [Rule.validFor, source, target,
+    Axis.usesSource, Axis.usesTarget, Action.axis] at ok ⊢
 
-/-- Both directions matter. Every permit has a rule witness and every applicable
-rule survives grouping, expansion and projection onto one branch slot. -/
-theorem compile_correct (rules : List Rule) (k : Kind)
-    (valid : ∀ r ∈ rules, r.valid k) (who : Actor) (a : Action) (s t : Slot) :
+/-- Expansion keeps both predicates in the same permit. A source match
+in one rule and a target match in another cannot authorize a request. -/
+theorem compile_correct (rules : List Rule) (who : Actor) (a : Action) (s t : Slot) :
     allows (compile rules) who a s t ↔ ∃ r ∈ rules, r.grants who a s t := by
   rw [allows_iff]
   constructor
-  · rintro ⟨g, hg, member, eq, admitted⟩
+  · rintro ⟨g, hg, member, eq, source, target⟩
     obtain ⟨r, hr, mapped⟩ := List.mem_flatMap.mp hg
     obtain ⟨b, hb, rfl⟩ := List.mem_map.mp mapped
     change a = b at eq
     subst b
-    rw [scope_correct s t (valid_grant (valid r hr) hb)] at admitted
-    exact ⟨r, hr, member, hb, Bool.and_eq_true_iff.mp admitted⟩
+    exact ⟨r, hr, member, hb, source, target⟩
   · rintro ⟨r, hr, member, ha, hs, ht⟩
-    refine ⟨r.expand a, List.mem_flatMap.mpr ⟨r, hr, List.mem_map.mpr ⟨a, ha, rfl⟩⟩,
-      member, rfl, ?_⟩
-    rw [scope_correct s t (valid_grant (valid r hr) ha)]
-    exact Bool.and_eq_true_iff.mpr ⟨hs, ht⟩
+    exact ⟨r.expand a, List.mem_flatMap.mpr ⟨r, hr, List.mem_map.mpr ⟨a, ha, rfl⟩⟩,
+      member, rfl, hs, ht⟩
 
 /-- A refusal has no declarative witness, even across overlapping groups.
 Together with compile_correct this partitions valid requests exactly. -/
-theorem deny_iff (rules : List Rule) (k : Kind)
-    (valid : ∀ r ∈ rules, r.valid k) (who : Actor) (a : Action) (s t : Slot) :
+theorem deny_iff (rules : List Rule) (who : Actor) (a : Action) (s t : Slot) :
     allows (compile rules) who a s t = false ↔ ∀ r ∈ rules, ¬ r.grants who a s t := by
-  rw [Bool.eq_false_iff, ne_eq, compile_correct rules k valid]
+  rw [Bool.eq_false_iff, ne_eq, compile_correct rules]
   simp
 
 /-- Every returned reason names a granting rule, and no smaller ID grants
@@ -72,18 +66,17 @@ theorem matched_minimum {rules : List NamedRule} {who a s t id}
     exact least name (List.mem_filterMap.mpr ⟨(name, r), hr, by simp [grant]⟩)
 
 /-- The compiled Boolean and the independently computed diagnostic agree. -/
-theorem no_match_iff_denied (rules : List NamedRule) (k : Kind)
-    (valid : ∀ r ∈ rules.map Prod.snd, r.valid k) (who a s t) :
+theorem no_match_iff_denied (rules : List NamedRule) (who a s t) :
     matched rules who a s t = none ↔
       allows (compile (rules.map Prod.snd)) who a s t = false := by
-  rw [deny_iff _ k valid, matched, List.min?_eq_none_iff, List.filterMap_eq_nil_iff]
+  rw [deny_iff, matched, List.min?_eq_none_iff, List.filterMap_eq_nil_iff]
   simp [List.mem_map]
   exact ⟨fun h r id => h id r, fun h id r => h r id⟩
 
 theorem bundle_isolation (rules : List Rule) (k : Kind)
     (valid : ∀ r ∈ rules, r.valid k) {who a s t}
     (h : allows (compile rules) who a s t) : k.accepts a.resource := by
-  obtain ⟨r, hr, _, ha, _⟩ := (compile_correct rules k valid who a s t).mp h
+  obtain ⟨r, hr, _, ha, _⟩ := (compile_correct rules who a s t).mp h
   exact (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp (valid_grant (valid r hr) ha)).1).1
 
 /-- Even an actor known through another group needs a permit for this action. -/
@@ -118,16 +111,16 @@ theorem duplicate_independent {p : Policy} {g : Permit} (present : g ∈ p) (who
 /-- Unscoped permission is sufficient for every named request. -/
 theorem unscoped_covers_named {p : Policy} {who a}
     (h : allows p who a none none) (s t : Slot) : allows p who a s t := by
-  obtain ⟨g, hg, member, eq, ok⟩ := (allows_iff ..).mp h
-  refine (allows_iff ..).mpr ⟨g, hg, member, eq, ?_⟩
-  cases hs : g.scope <;> cases ha : a.axis <;>
-    simp [hs, ha, Axis.select, Scope.admits] at ok ⊢
+  obtain ⟨g, hg, member, eq, hs, ht⟩ := (allows_iff ..).mp h
+  refine (allows_iff ..).mpr ⟨g, hg, member, eq, ?_, ?_⟩
+  · cases scope : g.source <;> simp [scope, Scope.admits] at hs ⊢
+  · cases scope : g.target <;> simp [scope, Scope.admits] at ht ⊢
 
 /-- Covering every named branch through separate grants does not confer
 scope-free access (for example, to a simple branch listing). -/
 theorem split_grants :
-    let p : Policy := [⟨["reader"], .read, .only .protected⟩,
-                       ⟨["reader"], .read, .only .unprotected⟩]
+    let p : Policy := [⟨["reader"], .read, .only .protected, .any⟩,
+                       ⟨["reader"], .read, .only .unprotected, .any⟩]
     (∀ b, allows p "reader" .read (some b) none) ∧
       allows p "reader" .read none none = false := by
   constructor
@@ -138,40 +131,34 @@ theorem split_grants :
 def possible (hasProtected : Bool) (slot : Slot) : Prop :=
   ∀ b, slot = some b → b ∈ classes hasProtected
 
+private theorem fill_possible {hp : Bool} {slot : Slot} (ok : possible hp slot) :
+    slot.getD .unprotected ∈ classes hp := by
+  cases slot with
+  | none => cases hp <;> decide
+  | some b => exact ok b rfl
+
+private theorem fill_grant {scope : Scope} {slot : Slot} (ok : scope.admits slot) :
+    scope.admits (some (slot.getD .unprotected)) := by
+  cases slot with
+  | none => cases scope <;> simp [Scope.admits] at ok ⊢
+  | some _ => exact ok
+
 /-- The finite test is exact even for requests that name neither or both
-branches. It does not ask whether a branch currently exists. -/
+branches. Source and target classes can differ. Branch existence is separate. -/
 theorem mayAct_iff (p : Policy) (who : Actor) (hasProtected : Bool) :
     mayAct p who hasProtected ↔
     ∃ a s t, a.resource = Kind.graph ∧ possible hasProtected s ∧
       possible hasProtected t ∧ allows p who a s t := by
   simp only [mayAct, List.any_eq_true, Bool.and_eq_true, beq_iff_eq]
   constructor
-  · rintro ⟨⟨a, _⟩, _, graph, b, hb, allowed⟩
-    have ok : possible hasProtected (some b) := by simp [possible, hb]
-    exact ⟨a, some b, some b, graph, ok, ok, allowed⟩
+  · rintro ⟨⟨a, _⟩, _, graph, s, hs, t, ht, allowed⟩
+    exact ⟨a, some s, some t, graph, by simp [possible, hs], by simp [possible, ht], allowed⟩
   · rintro ⟨a, s, t, graph, hs, ht, allowed⟩
     obtain ⟨entry, he, eq⟩ := List.mem_map.mp (actions_complete a)
-    let b := (a.axis.select s t).getD .unprotected
-    have hb : b ∈ classes hasProtected := by
-      have fallback : Branch.unprotected ∈ classes hasProtected := by
-        cases hasProtected <;> decide
-      unfold b
-      cases ha : a.axis <;> simp only [Axis.select]
-      · cases s with
-        | none => exact fallback
-        | some c => exact hs c rfl
-      · cases t with
-        | none => exact fallback
-        | some c => exact ht c rfl
-      · exact fallback
     refine ⟨entry, he, ?_⟩
     simp only [eq, graph, true_and]
-    refine ⟨b, hb, ?_⟩
-    obtain ⟨g, hg, member, ga, ok⟩ := (allows_iff ..).mp allowed
-    refine (allows_iff ..).mpr ⟨g, hg, member, ga, ?_⟩
-    unfold b
-    cases ha : a.axis <;> cases hg : g.scope <;>
-      simp [ha, hg, Axis.select, Scope.admits] at ok ⊢
-    all_goals simp [ok]
+    refine ⟨_, fill_possible hs, _, fill_possible ht, ?_⟩
+    obtain ⟨g, hg, member, ga, source, target⟩ := (allows_iff ..).mp allowed
+    exact (allows_iff ..).mpr ⟨g, hg, member, ga, fill_grant source, fill_grant target⟩
 
 end Omnigraph

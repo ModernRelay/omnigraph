@@ -31,7 +31,9 @@ edits.
 
 > **Check, skip and the report.** `load --check` (HTTP `check=true`, MCP `check`) runs every
 > validation and resolution (not staging or publication) and writes nothing, reporting what would
-> load with `status: checked` and `commit: null`. `load --on-error skip [--max-rejected N]`
+> load with `status: checked` and `commit: null`. Under policy it needs `change` on the target
+> and, for a missing target with `--from`, `branch_create` from the base to that target.
+> `load --on-error skip [--max-rejected N]`
 > (`POST /load/ndjson?on_error=skip`) rejects each fault one record carries by line (a bad line, an
 > unknown type or property, a missing required property or key, a value its type or `@range`,
 > `@check` or an enum refuses) and each edge to a rejected node (`endpoint rejected at line N`),
