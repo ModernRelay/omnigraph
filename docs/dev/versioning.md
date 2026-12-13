@@ -485,7 +485,8 @@ crates.io publication is paused as of 2026-08 because access to the account
 owning the historical `omnigraph-*` names is unavailable. Those registry
 packages remain frozen at 0.8.0; `omnigraph-db` is reserved at 0.0.1 as a
 fallback. Current binaries ship through the installer, Homebrew, Docker, and
-GitHub Releases, and the TypeScript SDK ships through npm. Do not document
+GitHub Releases, and the TypeScript and Python SDKs ship through
+npm and PyPI respectively. Do not document
 `cargo install` until this status changes.
 
 ## Changing an axis
