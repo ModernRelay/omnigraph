@@ -1,5 +1,5 @@
 //! Compare two installed or proposed bundles without treating the proposed
-//! bundle as authority. Each request has two independent optional name slots.
+//! bundle as authority. Compare the requests operations can make.
 use std::collections::BTreeSet;
 
 use clap::ValueEnum;
@@ -9,6 +9,13 @@ use super::{PolicyAction, PolicyEngine, PolicyGrant, PolicyResourceKind};
 
 /// The protection of the same name in the applied and proposed policies.
 pub type ProtectionChange = (bool, bool);
+
+impl PolicyAction {
+    /// A live main branch is permanent.
+    pub fn excludes_main_target(self) -> bool {
+        matches!(self, Self::BranchCreate | Self::BranchDelete)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum PermissionChange {
@@ -28,6 +35,20 @@ pub struct PermissionDelta<'a> {
     pub change: PermissionChange,
     pub before: Vec<&'a PolicyGrant>,
     pub after: Vec<&'a PolicyGrant>,
+}
+
+impl PermissionDelta<'_> {
+    /// A fork can become visible, or remain visible after the actor loses
+    /// access to its source or permission to create it.
+    pub fn requires_fork_review(&self) -> bool {
+        match self.action {
+            PolicyAction::Read | PolicyAction::Export => {
+                self.branch.is_some() && self.change != PermissionChange::Retained
+            }
+            PolicyAction::BranchCreate => self.change == PermissionChange::Lost,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -58,7 +79,7 @@ impl<'a> PolicyComparison<'a> {
         let mut actors = BTreeSet::new();
         let mut names = BTreeSet::new();
         for policy in [before, after].into_iter().flatten() {
-            actors.extend(policy.known_actors.iter().map(String::as_str));
+            actors.extend(policy.actor_groups.keys().map(String::as_str));
             names.extend(policy.protected_branches.iter().map(String::as_str));
         }
         Self {
@@ -95,18 +116,27 @@ impl<'a> PolicyComparison<'a> {
     fn changes(&self, graph: bool) -> Result<Vec<PermissionDelta<'a>>> {
         // Partition by how a name is classified on both sides. At most
         // four named classes plus omission, regardless of policy size.
-        let mut slots = vec![None, Some((false, false))];
-        for (_, pair) in self.protected_names() {
+        // The unlisted class always has multiple distinct future names.
+        let ordinary = Some((false, false));
+        let mut slots = vec![None, ordinary];
+        let mut non_main = BTreeSet::from([ordinary]);
+        let mut multiple = BTreeSet::from([ordinary]);
+        for (name, pair) in self.protected_names() {
+            if name != "main" {
+                non_main.insert(Some(pair));
+            }
             if !slots.contains(&Some(pair)) {
                 slots.push(Some(pair));
+            } else {
+                multiple.insert(Some(pair));
             }
         }
-        let choices = |scoped| {
-            if scoped {
-                slots.as_slice()
-            } else {
-                &slots[..1]
-            }
+        // Graph-wide read checks omit the branch. Other scoped operations
+        // supply all used names, including defaults and resolved commits.
+        let choices = |used, optional| match (used, optional) {
+            (false, _) => &slots[..1],
+            (true, true) => slots.as_slice(),
+            (true, false) => &slots[1..],
         };
         let mut deltas = Vec::new();
         for &actor in &self.actors {
@@ -114,26 +144,39 @@ impl<'a> PolicyComparison<'a> {
                 if (action.resource_kind() == PolicyResourceKind::Graph) != graph {
                     continue;
                 }
-                for &branch in choices(action.uses_branch_scope()) {
-                    for &target_branch in choices(action.uses_target_branch_scope()) {
-                        let before = grants(
+                for &branch in choices(action.uses_branch_scope(), action == PolicyAction::Read) {
+                    for &target_branch in choices(action.uses_target_branch_scope(), false) {
+                        // main cannot be created or deleted. A merge needs
+                        // two distinct names, even within a single class.
+                        if action.excludes_main_target() && !non_main.contains(&target_branch) {
+                            continue;
+                        }
+                        if action == PolicyAction::BranchMerge
+                            && branch == target_branch
+                            && !multiple.contains(&branch)
+                        {
+                            continue;
+                        }
+                        let before = decision(
                             self.before,
                             actor,
                             action,
                             branch.map(|b| b.0),
                             target_branch.map(|b| b.0),
                         )?;
-                        let after = grants(
+                        let after = decision(
                             self.after,
                             actor,
                             action,
                             branch.map(|b| b.1),
                             target_branch.map(|b| b.1),
                         )?;
-                        let change = match (before.is_empty(), after.is_empty()) {
-                            (true, false) => PermissionChange::Gained,
-                            (false, true) => PermissionChange::Lost,
-                            (false, false) if before.iter().any(|g| !after.contains(g)) => {
+                        let change = match (before.allowed, after.allowed) {
+                            (false, true) => PermissionChange::Gained,
+                            (true, false) => PermissionChange::Lost,
+                            (true, true)
+                                if before.grants.iter().any(|g| !after.grants.contains(g)) =>
+                            {
                                 PermissionChange::Retained
                             }
                             _ => continue,
@@ -144,8 +187,8 @@ impl<'a> PolicyComparison<'a> {
                             branch,
                             target_branch,
                             change,
-                            before,
-                            after,
+                            before: before.grants,
+                            after: after.grants,
                         });
                     }
                 }
@@ -163,20 +206,20 @@ impl<'a> PolicyComparison<'a> {
         for &actor in &self.actors {
             let sees = |policy, class| -> Result<bool> {
                 Ok(
-                    !grants(policy, actor, PolicyAction::Read, Some(class), None)?.is_empty()
-                        || !grants(policy, actor, PolicyAction::Export, Some(class), None)?
-                            .is_empty(),
+                    decision(policy, actor, PolicyAction::Read, Some(class), None)?.allowed
+                        || decision(policy, actor, PolicyAction::Export, Some(class), None)?
+                            .allowed,
                 )
             };
             let creates = |policy, source, target| -> Result<bool> {
-                Ok(!grants(
+                Ok(decision(
                     policy,
                     actor,
                     PolicyAction::BranchCreate,
                     Some(source),
                     Some(target),
                 )?
-                .is_empty())
+                .allowed)
             };
             if !sees(self.after, new_target)? {
                 continue;
@@ -200,19 +243,17 @@ impl<'a> PolicyComparison<'a> {
     }
 }
 
-fn grants<'a>(
+fn decision<'a>(
     policy: Option<&'a PolicyEngine>,
     actor: &str,
     action: PolicyAction,
     branch: Option<bool>,
     target: Option<bool>,
-) -> Result<Vec<&'a PolicyGrant>> {
-    let mut grants = Vec::new();
-    if let Some(policy) = policy {
-        policy.evaluate_with_grants(actor, action, branch, target, |g| grants.push(g))?;
-        grants.sort_unstable_by_key(|g| &g.rule);
+) -> Result<super::analysis::AuditDecision<'a>> {
+    match policy {
+        Some(policy) => policy.audit_decision(actor, action, branch, target),
+        None => Ok(Default::default()),
     }
-    Ok(grants)
 }
 
 #[cfg(test)]
@@ -264,6 +305,70 @@ rules:
     }
 
     #[test]
+    fn changes_compare_the_names_used_by_operations() {
+        let source = r#"
+version: 1
+protected_branches: []
+groups:
+  team: [actor]
+rules:
+  - id: source
+    allow: {actors: {group: team}, actions: [read, export, change, maintain], branch_scope: unprotected}
+  - id: transfer
+    allow: {actors: {group: team}, actions: [branch_create, branch_merge], branch_scope: unprotected, target_branch_scope: unprotected}
+  - id: target
+    allow: {actors: {group: team}, actions: [schema_apply, branch_delete, branch_claim, commit_publish, commit_drop], target_branch_scope: unprotected}
+"#;
+        let load = |yaml: &str| PolicyEngine::load_graph_from_source(yaml, "graph").unwrap();
+        let before = load(source);
+        let unrestricted = source
+            .replace(", target_branch_scope: unprotected", "")
+            .replace(", branch_scope: unprotected", "");
+        let after = load(&unrestricted);
+        // All names remain unprotected. Only graph-wide read is new.
+        let changes = PolicyComparison::new(Some(&before), Some(&after))
+            .graph_changes()
+            .unwrap();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].action, PolicyAction::Read);
+        assert_eq!(changes[0].branch, None);
+        assert_eq!(changes[0].change, PermissionChange::Gained);
+        assert!(!changes[0].requires_fork_review());
+
+        for (names, can_target, can_merge_within) in [
+            ("main", false, false),
+            ("release", true, false),
+            ("main, release", true, true),
+        ] {
+            let proposed = load(&unrestricted.replace("[]", &format!("[{names}]")));
+            let changes = PolicyComparison::new(None, Some(&proposed))
+                .graph_changes()
+                .unwrap();
+            let protected = Some((false, true));
+            let ordinary = Some((false, false));
+            let includes = |action, branch, target| {
+                changes
+                    .iter()
+                    .any(|d| d.action == action && d.branch == branch && d.target_branch == target)
+            };
+            assert_eq!(
+                includes(PolicyAction::BranchCreate, ordinary, protected),
+                can_target
+            );
+            assert_eq!(
+                includes(PolicyAction::BranchDelete, None, protected),
+                can_target
+            );
+            assert_eq!(
+                includes(PolicyAction::BranchMerge, protected, protected),
+                can_merge_within
+            );
+            assert!(includes(PolicyAction::BranchMerge, ordinary, protected));
+            assert!(includes(PolicyAction::BranchCreate, protected, ordinary));
+        }
+    }
+
+    #[test]
     fn protecting_a_source_keeps_an_existing_unprotected_fork_visible() {
         let source = r#"
 version: 1
@@ -281,6 +386,9 @@ rules:
         let after =
             PolicyEngine::load_graph_from_source(&source.replace("[]", "[main]"), "graph").unwrap();
         let diff = PolicyComparison::new(Some(&before), Some(&after));
+        let permissions = diff.graph_changes().unwrap();
+        assert_eq!(permissions.len(), 1);
+        assert!(permissions[0].requires_fork_review());
         let changes = diff.fork_changes("main", "review").unwrap();
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].change, ForkChange::Retained);

@@ -160,7 +160,10 @@ deployment plan reports changes and leaves that choice to the operator.
 The plan compares the same branch name under the applied and proposed
 policies. A name may stay protected, lose protection, gain protection or
 stay unprotected. An omitted name is a separate case.
-`exhaustive` proves these classes cover every slot. `permission_iff` proves
+`exhaustive` proves these classes cover every slot. `covers` proves the
+comparison includes every resolved request. Graph-wide read may omit the
+branch. Transfers need both names. The comparison excludes creation and
+deletion of `main` and merges of a branch into itself. `permission_iff` proves
 the conditions for gaining or losing a permission when source and target
 change independently. The plan reports a retained permission when an old
 grant disappears but access survives, for example through a second group.
@@ -170,7 +173,9 @@ gain read or export access to the fork while the recorded source name is
 inaccessible under the new policy. An actor can also keep access to the
 fork while losing access to its source or permission to create it. For
 example, protecting the source can leave a reader who never had creation
-rights able to read an existing copy. `stale_fork` excludes a deleted
+rights able to read an existing copy. `fork_triggers_review` proves either
+outcome has a permission change that triggers the live fork check, even
+if source visibility is the only loss. `stale_fork` excludes a deleted
 lifetime even if another branch now uses the name. `visible_snapshot`
 connects either report to the inherited snapshot when the fork still points
 at its start commit. Once its head moves, the report makes no claim about
@@ -331,7 +336,8 @@ directory. It fails at the first unsuccessful stage.
    names the seed, case, loader and policy.
 4. Compare [permission and fork changes](../../../verification/lean/TransitionTable.lean)
    with the Rust comparison for a policy replacement covering all four
-   protection pairs, overlapping groups and both fork outcomes.
+   protection pairs, overlapping groups, graph-wide read, the decision to
+   review existing forks and both fork outcomes.
 5. Compare [expected operations](../../../verification/lean/OperationTable.lean)
    with [in-process HTTP observations](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs)
    and [requests across live deployments](../../../crates/omnigraph-server/tests/boot_settings.rs).

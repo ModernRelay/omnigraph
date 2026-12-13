@@ -301,7 +301,8 @@ operations, unless the operator lets static tokens read it. An operator can
 also start a server with no authentication. Both choices are logged at startup. A policy
 change binds the requests admitted after it; a request already admitted
 finishes under the policy it was admitted with. A plan compares applied
-and proposed permissions. It reports live fork observations under current
+and proposed permissions using the branch names each operation requires.
+It reports live fork observations under current
 access and flags incomplete observations. A branch name alone cannot
 identify a fork across deletion and recreation. Delegated deployments
 require current authority for every effect. Only full cluster management

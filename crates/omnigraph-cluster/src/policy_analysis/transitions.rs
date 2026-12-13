@@ -179,9 +179,20 @@ impl PolicyReview {
                 }
             }
         }
-        let label = |slot| match slot {
+        let label = |slot, exclude_main| match slot {
             None => "omitted".to_owned(),
+            Some((false, false)) if exclude_main => {
+                "all other names except main (unprotected in both policies)".to_owned()
+            }
             Some((false, false)) => "all other names (unprotected in both policies)".to_owned(),
+            Some(pair) if exclude_main => format!(
+                "{:?}",
+                classes[&pair]
+                    .iter()
+                    .copied()
+                    .filter(|&name| name != "main")
+                    .collect::<Vec<_>>()
+            ),
             Some(pair) => format!("{:?}", classes[&pair]),
         };
         let mut needs_forks = false;
@@ -206,13 +217,7 @@ impl PolicyReview {
                     ),
                 ),
             };
-            needs_forks |= matches!(
-                (delta.action, delta.change),
-                (
-                    PolicyAction::Read | PolicyAction::Export,
-                    PermissionChange::Gained
-                ) | (PolicyAction::BranchCreate, PermissionChange::Lost)
-            );
+            needs_forks |= delta.requires_fork_review();
             self.diagnostics.push(Diagnostic::warning(
                 code,
                 path,
@@ -220,8 +225,8 @@ impl PolicyReview {
                     "{:?} {verb} {} (branch {}, target {}). {reasons}",
                     delta.actor,
                     delta.action,
-                    label(delta.branch),
-                    label(delta.target_branch),
+                    label(delta.branch, false),
+                    label(delta.target_branch, delta.action.excludes_main_target()),
                 ),
             ));
         }
