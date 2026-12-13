@@ -304,7 +304,13 @@ finishes under the policy it was admitted with. A plan compares applied
 and proposed permissions using the branch names each operation requires.
 It reports live fork observations under current
 access and flags incomplete observations. A branch name alone cannot
-identify a fork across deletion and recreation. The CLI,
+identify a fork across deletion and recreation. Delegated deployments
+require current authority for every effect. Only full cluster management
+can change the cluster policy. Graph permissions remain independent.
+Deployers can poll an exact ID before acceptance. Only a current cluster
+manager or the authenticated initiator may read a retained deployment
+receipt. Revocation preserves that initiator's access to the receipt alone.
+The CLI,
 HTTP and MCP share one list of operations, one set of error codes and one
 failure shape; the embedded engine returns its own error type.
 *Why:* agents of different authority share one graph.

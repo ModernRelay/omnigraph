@@ -28,6 +28,13 @@ def main : IO Unit := do
   IO.println s!"cluster mixed actions {decisions .cluster mixed}"
   let separate := [("list", rule [.graphList]), ("manage", rule [.configManage])]
   IO.println s!"cluster separate rules {decisions .cluster separate}"
+  -- Keep the empty subset valid with an unrelated inventory grant.
+  let controls := [Action.configManage, .deploy, .policyManage, .infrastructureManage]
+  for mask in [:2 ^ controls.length] do
+    let grants := controls.zipIdx.filterMap fun (a, i) =>
+      if mask.testBit i then some (s!"grant{i}", rule [a]) else none
+    let bundle := ("list", rule [.graphList]) :: grants
+    IO.println s!"cluster authority {mask} {decisions .cluster bundle}"
   let restricted := { rule [.read] with source := some (.only .protected) }
   IO.println s!"graph protected empty {decisions .graph [("read", restricted)] []}"
   -- Two rules match a protected read. The first one is lexically last.

@@ -2515,7 +2515,12 @@ fn access_slot(action: omnigraph_policy::PolicyAction) -> Option<AccessSlot> {
         P::BranchCreate | P::BranchMerge => Some(AccessSlot::Transition),
         P::InvokeQuery => Some(AccessSlot::GraphWide),
         // Server- or operator-scoped: no graph's access report names them.
-        P::Admin | P::GraphList | P::ConfigManage => None,
+        P::Admin
+        | P::GraphList
+        | P::ConfigManage
+        | P::Deploy
+        | P::PolicyManage
+        | P::InfrastructureManage => None,
         // Cleanup runs only through the direct CLI and embedded callers; no
         // served operation performs it, so the report does not name it.
         P::Reclaim => None,

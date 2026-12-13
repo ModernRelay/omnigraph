@@ -53,7 +53,8 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `GET /healthz`, `/openapi.json` | Process metadata |
 | `GET /readyz` | Replica readiness, applied revision and served/ready/loading/blocked counts |
 | `GET /graphs` | List graphs with their availability (`graph_list`) |
-| `POST /cluster/plan`, `POST /cluster/deployments`, `GET /cluster/deployments[/{id}]` | Plan, submit and inspect a `cluster apply --target` deployment (`config_manage`) |
+| `POST /cluster/plan`, `POST /cluster/deployments`, `GET /cluster/deployments` | Plan, submit and inspect current deployment status (`config_manage` or delegated `deploy`) |
+| `GET /cluster/deployments/{id}` | Poll with current deployment permission. Only the owner or authenticated initiator can read the retained receipt |
 | `/graphs/{graph_id}/query`, `/mutate` | Inline GQ reads and writes |
 | `/graphs/{graph_id}/mutate/if-graph-commit` | Conditional inline mutation (header `Omnigraph-If-Graph-Commit`) |
 | `/graphs/{graph_id}/queries` | List/invoke stored queries; `/queries/{query_name}/if-graph-commit` for conditional writes |
@@ -184,9 +185,16 @@ Graph-scoped actions are:
 | `invoke_query` | Entry to a stored query |
 | `admin` | Reserved; no current public operation |
 
-`graph_list` is cluster-scoped and controls `GET /graphs`. `config_manage` is
-cluster-scoped too and authorizes `cluster apply --target`; put it in a rule
-of its own. A stored read needs
+`graph_list` controls `GET /graphs`. Keep it in a separate rule.
+`config_manage` gives full cluster management. To delegate deployments,
+grant `deploy`, adding `policy_manage` for graph policies and
+`infrastructure_manage` for graph lifecycles, embedding providers and
+external Blob access. The latter requires trust with the host's credentials.
+Only `config_manage` may change cluster policy. Review `policy_admin_escalation`
+for actors who can give themselves graph or cluster permissions, and
+`policy_infrastructure_trust` for actors trusted with provider credentials.
+Validation lists all such actors. Plans warn on new authority.
+A stored read needs
 `invoke_query` plus `read`; a stored mutation needs `invoke_query` plus
 `change`. A denied and unknown stored-query name both appear as `404` to a
 caller lacking `invoke_query`. A load needs `change` on the destination. For
@@ -256,7 +264,7 @@ requests before activating the new permissions. Current applied permissions
 authorize the deployment, so a newly granted administrator cannot authorize
 that grant.
 Each action is answered by the bundle the server asks for it: a graph action
-by the bundle bound to `--graph <id>`, `graph_list` and `config_manage` by the
+by the bundle bound to `--graph <id>`, `graph_list` and management actions by the
 bundle bound to `cluster`. `validate` checks both, each as its own kind, and
 `test` runs each case against its action's bundle. There is no fallback
 between the two: an action whose scope has no applied bundle is refused.

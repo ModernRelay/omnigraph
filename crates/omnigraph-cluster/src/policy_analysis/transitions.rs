@@ -102,6 +102,14 @@ impl PolicyReview {
                         review.diagnostics.push(failed(scope));
                         continue;
                     };
+                    if let Some(after) = &candidate {
+                        super::administrative(
+                            scope,
+                            applied.cluster(),
+                            after,
+                            &mut review.diagnostics,
+                        );
+                    }
                     let diff = PolicyComparison::new(applied.cluster(), candidate.as_ref());
                     review.permissions(scope, &diff);
                 }

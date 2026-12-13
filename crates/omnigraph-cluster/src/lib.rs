@@ -444,7 +444,7 @@ async fn plan_config_dir_impl(
     if !has_errors(&diagnostics) {
         if let (Some(identity), Ok(captured)) = (identity, &bundle) {
             match authorization::authorize_candidate(
-                &backend, &desired, captured, &snapshot, &changes, identity, false,
+                &backend, &desired, captured, &snapshot, &changes, identity,
             )
             .await
             {

@@ -2875,6 +2875,38 @@ fn policy_validate_accepts_cluster_bundle() {
     );
     assert!(stdout_string(&output).contains("policy valid: bundle 'catalogue'"));
     assert!(only_target_report(&output), "{output:?}");
+
+    let management = tempdir().unwrap();
+    fs::write(
+        management.path().join("policy.yaml"),
+        r#"
+version: 1
+groups:
+  submitters: [alice, bob]
+  editors: [alice, chris]
+rules:
+  - id: ship
+    allow: {actors: {group: submitters}, actions: [deploy]}
+  - id: edit
+    allow: {actors: {group: editors}, actions: [policy_manage]}
+"#,
+    )
+    .unwrap();
+    fs::write(management.path().join("cluster.yaml"),
+        "version: 1\npolicies:\n  management:\n    file: ./policy.yaml\n    applies_to: [cluster]\n").unwrap();
+    apply_cluster_fixture(management.path());
+    let output = output_success(
+        cli()
+            .args(["policy", "validate", "--target"])
+            .arg(management.path()),
+    );
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains(r#""alice" can edit graph policies"#),
+        "{warning}"
+    );
+    assert!(warning.contains("submitters") && warning.contains("editors"));
+    assert!(!warning.contains("bob") && !warning.contains("chris"));
 }
 
 #[test]

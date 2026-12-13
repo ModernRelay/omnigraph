@@ -214,3 +214,123 @@ impl PolicyEngine {
         Ok(findings)
     }
 }
+
+/// The widest policy an actor can edit to grant itself new permissions.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum EscalationScope {
+    Cluster,
+    Graph,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct EscalationFinding<'a> {
+    pub actor: &'a str,
+    pub scope: EscalationScope,
+    pub grants: Vec<&'a PolicyGrant>,
+}
+
+impl fmt::Display for EscalationFinding<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scope = match self.scope {
+            EscalationScope::Cluster => "cluster and graph",
+            EscalationScope::Graph => "graph",
+        };
+        write!(
+            f,
+            "{:?} can edit {scope} policies to grant themselves additional permissions.",
+            self.actor
+        )?;
+        display_grants(f, &self.grants)
+    }
+}
+
+/// Effective control over server-side provider credentials and Blob access.
+/// This trust boundary is independent of policy editing.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct InfrastructureTrustFinding<'a> {
+    pub actor: &'a str,
+    pub grants: Vec<&'a PolicyGrant>,
+}
+
+impl fmt::Display for InfrastructureTrustFinding<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} can configure providers and external Blob access. Trust this actor with the server's environment and credentials.",
+            self.actor
+        )?;
+        display_grants(f, &self.grants)
+    }
+}
+
+fn display_grants(f: &mut fmt::Formatter<'_>, grants: &[&PolicyGrant]) -> fmt::Result {
+    for grant in grants {
+        write!(
+            f,
+            " Rule {:?} grants {} to group {:?}.",
+            grant.rule, grant.action, grant.group
+        )?;
+    }
+    Ok(())
+}
+
+impl PolicyEngine {
+    fn cluster_grants(
+        &self,
+        actor: &str,
+        actions: &[PolicyAction],
+    ) -> Result<Option<Vec<&PolicyGrant>>> {
+        let mut grants = Vec::new();
+        for &action in actions {
+            let decision = self.audit_decision(actor, action, None, None)?;
+            if !decision.allowed {
+                return Ok(None);
+            }
+            grants.extend(decision.grants);
+        }
+        grants.sort_unstable_by_key(|grant| (&grant.rule, grant.action.as_str()));
+        Ok(Some(grants))
+    }
+
+    /// Report actors with authority to deploy their own policy edits. Count
+    /// grants across all groups. Infrastructure trust is a separate boundary.
+    pub fn escalations(&self) -> Result<Vec<EscalationFinding<'_>>> {
+        let mut findings = Vec::new();
+        for actor in self.actor_groups.keys() {
+            let (scope, grants) =
+                if let Some(grants) = self.cluster_grants(actor, &[PolicyAction::ConfigManage])? {
+                    (EscalationScope::Cluster, grants)
+                } else if let Some(grants) =
+                    self.cluster_grants(actor, &[PolicyAction::Deploy, PolicyAction::PolicyManage])?
+                {
+                    (EscalationScope::Graph, grants)
+                } else {
+                    continue;
+                };
+            findings.push(EscalationFinding {
+                actor,
+                scope,
+                grants,
+            });
+        }
+        Ok(findings)
+    }
+
+    /// Include owners as well as delegates with both required grants.
+    pub fn infrastructure_trust(&self) -> Result<Vec<InfrastructureTrustFinding<'_>>> {
+        let mut findings = Vec::new();
+        for actor in self.actor_groups.keys() {
+            let grants = match self.cluster_grants(actor, &[PolicyAction::ConfigManage])? {
+                Some(grants) => Some(grants),
+                None => self.cluster_grants(
+                    actor,
+                    &[PolicyAction::Deploy, PolicyAction::InfrastructureManage],
+                )?,
+            };
+            if let Some(grants) = grants {
+                findings.push(InfrastructureTrustFinding { actor, grants });
+            }
+        }
+        Ok(findings)
+    }
+}

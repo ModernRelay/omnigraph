@@ -46,12 +46,13 @@ server submission requires an absolute assertion or no `storage:`. Omitting
 directory (`.`). `cluster validate` reads source only and needs no target. The [configuration reference](config.md)
 covers storage roots, embedding providers, external Blob policy and limits.
 
-For server-owned deployment, the applied policy must grant the operator
-`config_manage` at cluster scope. Schema changes and graph deletions additionally
+For server-owned deployment, grant `config_manage` or
+[delegate specific changes](../operations/deployment-permissions.md).
+Schema changes and graph deletions additionally
 require `read` and `schema_apply` on the affected graphs. Direct deletion also
 enforces an installed graph policy and requires an authorized `--as` actor.
-Deployment status requires `config_manage`, not unrelated data access. New graphs
-need suitable declared policies too.
+Aggregate deployment status requires `deploy` or `config_manage`. New
+graphs need suitable declared policies too.
 The server derives the actor from its bearer token; there `--as` only asserts it.
 
 ## Bootstrap a cluster

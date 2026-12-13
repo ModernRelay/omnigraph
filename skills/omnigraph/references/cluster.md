@@ -103,9 +103,12 @@ inline URLs and Unix socket targets are unsupported.
 The server derives the actor from authentication;
 `--as` on a server `plan` or `apply` only asserts it, and another actor is
 refused with `actor_mismatch` and exit 4 before anything is submitted. The
-applied policy must grant `config_manage`, plus graph
+applied policy must grant `config_manage` or `deploy` with the appropriate
+extra grants for graph policies and infrastructure, plus graph
 permissions required by schema changes or deletion. Proposed permissions cannot
-authorize their own installation.
+authorize their own installation. Edits to `metadata.name` or local source
+paths alone need only `deploy` if contents, resource names and bindings stay
+the same.
 
 Live apply keeps the process and writer owner, drains affected requests, applies
 schemas and installs matching queries/policies/runtime bindings. Other graphs
@@ -118,7 +121,9 @@ source objects are not deleted; provider version retention may keep older bytes.
 Apply reports its original deployment ID before submission. It normally waits
 for convergence and activation; `--no-wait` returns after acceptance. A timeout
 (default 300 seconds, maximum 3600) stops local waiting, not execution. Observe
-the same ID instead of creating a new attempt. `active` describes this runtime;
+the same ID instead of creating a new attempt. A poll during preparation
+can return `not_recorded` with `in_progress: true`. Keep polling that ID.
+`active` describes this runtime;
 a durable completion receipt alone does not prove activation. Wait for
 `in_progress: false` before another deployment. An initiating actor can observe
 its retained receipt after losing management permission; aggregate status and

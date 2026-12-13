@@ -110,6 +110,23 @@ pub(crate) async fn run_policy(
             if let Some(bundle) = bundles.cluster {
                 let engine = PolicyEngine::load_cluster_from_source(&bundle.source)?;
                 write_policy_valid(bundle, &engine, stdout)?;
+                match engine
+                    .escalations()
+                    .and_then(|edits| engine.infrastructure_trust().map(|trust| (edits, trust)))
+                {
+                    Ok((edits, trust)) => {
+                        for finding in edits {
+                            writeln!(stderr, "info: {finding}")?;
+                        }
+                        for finding in trust {
+                            writeln!(stderr, "info: {finding}")?;
+                        }
+                    }
+                    Err(error) => writeln!(
+                        stderr,
+                        "warning: could not check administrative grants ({error})"
+                    )?,
+                }
             }
         }
         PolicyCommand::Test { tests } => {
@@ -229,7 +246,7 @@ pub(crate) fn not_servable(
 }
 
 /// The scope whose bundle answers an action: the graph's bundle for a graph
-/// action, the `cluster` bundle for `graph_list` and `config_manage`.
+/// action, the `cluster` bundle for `graph_list` and cluster actions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PolicyScope {
     Graph,
@@ -323,7 +340,7 @@ impl<'p> PolicyBundles<'p> {
                 Some(bundle) => Ok(PolicyEngine::load_cluster_from_source(&bundle.source)?),
                 None => bail!(
                     "cluster `{cluster_uri}` has no policy bundle bound to the cluster scope; \
-                     `graph_list` and `config_manage` are answered only by that bundle"
+                     `graph_list` and cluster management actions are answered only by that bundle"
                 ),
             },
         }

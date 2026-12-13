@@ -15,9 +15,9 @@ private def pick {α : Type} (xs : List α) : IO α := do
 
 private def generateRule (k : Kind) (i : Nat) : IO NamedRule := do
   let (_, members) ← pick groups
-  -- A cluster bundle can use both management actions in separate rules.
+  -- Cluster and server actions belong in separate rules.
   let a ← match k, i with
-    | .cluster, 0 => pure Action.configManage
+    | .cluster, 0 => pick ((actions.map Prod.fst).filter fun a => a.resource == .cluster)
     | .cluster, 1 => pure Action.graphList
     | _, _ => pick ((actions.map Prod.fst).filter fun a => k.accepts a.resource)
   let pickScope := fun (used : Bool) =>
