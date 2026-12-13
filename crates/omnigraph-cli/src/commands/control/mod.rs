@@ -92,16 +92,18 @@ pub(crate) async fn run_policy(
                     for warning in engine.implicit_transfer_scopes() {
                         writeln!(stderr, "warning: {warning}")?;
                     }
-                    match engine.indirect_reads() {
-                        Ok(findings) => {
-                            for finding in findings {
-                                writeln!(stderr, "warning: {finding}")?;
+                    for batch in engine.indirect_reads_by_actor() {
+                        match batch {
+                            Ok(findings) => {
+                                for finding in findings {
+                                    writeln!(stderr, "warning: {finding}")?;
+                                }
                             }
+                            Err(error) => writeln!(
+                                stderr,
+                                "warning: could not check for indirect reads ({error})"
+                            )?,
                         }
-                        Err(error) => writeln!(
-                            stderr,
-                            "warning: could not check for indirect reads ({error})"
-                        )?,
                     }
                 }
             }

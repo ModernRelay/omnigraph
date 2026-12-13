@@ -261,12 +261,15 @@ bundle bound to `cluster`. `validate` checks both, each as its own kind, and
 `test` runs each case against its action's bundle. There is no fallback
 between the two: an action whose scope has no applied bundle is refused.
 
-Review each `policy_indirect_read` warning in `cluster validate` or
+Check `policy_implicit_transfer_scope` warnings for unintentionally open
+transfer sources or destinations. Review each `policy_indirect_read` warning in `cluster validate` or
 `cluster plan` before deployment. `policy validate` reports the applied
 bundle's warnings on stderr. Check all named rules and groups together. The actor can use
 `branch_create` or `branch_merge` and can query or export the destination
 but can do neither on the source. The check reports all such transfers,
-including future branches, without changing permissions.
+including future branches, without changing permissions. If the warnings
+exceed 16 MiB, cluster commands flag the incomplete report with
+`policy_analysis_failed`. Review the rules before deployment.
 Each warning covers one policy. Review existing forks when changing
 grants or protected names. Removing `branch_create` leaves inherited data
 available to anyone with current `read` or `export` on the fork.

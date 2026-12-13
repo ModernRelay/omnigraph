@@ -1,0 +1,1 @@
+- Policy explanations and indirect read checks now retain rule IDs containing quotes, backslashes or tabs. An escaped ID could previously hide an indirect read.

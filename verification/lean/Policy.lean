@@ -11,6 +11,21 @@ theorem allows_iff (p : Policy) (who : Actor) (a : Action) (s t : Slot) :
       g.source.admits s ∧ g.target.admits t := by
   simp [allows, List.any_eq_true, and_assoc]
 
+/-- A permit-only policy is the union of its group and action partitions.
+Any member can represent a group when evaluating just its permits. -/
+theorem audit_partition (parts : List Policy) (who : Actor) (a : Action) (s t : Slot) :
+    allows parts.flatten who a s t = parts.any (fun p => allows p who a s t) := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [allows_iff, List.any_eq_true, List.mem_flatten]
+  grind
+
+theorem audit_representative (p : Policy) (who member : Actor) (a : Action) (s t : Slot)
+    (same : ∀ g ∈ p, who ∈ g.members ↔ member ∈ g.members) :
+    allows p who a s t = allows p member a s t := by
+  apply Bool.eq_iff_iff.mpr
+  rw [allows_iff, allows_iff]
+  grind
+
 private theorem valid_grant {r : Rule} {k : Kind} {a : Action}
     (hr : r.valid k) (ha : a ∈ r.actions) : r.validFor k a := by
   unfold Rule.valid at hr
