@@ -2645,8 +2645,8 @@ async fn live_deployment_installs_updates_preserves_and_removes_catalogue_policy
     live_deployment_fixture("catalogue").await;
 }
 
-// contract: E6, branch:1, branch:4. Compare new admissions after each acknowledged
-// cutover with the Lean trace. Keep the same router, graph and bearer token.
+// contract: E6, branch:1, branch:4, read:5. Compare new admissions after each
+// acknowledged cutover with Lean. Keep the same router, graph and bearer token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lean_policy_changes_over_time() {
     live_deployment_fixture("temporal").await;
@@ -2955,6 +2955,56 @@ rules:
         assert_eq!(branch_heads(db).await, heads);
         observe("reused", "operator", Create, "scratch", Some(&advanced)).await;
         observe("reused", "member", Query, "scratch", Some(&advanced)).await;
+
+        // The reused fork inherits both main commits. A saved cursor pins
+        // progress, never permission to read the next commit.
+        let heads = branch_heads(db).await;
+        let poll = async |position: &str| {
+            let path = format!("/graphs/knowledge/changes?branch=scratch&limit=1&{position}");
+            json_response(app, get_request(&path, "member-token")).await
+        };
+        let read = async |stage: &str, position: &str, expected: &str| {
+            let (code, body) = poll(position).await;
+            assert_eq!(code, StatusCode::OK, "{stage}: {body}");
+            let page: omnigraph_server::api::ChangeFeedOutput =
+                serde_json::from_value(body).unwrap();
+            assert!(page.next_page_token.is_none());
+            assert_eq!(page.blocks.len(), 1);
+            let block = &page.blocks[0];
+            assert_eq!(block.cause.authored_branch, "main");
+            assert_eq!(block.cause.graph_commit_id, expected);
+            assert_eq!(block.changes.len(), 1);
+            let snapshot = if block.cause.graph_commit_id == initial {
+                assert_eq!(block.changes[0].id, "Alice");
+                assert_eq!(page.caught_up, Some(false));
+                "initial"
+            } else {
+                assert_eq!(block.changes[0].id, "Bob");
+                assert_eq!(page.caught_up, Some(true));
+                "advanced"
+            };
+            println!("OMNIGRAPH_TRACE {stage} member feed-scratch allow {snapshot}");
+            page.cursor.unwrap()
+        };
+        deploy(&["readers"], &[], None).await;
+        let cursor = read("feed-open", "start=beginning", &initial).await;
+        let resume = format!("cursor={cursor}");
+        deploy(&["readers"], &["main"], None).await;
+        // The requested branch remains readable while main is protected.
+        let (code, now) = poll("start=now").await;
+        assert_eq!(code, StatusCode::OK, "{now}");
+        assert_eq!(now["caught_up"], true);
+        assert_eq!(now["blocks"], json!([]));
+        let (code, body) = poll(&resume).await;
+        for field in ["blocks", "cursor", "next_page_token", "caught_up"] {
+            assert!(body.get(field).is_none(), "{body}");
+        }
+        assert_forbidden(code, body, "feed after source revocation");
+        println!("OMNIGRAPH_TRACE feed-revoked member feed-scratch deny -");
+        deploy(&["readers"], &[], None).await;
+        let next = read("feed-restored", &resume, &advanced).await;
+        assert_eq!(now["cursor"], next);
+        assert_eq!(branch_heads(db).await, heads);
     }
 
     let temp = tempfile::tempdir().unwrap();

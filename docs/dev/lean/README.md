@@ -4,11 +4,11 @@
 reveal a snapshot the caller cannot read directly.** The distinction matters for
 agents that work on short-lived branches of a shared graph.
 
-`Contract: keeps E6, branch:1, branch:4`. The [contract](../contract.md) leaves D9 open.
+`Contract: keeps E6, branch:1, branch:4, read:5`. The [contract](../contract.md) leaves D9 open.
 The [verification project](../../../verification/lean/) checks the policy
 model and compares it with the Rust engine and the HTTP server. The
 [validation warning](../../user/operations/policy.md#validate-and-test) is
-advisory. Permissions, policy file format and deployment behavior are unchanged.
+advisory. It does not change permissions, policy file format or deployment behavior.
 
 ## The smallest example
 
@@ -92,7 +92,7 @@ policy (E6). Revocation cannot recall data a caller has already received.
 
 Here is one sequence from the [live deployment test](../../../crates/omnigraph-server/tests/boot_settings.rs).
 Only `main` starts protected. The member initially has `branch_create` and
-`read` on unprotected branches. The member cannot query `main` at any step.
+`read` on unprotected branches. The member cannot query `main` during these steps.
 
 | Change | What a new request by the member can see |
 |---|---|
@@ -132,6 +132,31 @@ start. The second condition would also restrict intentional grants. The
 current validator checks one applied policy and leaves that choice to the
 operator.
 
+## Change feed replay
+
+The fork's snapshot contains the values at the fork point. Its history can
+also contain values that were overwritten or deleted before that point.
+Each new poll requires `read` on the requested branch and on the branch that
+wrote each delivered commit. A cursor records progress and carries no grant.
+The [live deployment test](../../../crates/omnigraph-server/tests/boot_settings.rs)
+first lets the member read both branches, then protects `main`. The member
+can still poll `scratch` from now. Resuming its saved cursor to replay the
+next commit from `main` returns `403`. Restoring access lets that same cursor
+deliver the missing commit.
+
+[Feed.lean](../../../verification/lean/Feed.lean) takes a validated position
+and the remaining first-parent history at a fixed cut. `authorized_prefix`
+proves that every page preserves order and requires both permissions.
+`poll_allowed_iff` shows that those two reads on the requested branch
+and the first pending commit suffice to make progress at any positive limit.
+`stop_before_denial` proves that a later denial preserves the cursor after
+any completed prefix. `revoked_mid_commit` covers a token inside a commit.
+The model counts matching rows and assumes a positive page limit. The
+[HTTP tests](../../../crates/omnigraph-server/tests/integration/auth_policy.rs)
+also check that denial takes precedence over a schema error and that a
+different bearer cannot reuse the original reader's permission. Token
+decoding, byte limits, retention and snapshot I/O are outside this proof.
+
 ## Proofs and implementation boundaries
 
 [Model.lean](../../../verification/lean/Model.lean) defines the permit fragment,
@@ -150,6 +175,7 @@ behind those definitions on concrete cases.
 | [Operations.lean](../../../verification/lean/Operations.lean) | `no_new_snapshot` connects the first promise to the creator's actual observation in the fork model. Stored invocation needs both grants. Merge preview and publication have different permissions. | [Server handlers](../../../crates/omnigraph-server/src/handlers.rs) and [branch semantics](../contract.md#branch) |
 | [Operations.lean](../../../verification/lean/Operations.lean) | A caller without `config_manage` cannot install a grant by repeatedly proposing edits. An existing manager can change a subsequent read decision. | [authorize_candidate](../../../crates/omnigraph-cluster/src/authorization.rs) and [applied policy](../../user/operations/policy.md) |
 | [Temporal.lean](../../../verification/lean/Temporal.lean) | Retained snapshots, revocation, reclassification, name reuse and caller visibility along chains of forks. | [Live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) and [branch semantics](../contract.md#branch) |
+| [Feed.lean](../../../verification/lean/Feed.lean) | Authorization and progress during historical replay and continuation. | [Feed walk](../../../crates/omnigraph/src/changes/feed.rs) and [server admission](../../../crates/omnigraph-server/src/handlers.rs) |
 
 The input is a successfully parsed bundle with canonical names, unique rule
 IDs and resolved group members. The model checks the action, scope and
@@ -223,6 +249,8 @@ directory. It fails at the first unsuccessful stage.
 4. Compare [expected operations](../../../verification/lean/OperationTable.lean)
    with [in-process HTTP observations](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs)
    and [requests across live deployments](../../../crates/omnigraph-server/tests/boot_settings.rs).
+   Compare [feed replay](../../../crates/omnigraph-server/tests/integration/auth_policy.rs)
+   by ordered author names, row counts and continuation types.
    The server test checks statuses, rows and unchanged heads on denial. It
    labels snapshots by commit equality so a fresh run can use different IDs.
    The proposed #1586 guard is checked in Lean only.
