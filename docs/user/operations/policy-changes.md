@@ -3,7 +3,7 @@
 Run a plan before changing a policy, its bindings or its protected branches.
 
 ```bash
-omnigraph cluster plan --target production --config ./company-brain --json
+omnigraph cluster plan --target production --config ./company-brain --json > first.json
 ```
 
 A plan compares the proposed grants with those currently applied to the
@@ -17,7 +17,10 @@ ownership, authentication settings and external credentials.
 Look in the plan diagnostics for the actor, action, source and destination.
 Each permission warning groups names with the same protection before and
 after the change. An omitted branch means the request has no branch in that
-slot. It is distinct from a named unprotected branch.
+slot. For example, a graph-wide `read` check omits the branch. Creating
+and merging branches always check both names, including a source resolved
+from a commit. The comparison excludes creation and deletion of `main`
+and merging a branch into itself.
 
 | Warning | What to check |
 | --- | --- |
@@ -41,10 +44,24 @@ She gains no access to commit 2 through that fork.
   This can happen even when both policies pass a
   [single-policy check](policy.md).
 - `policy_fork_access_retained` means the actor keeps access to the fork
-  while losing permission to create it or to see its source.
+  while losing permission to create it or to see its source. Protecting
+  `main` can leave someone who never had creation rights able to export
+  `scratch`.
 
-Compare the graph and branch lifetime IDs and the starting commit. Deleting
-and recreating `scratch` gives it a new lifetime even at the same commit.
+To recheck a fork before applying the change, repeat the plan with the
+same proposed configuration. Use `jq` to show the fork warnings by file.
+
+```bash
+omnigraph cluster plan --target production --config ./company-brain --json > second.json
+jq -r '.diagnostics[] |
+  select(.code == "policy_inherited_access" or .code == "policy_fork_access_retained") |
+  [input_filename, .path, .message] | @tsv' first.json second.json
+```
+
+For the same actor and branch, compare the graph identifier, branch
+lifetime ID and starting commit in both messages. Treat the IDs as opaque.
+Deleting and recreating `scratch` gives it a new lifetime even at the same
+commit. A missing warning alone cannot tell you whether a fork still exists.
 If the fork has moved, the plan cannot tell which inherited rows remain.
 The check covers the recorded immediate origin. It does not trace every
 merge or copy between graphs.
@@ -87,7 +104,7 @@ rules:
 | Constraint | What it rejects |
 | --- | --- |
 | `no_indirect_reads` | A graph policy that lets one actor transfer from a source they cannot query or export into a branch they can query or export. This includes possible future branches. The catalogue has no branch transfers. |
-| `no_new_graph_permissions` | Any new graph or catalogue action grant after initialization, including grants through new members, a new binding or a change in branch protection. |
+| `no_new_graph_permissions` | New graph permissions after initialization, including gains through membership, binding or branch protection changes. For the catalogue only a new branchless `read` counts. |
 | `no_new_cluster_permissions` | Any new cluster management or inventory grant after initialization, including `graph_list`. |
 
 Run `omnigraph cluster validate --config ./company-brain` to check the

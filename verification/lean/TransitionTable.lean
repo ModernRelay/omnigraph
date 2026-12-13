@@ -3,7 +3,8 @@ import Transitions
 /-! Same cutover as the Rust policy comparison. Every class occurs.
 The member keeps read through a second group. The viewer never had
 creation rights and loses sight of draft when it becomes protected.
-Only export makes the inherited snapshot newly visible to the other actor. -/
+Only export makes the inherited snapshot newly visible to the other actor.
+The operator loses graph-wide read and cannot create or delete main. -/
 open Omnigraph Omnigraph.Temporal Omnigraph.Transitions
 
 private def pair : Class → String
@@ -20,10 +21,12 @@ def main : IO Unit := do
     (("merge", "team"), { read with actions := [.branchMerge], target := ordinary })]
   let old : Bundle := ⟨common ++ [
     (("also", "team"), read),
-    (("fork", "team"), { members := ["member"], actions := [.branchCreate], target := ordinary })],
+    (("fork", "team"), { members := ["member"], actions := [.branchCreate], target := ordinary }),
+    (("inspect", "ops"), { members := ["operator"], actions := [.read, .exportData] })],
     ["main", "old"]⟩
   let new : Bundle := ⟨common ++ [
-    (("export", "others"), { members := ["other"], actions := [.exportData], source := ordinary })],
+    (("export", "others"), { members := ["other"], actions := [.exportData], source := ordinary }),
+    (("manage", "ops"), { members := ["operator"], actions := [.branchCreate, .branchDelete] })],
     ["main", "draft"]⟩
   let before := run (start old.view) [
     .create "member" "main" "scratch",
@@ -36,12 +39,13 @@ def main : IO Unit := do
       if a.resource != .graph then continue
       for s in slots old new a.axis.usesSource do
         for t in slots old new a.axis.usesTarget do
+          if !eligible old new a s t then continue
           let some change := permission old new who a s t | continue
           let result := match change with
             | .gained => "gained"
             | .lost => "lost"
             | .retained => "retained"
-          rows := s!"{who} {name} {pair s} {pair t} {result}" :: rows
+          rows := s!"{who} {name} {pair s} {pair t} {result} review={requiresReview a s change}" :: rows
     for fork in forks do
       let some change := observe before new.view who fork | continue
       let result := if change == .exposed then "exposed" else "retained"

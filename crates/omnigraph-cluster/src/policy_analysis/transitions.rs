@@ -102,6 +102,14 @@ impl PolicyReview {
                         review.diagnostics.push(failed(scope));
                         continue;
                     };
+                    if let Some(after) = &candidate {
+                        super::administrative(
+                            scope,
+                            applied.cluster(),
+                            after,
+                            &mut review.diagnostics,
+                        );
+                    }
                     let diff = PolicyComparison::new(applied.cluster(), candidate.as_ref());
                     review.permissions(scope, &diff);
                 }
@@ -114,7 +122,7 @@ impl PolicyReview {
                         review.diagnostics.push(failed(scope));
                         continue;
                     };
-                    let diff = PolicyComparison::new(old.as_deref(), candidate.as_ref());
+                    let diff = super::graph_comparison(graph, old.as_deref(), candidate.as_ref());
                     let needs_forks = review.permissions(scope, &diff);
                     if needs_forks
                         && graph != CATALOGUE_SCOPE
@@ -171,16 +179,24 @@ impl PolicyReview {
                 }
             }
         }
-        let label = |slot| match slot {
+        let label = |slot, exclude_main| match slot {
             None => "omitted".to_owned(),
+            Some((false, false)) if exclude_main => {
+                "all other names except main (unprotected in both policies)".to_owned()
+            }
             Some((false, false)) => "all other names (unprotected in both policies)".to_owned(),
+            Some(pair) if exclude_main => format!(
+                "{:?}",
+                classes[&pair]
+                    .iter()
+                    .copied()
+                    .filter(|&name| name != "main")
+                    .collect::<Vec<_>>()
+            ),
             Some(pair) => format!("{:?}", classes[&pair]),
         };
         let mut needs_forks = false;
         for delta in changes {
-            if catalogue && (delta.action != PolicyAction::Read || delta.branch.is_some()) {
-                continue;
-            }
             let (code, verb, reasons) = match delta.change {
                 PermissionChange::Gained => {
                     ("policy_permission_gained", "gains", grants(&delta.after))
@@ -198,13 +214,7 @@ impl PolicyReview {
                     ),
                 ),
             };
-            needs_forks |= matches!(
-                (delta.action, delta.change),
-                (
-                    PolicyAction::Read | PolicyAction::Export,
-                    PermissionChange::Gained
-                ) | (PolicyAction::BranchCreate, PermissionChange::Lost)
-            );
+            needs_forks |= delta.requires_fork_review();
             self.diagnostics.push(Diagnostic::warning(
                 code,
                 path,
@@ -212,8 +222,8 @@ impl PolicyReview {
                     "{:?} {verb} {} (branch {}, target {}). {reasons}",
                     delta.actor,
                     delta.action,
-                    label(delta.branch),
-                    label(delta.target_branch),
+                    label(delta.branch, false),
+                    label(delta.target_branch, delta.action.excludes_main_target()),
                 ),
             ));
         }

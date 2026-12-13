@@ -1,6 +1,5 @@
 //! Deployment constraints come from the two cluster policies. A submitted
 //! bundle cannot opt out of a constraint in the same change it would forbid.
-use omnigraph_compiler::CATALOGUE_SCOPE;
 use omnigraph_policy::{PolicyComparison, PolicyEngine, PolicyInvariant, PolicyResourceKind};
 
 use crate::authorization::AppliedPolicies;
@@ -75,13 +74,7 @@ pub(crate) fn enforce<'a>(
         let violations = comparison
             .violation_details(before, after, kind, applied.is_none())
             .map_err(|e| Diagnostic::error("policy_analysis_failed", path, e.to_string()))?;
-        for (constraint, cause) in violations {
-            if constraint == PolicyInvariant::NoIndirectReads
-                && Scope::parse(path) == Some(Scope::Graph(CATALOGUE_SCOPE))
-            {
-                // No branch transfers are possible on the catalogue.
-                continue;
-            }
+        if let Some((constraint, cause)) = violations.first() {
             return Err(Diagnostic::error(
                 "policy_invariant_violation",
                 path,
@@ -115,7 +108,7 @@ pub(crate) fn enforce<'a>(
                 .or_else(|| unfinished.contains(graph).then_some(&next));
             check(
                 path,
-                PolicyComparison::new(baseline, Some(&next)),
+                super::graph_comparison(graph, baseline, Some(&next)),
                 PolicyResourceKind::Graph,
             )?;
         }

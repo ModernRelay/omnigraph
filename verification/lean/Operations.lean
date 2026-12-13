@@ -136,6 +136,36 @@ theorem authorized_iff (p : Installed) (who : Actor) (extras : List Extra) (chec
     | infrastructure => exact infra mem
     | owner => exact (owner mem).elim
 
+/-- Aggregate status requires a current deployment grant. An exact poll
+can additionally use a retained, authenticated initiating identity. -/
+inductive Receipt where
+  | noPayload
+  | recorded (initiator : Option Actor)
+
+def mayPoll (p : Installed) (who : Actor) : Receipt → Bool
+  | .noPayload => p.has who .configManage || p.has who .deploy
+  | .recorded initiator => initiator == some who || p.has who .configManage
+
+/-- A poll racing acceptance or observing an expired or mismatched ID
+requires the same authority as planning an ordinary deployment. -/
+theorem poll_no_payload_iff (p : Installed) (who : Actor) :
+    mayPoll p who .noPayload ↔ authorized p who [] true := by
+  simp [mayPoll, authorized]
+
+/-- Revocation preserves only an exact authenticated initiator's receipt.
+Storage attribution and missing evidence correspond to none. -/
+theorem poll_recorded_iff (p : Installed) (who : Actor) (initiator : Option Actor) :
+    mayPoll p who (.recorded initiator) ↔
+      initiator = some who ∨ authorized p who [.owner] true := by
+  simp [mayPoll, authorized, Extra.required] <;> grind
+
+theorem infrastructure_trust_iff (p : Installed) (who : Actor) :
+    who ∈ infrastructureTrust p.cluster ↔ authorized p who [.infrastructure] true := by
+  have participant (a) (ok : p.has who a) : who ∈ participants p.cluster :=
+    allows_participant ok
+  unfold Installed.has at participant
+  simp [infrastructureTrust, authorized, Extra.required, Installed.has] <;> grind
+
 /-- The diagnostic reports each actor's broadest policy authority. -/
 theorem escalation_iff (p : Installed) (who : Actor) (scope : Escalation) :
     (who, scope) ∈ escalations p.cluster ↔

@@ -207,6 +207,18 @@ def escalationGrants (rules : List NamedRule) (who : Actor) (scope : Escalation)
     List (Action × String) :=
   scope.actions.flatMap fun a => (grantingIds rules who a none none).map (a, ·)
 
+/-- Actors trusted to change provider credentials and Blob access. -/
+def infrastructureTrust (p : Policy) : List Actor :=
+  ((participants p).mergeSort).filter fun who =>
+    allows p who .configManage none none ||
+      (allows p who .deploy none none && allows p who .infrastructureManage none none)
+
+def infrastructureGrants (p : Policy) (rules : List NamedRule) (who : Actor) :
+    List (Action × String) :=
+  let required : List Action := if allows p who .configManage none none
+    then [.configManage] else [.deploy, .infrastructureManage]
+  required.flatMap fun a => (grantingIds rules who a none none).map (a, ·)
+
 /-- Static check of the caller implication, without changing any permissions. -/
 def checkCaller (p : Policy) (visible : Access) (domain : List Edge) : Bool :=
   (participants p).all fun actor => domain.all fun e =>

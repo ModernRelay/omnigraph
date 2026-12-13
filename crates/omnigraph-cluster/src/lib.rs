@@ -160,6 +160,7 @@ pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
     if !has_errors(&outcome.diagnostics)
         && let Some(desired) = &outcome.desired
     {
+        let mut remaining = deployment::MAX_BUNDLE_BYTES;
         let inputs = desired.policy_bindings.iter().map(|(address, bindings)| {
             let source = desired
                 .resource_digests
@@ -168,7 +169,13 @@ pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
             (address, bindings.as_slice(), source.map(AsRef::as_ref))
         });
         for (address, bindings, source) in inputs.clone() {
-            policy_analysis::analyze(address, bindings, source, &mut outcome.diagnostics);
+            policy_analysis::analyze(
+                address,
+                bindings,
+                source,
+                &mut remaining,
+                &mut outcome.diagnostics,
+            );
         }
         if let Err(diagnostic) = policy_analysis::enforce(
             inputs.map(|(_, bindings, source)| (bindings, source)),

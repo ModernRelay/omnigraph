@@ -31,7 +31,7 @@ def noGains (old new : Bundle) (k : Kind) : Bool :=
       !k.accepts a.resource ||
         (slots old new a.axis.usesSource).all fun s =>
           (slots old new a.axis.usesTarget).all fun t =>
-            permission old new who a s t != some .gained
+            !eligible old new a s t || permission old new who a s t != some .gained
 
 private theorem not_gained (old new : Bundle) (who : Actor) (a : Action) (s t : Class) :
     permission old new who a s t ≠ some .gained ↔
@@ -40,23 +40,39 @@ private theorem not_gained (old new : Bundle) (who : Actor) (a : Action) (s t : 
   simp only [permission, support_decision]
   split <;> simp_all <;> split <;> simp
 
+/-- The catalogue exposes one request, a read without a branch. -/
+def noCatalogueGains (old new : Bundle) : Bool :=
+  (participants new.view.grants).all fun who =>
+    permission old new who .read none none != some .gained
+
+theorem noCatalogueGains_iff (old new : Bundle) :
+    noCatalogueGains old new ↔ ∀ who, allows new.view.grants who .read none none →
+      allows old.view.grants who .read none none := by
+  simp only [noCatalogueGains, List.all_eq_true, bne_iff_ne, not_gained, Option.map_none]
+  exact ⟨fun all who now => all who (allows_participant now) now,
+    fun narrow who _ => narrow who⟩
+
 /-- The no-gain check admits exactly unchanged and narrowing permissions.
 An existing grant can change rule or group without widening access. -/
 theorem noGains_iff (old new : Bundle) (k : Kind) :
     noGains old new k ↔ ∀ who a, k.accepts a.resource →
       ∀ s ∈ slots old new a.axis.usesSource, ∀ t ∈ slots old new a.axis.usesTarget,
-        allows new.view.grants who a (s.map Prod.snd) (t.map Prod.snd) →
+        eligible old new a s t → allows new.view.grants who a (s.map Prod.snd) (t.map Prod.snd) →
         allows old.view.grants who a (s.map Prod.fst) (t.map Prod.fst) := by
   simp only [noGains, List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true',
     bne_iff_ne, not_gained]
   constructor
-  · intro all who a used s hs t ht now
+  · intro all who a used s hs t ht cell now
     obtain ⟨⟨_, name⟩, mem, rfl⟩ := List.mem_map.mp (actions_complete a)
-    exact (all who (allows_participant now) (_, name) mem).resolve_left (by simp [used])
-      s hs t ht now
+    exact ((all who (allows_participant now) (_, name) mem).resolve_left (by simp [used])
+      s hs t ht).resolve_left (by simp [cell]) now
   · intro narrow who _ entry _
     by_cases used : k.accepts entry.1.resource
-    · exact .inr (narrow who _ used)
+    · refine .inr ?_
+      intro s hs t ht
+      by_cases cell : eligible old new entry.1 s t
+      · exact .inr (narrow who _ used s hs t ht cell)
+      · exact .inl (by simpa using cell)
     · exact .inl (by simpa using used)
 
 theorem unchanged (b : Bundle) (k : Kind) : noGains b b k := by
@@ -66,7 +82,7 @@ theorem unchanged (b : Bundle) (k : Kind) : noGains b b k := by
     · subst c; rfl
     · rcases h with rfl | rfl | ⟨name, _, rfl⟩ <;> rfl
   apply (noGains_iff ..).mpr
-  intro who a _ s hs t ht
+  intro who a _ s hs t ht _
   rw [same _ _ hs, same _ _ ht]
   exact id
 

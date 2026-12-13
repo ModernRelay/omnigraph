@@ -85,10 +85,6 @@ fn decisions(engine: &PolicyEngine) -> Result<String> {
         ids.join(",")
     };
     let findings = engine.indirect_reads()?;
-    ensure!(
-        engine.indirect_read()? == findings.first().map(|f| f.path),
-        "the first indirect read disagrees with the full report"
-    );
     let class = |p| if p { "protected" } else { "unprotected" };
     let mut witnesses = Vec::new();
     for finding in findings {
@@ -114,10 +110,16 @@ fn decisions(engine: &PolicyEngine) -> Result<String> {
             grants(&finding.grants)
         ));
     }
+    let infrastructure: Vec<_> = engine
+        .infrastructure_trust()?
+        .iter()
+        .map(|finding| format!("{},{}", finding.actor, grants(&finding.grants)))
+        .collect();
     Ok(format!(
-        "{bits} {reasons} {} {}",
+        "{bits} {reasons} {} {} {}",
         report(&witnesses),
-        report(&escalations)
+        report(&escalations),
+        report(&infrastructure)
     ))
 }
 
@@ -186,7 +188,7 @@ fn transitions() -> Result<()> {
         PolicyEngine::load_graph_from_source(
             &format!(
                 "version: 1
-groups: {{readers: [member, viewer], team: [member], others: [other]}}
+groups: {{readers: [member, viewer], team: [member], others: [other], ops: [operator]}}
 protected_branches: [main, {names}]
 rules:
   - id: read
@@ -203,12 +205,16 @@ rules:
         "  - id: also
     allow: {actors: {group: team}, actions: [read], branch_scope: unprotected}
   - id: fork
-    allow: {actors: {group: team}, actions: [branch_create], target_branch_scope: unprotected}",
+    allow: {actors: {group: team}, actions: [branch_create], target_branch_scope: unprotected}
+  - id: inspect
+    allow: {actors: {group: ops}, actions: [read, export]}",
     )?;
     let after = load(
         "draft",
         "  - id: export
-    allow: {actors: {group: others}, actions: [export], branch_scope: unprotected}",
+    allow: {actors: {group: others}, actions: [export], branch_scope: unprotected}
+  - id: manage
+    allow: {actors: {group: ops}, actions: [branch_create, branch_delete]}",
     )?;
     let diff = PolicyComparison::new(Some(&before), Some(&after));
     let pair = |slot| match slot {
@@ -226,11 +232,12 @@ rules:
             PermissionChange::Retained => "retained",
         };
         rows.push(format!(
-            "{} {} {} {} {result}",
+            "{} {} {} {} {result} review={}",
             d.actor,
             d.action,
             pair(d.branch),
-            pair(d.target_branch)
+            pair(d.target_branch),
+            d.requires_fork_review(),
         ));
     }
     for (source, target) in [("main", "scratch"), ("main", "draft"), ("draft", "copy")] {
@@ -353,6 +360,27 @@ rules:
                 if result.is_empty() { "-" } else { &result }
             );
         }
+    }
+    let visible = graph(
+        "main",
+        "  - id: catalogue\n    allow: {actors: {group: readers}, actions: [read]}",
+    )?;
+    for (name, next) in [("scoped", &split), ("visible", &visible)] {
+        let violations = PolicyComparison::catalogue(None, Some(next)).violations(
+            Some(&limited),
+            Some(&limited),
+            PolicyResourceKind::Graph,
+            false,
+        )?;
+        let result = violations
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "{name} catalogue {}",
+            if result.is_empty() { "-" } else { &result }
+        );
     }
     Ok(())
 }

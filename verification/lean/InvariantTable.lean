@@ -51,3 +51,9 @@ def main : IO Unit := do
       let bad := Invariants.violations prior next old.limits after.limits k before.isNone
       let result := if bad.isEmpty then "-" else String.intercalate "," (bad.map label)
       IO.println s!"{name} {resource} {result}"
+  -- Even a graph policy permitting a transfer has no such operation on the
+  -- catalogue. Only the branchless read of the second case widens access.
+  let visible := { read with rules := read.rules ++ [(("catalogue", "readers"), { aliceRead with source := none })] }
+  for (name, next) in [("scoped", split), ("visible", visible)] do
+    let result := if noCatalogueGains empty.graph next then "-" else label .noNewGraphPermissions
+    IO.println s!"{name} catalogue {result}"

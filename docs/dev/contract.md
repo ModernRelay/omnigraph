@@ -301,7 +301,8 @@ operations, unless the operator lets static tokens read it. An operator can
 also start a server with no authentication. Both choices are logged at startup. A policy
 change binds the requests admitted after it; a request already admitted
 finishes under the policy it was admitted with. A plan compares applied
-and proposed permissions. It reports live fork observations under current
+and proposed permissions using the branch names each operation requires.
+It reports live fork observations under current
 access and flags incomplete observations. A branch name alone cannot
 identify a fork across deletion and recreation. Delegated deployments
 require current authority for every effect. Only full cluster management
@@ -311,6 +312,9 @@ revisions. The first installation establishes the permission baseline.
 An interrupted installation can finish its original graph grants only
 under current authority with the same captured input and a complete
 record of unsuccessful attempts from the empty base.
+Deployers can poll an exact ID before acceptance. Only a current cluster
+manager or the authenticated initiator may read a retained deployment
+receipt. Revocation preserves that initiator's access to the receipt alone.
 The CLI,
 HTTP and MCP share one list of operations, one set of error codes and one
 failure shape; the embedded engine returns its own error type.

@@ -53,7 +53,8 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `GET /healthz`, `/openapi.json` | Process metadata |
 | `GET /readyz` | Replica readiness, applied revision and served/ready/loading/blocked counts |
 | `GET /graphs` | List graphs with their availability (`graph_list`) |
-| `POST /cluster/plan`, `POST /cluster/deployments`, `GET /cluster/deployments[/{id}]` | Plan, submit and inspect a `cluster apply --target` deployment (`config_manage` or delegated `deploy`) |
+| `POST /cluster/plan`, `POST /cluster/deployments`, `GET /cluster/deployments` | Plan, submit and inspect current deployment status (`config_manage` or delegated `deploy`) |
+| `GET /cluster/deployments/{id}` | Poll with current deployment permission. Only the owner or authenticated initiator can read the retained receipt |
 | `/graphs/{graph_id}/query`, `/mutate` | Inline GQ reads and writes |
 | `/graphs/{graph_id}/mutate/if-graph-commit` | Conditional inline mutation (header `Omnigraph-If-Graph-Commit`) |
 | `/graphs/{graph_id}/queries` | List/invoke stored queries; `/queries/{query_name}/if-graph-commit` for conditional writes |
@@ -190,7 +191,9 @@ grant `deploy`, adding `policy_manage` for graph policies and
 `infrastructure_manage` for graph lifecycles, embedding providers and
 external Blob access. The latter requires trust with the host's credentials.
 Only `config_manage` may change cluster policy. Review `policy_admin_escalation`
-warnings for actors who can give themselves graph or cluster permissions.
+for actors who can give themselves graph or cluster permissions, and
+`policy_infrastructure_trust` for actors trusted with provider credentials.
+Validation lists all such actors. Plans warn on new authority.
 A stored read needs
 `invoke_query` plus `read`; a stored mutation needs `invoke_query` plus
 `change`. A denied and unknown stored-query name both appear as `404` to a
@@ -243,6 +246,9 @@ Separate rules grant independently. Omitting a scope means `any`. The other
 values are `protected` and `unprotected`, decided by exact membership in
 `protected_branches`, including for `main`. A start at a commit checks the
 branch that wrote it. Neither operation requires or grants source `read`.
+`policy validate` warns if one end is restricted and the other omitted.
+Set the omitted scope to `any` if intentional. Split transfers from `change`
+to set a destination scope.
 
 ```bash
 omnigraph policy validate --target ./company-data --graph knowledge
@@ -263,17 +269,23 @@ bundle bound to `cluster`. `validate` checks both, each as its own kind, and
 `test` runs each case against its action's bundle. There is no fallback
 between the two: an action whose scope has no applied bundle is refused.
 
-Review each `policy_indirect_read` warning in `cluster validate` or
+Check `policy_implicit_transfer_scope` warnings for unintentionally open
+transfer sources or destinations. Review each `policy_indirect_read` warning in `cluster validate` or
 `cluster plan` before deployment. `policy validate` reports the applied
 bundle's warnings on stderr. Check all named rules and groups together. The actor can use
 `branch_create` or `branch_merge` and can query or export the destination
 but can do neither on the source. The check reports all such transfers,
-including future branches, without changing permissions.
+including future branches, without changing permissions. If the warnings
+exceed 16 MiB, cluster commands flag the incomplete report with
+`policy_analysis_failed`. Review the rules before deployment.
 Run `cluster plan` to compare current and proposed grants. Check gains,
-losses, surviving groups and changed branch protection. Inspect
+losses, surviving groups and changed branch protection. Graph-wide read
+can omit a name. Branch creation and merge check both names. Inspect
 `policy_inherited_access` and `policy_fork_access_retained` by branch
-lifetime and starting commit. Removing `branch_create` leaves existing
-forks readable under their own grants. If `policy_fork_review_incomplete`
+lifetime and starting commit. Save repeated `cluster plan --json` outputs
+and compare graph and lifetime IDs in the warning messages. A reused name
+can refer to a different fork. Losing creation or source access leaves
+existing forks readable under their own grants. If `policy_fork_review_incomplete`
 appears, have an operator with current read access review the forks.
 
 Use the cluster policy's optional `invariants` list to require checks.

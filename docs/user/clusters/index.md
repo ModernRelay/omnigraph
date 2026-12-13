@@ -51,8 +51,8 @@ For server-owned deployment, grant `config_manage` or
 Schema changes and graph deletions additionally
 require `read` and `schema_apply` on the affected graphs. Direct deletion also
 enforces an installed graph policy and requires an authorized `--as` actor.
-Deployment status requires `deploy` or `config_manage`. New graphs
-need suitable declared policies too.
+Aggregate deployment status requires `deploy` or `config_manage`. New
+graphs need suitable declared policies too.
 The server derives the actor from its bearer token; there `--as` only asserts it.
 
 ## Bootstrap a cluster

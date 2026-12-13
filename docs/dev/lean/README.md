@@ -162,7 +162,10 @@ to keep access from expanding.
 The plan compares the same branch name under the applied and proposed
 policies. A name may stay protected, lose protection, gain protection or
 stay unprotected. An omitted name is a separate case.
-`exhaustive` proves these classes cover every slot. `permission_iff` proves
+`exhaustive` proves these classes cover every slot. `covers` proves the
+comparison includes every resolved request. Graph-wide read may omit the
+branch. Transfers need both names. The comparison excludes creation and
+deletion of `main` and merges of a branch into itself. `permission_iff` proves
 the conditions for gaining or losing a permission when source and target
 change independently. The plan reports a retained permission when an old
 grant disappears but access survives, for example through a second group.
@@ -172,7 +175,9 @@ gain read or export access to the fork while the recorded source name is
 inaccessible under the new policy. An actor can also keep access to the
 fork while losing access to its source or permission to create it. For
 example, protecting the source can leave a reader who never had creation
-rights able to read an existing copy. `stale_fork` excludes a deleted
+rights able to read an existing copy. `fork_triggers_review` proves either
+outcome has a permission change that triggers the live fork check, even
+if source visibility is the only loss. `stale_fork` excludes a deleted
 lifetime even if another branch now uses the name. `visible_snapshot`
 connects either report to the inherited snapshot when the fork still points
 at its start commit. Once its head moves, the report makes no claim about
@@ -193,6 +198,8 @@ succeeds, a later deployment can add the previously blocked permission.
 | `no_new_cluster_permissions` | Any new cluster permission, including server inventory through `graph_list`. |
 
 `bootstrap_iff` treats the initial permissions as the baseline.
+`noCatalogueGains_iff` covers the catalogue's only request, a read
+with no branch. No transfer is possible there.
 `noGains_iff` checks every actor, action and supported pair of branch
 classes. Unchanged decisions, losses and changes in the rules supporting
 an existing grant pass the permission checks. The static check still
@@ -213,13 +220,13 @@ sources. The proof takes that validated history as an input.
 An actor with `config_manage` can replace both cluster and graph policies.
 An actor with `deploy` and `policy_manage` can replace graph policies,
 including the catalogue policy. Either actor can grant themselves a graph
-read in a later deployment if the invariants permit it. The escalation
-warning reports the broadest authority and all grants supporting it,
-even across groups.
+read in a later deployment if the invariants permit it. The escalation report lists the broadest
+authority and all grants supporting it, even across groups. Validation
+lists every such actor. Plans flag increases in authority.
 
 Before optional constraints, `escalation_read_iff` proves that an actor
 denied a graph read can install that read through an otherwise valid policy
-edit exactly when the warning names them. `cluster_unchanged` proves that
+edit exactly when the full report names them. `cluster_unchanged` proves that
 repeated edits by a delegate cannot change cluster grants. `no_self_install`
 proves that repeated edits by a caller without either form of policy
 authority leave both policies unchanged. Each decision uses the **applied**
@@ -228,7 +235,16 @@ policy.
 `authorized_iff` checks how deployment requirements combine. Delegates
 need `deploy` and every extra permission for the change, including
 `infrastructure_manage` for infrastructure changes. Even a cluster owner
-must pass the graph checks. The proof takes the classification of changes
+must pass the graph checks. `infrastructure_trust_iff` proves the independent
+trust report covers precisely the actors allowed to deploy infrastructure
+changes when the graph checks pass.
+
+`poll_no_payload_iff` gives a current deployer access to a poll without a
+receipt. `poll_recorded_iff` restricts retained receipts to the authenticated
+initiator or a current cluster owner. Rust determines whether a retained
+ID matches and whether the initiator was authenticated.
+
+The proof takes the classification of changes
 and the graph checks as inputs. Rust owns those checks, initial bootstrap,
 recovery and validation of the candidate. The model concerns policy edits
 on an initialized cluster. It makes no claim about access through storage,
@@ -275,7 +291,7 @@ behind those definitions on concrete cases.
 | [Policy.lean](../../../verification/lean/Policy.lean) | `mayAct_iff` proves the finite search over independent source and target classes covers exactly the possible graph grants. Separate protected and unprotected grants need not cover an omitted branch. | `may_act_on_graph`, `evaluate` and [access reporting](../../../crates/omnigraph-api-types/src/lib.rs) |
 | [Branches.lean](../../../verification/lean/Branches.lean) | Current checks, a candidate source guard, an executable consistency check, counterexamples and path closure. | [branch_create_body, authorize_load_scope, admit_branch_merge](../../../crates/omnigraph-server/src/handlers.rs), [engine branch checks](../../../crates/omnigraph/src/db/omnigraph.rs), [merge](../../../crates/omnigraph/src/exec/merge.rs) and [load](../../../crates/omnigraph/src/loader/mod.rs) |
 | [Operations.lean](../../../verification/lean/Operations.lean) | `no_new_snapshot` connects the first promise to the creator's actual observation in the fork model. Stored invocation needs both grants. Merge preview and publication have different permissions. | [Server handlers](../../../crates/omnigraph-server/src/handlers.rs) and [branch semantics](../contract.md#branch) |
-| [Operations.lean](../../../verification/lean/Operations.lean) | Deployment requirements, authority to change cluster and graph grants, and the escalation warning. | [Deployment checks](../../../crates/omnigraph-cluster/src/authorization.rs) and [escalation findings](../../../crates/omnigraph-policy/src/analysis.rs) |
+| [Operations.lean](../../../verification/lean/Operations.lean) | Deployment requirements, receipt access, policy escalation and infrastructure trust. | [Deployment checks](../../../crates/omnigraph-cluster/src/authorization.rs) and [escalation findings](../../../crates/omnigraph-policy/src/analysis.rs) |
 | [Temporal.lean](../../../verification/lean/Temporal.lean) | Retained snapshots, revocation, reclassification, name reuse and caller visibility along chains of forks. | [Live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) and [branch semantics](../contract.md#branch) |
 | [Transitions.lean](../../../verification/lean/Transitions.lean) | Permission changes across two policies and visibility of a known live fork. | [PolicyComparison](../../../crates/omnigraph-policy/src/comparison.rs) and [deployment plan](../../../crates/omnigraph-cluster/src/policy_analysis/transitions.rs) |
 | [Invariants.lean](../../../verification/lean/Invariants.lean) | Static and comparative deployment requirements, bootstrap and constraint removal. | [PolicyComparison::violations](../../../crates/omnigraph-policy/src/comparison.rs) |
@@ -356,7 +372,8 @@ directory. It fails at the first unsuccessful stage.
    names the seed, case, loader and policy.
 4. Compare [permission and fork changes](../../../verification/lean/TransitionTable.lean)
    with the Rust comparison for a policy replacement covering all four
-   protection pairs, overlapping groups and both fork outcomes.
+   protection pairs, overlapping groups, graph-wide read, the decision to
+   review existing forks and both fork outcomes.
 5. Compare [deployment invariants](../../../verification/lean/InvariantTable.lean)
    with Rust for graph and cluster policies across bootstrap, changes to
    constraints, binding changes, reclassification, gains and losses.
@@ -378,9 +395,9 @@ For every accepted policy, [the decision format](../../../verification/lean/Deci
 records each of three actors' `may_act_on_graph` bit followed by every action
 with all nine combinations of absent, `main` and `scratch` in the two slots.
 The minimum granting IDs follow in request order. A denial carries no ID.
-The last two fields contain indirect-read findings and escalation findings.
+The final three fields list indirect reads, policy escalation and infrastructure trust.
 Each finding lists its grants sorted by rule ID and action name. The
-comparison checks the order and contents of both reports and verifies
+comparison checks the order and contents of all three reports and verifies
 that the original single-witness API agrees with the first indirect read.
 
 Review any change to a theorem's premises, the comparison inputs or a

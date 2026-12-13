@@ -245,7 +245,15 @@ async fn authorize_observation(
         if policy.deployment_authority(identity.actor())? == PolicyAction::Deploy
             && let Some(id) = id
             && !initiated_by(state, id, identity)
-            && !matches!(lookup(state, id)?, DeploymentLookup::NotRecorded)
+            // A poll may race acceptance or lose the sequence to another
+            // submitter. Only an exact retained match carries a payload.
+            && !matches!(
+                lookup(state, id)?,
+                DeploymentLookup::NotRecorded
+                    | DeploymentLookup::DifferentLedger
+                    | DeploymentLookup::IdentityMismatch
+                    | DeploymentLookup::ResultExpired { .. }
+            )
         {
             return Err(refusal(
                 "policy_denied",
@@ -328,9 +336,9 @@ async fn deployment_status_in_store(
 }
 
 /// Read one durable invocation without disclosing the current cluster status.
-/// Current management permission or the exact authenticated initiating actor
-/// authorizes this receipt only. Missing/expired ownership evidence grants no
-/// fallback permission, and storage-owner attribution is never authentication.
+/// Only an owner or the authenticated initiator may read a retained payload.
+/// A current deployer may also observe outcomes without a payload. Expired
+/// evidence and storage-owner attribution never prove who initiated a request.
 pub async fn deployment_receipt(
     root: &str,
     id: &str,
@@ -356,11 +364,14 @@ async fn deployment_receipt_in_store(
 ) -> Result<(DeploymentLookup, u64), Diagnostic> {
     let (state, _) = read_existing(&store).await?;
     require_deployment_ledger(&state)?;
+    // The original initiator can still fetch this exact retained receipt
+    // after revocation. All other polls require current authority.
     if !initiated_by(&state, id, identity) {
-        policies(
+        authorize_observation(
             &store,
             &state,
             &DeploymentCaller::AuthenticatedIdentity(identity.clone()),
+            Some(id),
         )
         .await?;
     }
@@ -1749,8 +1760,19 @@ pub async fn plan_captured_deployment(
     annotate_plan_changes(&store, Some(&state), &mut changes, diagnostics.first())?;
     if !has_errors(&diagnostics) {
         review.finish(&mut diagnostics);
+        // Cedar compilation and evaluation are CPU work. Keep the serving
+        // executor available while the bounded, already captured input is checked.
+        let bundle = bundle.clone();
+        diagnostics.extend(
+            tokio::task::spawn_blocking(move || {
+                let mut findings = Vec::new();
+                policy_analysis::captured(&bundle, &mut findings);
+                findings
+            })
+            .await
+            .map_err(|e| refusal("policy_analysis_failed", e.to_string()))?,
+        );
     }
-    policy_analysis::captured(bundle, &mut diagnostics);
     let mut dependencies = BTreeSet::new();
     for (address, resource) in &bundle.resources {
         match resource_kind(address) {

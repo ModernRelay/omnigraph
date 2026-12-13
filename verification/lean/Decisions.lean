@@ -29,6 +29,11 @@ private def authority (p : Policy) (rules : List NamedRule) : String :=
     s!"{who},{label},{reasons (escalationGrants rules who scope)}"
   if rows.isEmpty then "-" else String.intercalate "|" rows
 
+private def infrastructure (p : Policy) (rules : List NamedRule) : String :=
+  let rows := (infrastructureTrust p).map fun who =>
+    s!"{who},{reasons (infrastructureGrants p rules who)}"
+  if rows.isEmpty then "-" else String.intercalate "|" rows
+
 /-- Each actor's aggregate bit precedes its request bits. IDs follow in the
 order of allowed requests only. A refusal in the permit fragment has no ID. -/
 def decisions (k : Kind) (rules : List NamedRule) (names : List String := ["main"]) :
@@ -50,6 +55,6 @@ def decisions (k : Kind) (rules : List NamedRule) (names : List String := ["main
             ids := (matched rules who a s t).getD "<unmatched>" :: ids
   let reasons := if ids.isEmpty then "-" else String.intercalate "," ids.reverse
   let witnesses := advisory rules (!names.isEmpty) (names.any (· != "main"))
-  return s!"{bits} {reasons} {witnesses} {authority p rules}"
+  return s!"{bits} {reasons} {witnesses} {authority p rules} {infrastructure p rules}"
 
 end Omnigraph

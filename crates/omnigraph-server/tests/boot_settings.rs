@@ -2838,6 +2838,7 @@ async fn live_deployment_fixture(mode: &str) {
         let publisher = signed.identity_token_for("publisher");
         let publisher = publisher.as_str();
         let editor = "editor-token";
+        let infrastructure = "infrastructure-token";
         let ledger = || fs::read(root.join("__cluster/state.json")).unwrap();
         let before = ledger();
         let status_path = "/cluster/deployments";
@@ -2849,9 +2850,9 @@ async fn live_deployment_fixture(mode: &str) {
         assert_forbidden(code, body, "signed identity without a deployment grant");
         let (code, body) = json_response(app, get_request(status_path, publisher)).await;
         assert_eq!(code, StatusCode::OK, "{body}");
-        let status: DeploymentStatus = serde_json::from_value(body["status"].clone()).unwrap();
-        let id = status.next_deployment_id();
-        let missing = format!("OG_UNSET_DELEGATED_{}", status.ledger_id);
+        let initial: DeploymentStatus = serde_json::from_value(body["status"].clone()).unwrap();
+        let id = initial.next_deployment_id();
+        let missing = format!("OG_UNSET_DELEGATED_{}", initial.ledger_id);
         let candidate = |file: &str, from: &str, to: &str| {
             let path = root.join(file);
             let original = fs::read_to_string(&path).unwrap();
@@ -2868,13 +2869,16 @@ async fn live_deployment_fixture(mode: &str) {
             "kind: mock",
             &format!("kind: openai-compatible\n      api_key: ${{{missing}}}"),
         );
-        // Only an authorized owner reaches serving preflight and discovers
-        // the provider is unavailable. Neither response exposes the reference.
+        // Only an authorized actor reaches serving preflight and discovers
+        // the provider is unavailable. No response exposes the reference.
         for (token, proposal, expected) in [
             (editor, &self_grant, StatusCode::FORBIDDEN),
             (publisher, &graph_grant, StatusCode::FORBIDDEN),
+            (infrastructure, &graph_grant, StatusCode::FORBIDDEN),
+            (infrastructure, &self_grant, StatusCode::FORBIDDEN),
             (publisher, &provider, StatusCode::FORBIDDEN),
             (editor, &provider, StatusCode::FORBIDDEN),
+            (infrastructure, &provider, StatusCode::CONFLICT),
             ("operator-token", &provider, StatusCode::CONFLICT),
         ] {
             for request in [preview(proposal, token), submit(&id, proposal, token)] {
@@ -2914,6 +2918,54 @@ async fn live_deployment_fixture(mode: &str) {
                 }
                 assert_eq!(ledger(), after);
             }
+        }
+        // Keep each successful proposal as the base for the next one, so
+        // each delegate changes only the resource it has permission to edit.
+        let replace = |file: &str, from: &str, to: &str| {
+            let path = root.join(file);
+            let original = fs::read_to_string(&path).unwrap();
+            assert!(original.contains(from));
+            fs::write(path, original.replace(from, to)).unwrap();
+        };
+        replace(
+            "people.gq",
+            "query find_person",
+            "// new query\nquery find_person",
+        );
+        let snapshot = || get_request("/graphs/knowledge/snapshot", publisher);
+        assert_eq!(
+            json_response(app, snapshot()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        for (token, file, from, to) in [
+            (
+                editor,
+                "policy.yaml",
+                "[reader]",
+                "[reader, principal:publisher]",
+            ),
+            (
+                infrastructure,
+                "cluster.yaml",
+                "kind: mock",
+                "kind: mock\n      model: mock:second",
+            ),
+        ] {
+            replace(file, from, to);
+            let proposal = omnigraph_cluster::capture_deployment(root).unwrap();
+            let next = status(app, None).await.0.next_deployment_id();
+            let (code, plan) = json_response(app, preview(&proposal, token)).await;
+            assert_eq!(code, StatusCode::OK, "{plan}");
+            assert_eq!(plan["ok"], true, "{plan}");
+            let (code, applied) = json_response(app, submit(&next, &proposal, token)).await;
+            assert_eq!(code, StatusCode::OK, "{applied}");
+            assert_eq!(applied["active"], true, "{applied}");
+            assert_eq!(applied["deployment"]["result"]["id"], next);
+            assert_eq!(
+                applied["deployment"]["result"]["input_digest"],
+                plan["input_digest"]
+            );
+            assert_eq!(json_response(app, snapshot()).await.0, StatusCode::OK);
         }
     }
 
@@ -3201,8 +3253,9 @@ rules:
             r#"version: 1
 groups:
   admins: [operator]
-  publishers: [principal:publisher, editor]
+  publishers: [principal:publisher, editor, infrastructure]
   editors: [editor]
+  operators: [infrastructure]
 rules:
   - id: manage
     allow: { actors: { group: admins }, actions: [config_manage] }
@@ -3210,6 +3263,8 @@ rules:
     allow: { actors: { group: publishers }, actions: [deploy] }
   - id: edit
     allow: { actors: { group: editors }, actions: [policy_manage] }
+  - id: host
+    allow: { actors: { group: operators }, actions: [infrastructure_manage] }
 "#,
         )
         .unwrap();
@@ -3223,6 +3278,24 @@ rules:
             format!("{bound}providers:\n  embedding:\n    selected:\n      kind: mock\n"),
         )
         .unwrap();
+    }
+    if mode == "journey" {
+        let policy = temp.path().join("policy.yaml");
+        fs::write(
+            &policy,
+            fs::read_to_string(&policy)
+                .unwrap()
+                .replace("[operator]", "[operator, delegate]"),
+        )
+        .unwrap();
+        let management = temp.path().join("cluster-policy.yaml");
+        let source = fs::read_to_string(&management)
+            .unwrap()
+            .replace("groups:\n", "groups:\n  publishers: [delegate]\n");
+        fs::write(
+            management,
+            source + "  - id: publish\n    allow: { actors: { group: publishers }, actions: [deploy] }\n",
+        ).unwrap();
     }
     if mode.starts_with("superseded_") {
         let policy = fs::read_to_string(temp.path().join("policy.yaml")).unwrap();
@@ -3272,7 +3345,11 @@ rules:
     if mode == "temporal" {
         tokens.push(("member".into(), "member-token".into()));
     }
+    if mode == "journey" {
+        tokens.push(("delegate".into(), "delegate-token".into()));
+    }
     let signed = (mode == "delegated").then(|| {
+        tokens.push(("infrastructure".into(), "infrastructure-token".into()));
         tokens.push(("editor".into(), "editor-token".into()));
         data_tokens::DataTokens::new()
     });
@@ -4119,7 +4196,7 @@ rules:
         .unwrap()
         .unwrap();
     let deployment_app = app.clone();
-    let request = submit(&id, &deployment, "operator-token");
+    let request = submit(&id, &deployment, "delegate-token");
     let observer = tokio::spawn(async move { json_response(&deployment_app, request).await });
     tokio::time::timeout(Duration::from_secs(10), async {
         while !matches!(
@@ -4158,6 +4235,13 @@ rules:
     );
     observer.abort();
     let _ = observer.await;
+    // The POST response was lost before acceptance. Polling the exact ID
+    // must work even though the ledger cannot yet identify the initiator.
+    let poll = || get_request(&format!("/cluster/deployments/{id}"), "delegate-token");
+    let (code, observed) = json_response(&app, poll()).await;
+    assert_eq!(code, StatusCode::OK, "{observed}");
+    assert_eq!(observed, preparing);
+    assert!(observed.get("status").is_none());
     release.send(()).unwrap();
     let (code, old_result) = invocation.await.unwrap();
     assert_eq!(code, StatusCode::OK, "{old_result}");
@@ -4176,6 +4260,11 @@ rules:
     })
     .await
     .expect("server-owned deployment completes after caller disconnect");
+    let (code, recovered) = json_response(&app, poll()).await;
+    assert_eq!(code, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["deployment"]["result"]["id"], id);
+    assert_eq!(recovered["active"], true);
+    assert_eq!(recovered["in_progress"], false);
     let RegistryLookup::Ready(current) = state.routing().registry.get(&key) else {
         panic!("ready")
     };
