@@ -267,6 +267,30 @@ pub fn get_request(uri: &str, token: &str) -> Request<Body> {
         .unwrap()
 }
 
+// Inspect the fixture independently of the tested actor, who may lack even
+// permission to list branches. A refusal must preserve every head (E6).
+pub async fn branch_heads(db: &Omnigraph) -> std::collections::BTreeMap<String, String> {
+    let listing = Box::pin(db.branch_list_detailed(&mut |_| true))
+        .await
+        .unwrap();
+    assert_eq!(listing.branches.len(), listing.details.len());
+    listing
+        .details
+        .into_iter()
+        .map(|d| (d.name, d.head.unwrap().graph_commit_id))
+        .collect()
+}
+
+pub fn assert_forbidden(status: StatusCode, body: Value, what: &str) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+    let error: omnigraph_server::api::ErrorOutput = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        error.code,
+        Some(omnigraph_server::api::ErrorCode::Forbidden),
+        "{what}"
+    );
+}
+
 pub async fn manifest_dataset_version(graph: &Path) -> u64 {
     Omnigraph::open(graph.to_string_lossy().as_ref())
         .await

@@ -2645,6 +2645,13 @@ async fn live_deployment_installs_updates_preserves_and_removes_catalogue_policy
     live_deployment_fixture("catalogue").await;
 }
 
+// contract: E6, branch:1, branch:4. Compare new admissions after each acknowledged
+// cutover with the Lean trace. Keep the same router, graph and bearer token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lean_policy_changes_over_time() {
+    live_deployment_fixture("temporal").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn superseded_preview_retires_healthy_graph_writes_issue_1592() {
     live_deployment_fixture("superseded_preview").await;
@@ -2737,6 +2744,219 @@ async fn live_deployment_fixture(mode: &str) {
         (status, active, in_progress)
     }
 
+    async fn changes_over_time(root: &Path, app: &Router, db: &Omnigraph) {
+        use serde_json::json;
+
+        // Groups cannot be empty. The operator already has every action used
+        // here, so only the member's effective grants and protection vary.
+        let deploy = async |groups: &[&str], protected: &[&str], warning: Option<&str>| {
+            let before = branch_heads(db).await;
+            let members = |group| {
+                if groups.contains(&group) {
+                    "operator, member"
+                } else {
+                    "operator"
+                }
+            };
+            let policy = format!(
+                "version: 1
+groups:
+  admins: [operator]
+  readers: [{}]
+  creators: [{}]
+  exporters: [{}]
+  alternate: [{}]
+protected_branches: [{}]
+rules:
+  - id: admins
+    allow: {{actors: {{group: admins}}, actions: [schema_apply, read, change, export, branch_create, branch_delete]}}
+  - id: readers
+    allow: {{actors: {{group: readers}}, actions: [read], branch_scope: unprotected}}
+  - id: creators
+    allow: {{actors: {{group: creators}}, actions: [branch_create], target_branch_scope: unprotected}}
+  - id: exporters
+    allow: {{actors: {{group: exporters}}, actions: [export], branch_scope: unprotected}}
+  - id: alternate
+    allow: {{actors: {{group: alternate}}, actions: [export], branch_scope: unprotected}}
+",
+                members("readers"), members("creators"), members("exporters"),
+                members("alternate"), protected.join(", ")
+            );
+            let engine =
+                omnigraph_policy::PolicyEngine::load_graph_from_source(&policy, "knowledge")
+                    .unwrap();
+            assert_eq!(
+                engine.indirect_read().unwrap().map(|witness| witness.actor),
+                warning,
+                "static advisory for {groups:?}"
+            );
+            fs::write(root.join("policy.yaml"), policy).unwrap();
+            let deployment = omnigraph_cluster::capture_deployment(root).unwrap();
+            let (next, _, _) = status(app, None).await;
+            let (code, result) = json_response(
+                app,
+                submit(&next.next_deployment_id(), &deployment, "operator-token"),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{result}");
+            assert_eq!(result["active"], true, "{result}");
+            assert_eq!(before, branch_heads(db).await, "policy change moved a head");
+        };
+        let post = |actor: &str, path: &str, body: Value| {
+            Request::post(format!("/graphs/knowledge/{path}"))
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header("authorization", format!("Bearer {actor}-token"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let insert = async |name: &str| {
+            let request = post(
+                "operator",
+                "mutate",
+                json!({
+                    "query": "query add($name: String) { insert Person { name: $name } }",
+                    "name": "add", "params": {"name": name}
+                }),
+            );
+            let (code, body) = json_response(app, request).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let commit = body["commit"]["graph_commit_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(branch_heads(db).await["main"], commit);
+            commit
+        };
+
+        deploy(&["readers", "creators"], &["main"], Some("member")).await;
+        let initial = insert("Alice").await;
+        enum Operation {
+            Query,
+            Create,
+            Export,
+        }
+        use Operation::*;
+
+        let observe = async |stage: &str,
+                             actor: &str,
+                             operation: Operation,
+                             branch: &str,
+                             expected: Option<&str>| {
+            let mut heads = branch_heads(db).await;
+            let (action, endpoint, payload) = match operation {
+                Query => (
+                    "query",
+                    "query",
+                    json!({
+                        "query": "query people() { match { $p: Person } return { $p.name } }",
+                        "name": "people", "branch": branch
+                    }),
+                ),
+                Create => ("create", "branches", json!({"name":branch, "from":"main"})),
+                Export => (
+                    "export",
+                    "export",
+                    json!({"branch":branch, "type_names":["Person"]}),
+                ),
+            };
+            let (code, body) = json_response(app, post(actor, endpoint, payload)).await;
+            let snapshot = if let Some(commit) = expected {
+                assert_eq!(code, StatusCode::OK, "{stage} {action}: {body}");
+                match operation {
+                    Create => {
+                        assert_eq!(body["from_commit_id"], commit);
+                        assert!(heads.insert(branch.into(), commit.into()).is_none());
+                    }
+                    Query => {
+                        assert_eq!(body["graph_commit_id"], commit);
+                        let mut rows: Vec<_> = body["rows"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|row| row["p.name"].as_str().unwrap())
+                            .collect();
+                        rows.sort_unstable();
+                        if commit == initial {
+                            assert_eq!(rows, ["Alice"]);
+                        } else {
+                            assert_eq!(rows, ["Alice", "Bob"]);
+                        }
+                    }
+                    Export => {
+                        // Export has no commit envelope. The one original row
+                        // must be the entire JSONL body at the retained head.
+                        assert_eq!(body["type"], "Person");
+                        assert_eq!(body["data"]["name"], "Alice");
+                    }
+                }
+                assert_eq!(heads[branch], commit);
+                if heads[branch] == initial {
+                    "initial"
+                } else {
+                    "advanced"
+                }
+            } else {
+                assert_forbidden(code, body, action);
+                "-"
+            };
+            assert_eq!(heads, branch_heads(db).await, "{stage} {action}");
+            let decision = if code.is_success() { "allow" } else { "deny" };
+            println!("OMNIGRAPH_TRACE {stage} {actor} {action}-{branch} {decision} {snapshot}");
+        };
+        let original = Some(initial.as_str());
+        observe("initial", "member", Query, "main", None).await;
+        observe("initial", "member", Create, "scratch", original).await;
+        observe("initial", "member", Query, "scratch", original).await;
+        let advanced = insert("Bob").await;
+        assert_ne!(initial, advanced);
+        observe("advanced", "operator", Query, "main", Some(&advanced)).await;
+        observe("advanced", "member", Query, "scratch", original).await;
+
+        deploy(&["readers"], &["main"], None).await;
+        observe("revoked", "member", Create, "again", None).await;
+        observe("revoked", "member", Query, "main", None).await;
+        observe("revoked", "member", Query, "scratch", original).await;
+        deploy(&["readers"], &["main", "scratch"], None).await;
+        observe("reclassified", "member", Query, "scratch", None).await;
+        deploy(&["readers"], &["main"], None).await;
+        observe("restored", "member", Query, "scratch", original).await;
+        deploy(&["exporters"], &["main"], None).await;
+        observe("export-only", "member", Query, "scratch", None).await;
+        observe("export-only", "member", Export, "scratch", original).await;
+        deploy(&["alternate"], &["main"], None).await;
+        observe("alternate", "member", Export, "scratch", original).await;
+        deploy(&[], &["main"], None).await;
+        observe("removed", "member", Query, "scratch", None).await;
+        observe("removed", "member", Export, "scratch", None).await;
+
+        // Creation and observation can also be authorized at different
+        // times. Neither policy grants both actions to this member.
+        deploy(&["creators"], &["main"], None).await;
+        observe("blind", "member", Create, "sealed", Some(&advanced)).await;
+        observe("blind", "member", Query, "sealed", None).await;
+        deploy(&["readers"], &["main"], None).await;
+        observe("later", "member", Query, "main", None).await;
+        observe("later", "member", Query, "sealed", Some(&advanced)).await;
+
+        // The grant follows the name's current class. An operator can
+        // publish a different snapshot by reusing that name.
+        observe("retained", "member", Query, "scratch", original).await;
+        let mut heads = branch_heads(db).await;
+        let delete = Request::delete("/graphs/knowledge/branches/scratch")
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header("authorization", "Bearer operator-token")
+            .body(Body::empty())
+            .unwrap();
+        let (code, body) = json_response(app, delete).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "scratch");
+        assert_eq!(heads.remove("scratch").as_deref(), original);
+        assert_eq!(branch_heads(db).await, heads);
+        observe("reused", "operator", Create, "scratch", Some(&advanced)).await;
+        observe("reused", "member", Query, "scratch", Some(&advanced)).await;
+    }
+
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("people.pg"),
@@ -2793,12 +3013,16 @@ async fn live_deployment_fixture(mode: &str) {
         // touching the managed root rather than fail activation after purge.
         graphs.retain(|graph| graph.graph_id != "peer");
     }
+    let mut tokens = vec![
+        ("operator".into(), "operator-token".into()),
+        ("reader".into(), "reader-token".into()),
+    ];
+    if mode == "temporal" {
+        tokens.push(("member".into(), "member-token".into()));
+    }
     let state = omnigraph_server::open_multi_graph_state(
         graphs,
-        vec![
-            ("operator".into(), "operator-token".into()),
-            ("reader".into(), "reader-token".into()),
-        ],
+        tokens,
         server_policy.as_ref(),
         config_path,
         false,
@@ -2843,6 +3067,11 @@ async fn live_deployment_fixture(mode: &str) {
     assert_eq!(code, StatusCode::FORBIDDEN);
     let (initial_status, _, _) = status(&app, None).await;
     let id = initial_status.next_deployment_id();
+
+    if mode == "temporal" {
+        Box::pin(changes_over_time(temp.path(), &app, &original_engine)).await;
+        return;
+    }
 
     if mode.starts_with("superseded_") {
         let post = |path: &str, body: Value| {

@@ -334,6 +334,22 @@ pub struct PolicyDecision {
     pub message: String,
 }
 
+/// An actor can transfer data between branch classes and query or export
+/// the destination, while neither operation is allowed on the source.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct IndirectRead<'a> {
+    pub actor: &'a str,
+    pub action: PolicyAction,
+    pub source_protected: bool,
+}
+
+impl IndirectRead<'_> {
+    /// Within one class the source and destination have identical visibility.
+    pub fn target_protected(&self) -> bool {
+        !self.source_protected
+    }
+}
+
 pub struct PolicyCompiler;
 
 /// One policy evaluation: an actor the policy does not know, or the allow or
@@ -691,6 +707,55 @@ impl PolicyEngine {
             }
         }
         Ok(false)
+    }
+
+    /// Find the first possible indirect read in actor ID order, preferring
+    /// branch creation to merge. See `checkCaller` in the Lean policy model.
+    /// Consider future branches too. This advisory check assumes the transfer
+    /// succeeds and makes no claim about which changes survive a merge.
+    pub fn indirect_read(&self) -> Result<Option<IndirectRead<'_>>> {
+        if self.protected_branches.is_empty() {
+            return Ok(None);
+        }
+        // main always exists, so a fork cannot create it.
+        let can_create_protected = self.protected_branches.iter().any(|name| name != "main");
+        for actor in &self.known_actors {
+            let allowed = |action, source, target| -> Result<bool> {
+                Ok(matches!(
+                    self.evaluate(actor, action, Some(source), target)?,
+                    Evaluation::Allow(_)
+                ))
+            };
+            let visible = |class| -> Result<bool> {
+                Ok(allowed(PolicyAction::Read, class, None)?
+                    || allowed(PolicyAction::Export, class, None)?)
+            };
+            // Only the direction from the hidden class to the visible one
+            // can expose data this actor cannot already see.
+            let source_protected = match (visible(true)?, visible(false)?) {
+                (false, true) => true,
+                (true, false) => false,
+                _ => continue,
+            };
+            // A load that forks needs branch_create on the very same pair
+            // plus change, so creation already covers every such witness.
+            for action in [PolicyAction::BranchCreate, PolicyAction::BranchMerge] {
+                if action == PolicyAction::BranchCreate
+                    && !source_protected
+                    && !can_create_protected
+                {
+                    continue;
+                }
+                if allowed(action, source_protected, Some(!source_protected))? {
+                    return Ok(Some(IndirectRead {
+                        actor,
+                        action,
+                        source_protected,
+                    }));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Evaluate `action` for `actor_id` against the only facts a decision may
@@ -1713,6 +1778,62 @@ rules:
             }
             assert!(engine.may_act_on_graph("act-writer").unwrap());
             assert!(!engine.may_act_on_graph("act-unknown").unwrap());
+            // Separate readers and publishers do not give one actor both grants.
+            assert_eq!(engine.indirect_read().unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn indirect_read_combines_grants_and_checks_possible_destinations() {
+        use PolicyAction::{BranchCreate, BranchMerge};
+        // Both actors can transfer by one group and see rows by the other.
+        // Policy-only checks include future branches, except a new main.
+        for (protected, scope, actions, expected) in [
+            ("", "unprotected", "branch_create", None),
+            ("main", "protected", "branch_create", None),
+            (
+                "main",
+                "protected",
+                "branch_create, branch_merge",
+                Some(BranchMerge),
+            ),
+            (
+                "main, release",
+                "protected",
+                "branch_create",
+                Some(BranchCreate),
+            ),
+            (
+                "main",
+                "unprotected",
+                "branch_merge, branch_create",
+                Some(BranchCreate),
+            ),
+            ("main", "any", "branch_create", None),
+        ] {
+            let policy = format!(
+                r#"version: 1
+protected_branches: [{protected}]
+groups:
+  authors: [zoe, amy]
+  readers: [zoe, amy]
+rules:
+  - id: transfer
+    allow: {{actors: {{group: authors}}, actions: [{actions}], target_branch_scope: {scope}}}
+  - id: see
+    allow: {{actors: {{group: readers}}, actions: [export], branch_scope: {scope}}}
+"#
+            );
+            let engine = PolicyEngine::load_graph_from_source(&policy, "knowledge").unwrap();
+            assert_eq!(
+                engine.indirect_read().unwrap(),
+                expected.map(|action| super::IndirectRead {
+                    actor: "amy",
+                    action,
+                    source_protected: scope == "unprotected",
+                }),
+                "{policy}"
+            );
         }
     }
 
