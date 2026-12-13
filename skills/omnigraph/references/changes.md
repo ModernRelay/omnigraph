@@ -99,6 +99,19 @@ A feed that reaches a user-schema change returns the blocks completed before it
 with `caught_up: false`; the next poll returns `409 change_diff_refusal`
 (`reason: schema_boundary`). Capture a new baseline, as for a retention gap.
 
+HTTP polls and the MCP `changes_poll` tool require `read` on the requested
+branch and each commit's authoring branch. A fork can inherit commits from
+a branch the caller cannot read. If the first commit is denied, the poll
+fails with `403`. Otherwise the server returns the blocks completed before
+the denial with a cursor and `caught_up: false`. The next poll from that
+cursor fails with `403` while access remains denied.
+
+For a replica, regain access and resume from the cursor or install a new
+baseline for the same branch and filters. If you lack `export`, ask an
+authorized operator for the snapshot and matching `resume_cursor`. To
+follow only changes since the fork, use `after:<commit-id>` with the
+creation receipt's `from_commit_id`.
+
 ## Recover from retention gaps
 
 Cleanup can reclaim history needed by a cursor. A `410 change_feed_gap` cannot
@@ -120,8 +133,8 @@ HTTP uses `GET /graphs/{id}/changes` for polling and
 records use the export envelope with top-level `id`, separate from user `data`.
 
 On POSIX, CLI `--out` syncs and atomically replaces the snapshot file before it
-prints the handshake to JSON stdout. Baselines require Cedar `export`; commit
-changes and feed polling require `read`.
+prints the handshake to JSON stdout. Baselines require Cedar `export`.
+Commit changes require `read` on the branch that wrote the commit.
 
 Canonical contracts: [change feeds](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/branching/changes.md)
 and [conditional mutations](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/mutations/conditional.md).

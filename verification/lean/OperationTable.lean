@@ -1,6 +1,6 @@
-import Temporal
+import Feed
 
-/-! Expected observations for lean_operation_table and lean_policy_changes_over_time.
+/-! Expected HTTP observations for operations, live policy changes and feed replay.
 The caller always addresses a live source and a fresh fork name. A merge or
 load compares admission only. The server test checks the resulting rows. -/
 open Omnigraph
@@ -126,8 +126,52 @@ private def changesOverTime : IO Unit := do
   s ← createBranch s "reused" "operator" "scratch"
   observe s "reused" "member" "query" "scratch"
 
+open Omnigraph.Feed Omnigraph.Temporal in
+private def feedOverTime : IO Unit := do
+  let observe := fun (v : View) (stage : String) (history : List Block) => do
+    let page := poll v "member" "scratch" 1 history
+    emit stage "member" "feed-scratch" page.isSome (page.bind (·.blocks.head?.map Block.id))
+    return page.map Page.pending
+  let readable := deployment ["readers"] []
+  let some rest ← observe readable "feed-open" [⟨1, "main", 1⟩, ⟨2, "main", 1⟩]
+    | throw (IO.userError "missing feed cursor")
+  let _ ← observe (deployment ["readers"]) "feed-revoked" rest
+  let _ ← observe readable "feed-restored" rest
+
+open Omnigraph.Feed in
+private def feedReplay : IO Unit := do
+  let view : Temporal.View := ⟨[⟨["act-agent"], .read, .only .unprotected⟩,
+                               ⟨["act-ada"], .read, .any⟩], ["main", "review"]⟩
+  let observe := fun (who stage branch : String) (budget : Nat) (history : List Block) => do
+    let result := poll view who branch budget history
+    let state := match result with
+      | none => "deny"
+      | some (.midBlock ..) => "partial"
+      | some (.boundary _ []) => "caught-up"
+      | some (.boundary ..) => "boundary"
+    let rows := result.map fun p =>
+      String.intercalate "," (p.blocks.map fun b => s!"{b.author}:{b.rows}")
+    IO.println s!"feed {who} {stage} {state} {rows.getD "-"}"
+    return result.map Page.pending
+  let tail : List Block := [⟨4, "scratch", 1⟩]
+  let afterMain : List Block := ⟨2, "public", 3⟩ :: ⟨3, "review", 1⟩ :: tail
+  let history := ⟨1, "main", 1⟩ :: afterMain
+  for who in ["act-agent", "act-ada"] do
+    let _ ← observe who "beginning" "scratch" 100 history
+  let agent := observe "act-agent"
+  let some token ← agent "after-main" "scratch" 2 afterMain
+    | throw (IO.userError "missing page token")
+  let some cursor ← agent "resume-2" "scratch" 2 token
+    | throw (IO.userError "missing feed cursor")
+  let _ ← agent "resume-1" "scratch" 1 token
+  let _ ← agent "cursor" "scratch" 100 cursor
+  let _ ← agent "after-fork" "scratch" 100 tail
+  let _ ← agent "requested-denied" "review" 100 []
+
 def main : IO Unit := do
   transfers
   groups
   invocations
   changesOverTime
+  feedOverTime
+  feedReplay

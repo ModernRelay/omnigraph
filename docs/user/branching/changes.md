@@ -176,6 +176,31 @@ with a different scope, or using a page token as a cursor, returns `400`.
 The HTTP route is `GET /graphs/{graph_id}/changes`. Its `cursor`, `start`,
 and `page_token` parameters are mutually exclusive.
 
+### Resume after a permission change
+
+A new fork starts at its source's snapshot. Replaying the fork's history
+can also reveal values deleted before the fork. For HTTP polls and the MCP
+`changes_poll` tool, the server checks `read` on the requested branch and
+on the branch that wrote each commit before computing its changes.
+
+If the first commit requires a permission you lack, the poll fails with
+`403`. If the server already completed blocks, it returns them with
+`caught_up: false` and a cursor just before the denied commit. The next poll
+with that cursor fails with `403` while access remains denied. No commit is
+skipped. A saved cursor can reach this boundary after an upgrade or a policy
+change.
+
+- **To keep a replica in sync**, request the missing permission and resume
+  from the saved cursor, or install a [new baseline](#recover-from-a-retention-gap)
+  for the same branch and filters. The baseline requires `export`. If you
+  have only `read`, ask an authorized operator for the snapshot and its
+  matching `resume_cursor`. Starting further ahead would leave a gap.
+- **To follow only changes since the fork**, use `--start after:<commit-id>`
+  with the `from_commit_id` from that branch's creation receipt. You can also
+  find it in [`branch list --detailed`](index.md) if you have graph-wide
+  `read` for the listing. Otherwise ask the creator. A branch name can be
+  reused, so the name on an older commit cannot identify the fork point.
+
 ## Recover from a retention gap
 
 A cursor does not prevent `cleanup` from reclaiming old history. When a feed,
@@ -213,7 +238,7 @@ resumed feed begins with commits after the captured snapshot.
 
 Baseline kind and type filters select the snapshot contents. An operation
 filter applies only to the resumed feed. Baselines require the `export`
-policy action; commit changes, diffs and feed polling require `read`. A diff
+policy action. Commit changes, diffs and feed polling require `read`. A diff
 needs `read` on the branch each side resolves to; a side the actor cannot read
 answers `404` exactly as a side that names nothing, whatever the other side
 names. The engine reads a commit whose branch was deleted while a live

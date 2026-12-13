@@ -19,7 +19,7 @@ trap 'rm -rf "$out"' EXIT
 export LEAN_PATH="$out"
 echo "Checking policy proofs with $pin"
 checker="$(lean --print-prefix)/bin/leanchecker"
-for module in Model Decisions Policy Branches Operations Temporal; do
+for module in Model Decisions Policy Branches Operations Temporal Feed; do
     echo "Compiling $module"
     lean -DwarningAsError=true -o "$out/$module.olean" "$module.lean"
     # Lean 4.36 can crash when replaying several modules in one process on
@@ -68,6 +68,7 @@ observe() {
 }
 observe integration auth_policy::lean_operation_table
 observe boot_settings lean_policy_changes_over_time
+observe integration auth_policy::change_feed_checks_read_on_the_branch_that_wrote_each_commit
 diff -u "$out/operations.txt" "$out/server.txt"
 awk 'END { print "HTTP observations matched:", NR }' "$out/server.txt"
 
