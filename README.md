@@ -220,9 +220,9 @@ See the [policy guide](docs/user/operations/policy.md).
 | **Omnigraph Studio** | browse, query and review a graph in a desktop app | [download](https://www.omnigraph.dev/studio?utm_source=github&utm_medium=readme&utm_campaign=studio) · [source](https://github.com/ModernRelay/omnigraph-studio) |
 | **HTTP / OpenAPI** | use the wire contract from any language | [HTTP guide](docs/user/operations/server.md) · [OpenAPI](openapi.json) |
 
-Match the client's HTTP contract to the server's. The 0.14 server requires
-contract `0.14`; see [client availability](docs/user/install.md#client-compatibility)
-before selecting an npm or PyPI package.
+Check the [SDK target and HTTP contract](docs/user/install.md#client-compatibility)
+before choosing a client. Several server releases speak HTTP contract `0.14`
+and support different features.
 
 ## Docs
 
