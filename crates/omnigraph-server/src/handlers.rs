@@ -5132,9 +5132,11 @@ pub(crate) async fn server_changes_feed(
     let params = parse_change_query(raw.as_deref(), CHANGE_FEED_PARAMS)?;
     validate_change_http_limit(params.limit)?;
     let branch = requested_branch(params.branch.as_deref())?;
+    let actor = actor.as_ref().map(|Extension(actor)| actor);
+    let policy = handle.policy.as_deref();
     authorize_request(
-        actor.as_ref().map(|Extension(actor)| actor),
-        handle.policy.as_deref(),
+        actor,
+        policy,
         PolicyRequest {
             action: PolicyAction::Read,
             branch: Some(branch.clone()),
@@ -5160,9 +5162,13 @@ pub(crate) async fn server_changes_feed(
     };
 
     let scope = api::change_scope(&params.kinds, &params.types, &params.ops);
-    let page = {
-        let db = &handle.engine;
-        db.poll_change_feed_under(
+    // A new poll, including a cursor or page token, uses this request's
+    // actor and policy. Reuse grants only within that poll.
+    let mut checked = std::collections::BTreeSet::new();
+    let mut failure = None;
+    let page = handle
+        .engine
+        .poll_change_feed_readable_under(
             omnigraph::changes::ChangeFeedRequest {
                 branch: Some(branch.clone()),
                 position,
@@ -5171,41 +5177,26 @@ pub(crate) async fn server_changes_feed(
                 max_bytes: None,
                 max_commits: None,
             },
+            &mut |authored| {
+                if authored == branch || checked.contains(authored) {
+                    return true;
+                }
+                if !read_decision(actor, policy, &mut failure, authored) {
+                    return false;
+                }
+                checked.insert(authored.to_owned());
+                true
+            },
             state.change_lineage(),
         )
-        .await
-        .map_err(change_route_error)?
-    };
-    // A branch's first-parent history includes the commits its source wrote
-    // before the fork. Each one is checked on the branch that wrote it: read
-    // on a fork is not read on its source. A page holding a commit the caller
-    // may not read is refused whole, never delivered with it skipped (a feed
-    // never skips a commit), and a start after the fork reads only the fork.
-    let policy = handle.policy.as_deref();
-    let actor = actor.as_ref().map(|Extension(actor)| actor);
-    let mut checked = std::collections::BTreeSet::new();
-    for block in &page.blocks {
-        let authored = block.cause.authored_branch.as_deref().unwrap_or("main");
-        if authored == branch || !checked.insert(authored) {
-            continue;
-        }
-        let decision = authorize(
-            actor,
-            policy,
-            PolicyRequest {
-                action: PolicyAction::Read,
-                branch: Some(authored.to_string()),
-                target_branch: None,
-            },
-        )?;
-        if let Authz::Denied(denied) = decision {
-            return Err(ApiError::forbidden(format!(
-                "the feed of '{branch}' from this position replays commit '{}', written on \
-                 '{authored}' before the fork; start the feed after the fork ({denied})",
-                block.cause.graph_commit_id
-            )));
-        }
+        .await;
+    if let Some(error) = failure {
+        return Err(error);
     }
+    let page = page.map_err(|error| match error {
+        OmniError::Policy(message) => ApiError::forbidden(message),
+        other => change_route_error(other),
+    })?;
     Ok(Json(api::change_feed_output(&page)))
 }
 

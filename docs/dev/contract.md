@@ -391,18 +391,21 @@ the guide has the full rules and this page keeps the promise.
    exhaustive can miss a nearer row. Its distance is exact, so it compares
    across commits. A full-text search is refused when the property is not
    yet searchable `D25`.
-5. `read:5` The change feed delivers a branch's own commits in order from a
-   cursor the caller holds and never skips one. A merge commit carries what
-   it merged, and the merged branch's own commits do not appear. A feed can
+5. `read:5` The change feed follows a branch's first-parent history in order
+   from a cursor the caller holds and never skips a commit. This includes
+   history inherited at a fork. A merge commit carries what it merged,
+   without replaying the merged branch's individual commits. A feed can
    start at any retained commit of that history. A consumer sees each commit
    at least once, and a commit delivered again is the same block with the
    same commit id, so a consumer that stores the commit id or the cursor
    with its effect applies each commit once. Two branches' feeds have no
    order between them. Reclaimed history, a schema change and a cursor from
-   an earlier branch of the same name are refusals, never silent gaps, and so
-   is a page that would deliver a commit written on a branch its caller may
-   not read, such as a fork's source before the fork. A
-   change is the net change of its commit against its first parent: the
+   an earlier branch of the same name are refusals, never silent gaps.
+   The server requires `read` on the requested branch and checks `read` on
+   the branch that wrote each commit before deriving its changes. At a
+   denial it returns any completed blocks with a cursor just before the
+   denied commit. A poll that would start with that commit is refused.
+   A change is the net change of its commit against its first parent: the
    entity after an insert, before and after an update, before a delete.
 6. `read:6` Any two commits can be compared, except across a schema change
    over tables that hold rows, which is refused.

@@ -3102,6 +3102,20 @@ impl Omnigraph {
         request: crate::changes::ChangeFeedRequest,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::ChangeFeedPage> {
+        self.poll_change_feed_readable_under(request, &mut |_| true, lineage)
+            .await
+    }
+
+    /// Poll after the caller has authorized the requested branch. Check each
+    /// commit's authoring branch before deriving changes, including on resume.
+    /// Return a completed prefix at a denial, or [`OmniError::Policy`] when
+    /// the first pending commit is denied. The cursor never passes a denial.
+    pub async fn poll_change_feed_readable_under(
+        &self,
+        request: crate::changes::ChangeFeedRequest,
+        can_read: &mut ReadCheck<'_>,
+        lineage: ChangeLineage,
+    ) -> Result<crate::changes::ChangeFeedPage> {
         let branch = request
             .branch
             .as_deref()
@@ -3167,6 +3181,7 @@ impl Omnigraph {
             &graph_identity,
             &cut,
             &request,
+            can_read,
             lineage,
         )
         .await
@@ -5981,7 +5996,8 @@ pub(crate) fn schema_for_table_key(catalog: &Catalog, table_key: &str) -> Result
 /// A caller's answer to "may it read this branch?", asked once per two-point
 /// graph diff side and, on a continuation, per commit the page token names
 /// that its side no longer resolves to ([`Omnigraph::diff_page_readable`]),
-/// and once per listed branch ([`Omnigraph::branch_list_detailed`]).
+/// per listed branch ([`Omnigraph::branch_list_detailed`]) and per feed
+/// commit ([`Omnigraph::poll_change_feed_readable_under`]).
 pub type ReadCheck<'a> = dyn FnMut(&str) -> bool + Send + 'a;
 
 /// The live graph branches, as [`Omnigraph::branch_list_detailed`] lists them.
