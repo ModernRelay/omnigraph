@@ -51,6 +51,7 @@ deployment.
 - [Storage failures and restart](operations/storage-failures.md)
 - [Server logs and traces](operations/observability.md)
 - [Authorization and actors](operations/policy.md)
+- [Review permission changes](operations/policy-changes.md)
 - [Maintenance](operations/maintenance.md)
 - [Index status](operations/index-status.md)
 - [Operate on one machine](operations/one-machine.md): memory, threads, scratch, indexes after a load, many graphs, local S3, bulk loads

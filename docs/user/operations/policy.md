@@ -218,11 +218,10 @@ already exists. A load that forks requires the same creation grant.
 The check does not predict which rows survive a merge or consider sharing
 between different actors.
 
-The check considers one policy at a time. Someone who can create
-a branch today might gain permission to read it tomorrow. Neither policy
-alone needs to trigger a warning. Removing `branch_create` leaves existing
-forks in place. When changing access, review which existing branches the
-actor can still query or export, including snapshots inherited from `main`.
+Before changing grants, [compare the applied and proposed policies](policy-changes.md)
+with `cluster plan`. Someone who can create a branch today might gain
+permission to read it tomorrow. Removing `branch_create` alone leaves
+existing forks in place.
 
 Edit the policy file or its `applies_to` bindings, then run
 `cluster apply --target NAME --config DIR` using a registered server target.

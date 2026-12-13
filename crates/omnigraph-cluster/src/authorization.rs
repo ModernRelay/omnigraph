@@ -335,6 +335,10 @@ impl AppliedPolicies {
         )
     }
 
+    pub(crate) fn cluster(&self) -> Option<&PolicyEngine> {
+        self.cluster.as_ref()
+    }
+
     pub(crate) fn graph(&self, graph: &str) -> Option<Arc<PolicyEngine>> {
         self.graphs.get(graph).cloned()
     }
