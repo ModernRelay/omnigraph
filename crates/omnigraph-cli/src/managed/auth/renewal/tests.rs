@@ -143,6 +143,30 @@ async fn retry_backoff_refuses_ambiguous_headers_and_attempts_outside_the_budget
 }
 
 #[tokio::test]
+async fn verification_transport_failure_identifies_the_session_read() {
+    let reply = || IntentReply {
+        status: 200,
+        headers: vec![("Content-Length".into(), "1024".into())],
+        body: b"{".to_vec(),
+    };
+    let api = IntentApiFixture::new(vec![reply(), reply(), reply()]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let failure = verify_session_response(&Api::new(api.origin.clone(), None).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.body["type"], "identity_verification_unavailable");
+        assert!(
+            failure.body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("verify the session")
+        );
+        api.assert_complete();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn verification_retry_after_outside_budget_preserves_original_custody() {
     let mut retry = IntentReply::json(429, json!({"type":"temporarily_unavailable"}));
     retry.headers.push(("Retry-After".into(), "30".into()));

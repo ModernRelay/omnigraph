@@ -33,6 +33,10 @@ impl GraphCommitKind {
 pub struct GraphCommit {
     pub graph_commit_id: String,
     pub graph_branch: Option<String>,
+    /// Physical origin from the catalog's lineage row. The public wire
+    /// representation exposes the logical branch name.
+    #[serde(skip)]
+    pub native_branch: Option<String>,
     pub graph_manifest_version: u64,
     /// The greatest generation among the commit's parents plus one; the
     /// genesis commit is generation 0.
@@ -957,6 +961,7 @@ pub fn graph_commit_from_manifest_row(row: crate::GraphLineageRow) -> GraphCommi
     GraphCommit {
         graph_commit_id: row.graph_commit_id,
         graph_branch: row.graph_branch,
+        native_branch: row.native_branch,
         graph_manifest_version: row.graph_manifest_version,
         generation: row.generation,
         parent_commit_id: row.parent_commit_id,
@@ -1814,6 +1819,7 @@ mod tests {
         GraphCommit {
             graph_commit_id: id.to_string(),
             graph_branch: None,
+            native_branch: None,
             graph_manifest_version: version,
             generation,
             parent_commit_id: parent.map(str::to_string),

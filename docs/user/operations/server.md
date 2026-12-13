@@ -20,6 +20,7 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
 
 For object storage, replace `./company-brain` with the cluster root, for example
 `s3://company-data/omnigraph/company-brain`.
+`--base URI` serves an empty root over another cluster root: [serve a graph shallow clone](shallow-clone-server.md).
 
 The default bind address is `127.0.0.1:8080`. `--require-all-graphs` makes any
 graph startup failure fatal. Otherwise failed graphs remain in the authorized

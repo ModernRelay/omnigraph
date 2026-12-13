@@ -1,6 +1,7 @@
 # CLI reference
 
 Use `omnigraph --help` or `omnigraph <command> --help` for exact installed flags.
+Top-level help opens with how to answer a question: `schema show`, `query`, `skill show`.
 
 ## Addressing a graph
 
@@ -66,12 +67,12 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `mutate` | Run an insert/update/delete query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create` (refused with `branch_exists` when a branch holds the name), `branch delete` (also removes a [not-ready branch](../branching/index.md#branch-workflow) and finishes a pending retirement), `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |
 | `load` | Load graph JSONL in `overwrite`, `append`, or `merge` mode | direct or served |
 | `blob get/stat/put/clear` | Read, inspect, replace or clear one Blob cell | direct or served |
-| `branch create/list/delete/merge/diff/merge-base` | Manage graph branches; `create --from-commit` starts a branch at a commit, `list --detailed` adds each branch's head, start and times, `merge --as-commit` leaves the merge unpublished, `merge --dry-run` reports the outcome or conflicts and writes nothing, `diff` reviews what a branch changed since its merge base, `merge-base` prints that base | direct or served |
+| `branch create/list/delete/merge/diff/merge-base` | Manage graph branches; `create --from-commit` starts a branch at a commit, `list --detailed` adds each branch's head, start, times, writer epoch and whether the process holds it, `merge --as-commit` leaves the merge unpublished, `merge --dry-run` reports the outcome or conflicts and writes nothing, `diff` reviews what a branch changed since its merge base, `merge-base` prints that base | direct or served |
 | `snapshot` | Show a branch snapshot: `internal_schema_version`, `graph_manifest_version`, and the datasets of one captured graph version | direct or served |
 | `commit list/show/changes/publish/drop` | Inspect history (`list --limit`/`--page-token` for one page of it, `list --unpublished` for a branch's unpublished commits, `list --unattached` for its live unattached snapshots; the two flags exclude each other and paging) or one commit's entity changes; publish an unpublished commit onto its recorded target branch (an unattached snapshot refuses with `unattached_cannot_publish`), or drop it (an unattached snapshot takes every descendant with it); `publish` and `drop` take `--as`, the reads refuse it | direct or served |
 | `diff` | Net entity changes between two points: branches or commit ids (`--from`, `--to`) | direct or served |
 | `changes poll/baseline` | Consume a branch change feed or establish a new baseline | direct or served |
-| `export` | Stream a branch as JSONL | direct or served |
+| `export` | Stream a branch as JSONL, for backup or moving a graph; query to answer a question | direct or served |
 | `schema show` | Read the accepted schema | direct or served |
 | `schema apply` | Apply a schema to a standalone graph | direct |
 | `schema plan` | Preview a schema migration | direct |
@@ -97,13 +98,13 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `config recover-operations --source DIR` | Preserve legacy folder lifecycle evidence; no operation submission | profile, local evidence |
 | `access` | Say who you are at a target and which actions its policy grants, graph-wide and on a branch ([access](targets.md#what-you-may-do-at-a-target)) | direct, server or managed |
 | `mcp` | Relay an agent's stdio MCP to the target's `/mcp` with its resource credential, bound to one graph; write tools need `--write` ([stdio agents](../operations/mcp.md#connect-a-stdio-agent)) | server or managed |
-| `studio` | Open Omnigraph Studio on a server target through an `omnigraph-studio://open` link and print it; no request or credential; `--json` adds the `binding` and `home` digests ([Open Studio](studio.md)) | server |
+| `studio` | Open Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link that names the graph by its address, and print it; no request or credential; `--json` adds the target and graph ([Open Studio](studio.md)) | server or managed |
 | `alias` | Invoke a personal stored-query alias bound to one target | served |
 | `organization list` | List the organizations you are an active member of, marking the profile's ([your organizations](managed-team.md#find-your-organizations)) | profile |
 | `organization members/invitations` | List members, set service roles, offboard and manage invitations; see [team access](managed-team.md) | profile |
 | `organization m2m-applications list/create/secret rotate/delete` | List, create and delete M2M applications; deliver and rotate their client secrets only to a file ([M2M applications](managed-m2m-applications.md)) | profile |
 | `skill export/show` | Export the agent skill built into this binary, or print one of its files ([matching skill](index.md#give-an-agent-the-matching-skill)) | local |
-| `version` | Print the package version, HTTP contract and storage formats; `--json` includes `version`, `http_contract`, `protocols` (`studio: 1`, `target: 2`, `credential: 2`, `access: 2`) and `internal_schema` (`writes`, `serves`) ([Verify](../install.md#verify)) | local |
+| `version` | Print the package version, HTTP contract and storage formats; `--json` includes `version`, `http_contract`, `protocols` (`studio: 2`, `target: 2`, `credential: 2`, `access: 2`) and `internal_schema` (`writes`, `serves`) ([Verify](../install.md#verify)) | local |
 
 ## Query inputs and output
 
@@ -187,7 +188,6 @@ that changes no entities returns `"commit": null`. On every target `load --json`
 
 `--json`, read `--format json`, and read `--format toon` preserve structured errors on stdout. `--format toon` encodes the same error document as `--format json`. Data-write and read failures
 report [whole-command outcomes and exits](../operations/troubleshooting.md#failed-data-write-commands); a refused command line exits 64.
-Verified conditional mismatches exit 4, embedded or served, when nothing else in the command ran.
 
 ### Conditional mutations
 
@@ -199,9 +199,9 @@ omnigraph mutate update_person --query queries.gq --target ./graph.omni \
 
 `--if-commit` runs the mutation only while the target branch is still at that
 commit. Any intervening commit on the branch invalidates the condition, even
-when it changed unrelated data. A mismatch has no effect and exits with code
-4, against a server or embedded; JSON output includes `precondition_failure` with `expected` and optional
-`actual` commit ids. Re-read and decide again instead of retrying blindly.
+when it changed unrelated data. A mismatch skips the mutation and exits 4 if the command had no earlier effects.
+If a direct `--claim` advanced the writer epoch first, the command reports `effects: partial` and exits 2.
+JSON output includes `precondition_failure` with `expected` and optional `actual` commit ids. Re-read the branch before choosing a new condition.
 
 ## Storage upgrade
 
@@ -211,19 +211,20 @@ omnigraph upgrade --target ./graph.omni --json
 omnigraph schema upgrade-system-columns --target ./graph.omni --check --json
 ```
 
-`omnigraph upgrade --target ADDRESS`
-converts a standalone v8, v9 (release 0.11.x) or v13 graph to v18, offline and
-in place, keeping branches and commit history, and stamps a v14 to v17 graph
-to v18 with one metadata-only commit per live branch, `main`'s recording every
-branch in the catalog, then removes the branch ref files; stop every process
-using the graph and retain a verified whole-root backup first. `--check` writes
-nothing; `--to-format` accepts 18 only. `check_passed`, `already_current` (a
-v18 graph with no ref file left) and `completed` exit 0; `check_failed` (`unsupported_source` for any
-other format below 14, `newer_than_binary` above 18, `unsupported_target`)
-and `recovery_required` (a pending attempt, finished as `recovery.action` says,
-or leftover recovery files) exit 1. The report names the formats, the route,
-the `work` counts, findings and the recovery action. Server and cluster
-addressing are refused; see [storage upgrade](../operations/upgrade.md#storage-upgrade).
+`omnigraph upgrade --target ADDRESS` converts a standalone v8, v9 (release
+0.11.x) or v13 graph to v19 offline, preserving branches and commit history.
+For v14 through v18 it stamps each live branch below v19 in one metadata-only
+commit. When crossing v18, `main` records the branch catalog before the command
+keeps the native refs that address those branches. Stop every process using the graph and retain a
+verified whole-root backup first. `--check` writes nothing. In-place conversion targets 19. A freshly created v20 graph also accepts an explicit target of 20.
+
+`check_passed`, `already_current` (a fresh v20 graph, or a fully stamped v19 graph)
+and `completed` exit 0. `check_failed` exits 1 for `unsupported_source`
+(other formats below 14), `newer_than_binary` (above 20) or `unsupported_target`.
+`recovery_required` also exits 1. Follow `recovery.action` for a pending attempt
+or leftover recovery files. The report includes the formats, route, `work`
+counts, findings and recovery action. Upgrade requires a standalone graph
+address. See [storage upgrade](../operations/upgrade.md#storage-upgrade).
 `schema upgrade-system-columns` is a separate operation on a supported standalone graph: [system-column upgrade](../operations/upgrade.md#system-column-upgrade-legacy-spellings).
 
 ## Load modes

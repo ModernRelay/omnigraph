@@ -36,12 +36,12 @@ async fn rebind(
     )
     .await
     .map_err(OmniError::storage)?;
-    let handler =
-        crate::lance_clone::configured_commit_handler(dataset.uri(), &Some(params.clone()), None)
-            .await
-            .map_err(OmniError::storage)?;
     let mut rebound = dataset.with_object_store(Arc::clone(&store), Some(params));
-    rebound.refs = Refs::new(Arc::clone(&store), handler, dataset.branch_location());
+    rebound.refs = Refs::new(
+        Arc::clone(&store),
+        dataset.commit_handler(),
+        dataset.branch_location(),
+    );
     if let Some(wrapper) = wrapper {
         super::record_probed_store(&wrapper, store);
     }
@@ -87,11 +87,8 @@ pub async fn current_control_dataset(
         .object_store(None)
         .await
         .map_err(OmniError::storage)?;
-    let params = rebound.store_params().cloned();
-    let handler = crate::lance_clone::configured_commit_handler(rebound.uri(), &params, None)
-        .await
-        .map_err(OmniError::storage)?;
-    let latest = match handler
+    let latest = match rebound
+        .commit_handler()
         .resolve_latest_location(&rebound.branch_location().path, &store)
         .await
     {
@@ -129,6 +126,7 @@ mod tests {
             size: Some(1024),
             naming_scheme: ManifestNamingScheme::V1,
             e_tag: Some("original".to_string()),
+            last_modified: None,
             identity: None,
         };
         assert!(same_location(&held, &held));

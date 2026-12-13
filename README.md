@@ -74,10 +74,10 @@ a native Rust app on GPUI, the framework behind Zed, for macOS, Windows and Linu
 
 <a href="https://www.omnigraph.dev/studio?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=studio"><img alt="Omnigraph Studio showing what a branch adds, changes and removes, inline in a table" src="https://www.omnigraph.dev/studio/studio-demo-poster.jpg" width="800"></a>
 
-Open a graph on one of your server targets in Studio:
+Open a graph of one of your server or managed targets in Studio:
 
 ```bash
-omnigraph studio --target <server> --graph <graph>
+omnigraph studio --target <target> --graph <graph>
 ```
 
 [Download Studio](https://www.omnigraph.dev/studio?utm_source=github&utm_medium=readme&utm_campaign=studio) or read [its source](https://github.com/ModernRelay/omnigraph-studio).
@@ -224,7 +224,7 @@ before selecting an npm or PyPI package.
 
 ## Docs
 
-- [0.14 highlights and upgrade actions](docs/releases/v0.14.0-overview.md) · [User guide](docs/user/index.md)
+- [0.18.0 highlights and upgrade steps](docs/releases/v0.18.0-overview.md) · [User guide](docs/user/index.md)
 - [Cluster guide](docs/user/clusters/index.md) · [Deployment guide](docs/user/deployment.md) · [CLI reference](docs/user/cli/reference.md)
 - [Schema](docs/user/schema/index.md) · [Queries](docs/user/queries/index.md) · [Search](docs/user/search/index.md) · [Policy](docs/user/operations/policy.md)
 

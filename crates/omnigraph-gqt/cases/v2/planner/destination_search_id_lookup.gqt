@@ -1,5 +1,6 @@
 # issue: none
-# notes: Destination id lookup preserves conjunctions of search membership predicates.
+# notes: Destination id lookup (60 docs against a frontier of 3, above 16 rows per
+# notes: frontier row) preserves conjunctions of search membership predicates.
 
 --- runner
 timeout_ms: 10000
@@ -51,6 +52,36 @@ edge Links: Source -> Doc
 {"type":"Doc","data":{"slug":"f28","body":"filler","summary":"filler","state":"open"}}
 {"type":"Doc","data":{"slug":"f29","body":"filler","summary":"filler","state":"open"}}
 {"type":"Doc","data":{"slug":"f30","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f31","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f32","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f33","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f34","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f35","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f36","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f37","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f38","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f39","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f40","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f41","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f42","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f43","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f44","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f45","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f46","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f47","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f48","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f49","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f50","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f51","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f52","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f53","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f54","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f55","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f56","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f57","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f58","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f59","body":"filler","summary":"filler","state":"open"}}
+{"type":"Doc","data":{"slug":"f60","body":"filler","summary":"filler","state":"open"}}
 {"edge":"Links","from":"root","to":"hit"}
 {"edge":"Links","from":"root","to":"body-only"}
 {"edge":"Links","from":"root","to":"summary-only"}

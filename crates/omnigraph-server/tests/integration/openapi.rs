@@ -203,6 +203,7 @@ const EXPECTED_PATHS: &[&str] = &[
     "/cluster/deployments",
     "/cluster/deployments/{deployment_id}",
     "/graphs/{graph_id}/snapshot",
+    "/graphs/{graph_id}/index-status",
     "/graphs/{graph_id}/blob",
     "/graphs/{graph_id}/query",
     "/graphs/{graph_id}/export",
@@ -917,7 +918,7 @@ fn openapi_raw_graph_batch_has_ndjson_body_and_logical_result() {
     assert!(operation["requestBody"]["content"]["application/x-ndjson"].is_object());
     assert_eq!(
         operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/GraphBatchLoadOutput"
+        "#/components/schemas/LoadReportOutput"
     );
     let parameters = operation["parameters"].as_array().unwrap();
     for name in ["branch", "from", "mode"] {
@@ -927,13 +928,13 @@ fn openapi_raw_graph_batch_has_ndjson_body_and_logical_result() {
         );
     }
 
-    let props = doc["components"]["schemas"]["GraphBatchLoadOutput"]["properties"]
+    let props = doc["components"]["schemas"]["LoadReportOutput"]["properties"]
         .as_object()
         .unwrap();
     for field in ["branch", "nodes", "edges", "total_entities"] {
         assert!(props.contains_key(field));
     }
-    assert_commit_field(&doc, "GraphBatchLoadOutput", false);
+    assert_commit_field(&doc, "LoadReportOutput", false);
     assert!(!props.contains_key("tables"));
     assert!(!props.contains_key("table_key"));
 
@@ -1093,8 +1094,7 @@ const EXPECTED_SCHEMAS: &[&str] = &[
     "ExportRequest",
     "HealthOutput",
     "GraphBatchDeclarationOutput",
-    "GraphBatchLoadOutput",
-    "IngestOutput",
+    "LoadReportOutput",
     "IngestRequest",
     "KeyConflictOutput",
     "LoadMode",
@@ -1366,9 +1366,19 @@ fn ingest_request_schema_has_expected_fields() {
 }
 
 #[test]
-fn ingest_output_schema_has_expected_fields() {
+fn load_report_schema_has_expected_fields_and_is_the_answer_of_both_load_routes() {
     let doc = openapi_json();
-    let schema = &doc["components"]["schemas"]["IngestOutput"];
+    // One type answers both JSONL doors (and the MCP `load` tool), so their
+    // fields agree by construction.
+    for route in ["/graphs/{graph_id}/load", "/graphs/{graph_id}/load/ndjson"] {
+        assert_eq!(
+            doc["paths"][route]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+                ["$ref"],
+            "#/components/schemas/LoadReportOutput",
+            "{route}"
+        );
+    }
+    let schema = &doc["components"]["schemas"]["LoadReportOutput"];
     let props = schema["properties"].as_object().unwrap();
     assert!(props.contains_key("uri"));
     assert!(props.contains_key("branch"));
@@ -1378,7 +1388,17 @@ fn ingest_output_schema_has_expected_fields() {
     assert!(props.contains_key("nodes"));
     assert!(props.contains_key("edges"));
     assert!(props.contains_key("total_entities"));
-    assert_commit_field(&doc, "IngestOutput", false);
+    assert_commit_field(&doc, "LoadReportOutput", false);
+    for field in [
+        "status",
+        "rejected_count",
+        "rejected",
+        "timings",
+        "indexes_not_current",
+    ] {
+        assert!(props.contains_key(field), "{field}");
+    }
+    assert!(!props.contains_key("check"));
     assert!(!props.contains_key("tables"));
 }
 
@@ -1490,8 +1510,7 @@ fn error_output_schema_has_expected_fields() {
             .iter()
             .any(|field| field == "full_text_index_rebuild_required")
     );
-    // A refused branch start is an optional detail; `POST /branches` declares
-    // its 409 and its 410 (a commit cleanup no longer retains) with it.
+    // A commit-specific refusal carries its reason. A released snapshot has its own code.
     let branch_start = &props["branch_start_refusal"];
     assert!(
         branch_start["oneOf"]
@@ -1503,7 +1522,6 @@ fn error_output_schema_has_expected_fields() {
     assert_eq!(
         doc["components"]["schemas"]["BranchStartRefusalReason"]["enum"],
         serde_json::json!([
-            "not_retained",
             "schema_changed",
             "earlier_storage_format",
             "branch_deleted",
@@ -1520,12 +1538,15 @@ fn error_output_schema_has_expected_fields() {
             "POST /branches {status}"
         );
     }
-    for status in ["409", "410"] {
+    for (status, code) in [
+        ("409", "branch_start_refusal"),
+        ("410", "snapshot_released"),
+    ] {
         assert!(
             create[status]["description"]
                 .as_str()
                 .unwrap()
-                .contains("branch_start_refusal"),
+                .contains(code),
             "POST /branches {status} must name the refusal detail"
         );
     }
@@ -1807,8 +1828,10 @@ fn error_code_schema_has_expected_variants() {
             "request_timeout",
             "conflict",
             "branch_start_refusal",
+            "snapshot_released",
             "unattached_cannot_publish",
             "writer_fenced",
+            "staged_object_expired",
             "branch_exists",
             "branch_deleted",
             "branch_not_ready",

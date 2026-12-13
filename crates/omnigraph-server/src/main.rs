@@ -4,9 +4,9 @@ use std::sync::LazyLock;
 use clap::Parser;
 use color_eyre::eyre::Result;
 use omnigraph_server::{
-    McpSettings, load_server_settings, load_server_settings_with_bootstrap_handoff,
-    load_server_settings_with_identity_trust, resolve_shutdown_grace, serve_with_data_token_trust,
-    serve_with_mcp_settings,
+    McpSettings, load_server_settings, load_server_settings_over_base,
+    load_server_settings_with_bootstrap_handoff, load_server_settings_with_identity_trust,
+    resolve_shutdown_grace, serve_with_data_token_trust, serve_with_mcp_settings,
 };
 
 /// `-V`: the version this binary reports, as `/healthz` reports it.
@@ -33,6 +33,16 @@ struct Cli {
     /// The server's only boot source (RFC-011 cluster-only).
     #[arg(long)]
     cluster: Option<PathBuf>,
+    /// Read the `--cluster` storage root through this applied cluster root (a
+    /// graph shallow clone): every write lands under `--cluster` and the base
+    /// is never written. Both are `file://` or `s3://` roots of one backend.
+    #[arg(
+        long,
+        value_name = "URI",
+        requires = "cluster",
+        conflicts_with_all = ["bootstrap_handoff", "data_token_trust", "oidc_identity_trust"]
+    )]
+    base: Option<String>,
     /// Claim the exact receipt of a fresh empty S3 bootstrap. Administrator-only
     /// boot input, at most 16 KiB of strict JSON. Not a restart or recovery path;
     /// any failure retains ownership and requires operator investigation.
@@ -123,13 +133,27 @@ async fn run(cli: Cli) -> Result<()> {
             serve_with_data_token_trust(settings).await
         }
         _ => {
-            let mut settings = load_server_settings(
-                cli.cluster.as_ref(),
-                cli.bind,
-                cli.unauthenticated,
-                cli.require_all_graphs,
-            )
-            .await?;
+            let mut settings = match cli.base.as_deref() {
+                Some(base) => {
+                    load_server_settings_over_base(
+                        cli.cluster.as_ref(),
+                        base,
+                        cli.bind,
+                        cli.unauthenticated,
+                        cli.require_all_graphs,
+                    )
+                    .await?
+                }
+                None => {
+                    load_server_settings(
+                        cli.cluster.as_ref(),
+                        cli.bind,
+                        cli.unauthenticated,
+                        cli.require_all_graphs,
+                    )
+                    .await?
+                }
+            };
             settings.shutdown_grace = resolve_shutdown_grace(cli.shutdown_grace_seconds)?;
             serve_with_mcp_settings(settings, mcp).await
         }

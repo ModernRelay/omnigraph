@@ -1,0 +1,223 @@
+import Std
+
+/-! Executable policy model. Name validation and group resolution precede
+this model. Each policy governs one graph or management bundle. Keeping the
+executable definitions separate lets us test the decision table against
+deliberately altered copies without changing or disabling any proofs. -/
+namespace Omnigraph
+
+inductive Action where
+  | read | exportData | change | schemaApply | branchCreate | branchDelete
+  | branchMerge | branchClaim | commitPublish | commitDrop | maintain
+  | reclaim | admin | graphList | invokeQuery | configManage
+  deriving DecidableEq, Repr
+
+def actions : List (Action × String) := [
+  (.read, "read"), (.exportData, "export"), (.change, "change"),
+  (.schemaApply, "schema_apply"), (.branchCreate, "branch_create"),
+  (.branchDelete, "branch_delete"), (.branchMerge, "branch_merge"),
+  (.branchClaim, "branch_claim"), (.commitPublish, "commit_publish"),
+  (.commitDrop, "commit_drop"), (.maintain, "maintain"), (.reclaim, "reclaim"),
+  (.admin, "admin"), (.graphList, "graph_list"), (.invokeQuery, "invoke_query"),
+  (.configManage, "config_manage")]
+
+inductive Kind where
+  | graph | server | cluster
+  deriving DecidableEq, Repr
+
+def Action.resource : Action → Kind
+  | .graphList => .server
+  | .configManage => .cluster
+  | _ => .graph
+
+def Kind.accepts (bundle resource : Kind) : Bool :=
+  bundle == resource || (bundle == .cluster && resource == .server)
+
+inductive Axis where
+  | source | target | neither
+  deriving DecidableEq, Repr
+
+def Action.axis : Action → Axis
+  | .read | .exportData | .change | .maintain => .source
+  | .branchCreate | .branchDelete | .branchMerge | .branchClaim
+  | .schemaApply | .commitPublish | .commitDrop => .target
+  | .admin | .reclaim | .invokeQuery | .graphList | .configManage => .neither
+
+inductive Branch where
+  | «protected» | unprotected
+  deriving DecidableEq, Repr
+
+def classify (protectedNames : List String) (name : String) : Branch :=
+  if name ∈ protectedNames then .protected else .unprotected
+
+/-- none denotes an omitted slot. Defaulting to main happens in particular routes. -/
+abbrev Slot := Option Branch
+
+def Axis.select (source target : Slot) : Axis → Slot
+  | .source => source
+  | .target => target
+  | .neither => none
+
+inductive Scope where
+  | any
+  | only (branch : Branch)
+  deriving DecidableEq, Repr
+
+def Scope.admits (scope : Scope) (slot : Slot) : Bool :=
+  match scope with
+  | .any => true
+  | .only b => slot == some b
+
+abbrev Actor := String
+
+/-- One resolved group per rule. An actor may occur in many groups. -/
+structure Rule where
+  members : List Actor
+  actions : List Action
+  source : Option Scope := none
+  target : Option Scope := none
+  deriving Repr
+
+def Rule.validFor (r : Rule) (k : Kind) (a : Action) : Bool :=
+  k.accepts a.resource &&
+  (r.source.isNone || a.axis == .source) &&
+  (r.target.isNone || a.axis == .target)
+
+/-- The action, resource and scope checks of the typed loaders. -/
+def Rule.valid (r : Rule) (k : Kind) : Bool :=
+  match r.actions with
+  | [] => false
+  | first :: _ => !r.members.isEmpty && decide r.actions.Nodup && r.actions.all fun a =>
+      a.resource == first.resource && r.validFor k a
+
+/-- Declarative meaning before expansion into single-action permits. -/
+def Rule.grants (r : Rule) (who : Actor) (a : Action) (s t : Slot) : Prop :=
+  who ∈ r.members ∧ a ∈ r.actions ∧
+  (r.source.getD .any).admits s ∧ (r.target.getD .any).admits t
+
+abbrev NamedRule := String × Rule
+
+/-- Select the lexicographically first original ID satisfying the declarative grant. -/
+def matched (rules : List NamedRule) (who : Actor) (a : Action) (s t : Slot) :
+    Option String :=
+  (rules.filterMap fun (id, r) =>
+    letI : Decidable (r.grants who a s t) := by unfold Rule.grants; infer_instance
+    if r.grants who a s t then some id else none).min?
+
+structure Permit where
+  members : List Actor
+  action : Action
+  scope : Scope
+  deriving Repr
+
+abbrev Policy := List Permit
+
+def Rule.expand (r : Rule) (a : Action) : Permit :=
+  ⟨r.members, a, r.source.getD (r.target.getD .any)⟩
+
+def compile (rules : List Rule) : Policy :=
+  rules.flatMap fun r => r.actions.map r.expand
+
+def allows (p : Policy) (who : Actor) (a : Action) (s t : Slot) : Bool :=
+  p.any fun g => decide (who ∈ g.members) && a == g.action && g.scope.admits (a.axis.select s t)
+
+/-- A syntactic graph grant, including reserved and direct-only actions.
+The protected class is possible only if the policy names a protected branch. -/
+def classes (hasProtected : Bool) : List Branch :=
+  if hasProtected then [.protected, .unprotected] else [.unprotected]
+
+def mayAct (p : Policy) (who : Actor) (hasProtected : Bool) : Bool :=
+  actions.any fun (a, _) => a.resource == .graph &&
+    (classes hasProtected).any fun b => allows p who a (some b) (some b)
+
+/-! Branch data visibility for a fixed policy. An edge is a possible
+transfer conditional on success. It abstracts away storage, branch lifetimes,
+merge conflicts and row selection. -/
+
+/-- A fork begins at a branch head or a commit attributed to its authoring
+branch. An existing-target load is a change and has no transfer edge. -/
+inductive Operation where
+  | create | merge | forkLoad
+  deriving DecidableEq, Repr
+
+structure Edge where
+  op : Operation
+  source : Branch
+  target : Branch
+  deriving DecidableEq, Repr
+
+def reads (p : Policy) (actor : Actor) (b : Branch) : Bool :=
+  allows p actor .read (some b) none
+
+/-- Export also grants snapshot access. This models these two observations only. -/
+def seesRows (p : Policy) (actor : Actor) (b : Branch) : Bool :=
+  reads p actor b || allows p actor .exportData (some b) none
+
+def changes (p : Policy) (actor : Actor) (b : Branch) : Bool :=
+  allows p actor .change (some b) none
+
+/-- Current served checks after resolving the source and destination. -/
+def transfer (p : Policy) (actor : Actor) (e : Edge) : Bool :=
+  let grant := fun a => allows p actor a (some e.source) (some e.target)
+  match e.op with
+  | .create => grant .branchCreate
+  | .merge => grant .branchMerge
+  | .forkLoad => changes p actor e.target && grant .branchCreate
+
+/-- A candidate authorization rule, as in #1586. -/
+def guarded (p : Policy) (actor : Actor) (e : Edge) : Bool :=
+  transfer p actor e && reads p actor e.source
+
+/-- Policy consistency for a single caller who can observe the destination.
+The domain is explicit so a deployment can restrict feasible transitions. -/
+abbrev Access := Actor → Branch → Bool
+abbrev Admission := Actor → Edge → Bool
+
+/-- The only actors who can get a positive decision occur in a permit. -/
+def participants (p : Policy) : List Actor := (p.flatMap Permit.members).eraseDups
+
+/-- Static check of the caller implication, without changing any permissions. -/
+def checkCaller (p : Policy) (visible : Access) (domain : List Edge) : Bool :=
+  (participants p).all fun actor => domain.all fun e =>
+    !(transfer p actor e && visible actor e.target) || visible actor e.source
+
+/-- Search participants in lexical order and edges in the supplied order.
+Keep the witness typed until it reaches the comparison table. -/
+def findViolation (p : Policy) (visible : Access) (domain : List Edge) : Option (Actor × Edge) :=
+  let cases := ((participants p).mergeSort).flatMap fun who =>
+    domain.map fun e => (who, e)
+  cases.find? fun (who, e) =>
+    transfer p who e && visible who e.target && !visible who e.source
+
+/-- Same-class edges preserve access automatically. Assume future branch
+names are possible. A fresh protected destination cannot be main. -/
+def advisoryDomain (hasProtected hasNamedProtected : Bool) : List Edge :=
+  if !hasProtected then [] else
+    [⟨.create, .protected, .unprotected⟩] ++
+    (if hasNamedProtected then [⟨.create, .unprotected, .protected⟩] else []) ++
+    [⟨.merge, .protected, .unprotected⟩, ⟨.merge, .unprotected, .protected⟩]
+
+/-- The graph policy used by the Cedar comparison. main is protected and
+scratch is unprotected. Both groups may create a scratch branch. -/
+def forkRules : List Rule := [
+  { members := ["member"], actions := [.read, .change], source := some (.only .unprotected) },
+  { members := ["member"], actions := [.branchCreate, .branchMerge],
+    target := some (.only .unprotected) },
+  { members := ["other"], actions := [.read], source := some .any },
+  { members := ["other"], actions := [.branchCreate], target := some (.only .unprotected) }]
+
+def forkPolicy := compile forkRules
+
+def fromMain (op : Operation) : Edge := ⟨op, .protected, .unprotected⟩
+
+def blind : Policy := [⟨["writer"], .branchCreate, .any⟩]
+
+def exportOnly : Policy := [⟨["writer"], .branchCreate, .only .unprotected⟩,
+                             ⟨["writer"], .exportData, .only .unprotected⟩]
+
+/-- A static check must consider all of an actor's groups together. -/
+def overlapping : List Rule := [
+  { members := ["member"], actions := [.branchCreate], target := some (.only .unprotected) },
+  { members := ["member", "other"], actions := [.read], source := some (.only .unprotected) }]
+
+end Omnigraph

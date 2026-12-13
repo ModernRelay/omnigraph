@@ -5,6 +5,43 @@ them: the classic criteria, a design flow, and the principles that matter once
 many agents read and write the same graph. For syntax, decorators and
 evolution mechanics, see [`schema.md`](schema.md).
 
+## In short
+
+Omnigraph schemas are ontologies, and when many agents share one graph the
+schema is their coordinate system: it decides where a fact goes, what a stored
+value means, and which paths agents reason along. Design for **convergence**:
+two agents given the same input should write the same graph and read the same
+meaning back. Decide conservatively what to model; once modeled, constrain
+precisely, because changing a commitment later is a rebuild (adding
+`@key`/`@range`/`@check`, an edge `@unique` or a required edge to an existing
+type, raising an edge's `@card` minimum or lowering its maximum, removing a
+constraint from a property that stays, and `T` → `T?` are refused; `@index`
+additions, nullable additions, enum widening, widening a `@card` range,
+renames, drops, `T?` → `T` and a node `@unique` apply in place, the last two
+only when the stored rows already satisfy them).
+
+In short: Gruber's five criteria (clarity · coherence · extendibility · minimal
+encoding bias · minimal commitment) · neither too loose (one meaning, many
+encodings) nor too tight (a meaning with no encoding): tight where agents must
+converge, open at declared extension points · write the questions as `.gq`
+first ·
+design identity first (`@key`, keyed edges, find before create) · kinds are
+types, roles are edges · put a fact on what determines it · keep attribution,
+justification, confidence and time on separate axes · provenance is structural
+(`Claim` → fact, `Actor`, `Source`), never a free-text `source` field · layer
+extracted and synthesized knowledge over raw spans, with lineage back to them,
+keyed per fact (span + extractor + statement digest) · store decisions, compute
+derived facts · narrow types and closed vocabularies · constraints in the
+schema; rules it cannot express as `GraphPolicy` nodes agents lint the graph
+against, including an orphan check per required link (`@card` counts a node
+only when a write touches it) · compose around shared identities (modules add
+facets, never modify the core) from general primitives that combine · optimize
+retrieval: links for recall, specific edges, filters and answer-sized units for
+precision · write names, `@description` and `@instruction` for a reader without
+context · never repurpose a field · measure convergence with two independent
+encoders. Full text with Omnigraph
+mappings: [`references/schema-design.md`](schema-design.md).
+
 ## Contents
 
 - [Foundations: Gruber's five criteria](#foundations-grubers-five-criteria)

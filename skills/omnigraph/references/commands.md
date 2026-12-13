@@ -3,13 +3,13 @@
 ## Contents
 - Command index
 - Version-matched skill (skill export, skill show)
-- Inspect state (snapshot, export)
+- Inspect and copy state (snapshot, export)
 - Branches · commits · changes · graphs
 - Blob values (get, stat, put, clear)
 - Schema · offline storage upgrade · lint · embed · init
 - Load (bulk JSONL)
 - Query / mutate
-- Maintenance (optimize, index build and rebuild, cleanup)
+- Maintenance (optimize, index status, build and rebuild, cleanup)
 - Stored queries
 - Operator config & credentials
 - MCP for agents (mcp)
@@ -35,7 +35,7 @@ prints the exact flags of the installed binary.
 | `load` | — | Bulk-load JSONL; `--mode` is required. CSV loads are `load csv` statements run through `mutate` |
 | `branch` | `create` `list` `delete` `merge` `diff` `merge-base` | Manage graph branches; `diff` reviews what a branch changed since its merge base, `merge-base` prints that base |
 | `snapshot` | — | Show one branch's types, entity counts and dataset versions |
-| `export` | — | Stream a branch as JSONL |
+| `export` | — | Stream a branch as JSONL, for backup or moving a graph |
 | `diff` | — | Net entity changes between two read targets (branch heads or graph commit ids) |
 | `blob` | `get` `stat` `put` `clear` | Read, inspect, replace or clear one Blob cell |
 | `commit` | `list` `show` `changes` `publish` `drop` | Read history; publish or drop an unpublished commit |
@@ -45,7 +45,7 @@ prints the exact flags of the installed binary.
 | `init` | — | Create a graph from a `.pg` schema |
 | `upgrade` | — | Convert a standalone graph's storage offline |
 | `optimize` | — | Compact data and reconcile declared indexes on `main` |
-| `index` | `build` `rebuild` | Build a branch's missing or lagging indexes; replace its full-text indexes |
+| `index` | `status` `build` `rebuild` | Report each declared index's state (a read, also served); build a branch's missing or lagging indexes; replace its full-text indexes |
 | `cleanup` | — | Delete table versions no retained graph commit pins (destructive) |
 | `lint` | — | Validate `.gq` source against a schema or a graph |
 | `queries` | `validate` `list` | Check a cluster's stored queries; list a cluster's or a served graph's |
@@ -60,7 +60,7 @@ prints the exact flags of the installed binary.
 | `config` | `validate` `rename-profile` `rename-target` `recover-rename` `recover-operations` | Validate/edit operator bindings or preserve legacy operation evidence |
 | `access` | — | Say who you are at a target and which actions its policy grants, graph-wide and on a branch |
 | `mcp` | — | Relay an agent's stdio MCP to an existing server or managed target's `/mcp`, bound to one graph; read-only tools unless `--write` |
-| `studio` | — | Open Omnigraph Studio on an existing server target through an `omnigraph-studio://open` link, and print the link |
+| `studio` | — | Open Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link, and print the link |
 | `skill` | `export` `show` | Export or print this skill as built into the CLI |
 | `version` | — | Print the CLI version, the HTTP contract it speaks and the storage formats it writes and serves; `--json` prints them as one object |
 
@@ -83,7 +83,7 @@ in the directory is touched. `--json` reports the `files` written,
 `skill_version`, `cli_version` and `http_contract`. The command reads no
 configuration and needs no graph, server or network.
 
-## Inspect State
+## Inspect and Copy State
 
 ### `snapshot` — node/edge types and entity counts
 
@@ -94,13 +94,16 @@ omnigraph snapshot --target $REPO --branch main --json
 Returns every node/edge type with entity counts and published dataset versions.
 Use it to verify a load or inspect the graph shape.
 
-### `export` — full JSONL dump
+### `export` — full JSONL copy
 
 ```bash
 omnigraph export --target $REPO --branch main > graph.jsonl
 ```
 
-Streams all nodes and edges as JSONL. The right tool for large-snapshot inspection. Don't try to page through the whole graph with read queries.
+Streams every node and edge as JSONL: a backup, or the input for loading the
+graph elsewhere. Never export to answer a question or check a result, and never
+read an export from the screen or a pipe: a graph can hold millions of records.
+Query instead, and select, count and order in the query.
 
 Filter by type:
 
@@ -149,7 +152,8 @@ All support `--json`. `--from` and `--into` default to `main`. `branch create
 `--as-commit` leaves the merge unpublished until `commit publish`. Neither
 combines with `--delete-branch`.
 A served `branch delete --json` needs `--yes`. `branch list --detailed` adds
-each branch's head, the branch (`from`) and commit (`from_commit_id`) it
+the branch's `writer_epoch`, whether the answering process holds it (`held`),
+its head, and the branch (`from`) and commit (`from_commit_id`) it
 started from, and `created_at`/`updated_at`, without reading commit history.
 
 The same operations are GQ branch statements, useful when a client already
@@ -358,6 +362,27 @@ Only those are pending: a rebuild that fails for another reason, a storage
 failure for one, fails the command.
 The remedy for `FullTextIndexRequired` on any branch.
 
+### `index status` - the state of every declared index
+
+```bash
+omnigraph index status --target "$REPO" --branch main --json   # direct or served
+curl "$SERVER/graphs/$GRAPH/index-status?branch=main"          # the same report, a read
+```
+
+A read: it builds nothing. Each declared index of a branch is `current`, `missing`
+(declared, never built), `lagging` (built, but entities written since are not covered, a vector
+index is split, or coverage is unknown), `incompatible` (a full-text index this binary must refuse
+until `index rebuild --kind full-text`, decided by the verifier a search uses), `unbuildable` (a
+vector property with no vectors yet) or `unsupported` (a multi-property `@index` or a list
+property: a standing declaration fact no command clears), with a `reason` token, a `remedy` token (`index_build`, `full_text_rebuild`, `load_vectors`, `schema_change`, `none`), a `message`, and `entities_indexed` / `entities_unindexed`. A load builds no index, so a
+loaded type reports `missing` until `index build` (a served cluster: its `optimize` operation,
+which builds missing declared indexes). The same state is reported by a load receipt (`load
+--json`, `POST /load`, `POST /load/ndjson`, a `load csv` statement's change output) as
+`indexes_not_current` (or `index_check_error` when the check itself failed), by `GET /readyz` as
+counts by state in `index_counts` (no names; a background probe at most about a minute old; alert
+on every count but `unsupported`), and by `upgrade --check` in its `indexes` section, one entry
+per branch.
+
 ### `index rebuild` — explicit analyzer upgrade
 
 ```bash
@@ -368,9 +393,9 @@ omnigraph index rebuild --kind full-text --target "$REPO" --branch main --json
 
 Direct storage only; `--target <root> --graph <id>` also works. Stop overlapping
 writers, preserve a verified whole-store backup, and rebuild every live branch
-that needs search when moving from uncertified pre-Lance-11 indexes. Certified
-Lance 11 indexes remain compatible under Lance 13 and need no rebuild solely
-for that dependency change. Do not mix fleets across an incompatible analyzer
+that needs search when the selected index is uncertified or uses an older
+analyzer generation. Full-text indexes built on Lance 11 or 13 require a rebuild
+on Lance 15, whose English analyzer keeps negation. Do not mix fleets across an incompatible analyzer
 transition. Rebuilds use default English analysis, replacing custom tokenizer
 settings; JSON `warnings` reports this for actual work. Check the selected
 `branch`, `graph_commit_id`, and `rebuilt_indexes`; an empty list/null commit is
@@ -402,6 +427,15 @@ and deleted branches' refs once nothing needs them. Branch
 deletion and `optimize` leave this reclamation to `cleanup`. On a cluster
 graph the applied policy judges the `--as` actor: `reclaim` for `cleanup`,
 `maintain` for `optimize` and `index`.
+On a graph with a claimed `main`, confirmed cleanup checks that this handle
+still owns the claim before inventory and before the sweep, even when nothing can be reclaimed.
+For direct cleanup on a stopped cluster, pass `--confirm --claim` together and
+use an actor with both `branch_claim` and `reclaim`. If the claim succeeded and
+cleanup was denied, retry with both permissions and `--claim`. Keep writers
+stopped until cleanup finishes. On a fresh v20 graph, rerunning the same
+cleanup after taking the writer claim finishes the pending release or resumes
+its sweep. A fork or merge that returns `snapshot_released` needs a retained
+snapshot.
 
 ## Stored Queries
 
@@ -510,12 +544,18 @@ bridge never starts a server. A lost answer is never resent: an
 omnigraph studio --target staging --graph knowledge --json
 ```
 
-`omnigraph studio` opens Omnigraph Studio on an existing server target with an
-`omnigraph-studio://open?target=NAME&binding=…&home=…[&graph=G]` link, prints
-the link and exits. It sends no request and reads no credential; Studio
-resolves the target itself and refuses a link whose `binding` or `home`
-digest differs from what `target inspect NAME --json` reports in its own
-operator home. Direct and managed targets refuse with
+`omnigraph studio` opens Omnigraph Studio on a graph of a server or managed
+target, prints the link and exits. The graph is `--graph`, else the target's
+`default_graph`; with neither it refuses with `graph_required`. The
+`omnigraph-studio://graph` link names the graph by its address, so it opens on
+any computer whose Studio can reach it:
+`server=URL&graph=G` for a server target, and
+`api=URL&organization=ORG&cluster=ID&incarnation=ID&graph=G` for a managed
+target, whose profile gives the control plane's `api` (any route) and the
+organization. URLs are canonical: lower-case host, no default port, no
+trailing `/`. It sends no request,
+reads no credential and carries no secret. A control-only managed target (no
+`endpoint`) refuses with `target_incompatible`; direct targets refuse with
 `target_kind_unsupported`. Where nothing opens Studio's links it prints the
 link and refuses with `studio_unavailable`; it never opens a browser. See
 [Open Studio](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/studio.md).

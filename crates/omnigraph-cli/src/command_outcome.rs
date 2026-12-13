@@ -3,6 +3,7 @@
 //! durable operation authority.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use color_eyre::Report;
 use omnigraph_api_types::{
@@ -32,12 +33,20 @@ pub(crate) enum CommandKind {
     Read,
 }
 
+/// The effect preceding the current embedded write. A claim confirms its
+/// manifest version; building clone storage can leave its marker behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PriorWrite {
+    StorageSetup,
+    PublishedClaim,
+}
+
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Evidence {
     kind: CommandKind,
     dispatched: usize,
     writable_open: bool,
-    storage_wrote: bool,
+    prior_write: Option<PriorWrite>,
     last_request_effectful: bool,
     http_status: Option<u16>,
     retry_after: Option<String>,
@@ -56,7 +65,7 @@ tokio::task_local! {
 /// The kind of a command whose failure reports an outcome. Commands with
 /// their own failure reports (`lint`, `queries validate`, the target and
 /// credential commands, the MCP bridge, which answers each relayed request
-/// itself, cluster and managed commands) and maintenance report
+/// itself, cluster and managed commands) and other maintenance commands report
 /// none yet. The match is exhaustive, so a
 /// new command declares how its failure reads.
 pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
@@ -73,6 +82,7 @@ pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
         | Command::Changes { .. }
         | Command::Access(_) => Some(Read),
         Command::Load(_) | Command::Mutate(_) => Some(Write),
+        Command::Cleanup(args) if args.confirm => Some(Write),
         Command::Branch { command, .. } => Some(match command {
             // A dry run is a read of both branches; it writes nothing.
             BranchCommand::Merge { dry_run: true, .. } => Read,
@@ -187,6 +197,18 @@ pub(crate) fn dispatched(method: &reqwest::Method) {
     });
 }
 
+/// A verified refusal settled the last write attempt without effects. It
+/// cannot make a later request's failure look like a compound write.
+pub(crate) fn settle_refused_retry() {
+    update(|state| {
+        debug_assert!(state.last_request_effectful && state.dispatched > 0);
+        state.dispatched -= 1;
+        state.last_request_effectful = false;
+        state.http_status = None;
+        state.retry_after = None;
+    });
+}
+
 pub(crate) fn response(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,
@@ -211,6 +233,30 @@ pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<String
     values.next().is_none().then(|| value.to_owned())
 }
 
+/// Honor the one Retry-After hint when present, with the local backoff as
+/// the minimum. Duplicate or unreadable headers cannot schedule a retry.
+pub(crate) fn retry_delay(
+    headers: &[reqwest::header::HeaderValue],
+    backoff: Duration,
+) -> Option<Duration> {
+    let value = match headers {
+        [] => return Some(backoff),
+        [value] => value.to_str().ok()?.trim(),
+        _ => return None,
+    };
+    let delay = if value.bytes().all(|b| b.is_ascii_digit()) {
+        Duration::from_secs(value.parse().ok()?)
+    } else {
+        let date =
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+                .ok()?;
+        (date - time::OffsetDateTime::now_utc())
+            .max(time::Duration::ZERO)
+            .unsigned_abs()
+    };
+    Some(backoff.max(delay))
+}
+
 /// A remote conditional refusal closes only its request. Earlier dispatched
 /// work in the command prevents promotion to the whole-command exit 4.
 pub(crate) fn single_request() -> bool {
@@ -229,12 +275,10 @@ pub(crate) fn writable_open() {
     update(|state| state.writable_open = true);
 }
 
-/// Building the command's storage wrote before the engine ran, as read-through
-/// storage under `--base` writes a new clone root's `__clone/created` marker.
-/// An engine error then covers only the engine's part, so it no longer says
-/// that the command took no effect.
-pub(crate) fn storage_wrote() {
-    update(|state| state.storage_wrote = true);
+/// Record an effect before the next embedded write. An acknowledged claim
+/// follows a completed storage open. A later storage setup can itself fail.
+pub(crate) fn record_prior_write(effect: PriorWrite) {
+    update(|state| state.prior_write = Some(effect));
 }
 
 /// An embedded engine write's own error. The engine refuses with a typed,
@@ -303,8 +347,9 @@ impl Failure {
         // An embedded write's own refusal, before any request, says what the
         // engine did, projected with what the request path would know.
         let embedded = evidence.dispatched == 0;
+        let embedded_step = embedded && evidence.prior_write != Some(PriorWrite::StorageSetup);
         let embedded_precondition =
-            precondition.is_some_and(|value| value.http_status.is_none()) && embedded;
+            precondition.is_some_and(|value| value.http_status.is_none()) && embedded_step;
         // A refusal answers the whole command when its request was the
         // command's only effectful one, or when the command is a read.
         let single = read
@@ -372,11 +417,8 @@ impl Failure {
                 },
             }
         };
-        let served = served.or_else(|| {
-            output
-                .disposition
-                .filter(|_| engine_write && embedded && !evidence.storage_wrote)
-        });
+        let served =
+            served.or_else(|| output.disposition.filter(|_| engine_write && embedded_step));
         let not_started = !contradicted
             && (read
                 || admission.is_some()
@@ -421,7 +463,7 @@ impl Failure {
         } else {
             Action::Reconcile
         };
-        let disposition = served.unwrap_or(DispositionOutput {
+        let mut disposition = served.unwrap_or(DispositionOutput {
             effects: if not_started {
                 Effects::None
             } else {
@@ -429,6 +471,11 @@ impl Failure {
             },
             action,
         });
+        if evidence.prior_write == Some(PriorWrite::PublishedClaim)
+            && disposition.effects == Effects::None
+        {
+            disposition.effects = Effects::Partial;
+        }
         let exit = exit_for(&disposition, conditional);
         let mut output = output;
         output.disposition = Some(disposition);
@@ -468,7 +515,7 @@ fn embedded_write_output(engine: omnigraph::error::OmniError) -> ErrorOutput {
 fn exit_for(disposition: &DispositionOutput, conditional: bool) -> i32 {
     match (disposition.effects, disposition.action) {
         (Effects::None, Action::Retry) => crate::EXIT_RETRY,
-        _ if conditional => crate::EXIT_PRECONDITION_FAILED,
+        (Effects::None, _) if conditional => crate::EXIT_PRECONDITION_FAILED,
         (Effects::Unknown | Effects::Partial, _) => crate::EXIT_OUTCOME_UNKNOWN,
         (Effects::None, _) => 1,
     }

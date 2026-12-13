@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::case::{
     Attribution, Backend, LocalFilesystem, LocalStorageClass, NetworkPosition, Protocol, ResetMode,
@@ -35,12 +35,6 @@ pub struct ConfigV2 {
 pub struct Defaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repetitions: Option<u32>,
-    #[serde(
-        default,
-        deserialize_with = "deadline",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub deadline_seconds: Option<Option<u64>>,
     #[serde(default, skip_serializing_if = "ProtocolOverrides::is_empty")]
     pub protocol: ProtocolOverrides,
 }
@@ -54,10 +48,6 @@ impl ProtocolOverrides {
     fn is_empty(&self) -> bool {
         self == &Self::default()
     }
-}
-
-fn deadline<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<u64>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,12 +90,6 @@ pub struct Scenario {
     pub measured_step: Option<MeasuredStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repetitions: Option<u32>,
-    #[serde(
-        default,
-        deserialize_with = "deadline",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub deadline_seconds: Option<Option<u64>>,
     #[serde(default, skip_serializing_if = "ProtocolOverrides::is_empty")]
     pub protocol: ProtocolOverrides,
 }
@@ -113,14 +97,6 @@ impl Scenario {
     /// The repetitions this scenario asks for, its own or the defaults'.
     pub fn repetitions(&self, defaults: &Defaults) -> u32 {
         self.repetitions.or(defaults.repetitions).unwrap_or(5)
-    }
-
-    /// The deadline this scenario runs under: its own, else the defaults',
-    /// else sixty seconds; an explicit null at either level is no deadline.
-    pub fn deadline_seconds(&self, defaults: &Defaults) -> Option<u64> {
-        self.deadline_seconds
-            .or(defaults.deadline_seconds)
-            .unwrap_or(Some(60))
     }
 
     /// The case as one experiment: the scenario names what is measured, the
@@ -162,7 +138,7 @@ impl Scenario {
             if restored { value } else { None }
         }
         let protocol = Protocol {
-            deadline_seconds: self.deadline_seconds(defaults),
+            deadline_seconds: None,
             attribution: self
                 .protocol
                 .attribution

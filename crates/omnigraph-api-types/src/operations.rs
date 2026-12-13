@@ -582,6 +582,17 @@ pub const HTTP_OPERATIONS: &[HttpOperation] = &[
         Surface::bound(&["snapshot"]),
     ),
     operation(
+        "index status",
+        HttpMethod::Get,
+        "/graphs/{graph_id}/index-status",
+        Capability::Read,
+        None,
+        Surface::absent(
+            "Physical index state is operator inspection; an agent reads its effect through queries.",
+        ),
+        Surface::bound(&["index status"]),
+    ),
+    operation(
         "health",
         HttpMethod::Get,
         "/healthz",
@@ -718,7 +729,7 @@ pub const CLI_ONLY_OPERATIONS: &[CliOnlyOperation] = &[
     ),
     cli_only(
         "studio",
-        "Opens Omnigraph Studio on an existing server target through a link; it sends no request to the server and is not a graph HTTP command.",
+        "Opens Omnigraph Studio on a graph of a server or managed target through a link; it sends no request to the server and is not a graph HTTP command.",
     ),
     cli_only("skill export", LOCAL),
     cli_only("skill show", LOCAL),

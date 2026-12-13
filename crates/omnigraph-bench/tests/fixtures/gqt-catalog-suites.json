@@ -77,6 +77,14 @@
     [
       "tiny-load",
       1
+    ],
+    [
+      "tiny-optimize",
+      1
+    ],
+    [
+      "tiny-read-optimized",
+      1
     ]
   ],
   "local-regression": [

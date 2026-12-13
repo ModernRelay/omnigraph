@@ -28,6 +28,13 @@ pub(in crate::engine) fn lance_batch_rows(batch_bytes: usize) -> usize {
     (batch_bytes / DECODED_ROW_BYTES).clamp(1, 8192)
 }
 
+/// The `(rows, bytes)` Lance batch of an unranked read whose pool targets
+/// `batch_bytes` per batch: the one sizing both a scan's execution and the
+/// planning that inspects its plan use, so they build the same plan.
+pub(in crate::engine) fn lance_batch(batch_bytes: usize) -> (usize, usize) {
+    (lance_batch_rows(batch_bytes), batch_bytes)
+}
+
 const ROWS_READ: &str = "runtime_filter_rows_read";
 const ROWS_DROPPED: &str = "runtime_filter_rows_dropped";
 const INERT: &str = "runtime_filter_inert";

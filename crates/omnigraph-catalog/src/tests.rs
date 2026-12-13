@@ -1442,13 +1442,8 @@ async fn test_branch_manifest_namespace_uses_entry_owner_branch_for_latest_table
         "branch-owned table should resolve to feature branch, got {branch_owned_person_uri}"
     );
 
-    // Lance 9 validates that the resolved manifest belongs to the requested
-    // branch (builder.rs "open of branch X resolved a manifest belonging to
-    // branch Y"), so `with_branch("feature")` on a main-owned inherited table
-    // is now a LOUD error — the substrate enforcing exactly the invariant the
-    // entry-owner resolution exists for. Pin both halves: the mismatched open
-    // errors, and the owner-branch open (no with_branch — how production
-    // opens entries, by owner-resolved location) reads the inherited table.
+    // The managed builder selects the native branch from the table root. Asking
+    // for feature on an inherited table must reject the main-owned manifest.
     let mismatched = DatasetBuilder::from_namespace(
         Arc::clone(&feature_namespace),
         vec!["node:Company".to_string()],
@@ -1460,11 +1455,11 @@ async fn test_branch_manifest_namespace_uses_entry_owner_branch_for_latest_table
     .await;
     let err = format!(
         "{:?}",
-        mismatched.expect_err("branch-mismatched open must fail on v9")
+        mismatched.expect_err("the inherited table belongs to main")
     );
     assert!(
         err.contains("belonging to branch"),
-        "expected the v9 branch-consistency error, got: {err}"
+        "expected the branch-consistency error, got: {err}"
     );
     let inherited_company_ds = DatasetBuilder::from_namespace(
         Arc::clone(&feature_namespace),
@@ -1488,6 +1483,16 @@ async fn test_branch_manifest_namespace_uses_entry_owner_branch_for_latest_table
     .await
     .unwrap();
     assert_eq!(branch_owned_person_ds.count_rows(None).await.unwrap(), 1);
+
+    // The graph's read path binds both table pins from the same accepted snapshot.
+    let snapshot = ManifestCoordinator::open_at_branch(uri, "feature")
+        .await
+        .unwrap()
+        .snapshot();
+    for (key, rows) in [("node:Company", 0), ("node:Person", 1)] {
+        let table = snapshot.open_dataset(key).await.unwrap();
+        assert_eq!(table.count_rows(None).await.unwrap(), rows, "{key}");
+    }
     assert_eq!(
         company_entry.native_dataset_branch, None,
         "sanity check: company table stays inherited on feature"
@@ -4065,7 +4070,7 @@ async fn stamps_11_and_12_are_refused_by_open_read_and_publish() {
             let message = error.to_string();
             assert!(
                 message.contains(&format!("internal schema v{stamp}"))
-                    && message.contains("reads only v14 to v18")
+                    && message.contains("reads only v14 to v20")
                     && !message.contains("omnigraph upgrade"),
                 "{what} of a stamp {stamp} manifest: {message}"
             );
@@ -9856,9 +9861,12 @@ async fn reads_at_a_known_manifest_version_resolve_only_that_version_issue_1380(
     let opens = probes.internal_open_count.clone();
     crate::instrumentation::with_query_io_probes(probes, async {
         let session = crate::lance_access::control_session();
+        // Lance 15 reads the pinned manifest and its projected data fragment.
+        // Named opens also read the physical ref. Resolving the logical name
+        // from the root adds the latest main manifest and its version hint.
         for (branch, version, requests, lists) in [
-            (None, main_read, (1, 0, 1), 0),
-            (Some("feature"), feature_read, (2, 0, 1), 0),
+            (None, main_read, (4, 0, 1), 0),
+            (Some("feature"), feature_read, (8, 1, 5), 0),
         ] {
             manifest.drain();
             manifest.drain_lists();
@@ -9883,7 +9891,10 @@ async fn reads_at_a_known_manifest_version_resolve_only_that_version_issue_1380(
             );
         }
 
-        for (branch, version) in [(None, main_read), (Some("feature"), feature_read)] {
+        for (branch, version, requests) in [
+            (None, main_read, (4, 0, 1)),
+            (Some("feature"), feature_read, (6, 0, 3)),
+        ] {
             let held =
                 ManifestCoordinator::collector_branch_under_control_gates(root, branch, &session)
                     .await
@@ -9905,7 +9916,7 @@ async fn reads_at_a_known_manifest_version_resolve_only_that_version_issue_1380(
                     manifest.drain_lists(),
                     opens.load(Ordering::Relaxed)
                 ),
-                ((1, 0, 1), 0, 0),
+                (requests, 0, 0),
                 "the collector reads {branch:?} at {version} through its held branch"
             );
         }
@@ -12107,7 +12118,7 @@ async fn legacy_census_of_a_stamp_9_root_records_every_commit_under_the_root_con
     let mut converted = history.head(None).unwrap().schema().metadata.clone();
     converted.insert(
         super::migrations::INTERNAL_SCHEMA_VERSION_KEY.to_string(),
-        super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION.to_string(),
+        super::migrations::IN_PLACE_UPGRADE_TARGET.to_string(),
     );
     let (_, batch) =
         super::legacy::conversion_batch(root, &session, &census.heads[0].record, converted)
@@ -12119,13 +12130,11 @@ async fn legacy_census_of_a_stamp_9_root_records_every_commit_under_the_root_con
 }
 
 /// `validate` owns protocol 6 from each of the three source formats to the
-/// stamp this binary writes and no other route: not from a served stamp, not
-/// to the served floor.
+/// in-place upgrade target. Neither a served source nor the fresh graph
+/// format is a conversion route.
 #[test]
 fn migrations_intent_validates_every_source_format_and_no_other_route() {
-    use super::migrations::{
-        INTERNAL_MANIFEST_SCHEMA_VERSION, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
-    };
+    use super::migrations::{IN_PLACE_UPGRADE_TARGET, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION};
     let route = |protocol, source_format, target_format| {
         super::migrations::UpgradeIntent {
             protocol,
@@ -12136,25 +12145,22 @@ fn migrations_intent_validates_every_source_format_and_no_other_route() {
         .validate()
     };
     for source_format in super::migrations::UPGRADE_SOURCE_FORMATS {
-        route(6, source_format, INTERNAL_MANIFEST_SCHEMA_VERSION).unwrap();
+        route(6, source_format, IN_PLACE_UPGRADE_TARGET).unwrap();
     }
     for (protocol, source_format, target_format) in [
-        (6, 10, INTERNAL_MANIFEST_SCHEMA_VERSION),
-        (6, 12, INTERNAL_MANIFEST_SCHEMA_VERSION),
-        (5, 9, INTERNAL_MANIFEST_SCHEMA_VERSION),
+        (6, 10, IN_PLACE_UPGRADE_TARGET),
+        (6, 12, IN_PLACE_UPGRADE_TARGET),
+        (5, 9, IN_PLACE_UPGRADE_TARGET),
         (6, 9, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION),
         (6, 9, 13),
+        (6, 9, super::migrations::CLEANUP_RELEASE_STAMP),
         (
             6,
             MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
-            INTERNAL_MANIFEST_SCHEMA_VERSION,
+            IN_PLACE_UPGRADE_TARGET,
         ),
         (6, 13, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION),
-        (
-            6,
-            INTERNAL_MANIFEST_SCHEMA_VERSION,
-            INTERNAL_MANIFEST_SCHEMA_VERSION,
-        ),
+        (6, IN_PLACE_UPGRADE_TARGET, IN_PLACE_UPGRADE_TARGET),
     ] {
         let error = route(protocol, source_format, target_format).unwrap_err();
         assert!(
@@ -12539,14 +12545,14 @@ async fn legacy_census_derives_writers_tables_and_heads_and_plans_deterministica
         assert!(
             stale.to_string().contains(&format!(
                 "conversion rows are written under stamp {}",
-                super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION
+                super::migrations::IN_PLACE_UPGRADE_TARGET
             )),
             "{stale}"
         );
         let mut converted = metadata.clone();
         converted.insert(
             super::migrations::INTERNAL_SCHEMA_VERSION_KEY.to_string(),
-            super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION.to_string(),
+            super::migrations::IN_PLACE_UPGRADE_TARGET.to_string(),
         );
         let (schema, batch) = super::legacy::conversion_batch(root, &session, record, converted)
             .await
@@ -13318,7 +13324,7 @@ async fn legacy_census_records_a_contractless_head_under_the_contract_its_forks_
     let mut metadata = history.head(Some(&fork)).unwrap().schema().metadata.clone();
     metadata.insert(
         super::migrations::INTERNAL_SCHEMA_VERSION_KEY.to_string(),
-        super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION.to_string(),
+        super::migrations::IN_PLACE_UPGRADE_TARGET.to_string(),
     );
     let (_, batch) = super::legacy::conversion_batch(root, &session, &forked.record, metadata)
         .await
@@ -13901,7 +13907,7 @@ async fn legacy_record_at_resolves_a_version_by_writer_parent_walk_and_fence() {
 /// the conversion under the pending key is read only by the fenced reader.
 #[tokio::test]
 async fn legacy_versions_of_an_upgraded_root_are_served_from_their_records() {
-    for target in [14, super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION] {
+    for target in [14, super::migrations::IN_PLACE_UPGRADE_TARGET] {
         assert_legacy_versions_of_an_upgraded_root(target).await;
     }
 }
@@ -13992,7 +13998,7 @@ async fn assert_legacy_versions_of_an_upgraded_root(target: u32) {
     let mut writer_metadata = metadata.clone();
     writer_metadata.insert(
         super::migrations::INTERNAL_SCHEMA_VERSION_KEY.to_string(),
-        INTERNAL_MANIFEST_SCHEMA_VERSION.to_string(),
+        super::migrations::IN_PLACE_UPGRADE_TARGET.to_string(),
     );
     let (_, rows) = super::legacy::conversion_batch(root, &session, &c4, writer_metadata)
         .await
@@ -14171,7 +14177,7 @@ async fn assert_legacy_versions_of_an_upgraded_root(target: u32) {
         feature_metadata.remove(UPGRADE_PENDING_KEY);
         feature_metadata.insert(
             super::migrations::INTERNAL_SCHEMA_VERSION_KEY.to_string(),
-            INTERNAL_MANIFEST_SCHEMA_VERSION.to_string(),
+            super::migrations::IN_PLACE_UPGRADE_TARGET.to_string(),
         );
         let (_, feature_rows) =
             super::legacy::conversion_batch(root, &session, &f4, feature_metadata.clone())
@@ -14317,7 +14323,7 @@ async fn stamps_13_is_refused_by_open_read_and_publish_naming_the_upgrade() {
         .to_string();
     for clause in [
         "internal schema v13",
-        "reads only v14 to v18",
+        "reads only v14 to v20",
         "For a standalone root, stop all readers, writers and maintenance",
         "run `omnigraph upgrade <graph> --check` and then `omnigraph upgrade <graph>`",
         "A cluster-managed graph has no in-place route yet: with a main development build from \
@@ -14384,7 +14390,7 @@ fn migrations_intent(version: u64) -> super::migrations::UpgradeIntent {
         protocol: 6,
         attempt: legacy_id(9),
         source_format: 13,
-        target_format: super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION,
+        target_format: super::migrations::IN_PLACE_UPGRADE_TARGET,
         graph_identity: "domain".to_string(),
         branches: vec![
             SourceBranch {
@@ -14418,7 +14424,11 @@ async fn migrations_root(dir: &tempfile::TempDir) -> Dataset {
     ManifestCoordinator::init(uri, &build_test_catalog())
         .await
         .unwrap();
-    open_manifest_dataset(uri, None).await.unwrap()
+    let mut dataset = open_manifest_dataset(uri, None).await.unwrap();
+    super::migrations::set_stamp_for_test(&mut dataset, super::migrations::IN_PLACE_UPGRADE_TARGET)
+        .await
+        .unwrap();
+    dataset
 }
 
 async fn migrations_set(dataset: &mut Dataset, key: &str, value: &str) -> u64 {
@@ -14430,7 +14440,7 @@ async fn migrations_set(dataset: &mut Dataset, key: &str, value: &str) -> u64 {
 }
 
 /// The intent round-trips through the pending key byte for byte, and
-/// `intent_from` owns only protocol 6 from 13 to the stamp this binary writes
+/// `intent_from` owns only protocol 6 from 13 to the in-place upgrade target
 /// with a contract, a plan under a known layout and one main pinned last.
 #[tokio::test]
 async fn migrations_intent_round_trips_and_refuses_what_this_build_cannot_own() {
@@ -14989,6 +14999,12 @@ enum ManifestFault {
     /// The first numbered manifest create is applied, then answered by a
     /// lost acknowledgement.
     LostAcknowledgement,
+    /// A direct manifest create is refused. Optionally break the native
+    /// verification reads so the commit itself returns a structured unknown.
+    RefusedCreate { verification_unavailable: bool },
+    /// A native rename succeeds. Its final HEAD reports a missing object,
+    /// once or throughout native verification and the publisher's read-back.
+    RenameHeadMissing { keep_missing: bool },
     /// Every numbered manifest create fails unapplied with an ambiguous error.
     EveryManifestPut,
     /// The first numbered manifest create fails at once, and its request is
@@ -14998,6 +15014,9 @@ enum ManifestFault {
     /// first one's request is held and applied when the test lands it, after
     /// every re-issue gave up.
     LandsAfterGiveUp,
+    /// A store client has already retried an abandoned create: the reply
+    /// forwarded for this first handler call is a conflict with that copy.
+    InFlightConflict,
     /// A tag create succeeds after an internal retry, while an earlier copy
     /// remains pending. Its authority probe fails, and the test lands the
     /// earlier copy after the publisher has deleted the acknowledged tag.
@@ -15018,7 +15037,7 @@ struct ManifestRequestFault {
     fired: Arc<std::sync::atomic::AtomicBool>,
     manifest_puts: Arc<std::sync::atomic::AtomicUsize>,
     deferred: Arc<std::sync::Mutex<Option<DeferredCreate>>>,
-    /// Set when the store answers manifest creates again.
+    /// Set once the injected create or read failure has healed.
     healed: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -15156,10 +15175,17 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
                 self.original.put_opts(location, payload, options).await?;
                 Err(ambiguous_store_error("connection reset after the request"))
             }
+            ManifestFault::RefusedCreate { .. } if numbered_manifest => {
+                self.fault.fired.store(true, Ordering::SeqCst);
+                Err(object_store::Error::NotFound {
+                    path: location.to_string(),
+                    source: std::io::Error::other("container unavailable for create").into(),
+                })
+            }
             ManifestFault::EveryManifestPut if numbered_manifest => {
                 Err(ambiguous_store_error("503 Service Unavailable"))
             }
-            ManifestFault::LandsAfterGiveUp
+            ManifestFault::LandsAfterGiveUp | ManifestFault::InFlightConflict
                 if numbered_manifest && !self.fault.healed.load(Ordering::SeqCst) =>
             {
                 if first(true) {
@@ -15170,7 +15196,17 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
                         options,
                     ));
                 }
-                Err(ambiguous_store_error("request timed out"))
+                if self.fault.fault == ManifestFault::InFlightConflict {
+                    Err(object_store::Error::AlreadyExists {
+                        path: location.to_string(),
+                        source: std::io::Error::other(
+                            "conditional request conflicts with pending create",
+                        )
+                        .into(),
+                    })
+                } else {
+                    Err(ambiguous_store_error("request timed out"))
+                }
             }
             ManifestFault::LandsLate if first(numbered_manifest) => {
                 let original = Arc::clone(&self.original);
@@ -15202,6 +15238,26 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
     ) -> object_store::Result<object_store::GetResult> {
         if self.fault.candidate_probe_unavailable() {
             return Err(ambiguous_store_error("post-tag authority read unavailable"));
+        }
+        use std::sync::atomic::Ordering;
+
+        if self.fault.fired.load(Ordering::SeqCst) && location.as_ref().ends_with(".manifest") {
+            match self.fault.fault {
+                ManifestFault::RefusedCreate {
+                    verification_unavailable: true,
+                } => {
+                    return Err(ambiguous_store_error("verification read unavailable"));
+                }
+                ManifestFault::RenameHeadMissing { keep_missing }
+                    if keep_missing || !self.fault.healed.swap(true, Ordering::SeqCst) =>
+                {
+                    return Err(object_store::Error::NotFound {
+                        path: location.to_string(),
+                        source: std::io::Error::other("missing after rename").into(),
+                    });
+                }
+                _ => {}
+            }
         }
         self.original.get_opts(location, options).await
     }
@@ -15251,6 +15307,24 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
     ) -> object_store::Result<()> {
         self.original.copy_opts(from, to, options).await
     }
+
+    async fn rename_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::RenameOptions,
+    ) -> object_store::Result<()> {
+        let result = self.original.rename_opts(from, to, options).await;
+        if matches!(self.fault.fault, ManifestFault::RenameHeadMissing { .. })
+            && to.as_ref().ends_with(".manifest")
+            && result.is_ok()
+        {
+            self.fault
+                .fired
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        result
+    }
 }
 
 /// Publish one lineage commit through `fault` on `__manifest`; returns the
@@ -15285,16 +15359,17 @@ async fn publish_through_in(
         std::fs::write(&transactions, b"not a directory").unwrap();
     }
     let fault = ManifestRequestFault::new(fault);
-    let probes = crate::instrumentation::QueryIoProbes {
-        manifest_wrapper: Some(Arc::new(fault.clone())),
-        ..Default::default()
-    };
     let publisher = GraphNamespacePublisher::new(&uri, None);
-    let result = crate::instrumentation::with_query_io_probes(
-        probes,
-        publisher.publish(&[], &HashMap::new(), Some(&lineage_intent(None, None))),
-    )
-    .await;
+    if fault.fault == ManifestFault::InFlightConflict {
+        adopt_manifest_handler(
+            &publisher,
+            &uri,
+            file_object_store_session(),
+            native_conditional_put_handler().await,
+        )
+        .await;
+    }
+    let result = publish_with_manifest_fault(&publisher, &fault).await;
     if fault.fault == ManifestFault::TransactionPut {
         std::fs::remove_file(&transactions).unwrap();
         std::fs::rename(&parked, &transactions).unwrap();
@@ -15396,10 +15471,27 @@ async fn manifest_create_without_a_definite_answer_stays_in_doubt_issue_1067() {
 /// embedded or CLI open.
 #[tokio::test]
 async fn unresolved_manifest_create_keeps_its_transaction_file_issue_1067() {
+    assert_pending_manifest_keeps_transaction(ManifestFault::LandsAfterGiveUp).await;
+}
+
+#[tokio::test]
+async fn first_manifest_create_conflict_preserves_the_pending_transaction_issue_1067() {
+    assert_pending_manifest_keeps_transaction(ManifestFault::InFlightConflict).await;
+}
+
+async fn assert_pending_manifest_keeps_transaction(mode: ManifestFault) {
     let dir = tempfile::tempdir().unwrap();
-    let (result, before, after, fault) =
-        publish_through_in(dir.path(), ManifestFault::LandsAfterGiveUp).await;
-    let error = result.expect_err("no manifest create is answered");
+    let (result, before, after, fault) = publish_through_in(dir.path(), mode).await;
+    if mode == ManifestFault::InFlightConflict {
+        assert_eq!(
+            fault
+                .manifest_puts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first reply is a conflict; Lance verifies it without sending another create"
+        );
+    }
+    let error = result.expect_err("no manifest create has an observable winner");
     assert!(error.is_manifest_publish_in_doubt(), "{error:?}");
     assert_eq!(after, before, "nothing visible yet");
 
@@ -15548,6 +15640,173 @@ impl lance_io::object_store::ObjectStoreProvider for FileObjectStoreProvider {
     }
 }
 
+/// A refused direct create cannot land even if Lance cannot verify it.
+/// The same error through an opaque backend cannot identify which step
+/// failed; a missing verification result leaves the publication in doubt.
+#[tokio::test]
+async fn manifest_create_refusal_respects_request_evidence_issue_1067() {
+    use lance_table::io::commit::ConditionalPutCommitHandler;
+
+    for (known_create, unreadable) in [(true, false), (true, true), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let coordinator = ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let session = file_object_store_session();
+        let publisher = GraphNamespacePublisher::new_with_session(uri, None, Arc::clone(&session));
+        let handler = if known_create {
+            native_conditional_put_handler().await
+        } else {
+            Arc::new(ConditionalPutCommitHandler)
+        };
+        adopt_manifest_handler(&publisher, uri, session, handler).await;
+        let fault = ManifestRequestFault::new(ManifestFault::RefusedCreate {
+            verification_unavailable: unreadable,
+        });
+        let error = publish_with_manifest_fault(&publisher, &fault)
+            .await
+            .expect_err("the manifest create was refused");
+        let expected = if known_create {
+            crate::error::CompletionEvidence::Unpublished
+        } else {
+            crate::error::CompletionEvidence::Uncertain
+        };
+        assert_eq!(error.completion_evidence(), Some(expected), "{error:?}");
+        assert_eq!(
+            error.is_manifest_publish_in_doubt(),
+            !known_create,
+            "{error:?}"
+        );
+        assert_eq!(
+            coordinator.version(),
+            open_manifest_dataset(uri, None)
+                .await
+                .unwrap()
+                .version()
+                .version
+        );
+        let puts = fault
+            .manifest_puts
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if known_create {
+            assert_eq!(puts, 1, "the direct create was definitively refused");
+        } else {
+            assert!(
+                (1..=1 + crate::manifest_request::CONDITIONAL_REQUEST_REISSUES as usize)
+                    .contains(&puts)
+            );
+        }
+    }
+}
+
+/// Select the S3 conditional-put protocol on every OS. The dataset and all
+/// its I/O still use the local fixture's object store.
+async fn native_conditional_put_handler() -> Arc<dyn lance_table::io::commit::CommitHandler> {
+    crate::lance_clone::configured_commit_handler("s3://test/manifest", &None, None)
+        .await
+        .unwrap()
+}
+
+async fn adopt_manifest_handler(
+    publisher: &GraphNamespacePublisher,
+    uri: &str,
+    session: Arc<lance::session::Session>,
+    handler: Arc<dyn lance_table::io::commit::CommitHandler>,
+) {
+    let dataset = DatasetBuilder::from_uri(manifest_uri(uri))
+        .with_session(session)
+        .with_store_params(Default::default())
+        .with_commit_handler(handler)
+        .load()
+        .await
+        .unwrap();
+    let (_, batch) = super::state::read_manifest_rows_and_batch(&dataset)
+        .await
+        .unwrap();
+    publisher.adopt_image(&dataset, batch).await;
+}
+
+async fn publish_with_manifest_fault(
+    publisher: &GraphNamespacePublisher,
+    fault: &ManifestRequestFault,
+) -> Result<PublishOutcome> {
+    let probes = crate::instrumentation::QueryIoProbes {
+        manifest_wrapper: Some(Arc::new(fault.clone())),
+        ..Default::default()
+    };
+    crate::instrumentation::with_query_io_probes(
+        probes,
+        publisher.publish(&[], &HashMap::new(), Some(&lineage_intent(None, None))),
+    )
+    .await
+}
+
+/// Lance publishes by rename before its final HEAD. A temporary missing
+/// answer can be reconciled. A persistent one must preserve the commit ID
+/// and the transaction file referenced by the already-durable manifest.
+#[tokio::test]
+async fn manifest_create_by_rename_survives_a_missing_final_head_issue_1067() {
+    use lance_table::io::commit::RenameCommitHandler;
+
+    for keep_missing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let coordinator = ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let session = file_object_store_session();
+        let publisher = GraphNamespacePublisher::new_with_session(uri, None, Arc::clone(&session));
+        adopt_manifest_handler(
+            &publisher,
+            uri,
+            session,
+            crate::lance_clone::wrap_commit_handler(Arc::new(RenameCommitHandler)),
+        )
+        .await;
+        let fault = ManifestRequestFault::new(ManifestFault::RenameHeadMissing { keep_missing });
+        let result = publish_with_manifest_fault(&publisher, &fault).await;
+        assert!(
+            fault.fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the native rename must publish the version"
+        );
+        let durable = open_manifest_dataset(uri, None).await.unwrap();
+        assert_eq!(durable.version().version, coordinator.version() + 1);
+        let head = read_manifest_rows(&durable).await.unwrap().head;
+        if keep_missing {
+            let error = result.expect_err("verification cannot see the published manifest");
+            assert!(error.is_manifest_publish_in_doubt(), "{error:?}");
+            assert_eq!(
+                error.completion_evidence(),
+                Some(crate::error::CompletionEvidence::Uncertain)
+            );
+            assert_eq!(error.publication_id(), Some(head.graph_commit_id.as_str()));
+        } else {
+            assert_eq!(
+                result
+                    .expect("native verification can see the manifest")
+                    .head,
+                head
+            );
+        }
+        let transaction = durable.manifest().transaction_file.as_deref().unwrap();
+        assert!(
+            dir.path()
+                .join("__manifest/_transactions")
+                .join(transaction)
+                .is_file(),
+            "Lance must keep a landed manifest's transaction file"
+        );
+    }
+}
+
+fn file_object_store_session() -> Arc<lance::session::Session> {
+    let registry = lance::io::ObjectStoreRegistry::default();
+    let provider = registry.get_provider("file-object-store").unwrap();
+    registry.insert("file", Arc::new(FileObjectStoreProvider(provider)));
+    Arc::new(lance::session::Session::new(0, 0, Arc::new(registry)))
+}
+
 /// A successful tag deletion does not fence an earlier conditional create
 /// that the remote client retried. The candidate can become addressable again
 /// after the failed authority probe, so that failure must stay uncertain.
@@ -15571,10 +15830,7 @@ async fn candidate_tag_reappearing_after_rollback_stays_uncertain_issue_1067() {
             lance::dataset::refs::BranchIdentifier::main(),
             mc.exact_graph_head(),
         );
-        let registry = lance::io::ObjectStoreRegistry::default();
-        let provider = registry.get_provider("file-object-store").unwrap();
-        registry.insert("file", Arc::new(FileObjectStoreProvider(provider)));
-        let session = Arc::new(lance::session::Session::new(0, 0, Arc::new(registry)));
+        let session = file_object_store_session();
         let publisher = GraphNamespacePublisher::new_with_session(uri, None, session);
         let fault = ManifestRequestFault::new(ManifestFault::CandidateTagReplay);
         let probes = crate::instrumentation::QueryIoProbes {
@@ -15795,6 +16051,7 @@ async fn v17_a_publish_below_the_current_stamp_keeps_cold_registry_fragments() {
 fn probe_writer_epoch(epoch: u64, native: Option<&str>) -> super::state::WriterEpochRow {
     super::state::WriterEpochRow {
         epoch,
+        admission: None,
         native: native.map(str::to_string),
         attempt_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
     }
@@ -15823,8 +16080,11 @@ fn publisher_holding(uri: &str, row: &super::state::WriterEpochRow) -> GraphName
     holders.record_claim(
         &HolderKey::resolve(uri, None).unwrap(),
         row.native.as_deref(),
+        row.admission,
         row.epoch,
         0,
+        holders.next_claim_order(),
+        None,
     );
     GraphNamespacePublisher::new_holding(uri, None, holders)
 }
@@ -16248,34 +16508,44 @@ fn v17_the_writer_epoch_check_outcomes() {
 }
 
 /// A holder counts only on the native ref its claim was published on, and the
-/// lookup that finds another native ref drops it.
+/// lookup on another native ref leaves the claim intact.
 #[test]
 fn v17_a_holder_counts_only_on_the_native_ref_of_its_claim() {
     use super::writer_epoch::{HolderKey, WriterEpochHolders};
     let holders = WriterEpochHolders::default();
     assert!(holders.holds_nothing());
     let key = HolderKey::resolve("/graphs/a", Some("feature")).unwrap();
-    holders.record_claim(&key, Some("feature.01"), 4, 7);
+    let first_claim = holders.next_claim_order();
+    holders.record_claim(&key, Some("feature.01"), None, 4, 7, first_claim, None);
     assert!(!holders.holds_nothing());
     for (other_root, other_branch) in [("/graphs/a", None), ("/graphs/b", Some("feature"))] {
         let other = HolderKey::resolve(other_root, other_branch).unwrap();
-        assert_eq!(holders.held(&other, Some("feature.01")), None);
+        assert_eq!(holders.held(&other, Some("feature.01"), None), None);
     }
-    assert_eq!(holders.held(&key, Some("feature.01")), Some(4));
-    assert_eq!(holders.held(&key, Some("feature.02")), None);
+    assert_eq!(holders.held(&key, Some("feature.01"), None), Some(4));
+    assert_eq!(holders.held(&key, Some("feature.02"), None), None);
     assert_eq!(
-        holders.held(&key, Some("feature.01")),
-        None,
-        "the lookup on another native ref dropped the entry"
+        holders.held(&key, Some("feature.01"), None),
+        Some(4),
+        "a delayed lookup cannot erase a different incarnation"
     );
-    holders.record_claim(&key, Some("feature.02"), 1, 9);
-    holders.clear(&key, 4);
+    holders.record_claim(
+        &key,
+        Some("feature.02"),
+        None,
+        1,
+        9,
+        holders.next_claim_order(),
+        None,
+    );
+    holders.record_claim(&key, Some("feature.01"), None, 4, 7, first_claim, None);
+    holders.release(&key, Some("feature.01"), None, Some(4));
     assert_eq!(
-        holders.held(&key, Some("feature.02")),
+        holders.held(&key, Some("feature.02"), None),
         Some(1),
         "a refusal that read another epoch leaves a newer claim's entry"
     );
-    holders.clear(&key, 1);
+    holders.release(&key, Some("feature.02"), None, Some(1));
     assert!(holders.holds_nothing());
 }
 
@@ -16763,7 +17033,7 @@ async fn v17_a_holder_of_a_deleted_branch_is_refused_on_the_branch_recreated_und
 /// any write and names the upgrade.
 #[tokio::test]
 async fn v17_a_claim_below_the_control_fact_stamp_is_refused_naming_the_upgrade() {
-    for stamp in [14, 15, 16] {
+    for stamp in [14, 15, 16, 17, 18] {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         ManifestCoordinator::init(uri, &build_test_catalog())
@@ -16775,6 +17045,45 @@ async fn v17_a_claim_below_the_control_fact_stamp_is_refused_naming_the_upgrade(
             .unwrap();
         let version = dataset.version().version;
         let holders = Arc::default();
+        let mut managed = publisher_in(uri, None, &holders);
+        managed.admission = Some(1);
+        let refusal = managed
+            .claim_writer_epoch(&live_identifier(uri, None).await)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal
+                .to_string()
+                .contains("managed branch claims require graph format v19"),
+            "{refusal}"
+        );
+        assert_eq!(
+            open_manifest_dataset(uri, None)
+                .await
+                .unwrap()
+                .version()
+                .version,
+            version
+        );
+        if stamp >= super::migrations::CONTROL_FACTS_STAMP {
+            let standalone = publisher_in(uri, None, &holders)
+                .claim_writer_epoch(&live_identifier(uri, None).await)
+                .await
+                .unwrap();
+            assert_eq!(
+                super::migrations::read_stamp(&standalone.published.dataset),
+                Some(stamp)
+            );
+            assert!(
+                standalone
+                    .published
+                    .writer_epoch
+                    .unwrap()
+                    .admission
+                    .is_none()
+            );
+            continue;
+        }
         let error = publisher_in(uri, None, &holders)
             .claim_writer_epoch(&live_identifier(uri, None).await)
             .await
@@ -16897,13 +17206,19 @@ async fn v17_a_coordinator_claims_installs_the_version_and_publishes_above_it() 
     let base = coordinator.version();
     let head = coordinator.head().clone();
 
-    assert_eq!(coordinator.claim_writer_epoch().await.unwrap(), 1);
+    assert_eq!(
+        coordinator.claim_writer_epoch().await.unwrap(),
+        (1, ClaimPublication::Published)
+    );
     assert_eq!(
         (coordinator.version(), coordinator.known_state.writer_epoch),
         (base + 1, 1)
     );
     assert_eq!(coordinator.head(), &head);
-    assert_eq!(coordinator.claim_writer_epoch().await.unwrap(), 1);
+    assert_eq!(
+        coordinator.claim_writer_epoch().await.unwrap(),
+        (1, ClaimPublication::AlreadyHeld)
+    );
     assert_eq!(coordinator.version(), base + 1);
 
     let committed = coordinator
@@ -17034,6 +17349,144 @@ async fn v17_a_claim_that_lost_its_version_to_an_ordinary_publish_is_not_fenced(
     );
 }
 
+/// A new admission in the same process must take a version. A delayed claim
+/// or publication from the old handle can neither use nor clear the new one.
+#[tokio::test]
+async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let main = live_identifier(uri, None).await;
+    let holders = super::writer_epoch::WriterEpochHolders::of_process();
+    let mut first = publisher_in(uri, None, &holders);
+    first.admission = Some(40);
+    let mut next = publisher_in(uri, None, &holders);
+    next.admission = Some(41);
+    let unbound = publisher_in(uri, None, &holders);
+
+    let first_claim = first.claim_writer_epoch(&main).await.unwrap();
+    assert_eq!(first_claim.epoch, 1);
+    let before = first_claim.published.dataset.version().version;
+    let key = super::writer_epoch::HolderKey::resolve(uri, None).unwrap();
+    let first_order = holders
+        .claim_order_for(&key, None, first.admission, Some(1))
+        .unwrap();
+    let second_claim = next
+        .claim_writer_epoch_interleaved(&main, async {
+            // An old publish wins the very version the new claim was about to take.
+            assert_eq!(
+                publish_a_commit(&first, None)
+                    .await
+                    .unwrap()
+                    .dataset
+                    .version()
+                    .version,
+                before + 1
+            );
+        })
+        .await
+        .unwrap();
+    let version = second_claim.published.dataset.version().version;
+    assert_eq!((second_claim.epoch, version), (2, before + 2));
+    assert_eq!(
+        next.claim_writer_epoch(&main)
+            .await
+            .unwrap()
+            .published
+            .dataset
+            .version()
+            .version,
+        version
+    );
+    let session = crate::lance_access::control_session();
+    for (admission, expected_held) in [(Some(40), false), (None, false), (Some(41), true)] {
+        let listing = crate::list_graph_branches_detailed_for_admission(
+            uri,
+            &session,
+            admission,
+            &mut |_| true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (listing.details[0].writer_epoch, listing.details[0].held),
+            (2, expected_held)
+        );
+    }
+    for displaced in [&first, &unbound] {
+        let claim = displaced.claim_writer_epoch(&main).await.unwrap_err();
+        let publish = publish_a_commit(displaced, None).await.unwrap_err();
+        for refusal in [claim, publish] {
+            assert_eq!(
+                refusal.is_writer_admission_superseded(),
+                displaced.admission.is_some()
+            );
+            assert!(!crate::publisher::is_retryable_publish_conflict(&refusal));
+            let OmniError::Manifest(error) = refusal else {
+                panic!("unexpected refusal: {refusal:?}")
+            };
+            assert!(
+                matches!(
+                    error.details, Some(ManifestConflictDetails::WriterAdmissionSuperseded { admission, current_admission: 41, current: 2, .. })
+                    if admission == displaced.admission
+                ),
+                "{error:?}"
+            );
+        }
+    }
+    assert_eq!(next.held_writer_version(None), Some(version));
+    holders.record_claim(&key, None, first.admission, 1, before, first_order, None);
+    holders.settle_claim_version(&key, first_order, Some(version + 20));
+    holders.settle_claim_version(&key, first_order, None);
+    assert_eq!(next.held_writer_version(None), Some(version));
+    assert_eq!(first.held_writer_version(None), None);
+    let landed = publish_a_commit(&next, None).await.unwrap();
+    assert_eq!(landed.dataset.version().version, version + 1);
+
+    // A delayed write from the same admission and native branch still names
+    // the specific claim it used. Neither its success nor its cancellation
+    // can change the version held after this process reclaims the branch.
+    let old_order = holders
+        .claim_order_for(&key, None, next.admission, Some(2))
+        .unwrap();
+    let mut other_process = publisher_in(uri, None, &Arc::default());
+    other_process.admission = next.admission;
+    assert_eq!(
+        other_process.claim_writer_epoch(&main).await.unwrap().epoch,
+        3
+    );
+    let reclaimed = next.claim_writer_epoch(&main).await.unwrap();
+    assert_eq!(reclaimed.epoch, 4);
+    let current = reclaimed.published.dataset.version().version;
+    assert_eq!(
+        holders.claim_order_for(&key, None, next.admission, Some(2)),
+        None
+    );
+    let older_load = super::writer_epoch::check_writer_epoch(
+        Some(4),
+        2,
+        super::writer_epoch::EpochAssertion::Publish,
+    )
+    .unwrap_err();
+    holders.release_fenced(&key, None, next.admission, older_load, Some(old_order));
+    assert_eq!(next.held_writer_version(None), Some(current));
+    holders.settle_claim_version(&key, old_order, Some(current + 1));
+    assert_eq!(next.held_writer_version(None), Some(current));
+    holders.settle_claim_version(&key, old_order, None);
+    assert_eq!(next.held_writer_version(None), Some(current));
+
+    let accepted = publish_a_commit(&next, None)
+        .await
+        .unwrap()
+        .dataset
+        .version()
+        .version;
+    holders.record_claim(&key, None, next.admission, 4, current, old_order, None);
+    assert_eq!(next.held_writer_version(None), Some(accepted));
+}
+
 /// A fenced owner claims again: it takes the epoch above its successor's, its
 /// publishes land, and the successor's next publish is refused in its turn.
 #[tokio::test]
@@ -17141,7 +17594,7 @@ async fn v17_two_claims_of_one_process_hold_one_epoch() {
         landed.published.writer_epoch
     );
     let key = super::writer_epoch::HolderKey::resolve(uri, None).unwrap();
-    assert_eq!(holders.held(&key, None), Some(1));
+    assert_eq!(holders.held(&key, None, None), Some(1));
     let latest = open_manifest_dataset(uri, None).await.unwrap();
     assert_eq!(latest.version().version, version);
 }
@@ -17284,6 +17737,90 @@ async fn v17_a_main_entry_above_a_recreated_roots_epoch_is_refused_once_and_clea
     );
 }
 
+/// Binding a coordinator to a cluster admission keeps the image its open
+/// read, so the first publish under the admission rereads none of those rows.
+#[tokio::test]
+async fn binding_an_admission_keeps_the_image_the_open_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let session = crate::lance_access::control_session();
+    let (mut coordinator, _, _) =
+        ManifestCoordinator::open_with_lineage_and_contract(uri, None, &session)
+            .await
+            .unwrap();
+    let image = coordinator
+        .publisher
+        .cached_rows(&coordinator.dataset)
+        .expect("the open holds the image it read");
+
+    coordinator.bind_writer_admission(7);
+
+    assert_eq!(coordinator.writer_admission(), Some(7));
+    assert_eq!(
+        coordinator.publisher.cached_rows(&coordinator.dataset),
+        Some(image)
+    );
+}
+
+/// A graph created again at its root reads epoch 0 on main while this process
+/// still holds an epoch from the root before it, equal to or above what a
+/// claim there publishes. The claim lands on rows that hold no epoch, so it
+/// is what the process holds from here on and its publishes land: `main` has
+/// no native name to tell the two roots apart, with or without an admission.
+#[tokio::test]
+async fn a_claim_on_a_recreated_root_replaces_what_the_process_held_before_it() {
+    for (admission, earlier_claims) in [(None, 0), (None, 1), (Some(41u64), 0), (Some(41u64), 1)] {
+        let case = format!("admission={admission:?} earlier_claims={earlier_claims}");
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let main = live_identifier(uri, None).await;
+        // Another process's owners raise the epoch first, so this process
+        // holds an epoch above the one its claim on the new root publishes.
+        for _ in 0..earlier_claims {
+            let mut earlier = publisher_in(uri, None, &Arc::default());
+            earlier.admission = admission.map(|generation| generation - 1);
+            earlier.claim_writer_epoch(&main).await.unwrap();
+        }
+        let holders = Arc::default();
+        let mut owner = publisher_in(uri, None, &holders);
+        owner.admission = admission;
+        let held = owner.claim_writer_epoch(&main).await.unwrap().epoch;
+        assert_eq!(held, earlier_claims + 1, "{case}");
+        publish_a_commit(&owner, None).await.unwrap();
+
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let main = live_identifier(uri, None).await;
+        let mut again = publisher_in(uri, None, &holders);
+        again.admission = admission;
+        let claim = again.claim_writer_epoch(&main).await.unwrap();
+        let claimed = claim.published.dataset.version().version;
+        assert_eq!(claim.epoch, 1, "{case}");
+        assert_eq!(again.held_writer_version(None), Some(claimed), "{case}");
+
+        let landed = publish_a_commit(&again, None)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: the claim's owner is refused: {error}"));
+        assert_eq!(
+            (
+                landed.dataset.version().version,
+                landed.known_state.writer_epoch
+            ),
+            (claimed + 1, 1),
+            "{case}"
+        );
+        assert_eq!(again.held_writer_version(None), Some(claimed + 1), "{case}");
+    }
+}
+
 /// The branch row of `native` forked from main at `parent_version`, as a
 /// create mints it before its first attempt.
 fn probe_branch_row(native: &str, parent_version: u64) -> super::BranchRow {
@@ -17385,6 +17922,191 @@ async fn v18_a_branch_row_publishes_one_version_holding_only_its_entry() {
         latest.version().version,
         published.dataset.version().version
     );
+}
+
+/// A release consumes the exact validated main version, preserves branch
+/// authority and data, and an acknowledged transition can be recognized on retry.
+#[tokio::test]
+async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_issue_1589() {
+    use crate::cleanup_release::{
+        BODY_KEY, CleanupRelease, RELEASE_KEY, ReleaseRoots, ReleaseSnapshot,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let main = open_manifest_dataset(uri, None).await.unwrap();
+    let publisher = publisher_in(uri, None, &Arc::default());
+    let initial = CleanupRelease::read(&main).await.unwrap();
+    let head = ReleaseSnapshot::from_dataset(&main).await.unwrap();
+    let roots = ReleaseRoots {
+        floors: [head.clone().into_floor()].into(),
+        ..Default::default()
+    };
+    let preparation = initial.prepare(roots).unwrap();
+    let version = main.version().version;
+    let row = probe_branch_row(PROBE_NATIVE, version);
+    let competing = publisher
+        .publish_rows(&fixed_row_intent(&row))
+        .await
+        .unwrap();
+    let version_after_fork = competing.dataset.version().version;
+    let rejected = initial
+        .cas(&publisher, version, &preparation)
+        .await
+        .unwrap_err();
+    assert!(
+        rejected.to_string().contains("cleanup_release"),
+        "{rejected}"
+    );
+    assert_eq!(
+        CleanupRelease::read(&competing.dataset).await.unwrap(),
+        initial
+    );
+    let registry = crate::BranchRows::decode(competing.dataset.manifest()).unwrap();
+    let roots = ReleaseRoots {
+        floors: [head.clone().into_floor()].into(),
+        ..ReleaseRoots::at_registry(&registry)
+    };
+    let preparation = initial.prepare(roots).unwrap();
+    // The native PUT lands and loses its response. The exact release identity
+    // in the attempted version settles the operation without a second version.
+    let fault = ManifestRequestFault::new(ManifestFault::LostAcknowledgement);
+    let prepared = crate::instrumentation::with_query_io_probes(
+        crate::instrumentation::QueryIoProbes {
+            manifest_wrapper: Some(Arc::new(fault.clone())),
+            ..Default::default()
+        },
+        initial.cas(&publisher, version_after_fork, &preparation),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fault
+            .manifest_puts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+    assert_eq!(prepared, version_after_fork + 1);
+    assert_eq!(
+        initial
+            .cas(&publisher, version_after_fork, &preparation)
+            .await
+            .unwrap(),
+        prepared
+    );
+    let reloaded = open_manifest_dataset(uri, None).await.unwrap();
+    let observed = CleanupRelease::read(&reloaded).await.unwrap();
+    assert_eq!(observed, preparation);
+    let prep_record = reloaded
+        .read_transaction_by_version(prepared)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prep_record.transaction_properties.as_ref().unwrap()[BODY_KEY],
+        preparation.encode().unwrap()
+    );
+    assert!(!reloaded.config()[RELEASE_KEY].contains(&head.commit));
+    let completed = observed.complete(Default::default()).unwrap();
+    let finished = observed
+        .cas(&publisher, prepared, &completed)
+        .await
+        .unwrap();
+    assert_eq!(finished, prepared + 1);
+    let latest = open_manifest_dataset(uri, None).await.unwrap();
+    assert_eq!(CleanupRelease::read(&latest).await.unwrap(), completed);
+    let completion_record = latest
+        .read_transaction_by_version(finished)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        completion_record.transaction_properties.as_ref().unwrap()[BODY_KEY],
+        completed.encode().unwrap()
+    );
+    assert_ne!(reloaded.config()[RELEASE_KEY], latest.config()[RELEASE_KEY]);
+    assert_eq!(ReleaseSnapshot::from_dataset(&latest).await.unwrap(), head);
+    assert_eq!(data_files(&latest), data_files(&main));
+    assert_eq!(
+        crate::BranchRows::decode(latest.manifest())
+            .unwrap()
+            .branch(&row.native),
+        Some(&row)
+    );
+    assert_eq!(
+        observed
+            .cas(&publisher, prepared, &completed)
+            .await
+            .unwrap(),
+        finished
+    );
+    let next = publish_a_commit(&publisher, None).await.unwrap();
+    assert_ne!(
+        ReleaseSnapshot::from_dataset(&next.dataset).await.unwrap(),
+        head
+    );
+    assert_eq!(
+        CleanupRelease::read(&next.dataset).await.unwrap(),
+        completed
+    );
+    assert_eq!(
+        next.dataset.config()[RELEASE_KEY],
+        latest.config()[RELEASE_KEY]
+    );
+    assert!(
+        next.dataset
+            .read_transaction_by_version(next.dataset.version().version)
+            .await
+            .unwrap()
+            .unwrap()
+            .transaction_properties
+            .as_ref()
+            .is_none_or(|properties| !properties.contains_key(BODY_KEY)),
+        "ordinary main publications inherit the descriptor only"
+    );
+    assert!(
+        observed
+            .cas(&publisher, prepared, &completed)
+            .await
+            .unwrap_err()
+            .is_read_set_changed()
+    );
+}
+
+#[tokio::test]
+async fn cleanup_release_refuses_an_in_place_upgraded_graph_before_effect() {
+    use crate::cleanup_release::CleanupRelease;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let mut main = open_manifest_dataset(uri, None).await.unwrap();
+    super::migrations::set_stamp_for_test(&mut main, super::migrations::IN_PLACE_UPGRADE_TARGET)
+        .await
+        .unwrap();
+    let current = CleanupRelease::read(&main).await.unwrap();
+    let version = main.version().version;
+    let prepared = current.prepare(Default::default()).unwrap();
+    let refused = current
+        .cas(
+            &publisher_in(uri, None, &Arc::default()),
+            version,
+            &prepared,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("require a fresh graph at format v20"),
+        "{refused}"
+    );
+    let latest = open_manifest_dataset(uri, None).await.unwrap();
+    assert_eq!(latest.version().version, version);
+    assert_eq!(CleanupRelease::read(&latest).await.unwrap(), current);
 }
 
 /// A row below the branch-row stamp is refused naming the upgrade, and the
@@ -17935,12 +18657,37 @@ async fn v18_a_row_with_no_tree_opens_as_not_ready_and_is_retired_by_a_delete() 
         "{refused:?}"
     );
 
+    let registered = open_manifest_dataset(uri, None).await.unwrap();
+    assert!(
+        super::unpublished::resolve_recorded_target(
+            &registered,
+            "candidate",
+            Some("feature"),
+            Some(&row.native)
+        )
+        .await
+        .is_err(),
+        "a live registration with an unreadable native address cannot expire its proposal"
+    );
+
     let mut main = ManifestCoordinator::open(uri).await.unwrap();
     main.delete_branch("feature").await.unwrap();
     let latest = open_manifest_dataset(uri, None).await.unwrap();
     let rows = BranchRows::decode(latest.manifest()).unwrap();
     assert!(rows.is_retired(&row.native));
     assert_eq!(rows.by_logical("feature"), None);
+    assert!(
+        super::unpublished::resolve_recorded_target(
+            &latest,
+            "candidate",
+            Some("feature"),
+            Some(&row.native)
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "the retired registration is decisive"
+    );
 }
 
 /// The create of `feature` from main at `fork`, as it stands before its
@@ -17977,6 +18724,7 @@ fn v18_a_create_attempt_answers_the_row_its_own_put_landed() {
     let empty = BranchRows::default();
     let first = create
         .row_for(&RowAttempt {
+            release: &Default::default(),
             branch_rows: &empty,
             schema_contract: None,
             version: 7,
@@ -17994,6 +18742,7 @@ fn v18_a_create_attempt_answers_the_row_its_own_put_landed() {
     let landed = branch_rows_of(&[first.entry()]);
     let again = create
         .row_for(&RowAttempt {
+            release: &Default::default(),
             branch_rows: &landed,
             schema_contract: None,
             version: 9,
@@ -18008,6 +18757,7 @@ fn v18_a_create_attempt_answers_the_row_its_own_put_landed() {
     let taken = branch_rows_of(&[other.entry()]);
     let refused = create
         .row_for(&RowAttempt {
+            release: &Default::default(),
             branch_rows: &taken,
             schema_contract: None,
             version: 9,
@@ -18029,6 +18779,7 @@ fn v18_a_create_attempt_over_its_retired_row_is_refused_as_deleted() {
     let retired = branch_rows_of(&[crate::branch_rows::retired_entry(PROBE_NATIVE)]);
     let refused = create
         .row_for(&RowAttempt {
+            release: &Default::default(),
             branch_rows: &retired,
             schema_contract: None,
             version: 9,
@@ -18054,11 +18805,16 @@ fn v18_a_fixed_fork_attempt_under_another_schema_contract_is_refused() {
     let create = probe_create(ForkPoint::Fixed {
         version: 5,
         contract: Some(forked.clone()),
-        commit: "commit-at-5".to_string(),
+        snapshot: cleanup_release::ReleaseSnapshot {
+            native: "main".to_string(),
+            commit: "commit-at-5".to_string(),
+            version: 5,
+        },
     });
     let rows = BranchRows::default();
     let row = create
         .row_for(&RowAttempt {
+            release: &Default::default(),
             branch_rows: &rows,
             schema_contract: Some(&forked),
             version: 9,
@@ -18069,6 +18825,7 @@ fn v18_a_fixed_fork_attempt_under_another_schema_contract_is_refused() {
     for loaded in [Some(&moved), None] {
         let refused = create
             .row_for(&RowAttempt {
+                release: &Default::default(),
                 branch_rows: &rows,
                 schema_contract: loaded,
                 version: 9,
@@ -18085,6 +18842,62 @@ fn v18_a_fixed_fork_attempt_under_another_schema_contract_is_refused() {
             "{refused:?}"
         );
     }
+}
+
+/// A historical fork checks the release over the very main version on which
+/// it puts the row. A retry can lose its original eligibility.
+#[test]
+fn a_historical_fork_rechecks_cleanup_on_its_row_attempt_issue_1589() {
+    use cleanup_release::{CleanupRelease, ReleaseRoots, ReleaseSnapshot};
+    let point = |version| ReleaseSnapshot {
+        native: "main".to_owned(),
+        commit: format!("commit-{version}"),
+        version,
+    };
+    let create = probe_create(ForkPoint::Fixed {
+        version: 5,
+        contract: None,
+        snapshot: point(5),
+    });
+    let rows = BranchRows::default();
+    let attempt = |release| {
+        create.row_for(&RowAttempt {
+            release,
+            branch_rows: &rows,
+            schema_contract: None,
+            version: 9,
+        })
+    };
+    let initial = CleanupRelease::default();
+    let first = attempt(&initial).unwrap();
+    let prepared = initial
+        .prepare(ReleaseRoots {
+            floors: [point(6).into_floor()].into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        matches!(attempt(&prepared), Err(OmniError::Manifest(ManifestError {
+        details: Some(ManifestConflictDetails::ReadSetChanged { member, .. }), ..
+    })) if member == "cleanup_release")
+    );
+    let completed = prepared.complete(Default::default()).unwrap();
+    assert!(
+        matches!(attempt(&completed), Err(OmniError::SnapshotReleased { graph_commit_id })
+                     if graph_commit_id == "commit-5")
+    );
+    let landed = branch_rows_of(&[first.entry()]);
+    assert_eq!(
+        create
+            .row_for(&RowAttempt {
+                release: &completed,
+                branch_rows: &landed,
+                schema_contract: None,
+                version: 11,
+            })
+            .unwrap(),
+        first
+    );
 }
 
 /// A branch whose row is retired after the listing read main and before the

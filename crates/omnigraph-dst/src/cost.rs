@@ -143,6 +143,24 @@ pub fn armed() -> bool {
     LEDGER.read().unwrap().is_some()
 }
 
+/// Meter the real cluster adapter at the simulated S3 bucket. In particular,
+/// a versioned GET reaches the bucket once and a conditional update is a CAS.
+pub fn cluster_request(method: &'static str, key: &str) {
+    let verb = match method {
+        "get" => "a.get",
+        "head" => "a.head",
+        "create" => "a.put_if_absent",
+        "cas" => "a.cas",
+        "put" => "a.put",
+        "list" => "a.list",
+        "delete" => "a.delete",
+        "copy" => "a.copy",
+        "multipart" => "a.put_multipart",
+        _ => panic!("unknown simulated bucket request {method}"),
+    };
+    tally_at(verb, 0, key);
+}
+
 /// The adapter-realm counting wrapper: innermost (under fault/kill
 /// wrappers, over the real store), inserted by `run_universe` only when a
 /// ledger is armed — so counting sees exactly the calls that reach the

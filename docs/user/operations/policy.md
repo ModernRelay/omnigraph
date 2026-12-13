@@ -161,11 +161,12 @@ the target the base snapshot recorded, whatever branch the request names.
 snapshot need `read` on that recorded target; `commit show <id>` keeps its
 scope-free `read`; `commit drop` takes `commit_drop` on the recorded target as
 for an unpublished commit (see [Unattached graph branches](../../rfcs/2026-10-11-unattached-graph-branches.md)).
-`branch_create` from a branch checks that branch as the source and the new
-branch as the target. A start at a commit (`from_commit`) checks the branch
-that wrote the commit as the source; a denial answers `404`, as an id no
-commit has does, so the id discloses nothing (see
-[start a branch at a commit](../branching/index.md#start-a-branch-at-a-commit)).
+
+`branch_create` and `branch_merge` can restrict the destination with
+`target_branch_scope`. Neither action requires `read` on the source.
+A [start at a commit](../branching/index.md#start-a-branch-at-a-commit)
+(`from_commit`) names the branch that wrote the commit as its source. A
+denied request returns the same `404` as an unknown commit.
 
 ## Validate and test
 
@@ -184,6 +185,26 @@ omnigraph policy explain \
   --target ./company-brain --graph knowledge \
   --actor act-alice --action read --branch main
 ```
+
+`policy validate` warns on standard error about the first possible indirect
+read it finds. For example, an actor who cannot query or export protected
+`main` might be able to create an unprotected branch from it and query the
+inherited snapshot. Check all the actor's groups together. Review whether
+the actor needs both the transfer permission and access to the destination.
+
+The warning names one actor and the operation that could let them see rows
+through `read` or `export` on the destination. A load that creates a branch
+also needs `branch_create`. The check considers protected and unprotected
+branches, including future ones. It excludes creating `main`, which always
+exists. It does not inspect graph data, predict which changes survive a
+merge or check sharing between different actors. A warning leaves validation
+success and permissions unchanged.
+
+The check considers one applied policy at a time. Someone who can create
+a branch today might gain permission to read it tomorrow. Neither policy
+alone needs to trigger a warning. Removing `branch_create` leaves existing
+forks in place. When changing access, review which existing branches the
+actor can still query or export, including snapshots inherited from `main`.
 
 Edit the policy file or its `applies_to` bindings, then run
 `cluster apply --target NAME --config DIR` using a registered server target.
@@ -227,8 +248,8 @@ With the example graph policy above, `act-alice` gets:
   branch as their target. Schema apply and the
   system-column upgrade target `main` only, and a storage upgrade authorizes
   each live branch, so `schema_apply` on another branch does not make schema
-  apply possible there. `branch_claim` is not listed: no command or route
-  performs it in this release.
+  apply possible there. The direct CLI also checks `branch_claim` for an
+  explicit `--claim`. The access report omits that direct action.
 - With `target_branch` as well, `actions` also lists `branch_create` from
   `branch` into the target and `branch_merge` of `branch` into it.
 

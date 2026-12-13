@@ -22,6 +22,16 @@ use tower::ServiceExt;
 
 use crate::support::*;
 
+mod operations;
+
+// contract: E6, branch:1. Compare the observed trace with OperationTable.lean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lean_operation_table() {
+    operations::transfers().await;
+    operations::groups().await;
+    operations::invocations().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() {
     let tokens = data_tokens::DataTokens::new();
@@ -528,6 +538,7 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
     let app = build_app(state);
     for (method, path) in [
         (Method::GET, "/snapshot"),
+        (Method::GET, "/index-status"),
         (Method::GET, "/blob"),
         (Method::HEAD, "/blob"),
         (Method::PUT, "/blob"),
@@ -3167,16 +3178,6 @@ fn statement_request(path: &str, token: &str, source: &str) -> Request<Body> {
         .header("content-type", "application/json")
         .body(Body::from(json!({"query": source}).to_string()))
         .unwrap()
-}
-
-fn assert_forbidden(status: StatusCode, body: Value, what: &str) {
-    assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
-    let error: ErrorOutput = serde_json::from_value(body).unwrap();
-    assert_eq!(
-        error.code,
-        Some(omnigraph_server::api::ErrorCode::Forbidden),
-        "{what}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -908,15 +908,24 @@ mod tests {
             .unwrap()
     }
 
+    /// The store key of the file at `path` below `root`: its components joined
+    /// by `/`, which a `Path` does not do on Windows.
+    fn store_key(root: &std::path::Path, path: &std::path::Path) -> String {
+        path.strip_prefix(root)
+            .unwrap()
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
     fn directory_files(dir: &tempfile::TempDir) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for entry in walk(dir.path()) {
-            let relative = entry
-                .strip_prefix(dir.path())
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            out.push((relative, std::fs::read_to_string(&entry).unwrap()));
+            out.push((
+                store_key(dir.path(), &entry),
+                std::fs::read_to_string(&entry).unwrap(),
+            ));
         }
         out.sort();
         out
@@ -978,6 +987,8 @@ mod tests {
         );
     }
 
+    // Making a symlink needs `std::os::unix`; Windows asks a privilege for one.
+    #[cfg(unix)]
     #[tokio::test]
     async fn open_refuses_a_symlink_anywhere_under_the_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -1941,7 +1952,7 @@ mod tests {
                 .iter()
                 .map(|p| {
                     (
-                        p.strip_prefix(root).unwrap().to_string_lossy().into_owned(),
+                        super::store_key(root, p),
                         std::fs::read_to_string(p).unwrap(),
                     )
                 })

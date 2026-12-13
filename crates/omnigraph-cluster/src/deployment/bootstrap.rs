@@ -126,11 +126,18 @@ async fn bootstrap_in_store(
     // The lock is retained from this point, even if the second freshness read
     // or any later validation, write or response is interrupted.
     store.require_fresh_bootstrap(true).await?;
-    let state = execution::empty_ledger();
+    let stamp = crate::types::AdmissionStamp::first(guard.lock_id());
+    let state = execution::bootstrap_state(stamp.clone());
     store
         .write_state(&state, None, &mut store.observations())
         .await?;
-    let admission = ClusterAdmission::from_bootstrap_lock(store.clone(), guard, None);
+    let admission = ClusterAdmission::from_bootstrap_lock(
+        store.clone(),
+        guard,
+        None,
+        stamp,
+        state.ledger_id.expect("fresh ledger id"),
+    );
     let mut effects_started = false;
     let result = execution::execute_captured_deployment_in_store(
         store,
@@ -209,8 +216,9 @@ async fn claim_in_store(
         .claim_bootstrap_lock(&receipt.bootstrap_lock_id, &receipt.bootstrap_lock_version)
         .await?;
     // There is intentionally no read/adopt fallback after an uncertain CAS.
-    let admission = ClusterAdmission::from_bootstrap_lock(store.clone(), guard, Some(result));
     validate_terminal(store, receipt).await?;
+    let (admission, stamped_cas) =
+        crate::admission::claim_bootstrap_stamp(store, guard, result, &receipt.state_cas).await?;
     let snapshot = serve::read_snapshot_with_store(store)
         .await
         .map_err(|mut errors| errors.remove(0))?;
@@ -219,7 +227,7 @@ async fn claim_in_store(
         || !snapshot.queries.is_empty()
         || !snapshot.diagnostics.is_empty()
         || snapshot.state_revision != receipt.state_revision
-        || snapshot.state_cas.as_deref() != Some(receipt.state_cas.as_str())
+        || snapshot.state_cas.as_deref() != Some(stamped_cas.as_str())
         || snapshot.config_digest.as_deref() != Some(receipt.config_digest.as_str())
     {
         return Err(refusal(
@@ -267,7 +275,11 @@ async fn validate_terminal(
                 "expected exactly one terminal bootstrap result",
             )
         })?;
-    if state.version != 2
+    if state.admission_stamp
+        != Some(crate::types::AdmissionStamp::first(
+            &receipt.bootstrap_lock_id,
+        ))
+        || state.version != crate::types::STAMPED_LEDGER_VERSION
         || state.ledger_id.as_deref() != Some(receipt.ledger_id.as_str())
         || state.state_revision != receipt.state_revision
         || cas != receipt.state_cas
@@ -380,22 +392,69 @@ mod tests {
         let (snapshot, root, admission) = captured.into_parts();
         assert_eq!(root, ROOT);
         assert!(snapshot.graphs.is_empty());
-        assert_eq!(
-            snapshot.state_cas.as_deref(),
-            Some(receipt.state_cas.as_str())
-        );
         let admission = admission.unwrap();
         admission.validate_serving().unwrap();
         assert_ne!(admission.lock_id(), receipt.bootstrap_lock_id);
-        assert_eq!(bytes(&adapter, CLUSTER_STATE_FILE).await, state);
+
+        let claimed = bytes(&adapter, CLUSTER_STATE_FILE).await;
+        let claimed_cas = format!("sha256:{}", crate::sha256_hex(claimed.as_bytes()));
+        assert_eq!(snapshot.state_cas.as_deref(), Some(claimed_cas.as_str()));
+        assert_ne!(claimed_cas, receipt.state_cas);
+        let mut expected: serde_json::Value = serde_json::from_str(&state).unwrap();
+        assert_eq!(
+            expected["admission_stamp"]["lock_id"],
+            receipt.bootstrap_lock_id
+        );
+        assert_eq!(expected["admission_stamp"]["generation"], 1);
+        expected["admission_stamp"] =
+            serde_json::json!({"lock_id": admission.lock_id(), "generation": 2});
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&claimed).unwrap(),
+            expected
+        );
+        let operations: serde_json::Value =
+            serde_json::from_str(&bytes(&adapter, crate::CLUSTER_OPERATIONS_FILE).await).unwrap();
+        assert_eq!(operations["admission_stamp"], expected["admission_stamp"]);
         let lock = bytes(&adapter, CLUSTER_LOCK_FILE).await;
         assert_ne!(lock, before);
         drop(admission);
         assert_eq!(bytes(&adapter, CLUSTER_LOCK_FILE).await, lock);
         assert!(claim_in_store(&store, &receipt).await.is_err());
         assert!(bootstrap_in_store(&store, &bundle, &owner()).await.is_err());
-        assert_eq!(bytes(&adapter, CLUSTER_STATE_FILE).await, state);
+        assert_eq!(bytes(&adapter, CLUSTER_STATE_FILE).await, claimed);
         assert_eq!(bytes(&adapter, CLUSTER_LOCK_FILE).await, lock);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_handoff_requires_the_exact_ledger_verified_by_the_receipt() {
+        let (_dir, bundle, store, adapter) = fixture();
+        let receipt = bootstrap_in_store(&store, &bundle, &owner()).await.unwrap();
+        let result = validate_terminal(&store, &receipt).await.unwrap();
+        let guard = store
+            .claim_bootstrap_lock(&receipt.bootstrap_lock_id, &receipt.bootstrap_lock_version)
+            .await
+            .unwrap();
+
+        // A rewrite between receipt verification and the stamp can even
+        // preserve the decoded ledger. The handoff requires its exact version.
+        let changed = format!(" {} ", bytes(&adapter, CLUSTER_STATE_FILE).await);
+        adapter
+            .write_text(&format!("{ROOT}/{CLUSTER_STATE_FILE}"), &changed)
+            .await
+            .unwrap();
+        let err =
+            crate::admission::claim_bootstrap_stamp(&store, guard, result, &receipt.state_cas)
+                .await
+                .unwrap_err();
+        assert_eq!(err.code, "bootstrap_state_mismatch");
+        assert_eq!(bytes(&adapter, CLUSTER_STATE_FILE).await, changed);
+        assert!(
+            !adapter
+                .exists(&format!("{ROOT}/{}", crate::CLUSTER_OPERATIONS_FILE))
+                .await
+                .unwrap()
+        );
+        assert!(claim_in_store(&store, &receipt).await.is_err());
     }
 
     #[tokio::test]

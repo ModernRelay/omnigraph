@@ -15,7 +15,23 @@ A query runs against one resolved `ReadTarget`:
 4. Gather the planning inputs once: bound parameters (`now()` among them),
    constants folded to their values, statistics, settings and the index
    facts the full-text coverage of every ranked property is derived from.
+   The statistics and index facts of a table are functions of its pinned
+   version alone, so a live branch read derives them once per pin and keeps
+   them with the held table handle (`TableHandleCache::derived`): a write,
+   a branch or an index build names another pin and starts from none, and
+   evicting the handle drops them. On a location with no e_tag (a local
+   filesystem) the pin cannot tell a table deleted and recreated at a reused
+   version from the old one; the facts inherit the handle's answer, the
+   `invalidate_all` of a refresh that reloads rows. The cache's byte budget
+   weighs manifests only, so a derived type must stay small.
 5. Plan the query and accept the plan (see [Plan acceptance](#plan-acceptance)).
+   To see which index a node scan reads, planning builds that scan's Lance
+   plan, as the run will configure it. The query keeps the plan
+   (`PlannedScans`, one per query) and the scan takes it once instead of
+   building it again. It takes it only under an identical key: the table
+   version the query pinned, the filter, the projection, the index choice,
+   the batch size and any limit Lance applies. A scan with another key, a
+   full-text read, a ranked read and a replayed plan build their own.
 6. Bind the accepted plan's values and execute it against the same snapshot.
 7. Serialize result batches at the calling boundary.
 
@@ -203,9 +219,14 @@ the in-memory CSR, `csr`) is a plan decision. The planner's
 cost model (`omnigraph_planner::cost`: `choose_expand_mode`,
 `CSR_BUILD_FACTOR`) decides at plan time from the row-count estimate of the
 Expand's input (`estimate_rows`: the node type's `entity_count`, reduced
-to one for equality on an `@key` property, then multiplied per hop by the
-edge type's average fanout and capped at its destination count; this is an
-estimate, not an upper bound),
+to one for equality on an `@key` or unique property and to one part in
+`EQUALITY_SELECTIVITY_DIVISOR` (100) per equality on any other property, or
+one part in the property's distinct count when the source holds one, then
+multiplied per hop by the edge type's average fanout and capped at the
+larger of its edge count and its destination count and at the input's rows
+times that destination count, a dependent scan
+keeping its input's rows scaled by its own bound; this is an estimate, not
+an upper bound),
 the manifest-resident edge and endpoint node counts the engine serves through
 `PlanSource::expand_statistics`, pinned endpoint index coverage, the effective hop count and whether an
 earlier `Expand` or `AntiJoin` of the same plan realized the CSR. The
@@ -262,8 +283,8 @@ outer rows times the correlation binding's fanout, and every destination it
 reaches is looked up once per slice of those rows. When the block's pattern
 touches the outer rows only through the correlation binding's identity, the
 planner also builds a `key_set` tree (`omnigraph_planner` `key_set.rs`): the
-same pattern rooted at the block's most bounded binding (a key or unique
-equality or a list membership on its own scan, below the table's row count),
+same pattern rooted at the block's most bounded binding (a key, unique or
+plain equality or a list membership on its own scan, below the table's row count),
 each `Expand` written toward that root reversed, ending on the correlation
 binding's identity column with no scan of it. An unbound `Expand` emits one row
 per distinct endpoint pair and a bound one one row per edge row, in either
@@ -279,6 +300,33 @@ plan keeps the correlated tree as the block's meaning; the strategy is the
 physical `AntiJoin`'s `strategy` and the GQT line `anti join $x: key_set`. Plan
 acceptance refuses a strategy its inner tree does not have (check `block
 strategy`), so an edited saved plan fails before it runs.
+
+An `exists` block under `key_set` whose input is the unranked table scan of
+its binding (`outer_scan_of`: bound to the binding, no ranking, no runtime
+filter) declares `fallback: id_lookup` on the `AntiJoin` node
+(`exists_lookup_fallback`): every key the block's tree yields names a row that
+scan would keep, so the kept rows are the rows of the tree's distinct keys. The
+operator runs the inner tree first and asks the access-path rule of the
+observed keys, as `decide_expand_start` asks it of a traversal's frontier:
+under `distinct keys × HASH_JOIN_RATIO < table rows` it fetches those rows by
+id through the scan's own filters and projection (`lookup_rows`, one Lance read
+of `id IN (keys)`) and never reads the table (`ran id_lookup`, the outer
+`ScanExec` row `skipped`); otherwise it drains the scan and keeps its rows by
+the key set (`ran sequential`). Plan acceptance refuses the fallback on any
+other block (check `block fallback`): a `not` block keeps the complement, a
+count or aggregate block whose comparison is not an existence test needs every
+match (`count {…} > 0`, `>= 1` and `!= 0` are `exists` blocks, as the
+compiler reads them), and an outer that is not that scan has columns one id
+read does not yield; a scan whose filter holds a full-text conjunct is not that
+scan, since it declares a score column. The planner declares the fallback only
+when a BTREE covers every fragment of the table's id column in the plan's
+pinned index facts (`btree_covers_column`, the test `expand_mode` makes of an
+edge's endpoint column): without one Lance answers `id IN (keys)` by a scan of
+its own, so a table that never ran `index build` or `optimize` keeps reading
+the outer scan. The declaration is made when the block is lowered, and a
+search order or late materialization can change that scan afterwards; a
+fallback whose scan no longer qualifies comes off before plan acceptance
+(`settle_block_fallbacks`), so a block on a ranked binding reads its scan.
 
 A block stays `correlated` when its inner tree holds anything but `Expand`,
 dependent `TableScan` and `Filter` nodes (a nested block, a second
@@ -396,9 +444,10 @@ has no `Aggregate`, and the binding's scan is unique and unranked, or is one
 of the two ranked arm scans of a `RankFuse`, which the pass rewrites together
 so the arms carry ids, scores and the row address into the fusion (a lone
 ranked scan keeps its columns); a binding
-whose scan row estimate (the manifest row count, one row
-under a key equality) is at most `HYDRATE_ROW_RATIO` (4) times `K` keeps its
-columns. A scan below a limit reads more rows than the limit keeps whenever a
+whose scan row estimate (`scan_row_estimate`: the manifest row count, one
+row per bound value of a key or unique property, one in 100 per bound value
+of any other) is at most
+`HYDRATE_ROW_RATIO` (4) times `K` keeps its columns. A scan below a limit reads more rows than the limit keeps whenever a
 sort, a filter or a traversal sits between them, and even a bare scan reads
 ahead of a consumer that stops early: Lance schedules I/O up to the scan's
 I/O buffer before the first batch is consumed. The logical plan keeps the full projection; the physical scan's is
@@ -434,11 +483,11 @@ by `engine/scan.rs`, `engine/graph.rs`, `engine/expr.rs` and
 | `Scan` | `ScanExec`: `execute_node_scan` with the projection and pushed filters read off the `ScanSpec`, the schema declared before running. A `ranked` scan runs under a `SearchMode` built from its `RankedAccess` (the index, the ranked property, the query argument), the bound plan's value table (the query vector by node id, the parameters) and the pass's `Pass` (the overfetch rung, the gate's eligible set), so Lance ranks while scanning and appends `_distance` or `_score`. A scan whose `ScanSpec` carries a `runtime_filter` marker holds a `RuntimeFilterSlot` its `ContainsJoin` fills before the scan executes, and takes the closed `RuntimeFilter` enum from it (`TextContainsAny` its one variant). Every unranked table read (no `ranked` access, so no search mode), marked or not, is a pipeline operator (`operators/scan/pipelined.rs`): it reads Lance batches of at most `lance_batch_rows(batch_bytes)` rows under the byte target `batch_bytes` (Lance 13 decodes whichever bound is smaller; the explicit row bound takes precedence over the `LANCE_DEFAULT_BATCH_SIZE` fallback), `PIPELINED_READAHEAD` (2) batches decoded ahead and at most `PIPELINED_IO_BUFFER_BYTES` (64 MiB) fetched ahead, both outside the pool; it holds each batch as `v2 scan input`, sieves it when a join left a filter (a batch kept whole or emptied is a slice of itself; a mixed selection is copied only once the batch's `v2 scan batch` charge admits the copy) and releases the input, and kept batches gather under one `v2 scan batch` charge until they reach the session's batch rows (the rows of a `Limit` directly over the scan's projection, when one is there) or the byte target, then leave as one batch held until the consumer takes it: Lance reads a batch per fragment, and a per-batch consumer (an indexed hop's lookup) would otherwise pay once per fragment. The table is never held whole, and a consumer that stops (a `Limit`) stops the read. When that `Limit` sits directly over the projection of a read with no pushed filter, no full-text query and no runtime-filter marker, its rows also reach Lance as `Scanner::limit`: with no filter and no ordering Lance plans only the fragments that hold the first live rows, from the manifest's row and deletion counts (`Scanner::plan_scan_range`), instead of opening up to `fragment_readahead` fragments before the stream is dropped. A filtered read keeps the early stop alone, since Lance pushes no limit through a filter; only a marked scan records `runtime_filter_rows_read` (every row it reads, an inert scan's too), `runtime_filter_rows_dropped` and `runtime_filter_inert`. A ranked scan and its ANN ladder is a breaker through `execute_node_scan`, which collects its batches; a dependent scan reads one slice of its input at a time; all of them build the Lance scanner through one `NodeRead`, and read `_rowaddr` when the plan defers a return column of their binding | omnigraph |
 | `HashJoin` | `HashJoinExec`: the build (a table `ScanExec` of the destination with the pushed filters and projection) drained under the query pool and hashed on `<binding>.<id>`, the traversal (`probe`) joined in its own order, one `take` per side per probe batch, output charged as `hash join output`; the declared `id_lookup` fallback is a branch of the same operator (below); the first probe batch is read before the build, so an empty probe executes nothing on the build | omnigraph |
 | `RankFuse` | `RankFuseExec` over its two arm subtrees, each lowered once with its own ranked `Scan`; the operator ranks each arm by its score column, the fused binding's id and planner-declared downstream row keys before fusing. Selected edge keys place concrete type before id. Fusion identifies and scores the fused node by its id, emits every arm row with the fused sum in `<binding>._rrf` (`F64`) and neither sorts nor cuts: the `Sort fetch N` above orders and the `Limit` cuts rows; body `fuse_arms` | omnigraph |
-| `CrossJoin` | `CrossJoinExec`: the left input collected under the query pool, every left row paired with each right batch, output charged as `cross join output`; an empty left executes nothing on the right. The node's `filters` (conjuncts over both bindings) run in the join; every pair goes through one `PairBuffer`, which charges each right batch's row-size scratch before it grows it, filters the held pairs into a kept batch when it holds the session's batch size of pairs, when their estimated bytes reach the producer's batch bytes, and at each right batch's end, and sends the kept batches as one output once their rows reach the batch size or their bytes the batch bytes (the rest at the end), so an output exceeds the batch size by at most one kept batch | omnigraph |
+| `CrossJoin` | `CrossJoinExec`: the left input collected under the query pool, every left row paired with each right batch, output charged as `cross join output`; an empty left executes nothing on the right. The node's `filters` (conjuncts over both bindings) run in the join; every pair goes through one `PairBuffer`, which charges each right batch's row-size scratch before it grows it, filters the held pairs into a kept batch when it holds the session's batch size of pairs, when their estimated bytes reach the producer's batch bytes, and at each right batch's end, and sends the kept batches as one output once their rows reach the batch size or their bytes the batch bytes (the rest once the right input has ended, sent by the shape through `Streamed::pairs`), so an output exceeds the batch size by at most one kept batch | omnigraph |
 | `ContainsJoin` | `ContainsJoinExec`: the planner's join for a `Filter` over a `CrossJoin` holding a `$r.x contains $l.y` conjunct whose `$r` is the unranked table `Scan` on the right and whose two properties are text (`optimizer.rs` `filtered_cross_join`, reported as the `join_algorithm` pass; a search order that later ranks that scan takes the marker off again and turns the join back into the `CrossJoin` of its conjuncts, `Lowering::unmark`, since a ranked scan runs under a search mode and no runtime filter); the filter's other conjuncts are the node's `residual`, and the right scan's `ScanSpec` carries `runtime_filter` (`column`, `needle`, `kind` `text_contains_any`), which the engine's lowering turns into the `RuntimeFilterSlot` both operators share; the lowering refuses a plan (a replayed or edited one) whose marked scan's column or needle differs from its `ContainsJoin`'s, or whose marked plain table scan no `ContainsJoin` fills (a marker on any other scan is not read, and that scan reads unfiltered). The left input is collected under the query pool (`contains join left`); the join admits its `PairBuffer`, then fills that slot (a fill first clears any earlier execution's filter) with one Aho-Corasick automaton over the distinct non-empty `y` values, charged once as `runtime filter needles` and shared with the join (the scan is left unfiltered when a value is empty, since that value is in every text, though the join still pairs through the automaton; none, and the join tests every pair, when the pool refuses it; no right execution when every value is null); both operators print `runtime_filter=$r.x contains any($l.y)`, and `ScanExec` sieves each Lance batch through it as the `Scan` row describes (`runtime_filter_rows_read`, `runtime_filter_rows_dropped`, `runtime_filter_inert`; the join's `runtime_filter_needles`). At its first right batch the join builds its needle rows over that same automaton, which the streaming scan may still be sieving through (`contains_join=aho_corasick`; only the row tables are charged, as `contains join needles`): each non-null text pairs only with the left rows of the needles it holds, the pass over a text stopping once every needle is found and checking for cancellation every 4,096 occurrences, and each empty needle's row pairs with each non-null text; when the pool refuses the needle rows it pairs every row. Every pair goes through the same `PairBuffer` as `CrossJoinExec`, which tests only the `residual` conjuncts on the needle-rows path, whose every pair holds the `contains` conjunct by construction, and the `contains` conjunct with them on the every-row path; with the right scan streaming, the join's memory is the left side plus the shared automaton, the needle rows, one right batch and one output batch, beside the producer queue's two batches in flight. `contains_join_matcher` is 1 when the run paired through the needle rows, 0 when the pool refused them, and absent when no right row reached the join; `contains_join_pairs` counts the pairs found for the non-empty needles before the residual conjuncts, beside a matcher of 1 | omnigraph |
 | `Filter` | `FilterExec`: every `IRFilter` of the node as one conjunction over the wide batch (`evaluate_filter`), so a filter over two bindings reads two columns. A later conjunct, and the right side of `and`/`or`, needs only the rows still undecided (`evaluate_filter_where`): with none it does not run, with at most 20% of the batch it runs on those rows alone, gathered over the columns it reads, and above that share it runs on every row. The result equals evaluation on the undecided rows alone, but whether a decided row is evaluated depends on that share, so an operand that can fail on a row's value must take the gathered path at every share | omnigraph |
-| `Expand` | `ExpandExec`: an unbudgeted named unbound single hop uses one vectorized walk per input batch (`operators/single_hop.rs`); unbudgeted named multi-hop drains its input into the BFS breaker `execute_expand`. Budgeted expansions, including selected multi-hop, consume fixed source windows through `SourceWindows`. Bound edges use the bounded pair producer, spillable pair ordering and incremental hydration within each input batch or budgeted source window. Output chunks contain at most 256 rows (`expand_pairs` counts pairs handed on); dropping the stream at a downstream `Limit` cancels the producer | omnigraph |
-| `AntiJoin` | `AntiJoinMaskExec` over the outer plan and the lowered inner plan. `correlated`: the bulk CSR degree mask when the predicate counts rows and the inner is one single-hop, filter-free, unbound expand over the `OuterReference`; else the outer rows are tagged, the inner plan runs over `OuterReferenceExec` under the same `TaskContext`, each inner batch folds into `SubqueryAggregate` per outer row as it streams, without being held, and the predicate applies to the folded rows. `key_set`: the outer rows are drained, each distinct `<outer_var>.<id>` gets one `SubqueryAggregate` group, the inner plan (no outer leaf) streams and each batch folds into its key's group (an inner key no outer row holds into a discarded group) without being held, and each outer row takes its key's verdict, a null key that of no matches | omnigraph |
+| `Expand` | `ExpandExec`: an unbudgeted named unbound single hop uses one vectorized walk per input batch (`operators/single_hop.rs`); unbudgeted named multi-hop drains its input into the BFS breaker `execute_expand`. Budgeted expansions, including selected multi-hop, consume fixed source windows through `SourceWindows`, which the shape cuts from the input and hands to the body one at a time (`Streamed::windows`). Bound edges use the bounded pair producer, spillable pair ordering and incremental hydration within each input batch or budgeted source window. Output chunks contain at most 256 rows (`expand_pairs` counts pairs handed on); dropping the stream at a downstream `Limit` cancels the producer | omnigraph |
+| `AntiJoin` | `AntiJoinMaskExec` over the outer plan and the lowered inner plan. `correlated`: the bulk CSR degree mask when the predicate counts rows and the inner is one single-hop, filter-free, unbound expand over the `OuterReference`; else the outer rows are tagged, the inner plan runs over `OuterReferenceExec` under the same `TaskContext`, each inner batch folds into `SubqueryAggregate` per outer row as it streams, without being held, and the predicate applies to the folded rows. `key_set`: the outer rows are drained, each distinct `<outer_var>.<id>` gets one `SubqueryAggregate` group, the inner plan (no outer leaf) streams and each batch folds into its key's group (an inner key no outer row holds into a discarded group) without being held, and each outer row takes its key's verdict, a null key that of no matches. With `fallback: id_lookup` (an `exists` block over the unranked table scan of its binding) the inner plan runs first and its distinct keys decide the side: few against the table (`HASH_JOIN_RATIO`), the kept rows are fetched by id and the outer scan never runs (`ran id_lookup`); else the scan is drained and kept by the key set (`ran sequential`) | omnigraph |
 | `OuterReference` | `OuterReferenceExec`: the leaf of an `AntiJoin`'s inner tree, standing for the enclosing rows; lowering refuses one outside an `AntiJoin` inner tree. | omnigraph |
 | `Projection` | `ProjectionExec` over `GqProjectionExpr` per return expression, output charged as `projection output`; above an aggregate it evaluates Boolean expressions over aggregate leaves and group keys, resolving each `AliasRef` by its input column name and emitting the public return columns in written order; when a `Sort` consumes it, every column the sort reads and every declared tie-break metadata column follow the return columns under the hidden prefix `~`, which the sort drops; under a `HydrateColumns` it skips the deferred return items and carries each deferred binding's `_rowaddr` as `^binding` | omnigraph |
 | `HydrateColumns` | `HydrateExec` (`operators/hydrate.rs`): per input batch, in chunks planned from the costliest output row seen (its decoded row and its copy; four rows first), the distinct `^binding` addresses of each binding, sorted and grouped by fragment, read from its pinned table through `FileFragment::open` and `FragmentReader::take` with the deferred columns' projection and one row per decode task. Each decoded row is copied at its own size through `WorkMemory::take_once` (charged as `hydrate fetch`; Lance's row can slice a buffer of the whole read) before the fetch waits for the next, at most `ROWS_IN_FLIGHT` (8) rows decoding at once and `FRAGMENTS_AHEAD` (4) fragments' reads scheduled ahead. A fragment whose data files are in the table's own base is read in one coalesced request through an engine `ScanScheduler`, whose I/O buffer, a quarter of the bound, is reserved for the operator's life as `hydrate read-ahead`; a fragment holding a file Lance reaches through a `base_id`, for which Lance 13 opens its own scheduler unless a per-base cache is supplied, is read one row per request and counted as `single_row_reads` (only a table fork created before v11 holds one; a graph branch's writes stay in the table's own base). An address the table does not hold is an integrity error. The rows are copied to every output row that names them through `WorkMemory::interleave_once`, which admits each copy (one per output row, so a row a join repeats is copied per repetition; a null address costs a null row) as `hydrate output` before Arrow builds it. The bound is `hydrate_chunk_bytes(pool)` (an eighth of the query pool, the node's declared `retained_limit`): the read-ahead reservation, then the decoded rows and their copies within the rest. A fetch stops once its decoded rows pass half of that rest, and the window is planned again from the widest row decoded; a chunk whose copies would exceed it keeps a prefix halved until they fit, the rest starting the next chunk. So the operator holds at most the bound and the row that crosses it, with at most `ROWS_IN_FLIGHT` rows decoded and not yet charged, and Lance's read-ahead past its buffer is at most the request at the head of its queue, which Lance may coalesce from many rows' ranges (up to its maximum I/O size, 16 MiB by default), so the read-ahead share is soft. A chunk is charged as `hydrate chunk`, keeps only its output once built, and is sent as it is built; `hydrated_rows` counts the rows and the `peak_chunk_bytes` gauge records the most one chunk held, every decoded row included | omnigraph |
@@ -459,8 +508,9 @@ on `<binding>.<id>`, and probes it with the traversal's rows in their order,
 so nothing materializes the traversal and the output order is the probe
 order; its output has the schema the dependent scan declares (the probe's
 columns without the destination id, then the destination's). The rule:
-`hash_join` when the table's row count is at most `HASH_JOIN_RATIO` (8) times
-the input's row-count estimate and its estimated projected bytes fit one
+`hash_join` when the table's row count is at most `HASH_JOIN_RATIO` (16) times
+the input's row-count estimate (the traversal's output, not the Expand's
+`frontier_estimate`, which is its input) and its estimated projected bytes fit one
 quarter of the query pool. Unknown row or byte estimates select `id_lookup`.
 The byte allowance leaves room for the build-side copy and hash table; it is
 an admission estimate, not a bound on all allocations inside the join. For
@@ -545,7 +595,13 @@ Whether an operator holds its input is one planner fact,
 `PhysicalNode::shape()` (`PipelineShape::Streaming` or `Breaker`), and the
 inputs a node drains whole before its streamed input runs are
 `PhysicalNode::collected_sides()`; explain's `pipelines`, the push executor
-and the engine read both. The engine makes the shape a consequence of
+and the engine read both. The engine's lowering checks the fact at `built`,
+where every node meets its operator: a node whose operator's emission
+(`EmissionType::Final` for a `Breaker`, `Incremental` for `Streaming`)
+disagrees with its cut is refused, so the cut explain's `pipelines` prints
+is the one each operator declares; a source and the `FragmentWrite` sink, whose
+`DataSinkExec` inherits its input's emission, declare no cut and are
+compared against nothing. The engine makes the shape a consequence of
 construction (`engine/operators/shape.rs`): every operator holds one shape
 value and builds its output stream only through it. `Breaker` owns the
 materialization (`stream`: one batch sliced out after the body returns;
@@ -554,11 +610,17 @@ no input), `Streaming` drives the operator one input batch at a time
 (`map`: an inline adapter; `produce`: a producer calling the `Streamed`
 body's `open`, then `batch` per input batch, then `finish`, and executing the
 streamed input only after `open`, so a collected side or a filled runtime
-filter is in place first), and `Source` is a leaf's free producer. A join
+filter is in place first; `batch` is the one call of a body that holds the
+sender and `finish` holds none, so a body cannot keep its input back and send
+it at the end, and what leaves after the input has ended is what the shape
+flushes itself, each bounded by its own threshold: the last short source
+window of `Streamed::windows`, handed to `batch` like any other, and the kept
+rows of `Streamed::pairs`, fewer than one batch), and `Source` is a leaf's
+free producer. A join
 drains a side only through `CollectedSide`. The producer channel, the
 breaker's slicer and the poll counter are private to that module, so no
-operator declares an emission beside the stream it builds, and the lowering
-compares nothing but DataFusion's own `AggregateExec`.
+operator declares an emission beside the stream it builds. DataFusion's own
+`AggregateExec` is built through no shape and meets the same check.
 
 `QueryResources` tracks retained Arrow buffers by allocation identity. Child
 arrays and null buffers participate, and shared views or slices reuse one
@@ -572,9 +634,9 @@ indexes and storage/runtime caches have separate lifetimes.
 Node scans, indexed traversal scans, edge-property reads and destination
 hydration build Lance plans through `TableStore::scan_plan_with` and execute
 them with the query's `TaskContext`. `WorkMemory::stream` preserves a declared
-ordering when combining partitions and wraps each scan-plan `SortExec` input in
-`HardCapBatchSizeExec`, capped at one quarter of the query memory budget and at
-most 37.5 MiB.
+ordering when combining partitions and caps each scan-plan `SortExec` input at one quarter of the
+query memory budget and at most 37.5 MiB. Lance splits and deep-copies oversized
+batches. If a single copied row exceeds the cap, the scan reports its measured bytes.
 The outer plan's `SortExec` is omnigraph's and holds its whole input under the
 pool instead. Retained scan batches are admitted through the shared Arrow
 accounting.
@@ -800,15 +862,18 @@ during synchronous optimization. Async scan
 - Every switch the run may take is declared on the node whose operator
   takes it, as the planned choice plus the allowed alternative: `fallback:
   id_lookup` on a `HashJoin` (a join whose plan declares none lets a build
-  refusal propagate), and `mode` plus `ExpandPolicy` on an `Expand`
-  (`Costed { inputs }` may take the other mode, `Pinned`, `Budgeted` and `Uncosted` may not; explain prints `alternatives`). The operator sets its `switch` gauge
+  refusal propagate), `mode` plus `ExpandPolicy` on an `Expand`
+  (`Costed { inputs }` may take the other mode, `Pinned`, `Budgeted` and `Uncosted` may not; explain prints `alternatives`), and `fallback:
+  id_lookup` on an `exists` `AntiJoin` over the table scan of its binding
+  (a block whose plan declares none always reads that scan). The operator sets its `switch` gauge
   metric to the side it took, and the report says which side ran:
   `Attempt.ran` is `true` / `false` (polled or not) on an operator without a
-  choice, and on `HashJoinExec` and `ExpandExec` the side taken (`hash_join`
-  / `id_lookup`, `csr` / `indexed_scan`, the mode the traversal ended on);
+  choice, and on `HashJoinExec`, `ExpandExec` and an `AntiJoinMaskExec` with
+  a declared fallback the side taken (`hash_join` / `id_lookup`, `csr` /
+  `indexed_scan`, the mode the traversal ended on, `sequential` / `id_lookup`);
   an operator with a declared switch that polled but took no side (an empty
-  probe) reports `true`. The GQT lines `hash join $d ran id_lookup` and `expand … : mode csr ran
-  csr` read it from the report of the same run, joined by node `id`.
+  probe) reports `true`. The GQT lines `hash join $d ran id_lookup`, `expand … : mode csr ran
+  csr` and `anti join $p: key_set ran id_lookup` read it from the report of the same run, joined by node `id`.
 - A pre-pass is a `Prefilter` on the node it serves: `RankFuse.prefilter`
   feeds the `bm25` arms' scans, `RankedAccess.prefilter` on a standalone
   `nearest` scan feeds that scan. It names the ranked type, the required
@@ -919,6 +984,34 @@ integration tests, are other crates, and it refuses an `explain` statement. `Ses
 report. Every node of the physical explain JSON carries its `id`, the key the
 report rows use, and the key the `ran` lines of a case's `--- expect plan`
 read ([test ownership](test-ownership.md#plan-replay)).
+
+### Cost decision records
+
+A query's cost pass decides through a function of named inputs in
+`omnigraph_planner::cost` (`choose_access_path`, `choose_expand_mode`,
+`choose_materialization`, `choose_anti_join_strategy`) and pushes a
+`CostDecision` (`decision.rs`) where it decides: the pass, the choice, the
+inputs, and `rows_of`, the physical node whose output rows its row estimate
+stands for. A rule that was not asked, or that did not decide, leaves none.
+The records are `Optimized::decisions` and the explain document's
+`decisions`; the bound plan does not carry them, so a replay has none.
+`Executed::profile` asks each record's function again
+(`CostDecision::chosen_from`) with the rows the last pass counted for its
+`rows_of` node (`ExecutionReport::again`) and appends one `decision` row per
+record whose node that pass polled. Nothing is stored in the report, so
+replays compare what they compared. The
+join rule of a diff or merge plan (`late_materialization_wins`) and a load's
+`choose_validate_access` record nothing. The GQT runner holds the records of
+every inspected query to the document's own physical plan
+(`validate_decisions`), so a lowering arm that builds a `HashJoin`, a costed
+`Expand`, a `HydrateColumns` binding or a `key_set` block without its record
+fails every case that reaches it. The second arm of an `rrf` plan is a copy
+of the first (`PhysicalPlan::duplicate`), so its nodes stand on the first
+arm's records. A new cost pass takes the same steps: a
+`choose_*` function with no input beside its arguments, a record at the
+decision, a row in the
+[cost decisions guide](../user/queries/cost-decisions.md), and its node in
+that check.
 
 
 

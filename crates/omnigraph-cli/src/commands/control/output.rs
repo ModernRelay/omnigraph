@@ -54,6 +54,29 @@ pub(crate) struct QueriesListOutput {
     pub(crate) queries: Vec<QueriesListItem>,
 }
 
+pub(super) fn write_indirect_read(
+    path: omnigraph_policy::IndirectRead<'_>,
+    stderr: &mut dyn Write,
+) -> Result<()> {
+    let class = |protected| {
+        if protected {
+            "protected"
+        } else {
+            "unprotected"
+        }
+    };
+    writeln!(
+        stderr,
+        "warning: possible indirect read by {:?} via {} from {} to {} branches. \
+         This actor can query or export the destination but can do neither on the source.",
+        path.actor,
+        path.action,
+        class(path.source_protected),
+        class(path.target_protected()),
+    )?;
+    Ok(())
+}
+
 pub(super) fn write_policy_explain(
     decision: &PolicyDecision,
     actor_id: &str,

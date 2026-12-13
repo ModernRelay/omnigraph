@@ -1,0 +1,46 @@
+import Decisions
+
+/-! Compare the executable model with the typed Rust loaders and their Cedar decisions. -/
+open Omnigraph
+
+private def scopes : List (String × Option Scope × Option Scope) := [
+  ("none", none, none),
+  ("source_any", some .any, none),
+  ("source_protected", some (.only .protected), none),
+  ("source_unprotected", some (.only .unprotected), none),
+  ("target_any", none, some .any),
+  ("target_protected", none, some (.only .protected)),
+  ("target_unprotected", none, some (.only .unprotected)),
+  ("both", some .any, some .any)]
+
+def main : IO Unit := do
+  for (loader, k) in [("graph", Kind.graph), ("server", .server), ("cluster", .cluster)] do
+    for (a, name) in actions do
+      for (scope, s, t) in scopes do
+        let rule : Rule := ⟨["member"], [a], s, t⟩
+        let row := decisions k [("grant", rule)]
+        IO.println s!"{loader} {name} {scope} {row}"
+  let ids := ["team-data", "team-branches", "others-data", "others-branches"]
+  unless ids.length == forkRules.length && overlapping.length == 2 do
+    throw (IO.userError "each fixture rule needs its original ID")
+  IO.println s!"graph fork witness {decisions .graph (ids.zip forkRules)}"
+  let shared := ["create", "read"].zip overlapping
+  IO.println s!"graph overlapping groups {decisions .graph shared}"
+  let rule := fun acts => ({ members := ["member"], actions := acts } : Rule)
+  let duplicate := [("duplicate", rule [.read, .read])]
+  IO.println s!"graph duplicate actions {decisions .graph duplicate}"
+  let mixed := [("mixed", rule [.graphList, .configManage])]
+  IO.println s!"cluster mixed actions {decisions .cluster mixed}"
+  let separate := [("list", rule [.graphList]), ("manage", rule [.configManage])]
+  IO.println s!"cluster separate rules {decisions .cluster separate}"
+  let restricted := { rule [.read] with source := some (.only .protected) }
+  IO.println s!"graph protected empty {decisions .graph [("read", restricted)] []}"
+  -- Two rules match a protected read. The first one is lexically last.
+  let reverse := [("z", restricted), ("a", rule [.read])]
+  IO.println s!"graph reverse grants {decisions .graph reverse}"
+  -- Export is the only observation. A protected merge target can be main,
+  -- but a protected fork target needs another possible protected name.
+  let exporter := { rule [.exportData] with source := some (.only .protected) }
+  let publish := [("export", exporter), ("publish", rule [.branchCreate, .branchMerge])]
+  IO.println s!"graph export merge {decisions .graph publish}"
+  IO.println s!"graph export create {decisions .graph publish ["main", "release"]}"

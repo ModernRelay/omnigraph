@@ -189,6 +189,8 @@ fn declared_columns(output: &RecordBatch, declared: &SchemaRef) -> Result<Record
 }
 
 impl ExecutionPlan for HashJoinExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "HashJoinExec"
     }

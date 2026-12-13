@@ -609,6 +609,11 @@ share the main-manifest CAS.
 
 ### 9.1 Gate 0 evidence — current access shape rejected
 
+Lance 15's reconciled uncompacted RustFS list read six objects at both 20
+and 80 publishes. Cold bytes rose from 22,289 to 32,346 for the same three
+rows. The warm list stayed at one request. The cold byte increase keeps the
+registry-access gate open.
+
 The checked-in `checkpoint_retention_cost.rs` fixture holds three live
 checkpoints and catalog width ten constant while unrelated manifest-journal
 history grows. It measures the complete list, exact show, and cleanup-root
