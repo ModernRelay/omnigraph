@@ -29,7 +29,12 @@ edits.
 > **`--mode` is required** — there is no default. Overwrite is destructive, so
 > the CLI never picks a mode for you.
 
-> **Check, skip and the report.** `load --check` (HTTP `check=true`, MCP `check`) runs every
+> **Before a remote check**, verify with `GET /healthz` that every backend runs 0.18.0
+> or later. Older servers can accept HTTP contract `0.14` and **write the data** despite
+> the flag. If unsure, do not send it.
+>
+> **Check, skip and the report.** `load --check` (`"check": true` in the JSON body of
+> `POST /load`, `check=true` on `POST /load/ndjson`, MCP `check`) runs every
 > validation and resolution (not staging or publication) and writes nothing, reporting what would
 > load with `status: checked` and `commit: null`. Under policy it needs `change` on the target
 > and, for a missing target with `--from`, `branch_create` from the base to that target.
