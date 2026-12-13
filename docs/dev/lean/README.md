@@ -176,6 +176,30 @@ connects either report to the inherited snapshot when the fork still points
 at its start commit. Once its head moves, the report makes no claim about
 which inherited rows remain.
 
+## Who can grant themselves access?
+
+An actor with `config_manage` can replace both cluster and graph policies.
+An actor with `deploy` and `policy_manage` can replace graph policies,
+including the catalogue policy. Either actor can grant themselves a graph
+read in a later deployment. The escalation warning reports the broadest
+authority and all grants supporting it, even across groups.
+
+`escalation_read_iff` proves that an actor denied a graph read can install
+that read through an otherwise valid policy edit exactly when the warning
+names them. `cluster_unchanged` proves that repeated edits by a delegate
+cannot change cluster grants. `no_self_install` proves that repeated edits
+by a caller without either form of policy authority leave both policies
+unchanged. Each decision uses the **applied** policy.
+
+`authorized_iff` checks how deployment requirements combine. Delegates
+need `deploy` and every extra permission for the change, including
+`infrastructure_manage` for infrastructure changes. Even a cluster owner
+must pass the graph checks. The proof takes the classification of changes
+and the graph checks as inputs. Rust owns those checks, initial bootstrap,
+recovery and validation of the candidate. The model concerns policy edits
+on an initialized cluster. It makes no claim about access through storage,
+provider credentials or the host environment.
+
 ## Change feed replay
 
 The fork's snapshot contains the values at the fork point. Its history can
@@ -217,7 +241,7 @@ behind those definitions on concrete cases.
 | [Policy.lean](../../../verification/lean/Policy.lean) | `mayAct_iff` proves the finite search over independent source and target classes covers exactly the possible graph grants. Separate protected and unprotected grants need not cover an omitted branch. | `may_act_on_graph`, `evaluate` and [access reporting](../../../crates/omnigraph-api-types/src/lib.rs) |
 | [Branches.lean](../../../verification/lean/Branches.lean) | Current checks, a candidate source guard, an executable consistency check, counterexamples and path closure. | [branch_create_body, authorize_load_scope, admit_branch_merge](../../../crates/omnigraph-server/src/handlers.rs), [engine branch checks](../../../crates/omnigraph/src/db/omnigraph.rs), [merge](../../../crates/omnigraph/src/exec/merge.rs) and [load](../../../crates/omnigraph/src/loader/mod.rs) |
 | [Operations.lean](../../../verification/lean/Operations.lean) | `no_new_snapshot` connects the first promise to the creator's actual observation in the fork model. Stored invocation needs both grants. Merge preview and publication have different permissions. | [Server handlers](../../../crates/omnigraph-server/src/handlers.rs) and [branch semantics](../contract.md#branch) |
-| [Operations.lean](../../../verification/lean/Operations.lean) | A caller without `config_manage` cannot install a grant by repeatedly proposing edits. An existing manager can change a subsequent read decision. | [authorize_candidate](../../../crates/omnigraph-cluster/src/authorization.rs) and [applied policy](../../user/operations/policy.md) |
+| [Operations.lean](../../../verification/lean/Operations.lean) | Deployment requirements, authority to change cluster and graph grants, and the escalation warning. | [Deployment checks](../../../crates/omnigraph-cluster/src/authorization.rs) and [escalation findings](../../../crates/omnigraph-policy/src/analysis.rs) |
 | [Temporal.lean](../../../verification/lean/Temporal.lean) | Retained snapshots, revocation, reclassification, name reuse and caller visibility along chains of forks. | [Live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) and [branch semantics](../contract.md#branch) |
 | [Transitions.lean](../../../verification/lean/Transitions.lean) | Permission changes across two policies and visibility of a known live fork. | [PolicyComparison](../../../crates/omnigraph-policy/src/comparison.rs) and [deployment plan](../../../crates/omnigraph-cluster/src/policy_analysis/transitions.rs) |
 | [Feed.lean](../../../verification/lean/Feed.lean) | Authorization and progress during historical replay and continuation. | [Feed walk](../../../crates/omnigraph/src/changes/feed.rs) and [server admission](../../../crates/omnigraph-server/src/handlers.rs) |
@@ -289,7 +313,8 @@ directory. It fails at the first unsuccessful stage.
    overlaps, duplicate actions, mixed resources, reversed rule IDs, different
    protected lists and a pair of rules that each allow only one class to
    transfer within itself. Another case checks both transfer directions,
-   overlapping grants and a rule granting both read and export.
+   overlapping grants and a rule granting both read and export. The
+   cluster cases cover all 16 subsets of the four deployment permissions.
 3. [Generate policies](../../../verification/lean/Generate.lean) in Lean and
    load the same inputs through Rust. The default seed is `20261213` with
    500 distinct accepted policies and additional invalid cases. A failure
@@ -315,10 +340,10 @@ For every accepted policy, [the decision format](../../../verification/lean/Deci
 records each of three actors' `may_act_on_graph` bit followed by every action
 with all nine combinations of absent, `main` and `scratch` in the two slots.
 The minimum granting IDs follow in request order. A denial carries no ID.
-The final field contains all indirect-read findings, including each finding's
-grants sorted by rule ID and action name. The comparison checks the order
-and contents of the complete report and verifies that the original
-single-witness API agrees with its first entry.
+The last two fields contain indirect-read findings and escalation findings.
+Each finding lists its grants sorted by rule ID and action name. The
+comparison checks the order and contents of both reports and verifies
+that the original single-witness API agrees with the first indirect read.
 
 Review any change to a theorem's premises, the comparison inputs or a
 counterexample together with the [contract](../contract.md#citing) and

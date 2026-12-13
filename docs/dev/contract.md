@@ -303,7 +303,10 @@ change binds the requests admitted after it; a request already admitted
 finishes under the policy it was admitted with. A plan compares applied
 and proposed permissions. It reports live fork observations under current
 access and flags incomplete observations. A branch name alone cannot
-identify a fork across deletion and recreation. The CLI,
+identify a fork across deletion and recreation. Delegated deployments
+require current authority for every effect. Only full cluster management
+can change the cluster policy. Graph permissions remain independent.
+The CLI,
 HTTP and MCP share one list of operations, one set of error codes and one
 failure shape; the embedded engine returns its own error type.
 *Why:* agents of different authority share one graph.

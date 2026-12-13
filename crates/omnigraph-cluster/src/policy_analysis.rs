@@ -29,17 +29,6 @@ pub(super) fn analyze(
     let ResourceKind::Policy(name) = resource_kind(address) else {
         return;
     };
-    // A shared bundle has identical grants on every graph. The catalogue
-    // accepts graph policies but has no branches to transfer.
-    let Some(graph) = bindings
-        .iter()
-        .find_map(|binding| match Scope::parse(binding) {
-            Some(Scope::Graph(graph)) if graph != CATALOGUE_SCOPE => Some(graph),
-            _ => None,
-        })
-    else {
-        return;
-    };
     let path = format!("policies.{name}.file");
     let Some(source) = source else {
         diagnostics.push(Diagnostic::warning(
@@ -49,16 +38,42 @@ pub(super) fn analyze(
         ));
         return;
     };
-    let result = PolicyEngine::load_graph_from_source(source, graph).and_then(|engine| {
-        for finding in engine.indirect_reads()? {
-            diagnostics.push(Diagnostic::warning(
-                "policy_indirect_read",
-                &path,
-                finding.to_string(),
-            ));
-        }
-        Ok(())
-    });
+    // A shared graph bundle has the same grants on every graph.
+    let result = if bindings
+        .iter()
+        .any(|b| Scope::parse(b) == Some(Scope::Cluster))
+    {
+        PolicyEngine::load_cluster_from_source(source).and_then(|engine| {
+            for finding in engine.escalations()? {
+                diagnostics.push(Diagnostic::warning(
+                    "policy_admin_escalation",
+                    &path,
+                    finding.to_string(),
+                ));
+            }
+            Ok(())
+        })
+    } else if let Some(graph) = bindings
+        .iter()
+        .find_map(|binding| match Scope::parse(binding) {
+            Some(Scope::Graph(graph)) if graph != CATALOGUE_SCOPE => Some(graph),
+            _ => None,
+        })
+    {
+        PolicyEngine::load_graph_from_source(source, graph).and_then(|engine| {
+            for finding in engine.indirect_reads()? {
+                diagnostics.push(Diagnostic::warning(
+                    "policy_indirect_read",
+                    &path,
+                    finding.to_string(),
+                ));
+            }
+            Ok(())
+        })
+    } else {
+        // The catalogue has no branches to transfer.
+        return;
+    };
     if let Err(error) = result {
         diagnostics.push(Diagnostic::warning(
             "policy_analysis_failed",

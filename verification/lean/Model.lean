@@ -10,6 +10,7 @@ inductive Action where
   | read | exportData | change | schemaApply | branchCreate | branchDelete
   | branchMerge | branchClaim | commitPublish | commitDrop | maintain
   | reclaim | admin | graphList | invokeQuery | configManage
+  | deploy | policyManage | infrastructureManage
   deriving DecidableEq, Repr
 
 def actions : List (Action × String) := [
@@ -19,7 +20,8 @@ def actions : List (Action × String) := [
   (.branchClaim, "branch_claim"), (.commitPublish, "commit_publish"),
   (.commitDrop, "commit_drop"), (.maintain, "maintain"), (.reclaim, "reclaim"),
   (.admin, "admin"), (.graphList, "graph_list"), (.invokeQuery, "invoke_query"),
-  (.configManage, "config_manage")]
+  (.configManage, "config_manage"), (.deploy, "deploy"),
+  (.policyManage, "policy_manage"), (.infrastructureManage, "infrastructure_manage")]
 
 inductive Kind where
   | graph | server | cluster
@@ -27,7 +29,7 @@ inductive Kind where
 
 def Action.resource : Action → Kind
   | .graphList => .server
-  | .configManage => .cluster
+  | .configManage | .deploy | .policyManage | .infrastructureManage => .cluster
   | _ => .graph
 
 def Kind.accepts (bundle resource : Kind) : Bool :=
@@ -42,7 +44,8 @@ def Action.axis : Action → Axis
   | .branchCreate | .branchMerge => .both
   | .branchDelete | .branchClaim
   | .schemaApply | .commitPublish | .commitDrop => .target
-  | .admin | .reclaim | .invokeQuery | .graphList | .configManage => .neither
+  | .admin | .reclaim | .invokeQuery | .graphList | .configManage
+  | .deploy | .policyManage | .infrastructureManage => .neither
 
 inductive Branch where
   | «protected» | unprotected
@@ -115,7 +118,7 @@ structure Permit where
   action : Action
   source : Scope
   target : Scope
-  deriving Repr
+  deriving DecidableEq, Repr
 
 abbrev Policy := List Permit
 
@@ -184,6 +187,25 @@ abbrev Admission := Actor → Edge → Bool
 
 /-- The only actors who can get a positive decision occur in a permit. -/
 def participants (p : Policy) : List Actor := (p.flatMap Permit.members).eraseDups
+
+/-- The broadest policy an actor can replace. These are combinations
+of explicit permissions, with no implication between Cedar actions. -/
+inductive Escalation where
+  | cluster | graph
+  deriving DecidableEq
+
+def Escalation.actions : Escalation → List Action
+  | .cluster => [.configManage]
+  | .graph => [.deploy, .policyManage]
+
+def escalations (p : Policy) : List (Actor × Escalation) :=
+  ((participants p).mergeSort).filterMap fun who =>
+    let scopes := [Escalation.cluster, .graph]
+    (scopes.find? fun scope => scope.actions.all fun a => allows p who a none none).map (who, ·)
+
+def escalationGrants (rules : List NamedRule) (who : Actor) (scope : Escalation) :
+    List (Action × String) :=
+  scope.actions.flatMap fun a => (grantingIds rules who a none none).map (a, ·)
 
 /-- Static check of the caller implication, without changing any permissions. -/
 def checkCaller (p : Policy) (visible : Access) (domain : List Edge) : Bool :=

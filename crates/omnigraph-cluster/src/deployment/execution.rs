@@ -123,7 +123,7 @@ async fn deployment_policies(
         return AppliedPolicies::load_optional(store, state).await;
     }
     let applied = AppliedPolicies::load(store, state).await?;
-    applied.check_cluster(caller.actor().unwrap())?;
+    applied.check_deployment(caller.actor().unwrap(), state, bundle)?;
     Ok(applied)
 }
 
@@ -160,6 +160,34 @@ async fn lookup_policies(
         }
     }
     policies(store, state, caller).await
+}
+
+/// A deployer needs the target and sequence before submitting, and may
+/// observe its own retries. Recovery separately requires owner authority.
+async fn authorize_observation(
+    store: &ClusterStore,
+    state: &ClusterState,
+    caller: &DeploymentCaller,
+    id: Option<&str>,
+) -> Result<(), Diagnostic> {
+    if let DeploymentCaller::AuthenticatedIdentity(identity) = caller
+        && !identity.has_bootstrap_authority()
+    {
+        let policy = AppliedPolicies::load(store, state).await?;
+        if policy.deployment_authority(identity.actor())? == PolicyAction::Deploy
+            && let Some(id) = id
+            && !initiated_by(state, id, identity)
+            && !matches!(lookup(state, id)?, DeploymentLookup::NotRecorded)
+        {
+            return Err(refusal(
+                "policy_denied",
+                "only a cluster owner or the authenticated initiator may inspect a recorded deployment",
+            ));
+        }
+    } else {
+        lookup_policies(store, state, caller, id).await?;
+    }
+    Ok(())
 }
 
 fn graph_ids(state: &ClusterState) -> Vec<String> {
@@ -210,7 +238,7 @@ async fn deployment_status_in_store(
 ) -> Result<DeploymentStatus, Diagnostic> {
     let (state, _) = read_existing(&store).await?;
     require_deployment_ledger(&state)?;
-    lookup_policies(&store, &state, caller, id).await?;
+    authorize_observation(&store, &state, caller, id).await?;
     let mut observations = store.observations();
     let mut diagnostics = Vec::new();
     store
@@ -260,6 +288,21 @@ async fn deployment_receipt_in_store(
 ) -> Result<(DeploymentLookup, u64), Diagnostic> {
     let (state, _) = read_existing(&store).await?;
     require_deployment_ledger(&state)?;
+    if !initiated_by(&state, id, identity) {
+        policies(
+            &store,
+            &state,
+            &DeploymentCaller::AuthenticatedIdentity(identity.clone()),
+        )
+        .await?;
+    }
+    Ok((
+        lookup(&state, id)?,
+        state.applied_revision.result_revision.unwrap(),
+    ))
+}
+
+fn initiated_by(state: &ClusterState, id: &str, identity: &IdentityAuthorization) -> bool {
     let authority = state
         .outstanding
         .as_ref()
@@ -273,21 +316,10 @@ async fn deployment_receipt_in_store(
                 .find(|result| result.id == id)
                 .map(|result| &result.authority)
         });
-    if !authority.is_some_and(|authority| {
+    authority.is_some_and(|authority| {
         authority.kind == AuthorityKind::AuthenticatedIdentity
             && authority.actor.as_deref() == Some(identity.actor())
-    }) {
-        policies(
-            &store,
-            &state,
-            &DeploymentCaller::AuthenticatedIdentity(identity.clone()),
-        )
-        .await?;
-    }
-    Ok((
-        lookup(&state, id)?,
-        state.applied_revision.result_revision.unwrap(),
-    ))
+    })
 }
 
 fn lookup(state: &ClusterState, requested: &str) -> Result<DeploymentLookup, Diagnostic> {
@@ -1851,7 +1883,7 @@ async fn apply_direct_bundle(
         let (state, _) = read_existing(&store).await?;
         let found = lookup(&state, id)?;
         if !matches!(found, DeploymentLookup::NotRecorded) {
-            lookup_policies(&store, &state, caller, Some(id)).await?;
+            authorize_observation(&store, &state, caller, Some(id)).await?;
             verify_recorded_input(&state, id, &bundle)?;
             return Ok(found);
         }
@@ -1871,7 +1903,7 @@ async fn apply_direct_bundle(
             if let Some(id) = requested_id
                 && !matches!(lookup(state, id)?, DeploymentLookup::NotRecorded)
             {
-                lookup_policies(&store, state, caller, Some(id)).await?;
+                authorize_observation(&store, state, caller, Some(id)).await?;
                 verify_recorded_input(state, id, &bundle)?;
                 return Err(refusal(
                     "deployment_changed",
@@ -2027,7 +2059,7 @@ pub(super) async fn execute_captured_deployment_in_store(
     if let Some(id) = requested_id {
         let existing = lookup(&before, id)?;
         if !matches!(existing, DeploymentLookup::NotRecorded) {
-            lookup_policies(store, &before, caller, Some(id)).await?;
+            authorize_observation(store, &before, caller, Some(id)).await?;
             let recorded_digest = before
                 .outstanding
                 .as_ref()

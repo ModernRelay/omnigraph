@@ -39,13 +39,11 @@ before the server reads or parses the request body. Once admitted to the
 graph, the caller gets the usual syntax diagnostics and the server checks
 the permission for the requested operation.
 
-`config_manage` is cluster-scoped. It authorizes configuration changes through
-the identity-authorized cluster API, including stored queries, graph creation,
-and policy membership/binding changes on existing graphs. Grants and revocations
-are authorized by the currently applied policy, never the proposed policy.
-Changing an existing
-graph's schema requires that graph's `schema_apply` permission;
-reading its remote schema or migration preview requires `read` on `main`.
+`config_manage` gives full cluster management authority, including permission
+to grant yourself new permissions. To [delegate deployments](deployment-permissions.md),
+use `deploy`, adding `policy_manage` for graph policy changes and
+`infrastructure_manage` for infrastructure changes. Existing schema changes
+and graph deletions also need `read` and `schema_apply` on `main`.
 The reserved graph `admin` action does not grant cluster management.
 
 A stored mutation requires both `invoke_query` and `change`. A stored read
@@ -114,7 +112,7 @@ rules:
       actions: [graph_list]
 ```
 
-`config_manage` uses the Cedar `Cluster::"root"` resource; `graph_list` uses
+Management actions use the Cedar `Cluster::"root"` resource. `graph_list` uses
 `Server::"root"`. Put them in separate rules and do not give either a branch
 scope. Bind this file with `applies_to: [cluster]` as above.
 
@@ -183,7 +181,7 @@ branch, including on [a dry run](../mutations/load-check-and-report.md#check-a-l
 
 Policy commands read the applied bundles from a cluster and ask the bundle a
 server asks: graph actions go to the bundle bound to `--graph`, and
-`graph_list` and `config_manage` go to the bundle bound to `cluster`.
+`graph_list` and cluster management actions go to the bundle bound to `cluster`.
 `validate` checks each of the two that is applied, as its own kind; `test`
 runs each case against the bundle for its action. An action whose scope has
 no applied bundle is refused; the other scope's bundle never answers it.

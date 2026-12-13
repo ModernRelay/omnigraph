@@ -129,3 +129,69 @@ impl PolicyEngine {
         Ok(findings)
     }
 }
+
+/// The widest policy an actor can edit to grant itself new permissions.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum EscalationScope {
+    Cluster,
+    Graph,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct EscalationFinding<'a> {
+    pub actor: &'a str,
+    pub scope: EscalationScope,
+    pub grants: Vec<&'a PolicyGrant>,
+}
+
+impl fmt::Display for EscalationFinding<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scope = match self.scope {
+            EscalationScope::Cluster => "cluster and graph",
+            EscalationScope::Graph => "graph",
+        };
+        write!(
+            f,
+            "{:?} can edit {scope} policies to grant themselves additional permissions.",
+            self.actor
+        )?;
+        for grant in &self.grants {
+            write!(
+                f,
+                " Rule {:?} grants {} to group {:?}.",
+                grant.rule, grant.action, grant.group
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl PolicyEngine {
+    /// Report actors with authority to deploy their own policy edits. Count
+    /// grants across all groups. Infrastructure trust is a separate boundary.
+    pub fn escalations(&self) -> Result<Vec<EscalationFinding<'_>>> {
+        let mut findings = Vec::new();
+        for actor in &self.known_actors {
+            let mut grants = Vec::new();
+            let mut collect = |action| -> Result<bool> {
+                let before = grants.len();
+                self.evaluate_with_grants(actor, action, None, None, |grant| grants.push(grant))?;
+                Ok(grants.len() != before)
+            };
+            let scope = if collect(PolicyAction::ConfigManage)? {
+                EscalationScope::Cluster
+            } else if collect(PolicyAction::Deploy)? && collect(PolicyAction::PolicyManage)? {
+                EscalationScope::Graph
+            } else {
+                continue;
+            };
+            grants.sort_unstable_by_key(|grant| (&grant.rule, grant.action.as_str()));
+            findings.push(EscalationFinding {
+                actor,
+                scope,
+                grants,
+            });
+        }
+        Ok(findings)
+    }
+}

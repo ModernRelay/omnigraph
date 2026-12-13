@@ -744,7 +744,14 @@ server. Public actor construction cannot grant signed-token permissions.
 `IdentityTokenClaims` is the strict signed identity type; its read-only accessor
 on `AuthenticatedActor` exposes only verified claims.
 
+For [delegated deployments](../user/operations/deployment-permissions.md),
+compare the validated resource maps under the applied policy before resolving
+provider credentials. Compose permissions across effects and keep graph
+schema checks independent. An authorized deployment receipt remains
+readable by its original initiator.
+
 Policy embedders must handle `PolicyAction::ConfigManage`,
+`PolicyAction::Deploy`, `PolicyAction::PolicyManage`, `PolicyAction::InfrastructureManage`,
 `PolicyAction::Maintain`, `PolicyAction::Reclaim`,
 `PolicyResourceKind::Cluster`, and `PolicyEngineKind::Cluster`. These public
 enums are exhaustive, so an external exhaustive match must add the relevant

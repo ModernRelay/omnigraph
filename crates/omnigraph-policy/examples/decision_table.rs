@@ -4,7 +4,8 @@ use std::fs;
 use clap::ValueEnum;
 use color_eyre::eyre::{Context, Result, ensure, eyre};
 use omnigraph_policy::{
-    ForkChange, PermissionChange, PolicyAction, PolicyComparison, PolicyEngine, PolicyRequest,
+    EscalationScope, ForkChange, PermissionChange, PolicyAction, PolicyComparison, PolicyEngine,
+    PolicyGrant, PolicyRequest,
 };
 
 type Loader = fn(&str) -> Result<PolicyEngine>;
@@ -32,6 +33,22 @@ const LOADERS: [(&str, Loader); 3] = [
     ("server", PolicyEngine::load_server_from_source),
     ("cluster", PolicyEngine::load_cluster_from_source),
 ];
+
+fn grants(entries: &[&PolicyGrant]) -> String {
+    entries
+        .iter()
+        .map(|g| format!("{}/{}", g.rule, g.action))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn report(entries: &[String]) -> String {
+    if entries.is_empty() {
+        "-".to_owned()
+    } else {
+        entries.join("|")
+    }
+}
 
 fn decisions(engine: &PolicyEngine) -> Result<String> {
     let branches = [None, Some("main"), Some("scratch")];
@@ -76,12 +93,7 @@ fn decisions(engine: &PolicyEngine) -> Result<String> {
     let mut witnesses = Vec::new();
     for finding in findings {
         let w = finding.path;
-        let reasons = finding
-            .grants
-            .iter()
-            .map(|g| format!("{}/{}", g.rule, g.action))
-            .collect::<Vec<_>>()
-            .join(",");
+        let reasons = grants(&finding.grants);
         witnesses.push(format!(
             "{},{},{},{},{reasons}",
             w.actor,
@@ -90,12 +102,23 @@ fn decisions(engine: &PolicyEngine) -> Result<String> {
             class(w.target_protected())
         ));
     }
-    let report = if witnesses.is_empty() {
-        "-".to_string()
-    } else {
-        witnesses.join("|")
-    };
-    Ok(format!("{bits} {reasons} {report}"))
+    let mut escalations = Vec::new();
+    for finding in engine.escalations()? {
+        let scope = match finding.scope {
+            EscalationScope::Cluster => "cluster",
+            EscalationScope::Graph => "graph",
+        };
+        escalations.push(format!(
+            "{},{scope},{}",
+            finding.actor,
+            grants(&finding.grants)
+        ));
+    }
+    Ok(format!(
+        "{bits} {reasons} {} {}",
+        report(&witnesses),
+        report(&escalations)
+    ))
 }
 
 fn result(engine: Result<PolicyEngine>) -> Result<String> {
@@ -272,6 +295,24 @@ fn main() -> Result<()> {
         "cluster separate rules {}",
         decisions(&PolicyEngine::load_cluster_from_source(&separate)?)?
     );
+    let controls = [
+        "config_manage",
+        "deploy",
+        "policy_manage",
+        "infrastructure_manage",
+    ];
+    for mask in 0..1 << controls.len() {
+        let mut bundle = format!("{HEADER}{}", rule("list", "graph_list"));
+        for (i, action) in controls.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                bundle.push_str(&rule(&format!("grant{i}"), action));
+            }
+        }
+        println!(
+            "cluster authority {mask} {}",
+            decisions(&PolicyEngine::load_cluster_from_source(&bundle)?)?
+        );
+    }
     let restricted = |id: &str, action: &str| {
         format!(
             "  - id: {id}\n    allow: {{actors: {{group: team}}, actions: [{action}], branch_scope: protected}}\n"

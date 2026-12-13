@@ -103,7 +103,8 @@ inline URLs and Unix socket targets are unsupported.
 The server derives the actor from authentication;
 `--as` on a server `plan` or `apply` only asserts it, and another actor is
 refused with `actor_mismatch` and exit 4 before anything is submitted. The
-applied policy must grant `config_manage`, plus graph
+applied policy must grant `config_manage` or `deploy` with the appropriate
+extra grants for graph policies and infrastructure, plus graph
 permissions required by schema changes or deletion. Proposed permissions cannot
 authorize their own installation.
 

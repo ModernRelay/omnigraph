@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 mod analysis;
-pub use analysis::{IndirectReadFinding, PolicyGrant};
+pub use analysis::{EscalationFinding, EscalationScope, IndirectReadFinding, PolicyGrant};
 mod comparison;
 pub use comparison::{
     ForkChange, ForkDelta, PermissionChange, PermissionDelta, PolicyComparison, ProtectionChange,
@@ -63,6 +63,12 @@ pub enum PolicyAction {
     /// graph creation, and the initial schema of a newly created graph.
     /// Existing graph schema changes additionally require `read` and `schema_apply`.
     ConfigManage,
+    /// Submit an ordinary deployment or plan and inspect deployment status.
+    Deploy,
+    /// Edit a graph or catalogue policy in a deployment.
+    PolicyManage,
+    /// Manage graph lifecycles, provider settings and external Blob controls.
+    InfrastructureManage,
 }
 
 impl PolicyAction {
@@ -84,6 +90,9 @@ impl PolicyAction {
             Self::GraphList => "graph_list",
             Self::InvokeQuery => "invoke_query",
             Self::ConfigManage => "config_manage",
+            Self::Deploy => "deploy",
+            Self::PolicyManage => "policy_manage",
+            Self::InfrastructureManage => "infrastructure_manage",
         }
     }
 
@@ -120,7 +129,9 @@ impl PolicyAction {
     pub fn resource_kind(self) -> PolicyResourceKind {
         match self {
             Self::GraphList => PolicyResourceKind::Server,
-            Self::ConfigManage => PolicyResourceKind::Cluster,
+            Self::ConfigManage | Self::Deploy | Self::PolicyManage | Self::InfrastructureManage => {
+                PolicyResourceKind::Cluster
+            }
             Self::Read
             | Self::Export
             | Self::Change
@@ -202,6 +213,9 @@ impl FromStr for PolicyAction {
             "graph_list" => Ok(Self::GraphList),
             "invoke_query" => Ok(Self::InvokeQuery),
             "config_manage" => Ok(Self::ConfigManage),
+            "deploy" => Ok(Self::Deploy),
+            "policy_manage" => Ok(Self::PolicyManage),
+            "infrastructure_manage" => Ok(Self::InfrastructureManage),
             other => bail!("unknown policy action '{other}'"),
         }
     }
@@ -941,11 +955,12 @@ fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> R
             HashSet::<EntityUid>::new(),
         )?);
     }
-    if config
-        .rules
-        .iter()
-        .any(|rule| rule.allow.actions.contains(&PolicyAction::ConfigManage))
-    {
+    if config.rules.iter().any(|rule| {
+        rule.allow
+            .actions
+            .iter()
+            .any(|action| action.resource_kind() == PolicyResourceKind::Cluster)
+    }) {
         entities.push(Entity::new(
             entity_uid("Cluster", CLUSTER_RESOURCE_ID)?,
             HashMap::new(),
@@ -1092,6 +1107,9 @@ namespace Omnigraph {
 
     action "graph_list" appliesTo { principal: Actor, resource: Server, context: RequestContext };
     action "config_manage" appliesTo { principal: Actor, resource: Cluster, context: RequestContext };
+    action "deploy" appliesTo { principal: Actor, resource: Cluster, context: RequestContext };
+    action "policy_manage" appliesTo { principal: Actor, resource: Cluster, context: RequestContext };
+    action "infrastructure_manage" appliesTo { principal: Actor, resource: Cluster, context: RequestContext };
 }
 "#
 }
