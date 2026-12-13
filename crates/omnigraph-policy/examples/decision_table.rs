@@ -114,10 +114,16 @@ fn decisions(engine: &PolicyEngine) -> Result<String> {
             grants(&finding.grants)
         ));
     }
+    let infrastructure: Vec<_> = engine
+        .infrastructure_trust()?
+        .iter()
+        .map(|finding| format!("{},{}", finding.actor, grants(&finding.grants)))
+        .collect();
     Ok(format!(
-        "{bits} {reasons} {} {}",
+        "{bits} {reasons} {} {} {}",
         report(&witnesses),
-        report(&escalations)
+        report(&escalations),
+        report(&infrastructure)
     ))
 }
 

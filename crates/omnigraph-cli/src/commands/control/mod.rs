@@ -105,10 +105,16 @@ pub(crate) async fn run_policy(
             if let Some(bundle) = bundles.cluster {
                 let engine = PolicyEngine::load_cluster_from_source(&bundle.source)?;
                 write_policy_valid(bundle, &engine, stdout)?;
-                match engine.escalations() {
-                    Ok(findings) => {
-                        for finding in findings {
-                            writeln!(stderr, "warning: {finding}")?;
+                match engine
+                    .escalations()
+                    .and_then(|edits| engine.infrastructure_trust().map(|trust| (edits, trust)))
+                {
+                    Ok((edits, trust)) => {
+                        for finding in edits {
+                            writeln!(stderr, "info: {finding}")?;
+                        }
+                        for finding in trust {
+                            writeln!(stderr, "info: {finding}")?;
                         }
                     }
                     Err(error) => writeln!(

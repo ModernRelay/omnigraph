@@ -1,15 +1,21 @@
 //! Advisory checks over already validated candidate policies. Both planning
-//! paths use the captured bytes, including policies with no pending change.
+//! paths use the captured bytes. Graph checks include unchanged grants.
+//! Administrative risks on plans are relative to current authority.
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diff::{ResourceKind, resource_kind};
 use crate::policy_binding::Scope;
 use crate::{CapturedDeployment, Diagnostic};
 use omnigraph_compiler::CATALOGUE_SCOPE;
-use omnigraph_policy::PolicyEngine;
+use omnigraph_policy::{EscalationScope, PolicyEngine};
 
 pub(super) fn captured(bundle: &CapturedDeployment, diagnostics: &mut Vec<Diagnostic>) {
     for (address, resource) in &bundle.resources {
-        if let Some(bindings) = &resource.applies_to {
+        if let Some(bindings) = &resource.applies_to
+            && !bindings
+                .iter()
+                .any(|b| Scope::parse(b) == Some(Scope::Cluster))
+        {
             analyze(
                 address,
                 bindings,
@@ -43,16 +49,8 @@ pub(super) fn analyze(
         .iter()
         .any(|b| Scope::parse(b) == Some(Scope::Cluster))
     {
-        PolicyEngine::load_cluster_from_source(source).and_then(|engine| {
-            for finding in engine.escalations()? {
-                diagnostics.push(Diagnostic::warning(
-                    "policy_admin_escalation",
-                    &path,
-                    finding.to_string(),
-                ));
-            }
-            Ok(())
-        })
+        PolicyEngine::load_cluster_from_source(source)
+            .map(|engine| administrative(&path, None, &engine, diagnostics))
     } else if let Some(graph) = bindings
         .iter()
         .find_map(|binding| match Scope::parse(binding) {
@@ -80,6 +78,59 @@ pub(super) fn analyze(
             path,
             error.to_string(),
         ));
+    }
+}
+
+// Validation inventories current trust. A plan warns only when an actor
+// gains a capability, even if a rule, group or bundle was renamed.
+fn administrative(
+    path: &str,
+    before: Option<&PolicyEngine>,
+    after: &PolicyEngine,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let (Ok(old_edits), Ok(old_trust), Ok(edits), Ok(trust)) = (
+        before.map(PolicyEngine::escalations).transpose(),
+        before.map(PolicyEngine::infrastructure_trust).transpose(),
+        after.escalations(),
+        after.infrastructure_trust(),
+    ) else {
+        diagnostics.push(Diagnostic::warning(
+            "policy_analysis_failed",
+            path,
+            "Could not check administrative grants.",
+        ));
+        return;
+    };
+    let scopes: BTreeMap<_, _> = old_edits
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| (f.actor, f.scope))
+        .collect();
+    let trusted: BTreeSet<_> = old_trust
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| f.actor)
+        .collect();
+    for finding in edits {
+        if scopes.get(finding.actor).is_none_or(|old| {
+            *old == EscalationScope::Graph && finding.scope == EscalationScope::Cluster
+        }) {
+            diagnostics.push(Diagnostic::warning(
+                "policy_admin_escalation",
+                path,
+                finding.to_string(),
+            ));
+        }
+    }
+    for finding in trust {
+        if !trusted.contains(finding.actor) {
+            diagnostics.push(Diagnostic::warning(
+                "policy_infrastructure_trust",
+                path,
+                finding.to_string(),
+            ));
+        }
     }
 }
 

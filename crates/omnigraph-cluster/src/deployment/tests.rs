@@ -612,6 +612,29 @@ rules:
         );
     }
 
+    let admins: Vec<_> = validated
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "policy_admin_escalation")
+        .collect();
+    assert_eq!(admins.len(), 2);
+    assert!(admins[0].message.contains("principal:collaborator"));
+    assert!(admins[1].message.contains("principal:owner"));
+    assert!(
+        admins
+            .iter()
+            .all(|warning| warning.message.contains("configure-cluster")
+                && warning.path == "policies.management.file")
+    );
+    assert_eq!(
+        validated
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "policy_infrastructure_trust")
+            .count(),
+        2
+    );
+
     bootstrap(dir.path()).await;
     let root = dir.path().to_str().unwrap();
     unlock(root).await;
@@ -627,29 +650,7 @@ rules:
         .unwrap();
     for plan in [direct, served] {
         assert!(plan.ok && plan.changes.is_empty(), "{plan:?}");
-        let admins: Vec<_> = plan
-            .diagnostics
-            .iter()
-            .filter(|d| d.code == "policy_admin_escalation")
-            .collect();
-        assert_eq!(admins.len(), 2);
-        assert!(admins[0].message.contains("principal:collaborator"));
-        assert!(admins[1].message.contains("principal:owner"));
-        assert!(
-            admins
-                .iter()
-                .all(|warning| warning.message.contains("configure-cluster")
-                    && warning.path == "policies.management.file")
-        );
-        assert_eq!(
-            plan.diagnostics,
-            validated
-                .diagnostics
-                .iter()
-                .filter(|d| d.code.starts_with("policy_"))
-                .cloned()
-                .collect::<Vec<_>>()
-        );
+        assert_eq!(plan.diagnostics.iter().collect::<Vec<_>>(), warnings);
     }
 }
 
@@ -1105,6 +1106,67 @@ rules:
 }
 
 #[tokio::test]
+async fn deployment_plans_distinguish_new_administrative_trust_from_existing_grants() {
+    let dir = delegated_fixture();
+    bootstrap(dir.path()).await;
+    let root = dir.path().to_str().unwrap();
+    unlock(root).await;
+    let management = dir.path().join("management.policy.yaml");
+    // Extras already has both specialist actions but lacks deploy. Editor
+    // gains full management. Root keeps only delegated graph policy edits.
+    let proposal = fs::read_to_string(&management)
+        .unwrap()
+        .replace("[root]", "[editor]")
+        .replace("[builder, editor", "[root, extras, builder, editor")
+        .replace("[editor, both", "[root, editor, both")
+        .replace("id: infrastructure", "id: providers");
+    fs::write(&management, proposal).unwrap();
+    let direct = plan_config_dir(dir.path()).await;
+    let admission = acquire_cluster_admission(root, ClusterAdmissionPurpose::Serve)
+        .await
+        .unwrap()
+        .unwrap();
+    let bundle = capture_deployment(dir.path()).unwrap();
+    let served = plan_captured_deployment(&bundle, &admission, &owner(), &BTreeMap::new())
+        .await
+        .unwrap();
+    for plan in [direct, served] {
+        assert!(plan.ok, "{plan:?}");
+        let findings = |code: &str| {
+            plan.diagnostics
+                .iter()
+                .filter(|d| d.code == code)
+                .map(|d| d.message.as_str())
+                .collect::<Vec<_>>()
+        };
+        let edits = findings("policy_admin_escalation");
+        assert_eq!(edits.len(), 2, "{edits:?}");
+        assert!(
+            edits
+                .iter()
+                .any(|m| m.contains(r#""editor" can edit cluster and graph"#))
+        );
+        assert!(
+            edits
+                .iter()
+                .any(|m| m.contains(r#""extras" can edit graph"#))
+        );
+        let trust = findings("policy_infrastructure_trust");
+        assert_eq!(trust.len(), 2, "{trust:?}");
+        assert!(
+            trust
+                .iter()
+                .any(|m| m.contains(r#""editor""#) && m.contains("config_manage"))
+        );
+        assert!(trust.iter().any(|m| m.contains(r#""extras""#)
+            && m.contains("credentials")
+            && m.contains("deploy")
+            && m.contains("providers")
+            && m.contains("infrastructure_manage")));
+    }
+}
+
+#[tokio::test]
 async fn deployment_requires_every_changed_scope_from_the_applied_policy() {
     let dir = delegated_fixture();
     let config = dir.path().join(CLUSTER_CONFIG_FILE);
@@ -1136,8 +1198,20 @@ async fn deployment_requires_every_changed_scope_from_the_applied_policy() {
         "  knowledge:\n    external_blobs:\n      allow: [{base: 's3://trusted-bucket/data/', scope: server_safe}]\n",
     );
     let added = original.replace("graphs:\n", "graphs:\n  second:\n    schema: ./people.pg\n");
+    fs::copy(
+        dir.path().join("management.policy.yaml"),
+        dir.path().join("relocated.policy.yaml"),
+    )
+    .unwrap();
+    // A new name or file path changes the desired config digest but
+    // neither the policy authority nor the runtime bindings.
     for (source, allowed) in [
         (original.clone(), everyone),
+        (original.replace("name: test", "name: renamed"), everyone),
+        (
+            original.replace("./management.policy.yaml", "./relocated.policy.yaml"),
+            everyone,
+        ),
         (rebound.clone(), &["editor", "both"]),
         (
             original.replace("mock:first", "mock:second"),
@@ -1152,6 +1226,12 @@ async fn deployment_requires_every_changed_scope_from_the_applied_policy() {
     ] {
         fs::write(&config, &source).unwrap();
         let bundle = capture_deployment(dir.path()).unwrap();
+        if source != original && allowed == everyone {
+            assert_ne!(
+                Some(&bundle.config_digest),
+                state.applied_revision.config_digest.as_ref()
+            );
+        }
         for actor in ["root", "builder", "editor", "operator", "both", "extras"] {
             let result = applied.check_deployment(actor, &state, &bundle);
             assert_eq!(
@@ -1228,8 +1308,13 @@ async fn delegated_deployment_observes_only_its_own_authenticated_receipts() {
     let attributed = bootstrap(dir.path()).await;
     unlock(root).await;
     let caller = identity("builder");
+    let builder = IdentityAuthorization::authenticated("builder").unwrap();
     let status = deployment_status(root, None, &caller).await.unwrap();
     let id = status.next_deployment_id();
+    assert!(matches!(
+        deployment_receipt(root, &id, &builder).await.unwrap().0,
+        DeploymentLookup::NotRecorded
+    ));
     assert!(matches!(
         deployment_status(root, Some(&id), &caller)
             .await
@@ -1246,6 +1331,28 @@ async fn delegated_deployment_observes_only_its_own_authenticated_receipts() {
         assert!(matches!(result, DeploymentLookup::Complete { result } if result.converged));
     }
     deployment_status(root, Some(&id), &caller).await.unwrap();
+    // A competing nonce and a different ledger disclose no receipt.
+    let mismatch = status.next_deployment_id();
+    let different = id.replace(&status.ledger_id, &Ulid::new().to_string());
+    for (request, expected) in [
+        (&mismatch, DeploymentLookup::IdentityMismatch),
+        (&different, DeploymentLookup::DifferentLedger),
+    ] {
+        for observed in [
+            deployment_receipt(root, request, &builder).await.unwrap().0,
+            deployment_status(root, Some(request), &caller)
+                .await
+                .unwrap()
+                .lookup
+                .unwrap(),
+        ] {
+            assert_eq!(
+                std::mem::discriminant(&observed),
+                std::mem::discriminant(&expected),
+                "{observed:?}"
+            );
+        }
+    }
     // The bootstrap actor was only attributed by a storage owner.
     for (actor, other) in [("editor", &id), ("principal:owner", &attributed.id)] {
         assert_eq!(
@@ -1296,6 +1403,51 @@ async fn delegated_deployment_observes_only_its_own_authenticated_receipts() {
             .code,
         "policy_denied"
     );
+    // Revocation preserves the initiating actor's exact receipt, but
+    // stops access to current observations. Eviction removes that proof.
+    fs::write(
+        &management,
+        fs::read_to_string(&management)
+            .unwrap()
+            .replace("[builder, editor", "[editor"),
+    )
+    .unwrap();
+    bootstrap(dir.path()).await;
+    assert!(matches!(
+        deployment_receipt(root, &id, &builder).await.unwrap().0,
+        DeploymentLookup::Complete { result } if result.id == id
+    ));
+    assert_eq!(
+        deployment_status(root, Some(&id), &caller)
+            .await
+            .unwrap_err()
+            .code,
+        "policy_denied"
+    );
+    assert_eq!(
+        deployment_receipt(root, &mismatch, &builder)
+            .await
+            .unwrap_err()
+            .code,
+        "policy_denied"
+    );
+    let ledger = dir.path().join(CLUSTER_STATE_FILE);
+    let mut retained: serde_json::Value =
+        serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+    retained["deployment_results"] = serde_json::json!([]);
+    fs::write(ledger, serde_json::to_vec(&retained).unwrap()).unwrap();
+    assert_eq!(
+        deployment_receipt(root, &id, &builder)
+            .await
+            .unwrap_err()
+            .code,
+        "policy_denied"
+    );
+    let editor = IdentityAuthorization::authenticated("editor").unwrap();
+    assert!(matches!(
+        deployment_receipt(root, &id, &editor).await.unwrap().0,
+        DeploymentLookup::ResultExpired { acceptance, outcome } if acceptance == "unknown" && outcome == "unknown"
+    ));
 }
 
 #[tokio::test]

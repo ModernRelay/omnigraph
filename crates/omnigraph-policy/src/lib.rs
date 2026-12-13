@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 mod analysis;
-pub use analysis::{EscalationFinding, EscalationScope, IndirectReadFinding, PolicyGrant};
+pub use analysis::{
+    EscalationFinding, EscalationScope, IndirectReadFinding, InfrastructureTrustFinding,
+    PolicyGrant,
+};
 mod comparison;
 pub use comparison::{
     ForkChange, ForkDelta, PermissionChange, PermissionDelta, PolicyComparison, ProtectionChange,
@@ -53,7 +56,8 @@ pub enum PolicyAction {
     /// Reserved action; no current engine or HTTP operation uses this grant.
     Admin,
     /// List the server's graph registry. This is server-scoped, with no branch
-    /// scope. Add or remove graphs through `cluster apply` using `config_manage`.
+    /// scope. Graph creation and deletion need `config_manage` or both
+    /// `deploy` and `infrastructure_manage`.
     GraphList,
     /// Invoke a stored query by name. This graph-scoped grant covers every
     /// stored query on that graph; the query's own read or change permission

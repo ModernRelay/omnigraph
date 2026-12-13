@@ -158,8 +158,10 @@ including writer ownership transfer and authentication. The
 [deployment guide](docs/user/deployment.md) covers containers and object stores;
 Azure writers require its admission wrapper.
 
-The applied cluster policy must grant the authenticated operator `config_manage`.
-Schema changes also require `read` and `schema_apply` on the affected graphs.
+The applied cluster policy must grant the authenticated operator `config_manage`
+or [delegate deployment permissions](docs/user/operations/deployment-permissions.md)
+with `deploy` and the extra grants for each change. Schema changes also
+require `read` and `schema_apply` on the affected graphs.
 With those grants and a server target named `production`, deploy local edits:
 
 ```bash

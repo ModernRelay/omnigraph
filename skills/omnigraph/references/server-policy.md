@@ -53,7 +53,8 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `GET /healthz`, `/openapi.json` | Process metadata |
 | `GET /readyz` | Replica readiness, applied revision and served/ready/loading/blocked counts |
 | `GET /graphs` | List graphs with their availability (`graph_list`) |
-| `POST /cluster/plan`, `POST /cluster/deployments`, `GET /cluster/deployments[/{id}]` | Plan, submit and inspect a `cluster apply --target` deployment (`config_manage` or delegated `deploy`) |
+| `POST /cluster/plan`, `POST /cluster/deployments`, `GET /cluster/deployments` | Plan, submit and inspect current deployment status (`config_manage` or delegated `deploy`) |
+| `GET /cluster/deployments/{id}` | Poll with current deployment permission. Only the owner or authenticated initiator can read the retained receipt |
 | `/graphs/{graph_id}/query`, `/mutate` | Inline GQ reads and writes |
 | `/graphs/{graph_id}/mutate/if-graph-commit` | Conditional inline mutation (header `Omnigraph-If-Graph-Commit`) |
 | `/graphs/{graph_id}/queries` | List/invoke stored queries; `/queries/{query_name}/if-graph-commit` for conditional writes |
@@ -190,7 +191,9 @@ grant `deploy`, adding `policy_manage` for graph policies and
 `infrastructure_manage` for graph lifecycles, embedding providers and
 external Blob access. The latter requires trust with the host's credentials.
 Only `config_manage` may change cluster policy. Review `policy_admin_escalation`
-warnings for actors who can give themselves graph or cluster permissions.
+for actors who can give themselves graph or cluster permissions, and
+`policy_infrastructure_trust` for actors trusted with provider credentials.
+Validation lists all such actors. Plans warn on new authority.
 A stored read needs
 `invoke_query` plus `read`; a stored mutation needs `invoke_query` plus
 `change`. A denied and unknown stored-query name both appear as `404` to a

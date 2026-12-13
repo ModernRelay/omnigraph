@@ -331,6 +331,9 @@ impl AppliedPolicies {
 
     /// Compare the validated resource projections. Plan flags can omit a
     /// binding change when the same bundle's contents also changed.
+    /// A config digest also covers metadata.name and local file paths.
+    /// Those edits alone require deploy. The server uses the captured bytes
+    /// at its admitted root, so only changed resources need extra grants.
     pub(crate) fn check_deployment(
         &self,
         actor: &str,

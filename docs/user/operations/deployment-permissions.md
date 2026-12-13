@@ -14,6 +14,7 @@ they need. Check all groups the person belongs to. These are actions in a
 | Operation | Required cluster grants for a delegate |
 | --- | --- |
 | Inspect deployment status, plan or deploy stored queries | `deploy` |
+| Edit `metadata.name` or move unchanged source files without changing resource names or bindings | `deploy` |
 | Change a graph or catalogue policy, including its bindings | `deploy` and `policy_manage` |
 | Create or delete graphs, edit embedding providers or bindings, or change external Blob access | `deploy` and `infrastructure_manage` |
 | Change an existing graph's schema | `deploy` |
@@ -25,8 +26,16 @@ delegated actions. Schema changes and graph deletions also require the
 graph's `read` and `schema_apply` on `main`, even for a cluster manager.
 Grant `graph_list` separately if the operator needs the server inventory.
 
-A deployment ID identifies a specific submission. The authenticated
-initiator can look up its own receipt even after losing deployment access.
+A new file path or cluster name can change the configuration digest even
+when the deployed resources stay the same. The server uses the captured
+file contents. Changing a policy's name, contents or targets requires the
+policy permissions above.
+
+If you lose a submission response, poll the original deployment ID. With
+`deploy` you can observe `not_recorded` while the server prepares the change.
+Keep waiting while `in_progress` is true. A mismatched ID, another ledger
+or an expired result reveals no receipt. The authenticated initiator can
+still read the exact retained receipt after losing deployment access.
 Reading another actor's receipt requires `config_manage`. Delegation
 does not authorize bootstrap, ledger upgrades or stopped-writer recovery.
 
@@ -53,13 +62,17 @@ rules:
 
 ## Review trust before granting access
 
-- `policy_admin_escalation` in `cluster validate` or `cluster plan` names
-  people who can grant themselves permissions. Alice can edit cluster and
-  graph policies. Carol can grant herself graph permissions. Review the
-  named groups and rules together. `policy validate` checks the applied
-  cluster policy and prints the same findings on standard error.
-- Trust anyone who can deploy infrastructure changes with the server's
-  environment and credentials. They can choose which environment variable
+Use `cluster validate` for the full list of trusted actors in the proposed
+configuration. `policy validate` prints the applied policy's list as
+information on standard error. For these two checks, `cluster plan` warns
+only when someone gains authority.
+
+- `policy_admin_escalation` names people who can grant themselves permissions.
+  Alice can edit cluster and graph policies. Carol can grant herself graph
+  permissions. Review the named groups and rules together.
+- `policy_infrastructure_trust` names people trusted with the server's
+  environment and credentials, including Alice. They can choose which
+  environment variable
   supplies a provider key and which service receives it. They also control
   access to external Blob locations. If the server rejects the serving
   configuration with HTTP 409, check the server logs for the failed binding.
