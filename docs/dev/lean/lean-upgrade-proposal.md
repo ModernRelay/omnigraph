@@ -22,16 +22,16 @@ and proof boundaries.
 |---|---|
 | §1 Server observations | [Lean operations](../../../verification/lean/OperationTable.lean) compared with [HTTP cases](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs), including snapshot identity |
 | §2 Several rules | [Seeded generator](../../../verification/lean/Generate.lean) with 500 distinct accepted policies and 100 invalid inputs |
-| §3 Sensitivity | [73 single changes](../../../verification/lean/Mutations.lean) compiled and detected by a differing row |
+| §3 Sensitivity | [89 single changes](../../../verification/lean/Mutations.lean) compiled and detected by a differing row |
 | §4 Exact reasons | [Fixed](../../../verification/lean/DecisionTable.lean) and generated cases checked by [the Rust example](../../../crates/omnigraph-policy/examples/decision_table.rs), with `matched_minimum` and `no_match_iff_denied` proved in Lean |
 | §5 Cedar | [Duplicate-permit proof](../../../verification/lean/Policy.lean) and [statement of assumptions](README.md#relationship-to-cedar) |
 | §6 Indirect reads | [Soundness and completeness](../../../verification/lean/Branches.lean) for the caller under `seesRows`, plus comparison of the first witness |
 | §7 CI | [Test Workspace](../../../.github/workflows/ci.yml) runs the check on full CI builds |
-| §8 Changes over time | [Temporal proofs](../../../verification/lean/Temporal.lean) and 22 observations across nine [live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) |
+| §8 Changes over time | [Temporal proofs](../../../verification/lean/Temporal.lean) and 25 observations across twelve [live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) |
 
 The original review on 2026-12-13 at `a544031e` compared 390 fixed inputs.
 The expanded matrix adds reversed rule IDs and two export-only cases. Its
-single-action grid samples eight scope forms with fixed group membership.
+single-action grid covers all 16 source and target scope pairs with fixed group membership.
 The generated cases extend coverage without exhausting all possible rules
 or proving the Rust implementation correct.
 
@@ -93,7 +93,7 @@ Run the unmodified model first. In temporary copies, substitute each other
 branch slot in `Action.axis` and resource kind in `Action.resource` for each
 action. Flip each entry of the `Scope.admits` truth table individually.
 
-**Done when** all 32 slot changes, 32 resource changes and nine scope changes
+**Done when** all 48 slot changes, 32 resource changes and nine scope changes
 compile as executable definitions and produce a differing row. Report the
 first differing row for each change and list any survivors. A broken build
 is a test failure and earns no credit for detecting a changed decision.

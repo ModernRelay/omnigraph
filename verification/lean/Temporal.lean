@@ -81,14 +81,15 @@ private theorem creation {s t : State} {who src dst} (ok : s.create who src dst 
   · contradiction
 
 theorem revoked_create {s : State} {who src dst}
-    (denied : allows s.view.grants who .branchCreate none
+    (denied : allows s.view.grants who .branchCreate
+      (some (classify s.view.protectedNames src))
       (some (classify s.view.protectedNames dst)) = false) :
     s.create who src dst = none ∧ step s (.create who src dst) = s := by
   cases h : s.create who src dst with
   | none => simp [step, h]
   | some t =>
     have grant := (creation h).2.1
-    exact absurd grant (by simpa [transfer, allows, Action.axis, Axis.select] using denied)
+    exact absurd grant (by simpa [transfer] using denied)
 
 private theorem unchanged {s : State} {name : String} {e : Event} (away : e.leaves name) :
     (step s e).tips name = s.tips name := by

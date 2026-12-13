@@ -50,11 +50,36 @@ private def transfers : IO Unit := do
   emit "fork" "member" "query-loaded" (reads forkPolicy "member" .unprotected)
 
   -- The grants of act-bruno in the existing POLICY_YAML fixture.
-  let change : Policy := [⟨["act-bruno"], .read, .any⟩,
-                          ⟨["act-bruno"], .change, .only .unprotected⟩]
+  let change : Policy := [⟨["act-bruno"], .read, .any, .any⟩,
+                          ⟨["act-bruno"], .change, .only .unprotected, .any⟩]
   emit "change" "act-bruno" "fork-load" (transfer change "act-bruno" (fromMain .forkLoad))
   emit "change" "act-bruno" "existing-load" (changes change "act-bruno" .unprotected)
   emit "change" "act-bruno" "query-loaded" (reads change "act-bruno" .unprotected)
+
+  -- The main and release names are protected. The operator created team
+  -- at the initial head before this reader begins.
+  let scratch := some (Scope.only .unprotected)
+  let p := compile [
+    { members := ["member"], actions := [.branchCreate, .branchMerge],
+      source := scratch, target := scratch },
+    { members := ["member"], actions := [.change], source := scratch },
+    { members := ["member"], actions := [.read] }]
+  let names := ["main", "release"]
+  let heads : Heads := fun n => if n == "team" then some 1 else initial n
+  let observe := emit "scoped" "member"
+  let admit := transfer p "member"
+  for (op, src, dst) in [("create-default", "main", "scratch"),
+                          ("create-protected", "team", "release"), ("create", "team", "scratch")] do
+    let result := fork (transfer p) names "member" heads src dst
+    emit "scoped" "member" op result.isSome (result.bind (· dst))
+  observe "fork-main" (admit (fromMain .forkLoad))
+  observe "fork-team" (admit ⟨.forkLoad, .unprotected, .unprotected⟩)
+  let recorded : Heads := fun n => if n == "loaded" then some 2 else heads n
+  let copy := fork (transfer p) names "member" recorded "loaded" "copy"
+  emit "scoped" "member" "commit-start" copy.isSome (copy.bind (· "copy"))
+  observe "preview" (preview p "member" .protected .unprotected)
+  observe "merge-main" (admit (fromMain .merge))
+  observe "merge-loaded" (admit ⟨.merge, .unprotected, .unprotected⟩)
 
 private def groups : IO Unit := do
   let overlap := compile overlapping
@@ -63,7 +88,7 @@ private def groups : IO Unit := do
   let after ← create "overlap" overlap "member"
   for actor in ["member", "other"] do
     query "overlap" overlap actor after "scratch"
-  let creator : Policy := [⟨["act-bruno"], .branchCreate, .only .unprotected⟩]
+  let creator : Policy := [⟨["act-bruno"], .branchCreate, .any, .only .unprotected⟩]
   for (name, p, who) in [("creator", creator, "act-bruno"), ("blind", blind, "writer"),
                          ("export", exportOnly, "writer")] do
     query name p who initial "main"
@@ -75,9 +100,9 @@ private def groups : IO Unit := do
 private def invocations : IO Unit := do
   -- INVOKE_POLICY_YAML in the shared server fixtures.
   let p : Policy := [
-    ⟨["act-full", "act-invoke", "act-invokeonly"], .invokeQuery, .any⟩,
-    ⟨["act-full", "act-invoke", "act-noinvoke"], .read, .any⟩,
-    ⟨["act-full"], .change, .any⟩]
+    ⟨["act-full", "act-invoke", "act-invokeonly"], .invokeQuery, .any, .any⟩,
+    ⟨["act-full", "act-invoke", "act-noinvoke"], .read, .any, .any⟩,
+    ⟨["act-full"], .change, .any, .any⟩]
   for actor in ["act-full", "act-invoke", "act-invokeonly", "act-noinvoke"] do
     emit "stored" actor "read" (invoke p actor .protected false)
     emit "stored" actor "change" (invoke p actor .protected true)
@@ -140,8 +165,8 @@ private def feedOverTime : IO Unit := do
 
 open Omnigraph.Feed in
 private def feedReplay : IO Unit := do
-  let view : Temporal.View := ⟨[⟨["act-agent"], .read, .only .unprotected⟩,
-                               ⟨["act-ada"], .read, .any⟩], ["main", "review"]⟩
+  let view : Temporal.View := ⟨[⟨["act-agent"], .read, .only .unprotected, .any⟩,
+                               ⟨["act-ada"], .read, .any, .any⟩], ["main", "review"]⟩
   let observe := fun (who stage branch : String) (budget : Nat) (history : List Block) => do
     let result := poll view who branch budget history
     let state := match result with

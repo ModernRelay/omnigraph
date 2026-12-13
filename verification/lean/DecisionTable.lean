@@ -3,23 +3,18 @@ import Decisions
 /-! Compare the executable model with the typed Rust loaders and their Cedar decisions. -/
 open Omnigraph
 
-private def scopes : List (String × Option Scope × Option Scope) := [
-  ("none", none, none),
-  ("source_any", some .any, none),
-  ("source_protected", some (.only .protected), none),
-  ("source_unprotected", some (.only .unprotected), none),
-  ("target_any", none, some .any),
-  ("target_protected", none, some (.only .protected)),
-  ("target_unprotected", none, some (.only .unprotected)),
-  ("both", some .any, some .any)]
+private def scopes : List (String × Option Scope) := [
+  ("none", none), ("any", some .any),
+  ("protected", some (.only .protected)), ("unprotected", some (.only .unprotected))]
 
 def main : IO Unit := do
   for (loader, k) in [("graph", Kind.graph), ("server", .server), ("cluster", .cluster)] do
     for (a, name) in actions do
-      for (scope, s, t) in scopes do
-        let rule : Rule := ⟨["member"], [a], s, t⟩
-        let row := decisions k [("grant", rule)]
-        IO.println s!"{loader} {name} {scope} {row}"
+      for (source, s) in scopes do
+        for (target, t) in scopes do
+          let rule : Rule := ⟨["member"], [a], s, t⟩
+          let row := decisions k [("grant", rule)]
+          IO.println s!"{loader} {name} {source}/{target} {row}"
   let ids := ["team-data", "team-branches", "others-data", "others-branches"]
   unless ids.length == forkRules.length && overlapping.length == 2 do
     throw (IO.userError "each fixture rule needs its original ID")
@@ -44,3 +39,10 @@ def main : IO Unit := do
   let publish := [("export", exporter), ("publish", rule [.branchCreate, .branchMerge])]
   IO.println s!"graph export merge {decisions .graph publish}"
   IO.println s!"graph export create {decisions .graph publish ["main", "release"]}"
+  -- Neither same-class rule permits a cross-class transfer. Taking one
+  -- condition from each would incorrectly produce an indirect read.
+  let within := fun b => { rule [.branchCreate, .branchMerge] with
+    source := some (.only b), target := some (.only b) }
+  let diagonal := [("export", exporter), ("inside", within .protected),
+                   ("outside", within .unprotected)]
+  IO.println s!"graph transfer diagonal {decisions .graph diagonal ["main", "release"]}"

@@ -34,12 +34,13 @@ def Kind.accepts (bundle resource : Kind) : Bool :=
   bundle == resource || (bundle == .cluster && resource == .server)
 
 inductive Axis where
-  | source | target | neither
+  | source | target | both | neither
   deriving DecidableEq, Repr
 
 def Action.axis : Action → Axis
   | .read | .exportData | .change | .maintain => .source
-  | .branchCreate | .branchDelete | .branchMerge | .branchClaim
+  | .branchCreate | .branchMerge => .both
+  | .branchDelete | .branchClaim
   | .schemaApply | .commitPublish | .commitDrop => .target
   | .admin | .reclaim | .invokeQuery | .graphList | .configManage => .neither
 
@@ -53,10 +54,9 @@ def classify (protectedNames : List String) (name : String) : Branch :=
 /-- none denotes an omitted slot. Defaulting to main happens in particular routes. -/
 abbrev Slot := Option Branch
 
-def Axis.select (source target : Slot) : Axis → Slot
-  | .source => source
-  | .target => target
-  | .neither => none
+def Axis.usesSource (axis : Axis) : Bool := axis == .source || axis == .both
+
+def Axis.usesTarget (axis : Axis) : Bool := axis == .target || axis == .both
 
 inductive Scope where
   | any
@@ -80,8 +80,8 @@ structure Rule where
 
 def Rule.validFor (r : Rule) (k : Kind) (a : Action) : Bool :=
   k.accepts a.resource &&
-  (r.source.isNone || a.axis == .source) &&
-  (r.target.isNone || a.axis == .target)
+  (r.source.isNone || a.axis.usesSource) &&
+  (r.target.isNone || a.axis.usesTarget)
 
 /-- The action, resource and scope checks of the typed loaders. -/
 def Rule.valid (r : Rule) (k : Kind) : Bool :=
@@ -107,19 +107,21 @@ def matched (rules : List NamedRule) (who : Actor) (a : Action) (s t : Slot) :
 structure Permit where
   members : List Actor
   action : Action
-  scope : Scope
+  source : Scope
+  target : Scope
   deriving Repr
 
 abbrev Policy := List Permit
 
 def Rule.expand (r : Rule) (a : Action) : Permit :=
-  ⟨r.members, a, r.source.getD (r.target.getD .any)⟩
+  ⟨r.members, a, r.source.getD .any, r.target.getD .any⟩
 
 def compile (rules : List Rule) : Policy :=
   rules.flatMap fun r => r.actions.map r.expand
 
 def allows (p : Policy) (who : Actor) (a : Action) (s t : Slot) : Bool :=
-  p.any fun g => decide (who ∈ g.members) && a == g.action && g.scope.admits (a.axis.select s t)
+  p.any fun g => decide (who ∈ g.members) && a == g.action &&
+    g.source.admits s && g.target.admits t
 
 /-- A syntactic graph grant, including reserved and direct-only actions.
 The protected class is possible only if the policy names a protected branch. -/
@@ -128,7 +130,8 @@ def classes (hasProtected : Bool) : List Branch :=
 
 def mayAct (p : Policy) (who : Actor) (hasProtected : Bool) : Bool :=
   actions.any fun (a, _) => a.resource == .graph &&
-    (classes hasProtected).any fun b => allows p who a (some b) (some b)
+    (classes hasProtected).any fun s =>
+      (classes hasProtected).any fun t => allows p who a (some s) (some t)
 
 /-! Branch data visibility for a fixed policy. An edge is a possible
 transfer conditional on success. It abstracts away storage, branch lifetimes,
@@ -210,10 +213,10 @@ def forkPolicy := compile forkRules
 
 def fromMain (op : Operation) : Edge := ⟨op, .protected, .unprotected⟩
 
-def blind : Policy := [⟨["writer"], .branchCreate, .any⟩]
+def blind : Policy := [⟨["writer"], .branchCreate, .any, .any⟩]
 
-def exportOnly : Policy := [⟨["writer"], .branchCreate, .only .unprotected⟩,
-                             ⟨["writer"], .exportData, .only .unprotected⟩]
+def exportOnly : Policy := [⟨["writer"], .branchCreate, .any, .only .unprotected⟩,
+                             ⟨["writer"], .exportData, .only .unprotected, .any⟩]
 
 /-- A static check must consider all of an actor's groups together. -/
 def overlapping : List Rule := [

@@ -3,10 +3,26 @@ import Policy
 /-! Transfer implications, witness correctness and policy counterexamples. -/
 namespace Omnigraph
 
-theorem source_irrelevant (p : Policy) (actor : Actor) (e : Edge) (s : Branch) :
+/-- All previously valid transfer rules allowed every source class. -/
+def UnrestrictedSources (p : Policy) : Prop :=
+  ∀ g ∈ p, g.action = .branchCreate ∨ g.action = .branchMerge → g.source = .any
+
+private theorem change_source {p : Policy} (all : UnrestrictedSources p)
+    {who a s t} (op : a = Action.branchCreate ∨ a = .branchMerge)
+    (ok : allows p who a s t) (other : Slot) : allows p who a other t := by
+  obtain ⟨g, hg, member, eq, _, target⟩ := (allows_iff ..).mp ok
+  refine (allows_iff ..).mpr ⟨g, hg, member, eq, ?_, target⟩
+  rw [all g hg (eq ▸ op)]
+  rfl
+
+theorem source_irrelevant {p : Policy} (all : UnrestrictedSources p)
+    (actor : Actor) (e : Edge) (s : Branch) :
     transfer p actor { e with source := s } = transfer p actor e := by
-  cases e with
-  | mk op _ _ => cases op <;> rfl
+  have same (a : Action) (op : a = .branchCreate ∨ a = .branchMerge) :
+      allows p actor a (some s) (some e.target) =
+        allows p actor a (some e.source) (some e.target) :=
+    Bool.eq_iff_iff.mpr ⟨fun h => change_source all op h _, fun h => change_source all op h _⟩
+  simp [transfer, same .branchCreate (.inl rfl), same .branchMerge (.inr rfl)]
 
 def CallerSafe (visible : Access) (allow : Admission) (domain : List Edge) : Prop :=
   ∀ actor e, e ∈ domain → allow actor e → visible actor e.target → visible actor e.source
@@ -21,14 +37,13 @@ theorem guard_covers_export (p : Policy) (domain : List Edge) :
   intro actor e _ h _
   exact Bool.or_eq_true_iff.mpr (.inl (Bool.and_eq_true_iff.mp h).2)
 
-/-- A validator leaving the current grants intact must consider every possible
-source of a readable target. Restricting the destination cannot filter sources. -/
+/-- Restricting the destination alone leaves all possible sources in play. -/
 theorem requires_every_source {p : Policy} {domain : List Edge} {actor : Actor} {e : Edge}
-    (safe : CallerSafe (reads p) (transfer p) domain)
+    (all : UnrestrictedSources p) (safe : CallerSafe (reads p) (transfer p) domain)
     (may : transfer p actor e) (canSee : reads p actor e.target)
     (s : Branch) (feasible : { e with source := s } ∈ domain) : reads p actor s := by
   apply safe actor _ feasible _ canSee
-  rwa [source_irrelevant]
+  rwa [source_irrelevant all]
 
 theorem allows_participant {p : Policy} {who a s t} (h : allows p who a s t) :
     who ∈ participants p := by
@@ -182,6 +197,26 @@ theorem current_not_caller_safe (op : Operation) :
 the proposed runtime check, even though a policy-wide refusal would block it. -/
 theorem same_class_fork :
     guarded forkPolicy "member" ⟨.create, .unprotected, .unprotected⟩ = true := by decide
+
+/-- Restrict transfers to unprotected pairs. An actor can work there
+without seeing main. A writer with no read can still create a branch. -/
+theorem scoped_transfers (op : Operation) :
+    let scratch := some (Scope.only .unprotected)
+    let rules : List Rule := [
+      { members := ["member", "writer"], actions := [.branchCreate, .branchMerge],
+        source := scratch, target := scratch },
+      { members := ["member", "writer"], actions := [.change], source := scratch },
+      { members := ["member"], actions := [.read], source := scratch }]
+    let p := compile rules
+    let localEdge : Edge := ⟨op, .unprotected, .unprotected⟩
+    rules.all (·.valid .graph) ∧
+    checkCaller p (seesRows p) (advisoryDomain true true) ∧
+    transfer p "member" localEdge ∧ reads p "member" .unprotected ∧
+    seesRows p "member" .protected = false ∧
+    transfer p "member" (fromMain op) = false ∧
+    transfer p "member" { localEdge with target := .protected } = false ∧
+    transfer p "writer" localEdge ∧ guarded p "writer" localEdge = false := by
+  cases op <;> decide
 
 /-- The literal read condition misses a destination observable only by export. -/
 theorem export_only :

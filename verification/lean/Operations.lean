@@ -113,8 +113,8 @@ theorem no_self_install {current : Installed} {who : Actor}
 /-- The graph admin action is reserved. Cluster management can change a
 subsequent graph decision even without a direct read in the old policy. -/
 theorem policy_authority :
-    let old : Installed := ⟨[⟨["manager"], .configManage, .any⟩], [⟨["owner"], .admin, .any⟩]⟩
-    let next := { old with graph := [⟨["manager"], .read, .any⟩] }
+    let old : Installed := ⟨[⟨["manager"], .configManage, .any, .any⟩], [⟨["owner"], .admin, .any, .any⟩]⟩
+    let next := { old with graph := [⟨["manager"], .read, .any, .any⟩] }
     manages old "owner" = false ∧
     reads old.graph "manager" .protected = false ∧
     reads (edit old next "manager").graph "manager" .protected = true := by decide

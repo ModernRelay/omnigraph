@@ -19,7 +19,7 @@ Consider two groups on a graph where only `main` is protected.
 | Creators | Create an unprotected branch |
 | Readers | Read an unprotected branch |
 
-An actor in both groups cannot query `main`. Today, the actor can start a new
+An actor in both groups cannot query `main`. The actor can start a new
 unprotected branch at `main` and query that branch. Both observations refer
 to the **same snapshot**. A later write on `main` leaves the fork at its old
 head. No rule grants the actor continuing access to `main`.
@@ -35,7 +35,7 @@ groups together**. The proof is `safe_groups_can_conflict` in
 
 | Promise | Result in the model |
 |---|---|
-| A caller who can transfer data and read the destination can read the source | **False** today for branch creation, merge and a load that forks. A successful named fork gives a concrete snapshot counterexample (`fork_observation`). |
+| A caller who can transfer data and read the destination can read the source | **False** for some valid policies on creation, merge and a load that forks. A successful named fork gives a concrete snapshot counterexample (`fork_observation`). |
 | Every caller transferring data must be able to read its source | The proposed [#1586](https://github.com/ModernRelay/omnigraph/pull/1586) rule implies the first promise. It also refuses a writer that cannot read either branch (`blind_creation`). |
 | Every reader of the destination could read the source | **False** even with the proposed check. An authorized publisher can share a snapshot with another reader (`guard_allows_sharing`). |
 
@@ -52,11 +52,28 @@ equivalent to the first promise for every actor and a supplied set of possible
 transfers. `checkCaller_paths` extends the result to chains of any length
 when the same actor initiates every step.
 
-Today's creation and merge rules can constrain the destination
-alone. Holding a readable destination fixed, a static check therefore requires
-read on *every possible source* (`requires_every_source`). Rejecting the entire
-policy can rule out useful work between two unprotected branches.
-A source check at request time preserves those operations (`same_class_fork`).
+### Composing transfer scopes
+
+If every transfer rule leaves the source unrestricted, changing the source
+class cannot affect admission (`source_irrelevant`). In that case the first
+promise requires read access to every possible source of an allowed transfer
+with a readable target (`requires_every_source`).
+
+An operator can [set both scopes in one rule](../../user/operations/policy.md#restrict-branch-creation-and-merge).
+For `branch_create` and `branch_merge`, `branch_scope` tests the source and
+`target_branch_scope` tests the destination. Both predicates must hold for
+the **same grant** (`compile_correct`). Every action in a rule that uses both
+fields must support both (`combined_actions`). A target-only rule keeps its
+previous meaning. A fork from a commit uses the branch that wrote it as the
+source. A load that forks needs the same pair and `change` on the destination.
+
+In `scoped_transfers`, both scopes select unprotected branches. A reader
+can fork, merge and load between two such branches without gaining access to
+protected `main`. A writer with neither read grant can still transfer between
+those branches. The proposed read requirement would refuse that writer.
+The [HTTP comparison](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs)
+also checks that a reader of both branches can preview a merge that the
+source scope prevents them from publishing.
 
 Use `reads` for the literal query permission. Use `seesRows` to include
 snapshot export and change-feed baselines, which have a separate `export`
@@ -161,7 +178,7 @@ decoding, byte limits, retention and snapshot I/O are outside this proof.
 
 [Model.lean](../../../verification/lean/Model.lean) defines the permit fragment,
 transfer checks and static search. Read the statements of the theorems as
-well as their proofs. `source_irrelevant`, `guard_suffices` and
+well as their proofs. `guard_suffices` and
 `invoke_requires_both` follow directly from definitions. Equivalences such
 as `compile_correct`, `checkCaller_iff` and `audience_iff_paths` relate
 independently stated properties. The Rust comparisons test the assumptions
@@ -170,7 +187,7 @@ behind those definitions on concrete cases.
 | Model | What Lean checks | Rust reference |
 |---|---|---|
 | [Policy.lean](../../../verification/lean/Policy.lean) | Rule expansion allows exactly the requests with a matching rule. Refusal means no match. Rule order is irrelevant. Adding permits preserves existing grants at fixed branch classification. Bundle kinds stay separate. | [PolicyConfig, PolicyCompiler and PolicyEngine](../../../crates/omnigraph-policy/src/lib.rs) |
-| [Policy.lean](../../../verification/lean/Policy.lean) | `mayAct_iff` proves the finite search covers exactly the possible graph grants. Separate protected and unprotected grants need not cover an omitted branch. | `may_act_on_graph`, `evaluate` and [access reporting](../../../crates/omnigraph-api-types/src/lib.rs) |
+| [Policy.lean](../../../verification/lean/Policy.lean) | `mayAct_iff` proves the finite search over independent source and target classes covers exactly the possible graph grants. Separate protected and unprotected grants need not cover an omitted branch. | `may_act_on_graph`, `evaluate` and [access reporting](../../../crates/omnigraph-api-types/src/lib.rs) |
 | [Branches.lean](../../../verification/lean/Branches.lean) | Current checks, a candidate source guard, an executable consistency check, counterexamples and path closure. | [branch_create_body, authorize_load_scope, admit_branch_merge](../../../crates/omnigraph-server/src/handlers.rs), [engine branch checks](../../../crates/omnigraph/src/db/omnigraph.rs), [merge](../../../crates/omnigraph/src/exec/merge.rs) and [load](../../../crates/omnigraph/src/loader/mod.rs) |
 | [Operations.lean](../../../verification/lean/Operations.lean) | `no_new_snapshot` connects the first promise to the creator's actual observation in the fork model. Stored invocation needs both grants. Merge preview and publication have different permissions. | [Server handlers](../../../crates/omnigraph-server/src/handlers.rs) and [branch semantics](../contract.md#branch) |
 | [Operations.lean](../../../verification/lean/Operations.lean) | A caller without `config_manage` cannot install a grant by repeatedly proposing edits. An existing manager can change a subsequent read decision. | [authorize_candidate](../../../crates/omnigraph-cluster/src/authorization.rs) and [applied policy](../../user/operations/policy.md) |
@@ -239,9 +256,11 @@ directory. It fails at the first unsuccessful stage.
    against the standard axioms.
 2. Compare the [fixed table](../../../verification/lean/DecisionTable.lean)
    byte for byte with the [Rust example](../../../crates/omnigraph-policy/examples/decision_table.rs).
-   The matrix covers three loaders, 16 actions and eight selected scope forms
-   for single-action rules. Named cases add overlaps, duplicate actions, mixed
-   resources, reversed rule IDs and different protected lists.
+   The matrix covers three loaders and all 16 pairs of omitted, `any`,
+   `protected` and `unprotected` scopes for each action. Named cases add
+   overlaps, duplicate actions, mixed resources, reversed rule IDs, different
+   protected lists and a pair of rules that each allow only one class to
+   transfer within itself.
 3. [Generate policies](../../../verification/lean/Generate.lean) in Lean and
    load the same inputs through Rust. The default seed is `20261213` with
    500 distinct accepted policies and additional invalid cases. A failure
@@ -256,7 +275,9 @@ directory. It fails at the first unsuccessful stage.
    The proposed #1586 guard is checked in Lean only.
 5. [Change one fact at a time](../../../verification/lean/Mutations.lean) in
    temporary copies of the executable model. Each variant must run and
-   produce a different fixed row. Compilation failure fails the check.
+   produce a different fixed row. Substitutions cover every other choice of
+   permitted fields (source, target, both or neither), resource kind and
+   each entry of the scope truth table. Compilation failure fails the check.
 
 For every accepted policy, [the decision format](../../../verification/lean/Decisions.lean)
 records each of three actors' `may_act_on_graph` bit followed by every action

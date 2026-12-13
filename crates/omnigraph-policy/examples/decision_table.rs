@@ -7,16 +7,15 @@ use omnigraph_policy::{PolicyAction, PolicyEngine, PolicyRequest};
 
 type Loader = fn(&str) -> Result<PolicyEngine>;
 
-const SCOPES: [(&str, &str); 8] = [
-    ("none", ""),
-    ("source_any", ", branch_scope: any"),
-    ("source_protected", ", branch_scope: protected"),
-    ("source_unprotected", ", branch_scope: unprotected"),
-    ("target_any", ", target_branch_scope: any"),
-    ("target_protected", ", target_branch_scope: protected"),
-    ("target_unprotected", ", target_branch_scope: unprotected"),
-    ("both", ", branch_scope: any, target_branch_scope: any"),
-];
+const SCOPES: [&str; 4] = ["none", "any", "protected", "unprotected"];
+
+fn condition(field: &str, scope: &str) -> String {
+    if scope == "none" {
+        String::new()
+    } else {
+        format!(", {field}: {scope}")
+    }
+}
 
 const HEADER: &str = "version: 1
 groups: {team: [member], others: [other]}
@@ -146,11 +145,15 @@ fn main() -> Result<()> {
     }
     for (name, load) in LOADERS {
         for action in PolicyAction::value_variants() {
-            for (scope, fields) in SCOPES {
-                let yaml = format!(
-                    "{HEADER}  - id: grant\n    allow: {{actors: {{group: team}}, actions: [{action}]{fields}}}"
-                );
-                println!("{name} {action} {scope} {}", result(load(&yaml))?);
+            for source in SCOPES {
+                for target in SCOPES {
+                    let yaml = format!(
+                        "{HEADER}  - id: grant\n    allow: {{actors: {{group: team}}, actions: [{action}]{}{}}}",
+                        condition("branch_scope", source),
+                        condition("target_branch_scope", target),
+                    );
+                    println!("{name} {action} {source}/{target} {}", result(load(&yaml))?);
+                }
             }
         }
     }
@@ -200,5 +203,13 @@ fn main() -> Result<()> {
     println!("graph export merge {}", decisions(&graph(&publish)?)?);
     let named = publish.replace("[main]", "[main, release]");
     println!("graph export create {}", decisions(&graph(&named)?)?);
+    let mut diagonal =
+        HEADER.replace("[main]", "[main, release]") + &restricted("export", "export");
+    for (id, scope) in [("inside", "protected"), ("outside", "unprotected")] {
+        diagonal.push_str(&format!(
+            "  - id: {id}\n    allow: {{actors: {{group: team}}, actions: [branch_create, branch_merge], branch_scope: {scope}, target_branch_scope: {scope}}}\n"
+        ));
+    }
+    println!("graph transfer diagonal {}", decisions(&graph(&diagonal)?)?);
     Ok(())
 }
