@@ -79,7 +79,7 @@ impl<'a> PolicyComparison<'a> {
         let mut actors = BTreeSet::new();
         let mut names = BTreeSet::new();
         for policy in [before, after].into_iter().flatten() {
-            actors.extend(policy.known_actors.iter().map(String::as_str));
+            actors.extend(policy.actor_groups.keys().map(String::as_str));
             names.extend(policy.protected_branches.iter().map(String::as_str));
         }
         Self {
@@ -157,24 +157,26 @@ impl<'a> PolicyComparison<'a> {
                         {
                             continue;
                         }
-                        let before = grants(
+                        let before = decision(
                             self.before,
                             actor,
                             action,
                             branch.map(|b| b.0),
                             target_branch.map(|b| b.0),
                         )?;
-                        let after = grants(
+                        let after = decision(
                             self.after,
                             actor,
                             action,
                             branch.map(|b| b.1),
                             target_branch.map(|b| b.1),
                         )?;
-                        let change = match (before.is_empty(), after.is_empty()) {
-                            (true, false) => PermissionChange::Gained,
-                            (false, true) => PermissionChange::Lost,
-                            (false, false) if before.iter().any(|g| !after.contains(g)) => {
+                        let change = match (before.allowed, after.allowed) {
+                            (false, true) => PermissionChange::Gained,
+                            (true, false) => PermissionChange::Lost,
+                            (true, true)
+                                if before.grants.iter().any(|g| !after.grants.contains(g)) =>
+                            {
                                 PermissionChange::Retained
                             }
                             _ => continue,
@@ -185,8 +187,8 @@ impl<'a> PolicyComparison<'a> {
                             branch,
                             target_branch,
                             change,
-                            before,
-                            after,
+                            before: before.grants,
+                            after: after.grants,
                         });
                     }
                 }
@@ -204,20 +206,20 @@ impl<'a> PolicyComparison<'a> {
         for &actor in &self.actors {
             let sees = |policy, class| -> Result<bool> {
                 Ok(
-                    !grants(policy, actor, PolicyAction::Read, Some(class), None)?.is_empty()
-                        || !grants(policy, actor, PolicyAction::Export, Some(class), None)?
-                            .is_empty(),
+                    decision(policy, actor, PolicyAction::Read, Some(class), None)?.allowed
+                        || decision(policy, actor, PolicyAction::Export, Some(class), None)?
+                            .allowed,
                 )
             };
             let creates = |policy, source, target| -> Result<bool> {
-                Ok(!grants(
+                Ok(decision(
                     policy,
                     actor,
                     PolicyAction::BranchCreate,
                     Some(source),
                     Some(target),
                 )?
-                .is_empty())
+                .allowed)
             };
             if !sees(self.after, new_target)? {
                 continue;
@@ -241,19 +243,17 @@ impl<'a> PolicyComparison<'a> {
     }
 }
 
-fn grants<'a>(
+fn decision<'a>(
     policy: Option<&'a PolicyEngine>,
     actor: &str,
     action: PolicyAction,
     branch: Option<bool>,
     target: Option<bool>,
-) -> Result<Vec<&'a PolicyGrant>> {
-    let mut grants = Vec::new();
-    if let Some(policy) = policy {
-        policy.evaluate_with_grants(actor, action, branch, target, |g| grants.push(g))?;
-        grants.sort_unstable_by_key(|g| &g.rule);
+) -> Result<super::analysis::AuditDecision<'a>> {
+    match policy {
+        Some(policy) => policy.audit_decision(actor, action, branch, target),
+        None => Ok(Default::default()),
     }
-    Ok(grants)
 }
 
 #[cfg(test)]

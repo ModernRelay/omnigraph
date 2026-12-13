@@ -376,11 +376,13 @@ enum Evaluation {
 pub struct PolicyEngine {
     graph_id: String,
     protected_branches: BTreeSet<String>,
-    known_actors: BTreeSet<String>,
+    actor_groups: ActorGroups,
+    audit: analysis::Audit,
     schema: Schema,
     entities: Entities,
     policies: PolicySet,
-    policy_to_rule: HashMap<String, PolicyGrant>,
+    policy_to_rule: HashMap<PolicyId, PolicyGrant>,
+    implicit_transfer_scopes: Vec<String>,
 }
 
 impl PolicyConfig {
@@ -542,8 +544,9 @@ impl PolicyCompiler {
         if !schema_warnings.is_empty() {
             bail!("policy schema warnings:\n{}", schema_warnings.join("\n"));
         }
-        let entities = compile_entities(config, graph_id, &schema)?;
-        let (policies, policy_to_rule) = compile_policies(config, graph_id)?;
+        let (entities, actor_groups) = compile_entities(config, graph_id, &schema)?;
+        let mut audit = analysis::Audit::default();
+        let (policies, policy_to_rule) = compile_policies(config, graph_id, &mut audit)?;
         let validator = Validator::new(schema.clone());
         let validation = validator.validate(&policies, ValidationMode::Strict);
         let errors = validation
@@ -554,24 +557,48 @@ impl PolicyCompiler {
             bail!("policy validation failed:\n{}", errors.join("\n"));
         }
 
-        let known_actors = config
-            .groups
-            .values()
-            .flat_map(|members| members.iter().cloned())
-            .collect();
         Ok(PolicyEngine {
             graph_id: graph_id.to_string(),
             protected_branches: config.protected_branches.iter().cloned().collect(),
-            known_actors,
+            actor_groups,
+            audit,
             schema,
             entities,
             policies,
             policy_to_rule,
+            implicit_transfer_scopes: implicit_transfer_scopes(config),
         })
     }
 }
 
+fn implicit_transfer_scopes(config: &PolicyConfig) -> Vec<String> {
+    use PolicyBranchScope::{Protected, Unprotected};
+    let mut warnings = Vec::new();
+    for rule in &config.rules {
+        let allow = &rule.allow;
+        let (side, field) = match (allow.branch_scope, allow.target_branch_scope) {
+            (Some(Protected | Unprotected), None) => ("destination", "target_branch_scope"),
+            (None, Some(Protected | Unprotected)) => ("source", "branch_scope"),
+            _ => continue,
+        };
+        for action in &allow.actions {
+            if action.uses_branch_scope() && action.uses_target_branch_scope() {
+                warnings.push(format!(
+                    "Rule {:?} grants {} to group {:?} with any {side}. Set {field} explicitly, using any if intended.",
+                    rule.id, action.as_str(), allow.actors.group
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 impl PolicyEngine {
+    /// Transfers with one restricted end and an implicitly unrestricted other end.
+    pub fn implicit_transfer_scopes(&self) -> &[String] {
+        &self.implicit_transfer_scopes
+    }
+
     /// Load a per-graph policy file. Rejects rules whose actions are
     /// server-scoped (e.g. `graph_list`) — those belong in a server
     /// policy file, not a per-graph one.
@@ -725,29 +752,32 @@ impl PolicyEngine {
         branch_protected: Option<bool>,
         target_branch_protected: Option<bool>,
     ) -> Result<Evaluation> {
-        self.evaluate_with_grants(
+        if !self.actor_groups.contains_key(actor_id) {
+            return Ok(Evaluation::UnknownActor);
+        }
+        let decision = self.evaluate_permits(
+            &self.policies,
             actor_id,
             action,
             branch_protected,
             target_branch_protected,
-            |_| {},
-        )
+        )?;
+        let rule = decision.grants.first().map(|g| g.rule.clone());
+        Ok(if decision.allowed {
+            Evaluation::Allow(rule)
+        } else {
+            Evaluation::Deny(rule)
+        })
     }
 
-    // The ordinary decision selects just the first rule. An audit needs
-    // every determining permit from that very same Cedar evaluation.
-    fn evaluate_with_grants<'a>(
-        &'a self,
+    fn evaluate_permits(
+        &self,
+        permits: &PolicySet,
         actor_id: &str,
         action: PolicyAction,
         branch_protected: Option<bool>,
         target_branch_protected: Option<bool>,
-        mut on_grant: impl FnMut(&'a PolicyGrant),
-    ) -> Result<Evaluation> {
-        if !self.known_actors.contains(actor_id) {
-            return Ok(Evaluation::UnknownActor);
-        }
-
+    ) -> Result<analysis::AuditDecision<'_>> {
         let principal = entity_uid("Actor", actor_id)?;
         let action_uid = entity_uid("Action", action.as_str())?;
         // Pick the resource entity based on the action's `resource_kind`.
@@ -768,8 +798,7 @@ impl PolicyEngine {
         let context = Context::from_json_value(context_value, Some((&self.schema, &action_uid)))?;
         let cedar_request =
             Request::new(principal, action_uid, resource, context, Some(&self.schema))?;
-        let response =
-            Authorizer::new().is_authorized(&cedar_request, &self.policies, &self.entities);
+        let response = Authorizer::new().is_authorized(&cedar_request, permits, &self.entities);
         let errors = response
             .diagnostics()
             .errors()
@@ -779,23 +808,20 @@ impl PolicyEngine {
             bail!("policy evaluation failed:\n{}", errors.join("\n"));
         }
 
-        let matched_rule_id = response
-            .diagnostics()
-            .reason()
-            .filter_map(|policy_id| {
-                let key: &str = policy_id.as_ref();
-                self.policy_to_rule.get(key)
-            })
-            .map(|grant| {
-                on_grant(grant);
-                grant.rule.as_str()
-            })
-            .min()
-            .map(str::to_owned);
-        Ok(match response.decision() {
-            Decision::Allow => Evaluation::Allow(matched_rule_id),
-            Decision::Deny => Evaluation::Deny(matched_rule_id),
-        })
+        let allowed = response.decision() == Decision::Allow;
+        let mut grants = Vec::new();
+        for id in response.diagnostics().reason() {
+            let grant = self
+                .policy_to_rule
+                .get(id)
+                .ok_or_else(|| eyre!("unmapped Cedar policy ID {id:?}"))?;
+            grants.push(grant);
+        }
+        if allowed == grants.is_empty() {
+            bail!("Cedar decision disagrees with determining permits");
+        }
+        grants.sort_unstable_by_key(|g| &g.rule);
+        Ok(analysis::AuditDecision { allowed, grants })
     }
 
     pub fn run_tests(&self, tests: &PolicyTestConfig) -> Result<()> {
@@ -830,7 +856,7 @@ impl PolicyEngine {
     }
 
     pub fn known_actor_count(&self) -> usize {
-        self.known_actors.len()
+        self.actor_groups.len()
     }
 
     fn deny(&self, matched_rule_id: Option<String>, message: String) -> PolicyDecision {
@@ -879,7 +905,13 @@ fn validate_kind_alignment(config: &PolicyConfig, kind: PolicyEngineKind) -> Res
     Ok(())
 }
 
-fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> Result<Entities> {
+type ActorGroups = BTreeMap<String, BTreeSet<String>>;
+
+fn compile_entities(
+    config: &PolicyConfig,
+    graph_id: &str,
+    schema: &Schema,
+) -> Result<(Entities, ActorGroups)> {
     let mut group_entities = Vec::new();
     for group in config.groups.keys() {
         group_entities.push(Entity::new(
@@ -889,7 +921,7 @@ fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> R
         )?);
     }
 
-    let mut actor_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut actor_groups = ActorGroups::new();
     for (group, members) in &config.groups {
         for actor in members {
             actor_groups
@@ -900,13 +932,13 @@ fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> R
     }
 
     let mut actor_entities = Vec::new();
-    for (actor, groups) in actor_groups {
+    for (actor, groups) in &actor_groups {
         let parents = groups
             .iter()
             .map(|group| entity_uid("Group", group))
             .collect::<Result<HashSet<_>>>()?;
         actor_entities.push(Entity::new(
-            entity_uid("Actor", &actor)?,
+            entity_uid("Actor", actor)?,
             HashMap::new(),
             parents,
         )?);
@@ -953,13 +985,17 @@ fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> R
         )?);
     }
 
-    Ok(Entities::from_entities(entities, Some(schema))?)
+    Ok((
+        Entities::from_entities(entities, Some(schema))?,
+        actor_groups,
+    ))
 }
 
 fn compile_policies(
     config: &PolicyConfig,
     graph_id: &str,
-) -> Result<(PolicySet, HashMap<String, PolicyGrant>)> {
+    audit: &mut analysis::Audit,
+) -> Result<(PolicySet, HashMap<PolicyId, PolicyGrant>)> {
     let mut policies = Vec::new();
     let mut policy_to_rule = HashMap::new();
 
@@ -968,8 +1004,9 @@ fn compile_policies(
             let policy_id = PolicyId::new(format!("{}:{}", rule.id, action.as_str()));
             let source = compile_policy_source(rule, action, graph_id);
             let policy = Policy::parse(Some(policy_id.clone()), source.as_str())?;
+            audit.add(&rule.allow.actors.group, *action, policy.clone())?;
             policy_to_rule.insert(
-                policy_id.to_string(),
+                policy_id,
                 PolicyGrant {
                     rule: rule.id.clone(),
                     group: rule.allow.actors.group.clone(),
@@ -1887,7 +1924,7 @@ rules:
 
     #[test]
     fn indirect_reads_include_all_contributing_groups_and_rules() {
-        let engine = PolicyEngine::load_graph_from_source(
+        let mut config: PolicyConfig = yaml_serde::from_str(
             r#"version: 1
 protected_branches: [main]
 groups:
@@ -1904,9 +1941,48 @@ rules:
   - id: local
     allow: {actors: {group: writers}, actions: [branch_merge], branch_scope: unprotected}
 "#,
-            "graph",
         )
         .unwrap();
+        for id in ["team's view", "a\"b", "a\\b", "a\tb"] {
+            config.rules[0].id = id.to_owned();
+            let policy = PolicyCompiler::compile(&config, "graph").unwrap();
+            let request = PolicyRequest {
+                action: PolicyAction::Read,
+                branch: Some("scratch".into()),
+                target_branch: None,
+            };
+            let decision = policy.authorize("amy", &request).unwrap();
+            assert!(decision.allowed);
+            assert_eq!(decision.matched_rule_id.as_deref(), Some(id));
+            let paths = policy.indirect_reads().unwrap();
+            assert_eq!(paths.len(), 3);
+            assert!(paths.iter().all(|f| f.grants.iter().any(|g| g.rule == id)));
+            config.rules[0].allow.branch_scope = None;
+            let unrestricted = PolicyCompiler::compile(&config, "graph").unwrap();
+            assert!(unrestricted.indirect_reads().unwrap().is_empty());
+            config.rules[0].allow.branch_scope = Some(super::PolicyBranchScope::Unprotected);
+        }
+        config.rules[0].id = "see".into();
+        let engine = PolicyCompiler::compile(&config, "graph").unwrap();
+        // Compare every cached group union with the unpartitioned Cedar set.
+        // Amy and Zoe overlap but do not belong to exactly the same groups.
+        use clap::ValueEnum;
+        for actor in ["amy", "zoe"] {
+            for &action in PolicyAction::value_variants() {
+                for branch in [None, Some(false), Some(true)] {
+                    for target in [None, Some(false), Some(true)] {
+                        let full = engine
+                            .evaluate_permits(&engine.policies, actor, action, branch, target)
+                            .unwrap();
+                        let audit = engine
+                            .audit_decision(actor, action, branch, target)
+                            .unwrap();
+                        assert_eq!(audit.allowed, full.allowed);
+                        assert_eq!(audit.grants, full.grants);
+                    }
+                }
+            }
+        }
         let all = engine.indirect_reads().unwrap();
         assert_eq!(
             all.iter()

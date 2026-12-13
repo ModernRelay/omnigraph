@@ -68,10 +68,6 @@ fn decisions(engine: &PolicyEngine) -> Result<String> {
         ids.join(",")
     };
     let findings = engine.indirect_reads()?;
-    ensure!(
-        engine.indirect_read()? == findings.first().map(|f| f.path),
-        "the first indirect read disagrees with the full report"
-    );
     let class = |p| if p { "protected" } else { "unprotected" };
     let mut witnesses = Vec::new();
     for finding in findings {

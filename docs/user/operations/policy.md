@@ -155,7 +155,10 @@ for an unpublished commit (see [Unattached graph branches](../../rfcs/2026-10-11
 
 Put `branch_scope` on the source and `target_branch_scope` on the destination
 in **one rule** to require both. Separate rules grant access independently
-across all the actor's groups.
+across all the actor's groups. Policy validation warns if you restrict one
+end and omit the other. Write `any` explicitly to leave that end open.
+Split transfers from `change` to restrict their destination. A rule with
+only `branch_scope: unprotected` can still grant merges **into** `main`.
 
 ```yaml
 version: 1
@@ -198,10 +201,14 @@ omnigraph policy explain \
 ```
 
 `cluster validate` and `cluster plan` report possible indirect reads in the
-candidate as `policy_indirect_read` warnings. `policy validate` checks the
-applied bundle and writes its warnings to standard error. Each warning
+candidate as `policy_indirect_read` warnings. They also flag an omitted
+transfer scope as `policy_implicit_transfer_scope` when the other end is
+restricted. `policy validate` checks the
+applied bundle and writes its warnings to standard error. Each indirect read warning
 names the actor, transfer, branch classes and every contributing rule and
-group. Warnings leave permissions and validation success unchanged.
+group. Cluster reports flag incomplete indirect read warnings above 16 MiB
+with `policy_analysis_failed`. Warnings leave permissions and validation
+success unchanged.
 
 An actor who cannot query or export protected `main` might be able to
 create an unprotected branch from it and query the inherited snapshot.

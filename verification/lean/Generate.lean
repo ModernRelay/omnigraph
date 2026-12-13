@@ -30,7 +30,9 @@ private def generateRule (k : Kind) (i : Nat) : IO NamedRule := do
   for (b, _) in actions do
     if a != b && a.resource == b.resource && rule.validFor k b then
       if (← IO.rand 0 3) == 0 then chosen := b :: chosen
-  return (s!"r{i}", { rule with actions := chosen })
+  -- Cedar escapes quotes when displaying IDs. The raw reason must survive.
+  let id := if i == 0 then "team's-rule" else s!"r{i}"
+  return (id, { rule with actions := chosen })
 
 private def encodeScope (field : String) (scope : Option Scope) : List (String × Json) :=
   match scope with

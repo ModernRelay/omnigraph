@@ -1644,8 +1644,19 @@ pub async fn plan_captured_deployment(
     annotate_plan_changes(&store, Some(&state), &mut changes, diagnostics.first())?;
     if !has_errors(&diagnostics) {
         review.finish(&mut diagnostics);
+        // Cedar compilation and evaluation are CPU work. Keep the serving
+        // executor available while the bounded, already captured input is checked.
+        let bundle = bundle.clone();
+        diagnostics.extend(
+            tokio::task::spawn_blocking(move || {
+                let mut findings = Vec::new();
+                policy_analysis::captured(&bundle, &mut findings);
+                findings
+            })
+            .await
+            .map_err(|e| refusal("policy_analysis_failed", e.to_string()))?,
+        );
     }
-    policy_analysis::captured(bundle, &mut diagnostics);
     let mut dependencies = BTreeSet::new();
     for (address, resource) in &bundle.resources {
         match resource_kind(address) {

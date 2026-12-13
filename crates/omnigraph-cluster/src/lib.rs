@@ -160,6 +160,7 @@ pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
     if !has_errors(&outcome.diagnostics)
         && let Some(desired) = &outcome.desired
     {
+        let mut remaining = deployment::MAX_BUNDLE_BYTES;
         for (address, bindings) in &desired.policy_bindings {
             let source = desired
                 .resource_digests
@@ -169,6 +170,7 @@ pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
                 address,
                 bindings,
                 source.map(AsRef::as_ref),
+                &mut remaining,
                 &mut outcome.diagnostics,
             );
         }

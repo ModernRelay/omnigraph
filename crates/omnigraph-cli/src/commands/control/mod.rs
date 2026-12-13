@@ -89,16 +89,21 @@ pub(crate) async fn run_policy(
                     id != omnigraph::catalogue::CATALOGUE_SCOPE && graph.is_none_or(|g| g == id)
                 });
                 if has_branches {
-                    match engine.indirect_reads() {
-                        Ok(findings) => {
-                            for finding in findings {
-                                writeln!(stderr, "warning: {finding}")?;
+                    for warning in engine.implicit_transfer_scopes() {
+                        writeln!(stderr, "warning: {warning}")?;
+                    }
+                    for batch in engine.indirect_reads_by_actor() {
+                        match batch {
+                            Ok(findings) => {
+                                for finding in findings {
+                                    writeln!(stderr, "warning: {finding}")?;
+                                }
                             }
+                            Err(error) => writeln!(
+                                stderr,
+                                "warning: could not check for indirect reads ({error})"
+                            )?,
                         }
-                        Err(error) => writeln!(
-                            stderr,
-                            "warning: could not check for indirect reads ({error})"
-                        )?,
                     }
                 }
             }

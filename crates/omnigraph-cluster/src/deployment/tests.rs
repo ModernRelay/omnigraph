@@ -562,9 +562,12 @@ version: 1
 protected_branches: [main]
 groups:
   authors: [alice]
+  owners: [principal:owner]
 rules:
+  - id: schema
+    allow: {actors: {group: owners}, actions: [read, schema_apply]}
   - id: transfer
-    allow: {actors: {group: authors}, actions: [branch_create, branch_merge]}
+    allow: {actors: {group: authors}, actions: [branch_create, branch_merge], target_branch_scope: unprotected}
   - id: view
     allow: {actors: {group: authors}, actions: [read], branch_scope: unprotected}
 "#,
@@ -580,17 +583,23 @@ rules:
         .unwrap();
         let output = validate_config_dir(dir.path());
         assert_eq!(output.ok, valid, "{output:?}");
-        assert!(
-            output
-                .diagnostics
-                .iter()
-                .all(|d| d.code != "policy_indirect_read")
-        );
+        assert!(output.diagnostics.iter().all(|d| !matches!(
+            d.code.as_str(),
+            "policy_indirect_read" | "policy_implicit_transfer_scope"
+        )));
     }
     fs::write(&config, original).unwrap();
     add_second_graph(dir.path());
     let validated = validate_config_dir(dir.path());
     assert!(validated.ok, "{validated:?}");
+    let scopes: Vec<_> = validated
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "policy_implicit_transfer_scope")
+        .cloned()
+        .collect();
+    assert_eq!(scopes.len(), 2);
+    assert!(scopes.iter().all(|d| d.message.contains("any source")));
     let warnings: Vec<_> = validated
         .diagnostics
         .into_iter()
@@ -612,6 +621,25 @@ rules:
         );
     }
 
+    let mut limited = Vec::new();
+    let mut remaining = warnings[0].path.len() + warnings[0].message.len();
+    crate::policy_analysis::analyze(
+        "policy.base",
+        &["graph.knowledge".into()],
+        Some(&fs::read_to_string(&policy).unwrap()),
+        &mut remaining,
+        &mut limited,
+    );
+    assert_eq!(remaining, 0);
+    assert_eq!(
+        limited
+            .iter()
+            .filter(|d| d.code == "policy_indirect_read")
+            .count(),
+        1
+    );
+    assert_eq!(limited.last().unwrap().code, "policy_analysis_failed");
+
     bootstrap(dir.path()).await;
     let root = dir.path().to_str().unwrap();
     unlock(root).await;
@@ -621,13 +649,61 @@ rules:
         .unwrap()
         .unwrap();
     let bundle = capture_deployment(dir.path()).unwrap();
-    fs::remove_file(policy).unwrap();
+    let source = fs::read_to_string(&policy).unwrap();
+    fs::remove_file(&policy).unwrap();
     let served = plan_captured_deployment(&bundle, &admission, &owner(), &BTreeMap::new())
         .await
         .unwrap();
     for plan in [direct, served] {
         assert!(plan.ok && plan.changes.is_empty(), "{plan:?}");
-        assert_eq!(plan.diagnostics, warnings);
+        assert_eq!(
+            plan.diagnostics,
+            [scopes.as_slice(), warnings.as_slice()].concat()
+        );
+    }
+
+    admission.release_after_settlement().await.unwrap();
+    fs::write(&policy, source).unwrap();
+    // A schema change with an outstanding branch fails preflight on both
+    // paths. Neither should report the candidate as a viable deployment.
+    let mut live = BTreeMap::new();
+    let uri = applied_graph_path(dir.path(), "knowledge");
+    let db = Omnigraph::open(uri.to_str().unwrap()).await.unwrap();
+    db.branch_create("feature").await.unwrap();
+    drop(db);
+    crate::tests::expand_identity_schema(dir.path());
+    let direct = plan_config_dir(dir.path()).await;
+    let admission = acquire_cluster_admission(root, ClusterAdmissionPurpose::Serve)
+        .await
+        .unwrap()
+        .unwrap();
+    for graph in ["knowledge", "second"] {
+        let uri = applied_graph_path(dir.path(), graph);
+        let db = Omnigraph::open_read_only(uri.to_str().unwrap())
+            .await
+            .unwrap();
+        live.insert(graph.to_owned(), Arc::new(db));
+    }
+    let bundle = capture_deployment(dir.path()).unwrap();
+    let served = plan_captured_deployment(&bundle, &admission, &owner(), &live)
+        .await
+        .unwrap();
+    for failed in [direct, served] {
+        assert!(!failed.ok, "{failed:?}");
+        assert!(
+            failed
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "schema_preflight_failed"),
+            "{failed:?}"
+        );
+        assert!(
+            failed
+                .diagnostics
+                .iter()
+                .all(|d| !d.code.starts_with("policy_")),
+            "{failed:?}"
+        );
     }
 }
 
