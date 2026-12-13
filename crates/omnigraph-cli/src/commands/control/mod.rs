@@ -89,9 +89,12 @@ pub(crate) async fn run_policy(
                     id != omnigraph::catalogue::CATALOGUE_SCOPE && graph.is_none_or(|g| g == id)
                 });
                 if has_branches {
-                    match engine.indirect_read() {
-                        Ok(Some(path)) => output::write_indirect_read(path, stderr)?,
-                        Ok(None) => {}
+                    match engine.indirect_reads() {
+                        Ok(findings) => {
+                            for finding in findings {
+                                writeln!(stderr, "warning: {finding}")?;
+                            }
+                        }
                         Err(error) => writeln!(
                             stderr,
                             "warning: could not check for indirect reads ({error})"

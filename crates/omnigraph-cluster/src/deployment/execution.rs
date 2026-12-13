@@ -1628,6 +1628,7 @@ pub async fn plan_captured_deployment(
         }
     }
     annotate_plan_changes(&store, Some(&state), &mut changes, diagnostics.first())?;
+    policy_analysis::captured(bundle, &mut diagnostics);
     let mut dependencies = BTreeSet::new();
     for (address, resource) in &bundle.resources {
         match resource_kind(address) {

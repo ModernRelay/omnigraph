@@ -13,6 +13,9 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+mod analysis;
+pub use analysis::{IndirectReadFinding, PolicyGrant};
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyAction {
@@ -373,7 +376,7 @@ pub struct PolicyEngine {
     schema: Schema,
     entities: Entities,
     policies: PolicySet,
-    policy_to_rule: HashMap<String, String>,
+    policy_to_rule: HashMap<String, PolicyGrant>,
 }
 
 impl PolicyConfig {
@@ -708,55 +711,6 @@ impl PolicyEngine {
         Ok(false)
     }
 
-    /// Find the first possible indirect read in actor ID order, preferring
-    /// branch creation to merge. See `checkCaller` in the Lean policy model.
-    /// Consider future branches too. This advisory check assumes the transfer
-    /// succeeds and makes no claim about which changes survive a merge.
-    pub fn indirect_read(&self) -> Result<Option<IndirectRead<'_>>> {
-        if self.protected_branches.is_empty() {
-            return Ok(None);
-        }
-        // main always exists, so a fork cannot create it.
-        let can_create_protected = self.protected_branches.iter().any(|name| name != "main");
-        for actor in &self.known_actors {
-            let allowed = |action, source, target| -> Result<bool> {
-                Ok(matches!(
-                    self.evaluate(actor, action, Some(source), target)?,
-                    Evaluation::Allow(_)
-                ))
-            };
-            let visible = |class| -> Result<bool> {
-                Ok(allowed(PolicyAction::Read, class, None)?
-                    || allowed(PolicyAction::Export, class, None)?)
-            };
-            // Only the direction from the hidden class to the visible one
-            // can expose data this actor cannot already see.
-            let source_protected = match (visible(true)?, visible(false)?) {
-                (false, true) => true,
-                (true, false) => false,
-                _ => continue,
-            };
-            // A load that forks needs branch_create on the very same pair
-            // plus change, so creation already covers every such witness.
-            for action in [PolicyAction::BranchCreate, PolicyAction::BranchMerge] {
-                if action == PolicyAction::BranchCreate
-                    && !source_protected
-                    && !can_create_protected
-                {
-                    continue;
-                }
-                if allowed(action, source_protected, Some(!source_protected))? {
-                    return Ok(Some(IndirectRead {
-                        actor,
-                        action,
-                        source_protected,
-                    }));
-                }
-            }
-        }
-        Ok(None)
-    }
-
     /// Evaluate `action` for `actor_id` against the only facts a decision may
     /// test about the branches a request names: whether `branch` and
     /// `target_branch` are named, and whether each is protected.
@@ -766,6 +720,25 @@ impl PolicyEngine {
         action: PolicyAction,
         branch_protected: Option<bool>,
         target_branch_protected: Option<bool>,
+    ) -> Result<Evaluation> {
+        self.evaluate_with_grants(
+            actor_id,
+            action,
+            branch_protected,
+            target_branch_protected,
+            |_| {},
+        )
+    }
+
+    // The ordinary decision selects just the first rule. An audit needs
+    // every determining permit from that very same Cedar evaluation.
+    fn evaluate_with_grants<'a>(
+        &'a self,
+        actor_id: &str,
+        action: PolicyAction,
+        branch_protected: Option<bool>,
+        target_branch_protected: Option<bool>,
+        mut on_grant: impl FnMut(&'a PolicyGrant),
     ) -> Result<Evaluation> {
         if !self.known_actors.contains(actor_id) {
             return Ok(Evaluation::UnknownActor);
@@ -807,9 +780,14 @@ impl PolicyEngine {
             .reason()
             .filter_map(|policy_id| {
                 let key: &str = policy_id.as_ref();
-                self.policy_to_rule.get(key).cloned()
+                self.policy_to_rule.get(key)
             })
-            .min();
+            .map(|grant| {
+                on_grant(grant);
+                grant.rule.as_str()
+            })
+            .min()
+            .map(str::to_owned);
         Ok(match response.decision() {
             Decision::Allow => Evaluation::Allow(matched_rule_id),
             Decision::Deny => Evaluation::Deny(matched_rule_id),
@@ -977,7 +955,7 @@ fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> R
 fn compile_policies(
     config: &PolicyConfig,
     graph_id: &str,
-) -> Result<(PolicySet, HashMap<String, String>)> {
+) -> Result<(PolicySet, HashMap<String, PolicyGrant>)> {
     let mut policies = Vec::new();
     let mut policy_to_rule = HashMap::new();
 
@@ -986,7 +964,14 @@ fn compile_policies(
             let policy_id = PolicyId::new(format!("{}:{}", rule.id, action.as_str()));
             let source = compile_policy_source(rule, action, graph_id);
             let policy = Policy::parse(Some(policy_id.clone()), source.as_str())?;
-            policy_to_rule.insert(policy_id.to_string(), rule.id.clone());
+            policy_to_rule.insert(
+                policy_id.to_string(),
+                PolicyGrant {
+                    rule: rule.id.clone(),
+                    group: rule.allow.actors.group.clone(),
+                    action: *action,
+                },
+            );
             policies.push(policy);
         }
     }
@@ -1894,6 +1879,72 @@ rules:
             let engine = PolicyEngine::load_graph_from_source(&restricted, "knowledge").unwrap();
             assert_eq!(engine.indirect_read().unwrap(), None, "{restricted}");
         }
+    }
+
+    #[test]
+    fn indirect_reads_include_all_contributing_groups_and_rules() {
+        let engine = PolicyEngine::load_graph_from_source(
+            r#"version: 1
+protected_branches: [main]
+groups:
+  creators: [zoe, amy]
+  writers: [amy]
+  readers: [amy, zoe]
+rules:
+  - id: see
+    allow: {actors: {group: readers}, actions: [read, export], branch_scope: unprotected}
+  - id: create
+    allow: {actors: {group: creators}, actions: [branch_create]}
+  - id: publish
+    allow: {actors: {group: writers}, actions: [branch_merge, branch_create]}
+  - id: local
+    allow: {actors: {group: writers}, actions: [branch_merge], branch_scope: unprotected}
+"#,
+            "graph",
+        )
+        .unwrap();
+        let all = engine.indirect_reads().unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|f| (f.path.actor, f.path.action))
+                .collect::<Vec<_>>(),
+            [
+                ("amy", PolicyAction::BranchCreate),
+                ("amy", PolicyAction::BranchMerge),
+                ("zoe", PolicyAction::BranchCreate)
+            ]
+        );
+        assert_eq!(engine.indirect_read().unwrap(), Some(all[0].path));
+        let reasons = |i: usize| {
+            all[i]
+                .grants
+                .iter()
+                .map(|g| (g.rule.as_str(), g.group.as_str(), g.action))
+                .collect::<Vec<_>>()
+        };
+        let see = [
+            ("see", "readers", PolicyAction::Export),
+            ("see", "readers", PolicyAction::Read),
+        ];
+        let create = ("create", "creators", PolicyAction::BranchCreate);
+        assert_eq!(
+            reasons(0),
+            [
+                create,
+                ("publish", "writers", PolicyAction::BranchCreate),
+                see[0],
+                see[1]
+            ]
+        );
+        assert_eq!(
+            reasons(1),
+            [
+                ("publish", "writers", PolicyAction::BranchMerge),
+                see[0],
+                see[1]
+            ]
+        );
+        assert_eq!(reasons(2), [create, see[0], see[1]]);
     }
 
     // ─── MR-668 — server-scoped action (graph_list) ─

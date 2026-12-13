@@ -552,6 +552,86 @@ async fn held_server_owner_applies_twice_and_retains_exact_achieved_receipts() {
 }
 
 #[tokio::test]
+async fn candidate_indirect_reads_warn_once_per_path_even_on_unchanged_plans() {
+    let dir = crate::tests::identity_fixture();
+    let policy = dir.path().join("base.policy.yaml");
+    fs::write(
+        &policy,
+        r#"
+version: 1
+protected_branches: [main]
+groups:
+  authors: [alice]
+rules:
+  - id: transfer
+    allow: {actors: {group: authors}, actions: [branch_create, branch_merge]}
+  - id: view
+    allow: {actors: {group: authors}, actions: [read], branch_scope: unprotected}
+"#,
+    )
+    .unwrap();
+    let config = dir.path().join(CLUSTER_CONFIG_FILE);
+    let original = fs::read_to_string(&config).unwrap();
+    for (targets, valid) in [("og_catalog", true), ("cluster, knowledge", false)] {
+        fs::write(
+            &config,
+            original.replace("[knowledge]", &format!("[{targets}]")),
+        )
+        .unwrap();
+        let output = validate_config_dir(dir.path());
+        assert_eq!(output.ok, valid, "{output:?}");
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "policy_indirect_read")
+        );
+    }
+    fs::write(&config, original).unwrap();
+    add_second_graph(dir.path());
+    let validated = validate_config_dir(dir.path());
+    assert!(validated.ok, "{validated:?}");
+    let warnings: Vec<_> = validated
+        .diagnostics
+        .into_iter()
+        .filter(|d| d.code == "policy_indirect_read")
+        .collect();
+    assert_eq!(warnings.len(), 2);
+    for (warning, action) in warnings.iter().zip(["branch_create", "branch_merge"]) {
+        assert_eq!(warning.severity, DiagnosticSeverity::Warning);
+        assert_eq!(warning.path, "policies.base.file");
+        assert!(
+            warning
+                .message
+                .contains(&format!(r#"by "alice" via {action}"#))
+        );
+        assert!(
+            warning
+                .message
+                .contains(r#"Rule "view" grants read to group "authors""#)
+        );
+    }
+
+    bootstrap(dir.path()).await;
+    let root = dir.path().to_str().unwrap();
+    unlock(root).await;
+    let direct = plan_config_dir(dir.path()).await;
+    let admission = acquire_cluster_admission(root, ClusterAdmissionPurpose::Serve)
+        .await
+        .unwrap()
+        .unwrap();
+    let bundle = capture_deployment(dir.path()).unwrap();
+    fs::remove_file(policy).unwrap();
+    let served = plan_captured_deployment(&bundle, &admission, &owner(), &BTreeMap::new())
+        .await
+        .unwrap();
+    for plan in [direct, served] {
+        assert!(plan.ok && plan.changes.is_empty(), "{plan:?}");
+        assert_eq!(plan.diagnostics, warnings);
+    }
+}
+
+#[tokio::test]
 async fn captured_input_is_revalidated_and_preflight_keeps_original_writer() {
     let dir = crate::tests::identity_fixture();
     let root = dir.path().to_str().unwrap();

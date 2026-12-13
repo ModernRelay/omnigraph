@@ -2823,6 +2823,20 @@ fn policy_validate_accepts_cluster_bundle() {
         "{warning}"
     );
 
+    assert!(warning.contains(r#"Rule "admins-promote" grants branch_merge to group "admins"."#));
+    assert!(warning.contains(r#"Rule "team-read" grants read to group "team"."#));
+    assert!(!warning.contains("team-write"));
+
+    let both = policy.replace("admins: [act-andrew]", "admins: [act-andrew, act-bruno]");
+    let output = validate(&both);
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        warning.matches("possible indirect read").count(),
+        2,
+        "{warning}"
+    );
+    assert!(warning.contains(r#"possible indirect read by "act-bruno" via branch_merge"#));
+
     // The same bundle applied only to the catalogue has no possible transfers.
     let catalogue = tempdir().unwrap();
     fs::write(catalogue.path().join("policy.yaml"), policy).unwrap();

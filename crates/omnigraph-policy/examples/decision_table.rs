@@ -65,19 +65,35 @@ fn decisions(engine: &PolicyEngine) -> Result<String> {
     } else {
         ids.join(",")
     };
-    let witness = if let Some(w) = engine.indirect_read()? {
-        let class = |p| if p { "protected" } else { "unprotected" };
-        format!(
-            "{},{},{},{}",
+    let findings = engine.indirect_reads()?;
+    ensure!(
+        engine.indirect_read()? == findings.first().map(|f| f.path),
+        "the first indirect read disagrees with the full report"
+    );
+    let class = |p| if p { "protected" } else { "unprotected" };
+    let mut witnesses = Vec::new();
+    for finding in findings {
+        let w = finding.path;
+        let reasons = finding
+            .grants
+            .iter()
+            .map(|g| format!("{}/{}", g.rule, g.action))
+            .collect::<Vec<_>>()
+            .join(",");
+        witnesses.push(format!(
+            "{},{},{},{},{reasons}",
             w.actor,
             w.action,
             class(w.source_protected),
             class(w.target_protected())
-        )
-    } else {
+        ));
+    }
+    let report = if witnesses.is_empty() {
         "-".to_string()
+    } else {
+        witnesses.join("|")
     };
-    Ok(format!("{bits} {reasons} {witness}"))
+    Ok(format!("{bits} {reasons} {report}"))
 }
 
 fn result(engine: Result<PolicyEngine>) -> Result<String> {
@@ -211,5 +227,21 @@ fn main() -> Result<()> {
         ));
     }
     println!("graph transfer diagonal {}", decisions(&graph(&diagonal)?)?);
+    let grants = r#"version: 1
+groups: {team: [member], others: [other], both: [other, member]}
+protected_branches: [main, release]
+rules:
+  - id: z
+    allow: {actors: {group: both}, actions: [branch_create, branch_merge]}
+  - id: a
+    allow: {actors: {group: team}, actions: [branch_create]}
+  - id: seen
+    allow: {actors: {group: team}, actions: [read, export], branch_scope: protected}
+  - id: read
+    allow: {actors: {group: team}, actions: [read], branch_scope: protected}
+  - id: outside
+    allow: {actors: {group: others}, actions: [export], branch_scope: unprotected}
+"#;
+    println!("graph transfer reasons {}", decisions(&graph(grants)?)?);
     Ok(())
 }

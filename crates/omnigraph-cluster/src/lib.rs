@@ -34,6 +34,7 @@ mod graph_id;
 mod graph_read;
 mod lease;
 mod operations;
+mod policy_analysis;
 mod policy_binding;
 mod serve;
 mod state_lock;
@@ -152,7 +153,26 @@ fn store_for_parsed_config(
 }
 
 pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
-    let mut outcome = config::capture_desired_source(config_dir.as_ref()).outcome;
+    let config::CapturedDesired {
+        mut outcome,
+        sources,
+    } = config::capture_desired_source(config_dir.as_ref());
+    if !has_errors(&outcome.diagnostics)
+        && let Some(desired) = &outcome.desired
+    {
+        for (address, bindings) in &desired.policy_bindings {
+            let source = desired
+                .resource_digests
+                .get(address)
+                .and_then(|digest| sources.get(digest));
+            policy_analysis::analyze(
+                address,
+                bindings,
+                source.map(AsRef::as_ref),
+                &mut outcome.diagnostics,
+            );
+        }
+    }
     // This release intentionally tightens the historical permissive URI
     // behavior. Keep the notice on the validate surface (rather than every
     // plan/apply invocation): a valid graph with no bases must make its
@@ -441,7 +461,9 @@ async fn plan_config_dir_impl(
             None => DeploymentCaller::storage_owner(actor),
         };
         let preflight = match bundle {
-            Ok(bundle) => preflight_deployment_at(&bundle, &caller, snapshot, &backend).await,
+            Ok(bundle) => preflight_deployment_at(&bundle, &caller, snapshot, &backend)
+                .await
+                .inspect(|_| policy_analysis::captured(&bundle, &mut diagnostics)),
             Err(error) => Err(error),
         };
         match preflight {

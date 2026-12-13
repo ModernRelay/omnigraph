@@ -69,34 +69,47 @@ theorem checkCaller_iff (p : Policy) (visible : Access) (domain : List Edge) :
     cases can : transfer p actor e <;> cases see : visible actor e.target <;> simp
     exact safe actor e he can see
 
+/-- The full report contains exactly the caller implication failures. -/
+theorem violation_iff {p visible domain who e} :
+    (who, e) ∈ violations p visible domain ↔
+      e ∈ domain ∧ transfer p who e ∧ visible who e.target ∧ visible who e.source = false := by
+  simp only [violations, List.mem_filter, List.mem_flatMap, List.mem_mergeSort, List.mem_map,
+    Prod.mk.injEq, Bool.and_eq_true, Bool.not_eq_true']
+  constructor
+  · rintro ⟨⟨_, _, _, he, rfl, rfl⟩, ⟨⟨ok, seen⟩, denied⟩⟩
+    exact ⟨he, ok, seen, denied⟩
+  · rintro ⟨he, ok, seen, denied⟩
+    exact ⟨⟨who, transfer_participant ok, e, he, rfl, rfl⟩, ⟨ok, seen⟩, denied⟩
+
+/-- A rule contributes to an advisory for its precise action. A rule
+granting both read and export contributes to both. -/
+theorem supportingGrants_iff {rules : List NamedRule} {who : Actor} {e : Edge}
+    {a : Action} {id : String} :
+    (a, id) ∈ supportingGrants rules who e ↔
+      (a = e.op.transferAction ∧ ∃ r, (id, r) ∈ rules ∧
+        r.grants who a (some e.source) (some e.target)) ∨
+      ((a = .read ∨ a = .exportData) ∧ ∃ r, (id, r) ∈ rules ∧
+        r.grants who a (some e.target) none) := by
+  simp only [supportingGrants, List.mem_append, List.mem_map, Prod.mk.injEq, grantingIds_iff]
+  grind
+
 theorem witness_sound {p visible domain who e}
     (found : findViolation p visible domain = some (who, e)) :
     e ∈ domain ∧ transfer p who e ∧ visible who e.target ∧ visible who e.source = false := by
-  unfold findViolation at found
-  have mem := List.mem_of_find?_eq_some found
-  have violation := List.find?_some found
-  simp only [List.mem_flatMap, List.mem_map, Prod.mk.injEq] at mem
-  obtain ⟨_, _, _, he, _, rfl⟩ := mem
-  simp only [Bool.and_eq_true, Bool.not_eq_true'] at violation
-  exact ⟨he, violation.1.1, violation.1.2, violation.2⟩
+  obtain ⟨_, h⟩ := List.head?_eq_some_iff.mp found
+  exact violation_iff.mp (by rw [h]; simp)
 
 theorem no_witness_iff (p : Policy) (visible : Access) (domain : List Edge) :
     findViolation p visible domain = none ↔ checkCaller p visible domain := by
-  rw [checkCaller_iff]
+  rw [checkCaller_iff, findViolation, List.head?_eq_none_iff, List.eq_nil_iff_forall_not_mem]
   constructor
-  · intro noneFound who e he admitted seen
-    unfold findViolation at noneFound
-    have h := List.find?_eq_none.mp noneFound (who, e)
-      (List.mem_flatMap.mpr ⟨who, List.mem_mergeSort.mpr (transfer_participant admitted),
-        List.mem_map.mpr ⟨e, he, rfl⟩⟩)
-    simpa [admitted, seen] using h
-  · intro safe
-    cases found : findViolation p visible domain with
-    | none => rfl
-    | some pair =>
-      obtain ⟨who, e⟩ := pair
-      obtain ⟨he, ok, seen, denied⟩ := witness_sound found
-      exact absurd (safe who e he ok seen) (by simp [denied])
+  · intro empty who e he admitted seen
+    cases h : visible who e.source
+    · exact False.elim (empty (who, e) (violation_iff.mpr ⟨he, admitted, seen, h⟩))
+    · rfl
+  · rintro safe ⟨who, e⟩ present
+    obtain ⟨he, ok, seen, denied⟩ := violation_iff.mp present
+    exact absurd (safe who e he ok seen) (by simp [denied])
 
 /-- Potential transfers between branch classes. A merge may target an existing
 protected main. Creation and a load that forks require a fresh name. -/

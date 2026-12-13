@@ -97,12 +97,17 @@ def Rule.grants (r : Rule) (who : Actor) (a : Action) (s t : Slot) : Prop :=
 
 abbrev NamedRule := String × Rule
 
-/-- Select the lexicographically first original ID satisfying the declarative grant. -/
+/-- Original IDs of all granting rules, before selecting one diagnostic. -/
+def grantingIds (rules : List NamedRule) (who : Actor) (a : Action) (s t : Slot) :
+    List String :=
+  rules.filterMap fun (id, r) =>
+    letI : Decidable (r.grants who a s t) := by unfold Rule.grants; infer_instance
+    if r.grants who a s t then some id else none
+
+/-- The single-request diagnostic names the lexicographically first grant. -/
 def matched (rules : List NamedRule) (who : Actor) (a : Action) (s t : Slot) :
     Option String :=
-  (rules.filterMap fun (id, r) =>
-    letI : Decidable (r.grants who a s t) := by unfold Rule.grants; infer_instance
-    if r.grants who a s t then some id else none).min?
+  (grantingIds rules who a s t).min?
 
 structure Permit where
   members : List Actor
@@ -184,13 +189,26 @@ def checkCaller (p : Policy) (visible : Access) (domain : List Edge) : Bool :=
   (participants p).all fun actor => domain.all fun e =>
     !(transfer p actor e && visible actor e.target) || visible actor e.source
 
-/-- Search participants in lexical order and edges in the supplied order.
-Keep the witness typed until it reaches the comparison table. -/
-def findViolation (p : Policy) (visible : Access) (domain : List Edge) : Option (Actor × Edge) :=
+/-- All witnesses in actor ID order, then the supplied edge order. -/
+def violations (p : Policy) (visible : Access) (domain : List Edge) : List (Actor × Edge) :=
   let cases := ((participants p).mergeSort).flatMap fun who =>
     domain.map fun e => (who, e)
-  cases.find? fun (who, e) =>
+  cases.filter fun (who, e) =>
     transfer p who e && visible who e.target && !visible who e.source
+
+def findViolation (p : Policy) (visible : Access) (domain : List Edge) : Option (Actor × Edge) :=
+  (violations p visible domain).head?
+
+def Operation.transferAction : Operation → Action
+  | .create | .forkLoad => .branchCreate
+  | .merge => .branchMerge
+
+/-- For a creation or merge witness, collect the transfer grants on the
+pair and both kinds of observation grant on its destination. -/
+def supportingGrants (rules : List NamedRule) (who : Actor) (e : Edge) : List (Action × String) :=
+  let grants := fun a s t => (grantingIds rules who a s t).map (a, ·)
+  grants e.op.transferAction (some e.source) (some e.target) ++
+    grants .read (some e.target) none ++ grants .exportData (some e.target) none
 
 /-- Same-class edges preserve access automatically. Assume future branch
 names are possible. A fresh protected destination cannot be main. -/
