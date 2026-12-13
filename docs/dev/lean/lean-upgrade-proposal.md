@@ -7,8 +7,9 @@ at its original head. The [audit](README.md) now compares that sequence
 with the in-process server alongside the individual policy decisions.
 
 `Contract: keeps E6, branch:1, branch:4`. The [contract](../contract.md#decisions)
-leaves D9 open. The implementation adds an advisory to `policy validate`.
-It changes no permission, policy format or deployment behavior.
+leaves D9 open. The advisory runs on applied policies in `policy validate`
+and on candidates in `cluster validate` and `cluster plan`. Finding a
+possible indirect read does not change permissions or block deployment.
 
 ## Implementation status
 
@@ -25,12 +26,13 @@ and proof boundaries.
 | §3 Sensitivity | [89 single changes](../../../verification/lean/Mutations.lean) compiled and detected by a differing row |
 | §4 Exact reasons | [Fixed](../../../verification/lean/DecisionTable.lean) and generated cases checked by [the Rust example](../../../crates/omnigraph-policy/examples/decision_table.rs), with `matched_minimum` and `no_match_iff_denied` proved in Lean |
 | §5 Cedar | [Duplicate-permit proof](../../../verification/lean/Policy.lean) and [statement of assumptions](README.md#relationship-to-cedar) |
-| §6 Indirect reads | [Soundness and completeness](../../../verification/lean/Branches.lean) for the caller under `seesRows`, plus comparison of the first witness |
+| §6 Indirect reads | [Soundness and completeness](../../../verification/lean/Branches.lean) for the caller under `seesRows`, plus comparison of all witnesses and their granting actions and rule IDs |
 | §7 CI | [Test Workspace](../../../.github/workflows/ci.yml) runs the check on full CI builds |
 | §8 Changes over time | [Temporal proofs](../../../verification/lean/Temporal.lean) and 25 observations across twelve [live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) |
 
 The original review on 2026-12-13 at `a544031e` compared 390 fixed inputs.
-The expanded matrix adds reversed rule IDs and two export-only cases. Its
+The expanded matrix adds reversed rule IDs, export-only cases and
+multiple witnesses with overlapping grants. Its
 single-action grid covers all 16 source and target scope pairs with fixed group membership.
 The generated cases extend coverage without exhausting all possible rules
 or proving the Rust implementation correct.
@@ -138,7 +140,8 @@ equivalences such as `compile_correct` and `checkCaller_iff`.
 ### 6. Explain possible indirect reads
 
 [The CLI's `policy validate`](../../../crates/omnigraph-cli/src/commands/control/mod.rs)
-inspects applied policies. The warning describes a possible transfer without
+inspects applied policies. Candidate checks use the same analysis.
+Each warning describes a possible transfer without
 changing permissions or blocking deployment. It checks a single caller across
 all groups, counts both query and export, and considers future branches.
 These choices answer three questions for the diagnostic.
@@ -153,10 +156,12 @@ These choices answer three questions for the diagnostic.
   of branch classes. If only `main` is protected, a new protected branch is
   impossible. State any conservative assumptions about future branches.
 
-**Done when** the diagnostic reports the actor, operation, source and
-destination classes for a violation. For the caller rule, prove that every
-witness violates the chosen implication and that no witness is returned
-exactly when `checkCaller` passes. Compare Rust with Lean on generated cases.
+**Done when** the diagnostic reports every violating actor, operation,
+source and destination class, together with all contributing rules and
+groups. Prove that every witness violates the chosen implication, every
+violation has a witness in the report and the report is empty exactly
+when `checkCaller` passes. Compare the paths, actions and rule IDs with
+Rust on generated cases. Check group names in Rust after rule lookup.
 
 A blocking rule requires a decision on D9, a compatibility plan and
 [candidate validation](../../../crates/omnigraph-cluster/src/config.rs).

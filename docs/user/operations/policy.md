@@ -155,7 +155,7 @@ for an unpublished commit (see [Unattached graph branches](../../rfcs/2026-10-11
 
 Put `branch_scope` on the source and `target_branch_scope` on the destination
 in **one rule** to require both. Separate rules grant access independently
-across all the actor's groups. `policy validate` warns if you restrict one
+across all the actor's groups. Policy validation warns if you restrict one
 end and omit the other. Write `any` explicitly to leave that end open.
 Split transfers from `change` to restrict their destination. A rule with
 only `branch_scope: unprotected` can still grant merges **into** `main`.
@@ -200,21 +200,25 @@ omnigraph policy explain \
   --actor act-alice --action branch-create --branch main --target-branch review
 ```
 
-`policy validate` warns on standard error about the first possible indirect
-read it finds. For example, an actor who cannot query or export protected
-`main` might be able to create an unprotected branch from it and query the
-inherited snapshot. Check all the actor's groups together. Review whether
-the actor needs both the transfer permission and access to the destination.
+`cluster validate` and `cluster plan` report possible indirect reads in the
+candidate as `policy_indirect_read` warnings. They also flag an omitted
+transfer scope as `policy_implicit_transfer_scope` when the other end is
+restricted. `policy validate` checks the
+applied bundle and writes its warnings to standard error. Each indirect read warning
+names the actor, transfer, branch classes and every contributing rule and
+group. Cluster reports flag incomplete indirect read warnings above 16 MiB
+with `policy_analysis_failed`. Warnings leave permissions and validation
+success unchanged.
 
-The warning names one actor and the operation that could let them see rows
-through `read` or `export` on the destination. A load that creates a branch
-also needs `branch_create`. The check considers protected and unprotected
-branches, including future ones. It excludes creating `main`, which always
-exists. It does not inspect graph data, predict which changes survive a
-merge or check sharing between different actors. A warning leaves validation
-success and permissions unchanged.
+An actor who cannot query or export protected `main` might be able to
+create an unprotected branch from it and query the inherited snapshot.
+Check all of the actor's groups together. The check includes export,
+merge and possible future branches. It excludes creating `main`, which
+already exists. A load that forks requires the same creation grant.
+The check does not predict which rows survive a merge or consider sharing
+between different actors.
 
-The check considers one applied policy at a time. Someone who can create
+The check considers one policy at a time. Someone who can create
 a branch today might gain permission to read it tomorrow. Neither policy
 alone needs to trigger a warning. Removing `branch_create` leaves existing
 forks in place. When changing access, review which existing branches the

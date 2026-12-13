@@ -83,15 +83,22 @@ transfer changes. It makes no claim that all source rows survive the merge.
 
 ### What the warning means
 
-For an applied graph policy, `PolicyEngine::indirect_read` checks the caller's
-combined grants with `seesRows`. It returns the first witness in actor ID
-order, preferring creation to merge. It considers possible future branch
-names too. A protected source or merge target needs at least one protected
-name. A new protected target needs a protected name other than `main`.
-The branchless catalogue is outside the check.
+`policy validate` checks applied graph policies. `cluster validate` and
+`cluster plan` check proposed policies before deployment. The
+[policy engine](../../../crates/omnigraph-policy/src/analysis.rs)
+reports every possible indirect read in actor ID order, with creation
+before merge. Each finding names the granting rules and groups for the
+transfer and for reading or exporting the destination. The check considers
+possible future branch names. A protected source or merge target needs at
+least one protected name. A new protected target needs a protected name
+other than `main`. The branchless catalogue is outside the check.
 
-`witness_sound` proves that every returned pair of actor and transfer violates
-the implication. `no_witness_iff` connects the absence of a witness to
+`violation_iff` proves that the report contains exactly the failures of
+the caller implication on the supplied domain. `supportingGrants_iff` and
+`grantingIds_iff` characterize all contributing actions and original rule
+IDs. Group membership is resolved before the model runs. Rust tests own
+the attribution to group names. The single-result `indirect_read` returns
+the first finding's path. `no_witness_iff` connects an empty report to
 `checkCaller`. `advisory_exact` proves that considering only cross-class
 creation and merge covers all feasible class pairs in this model. Within a
 class the caller has the same visibility at both ends. A load that creates
@@ -260,7 +267,8 @@ directory. It fails at the first unsuccessful stage.
    `protected` and `unprotected` scopes for each action. Named cases add
    overlaps, duplicate actions, mixed resources, reversed rule IDs, different
    protected lists and a pair of rules that each allow only one class to
-   transfer within itself.
+   transfer within itself. Another case checks both transfer directions,
+   overlapping grants and a rule granting both read and export.
 3. [Generate policies](../../../verification/lean/Generate.lean) in Lean and
    load the same inputs through Rust. The default seed is `20261213` with
    500 distinct accepted policies and additional invalid cases. A failure
@@ -282,8 +290,11 @@ directory. It fails at the first unsuccessful stage.
 For every accepted policy, [the decision format](../../../verification/lean/Decisions.lean)
 records each of three actors' `may_act_on_graph` bit followed by every action
 with all nine combinations of absent, `main` and `scratch` in the two slots.
-The granting IDs follow in request order, then the first indirect-read
-witness if one exists. A denial carries no ID.
+The minimum granting IDs follow in request order. A denial carries no ID.
+The final field contains all indirect-read findings, including each finding's
+grants sorted by rule ID and action name. The comparison checks the order
+and contents of the complete report and verifies that the original
+single-witness API agrees with its first entry.
 
 Review any change to a theorem's premises, the comparison inputs or a
 counterexample together with the [contract](../contract.md#citing) and

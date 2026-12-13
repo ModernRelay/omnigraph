@@ -11,6 +11,21 @@ theorem allows_iff (p : Policy) (who : Actor) (a : Action) (s t : Slot) :
       g.source.admits s ∧ g.target.admits t := by
   simp [allows, List.any_eq_true, and_assoc]
 
+/-- A permit-only policy is the union of its group and action partitions.
+Any member can represent a group when evaluating just its permits. -/
+theorem audit_partition (parts : List Policy) (who : Actor) (a : Action) (s t : Slot) :
+    allows parts.flatten who a s t = parts.any (fun p => allows p who a s t) := by
+  apply Bool.eq_iff_iff.mpr
+  simp only [allows_iff, List.any_eq_true, List.mem_flatten]
+  grind
+
+theorem audit_representative (p : Policy) (who member : Actor) (a : Action) (s t : Slot)
+    (same : ∀ g ∈ p, who ∈ g.members ↔ member ∈ g.members) :
+    allows p who a s t = allows p member a s t := by
+  apply Bool.eq_iff_iff.mpr
+  rw [allows_iff, allows_iff]
+  grind
+
 private theorem valid_grant {r : Rule} {k : Kind} {a : Action}
     (hr : r.valid k) (ha : a ∈ r.actions) : r.validFor k a := by
   unfold Rule.valid at hr
@@ -49,6 +64,19 @@ theorem deny_iff (rules : List Rule) (who : Actor) (a : Action) (s t : Slot) :
   rw [Bool.eq_false_iff, ne_eq, compile_correct rules]
   simp
 
+/-- Each reported rule really grants the request and none are missing. -/
+theorem grantingIds_iff {rules : List NamedRule} {who a s t id} :
+    id ∈ grantingIds rules who a s t ↔ ∃ r, (id, r) ∈ rules ∧ r.grants who a s t := by
+  rw [grantingIds, List.mem_filterMap]
+  constructor
+  · rintro ⟨⟨name, r⟩, hr, h⟩
+    by_cases grant : r.grants who a s t
+    · have eq : name = id := by simpa [grant] using h
+      exact ⟨r, eq ▸ hr, grant⟩
+    · simp [grant] at h
+  · rintro ⟨r, hr, grant⟩
+    exact ⟨(id, r), hr, by simp [grant]⟩
+
 /-- Every returned reason names a granting rule, and no smaller ID grants
 the request. IDs are compared before any single-action expansion. -/
 theorem matched_minimum {rules : List NamedRule} {who a s t id}
@@ -56,20 +84,14 @@ theorem matched_minimum {rules : List NamedRule} {who a s t id}
     (∃ r, (id, r) ∈ rules ∧ r.grants who a s t) ∧
     ∀ name r, (name, r) ∈ rules → r.grants who a s t → id ≤ name := by
   obtain ⟨mem, least⟩ := List.min?_eq_some_iff.mp found
-  constructor
-  · obtain ⟨⟨name, r⟩, hr, h⟩ := List.mem_filterMap.mp mem
-    by_cases grant : r.grants who a s t
-    · have eq : name = id := by simpa [grant] using h
-      exact ⟨r, eq ▸ hr, grant⟩
-    · simp [grant] at h
-  · intro name r hr grant
-    exact least name (List.mem_filterMap.mpr ⟨(name, r), hr, by simp [grant]⟩)
+  exact ⟨grantingIds_iff.mp mem, fun name r hr grant =>
+    least name (grantingIds_iff.mpr ⟨r, hr, grant⟩)⟩
 
 /-- The compiled Boolean and the independently computed diagnostic agree. -/
 theorem no_match_iff_denied (rules : List NamedRule) (who a s t) :
     matched rules who a s t = none ↔
       allows (compile (rules.map Prod.snd)) who a s t = false := by
-  rw [deny_iff, matched, List.min?_eq_none_iff, List.filterMap_eq_nil_iff]
+  rw [deny_iff, matched, grantingIds, List.min?_eq_none_iff, List.filterMap_eq_nil_iff]
   simp [List.mem_map]
   exact ⟨fun h r id => h id r, fun h id r => h r id⟩
 

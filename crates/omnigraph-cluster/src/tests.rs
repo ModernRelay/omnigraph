@@ -120,7 +120,7 @@ async fn identity_manifest_version(dir: &Path) -> u64 {
         .graph_manifest_version()
 }
 
-fn expand_identity_schema(dir: &Path) {
+pub(crate) fn expand_identity_schema(dir: &Path) {
     fs::write(
         dir.join("people.pg"),
         SCHEMA.replace("age: I32?", "age: I32?\n  email: String?"),

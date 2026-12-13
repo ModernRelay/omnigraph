@@ -46,3 +46,11 @@ def main : IO Unit := do
   let diagonal := [("export", exporter), ("inside", within .protected),
                    ("outside", within .unprotected)]
   IO.println s!"graph transfer diagonal {decisions .graph diagonal ["main", "release"]}"
+  -- Both directions, overlapping transfer and visibility grants, and a
+  -- single rule granting two different ways to observe the same target.
+  let both := { rule [.branchCreate, .branchMerge] with members := ["other", "member"] }
+  let seen := { restricted with actions := [.read, .exportData] }
+  let outside := { exporter with members := ["other"], source := some (.only .unprotected) }
+  let allGrants := [("z", both), ("a", rule [.branchCreate]), ("seen", seen),
+                    ("read", restricted), ("outside", outside)]
+  IO.println s!"graph transfer reasons {decisions .graph allGrants ["main", "release"]}"
