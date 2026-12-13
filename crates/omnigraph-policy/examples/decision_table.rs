@@ -163,7 +163,7 @@ fn transitions() -> Result<()> {
         PolicyEngine::load_graph_from_source(
             &format!(
                 "version: 1
-groups: {{readers: [member, viewer], team: [member], others: [other]}}
+groups: {{readers: [member, viewer], team: [member], others: [other], ops: [operator]}}
 protected_branches: [main, {names}]
 rules:
   - id: read
@@ -180,12 +180,16 @@ rules:
         "  - id: also
     allow: {actors: {group: team}, actions: [read], branch_scope: unprotected}
   - id: fork
-    allow: {actors: {group: team}, actions: [branch_create], target_branch_scope: unprotected}",
+    allow: {actors: {group: team}, actions: [branch_create], target_branch_scope: unprotected}
+  - id: inspect
+    allow: {actors: {group: ops}, actions: [read, export]}",
     )?;
     let after = load(
         "draft",
         "  - id: export
-    allow: {actors: {group: others}, actions: [export], branch_scope: unprotected}",
+    allow: {actors: {group: others}, actions: [export], branch_scope: unprotected}
+  - id: manage
+    allow: {actors: {group: ops}, actions: [branch_create, branch_delete]}",
     )?;
     let diff = PolicyComparison::new(Some(&before), Some(&after));
     let pair = |slot| match slot {
@@ -203,11 +207,12 @@ rules:
             PermissionChange::Retained => "retained",
         };
         rows.push(format!(
-            "{} {} {} {} {result}",
+            "{} {} {} {} {result} review={}",
             d.actor,
             d.action,
             pair(d.branch),
-            pair(d.target_branch)
+            pair(d.target_branch),
+            d.requires_fork_review(),
         ));
     }
     for (source, target) in [("main", "scratch"), ("main", "draft"), ("draft", "copy")] {

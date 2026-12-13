@@ -642,9 +642,12 @@ protected_branches: [main]
 groups:
   managers: [principal:owner]
   members: [principal:reader, principal:owner]
+  exporters: [principal:collaborator]
 rules:
   - id: inspect
     allow: {actors: {group: managers}, actions: [read]}
+  - id: download
+    allow: {actors: {group: exporters}, actions: [export]}
   - id: fork
     allow: {actors: {group: members}, actions: [branch_create], target_branch_scope: unprotected}
 "#;
@@ -662,6 +665,26 @@ rules:
         .await
         .unwrap();
 
+    // Change just one grant. Losing sight of the source must trigger
+    // review even without any gains or revocation of branch creation.
+    let actor = IdentityAuthorization::authenticated("principal:owner").unwrap();
+    let mut losses = Vec::new();
+    for (action, subject) in [
+        ("read", "principal:owner"),
+        ("export", "principal:collaborator"),
+    ] {
+        let grant = format!("actions: [{action}]");
+        let candidate = applied.replace(&grant, &format!("{grant}, branch_scope: unprotected"));
+        fs::write(&policy, candidate).unwrap();
+        let direct = plan_config_dir_authorized(dir.path(), &actor).await;
+        losses.push((
+            action,
+            subject,
+            direct.plan,
+            capture_deployment(dir.path()).unwrap(),
+        ));
+    }
+
     // Each policy alone is clean. The replacement grants read on a live
     // fork while revoking creation. It cannot grant the planner visibility.
     let candidate = applied
@@ -675,7 +698,6 @@ rules:
             "[read], branch_scope",
         );
     fs::write(&policy, candidate).unwrap();
-    let actor = IdentityAuthorization::authenticated("principal:owner").unwrap();
     let direct = plan_config_dir_authorized(dir.path(), &actor).await;
     let manager = IdentityAuthorization::authenticated("principal:collaborator").unwrap();
     let limited = plan_config_dir_authorized(dir.path(), &manager).await;
@@ -709,6 +731,36 @@ rules:
         .unwrap();
     let bundle = capture_deployment(dir.path()).unwrap();
     let handles = BTreeMap::from([("knowledge".into(), Arc::new(db))]);
+    for (action, subject, direct, loss) in losses {
+        let served =
+            plan_captured_deployment(&loss, &admission, &identity("principal:owner"), &handles)
+                .await
+                .unwrap();
+        for plan in [direct, served] {
+            assert!(plan.ok, "{plan:?}");
+            let mut permissions = plan
+                .diagnostics
+                .iter()
+                .filter(|d| d.code.starts_with("policy_permission_"))
+                .peekable();
+            assert!(permissions.peek().is_some(), "{plan:?}");
+            assert!(
+                permissions.all(|d| d.code == "policy_permission_lost"
+                    && d.message.contains(subject)
+                    && d.message.contains(&format!("loses {action} "))),
+                "{plan:?}"
+            );
+            assert!(
+                plan.diagnostics
+                    .iter()
+                    .any(|d| d.code == "policy_fork_access_retained"
+                        && d.message.contains(subject)
+                        && d.message.contains("sealed")
+                        && d.message.contains("started from main")),
+                "{plan:?}"
+            );
+        }
+    }
     let served =
         plan_captured_deployment(&bundle, &admission, &identity("principal:owner"), &handles)
             .await
