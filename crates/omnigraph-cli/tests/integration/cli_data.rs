@@ -2794,7 +2794,7 @@ fn export_jsonl_outputs_source_rows_for_selected_branch_and_type() {
 
 #[test]
 fn policy_validate_accepts_cluster_bundle() {
-    let validate = |policy| {
+    let validate = |policy: &str| {
         let cluster = converged_loaded_cluster("knowledge", Some(policy));
         output_success(
             cli()
@@ -2810,7 +2810,29 @@ fn policy_validate_accepts_cluster_bundle() {
     let stdout = stdout_string(&output);
     assert!(stdout.contains("policy valid:"));
     assert!(stdout.contains("[2 actors]"));
-    assert!(only_target_report(&output), "{output:?}");
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains("admins-promote") && warning.contains("any source"),
+        "{warning}"
+    );
+    let explicit = validate(&POLICY_YAML.replace(
+        "target_branch_scope: protected",
+        "branch_scope: any\n      target_branch_scope: protected",
+    ));
+    assert!(only_target_report(&explicit), "{explicit:?}");
+
+    // A scoped change rule also permits transfers into protected branches
+    // if those actions share the rule and omit the destination.
+    let mixed = validate(&POLICY_YAML.replace("[change]", "[change, branch_create, branch_merge]"));
+    let warning = String::from_utf8_lossy(&mixed.stderr);
+    for action in ["branch_create", "branch_merge"] {
+        assert!(
+            warning.lines().any(|s| s.contains("team-write")
+                && s.contains(action)
+                && s.contains("any destination")),
+            "{warning}"
+        );
+    }
 
     // The same actor can merge into main and read it, but can no longer
     // read the source. Validation still succeeds with the same stdout.

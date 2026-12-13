@@ -238,6 +238,9 @@ Separate rules grant independently. Omitting a scope means `any`. The other
 values are `protected` and `unprotected`, decided by exact membership in
 `protected_branches`, including for `main`. A start at a commit checks the
 branch that wrote it. Neither operation requires or grants source `read`.
+`policy validate` warns if one end is restricted and the other omitted.
+Set the omitted scope to `any` if intentional. Split transfers from `change`
+to set a destination scope.
 
 ```bash
 omnigraph policy validate --target ./company-data --graph knowledge

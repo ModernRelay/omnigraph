@@ -155,7 +155,10 @@ for an unpublished commit (see [Unattached graph branches](../../rfcs/2026-10-11
 
 Put `branch_scope` on the source and `target_branch_scope` on the destination
 in **one rule** to require both. Separate rules grant access independently
-across all the actor's groups.
+across all the actor's groups. `policy validate` warns if you restrict one
+end and omit the other. Write `any` explicitly to leave that end open.
+Split transfers from `change` to restrict their destination. A rule with
+only `branch_scope: unprotected` can still grant merges **into** `main`.
 
 ```yaml
 version: 1

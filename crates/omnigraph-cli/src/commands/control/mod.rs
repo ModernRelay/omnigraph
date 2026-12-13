@@ -89,6 +89,9 @@ pub(crate) async fn run_policy(
                     id != omnigraph::catalogue::CATALOGUE_SCOPE && graph.is_none_or(|g| g == id)
                 });
                 if has_branches {
+                    for warning in engine.implicit_transfer_scopes() {
+                        writeln!(stderr, "warning: {warning}")?;
+                    }
                     match engine.indirect_read() {
                         Ok(Some(path)) => output::write_indirect_read(path, stderr)?,
                         Ok(None) => {}
