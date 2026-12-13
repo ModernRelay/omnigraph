@@ -14,6 +14,7 @@ superseded_by: []
 blocked_on:
   - Verify publish access to the compiler name and ownership arrangements for the config name.
   - Identify maintainers for Rust API compatibility and registry releases.
+  - Make both archives independently testable outside the workspace.
 ---
 
 # RFC: Rust package publication
@@ -91,8 +92,9 @@ after both resolve in a fresh downstream build.
 
 [Invariants 1, 10, 12 and 13](../dev/invariants.md) apply. Neither package
 opens a graph, exposes a storage writer or changes authorization. Parsing
-operator configuration grants no access. Neither depends on Lance. Package selection lives in the
-Cargo manifests. Graph publication and index behavior stay unchanged.
+operator configuration grants no access. Neither depends on Lance. Package
+selection lives in the Cargo manifests. Graph publication and index behavior
+stay unchanged.
 
 ## Compatibility and reversibility
 
@@ -118,14 +120,32 @@ upload needs a corrected version and an assessment of affected consumers.
 
 ## Evidence and tests
 
-Both prospective packages passed `RUSTFLAGS= cargo package --locked -p NAME`
-separately on the v0.18.1 source archive. This verifies packaging and a
-build of each extracted crate. It establishes no publishing rights.
+On v0.18.1, all 502 compiler and 34 config library tests passed in the
+workspace. Both crates passed `RUSTFLAGS= cargo package --locked -p NAME`
+separately. A fresh external project using both unpacked archives offline
+accepted a valid schema, query and operator file and rejected invalid
+inputs for all three. Its dependency tree contained no engine or Lance.
 
-Before a release, run both crates' tests and documentation builds, review
-their public API diffs, then build an external consumer from the packaged
-sources with no workspace configuration. Exercise a schema, a query and an
-operator file, including invalid input. Check Studio against the pair.
+The archives still have two test failures outside the repository. Reproduce
+them by extracting the two `.crate` files into a fresh project's `vendor/`
+directory and running `cargo test --locked` inside each extracted crate.
+
+- The [compiler's legacy name check](../../crates/omnigraph-compiler/src/error.rs)
+  walks two levels above the manifest and assumes the path starts with
+  `crates/omnigraph-compiler`. It reports its own allowed alias as a
+  violation and can scan unrelated source files. Move the repository scan
+  to a workspace check. Keep the alias compatibility test in the crate.
+- The [config schema tests](../../crates/omnigraph-config/src/schema_tests.rs)
+  include the [operator schema](../user/cli/operator-config.schema.json)
+  from outside the package, so the tests do not compile. Keep a single
+  schema source. Check its agreement with the crate in the repository and
+  test the reader against packaged fixtures in isolation.
+
+Gate releases on both workspace and unpacked tests. Build documentation
+with warnings denied. The v0.18.1 compiler has four redundant link targets
+in `src/lint/mod.rs` under Rust 1.97.1. Review public API diffs, repeat the
+external consumer check with no workspace configuration and check Studio
+against the pair.
 Test the release workflow with a missing credential, a simulated partial
 upload and a mismatched checksum. Each unsafe case must stop publication.
 
