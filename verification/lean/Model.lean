@@ -97,9 +97,10 @@ def Rule.grants (r : Rule) (who : Actor) (a : Action) (s t : Slot) : Prop :=
 
 abbrev NamedRule := String × Rule
 
-/-- Original IDs of all granting rules, before selecting one diagnostic. -/
-def grantingIds (rules : List NamedRule) (who : Actor) (a : Action) (s t : Slot) :
-    List String :=
+/-- Keep the original grant key. A single request names a rule, and
+deployment comparisons also track the group behind that rule. -/
+def grantingIds {α : Type} (rules : List (α × Rule)) (who : Actor) (a : Action) (s t : Slot) :
+    List α :=
   rules.filterMap fun (id, r) =>
     letI : Decidable (r.grants who a s t) := by unfold Rule.grants; infer_instance
     if r.grants who a s t then some id else none

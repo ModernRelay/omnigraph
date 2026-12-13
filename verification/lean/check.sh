@@ -19,7 +19,7 @@ trap 'rm -rf "$out"' EXIT
 export LEAN_PATH="$out"
 echo "Checking policy proofs with $pin"
 checker="$(lean --print-prefix)/bin/leanchecker"
-for module in Model Decisions Policy Branches Operations Temporal Feed; do
+for module in Model Decisions Policy Branches Operations Temporal Feed Transitions; do
     echo "Compiling $module"
     lean -DwarningAsError=true -o "$out/$module.olean" "$module.lean"
     # Lean 4.36 can crash when replaying several modules in one process on
@@ -50,6 +50,11 @@ awk '$4 == "rejected" { refused++ ; next }
 echo "Generating $count multi-rule policies with seed $seed"
 emit_table "$out/generated.tsv" Generate.lean "$seed" "$count"
 cargo run --locked --quiet -p omnigraph-policy --example decision_table -- "$out/generated.tsv"
+
+emit_table "$out/transitions.txt" TransitionTable.lean
+cargo run --locked --quiet -p omnigraph-policy --example decision_table -- --transitions > "$out/changes.txt"
+diff -u "$out/transitions.txt" "$out/changes.txt"
+awk 'END { print "Permission and fork changes matched:", NR; if (!NR) exit 1 }' "$out/changes.txt"
 
 # Use the same test build as CI. A renamed or skipped test must not pass.
 emit_table "$out/operations.txt" OperationTable.lean

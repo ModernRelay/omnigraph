@@ -3,7 +3,9 @@ use std::fs;
 
 use clap::ValueEnum;
 use color_eyre::eyre::{Context, Result, ensure, eyre};
-use omnigraph_policy::{PolicyAction, PolicyEngine, PolicyRequest};
+use omnigraph_policy::{
+    ForkChange, PermissionChange, PolicyAction, PolicyComparison, PolicyEngine, PolicyRequest,
+};
 
 type Loader = fn(&str) -> Result<PolicyEngine>;
 
@@ -151,9 +153,86 @@ fn compare_generated(path: &str) -> Result<()> {
     Ok(())
 }
 
+// Same actors, grants and protection changes as TransitionTable.lean.
+fn transitions() -> Result<()> {
+    let load = |names: &str, extra: &str| {
+        PolicyEngine::load_graph_from_source(
+            &format!(
+                "version: 1
+groups: {{readers: [member, viewer], team: [member], others: [other], ops: [operator]}}
+protected_branches: [main, {names}]
+rules:
+  - id: read
+    allow: {{actors: {{group: readers}}, actions: [read], branch_scope: unprotected}}
+  - id: merge
+    allow: {{actors: {{group: team}}, actions: [branch_merge], branch_scope: unprotected, target_branch_scope: unprotected}}
+{extra}"
+            ),
+            "graph",
+        )
+    };
+    let before = load(
+        "old",
+        "  - id: also
+    allow: {actors: {group: team}, actions: [read], branch_scope: unprotected}
+  - id: fork
+    allow: {actors: {group: team}, actions: [branch_create], target_branch_scope: unprotected}
+  - id: inspect
+    allow: {actors: {group: ops}, actions: [read, export]}",
+    )?;
+    let after = load(
+        "draft",
+        "  - id: export
+    allow: {actors: {group: others}, actions: [export], branch_scope: unprotected}
+  - id: manage
+    allow: {actors: {group: ops}, actions: [branch_create, branch_delete]}",
+    )?;
+    let diff = PolicyComparison::new(Some(&before), Some(&after));
+    let pair = |slot| match slot {
+        None => "-",
+        Some((true, true)) => "pp",
+        Some((true, false)) => "pu",
+        Some((false, true)) => "up",
+        Some((false, false)) => "uu",
+    };
+    let mut rows = Vec::new();
+    for d in diff.graph_changes()? {
+        let result = match d.change {
+            PermissionChange::Gained => "gained",
+            PermissionChange::Lost => "lost",
+            PermissionChange::Retained => "retained",
+        };
+        rows.push(format!(
+            "{} {} {} {} {result} review={}",
+            d.actor,
+            d.action,
+            pair(d.branch),
+            pair(d.target_branch),
+            d.requires_fork_review(),
+        ));
+    }
+    for (source, target) in [("main", "scratch"), ("main", "draft"), ("draft", "copy")] {
+        for d in diff.fork_changes(source, target)? {
+            let result = match d.change {
+                ForkChange::Exposed => "exposed",
+                ForkChange::Retained => "retained",
+            };
+            rows.push(format!("{} fork {source} {target} {result}", d.actor));
+        }
+    }
+    rows.sort_unstable();
+    for row in rows {
+        println!("{row}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     if let Some(path) = std::env::args().nth(1) {
-        return compare_generated(&path);
+        return match path.as_str() {
+            "--transitions" => transitions(),
+            _ => compare_generated(&path),
+        };
     }
     for (name, load) in LOADERS {
         for action in PolicyAction::value_variants() {

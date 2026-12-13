@@ -28,7 +28,7 @@ and proof boundaries.
 | §5 Cedar | [Duplicate-permit proof](../../../verification/lean/Policy.lean) and [statement of assumptions](README.md#relationship-to-cedar) |
 | §6 Indirect reads | [Soundness and completeness](../../../verification/lean/Branches.lean) for the caller under `seesRows`, plus comparison of all witnesses and their granting actions and rule IDs |
 | §7 CI | [Test Workspace](../../../.github/workflows/ci.yml) runs the check on full CI builds |
-| §8 Changes over time | [Temporal proofs](../../../verification/lean/Temporal.lean) and 25 observations across twelve [live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) |
+| §8 Changes over time | [Temporal proofs](../../../verification/lean/Temporal.lean), 25 observations across twelve [live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) and [permission and fork changes](../../../verification/lean/TransitionTable.lean) checked against Rust |
 
 The original review on 2026-12-13 at `a544031e` compared 390 fixed inputs.
 The expanded matrix adds reversed rule IDs, export-only cases and
@@ -193,7 +193,7 @@ distinguishes name reuse, and states what additional assumption extends the
 caller guarantee to a chain of forks across policy changes. Include a server
 case where two individually warning-free policies expose an inherited
 snapshot in sequence. The [audit](README.md#changes-over-time) explains why
-the current warning cannot detect this case.
+checking one policy misses this case and [what the comparison can detect](README.md#comparing-two-policies).
 
 ## Deferred proof of equivalence with Cedar
 
