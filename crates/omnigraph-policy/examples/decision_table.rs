@@ -1,0 +1,204 @@
+//! Emit decisions from the public Cedar-backed loaders for comparison with Lean.
+use std::fs;
+
+use clap::ValueEnum;
+use color_eyre::eyre::{Context, Result, ensure, eyre};
+use omnigraph_policy::{PolicyAction, PolicyEngine, PolicyRequest};
+
+type Loader = fn(&str) -> Result<PolicyEngine>;
+
+const SCOPES: [(&str, &str); 8] = [
+    ("none", ""),
+    ("source_any", ", branch_scope: any"),
+    ("source_protected", ", branch_scope: protected"),
+    ("source_unprotected", ", branch_scope: unprotected"),
+    ("target_any", ", target_branch_scope: any"),
+    ("target_protected", ", target_branch_scope: protected"),
+    ("target_unprotected", ", target_branch_scope: unprotected"),
+    ("both", ", branch_scope: any, target_branch_scope: any"),
+];
+
+const HEADER: &str = "version: 1
+groups: {team: [member], others: [other]}
+protected_branches: [main]
+rules:
+";
+
+const LOADERS: [(&str, Loader); 3] = [
+    ("graph", |yaml| {
+        PolicyEngine::load_graph_from_source(yaml, "graph")
+    }),
+    ("server", PolicyEngine::load_server_from_source),
+    ("cluster", PolicyEngine::load_cluster_from_source),
+];
+
+fn decisions(engine: &PolicyEngine) -> Result<String> {
+    let branches = [None, Some("main"), Some("scratch")];
+    let mut bits = String::new();
+    let mut ids = Vec::new();
+    let mut push = |allowed| bits.push(if allowed { '1' } else { '0' });
+    for actor in ["member", "other", "unknown"] {
+        push(engine.may_act_on_graph(actor)?);
+        for &action in PolicyAction::value_variants() {
+            for source in branches {
+                for target in branches {
+                    let request = PolicyRequest {
+                        action,
+                        branch: source.map(str::to_owned),
+                        target_branch: target.map(str::to_owned),
+                    };
+                    let decision = engine.authorize(actor, &request)?;
+                    // Only permits are generated. Each allow has a reason and no deny does.
+                    ensure!(
+                        decision.allowed == decision.matched_rule_id.is_some(),
+                        "inconsistent diagnostic for {actor} {request:?}: {decision:?}",
+                    );
+                    push(decision.allowed);
+                    if let Some(id) = decision.matched_rule_id {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    let reasons = if ids.is_empty() {
+        "-".to_string()
+    } else {
+        ids.join(",")
+    };
+    let witness = if let Some(w) = engine.indirect_read()? {
+        let class = |p| if p { "protected" } else { "unprotected" };
+        format!(
+            "{},{},{},{}",
+            w.actor,
+            w.action,
+            class(w.source_protected),
+            class(w.target_protected())
+        )
+    } else {
+        "-".to_string()
+    };
+    Ok(format!("{bits} {reasons} {witness}"))
+}
+
+fn result(engine: Result<PolicyEngine>) -> Result<String> {
+    match engine {
+        Ok(engine) => decisions(&engine),
+        Err(_) => Ok("rejected".to_owned()),
+    }
+}
+
+// Lean emits JSON (valid YAML) and an expected row for each generated policy.
+// A loader refusal is comparable. An evaluation error always fails the run.
+fn compare_generated(path: &str) -> Result<()> {
+    let input = fs::read_to_string(path)?;
+    let mut rows = input.lines();
+    let Some((seed, count)) = rows.next().and_then(|line| line.split_once(' ')) else {
+        return Err(eyre!("missing seed and count in generated table"));
+    };
+    let count = count.parse::<usize>()?;
+    let mut accepted = 0;
+    let mut refused = 0;
+    for (index, row) in rows.enumerate() {
+        let case = index + 1;
+        let mut fields = row.split('\t');
+        let (Some(kind), Some(yaml), Some(expected), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(eyre!(
+                "invalid generated row for seed {seed}, case {case}: {row}"
+            ));
+        };
+        let context = || format!("seed {seed}, case {case}, loader {kind}\n{yaml}");
+        let (_, load) = LOADERS
+            .iter()
+            .find(|(label, _)| *label == kind)
+            .ok_or_else(|| eyre!("unknown loader for {}", context()))?;
+        let engine = match load(yaml) {
+            Ok(engine) => engine,
+            Err(_) if expected == "rejected" => {
+                refused += 1;
+                continue;
+            }
+            Err(error) => return Err(error.wrap_err(context())),
+        };
+        let actual = decisions(&engine).wrap_err_with(context)?;
+        ensure!(
+            actual == expected,
+            "{}\nLean: {expected}\nRust: {actual}",
+            context()
+        );
+        accepted += 1;
+    }
+    ensure!(
+        accepted == count && refused > 0,
+        "seed {seed}: expected {count} accepted and some invalid inputs, got {accepted} and {refused}"
+    );
+    println!(
+        "Generated policies (seed {seed}): {accepted} accepted, {refused} refused. Lean and Rust agree."
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    if let Some(path) = std::env::args().nth(1) {
+        return compare_generated(&path);
+    }
+    for (name, load) in LOADERS {
+        for action in PolicyAction::value_variants() {
+            for (scope, fields) in SCOPES {
+                let yaml = format!(
+                    "{HEADER}  - id: grant\n    allow: {{actors: {{group: team}}, actions: [{action}]{fields}}}"
+                );
+                println!("{name} {action} {scope} {}", result(load(&yaml))?);
+            }
+        }
+    }
+    let graph = |yaml: &str| PolicyEngine::load_graph_from_source(yaml, "graph");
+    let fork = graph(include_str!("fixtures/fork.yaml"))?;
+    println!("graph fork witness {}", decisions(&fork)?);
+    let shared = graph(include_str!("fixtures/overlapping.yaml"))?;
+    println!("graph overlapping groups {}", decisions(&shared)?);
+
+    let rule = |id: &str, actions: &str| {
+        format!("  - id: {id}\n    allow: {{actors: {{group: team}}, actions: [{actions}]}}\n")
+    };
+    let duplicate = format!("{HEADER}{}", rule("duplicate", "read, read"));
+    println!("graph duplicate actions {}", result(graph(&duplicate))?);
+    let mixed = format!("{HEADER}{}", rule("mixed", "graph_list, config_manage"));
+    println!(
+        "cluster mixed actions {}",
+        result(PolicyEngine::load_cluster_from_source(&mixed))?
+    );
+    let separate = format!(
+        "{HEADER}{}{}",
+        rule("list", "graph_list"),
+        rule("manage", "config_manage")
+    );
+    println!(
+        "cluster separate rules {}",
+        decisions(&PolicyEngine::load_cluster_from_source(&separate)?)?
+    );
+    let restricted = |id: &str, action: &str| {
+        format!(
+            "  - id: {id}\n    allow: {{actors: {{group: team}}, actions: [{action}], branch_scope: protected}}\n"
+        )
+    };
+    let empty = format!(
+        "{}{}",
+        HEADER.replace("[main]", "[]"),
+        restricted("read", "read")
+    );
+    println!("graph protected empty {}", decisions(&graph(&empty)?)?);
+    let reverse = format!("{HEADER}{}{}", restricted("z", "read"), rule("a", "read"));
+    println!("graph reverse grants {}", decisions(&graph(&reverse)?)?);
+    let publish = format!(
+        "{HEADER}{}{}",
+        restricted("export", "export"),
+        rule("publish", "branch_create, branch_merge")
+    );
+    println!("graph export merge {}", decisions(&graph(&publish)?)?);
+    let named = publish.replace("[main]", "[main, release]");
+    println!("graph export create {}", decisions(&graph(&named)?)?);
+    Ok(())
+}

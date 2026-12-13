@@ -1,0 +1,190 @@
+# Policy audit in Lean
+
+**A request has one consistent answer. A sequence of allowed requests can still
+reveal a snapshot the caller cannot read directly.** The distinction matters for
+agents that work on short-lived branches of a shared graph.
+
+`Contract: keeps E6, branch:1`. The [contract](../contract.md) leaves D9 open.
+The [verification project](../../../verification/lean/) checks the policy
+model and compares it with the Rust engine and the HTTP server. The
+[validation warning](../../user/operations/policy.md#validate-and-test) is
+advisory. Permissions, policy file format and deployment behavior are unchanged.
+
+## The smallest example
+
+Consider two groups on a graph where only `main` is protected.
+
+| Group | Permission |
+|---|---|
+| Creators | Create an unprotected branch |
+| Readers | Read an unprotected branch |
+
+An actor in both groups cannot query `main`. Today, the actor can start a new
+unprotected branch at `main` and query that branch. Both observations refer
+to the **same snapshot**. A later write on `main` leaves the fork at its old
+head. No rule grants the actor continuing access to `main`.
+
+The policy language has only permits. A missing permit for one request cannot
+override a permit for a different request. Neither group alone gives the
+actor this indirect read. The diagnostic checks **all of an actor's
+groups together**. The proof is `safe_groups_can_conflict` in
+[Branches.lean](../../../verification/lean/Branches.lean). The Rust decision table and server tests share
+[the overlapping groups fixture](../../../crates/omnigraph-policy/examples/fixtures/overlapping.yaml).
+
+## Three different promises
+
+| Promise | Result in the model |
+|---|---|
+| A caller who can transfer data and read the destination can read the source | **False** today for branch creation, merge and a load that forks. A successful named fork gives a concrete snapshot counterexample (`fork_observation`). |
+| Every caller transferring data must be able to read its source | The proposed [#1586](https://github.com/ModernRelay/omnigraph/pull/1586) rule implies the first promise. It also refuses a writer that cannot read either branch (`blind_creation`). |
+| Every reader of the destination could read the source | **False** even with the proposed check. An authorized publisher can share a snapshot with another reader (`guard_allows_sharing`). |
+
+The third promise would restrict intentional sharing. The server's
+[`policy_diff_continuation_follows_a_moved_inherited_head`](../../../crates/omnigraph-server/tests/integration/auth_policy.rs)
+already expects a reader to see an inherited head on an unprotected branch.
+For a fixed policy, checking that the destination's readers are a subset of
+the source's readers on every allowed transfer is necessary and sufficient
+for the same property along **arbitrarily long chains** of transfers
+(`audience_iff_paths`). This only concerns data carried along those edges.
+
+**What a static check can decide.** `checkCaller_iff` proves a finite check
+equivalent to the first promise for every actor and a supplied set of possible
+transfers. `checkCaller_paths` extends the result to chains of any length
+when the same actor initiates every step.
+
+Today's creation and merge rules can constrain the destination
+alone. Holding a readable destination fixed, a static check therefore requires
+read on *every possible source* (`requires_every_source`). Rejecting the entire
+policy can rule out useful work between two unprotected branches.
+A source check at request time preserves those operations (`same_class_fork`).
+
+Use `reads` for the literal query permission. Use `seesRows` to include
+snapshot export and change-feed baselines, which have a separate `export`
+grant. `export_only` separates the two checks. An existing-target load checks
+`change` and has no fork. For a merge, the model covers the permission to
+transfer changes. It makes no claim that all source rows survive the merge.
+
+### What the warning means
+
+For an applied graph policy, `PolicyEngine::indirect_read` checks the caller's
+combined grants with `seesRows`. It returns the first witness in actor ID
+order, preferring creation to merge. It considers possible future branch
+names too. A protected source or merge target needs at least one protected
+name. A new protected target needs a protected name other than `main`.
+The branchless catalogue is outside the check.
+
+`witness_sound` proves that every returned pair of actor and transfer violates
+the implication. `no_witness_iff` connects the absence of a witness to
+`checkCaller`. `advisory_exact` proves that considering only cross-class
+creation and merge covers all feasible class pairs in this model. Within a
+class the caller has the same visibility at both ends. A load that creates
+a branch already requires the corresponding creation grant.
+
+The warning describes a possibility. It does not predict branch existence,
+current contents, a successful merge, or what another actor might publish.
+
+## Proofs and implementation boundaries
+
+[Model.lean](../../../verification/lean/Model.lean) defines the permit fragment,
+transfer checks and static search. Read the statements of the theorems as
+well as their proofs. `source_irrelevant`, `guard_suffices` and
+`invoke_requires_both` follow directly from definitions. Equivalences such
+as `compile_correct`, `checkCaller_iff` and `audience_iff_paths` relate
+independently stated properties. The Rust comparisons test the assumptions
+behind those definitions on concrete cases.
+
+| Model | What Lean checks | Rust reference |
+|---|---|---|
+| [Policy.lean](../../../verification/lean/Policy.lean) | Rule expansion allows exactly the requests with a matching rule. Refusal means no match. Rule order is irrelevant. Adding permits preserves existing grants at fixed branch classification. Bundle kinds stay separate. | [PolicyConfig, PolicyCompiler and PolicyEngine](../../../crates/omnigraph-policy/src/lib.rs) |
+| [Policy.lean](../../../verification/lean/Policy.lean) | `mayAct_iff` proves the finite search covers exactly the possible graph grants. Separate protected and unprotected grants need not cover an omitted branch. | `may_act_on_graph`, `evaluate` and [access reporting](../../../crates/omnigraph-api-types/src/lib.rs) |
+| [Branches.lean](../../../verification/lean/Branches.lean) | Current checks, a candidate source guard, an executable consistency check, counterexamples and path closure. | [branch_create_body, authorize_load_scope, admit_branch_merge](../../../crates/omnigraph-server/src/handlers.rs), [engine branch checks](../../../crates/omnigraph/src/db/omnigraph.rs), [merge](../../../crates/omnigraph/src/exec/merge.rs) and [load](../../../crates/omnigraph/src/loader/mod.rs) |
+| [Operations.lean](../../../verification/lean/Operations.lean) | `no_new_snapshot` connects the first promise to the creator's actual observation in the fork model. Stored invocation needs both grants. Merge preview and publication have different permissions. | [Server handlers](../../../crates/omnigraph-server/src/handlers.rs) and [branch semantics](../contract.md#branch) |
+| [Operations.lean](../../../verification/lean/Operations.lean) | A caller without `config_manage` cannot install a grant by repeatedly proposing edits. An existing manager can change a subsequent read decision. | [authorize_candidate](../../../crates/omnigraph-cluster/src/authorization.rs) and [applied policy](../../user/operations/policy.md) |
+
+The input is a successfully parsed bundle with canonical names, unique rule
+IDs and resolved group members. The model checks the action, scope and
+resource restrictions of typed loaders. Each rule expands to one permit per
+action. A request carries an independently resolved actor and two optional
+branch classes. A name is protected exactly when listed, including `main`.
+An omitted slot differs from an unprotected branch. Invalid names and Cedar
+evaluation errors are outside the Boolean decision model.
+
+The proofs quantify over policies in this model. The Rust comparison below
+checks selected inputs against real Cedar. It provides evidence for the
+translation, with no formal verification of Rust, Cedar internals, YAML parsing,
+HTTP routing, token handling, concurrent policy replacement or storage.
+The transfer analysis assumes an installed policy and holds membership and
+branch classification fixed. Branch classes alone cannot establish that a
+name is live, a destination is fresh, or a merge succeeds. The path proof
+excludes policy changes, history replay, error messages and other channels.
+Direct reads, no-policy modes and trusted storage access have separate
+[contract boundaries](../contract.md#boundary).
+
+## Relationship to Cedar
+
+[Cedar's authorization theorems](https://github.com/cedar-policy/cedar-spec/blob/b182068fb59ab06789b565e177156b7abceeafce/cedar-lean/Cedar/Thm/Authorization.lean)
+provide independent specifications for comparison.
+
+| Cedar | What Omnigraph proves in its model |
+|---|---|
+| `allowed_only_if_explicitly_permitted`, `default_deny` | `allows_iff`, `compile_correct` and `deny_iff` characterize exactly which permits and original rules grant the request. |
+| `unchanged_allow_when_add_permit`, `forbid_trumps_permit` | `monotone` assumes a permit-only fragment, unchanged membership of existing permits and a fixed classification of the request. |
+| `order_and_dup_independent` | `order_independent` and `duplicate_independent` preserve the Boolean decision. Repeating an action within one rule is invalid. Adding an equivalent rule with a smaller ID can change the diagnostic. |
+| `determiningPolicies_of` | Cedar gives satisfied permits on allow and satisfied forbids on deny. `matched_minimum` proves the reported ID in the model is the least granting original ID. `no_match_iff_denied` relates its absence to refusal. |
+
+[Cedar's typechecking soundness theorem](https://github.com/cedar-policy/cedar-spec/blob/b182068fb59ab06789b565e177156b7abceeafce/cedar-lean/Cedar/Thm/Typechecking.lean)
+requires successful typechecking and an instance of a well-formed environment.
+The [compiler](../../../crates/omnigraph-policy/src/lib.rs) uses strict validation
+and emits group membership, identifier equality and Boolean context tests.
+It emits no extension calls, arithmetic or entity attribute reads. The audit
+does not prove that all generated requests and entities meet the theorem's
+premises. An evaluation error fails the comparison.
+
+## Reproduce
+
+The proofs use the Lean standard distribution. Install Elan to select the
+[pinned Lean version](../../../verification/lean/lean-toolchain) and the
+[usual Rust build dependencies](../../../AGENTS.md#build-and-test). Run from
+the repository root.
+
+```sh
+verification/lean/check.sh
+verification/lean/check.sh 42 750   # alternate seed and accepted policy count
+```
+
+The [full CI job](../ci.md) runs the default command. Ordinary Cargo builds
+and tests have no Lean dependency. [check.sh](../../../verification/lean/check.sh)
+keeps generated programs, compiled proofs and comparisons in a temporary
+directory. It fails at the first unsuccessful stage.
+
+1. Compile with warnings as errors, replay the modules through `leanchecker`
+   and [audit theorem dependencies](../../../verification/lean/Check.lean)
+   against the standard axioms.
+2. Compare the [fixed table](../../../verification/lean/DecisionTable.lean)
+   byte for byte with the [Rust example](../../../crates/omnigraph-policy/examples/decision_table.rs).
+   The matrix covers three loaders, 16 actions and eight selected scope forms
+   for single-action rules. Named cases add overlaps, duplicate actions, mixed
+   resources, reversed rule IDs and different protected lists.
+3. [Generate policies](../../../verification/lean/Generate.lean) in Lean and
+   load the same inputs through Rust. The default seed is `20261213` with
+   500 distinct accepted policies and additional invalid cases. A failure
+   names the seed, case, loader and policy.
+4. Compare [expected operations](../../../verification/lean/OperationTable.lean)
+   with [in-process HTTP observations](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs).
+   The server test checks statuses, rows and unchanged heads on denial. It
+   labels snapshots by commit equality so a fresh run can use different IDs.
+   The proposed #1586 guard is checked in Lean only.
+5. [Change one fact at a time](../../../verification/lean/Mutations.lean) in
+   temporary copies of the executable model. Each variant must run and
+   produce a different fixed row. Compilation failure fails the check.
+
+For every accepted policy, [the decision format](../../../verification/lean/Decisions.lean)
+records each of three actors' `may_act_on_graph` bit followed by every action
+with all nine combinations of absent, `main` and `scratch` in the two slots.
+The granting IDs follow in request order, then the first indirect-read
+witness if one exists. A denial carries no ID.
+
+Review any change to a theorem's premises, the comparison inputs or a
+counterexample together with the [contract](../contract.md#citing) and
+the owning Rust tests. The [upgrade proposal](lean-upgrade-proposal.md)
+records the acceptance criteria and the two deferred proof obligations.

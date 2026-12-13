@@ -64,7 +64,7 @@ pub(crate) async fn run_policy(
     command: PolicyCommand,
     scope: ControlScope<'_>,
     stdout: &mut dyn Write,
-    _stderr: &mut dyn Write,
+    stderr: &mut dyn Write,
 ) -> Result<Completion> {
     let cluster = crate::scope::direct_root_uri(scope.target)?;
     let binding = crate::scope::capture_storage_binding(scope.target)?;
@@ -83,6 +83,21 @@ pub(crate) async fn run_policy(
             if let Some(bundle) = bundles.graph {
                 let engine = PolicyEngine::load_graph_from_source(&bundle.source, &graph_id)?;
                 write_policy_valid(bundle, &engine, stdout)?;
+                // The catalogue has no branches, even when it shares a bundle
+                // with a graph that does.
+                let has_branches = policy_graphs(bundle).any(|id| {
+                    id != omnigraph::catalogue::CATALOGUE_SCOPE && graph.is_none_or(|g| g == id)
+                });
+                if has_branches {
+                    match engine.indirect_read() {
+                        Ok(Some(path)) => output::write_indirect_read(path, stderr)?,
+                        Ok(None) => {}
+                        Err(error) => writeln!(
+                            stderr,
+                            "warning: could not check for indirect reads ({error})"
+                        )?,
+                    }
+                }
             }
             if let Some(bundle) = bundles.cluster {
                 let engine = PolicyEngine::load_cluster_from_source(&bundle.source)?;
@@ -221,6 +236,13 @@ fn scope_of(action: omnigraph_policy::PolicyAction) -> PolicyScope {
     }
 }
 
+fn policy_graphs(bundle: &omnigraph_cluster::ServingPolicy) -> impl Iterator<Item = &str> {
+    bundle
+        .applies_to
+        .iter()
+        .filter_map(|s| s.strip_prefix("graph."))
+}
+
 /// The applied bundles a policy command can consult, selected through the
 /// serving snapshot as serving selects them: at most one bundle per graph and
 /// one bound to `cluster`. There is no fallback between the two scopes.
@@ -247,7 +269,7 @@ impl<'p> PolicyBundles<'p> {
                 let graph_bound: Vec<&omnigraph_cluster::ServingPolicy> = snapshot
                     .policies
                     .iter()
-                    .filter(|p| p.applies_to.iter().any(|s| s.starts_with("graph.")))
+                    .filter(|p| policy_graphs(p).next().is_some())
                     .collect();
                 match graph_bound.as_slice() {
                     [] => None,

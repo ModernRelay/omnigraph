@@ -22,6 +22,16 @@ use tower::ServiceExt;
 
 use crate::support::*;
 
+mod operations;
+
+// contract: E6, branch:1. Compare the observed trace with OperationTable.lean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lean_operation_table() {
+    operations::transfers().await;
+    operations::groups().await;
+    operations::invocations().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() {
     let tokens = data_tokens::DataTokens::new();

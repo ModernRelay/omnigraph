@@ -2794,21 +2794,51 @@ fn export_jsonl_outputs_source_rows_for_selected_branch_and_type() {
 
 #[test]
 fn policy_validate_accepts_cluster_bundle() {
-    let cluster = converged_loaded_cluster("knowledge", Some(POLICY_YAML));
-
-    let output = output_success(
-        cli()
-            .arg("policy")
-            .arg("validate")
-            .arg("--target")
-            .arg(cluster.path())
-            .arg("--graph")
-            .arg("knowledge"),
-    );
+    let validate = |policy| {
+        let cluster = converged_loaded_cluster("knowledge", Some(policy));
+        output_success(
+            cli()
+                .arg("policy")
+                .arg("validate")
+                .arg("--target")
+                .arg(cluster.path())
+                .arg("--graph")
+                .arg("knowledge"),
+        )
+    };
+    let output = validate(POLICY_YAML);
     let stdout = stdout_string(&output);
-
     assert!(stdout.contains("policy valid:"));
     assert!(stdout.contains("[2 actors]"));
+    assert!(only_target_report(&output), "{output:?}");
+
+    // The same actor can merge into main and read it, but can no longer
+    // read the source. Validation still succeeds with the same stdout.
+    let policy = POLICY_YAML.replace("branch_scope: any", "branch_scope: protected");
+    let restricted = validate(&policy);
+    assert_eq!(restricted.stdout, output.stdout);
+    let warning = String::from_utf8_lossy(&restricted.stderr);
+    assert!(
+        warning.contains(r#"possible indirect read by "act-andrew" via branch_merge from unprotected to protected"#),
+        "{warning}"
+    );
+
+    // The same bundle applied only to the catalogue has no possible transfers.
+    let catalogue = tempdir().unwrap();
+    fs::write(catalogue.path().join("policy.yaml"), policy).unwrap();
+    fs::write(
+        catalogue.path().join("cluster.yaml"),
+        "version: 1\npolicies:\n  catalogue:\n    file: ./policy.yaml\n    applies_to: [graph.og_catalog]\n",
+    )
+    .unwrap();
+    apply_cluster_fixture(catalogue.path());
+    let output = output_success(
+        cli()
+            .args(["policy", "validate", "--target"])
+            .arg(catalogue.path()),
+    );
+    assert!(stdout_string(&output).contains("policy valid: bundle 'catalogue'"));
+    assert!(only_target_report(&output), "{output:?}");
 }
 
 #[test]
