@@ -377,6 +377,7 @@ pub struct PolicyEngine {
     entities: Entities,
     policies: PolicySet,
     policy_to_rule: HashMap<String, PolicyGrant>,
+    implicit_transfer_scopes: Vec<String>,
 }
 
 impl PolicyConfig {
@@ -563,11 +564,39 @@ impl PolicyCompiler {
             entities,
             policies,
             policy_to_rule,
+            implicit_transfer_scopes: implicit_transfer_scopes(config),
         })
     }
 }
 
+fn implicit_transfer_scopes(config: &PolicyConfig) -> Vec<String> {
+    use PolicyBranchScope::{Protected, Unprotected};
+    let mut warnings = Vec::new();
+    for rule in &config.rules {
+        let allow = &rule.allow;
+        let (side, field) = match (allow.branch_scope, allow.target_branch_scope) {
+            (Some(Protected | Unprotected), None) => ("destination", "target_branch_scope"),
+            (None, Some(Protected | Unprotected)) => ("source", "branch_scope"),
+            _ => continue,
+        };
+        for action in &allow.actions {
+            if action.uses_branch_scope() && action.uses_target_branch_scope() {
+                warnings.push(format!(
+                    "Rule {:?} grants {} to group {:?} with any {side}. Set {field} explicitly, using any if intended.",
+                    rule.id, action.as_str(), allow.actors.group
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 impl PolicyEngine {
+    /// Transfers with one restricted end and an implicitly unrestricted other end.
+    pub fn implicit_transfer_scopes(&self) -> &[String] {
+        &self.implicit_transfer_scopes
+    }
+
     /// Load a per-graph policy file. Rejects rules whose actions are
     /// server-scoped (e.g. `graph_list`) — those belong in a server
     /// policy file, not a per-graph one.

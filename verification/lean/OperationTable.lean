@@ -74,6 +74,9 @@ private def transfers : IO Unit := do
     emit "scoped" "member" op result.isSome (result.bind (· dst))
   observe "fork-main" (admit (fromMain .forkLoad))
   observe "fork-team" (admit ⟨.forkLoad, .unprotected, .unprotected⟩)
+  let recorded : Heads := fun n => if n == "loaded" then some 2 else heads n
+  let copy := fork (transfer p) names "member" recorded "loaded" "copy"
+  emit "scoped" "member" "commit-start" copy.isSome (copy.bind (· "copy"))
   observe "preview" (preview p "member" .protected .unprotected)
   observe "merge-main" (admit (fromMain .merge))
   observe "merge-loaded" (admit ⟨.merge, .unprotected, .unprotected⟩)

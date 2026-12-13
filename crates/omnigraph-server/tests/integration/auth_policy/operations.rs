@@ -377,6 +377,34 @@ rules:
         .await;
     assert_eq!(loaded["branch_created"], true);
     assert_eq!(loaded["base_branch"], "team");
+
+    // The load wrote on an unprotected branch. The very same source-scoped
+    // permit must admit this start by ID on both transports.
+    let written = loaded["commit"]["graph_commit_id"].as_str().unwrap();
+    let receipt = case
+        .check(
+            "member",
+            "commit-start",
+            "/branches",
+            json!({"name":"copy", "from_commit":written}),
+            Advanced,
+        )
+        .await;
+    assert_eq!(receipt["from_commit_id"], written);
+    let (status, body) = json_response(
+        &case.app,
+        statement_request(
+            "/mutate",
+            "token-member",
+            &format!(r#"branch create sibling from commit "{written}""#),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let copied = branch_heads(&case.fixture).await;
+    assert_eq!(copied["copy"], written);
+    assert_eq!(copied["sibling"], written);
+
     let preview = case
         .check(
             "member",
