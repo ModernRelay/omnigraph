@@ -1105,7 +1105,7 @@ groups:
 rules:
   - id: fork
     allow: {actors: {group: members}, actions: [branch_create]}
-  - id: view
+  - id: team's view
     allow: {actors: {group: members}, actions: [read], branch_scope: unprotected}
 "#,
     )
@@ -1115,6 +1115,10 @@ rules:
         !validated.ok && validated.diagnostics.iter().any(invariant_violation),
         "{validated:?}"
     );
+    let refusal = validated.diagnostics.iter().find(|d| invariant_violation(d)).unwrap();
+    for detail in ["reader", "branch_create", "protected", "unprotected", "team's view", "members"] {
+        assert!(refusal.message.contains(detail), "{refusal:?}");
+    }
     assert_frozen(apply_deployment(dir.path(), None, &owner(), |_, _, _| {}).await);
     assert!(!dir.path().join(CLUSTER_STATE_FILE).exists());
 
@@ -1136,7 +1140,7 @@ async fn permission_freezes_cover_both_policies_and_every_deployment_path() {
     let source = fs::read_to_string(&config)
         .unwrap()
         .replace("graphs:\n", "graphs:\n  second:\n    schema: ./people.pg\n");
-    let cluster = fs::read_to_string(&management).unwrap();
+    let cluster = fs::read_to_string(&management).unwrap().replace("configure-cluster", "owners' rule");
     let frozen =
         format!("{cluster}invariants: [no_new_graph_permissions, no_new_cluster_permissions]\n");
     let graph = r#"
@@ -1145,7 +1149,7 @@ protected_branches: [main, hidden]
 groups:
   viewers: [reader, former]
 rules:
-  - id: view
+  - id: team's view
     allow: {actors: {group: viewers}, actions: [read], branch_scope: unprotected}
 "#;
     fs::write(&config, &source).unwrap();
@@ -1156,6 +1160,7 @@ rules:
     let before = fs::read(&ledger).unwrap();
     let member = graph.replace("[reader, former]", "[reader, former, new]");
     let actor = IdentityAuthorization::authenticated("principal:owner").unwrap();
+    let evidence = plan_config_dir_authorized(dir.path(), &actor).await.authorization.unwrap();
     let unprotected = graph.replace("[main, hidden]", "[main]");
     let rebound = source.replace("[knowledge]", "[second]");
     let catalogue = source.replace("[knowledge]", "[og_catalog]");
@@ -1177,6 +1182,23 @@ rules:
             plan.plan.diagnostics.iter().any(invariant_violation),
             "{plan:?}"
         );
+        // Reauthorization does not run the plan preflight. The invariant
+        // must reject this request before comparing stale plan evidence.
+        let refusal = authorize_apply_plan(dir.path(), &actor, &evidence).await.unwrap_err();
+        assert!(invariant_violation(&refusal), "{refusal:?}");
+        let details = if manager == &promoted {
+            &["new", "config_manage", "owners' rule", "owners"][..]
+        } else {
+            &["read", "team's view", "viewers"][..]
+        };
+        for detail in details {
+            assert!(refusal.message.contains(detail), "{refusal:?}");
+        }
+        if rules == member {
+            for detail in ["new", "unprotected"] {
+                assert!(refusal.message.contains(detail), "{refusal:?}");
+            }
+        }
         assert_frozen(apply_deployment(dir.path(), None, &owner(), |_, _, _| {}).await);
         assert_eq!(fs::read(&ledger).unwrap(), before);
     }

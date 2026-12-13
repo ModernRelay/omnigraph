@@ -106,6 +106,56 @@ theorem narrowing {old new k} (safe : k = .graph → noIndirectReads new)
   intro c
   cases k <;> cases c <;> simp_all [violations_iff, failed]
 
+/-- Per-graph projection of a terminal receipt. Rust checks that the
+retained sequence starts with an empty base and reaches the current
+revision. A gap, eviction or outstanding attempt yields no history. -/
+structure Attempt where
+  input : String
+  converged : Bool
+  uncreated : Bool
+
+/-- An absent graph may finish only the same interrupted installation.
+Input identity binds the entire captured deployment, including the graph
+policy. Currently installed grants are never replaced by a receipt. -/
+def retryBaseline (old new : Bundle) (input : String) (history : List Attempt)
+    (absent : Bool) : Bundle :=
+  if absent && !history.isEmpty &&
+      history.all (fun a => a.input == input && !a.converged && a.uncreated)
+  then new else old
+
+/-- Under a freeze, a gain relative to the achieved state can pass the
+graph check exactly when it completes the original baseline. An enabled
+static check and the current actor's authorization remain necessary. -/
+theorem retry_iff {old new : Bundle} {applied proposed : List Constraint}
+    (freeze : .noNewGraphPermissions ∈ applied)
+    (gain : noGains old new .graph = false)
+    (input : String) (history : List Attempt) (absent authorized : Bool) :
+    (authorized ∧ violations (retryBaseline old new input history absent) new
+      applied proposed .graph false = []) ↔
+    authorized ∧ absent ∧ history ≠ [] ∧
+      (∀ a ∈ history, a.input = input ∧ a.converged = false ∧ a.uncreated) ∧
+      ((.noIndirectReads ∈ applied ∨ .noIndirectReads ∈ proposed) → noIndirectReads new) := by
+  have baseline : noGains (retryBaseline old new input history absent) new .graph ↔
+      absent ∧ history ≠ [] ∧
+      ∀ a ∈ history, a.input = input ∧ a.converged = false ∧ a.uncreated := by
+    simp [retryBaseline, List.all_eq_true, and_assoc]
+    split <;> simp_all [unchanged]
+  rw [List.eq_nil_iff_forall_not_mem]
+  constructor
+  · rintro ⟨auth, clean⟩
+    have noGain := clean .noNewGraphPermissions
+    simp [violations_iff, failed, freeze] at noGain
+    obtain ⟨missing, retained, exactInputs⟩ := baseline.mp noGain
+    refine ⟨auth, missing, retained, exactInputs, ?_⟩
+    have staticCheck := clean .noIndirectReads
+    simpa [violations_iff, failed] using staticCheck
+  · rintro ⟨auth, missing, retained, exactInputs, safe⟩
+    have noGain := baseline.mpr ⟨missing, retained, exactInputs⟩
+    refine ⟨auth, ?_⟩
+    intro c
+    cases c <;> simp [violations_iff, failed, noGain]
+    exact safe
+
 def aliceRead : Rule :=
   { members := ["alice"], actions := [.read], source := some (.only .unprotected) }
 

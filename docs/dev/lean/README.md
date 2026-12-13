@@ -201,6 +201,13 @@ creator groups together violate it. The proof compares one resolved
 resource at a time. Rust supplies the resource bindings and deployment
 stage.
 
+For a graph missing after a failed first installation, `retry_iff` proves
+that under a graph freeze a gain over the achieved state requires current
+authority, a complete history of attempts at the same input that never
+created the graph and any required static check. Rust verifies the receipt
+sequence and revision chain and binds the input digest to the captured
+sources. The proof takes that validated history as an input.
+
 ## Who can grant themselves access?
 
 An actor with `config_manage` can replace both cluster and graph policies.

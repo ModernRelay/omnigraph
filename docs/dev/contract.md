@@ -308,6 +308,9 @@ require current authority for every effect. Only full cluster management
 can change the cluster policy. Graph permissions remain independent.
 An installation must satisfy the declared policy constraints of both
 revisions. The first installation establishes the permission baseline.
+An interrupted installation can finish its original graph grants only
+under current authority with the same captured input and a complete
+record of unsuccessful attempts from the empty base.
 The CLI,
 HTTP and MCP share one list of operations, one set of error codes and one
 failure shape; the embedded engine returns its own error type.

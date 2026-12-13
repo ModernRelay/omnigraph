@@ -285,6 +285,12 @@ Applied and proposed constraints both bind the deployment. Inspect
 `policy_invariant_violation` before proceeding. Relaxing a constraint
 requires a separate authorized policy change.
 
+After an interrupted first deployment, reconcile the original ID. To
+finish creating a missing graph under the freeze, use a new ID, current
+authority and the exact original input while every incomplete receipt is
+retained. A management-only `bootstrap_serving` cannot set the graph
+freeze. Deploy graph grants before enabling it.
+
 ## Direct access is a separate trust boundary
 
 Served requests always use the server's policy engine. Embedded engine hosts

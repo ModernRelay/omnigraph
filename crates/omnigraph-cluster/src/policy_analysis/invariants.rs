@@ -5,12 +5,25 @@ use omnigraph_policy::{PolicyComparison, PolicyEngine, PolicyInvariant, PolicyRe
 
 use crate::authorization::AppliedPolicies;
 use crate::policy_binding::{CLUSTER_SCOPE, Scope};
-use crate::{CapturedDeployment, Diagnostic};
+use crate::{CapturedDeployment, ClusterState, Diagnostic, unfinished_initial_graphs};
+use std::collections::BTreeSet;
 
 pub(crate) fn enforce_captured(
     bundle: &CapturedDeployment,
-    applied: Option<&AppliedPolicies>,
+    current: Option<(&ClusterState, &AppliedPolicies)>,
 ) -> Result<(), Diagnostic> {
+    let applied = current.map(|(_, policies)| policies);
+    let unfinished = match current {
+        Some((state, policies))
+            if policies.cluster().is_some_and(|p| {
+                p.invariants()
+                    .contains(&PolicyInvariant::NoNewGraphPermissions)
+            }) =>
+        {
+            unfinished_initial_graphs(state, bundle)?
+        }
+        _ => BTreeSet::new(),
+    };
     enforce(
         bundle.resources.values().filter_map(|resource| {
             let bindings = resource.applies_to.as_deref()?;
@@ -20,6 +33,7 @@ pub(crate) fn enforce_captured(
             ))
         }),
         applied,
+        &unfinished,
     )
 }
 
@@ -29,6 +43,7 @@ pub(crate) fn enforce_captured(
 pub(crate) fn enforce<'a>(
     inputs: impl Iterator<Item = (&'a [String], Option<&'a str>)> + Clone,
     applied: Option<&AppliedPolicies>,
+    unfinished: &BTreeSet<&str>,
 ) -> Result<(), Diagnostic> {
     let source = |text: Option<&'a str>| {
         text.ok_or_else(|| {
@@ -58,9 +73,9 @@ pub(crate) fn enforce<'a>(
     }
     let check = |path: &str, comparison: PolicyComparison<'_>, kind| {
         let violations = comparison
-            .violations(before, after, kind, applied.is_none())
+            .violation_details(before, after, kind, applied.is_none())
             .map_err(|e| Diagnostic::error("policy_analysis_failed", path, e.to_string()))?;
-        for constraint in violations {
+        for (constraint, cause) in violations {
             if constraint == PolicyInvariant::NoIndirectReads
                 && Scope::parse(path) == Some(Scope::Graph(CATALOGUE_SCOPE))
             {
@@ -70,10 +85,10 @@ pub(crate) fn enforce<'a>(
             return Err(Diagnostic::error(
                 "policy_invariant_violation",
                 path,
-                format!(
-                    "The proposed permissions violate {} on {path}.",
+                crate::deployment::bounded_message(format!(
+                    "The proposed permissions violate {} on {path}. {cause}",
                     constraint.as_str()
-                ),
+                )),
             ));
         }
         Ok(())
@@ -93,9 +108,14 @@ pub(crate) fn enforce<'a>(
             let old = applied.and_then(|policies| policies.graph(graph));
             let next = PolicyEngine::load_graph_from_source(source(text)?, graph)
                 .map_err(|e| Diagnostic::error("policy_invalid", path, e.to_string()))?;
+            // Restore only a missing comparison baseline. Authorization
+            // uses the actual applied policies and static checks still run.
+            let baseline = old
+                .as_deref()
+                .or_else(|| unfinished.contains(graph).then_some(&next));
             check(
                 path,
-                PolicyComparison::new(old.as_deref(), Some(&next)),
+                PolicyComparison::new(baseline, Some(&next)),
                 PolicyResourceKind::Graph,
             )?;
         }

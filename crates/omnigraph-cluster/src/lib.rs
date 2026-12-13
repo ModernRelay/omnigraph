@@ -170,9 +170,11 @@ pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
         for (address, bindings, source) in inputs.clone() {
             policy_analysis::analyze(address, bindings, source, &mut outcome.diagnostics);
         }
-        if let Err(diagnostic) =
-            policy_analysis::enforce(inputs.map(|(_, bindings, source)| (bindings, source)), None)
-        {
+        if let Err(diagnostic) = policy_analysis::enforce(
+            inputs.map(|(_, bindings, source)| (bindings, source)),
+            None,
+            &BTreeSet::new(),
+        ) {
             outcome.diagnostics.push(diagnostic);
         }
     }

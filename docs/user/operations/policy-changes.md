@@ -94,7 +94,10 @@ Run `omnigraph cluster validate --config ./company-brain` to check the
 candidate for indirect reads. Run a plan against the target to compare
 grants. Direct and served deployments check constraints before applying
 effects. A violation returns `policy_invariant_violation` with the
-constraint and affected scope.
+constraint and affected scope. For a refused grant, the message identifies
+the first affected actor, action, branch classes and a granting rule and
+group. For an indirect read, it describes the transfer and its permits.
+Long messages are marked as truncated.
 
 The first deployment sets the baseline for both permission comparisons.
 Later deployments must satisfy the constraints in **both** the applied
@@ -103,6 +106,20 @@ it forbids in the same deployment fails. To relax the constraint, have
 a cluster manager deploy its removal separately, then review the new
 grant in another plan. Revocations and equivalent rewrites are allowed
 under the two permission freezes.
+
+If the first deployment stops before creating a graph, reconcile its
+original ID. A terminal receipt records what happened. To finish installing
+the graph under a freeze, submit the **same captured input** with a new ID
+and current deployment authority. This requires the full sequence of
+incomplete receipts from the first attempt. A changed source fails this
+check. Accepting another input or losing the first receipt ends this option.
+To recover after that, deploy the removal of the freeze separately, install
+the intended grants, then re-enable it.
+
+The [S3 serving bootstrap](../clusters/index.md#first-boot-from-a-bootstrap-receipt)
+installs only a management policy. It refuses `no_new_graph_permissions`
+because it has no graph grants to preserve. Install the graph and catalogue
+grants first and enable the freeze in a later deployment.
 
 For Alice's existing fork, `no_indirect_reads` alone can miss a transfer
 split across two deployments. If the second deployment removes creation

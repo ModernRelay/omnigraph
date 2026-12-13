@@ -237,6 +237,30 @@ impl PolicyInvariant {
     }
 }
 
+impl PermissionDelta<'_> {
+    fn gain_reason(&self) -> String {
+        let mut reason = format!("{:?} gains {}", self.actor, self.action);
+        let label = |protected| if protected { "protected" } else { "unprotected" };
+        for (slot, pair) in [("branch", self.branch), ("destination", self.target_branch)] {
+            if let Some((old, new)) = pair {
+                reason.push_str(&format!(" ({slot} {}", label(new)));
+                if old != new {
+                    reason.push_str(&format!(", previously {}", label(old)));
+                }
+                reason.push(')');
+            }
+        }
+        if self.action == PolicyAction::Read && self.branch.is_none() {
+            reason.push_str(" (no branch specified)");
+        }
+        if let Some(grant) = self.after.first() {
+            reason.push_str(&format!(" via rule {:?} for group {:?}", grant.rule, grant.group));
+        }
+        reason.push('.');
+        reason
+    }
+}
+
 impl PolicyComparison<'_> {
     /// Both cluster bundles constrain this step. A fresh installation
     /// establishes the baseline for the two permission comparisons.
@@ -247,6 +271,19 @@ impl PolicyComparison<'_> {
         kind: PolicyResourceKind,
         bootstrap: bool,
     ) -> Result<Vec<PolicyInvariant>> {
+        Ok(self.violation_details(applied, proposed, kind, bootstrap)?
+            .into_iter().map(|(constraint, _)| constraint).collect())
+    }
+
+    /// A deterministic witness for each failed constraint, using candidate
+    /// policy names only. No branch inventory or historical rows are needed.
+    pub fn violation_details(
+        &self,
+        applied: Option<&PolicyEngine>,
+        proposed: Option<&PolicyEngine>,
+        kind: PolicyResourceKind,
+        bootstrap: bool,
+    ) -> Result<Vec<(PolicyInvariant, String)>> {
         use PolicyInvariant::*;
         let graph = kind == PolicyResourceKind::Graph;
         let mut violations = Vec::new();
@@ -257,27 +294,19 @@ impl PolicyComparison<'_> {
             .copied()
             .collect::<BTreeSet<_>>();
         for constraint in constraints {
-            let violated = match constraint {
-                NoIndirectReads => {
-                    graph
-                        && self
-                            .after
-                            .map(PolicyEngine::indirect_read)
-                            .transpose()?
-                            .flatten()
-                            .is_some()
+            let cause = match constraint {
+                NoIndirectReads if graph => self.after.map(PolicyEngine::first_indirect_read)
+                    .transpose()?.flatten().map(|finding| finding.to_string()),
+                NoNewGraphPermissions | NoNewClusterPermissions
+                    if !bootstrap && graph == (constraint == NoNewGraphPermissions) => {
+                    self.changes(graph)?.iter()
+                        .find(|d| d.change == PermissionChange::Gained)
+                        .map(PermissionDelta::gain_reason)
                 }
-                NoNewGraphPermissions | NoNewClusterPermissions => {
-                    !bootstrap
-                        && graph == (constraint == NoNewGraphPermissions)
-                        && self
-                            .changes(graph)?
-                            .iter()
-                            .any(|d| d.change == PermissionChange::Gained)
-                }
+                _ => None,
             };
-            if violated {
-                violations.push(constraint);
+            if let Some(cause) = cause {
+                violations.push((constraint, cause));
             }
         }
         Ok(violations)

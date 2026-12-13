@@ -755,7 +755,21 @@ run over captured policy bytes. Source validation checks indirect reads.
 Deployment compares both revisions under the union of their constraints
 after loading the applied authority and before effects. A fresh cluster
 sets the initial baseline. An unbound graph in an existing cluster has
-zero policy grants. Branch observations remain advisory, so enforcement
+zero policy grants. If the first graph creation failed, a fresh deployment
+may compare a still-missing graph against its original authorized input.
+The retained results must span sequence 1 through the current revision,
+start from an empty base and show only nonconverged attempts with the
+same input digest. Every attempt must have refused or skipped that graph.
+The ledger keeps at most 32 results and 4 MiB of result data. Eviction
+ends this option. No retained result grants authority or replays effects.
+
+The management-only `bootstrap_serving` path refuses a graph permission
+freeze before taking the lock. Standalone server constructors reject
+deployment constraints with `InsertError::UnmanagedPolicyInvariants`.
+Use the cluster's applied management policy for these checks. Rust callers
+matching `InsertError` exhaustively must handle the additional variant.
+
+Branch observations remain advisory, so enforcement
 does not depend on a potentially stale listing. Rust literals for
 `PolicyConfig` include the `invariants` list.
 
