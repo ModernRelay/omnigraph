@@ -200,6 +200,12 @@ exists. It does not inspect graph data, predict which changes survive a
 merge or check sharing between different actors. A warning leaves validation
 success and permissions unchanged.
 
+The check considers one applied policy at a time. Someone who can create
+a branch today might gain permission to read it tomorrow. Neither policy
+alone needs to trigger a warning. Removing `branch_create` leaves existing
+forks in place. When changing access, review which existing branches the
+actor can still query or export, including snapshots inherited from `main`.
+
 Edit the policy file or its `applies_to` bindings, then run
 `cluster apply --target NAME --config DIR` using a registered server target.
 The server finishes admitted requests before activating matching HTTP and

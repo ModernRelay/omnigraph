@@ -3065,16 +3065,6 @@ fn statement_request(path: &str, token: &str, source: &str) -> Request<Body> {
         .unwrap()
 }
 
-fn assert_forbidden(status: StatusCode, body: Value, what: &str) {
-    assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
-    let error: ErrorOutput = serde_json::from_value(body).unwrap();
-    assert_eq!(
-        error.code,
-        Some(omnigraph_server::api::ErrorCode::Forbidden),
-        "{what}"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn branch_statements_take_their_routes_policy_decision() {
     let (_temp, app) = app_for_loaded_graph_with_auth_tokens_and_policy(

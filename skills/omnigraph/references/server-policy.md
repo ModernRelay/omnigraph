@@ -257,6 +257,9 @@ indirect read. Review the named actor's combined grants. The actor can use
 `branch_create` or `branch_merge` and can query or export the destination
 but can do neither on the source. The check reports one potential case,
 including future branches, without changing permissions.
+The warning covers one applied policy. Review existing forks when changing
+grants or protected names. Removing `branch_create` leaves inherited data
+available to anyone with current `read` or `export` on the fork.
 
 ## Direct access is a separate trust boundary
 

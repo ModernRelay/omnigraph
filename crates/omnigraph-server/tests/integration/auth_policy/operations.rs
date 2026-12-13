@@ -5,7 +5,6 @@
 
 use super::*;
 use axum::Router;
-use std::collections::BTreeMap;
 use tempfile::TempDir;
 
 const FORK: &str = include_str!("../../../../omnigraph-policy/examples/fixtures/fork.yaml");
@@ -48,20 +47,6 @@ struct Case {
     original: String,
 }
 
-// Inspect the fixture independently of the tested actor, who may lack even
-// permission to list branches. A refusal must preserve every head (E6).
-async fn heads(db: &Omnigraph) -> BTreeMap<String, String> {
-    let listing = Box::pin(db.branch_list_detailed(&mut |_| true))
-        .await
-        .unwrap();
-    assert_eq!(listing.branches.len(), listing.details.len());
-    listing
-        .details
-        .into_iter()
-        .map(|d| (d.name, d.head.unwrap().graph_commit_id))
-        .collect()
-}
-
 impl Case {
     async fn open(label: &'static str, policy: &'static str) -> Self {
         const SPECS: &[(&str, &str, bool)] = &[
@@ -92,7 +77,7 @@ impl Case {
         let db = Box::pin(Omnigraph::open(graph.to_str().unwrap()))
             .await
             .unwrap();
-        let original = heads(&db).await["main"].clone();
+        let original = branch_heads(&db).await["main"].clone();
         Self {
             label,
             app,
@@ -121,7 +106,7 @@ impl Case {
         expected: Outcome,
     ) -> Value {
         let before = if matches!(expected, Forbidden | Hidden) || input["dry_run"] == true {
-            Some(heads(&self.fixture).await)
+            Some(branch_heads(&self.fixture).await)
         } else {
             None
         };
@@ -170,7 +155,7 @@ impl Case {
             }
         }
         if let Some(before) = before {
-            assert_eq!(before, heads(&self.fixture).await, "{operation}");
+            assert_eq!(before, branch_heads(&self.fixture).await, "{operation}");
         }
         let decision = if status.is_success() { "allow" } else { "deny" };
         println!(
@@ -281,13 +266,13 @@ pub(super) async fn transfers() {
     assert_eq!(names(&merged), names(&advanced));
 
     // A missing base gets its own error before the load can fork.
-    let before = heads(&case.fixture).await;
+    let before = branch_heads(&case.fixture).await;
     let mut missing = load();
     missing.as_object_mut().unwrap().remove("from");
     let (status, body) = json_response(&case.app, Case::post("member", "/load", missing)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert!(body["error"].as_str().unwrap().contains("pass `from`"));
-    assert_eq!(before, heads(&case.fixture).await);
+    assert_eq!(before, branch_heads(&case.fixture).await);
 
     case.check("other", "fork-load", "/load", load(), Forbidden)
         .await;

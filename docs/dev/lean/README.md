@@ -4,7 +4,7 @@
 reveal a snapshot the caller cannot read directly.** The distinction matters for
 agents that work on short-lived branches of a shared graph.
 
-`Contract: keeps E6, branch:1`. The [contract](../contract.md) leaves D9 open.
+`Contract: keeps E6, branch:1, branch:4`. The [contract](../contract.md) leaves D9 open.
 The [verification project](../../../verification/lean/) checks the policy
 model and compares it with the Rust engine and the HTTP server. The
 [validation warning](../../user/operations/policy.md#validate-and-test) is
@@ -83,6 +83,55 @@ a branch already requires the corresponding creation grant.
 The warning describes a possibility. It does not predict branch existence,
 current contents, a successful merge, or what another actor might publish.
 
+## Changes over time
+
+**Revoking creation prevents the next fork.** A new query of an existing
+fork depends on the caller's current grants and the fork's current protection
+class. The server finishes already admitted requests under their original
+policy (E6). Revocation cannot recall data a caller has already received.
+
+Here is one sequence from the [live deployment test](../../../crates/omnigraph-server/tests/boot_settings.rs).
+Only `main` starts protected. The member initially has `branch_create` and
+`read` on unprotected branches. The member cannot query `main` at any step.
+
+| Change | What a new request by the member can see |
+|---|---|
+| Fork `scratch` from `main` at commit 1 | A query of `scratch` returns commit 1. |
+| Publish commit 2 on `main`, then remove the creation grant | A second fork is denied. A query of `scratch` still returns commit 1. |
+| Protect `scratch` | A query is denied. The branch still points to commit 1. |
+| Remove that protection | The same query returns commit 1 again. |
+| Replace `read` with `export` | A query is denied. Export returns the rows from commit 1. |
+| Move the member to a different group granting the same export | Export still succeeds. |
+| Remove the remaining grants | Both query and export are denied. |
+
+[Temporal.lean](../../../verification/lean/Temporal.lean) separates a branch's
+name, lifetime, head commit and protection class. `inherited_access` proves
+the query and export conditions for **any** reader after arbitrarily many
+policy replacements and changes elsewhere. The fork must remain untouched.
+`fresh_lifetime` proves that a successful recreation under the same name
+starts a different lifetime, even at the same commit. The lifetime number is
+an abstraction in Lean. The HTTP test compares actual head IDs and rows.
+In `reused_name`, an operator deletes `scratch` and recreates it from commit
+2. With the same read permission, the member now sees commit 2 there.
+This requires a new publication by the operator. Advancing `main` alone
+never updates the old fork.
+
+**Two policies can each pass the warning check and still expose a snapshot.**
+First grant only creation on unprotected branches. The member forks `sealed`
+from `main` but cannot see rows on either branch. Then replace creation with
+read on unprotected branches. The member can now read the inherited snapshot
+on `sealed`. Neither policy alone combines the two permissions.
+`clean_views_can_expose` proves this case and the server test reproduces it.
+
+`temporal_paths` gives a sufficient condition for the caller guarantee over
+any chain of successful forks by the same actor. Each creation must pass
+the static check and each policy replacement must preserve or narrow the
+set of actors who can query or export each live branch. Then a caller who
+can see the carried snapshot at the end could see it at its source at the
+start. The second condition would also restrict intentional grants. The
+current validator checks one applied policy and leaves that choice to the
+operator.
+
 ## Proofs and implementation boundaries
 
 [Model.lean](../../../verification/lean/Model.lean) defines the permit fragment,
@@ -100,6 +149,7 @@ behind those definitions on concrete cases.
 | [Branches.lean](../../../verification/lean/Branches.lean) | Current checks, a candidate source guard, an executable consistency check, counterexamples and path closure. | [branch_create_body, authorize_load_scope, admit_branch_merge](../../../crates/omnigraph-server/src/handlers.rs), [engine branch checks](../../../crates/omnigraph/src/db/omnigraph.rs), [merge](../../../crates/omnigraph/src/exec/merge.rs) and [load](../../../crates/omnigraph/src/loader/mod.rs) |
 | [Operations.lean](../../../verification/lean/Operations.lean) | `no_new_snapshot` connects the first promise to the creator's actual observation in the fork model. Stored invocation needs both grants. Merge preview and publication have different permissions. | [Server handlers](../../../crates/omnigraph-server/src/handlers.rs) and [branch semantics](../contract.md#branch) |
 | [Operations.lean](../../../verification/lean/Operations.lean) | A caller without `config_manage` cannot install a grant by repeatedly proposing edits. An existing manager can change a subsequent read decision. | [authorize_candidate](../../../crates/omnigraph-cluster/src/authorization.rs) and [applied policy](../../user/operations/policy.md) |
+| [Temporal.lean](../../../verification/lean/Temporal.lean) | Retained snapshots, revocation, reclassification, name reuse and caller visibility along chains of forks. | [Live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) and [branch semantics](../contract.md#branch) |
 
 The input is a successfully parsed bundle with canonical names, unique rule
 IDs and resolved group members. The model checks the action, scope and
@@ -113,10 +163,11 @@ The proofs quantify over policies in this model. The Rust comparison below
 checks selected inputs against real Cedar. It provides evidence for the
 translation, with no formal verification of Rust, Cedar internals, YAML parsing,
 HTTP routing, token handling, concurrent policy replacement or storage.
-The transfer analysis assumes an installed policy and holds membership and
-branch classification fixed. Branch classes alone cannot establish that a
-name is live, a destination is fresh, or a merge succeeds. The path proof
-excludes policy changes, history replay, error messages and other channels.
+The class-based transfer analysis in `Branches.lean` holds membership and
+classification fixed. `Temporal.lean` orders successful installations,
+publications and retirements between requests. It tracks named forks from
+live heads. It excludes transfers through merges, historical replay,
+in-flight requests, error messages and other channels.
 Direct reads, no-policy modes and trusted storage access have separate
 [contract boundaries](../contract.md#boundary).
 
@@ -157,7 +208,7 @@ and tests have no Lean dependency. [check.sh](../../../verification/lean/check.s
 keeps generated programs, compiled proofs and comparisons in a temporary
 directory. It fails at the first unsuccessful stage.
 
-1. Compile with warnings as errors, replay the modules through `leanchecker`
+1. Compile with warnings as errors, replay each module in a separate `leanchecker` process
    and [audit theorem dependencies](../../../verification/lean/Check.lean)
    against the standard axioms.
 2. Compare the [fixed table](../../../verification/lean/DecisionTable.lean)
@@ -170,7 +221,8 @@ directory. It fails at the first unsuccessful stage.
    500 distinct accepted policies and additional invalid cases. A failure
    names the seed, case, loader and policy.
 4. Compare [expected operations](../../../verification/lean/OperationTable.lean)
-   with [in-process HTTP observations](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs).
+   with [in-process HTTP observations](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs)
+   and [requests across live deployments](../../../crates/omnigraph-server/tests/boot_settings.rs).
    The server test checks statuses, rows and unchanged heads on denial. It
    labels snapshots by commit equality so a fresh run can use different IDs.
    The proposed #1586 guard is checked in Lean only.
@@ -187,4 +239,4 @@ witness if one exists. A denial carries no ID.
 Review any change to a theorem's premises, the comparison inputs or a
 counterexample together with the [contract](../contract.md#citing) and
 the owning Rust tests. The [upgrade proposal](lean-upgrade-proposal.md)
-records the acceptance criteria and the two deferred proof obligations.
+records the acceptance criteria and the deferred Cedar equivalence proof.

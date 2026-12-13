@@ -6,13 +6,14 @@ combined grants allow both steps. A later write to `main` leaves the fork
 at its original head. The [audit](README.md) now compares that sequence
 with the in-process server alongside the individual policy decisions.
 
-`Contract: keeps E6, branch:1`. The [contract](../contract.md#decisions)
+`Contract: keeps E6, branch:1, branch:4`. The [contract](../contract.md#decisions)
 leaves D9 open. The implementation adds an advisory to `policy validate`.
 It changes no permission, policy format or deployment behavior.
 
 ## Implementation status
 
-Sections 1–7 are implemented. Section 8 remains deferred. The Lean sources
+Sections 1–8 are implemented. The separate proof of equivalence with Cedar
+remains deferred. The Lean sources
 live in [verification/lean](../../../verification/lean/) in the same checkout
 as the policy engine. See [the audit guide](README.md#reproduce) for commands
 and proof boundaries.
@@ -26,6 +27,7 @@ and proof boundaries.
 | §5 Cedar | [Duplicate-permit proof](../../../verification/lean/Policy.lean) and [statement of assumptions](README.md#relationship-to-cedar) |
 | §6 Indirect reads | [Soundness and completeness](../../../verification/lean/Branches.lean) for the caller under `seesRows`, plus comparison of the first witness |
 | §7 CI | [Test Workspace](../../../.github/workflows/ci.yml) runs the check on full CI builds |
+| §8 Changes over time | [Temporal proofs](../../../verification/lean/Temporal.lean) and 22 observations across nine [live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) |
 
 The original review on 2026-12-13 at `a544031e` compared 390 fixed inputs.
 The expanded matrix adds reversed rule IDs and two export-only cases. Its
@@ -172,15 +174,25 @@ engine, cluster, lockfile or toolchain.
 **Done when** a failed proof, kernel replay, axiom audit or comparison fails
 the job and the log identifies the failing check or differing case.
 
-### 8. Defer two larger proofs
+### 8. Changes over time
 
-**Changes over time.** Define which access should survive revocation or
-reclassification for data already inherited. Track branch identity separately
-from its protection class. Model those transitions before extending the
-fixed-policy path results. The [TLA+ models](../tla/README.md) provide
-examples of reasoning about operation order.
+Track branch lifetimes and commits independently of protection class. Use
+the grants and classification in effect when each new request is admitted.
+Removing `branch_create` alone prevents a new fork and leaves the inherited
+snapshot on an existing fork. Query and export each require their own current
+permission. Compare those results with one running server across changes
+to membership, grants and protected names.
 
-**Equivalence with Cedar.** Keep the main audit standalone. For a separate
+**Done when** the model proves which snapshot survives unrelated changes,
+distinguishes name reuse, and states what additional assumption extends the
+caller guarantee to a chain of forks across policy changes. Include a server
+case where two individually warning-free policies expose an inherited
+snapshot in sequence. The [audit](README.md#changes-over-time) explains why
+the current warning cannot detect this case.
+
+## Deferred proof of equivalence with Cedar
+
+Keep the main audit standalone. For a separate
 proof, pin the [tested Cedar revision](https://github.com/cedar-policy/cedar-spec/blob/b182068fb59ab06789b565e177156b7abceeafce/cedar-lean/lean-toolchain)
 and its dependencies. It uses Lean and Batteries 4.36.0. The full upstream
 directory contains 408 Lean files. [Cargo.lock](../../../Cargo.lock) pins

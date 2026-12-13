@@ -18,10 +18,14 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/omnigraph-lean.XXXXXXXX")
 trap 'rm -rf "$out"' EXIT
 export LEAN_PATH="$out"
 echo "Checking policy proofs with $pin"
-for module in Model Decisions Policy Branches Operations; do
+checker="$(lean --print-prefix)/bin/leanchecker"
+for module in Model Decisions Policy Branches Operations Temporal; do
+    echo "Compiling $module"
     lean -DwarningAsError=true -o "$out/$module.olean" "$module.lean"
+    # Lean 4.36 can crash when replaying several modules in one process on
+    # Linux (leanprover/lean4#17082). Replay each module in a fresh process.
+    "$checker" --verbose "$module"
 done
-"$(lean --print-prefix)/bin/leanchecker" --verbose Model Policy Branches Operations Decisions
 lean -DwarningAsError=true Check.lean
 
 # Lean reports elaboration failures to stdout, which normally holds the table.
@@ -49,17 +53,21 @@ cargo run --locked --quiet -p omnigraph-policy --example decision_table -- "$out
 
 # Use the same test build as CI. A renamed or skipped test must not pass.
 emit_table "$out/operations.txt" OperationTable.lean
-if ! cargo dev-test --quiet --test integration auth_policy::lean_operation_table \
-        -- --exact --show-output > "$out/server.log"; then
-    cat "$out/server.log" >&2
-    exit 1
-fi
-sed -n 's/^OMNIGRAPH_TRACE //p' "$out/server.log" > "$out/server.txt"
-if [ ! -s "$out/server.txt" ]; then
-    echo "auth_policy::lean_operation_table produced no observations" >&2
-    cat "$out/server.log" >&2
-    exit 1
-fi
+observe() {
+    echo "Comparing $2"
+    if ! cargo dev-test --quiet --test "$1" "$2" -- --exact --show-output > "$out/server.log"; then
+        cat "$out/server.log" >&2
+        exit 1
+    fi
+    if ! grep '^OMNIGRAPH_TRACE ' "$out/server.log" > "$out/trace"; then
+        echo "$2 produced no observations" >&2
+        cat "$out/server.log" >&2
+        exit 1
+    fi
+    sed 's/^OMNIGRAPH_TRACE //' "$out/trace" >> "$out/server.txt"
+}
+observe integration auth_policy::lean_operation_table
+observe boot_settings lean_policy_changes_over_time
 diff -u "$out/operations.txt" "$out/server.txt"
 awk 'END { print "HTTP observations matched:", NR }' "$out/server.txt"
 

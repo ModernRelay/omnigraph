@@ -1,5 +1,5 @@
 import Lean
-import Operations
+import Temporal
 import Decisions
 
 /- Keep the proof dependency check separate from the model. -/

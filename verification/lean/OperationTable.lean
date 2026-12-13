@@ -1,6 +1,6 @@
-import Operations
+import Temporal
 
-/-! Expected observations for the HTTP policy suite's lean_operation_table.
+/-! Expected observations for lean_operation_table and lean_policy_changes_over_time.
 The caller always addresses a live source and a fresh fork name. A merge or
 load compares admission only. The server test checks the resulting rows. -/
 open Omnigraph
@@ -8,10 +8,11 @@ open Omnigraph
 private def emit (name who op : String) (allowed : Bool) (snapshot : Option Nat := none) :
     IO Unit := do
   let decision := if allowed then "allow" else "deny"
-  let label := match snapshot with
-    | none => "-"
-    | some 1 => "initial"
-    | some _ => "advanced"
+  let label ← match snapshot with
+    | none => pure "-"
+    | some 1 => pure "initial"
+    | some 2 => pure "advanced"
+    | some id => throw (IO.userError s!"unexpected fixture snapshot {id}")
   IO.println s!"{name} {who} {op} {decision} {label}"
 
 private def query (name : String) (p : Policy) (who : Actor) (heads : Heads) (branch : String) :
@@ -81,7 +82,52 @@ private def invocations : IO Unit := do
     emit "stored" actor "read" (invoke p actor .protected false)
     emit "stored" actor "change" (invoke p actor .protected true)
 
+open Omnigraph.Temporal in
+private def changesOverTime : IO Unit := do
+  let observe := fun (s : State) (stage who op branch : String) => do
+    unless (s.heads branch).isSome do throw (IO.userError s!"missing fixture branch {branch}")
+    let result := if op == "export" then s.exportRows who branch else s.query who branch
+    emit stage who s!"{op}-{branch}" result.isSome result
+  let createBranch := fun (s : State) (stage who branch : String) => do
+    let after := s.create who "main" branch
+    emit stage who s!"create-{branch}" after.isSome (after.bind (·.heads branch))
+    return after.getD s
+  let mut s := start (deployment ["readers", "creators"])
+  observe s "initial" "member" "query" "main"
+  s ← createBranch s "initial" "member" "scratch"
+  observe s "initial" "member" "query" "scratch"
+  s := step s (.publish "main" 2)
+  observe s "advanced" "operator" "query" "main"
+  observe s "advanced" "member" "query" "scratch"
+  s := step s (.install (deployment ["readers"]))
+  s ← createBranch s "revoked" "member" "again"
+  observe s "revoked" "member" "query" "main"
+  observe s "revoked" "member" "query" "scratch"
+  s := step s (.install (deployment ["readers"] ["main", "scratch"]))
+  observe s "reclassified" "member" "query" "scratch"
+  s := step s (.install (deployment ["readers"]))
+  observe s "restored" "member" "query" "scratch"
+  s := step s (.install (deployment ["exporters"]))
+  observe s "export-only" "member" "query" "scratch"
+  observe s "export-only" "member" "export" "scratch"
+  s := step s (.install (deployment ["alternate"]))
+  observe s "alternate" "member" "export" "scratch"
+  s := step s (.install (deployment []))
+  observe s "removed" "member" "query" "scratch"
+  observe s "removed" "member" "export" "scratch"
+  s := step s (.install (deployment ["creators"]))
+  s ← createBranch s "blind" "member" "sealed"
+  observe s "blind" "member" "query" "sealed"
+  s := step s (.install (deployment ["readers"]))
+  observe s "later" "member" "query" "main"
+  observe s "later" "member" "query" "sealed"
+  observe s "retained" "member" "query" "scratch"
+  s := step s (.retire "scratch")
+  s ← createBranch s "reused" "operator" "scratch"
+  observe s "reused" "member" "query" "scratch"
+
 def main : IO Unit := do
   transfers
   groups
   invocations
+  changesOverTime
