@@ -613,6 +613,7 @@ pub(super) async fn bootstrap_ledger(
             &BTreeMap::new(),
             &id,
             &input_digest,
+            None,
         ))
         .await?;
         Ok::<_, Diagnostic>(state)
@@ -1505,7 +1506,7 @@ pub async fn prepare_deployment_preview(
     admission: &ClusterAdmission,
     caller: &DeploymentCaller,
 ) -> Result<DeploymentPreview, Diagnostic> {
-    let (store, state, cas, affected_graphs) =
+    let (store, state, cas, affected_graphs, _) =
         capture_deployment_preview(bundle, admission, caller).await?;
     let serving = serve::preview_snapshot_with_store(&store, bundle, &affected_graphs, state, cas)
         .await
@@ -1520,7 +1521,16 @@ async fn capture_deployment_preview(
     bundle: &CapturedDeployment,
     admission: &ClusterAdmission,
     caller: &DeploymentCaller,
-) -> Result<(ClusterStore, ClusterState, String, Vec<String>), Diagnostic> {
+) -> Result<
+    (
+        ClusterStore,
+        ClusterState,
+        String,
+        Vec<String>,
+        AppliedPolicies,
+    ),
+    Diagnostic,
+> {
     if bundle.canonical_root() != admission.canonical_root() {
         return Err(refusal(
             "cluster_admission_root_mismatch",
@@ -1548,7 +1558,7 @@ async fn capture_deployment_preview(
     for graph in &affected_graphs {
         authorize_graph_change(&state, bundle, caller, &policy, graph)?;
     }
-    Ok((store, state, cas, affected_graphs))
+    Ok((store, state, cas, affected_graphs, policy))
 }
 
 /// Observe a captured deployment through the serving owner's existing handles.
@@ -1560,7 +1570,7 @@ pub async fn plan_captured_deployment(
     caller: &DeploymentCaller,
     live_graphs: &BTreeMap<String, std::sync::Arc<Omnigraph>>,
 ) -> Result<PlanOutput, Diagnostic> {
-    let (store, state, cas, affected) =
+    let (store, state, cas, affected, policy) =
         capture_deployment_preview(bundle, admission, caller).await?;
     // Verify the same control payloads and candidate bindings used by preview.
     // This projection reads no graph datasets or source paths on the client.
@@ -1570,6 +1580,7 @@ pub async fn plan_captured_deployment(
     let mut changes =
         crate::diff::diff_state_resources(&state.applied_revision.resources, &bundle.resources);
     let mut diagnostics = Vec::new();
+    let mut review = policy_analysis::PolicyReview::new(&policy, &state, bundle, caller);
     for graph in &affected {
         if !state
             .applied_revision
@@ -1626,8 +1637,14 @@ pub async fn plan_captured_deployment(
             }
             change.migration = Some(migration);
         }
+        if bundle.resources.contains_key(&graph_address(graph)) {
+            review.observe(graph, db).await;
+        }
     }
     annotate_plan_changes(&store, Some(&state), &mut changes, diagnostics.first())?;
+    if !has_errors(&diagnostics) {
+        review.finish(&mut diagnostics);
+    }
     policy_analysis::captured(bundle, &mut diagnostics);
     let mut dependencies = BTreeSet::new();
     for (address, resource) in &bundle.resources {
@@ -1864,7 +1881,7 @@ async fn apply_direct_bundle(
             let id = deployment_id_at(state, requested_id)?;
             prepared = Some(Box::pin(prepare_deployment(
                 &store, &bundle, caller, (state.clone(), cas.to_owned()),
-                &BTreeMap::new(), &id, &input_digest,
+                &BTreeMap::new(), &id, &input_digest, None,
             )).await?);
             Ok(())
         },
@@ -2045,6 +2062,7 @@ pub(super) async fn execute_captured_deployment_in_store(
         live_graphs,
         &id,
         &input_digest,
+        None,
     )
     .await?;
     *effects_started = true;
@@ -2276,6 +2294,7 @@ async fn prepare_deployment(
     live_graphs: &BTreeMap<String, std::sync::Arc<Omnigraph>>,
     id: &str,
     input_digest: &str,
+    plan_diagnostics: Option<&mut Vec<Diagnostic>>,
 ) -> Result<PreparedDeployment, Diagnostic> {
     let (mut state, cas) = captured_state;
     require_deployment_ledger(&state)?;
@@ -2301,6 +2320,11 @@ async fn prepare_deployment(
             "new deployment must use this ledger's exact next sequence",
         ));
     }
+    // Only a plan inspects live forks. Keep observations private until
+    // every affected graph and the complete preparation have succeeded.
+    let mut review = plan_diagnostics
+        .as_ref()
+        .map(|_| policy_analysis::PolicyReview::new(&policy, &state, bundle, caller));
     let (graphs, migrations) = Box::pin(prepare_graphs(
         store,
         &state,
@@ -2309,6 +2333,7 @@ async fn prepare_deployment(
         &policy,
         live_graphs,
         &effects,
+        review.as_mut(),
     ))
     .await?;
     let authorization = DeploymentAuthorization {
@@ -2337,6 +2362,9 @@ async fn prepare_deployment(
     });
     reserve_completion(&mut state, bundle)?;
     validate_state(&state)?;
+    if let (Some(review), Some(diagnostics)) = (review, plan_diagnostics) {
+        review.finish(diagnostics);
+    }
     Ok(PreparedDeployment {
         state,
         cas,
@@ -2354,7 +2382,7 @@ pub async fn preflight_deployment(
     let store = ClusterStore::for_storage_root(bundle.canonical_root())?;
     validate_bundle(bundle, &store.canonical_root()?)?;
     let snapshot = store.read_state(&mut store.observations()).await?;
-    preflight_deployment_at(bundle, caller, snapshot, &store).await
+    preflight_deployment_at(bundle, caller, snapshot, &store, None).await
 }
 
 pub(crate) async fn preflight_deployment_at(
@@ -2362,6 +2390,7 @@ pub(crate) async fn preflight_deployment_at(
     caller: &DeploymentCaller,
     snapshot: crate::store::StateSnapshot,
     store: &ClusterStore,
+    plan_diagnostics: Option<&mut Vec<Diagnostic>>,
 ) -> Result<BTreeMap<String, SchemaMigrationPlan>, Diagnostic> {
     validate_bundle(bundle, &store.canonical_root()?)?;
     let state = match snapshot.state {
@@ -2391,6 +2420,7 @@ pub(crate) async fn preflight_deployment_at(
         &BTreeMap::new(),
         &id,
         &input_digest,
+        plan_diagnostics,
     )
     .await?;
 
@@ -2405,6 +2435,7 @@ async fn prepare_graphs(
     policy: &AppliedPolicies,
     live_graphs: &BTreeMap<String, std::sync::Arc<Omnigraph>>,
     effects: &[AuthorizedEffect],
+    mut review: Option<&mut policy_analysis::PolicyReview>,
 ) -> Result<
     (
         BTreeMap<String, GraphDeployment>,
@@ -2591,6 +2622,9 @@ async fn prepare_graphs(
             migrations.insert(graph.clone(), migration);
         } else {
             entry.observed_manifest_version = snapshot.graph_manifest_version();
+        }
+        if let Some(review) = review.as_deref_mut() {
+            review.observe(&graph, &db).await;
         }
         graphs.insert(graph, entry);
     }

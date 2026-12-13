@@ -50,7 +50,7 @@ theorem deny_iff (rules : List Rule) (who : Actor) (a : Action) (s t : Slot) :
   simp
 
 /-- Each reported rule really grants the request and none are missing. -/
-theorem grantingIds_iff {rules : List NamedRule} {who a s t id} :
+theorem grantingIds_iff {α : Type} {rules : List (α × Rule)} {who a s t id} :
     id ∈ grantingIds rules who a s t ↔ ∃ r, (id, r) ∈ rules ∧ r.grants who a s t := by
   rw [grantingIds, List.mem_filterMap]
   constructor

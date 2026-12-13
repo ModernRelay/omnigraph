@@ -6012,6 +6012,12 @@ pub struct BranchDetail {
     /// Whether this handle's admission holds that freshly observed epoch.
     pub held: bool,
     pub name: String,
+    /// Opaque identity of this named branch within its graph, stable until
+    /// deletion. Absent on `main` and for legacy branches without a stored ID.
+    pub lifetime_id: Option<String>,
+    /// Identity of the named source when this branch was created, even if
+    /// that name has since been reused. Absent for `main` or an unknown ID.
+    pub from_lifetime_id: Option<String>,
     /// The commit a read of the branch sees: its newest commit, or the commit
     /// it started at while it has written none. `None` while the branch has
     /// no tree to read: not ready, a create that wrote its row and no tree
@@ -6054,6 +6060,8 @@ impl BranchDetail {
         });
         Self {
             name: detail.name,
+            lifetime_id: detail.lifetime_id,
+            from_lifetime_id: detail.from_lifetime_id,
             writer_epoch: detail.writer_epoch,
             held: detail.held,
             head,

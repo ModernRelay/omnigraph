@@ -15,6 +15,10 @@ use serde_json::json;
 
 mod analysis;
 pub use analysis::{IndirectReadFinding, PolicyGrant};
+mod comparison;
+pub use comparison::{
+    ForkChange, ForkDelta, PermissionChange, PermissionDelta, PolicyComparison, ProtectionChange,
+};
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]

@@ -632,6 +632,125 @@ rules:
 }
 
 #[tokio::test]
+async fn policy_plan_reviews_existing_forks_under_the_applied_grants() {
+    let dir = crate::tests::identity_fixture();
+    let root = dir.path().to_str().unwrap();
+    let policy = dir.path().join("base.policy.yaml");
+    let applied = r#"
+version: 1
+protected_branches: [main]
+groups:
+  managers: [principal:owner]
+  members: [principal:reader, principal:owner]
+rules:
+  - id: inspect
+    allow: {actors: {group: managers}, actions: [read]}
+  - id: fork
+    allow: {actors: {group: members}, actions: [branch_create], target_branch_scope: unprotected}
+"#;
+    fs::write(&policy, applied).unwrap();
+    bootstrap(dir.path()).await;
+    unlock(root).await;
+    let graph = applied_graph_path(dir.path(), "knowledge");
+    let db = Omnigraph::open(graph.to_str().unwrap())
+        .await
+        .unwrap()
+        .with_policy(Arc::new(
+            omnigraph_policy::PolicyEngine::load_graph(&policy, "knowledge").unwrap(),
+        ));
+    db.branch_create_as("sealed", Some("principal:reader"))
+        .await
+        .unwrap();
+
+    // Each policy alone is clean. The replacement grants read on a live
+    // fork while revoking creation. It cannot grant the planner visibility.
+    let candidate = applied
+        .replace("[main]", "[main, release]")
+        .replace(
+            "[principal:owner]",
+            "[principal:owner, principal:collaborator]",
+        )
+        .replace(
+            "[branch_create], target_branch_scope",
+            "[read], branch_scope",
+        );
+    fs::write(&policy, candidate).unwrap();
+    let actor = IdentityAuthorization::authenticated("principal:owner").unwrap();
+    let direct = plan_config_dir_authorized(dir.path(), &actor).await;
+    let manager = IdentityAuthorization::authenticated("principal:collaborator").unwrap();
+    let limited = plan_config_dir_authorized(dir.path(), &manager).await;
+    assert!(limited.plan.ok, "{limited:?}");
+    assert!(
+        limited
+            .plan
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "policy_fork_review_incomplete")
+    );
+    assert!(
+        !serde_json::to_string(&limited.plan)
+            .unwrap()
+            .contains("sealed")
+    );
+    let denied = IdentityAuthorization::authenticated("principal:reader").unwrap();
+    let refused = plan_config_dir_authorized(dir.path(), &denied).await;
+    assert!(!refused.plan.ok && refused.authorization.is_none());
+    assert!(
+        refused
+            .plan
+            .diagnostics
+            .iter()
+            .all(|d| d.code == "policy_denied")
+    );
+
+    let admission = acquire_cluster_admission(root, ClusterAdmissionPurpose::Serve)
+        .await
+        .unwrap()
+        .unwrap();
+    let bundle = capture_deployment(dir.path()).unwrap();
+    let handles = BTreeMap::from([("knowledge".into(), Arc::new(db))]);
+    let served =
+        plan_captured_deployment(&bundle, &admission, &identity("principal:owner"), &handles)
+            .await
+            .unwrap();
+    for plan in [direct.plan, served] {
+        assert!(plan.ok, "{plan:?}");
+        assert!(
+            plan.diagnostics
+                .iter()
+                .all(|d| d.code != "policy_indirect_read")
+        );
+        let root_name = graph.file_name().unwrap().to_str().unwrap();
+        assert!(
+            plan.diagnostics
+                .iter()
+                .all(|d| !d.message.contains(root_name))
+        );
+        for (code, subject) in [
+            ("policy_permission_gained", "principal:reader"),
+            ("policy_permission_lost", "principal:reader"),
+            ("policy_inherited_access", "principal:reader"),
+            ("policy_fork_access_retained", "principal:owner"),
+            ("policy_branch_reclassified", "release"),
+        ] {
+            let fork = matches!(
+                code,
+                "policy_inherited_access" | "policy_fork_access_retained"
+            );
+            assert!(
+                plan.diagnostics.iter().any(|d| d.code == code
+                    && d.path == "graph.knowledge"
+                    && d.severity == DiagnosticSeverity::Warning
+                    && d.message.contains(subject)
+                    && (!fork || d.message.contains("sealed"))),
+                "missing {code} in {:?}",
+                plan.diagnostics
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn captured_input_is_revalidated_and_preflight_keeps_original_writer() {
     let dir = crate::tests::identity_fixture();
     let root = dir.path().to_str().unwrap();

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use lance::Dataset;
-use lance::dataset::refs::BranchContents;
+use lance::dataset::refs::{BranchContents, BranchIdentifier};
 
 use crate::branch_control::list_live_manifest_branch_contents;
 use crate::branch_rows::BranchRow;
@@ -19,11 +19,14 @@ use crate::layout::{
     branch_open_error, checkout_manifest_branch, has_branch_rows,
     open_manifest_dataset_with_session,
 };
+use crate::retention::incarnation_digest;
+use crate::staging::StagingWitness;
 use crate::state::{GraphLineageRow, exact_head, read_manifest_rows_projected};
 
 /// One branch lifetime as its record states it: a `branch` row of main at or
 /// above the branch-row stamp, a ref's `BranchContents` below it.
 pub(crate) struct BranchLifetime {
+    identifier: BranchIdentifier,
     /// The native name of the source branch; `None` for main.
     pub(crate) parent: Option<String>,
     pub(crate) parent_version: u64,
@@ -33,6 +36,7 @@ pub(crate) struct BranchLifetime {
 impl BranchLifetime {
     fn of_contents(contents: BranchContents) -> Self {
         Self {
+            identifier: contents.identifier,
             parent: contents.parent_branch,
             parent_version: contents.parent_version,
             created_at: contents.create_at,
@@ -41,11 +45,39 @@ impl BranchLifetime {
 
     fn of_row(row: &BranchRow) -> Self {
         Self {
+            identifier: row.identifier.clone(),
             parent: (!row.parent_is_main()).then(|| row.parent.clone()),
             parent_version: row.parent_version,
             created_at: row.created_at,
         }
     }
+
+    /// Lance appends one (parent version, UUID) to the source's identifier.
+    /// Its prefix still identifies that exact source after deletion or name reuse.
+    fn lifetime_ids(mut self) -> Result<(Option<String>, Option<String>)> {
+        let lifetime_id = named_lifetime_id(&self.identifier)?;
+        let from_lifetime_id = match self.identifier.version_mapping.pop() {
+            Some((version, _)) if self.parent.is_some() && version == self.parent_version => {
+                named_lifetime_id(&self.identifier)?
+            }
+            _ => None,
+        };
+        Ok((lifetime_id, from_lifetime_id))
+    }
+}
+
+/// Use the same opaque identity as merge retention. Main has no pair and
+/// Lance's synthetic identifier for a legacy ref ends in a version-zero pair
+/// derived from the name and creation second, which can repeat.
+fn named_lifetime_id(identifier: &BranchIdentifier) -> Result<Option<String>> {
+    let Some((version, token)) = identifier.version_mapping.last() else {
+        return Ok(None);
+    };
+    if *version == 0 || token.bytes().all(|byte| byte == b'0') {
+        return Ok(None);
+    }
+    let witness = StagingWitness::new(identifier, None)?;
+    Ok(Some(incarnation_digest(witness.branch_incarnation())))
 }
 
 /// One live named graph branch: its logical name and the native name, with
@@ -112,6 +144,11 @@ pub struct GraphBranchDetail {
     pub writer_epoch: u64,
     pub held: bool,
     pub name: String,
+    /// Opaque identity of this named lifetime, absent on main or a legacy
+    /// ref with only a synthetic identifier.
+    pub lifetime_id: Option<String>,
+    /// The source's identity at creation, when it was a known named lifetime.
+    pub from_lifetime_id: Option<String>,
     /// The head record of the branch's latest `__manifest` version: its newest
     /// commit, or the commit it was created at while it has written none.
     /// `None` while the branch has no tree to read: not ready (RFC "Branch
@@ -170,6 +207,8 @@ pub async fn list_graph_branches_detailed_for_admission(
         let head = rows.head;
         details.push(GraphBranchDetail {
             name: "main".to_string(),
+            lifetime_id: None,
+            from_lifetime_id: None,
             writer_epoch,
             held,
             head_is_own: Some(exact_head(&head, None).is_some()),
@@ -211,7 +250,7 @@ async fn branch_detail(
     } = branch;
     match read_branch(root, main, legacy, &logical, &native, &lifetime, admission).await {
         Ok(TreeRead::NotReady) if lifetime_is_gone(main, &native).await? => Ok(None),
-        Ok(tree) => Ok(Some(detail_of(logical, &lifetime, tree))),
+        Ok(tree) => detail_of(logical, lifetime, tree).map(Some),
         Err(error) => match lifetime_is_gone(main, &native).await {
             Ok(true) => Ok(None),
             _ => Err(error),
@@ -236,7 +275,7 @@ struct ReadyTree {
     started_at: String,
 }
 
-fn detail_of(name: String, lifetime: &BranchLifetime, tree: TreeRead) -> GraphBranchDetail {
+fn detail_of(name: String, lifetime: BranchLifetime, tree: TreeRead) -> Result<GraphBranchDetail> {
     let from = Some(
         lifetime
             .parent
@@ -246,6 +285,7 @@ fn detail_of(name: String, lifetime: &BranchLifetime, tree: TreeRead) -> GraphBr
             .to_string(),
     );
     let created_at_seconds = Some(lifetime.created_at);
+    let (lifetime_id, from_lifetime_id) = lifetime.lifetime_ids()?;
     let (head, head_is_own, from_commit_id, retirement_pending, writer_epoch, held) = match tree {
         TreeRead::Ready(ready) => {
             let ReadyTree {
@@ -267,8 +307,10 @@ fn detail_of(name: String, lifetime: &BranchLifetime, tree: TreeRead) -> GraphBr
         TreeRead::NotReady => (None, None, None, false, 0, false),
         TreeRead::RetirementPending => (None, None, None, true, 0, false),
     };
-    GraphBranchDetail {
+    Ok(GraphBranchDetail {
         name,
+        lifetime_id,
+        from_lifetime_id,
         writer_epoch,
         held,
         head,
@@ -277,7 +319,7 @@ fn detail_of(name: String, lifetime: &BranchLifetime, tree: TreeRead) -> GraphBr
         from_commit_id,
         created_at_seconds,
         retirement_pending,
-    }
+    })
 }
 
 /// Whether the lifetime `native` the listing saw live is gone since, which a
@@ -382,4 +424,33 @@ fn current_claim(
             admission,
         ) == Some(row.epoch);
     Ok((row.epoch, held))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_fork_points_and_creation_seconds_do_not_identify_a_lifetime() {
+        let ids = |identifier| {
+            BranchLifetime::of_contents(BranchContents {
+                identifier,
+                parent_branch: Some("source".into()),
+                parent_version: 5,
+                create_at: 10,
+                manifest_size: 1,
+                metadata: Default::default(),
+            })
+            .lifetime_ids()
+            .unwrap()
+        };
+        let synthetic = BranchIdentifier {
+            version_mapping: vec![(0, "1".repeat(32))],
+        };
+        assert_eq!(ids(synthetic.clone()), (None, None));
+        let first = ids(BranchIdentifier::new(&synthetic, 5));
+        let second = ids(BranchIdentifier::new(&synthetic, 5));
+        assert_ne!(first.0.unwrap(), second.0.unwrap());
+        assert_eq!((first.1, second.1), (None, None));
+    }
 }

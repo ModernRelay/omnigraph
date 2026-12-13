@@ -153,8 +153,28 @@ the static check and each policy replacement must preserve or narrow the
 set of actors who can query or export each live branch. Then a caller who
 can see the carried snapshot at the end could see it at its source at the
 start. The second condition would also restrict intentional grants. The
-current validator checks one applied policy and leaves that choice to the
-operator.
+deployment plan reports changes and leaves that choice to the operator.
+
+### Comparing two policies
+
+The plan compares the same branch name under the applied and proposed
+policies. A name may stay protected, lose protection, gain protection or
+stay unprotected. An omitted name is a separate case.
+`exhaustive` proves these classes cover every slot. `permission_iff` proves
+the conditions for gaining or losing a permission when source and target
+change independently. The plan reports a retained permission when an old
+grant disappears but access survives, for example through a second group.
+
+For a known live fork, `fork_iff` distinguishes two cases. An actor can
+gain read or export access to the fork while the recorded source name is
+inaccessible under the new policy. An actor can also keep access to the
+fork while losing access to its source or permission to create it. For
+example, protecting the source can leave a reader who never had creation
+rights able to read an existing copy. `stale_fork` excludes a deleted
+lifetime even if another branch now uses the name. `visible_snapshot`
+connects either report to the inherited snapshot when the fork still points
+at its start commit. Once its head moves, the report makes no claim about
+which inherited rows remain.
 
 ## Change feed replay
 
@@ -199,6 +219,7 @@ behind those definitions on concrete cases.
 | [Operations.lean](../../../verification/lean/Operations.lean) | `no_new_snapshot` connects the first promise to the creator's actual observation in the fork model. Stored invocation needs both grants. Merge preview and publication have different permissions. | [Server handlers](../../../crates/omnigraph-server/src/handlers.rs) and [branch semantics](../contract.md#branch) |
 | [Operations.lean](../../../verification/lean/Operations.lean) | A caller without `config_manage` cannot install a grant by repeatedly proposing edits. An existing manager can change a subsequent read decision. | [authorize_candidate](../../../crates/omnigraph-cluster/src/authorization.rs) and [applied policy](../../user/operations/policy.md) |
 | [Temporal.lean](../../../verification/lean/Temporal.lean) | Retained snapshots, revocation, reclassification, name reuse and caller visibility along chains of forks. | [Live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) and [branch semantics](../contract.md#branch) |
+| [Transitions.lean](../../../verification/lean/Transitions.lean) | Permission changes across two policies and visibility of a known live fork. | [PolicyComparison](../../../crates/omnigraph-policy/src/comparison.rs) and [deployment plan](../../../crates/omnigraph-cluster/src/policy_analysis/transitions.rs) |
 | [Feed.lean](../../../verification/lean/Feed.lean) | Authorization and progress during historical replay and continuation. | [Feed walk](../../../crates/omnigraph/src/changes/feed.rs) and [server admission](../../../crates/omnigraph-server/src/handlers.rs) |
 
 The input is a successfully parsed bundle with canonical names, unique rule
@@ -273,7 +294,10 @@ directory. It fails at the first unsuccessful stage.
    load the same inputs through Rust. The default seed is `20261213` with
    500 distinct accepted policies and additional invalid cases. A failure
    names the seed, case, loader and policy.
-4. Compare [expected operations](../../../verification/lean/OperationTable.lean)
+4. Compare [permission and fork changes](../../../verification/lean/TransitionTable.lean)
+   with the Rust comparison for a policy replacement covering all four
+   protection pairs, overlapping groups and both fork outcomes.
+5. Compare [expected operations](../../../verification/lean/OperationTable.lean)
    with [in-process HTTP observations](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs)
    and [requests across live deployments](../../../crates/omnigraph-server/tests/boot_settings.rs).
    Compare [feed replay](../../../crates/omnigraph-server/tests/integration/auth_policy.rs)
@@ -281,7 +305,7 @@ directory. It fails at the first unsuccessful stage.
    The server test checks statuses, rows and unchanged heads on denial. It
    labels snapshots by commit equality so a fresh run can use different IDs.
    The proposed #1586 guard is checked in Lean only.
-5. [Change one fact at a time](../../../verification/lean/Mutations.lean) in
+6. [Change one fact at a time](../../../verification/lean/Mutations.lean) in
    temporary copies of the executable model. Each variant must run and
    produce a different fixed row. Substitutions cover every other choice of
    permitted fields (source, target, both or neither), resource kind and

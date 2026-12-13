@@ -300,7 +300,10 @@ own actor. A served graph with no policy denies authenticated graph data
 operations, unless the operator lets static tokens read it. An operator can
 also start a server with no authentication. Both choices are logged at startup. A policy
 change binds the requests admitted after it; a request already admitted
-finishes under the policy it was admitted with. The CLI,
+finishes under the policy it was admitted with. A plan compares applied
+and proposed permissions. It reports live fork observations under current
+access and flags incomplete observations. A branch name alone cannot
+identify a fork across deletion and recreation. The CLI,
 HTTP and MCP share one list of operations, one set of error codes and one
 failure shape; the embedded engine returns its own error type.
 *Why:* agents of different authority share one graph.

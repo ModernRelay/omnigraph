@@ -440,8 +440,11 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     let main = &details["main"];
     assert_eq!(main.head.as_ref(), Some(&loaded));
     assert_eq!((started(main), main.created_at), ((None, None), None));
+    assert!(main.lifetime_id.is_none() && main.from_lifetime_id.is_none());
     assert_eq!(main.updated_at, Some(loaded.created_at));
     let unwritten = &details["feature"];
+    let original_id = unwritten.lifetime_id.as_deref().unwrap();
+    assert!(unwritten.from_lifetime_id.is_none());
     assert_eq!(
         unwritten.head.as_ref(),
         Some(&loaded),
@@ -508,6 +511,7 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     let details = detailed_branches(&db).await;
     let feature = &details["feature"];
     assert_eq!(feature.head.as_ref(), Some(&written));
+    assert_eq!(feature.lifetime_id.as_deref(), Some(original_id));
     assert_eq!(feature.updated_at, Some(written.created_at));
     assert_eq!(
         started(feature),
@@ -520,6 +524,8 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
         Some(&newest_commit(&db, "child").await)
     );
     assert_eq!(started(child), receipt(&child_created));
+    assert_eq!(child.from_lifetime_id.as_deref(), Some(original_id));
+    assert_ne!(child.lifetime_id.as_deref().unwrap(), original_id);
     let at_load_detail = &details["at_load"];
     assert_eq!(
         at_load_detail.head.as_ref(),
@@ -539,6 +545,7 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     assert_eq!(base, main_head, "the merge moved the merge base");
     let details = detailed_branches(&db).await;
     assert_eq!(details["feature"].head.as_ref(), Some(&merged));
+    assert_eq!(details["feature"].lifetime_id.as_deref(), Some(original_id));
     assert_eq!(
         started(&details["feature"]),
         receipt(&created),
@@ -560,11 +567,26 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     assert_eq!(started(recreated), receipt(&recreated_receipt));
     assert_eq!(recreated.head.as_ref(), Some(&main_head));
     assert!(recreated.created_at.unwrap() >= created_at);
+    let recreated_id = recreated.lifetime_id.as_deref().unwrap();
+    assert_ne!(recreated_id, original_id);
     assert_eq!(
         started(&details["child"]),
         receipt(&child_created),
         "`from` names the source as it was named then"
     );
+    assert_eq!(
+        details["child"].from_lifetime_id.as_deref(),
+        Some(original_id)
+    );
+
+    // Even an immediate recreation at the very same commit has a fresh
+    // identity. The child still points at the first lifetime after cleanup.
+    db.branch_delete("feature").await.unwrap();
+    let repeated = db
+        .branch_create_from(ReadTarget::branch("main"), "feature")
+        .await
+        .unwrap();
+    assert_eq!(receipt(&repeated), receipt(&recreated_receipt));
 
     mutate_branch(
         &db,
@@ -586,6 +608,13 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     .unwrap();
     let details = detailed_branches(&db).await;
     assert_eq!(started(&details["feature"]), receipt(&recreated_receipt));
+    let latest_id = details["feature"].lifetime_id.as_deref().unwrap();
+    assert_ne!(latest_id, recreated_id);
+    assert_ne!(latest_id, original_id);
+    assert_eq!(
+        details["child"].from_lifetime_id.as_deref(),
+        Some(original_id)
+    );
     assert_eq!(started(&details["child"]), receipt(&child_created));
     assert_eq!(started(&details["at_load"]), receipt(&at_load));
 

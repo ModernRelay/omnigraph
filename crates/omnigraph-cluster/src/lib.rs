@@ -461,9 +461,15 @@ async fn plan_config_dir_impl(
             None => DeploymentCaller::storage_owner(actor),
         };
         let preflight = match bundle {
-            Ok(bundle) => preflight_deployment_at(&bundle, &caller, snapshot, &backend)
-                .await
-                .inspect(|_| policy_analysis::captured(&bundle, &mut diagnostics)),
+            Ok(bundle) => preflight_deployment_at(
+                &bundle,
+                &caller,
+                snapshot,
+                &backend,
+                Some(&mut diagnostics),
+            )
+            .await
+            .inspect(|_| policy_analysis::captured(&bundle, &mut diagnostics)),
             Err(error) => Err(error),
         };
         match preflight {

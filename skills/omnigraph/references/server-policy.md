@@ -264,9 +264,12 @@ bundle's warnings on stderr. Check all named rules and groups together. The acto
 `branch_create` or `branch_merge` and can query or export the destination
 but can do neither on the source. The check reports all such transfers,
 including future branches, without changing permissions.
-Each warning covers one policy. Review existing forks when changing
-grants or protected names. Removing `branch_create` leaves inherited data
-available to anyone with current `read` or `export` on the fork.
+Run `cluster plan` to compare current and proposed grants. Check gains,
+losses, surviving groups and changed branch protection. Inspect
+`policy_inherited_access` and `policy_fork_access_retained` by branch
+lifetime and starting commit. Removing `branch_create` leaves existing
+forks readable under their own grants. If `policy_fork_review_incomplete`
+appears, have an operator with current read access review the forks.
 
 ## Direct access is a separate trust boundary
 
