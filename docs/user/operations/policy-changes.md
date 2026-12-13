@@ -64,3 +64,56 @@ Code constructing `BranchDetail` or `GraphBranchDetail` must now supply
 `lifetime_id` and `from_lifetime_id`. Use `None` when the identity is
 unknown or refers to `main`. Use `..` in patterns that ignore new fields.
 The HTTP branch response is unchanged.
+
+## Block unwanted changes
+
+To require a check, set `invariants` at the top level of the policy file
+[bound to the cluster](policy.md#bind-a-policy). Choose any combination.
+Omit the field to keep the checks advisory.
+
+```yaml
+version: 1
+invariants:
+  - no_indirect_reads
+  - no_new_graph_permissions
+  - no_new_cluster_permissions
+groups:
+  owners: [principal:alice]
+rules:
+  - id: manage
+    allow: {actors: {group: owners}, actions: [config_manage]}
+```
+
+| Constraint | What it rejects |
+| --- | --- |
+| `no_indirect_reads` | A graph policy that lets one actor transfer from a source they cannot query or export into a branch they can query or export. This includes possible future branches. The catalogue has no branch transfers. |
+| `no_new_graph_permissions` | Any new graph or catalogue action grant after initialization, including grants through new members, a new binding or a change in branch protection. |
+| `no_new_cluster_permissions` | Any new cluster management or inventory grant after initialization, including `graph_list`. |
+
+Run `omnigraph cluster validate --config ./company-brain` to check the
+candidate for indirect reads. Run a plan against the target to compare
+grants. Direct and served deployments check constraints before applying
+effects. A violation returns `policy_invariant_violation` with the
+constraint and affected scope.
+
+The first deployment sets the baseline for both permission comparisons.
+Later deployments must satisfy the constraints in **both** the applied
+and proposed policies. Removing a constraint and granting the permission
+it forbids in the same deployment fails. To relax the constraint, have
+a cluster manager deploy its removal separately, then review the new
+grant in another plan. Revocations and equivalent rewrites are allowed
+under the two permission freezes.
+
+For Alice's existing fork, `no_indirect_reads` alone can miss a transfer
+split across two deployments. If the second deployment removes creation
+permission and grants a new read, `no_new_graph_permissions` blocks that
+grant too. The freeze also prevents unrelated new graph grants.
+
+These constraints apply to policy decisions. They cannot revoke data
+already copied, change the host's permission to read storage, or restrict
+the server option that lets static tokens read graphs without a policy.
+An [escalation warning](deployment-permissions.md) describes authority
+to edit policy. The constraints still apply to each proposed edit.
+
+Rust code constructing `PolicyConfig` must now supply `invariants`.
+Use `Vec::new()` to keep the existing behavior.

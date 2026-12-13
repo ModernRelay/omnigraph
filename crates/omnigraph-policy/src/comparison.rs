@@ -215,6 +215,75 @@ fn grants<'a>(
     Ok(grants)
 }
 
+/// Constraints on the policy grants installed by a deployment. An empty
+/// set leaves the comparison advisory.
+#[derive(
+    Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyInvariant {
+    NoIndirectReads,
+    NoNewGraphPermissions,
+    NoNewClusterPermissions,
+}
+
+impl PolicyInvariant {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoIndirectReads => "no_indirect_reads",
+            Self::NoNewGraphPermissions => "no_new_graph_permissions",
+            Self::NoNewClusterPermissions => "no_new_cluster_permissions",
+        }
+    }
+}
+
+impl PolicyComparison<'_> {
+    /// Both cluster bundles constrain this step. A fresh installation
+    /// establishes the baseline for the two permission comparisons.
+    pub fn violations(
+        &self,
+        applied: Option<&PolicyEngine>,
+        proposed: Option<&PolicyEngine>,
+        kind: PolicyResourceKind,
+        bootstrap: bool,
+    ) -> Result<Vec<PolicyInvariant>> {
+        use PolicyInvariant::*;
+        let graph = kind == PolicyResourceKind::Graph;
+        let mut violations = Vec::new();
+        let constraints = [applied, proposed]
+            .into_iter()
+            .flatten()
+            .flat_map(|policy| policy.invariants())
+            .copied()
+            .collect::<BTreeSet<_>>();
+        for constraint in constraints {
+            let violated = match constraint {
+                NoIndirectReads => {
+                    graph
+                        && self
+                            .after
+                            .map(PolicyEngine::indirect_read)
+                            .transpose()?
+                            .flatten()
+                            .is_some()
+                }
+                NoNewGraphPermissions | NoNewClusterPermissions => {
+                    !bootstrap
+                        && graph == (constraint == NoNewGraphPermissions)
+                        && self
+                            .changes(graph)?
+                            .iter()
+                            .any(|d| d.change == PermissionChange::Gained)
+                }
+            };
+            if violated {
+                violations.push(constraint);
+            }
+        }
+        Ok(violations)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +354,25 @@ rules:
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].change, ForkChange::Retained);
         assert!(diff.fork_changes("review", "main").unwrap().is_empty());
+    }
+
+    #[test]
+    fn invariants_are_explicit_cluster_constraints() {
+        let source = "version: 1\ninvariants: [no_indirect_reads]\n";
+        assert!(PolicyEngine::load_graph_from_source(source, "graph").is_err());
+        assert!(PolicyEngine::load_server_from_source(source).is_err());
+        for invalid in ["unknown", "no_indirect_reads, no_indirect_reads"] {
+            assert!(
+                PolicyEngine::load_cluster_from_source(
+                    &source.replace("no_indirect_reads", invalid)
+                )
+                .is_err()
+            );
+        }
+        let cluster = PolicyEngine::load_cluster_from_source(source).unwrap();
+        assert_eq!(
+            cluster.invariants().iter().copied().collect::<Vec<_>>(),
+            [PolicyInvariant::NoIndirectReads]
+        );
     }
 }

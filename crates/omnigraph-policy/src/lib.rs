@@ -16,6 +16,7 @@ use serde_json::json;
 mod analysis;
 pub use analysis::{EscalationFinding, EscalationScope, IndirectReadFinding, PolicyGrant};
 mod comparison;
+pub use comparison::PolicyInvariant;
 pub use comparison::{
     ForkChange, ForkDelta, PermissionChange, PermissionDelta, PolicyComparison, ProtectionChange,
 };
@@ -255,6 +256,9 @@ pub struct PolicyRule {
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
     pub version: u32,
+    /// Deployment constraints belong to the cluster bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<PolicyInvariant>,
     #[serde(default)]
     pub groups: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -388,6 +392,7 @@ enum Evaluation {
 
 #[derive(Clone)]
 pub struct PolicyEngine {
+    invariants: BTreeSet<PolicyInvariant>,
     graph_id: String,
     protected_branches: BTreeSet<String>,
     known_actors: BTreeSet<String>,
@@ -414,6 +419,13 @@ impl PolicyConfig {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
             bail!("policy version must be 1");
+        }
+
+        let mut seen = BTreeSet::new();
+        for invariant in &self.invariants {
+            if !seen.insert(invariant) {
+                bail!("duplicate policy invariant '{}'", invariant.as_str());
+            }
         }
 
         for (group, members) in &self.groups {
@@ -574,6 +586,7 @@ impl PolicyCompiler {
             .flat_map(|members| members.iter().cloned())
             .collect();
         Ok(PolicyEngine {
+            invariants: config.invariants.iter().copied().collect(),
             graph_id: graph_id.to_string(),
             protected_branches: config.protected_branches.iter().cloned().collect(),
             known_actors,
@@ -586,6 +599,10 @@ impl PolicyCompiler {
 }
 
 impl PolicyEngine {
+    pub fn invariants(&self) -> &BTreeSet<PolicyInvariant> {
+        &self.invariants
+    }
+
     /// Load a per-graph policy file. Rejects rules whose actions are
     /// server-scoped (e.g. `graph_list`) — those belong in a server
     /// policy file, not a per-graph one.
@@ -862,6 +879,9 @@ impl PolicyEngine {
 /// a server file fails at load time instead of compiling cleanly
 /// and never matching a request.
 fn validate_kind_alignment(config: &PolicyConfig, kind: PolicyEngineKind) -> Result<()> {
+    if kind != PolicyEngineKind::Cluster && !config.invariants.is_empty() {
+        bail!("policy invariants require a cluster policy");
+    }
     for rule in &config.rules {
         for action in &rule.allow.actions {
             let allowed = match kind {

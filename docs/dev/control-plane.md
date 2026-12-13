@@ -750,6 +750,15 @@ provider credentials. Compose permissions across effects and keep graph
 schema checks independent. An authorized deployment receipt remains
 readable by its original initiator.
 
+The [optional policy invariants](../user/operations/policy-changes.md#block-unwanted-changes)
+run over captured policy bytes. Source validation checks indirect reads.
+Deployment compares both revisions under the union of their constraints
+after loading the applied authority and before effects. A fresh cluster
+sets the initial baseline. An unbound graph in an existing cluster has
+zero policy grants. Branch observations remain advisory, so enforcement
+does not depend on a potentially stale listing. Rust literals for
+`PolicyConfig` include the `invariants` list.
+
 Policy embedders must handle `PolicyAction::ConfigManage`,
 `PolicyAction::Deploy`, `PolicyAction::PolicyManage`, `PolicyAction::InfrastructureManage`,
 `PolicyAction::Maintain`, `PolicyAction::Reclaim`,

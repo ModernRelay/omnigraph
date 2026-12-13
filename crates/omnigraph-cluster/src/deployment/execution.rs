@@ -119,11 +119,19 @@ async fn deployment_policies(
             return AppliedPolicies::load_optional(store, state).await;
         }
     }
-    if let DeploymentCaller::StorageOwner { .. } = caller {
-        return AppliedPolicies::load_optional(store, state).await;
+    let applied = match caller {
+        DeploymentCaller::StorageOwner { .. } => {
+            AppliedPolicies::load_optional(store, state).await?
+        }
+        DeploymentCaller::AuthenticatedIdentity(identity) => {
+            let policies = AppliedPolicies::load(store, state).await?;
+            policies.check_deployment(identity.actor(), state, bundle)?;
+            policies
+        }
+    };
+    if !pristine_bootstrap_state(state) {
+        policy_analysis::enforce_captured(bundle, Some(&applied))?;
     }
-    let applied = AppliedPolicies::load(store, state).await?;
-    applied.check_deployment(caller.actor().unwrap(), state, bundle)?;
     Ok(applied)
 }
 
@@ -993,7 +1001,9 @@ fn validate_bundle_with_root(
             }
         }
     }
-    Ok(())
+    // Source-only validation cannot compare two deployments, but it can
+    // reject an unsafe initial configuration or an untrusted captured bundle.
+    policy_analysis::enforce_captured(bundle, None)
 }
 
 pub(crate) fn preview_deployment_scope(

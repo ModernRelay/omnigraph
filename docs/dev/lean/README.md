@@ -8,7 +8,8 @@ agents that work on short-lived branches of a shared graph.
 The [verification project](../../../verification/lean/) checks the policy
 model and compares it with the Rust engine and the HTTP server. The
 [validation warning](../../user/operations/policy.md#validate-and-test) is
-advisory. It does not change permissions, policy file format or deployment behavior.
+advisory by default. A cluster can [require invariants](#deployment-invariants)
+when installing policies.
 
 ## The smallest example
 
@@ -153,7 +154,8 @@ the static check and each policy replacement must preserve or narrow the
 set of actors who can query or export each live branch. Then a caller who
 can see the carried snapshot at the end could see it at its source at the
 start. The second condition would also restrict intentional grants. The
-deployment plan reports changes and leaves that choice to the operator.
+deployment plan reports changes. A cluster can forbid new graph permissions
+to keep access from expanding.
 
 ### Comparing two policies
 
@@ -176,20 +178,45 @@ connects either report to the inherited snapshot when the fork still points
 at its start commit. Once its head moves, the report makes no claim about
 which inherited rows remain.
 
+## Deployment invariants
+
+Cluster policy can require any combination of three checks on a proposed
+deployment. `violations_iff` proves that both applied and proposed requirements
+bind the change. Adding a requirement takes effect immediately. Removing it
+cannot bypass it in that same deployment (`removal`). Once the removal
+succeeds, a later deployment can add the previously blocked permission.
+
+| Invariant | What it rejects |
+|---|---|
+| `no_indirect_reads` | A candidate graph policy with an indirect read, even at bootstrap or when the graph policy is unchanged. |
+| `no_new_graph_permissions` | Any new graph permission, including access gained through a change in branch protection. |
+| `no_new_cluster_permissions` | Any new cluster permission, including server inventory through `graph_list`. |
+
+`bootstrap_iff` treats the initial permissions as the baseline.
+`noGains_iff` checks every actor, action and supported pair of branch
+classes. Unchanged decisions, losses and changes in the rules supporting
+an existing grant pass the permission checks. The static check still
+applies when enabled. In `split_rejected`, Alice's separate reader and
+creator groups together violate it. The proof compares one resolved
+resource at a time. Rust supplies the resource bindings and deployment
+stage.
+
 ## Who can grant themselves access?
 
 An actor with `config_manage` can replace both cluster and graph policies.
 An actor with `deploy` and `policy_manage` can replace graph policies,
 including the catalogue policy. Either actor can grant themselves a graph
-read in a later deployment. The escalation warning reports the broadest
-authority and all grants supporting it, even across groups.
+read in a later deployment if the invariants permit it. The escalation
+warning reports the broadest authority and all grants supporting it,
+even across groups.
 
-`escalation_read_iff` proves that an actor denied a graph read can install
-that read through an otherwise valid policy edit exactly when the warning
-names them. `cluster_unchanged` proves that repeated edits by a delegate
-cannot change cluster grants. `no_self_install` proves that repeated edits
-by a caller without either form of policy authority leave both policies
-unchanged. Each decision uses the **applied** policy.
+Before optional constraints, `escalation_read_iff` proves that an actor
+denied a graph read can install that read through an otherwise valid policy
+edit exactly when the warning names them. `cluster_unchanged` proves that
+repeated edits by a delegate cannot change cluster grants. `no_self_install`
+proves that repeated edits by a caller without either form of policy
+authority leave both policies unchanged. Each decision uses the **applied**
+policy.
 
 `authorized_iff` checks how deployment requirements combine. Delegates
 need `deploy` and every extra permission for the change, including
@@ -244,6 +271,7 @@ behind those definitions on concrete cases.
 | [Operations.lean](../../../verification/lean/Operations.lean) | Deployment requirements, authority to change cluster and graph grants, and the escalation warning. | [Deployment checks](../../../crates/omnigraph-cluster/src/authorization.rs) and [escalation findings](../../../crates/omnigraph-policy/src/analysis.rs) |
 | [Temporal.lean](../../../verification/lean/Temporal.lean) | Retained snapshots, revocation, reclassification, name reuse and caller visibility along chains of forks. | [Live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) and [branch semantics](../contract.md#branch) |
 | [Transitions.lean](../../../verification/lean/Transitions.lean) | Permission changes across two policies and visibility of a known live fork. | [PolicyComparison](../../../crates/omnigraph-policy/src/comparison.rs) and [deployment plan](../../../crates/omnigraph-cluster/src/policy_analysis/transitions.rs) |
+| [Invariants.lean](../../../verification/lean/Invariants.lean) | Static and comparative deployment requirements, bootstrap and constraint removal. | [PolicyComparison::violations](../../../crates/omnigraph-policy/src/comparison.rs) |
 | [Feed.lean](../../../verification/lean/Feed.lean) | Authorization and progress during historical replay and continuation. | [Feed walk](../../../crates/omnigraph/src/changes/feed.rs) and [server admission](../../../crates/omnigraph-server/src/handlers.rs) |
 
 The input is a successfully parsed bundle with canonical names, unique rule
@@ -322,7 +350,10 @@ directory. It fails at the first unsuccessful stage.
 4. Compare [permission and fork changes](../../../verification/lean/TransitionTable.lean)
    with the Rust comparison for a policy replacement covering all four
    protection pairs, overlapping groups and both fork outcomes.
-5. Compare [expected operations](../../../verification/lean/OperationTable.lean)
+5. Compare [deployment invariants](../../../verification/lean/InvariantTable.lean)
+   with Rust for graph and cluster policies across bootstrap, changes to
+   constraints, binding changes, reclassification, gains and losses.
+6. Compare [expected operations](../../../verification/lean/OperationTable.lean)
    with [in-process HTTP observations](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs)
    and [requests across live deployments](../../../crates/omnigraph-server/tests/boot_settings.rs).
    Compare [feed replay](../../../crates/omnigraph-server/tests/integration/auth_policy.rs)
@@ -330,7 +361,7 @@ directory. It fails at the first unsuccessful stage.
    The server test checks statuses, rows and unchanged heads on denial. It
    labels snapshots by commit equality so a fresh run can use different IDs.
    The proposed #1586 guard is checked in Lean only.
-6. [Change one fact at a time](../../../verification/lean/Mutations.lean) in
+7. [Change one fact at a time](../../../verification/lean/Mutations.lean) in
    temporary copies of the executable model. Each variant must run and
    produce a different fixed row. Substitutions cover every other choice of
    permitted fields (source, target, both or neither), resource kind and

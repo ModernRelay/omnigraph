@@ -36,6 +36,10 @@ def classes (old new : Bundle) : List Class :=
     (old.protectedNames ++ new.protectedNames).map
       (fun name => classifyName old new (some name))).eraseDups
 
+/-- Only slots used by the action need to vary in the comparison. -/
+def slots (old new : Bundle) (used : Bool) : List Class :=
+  if used then Transitions.classes old new else [none]
+
 /-- Every named slot has one class determined by the two policies. Names
 outside both lists share the unprotected pair. -/
 theorem exhaustive (old new : Bundle) (slot : Option String) :

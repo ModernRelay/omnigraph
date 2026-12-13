@@ -5,7 +5,7 @@ use clap::ValueEnum;
 use color_eyre::eyre::{Context, Result, ensure, eyre};
 use omnigraph_policy::{
     EscalationScope, ForkChange, PermissionChange, PolicyAction, PolicyComparison, PolicyEngine,
-    PolicyGrant, PolicyRequest,
+    PolicyGrant, PolicyRequest, PolicyResourceKind,
 };
 
 type Loader = fn(&str) -> Result<PolicyEngine>;
@@ -249,10 +249,119 @@ rules:
     Ok(())
 }
 
+// Mirrors InvariantTable.lean. Only the cluster policy declares constraints.
+fn invariants() -> Result<()> {
+    let graph = |names: &str, extra: &str| {
+        PolicyEngine::load_graph_from_source(
+            &format!(
+                "version: 1
+groups: {{readers: [alice], creators: [alice]}}
+protected_branches: [{names}]
+rules:
+  - id: see
+    allow: {{actors: {{group: readers}}, actions: [read], branch_scope: unprotected}}
+{extra}"
+            ),
+            "graph",
+        )
+    };
+    let read = graph("main", "")?;
+    let split = graph(
+        "main",
+        "  - id: copy
+    allow: {actors: {group: creators}, actions: [branch_create], target_branch_scope: unprotected}",
+    )?;
+    let wider = graph(
+        "main",
+        "  - id: also
+    allow: {actors: {group: creators}, actions: [read], branch_scope: unprotected}
+  - id: clean
+    allow: {actors: {group: creators}, actions: [reclaim]}",
+    )?;
+    let reclassified = graph("", "")?;
+    let cluster = |limits: &str, extra: &[&str]| {
+        let mut yaml = format!(
+            "version: 1
+invariants: [{limits}]
+groups: {{owners: [alice]}}
+rules:
+"
+        );
+        for action in ["config_manage"].iter().chain(extra) {
+            yaml.push_str(&format!(
+                "  - id: {action}\n    allow: {{actors: {{group: owners}}, actions: [{action}]}}\n"
+            ));
+        }
+        PolicyEngine::load_cluster_from_source(&yaml)
+    };
+    let all = "no_indirect_reads, no_new_graph_permissions, no_new_cluster_permissions";
+    let limited = cluster(all, &[])?;
+    let unrestricted = cluster("", &[])?;
+    let inventory = cluster(all, &["graph_list"])?;
+    let open_inventory = cluster("", &["graph_list"])?;
+    let deploy = cluster(all, &["deploy"])?;
+    let hold_graph = cluster("no_new_graph_permissions", &[])?;
+    let hold_cluster = cluster("no_new_cluster_permissions", &["graph_list"])?;
+    let base = (Some(&read), &limited);
+    let free = (Some(&read), &unrestricted);
+    let both = (Some(&split), &inventory);
+    let open_both = (Some(&split), &open_inventory);
+    let more = (Some(&wider), &deploy);
+    let empty = (None, &limited);
+    for (name, before, after) in [
+        ("bootstrap", None, both),
+        ("off", Some(free), open_both),
+        ("enable", Some(free), both),
+        ("remove", Some(base), open_both),
+        (
+            "replace",
+            Some((Some(&read), &hold_graph)),
+            (Some(&split), &hold_cluster),
+        ),
+        ("existing", Some(open_both), both),
+        ("same", Some(base), base),
+        ("narrow", Some(more), base),
+        ("widen", Some(base), more),
+        ("reclassify", Some(base), (Some(&reclassified), &limited)),
+        ("bind", Some(empty), base),
+        ("unbind", Some(base), empty),
+    ] {
+        let applied = before.map(|(_, policy)| policy);
+        let proposed = Some(after.1);
+        for (kind, resource, old, new) in [
+            (
+                PolicyResourceKind::Graph,
+                "graph",
+                before.and_then(|(graph, _)| graph),
+                after.0,
+            ),
+            (PolicyResourceKind::Cluster, "cluster", applied, proposed),
+        ] {
+            let violations = PolicyComparison::new(old, new).violations(
+                applied,
+                proposed,
+                kind,
+                before.is_none(),
+            )?;
+            let result = violations
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            println!(
+                "{name} {resource} {}",
+                if result.is_empty() { "-" } else { &result }
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     if let Some(path) = std::env::args().nth(1) {
         return match path.as_str() {
             "--transitions" => transitions(),
+            "--invariants" => invariants(),
             _ => compare_generated(&path),
         };
     }

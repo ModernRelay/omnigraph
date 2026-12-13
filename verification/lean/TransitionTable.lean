@@ -30,13 +30,12 @@ def main : IO Unit := do
     .create "member" "main" "draft",
     .create "member" "draft" "copy"]
   let forks : List Fork := [⟨"scratch", 1, "main", 1⟩, ⟨"draft", 2, "main", 1⟩, ⟨"copy", 3, "draft", 1⟩]
-  let slots := fun used => if used then Transitions.classes old new else [none]
   let mut rows := []
   for who in (participants old.view.grants ++ participants new.view.grants).eraseDups do
     for (a, name) in actions do
       if a.resource != .graph then continue
-      for s in slots a.axis.usesSource do
-        for t in slots a.axis.usesTarget do
+      for s in slots old new a.axis.usesSource do
+        for t in slots old new a.axis.usesTarget do
           let some change := permission old new who a s t | continue
           let result := match change with
             | .gained => "gained"

@@ -199,7 +199,8 @@ omnigraph policy explain \
 candidate as `policy_indirect_read` warnings. `policy validate` checks the
 applied bundle and writes its warnings to standard error. Each warning
 names the actor, transfer, branch classes and every contributing rule and
-group. Warnings leave permissions and validation success unchanged.
+group. Warnings are advisory. To reject a change, declare
+[cluster policy invariants](policy-changes.md#block-unwanted-changes).
 
 An actor who cannot query or export protected `main` might be able to
 create an unprotected branch from it and query the inherited snapshot.
