@@ -122,7 +122,7 @@ impl PolicyReview {
                         review.diagnostics.push(failed(scope));
                         continue;
                     };
-                    let diff = PolicyComparison::new(old.as_deref(), candidate.as_ref());
+                    let diff = super::graph_comparison(graph, old.as_deref(), candidate.as_ref());
                     let needs_forks = review.permissions(scope, &diff);
                     if needs_forks
                         && graph != CATALOGUE_SCOPE
@@ -197,9 +197,6 @@ impl PolicyReview {
         };
         let mut needs_forks = false;
         for delta in changes {
-            if catalogue && (delta.action != PolicyAction::Read || delta.branch.is_some()) {
-                continue;
-            }
             let (code, verb, reasons) = match delta.change {
                 PermissionChange::Gained => {
                     ("policy_permission_gained", "gains", grants(&delta.after))

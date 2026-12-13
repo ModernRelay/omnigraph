@@ -82,6 +82,8 @@ only when someone gains authority.
 - Direct storage access remains a separate trust boundary. Restrict access
   to the underlying storage and to the host independently.
 
+[Cluster policy invariants](policy-changes.md#block-unwanted-changes) can
+block a change even when the actor has permission to submit it.
 Use [permission comparisons](policy-changes.md) to review the proposed
 change. An action check with `policy explain` tests an individual grant.
 For example, a manager can submit a deployment through `config_manage`

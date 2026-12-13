@@ -9,6 +9,18 @@ use crate::{CapturedDeployment, Diagnostic};
 use omnigraph_compiler::CATALOGUE_SCOPE;
 use omnigraph_policy::{EscalationScope, PolicyEngine};
 
+fn graph_comparison<'a>(
+    graph: &str,
+    before: Option<&'a PolicyEngine>,
+    after: Option<&'a PolicyEngine>,
+) -> omnigraph_policy::PolicyComparison<'a> {
+    if graph == CATALOGUE_SCOPE {
+        omnigraph_policy::PolicyComparison::catalogue(before, after)
+    } else {
+        omnigraph_policy::PolicyComparison::new(before, after)
+    }
+}
+
 pub(super) fn captured(bundle: &CapturedDeployment, diagnostics: &mut Vec<Diagnostic>) {
     let mut remaining = crate::deployment::MAX_BUNDLE_BYTES;
     for (address, resource) in &bundle.resources {
@@ -156,3 +168,6 @@ fn administrative(
 
 mod transitions;
 pub(crate) use transitions::PolicyReview;
+
+mod invariants;
+pub(crate) use invariants::{enforce, enforce_captured};

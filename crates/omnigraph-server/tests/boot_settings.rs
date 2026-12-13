@@ -67,6 +67,55 @@ async fn cluster_management_policy_can_boot_beside_legacy_catalog_rules() {
     );
 }
 
+#[tokio::test]
+async fn standalone_server_refuses_deployment_invariants() {
+    use omnigraph_server::{PolicySource, workload::WorkloadController};
+    let temp = tempfile::tempdir().unwrap();
+    let yaml = "version: 1\ninvariants: [no_indirect_reads]\nrules: []\n";
+    let path = temp.path().join("server.yaml");
+    fs::write(&path, yaml).unwrap();
+    for source in [PolicySource::Inline(yaml.into()), PolicySource::File(path)] {
+        let error = omnigraph_server::open_multi_graph_state(
+            Vec::new(),
+            Vec::new(),
+            Some(&source),
+            temp.path().join("cluster.yaml"),
+            false,
+        )
+        .await
+        .err()
+        .expect("standalone startup accepted unenforced constraints");
+        assert!(error.to_string().contains("invariants"), "{error}");
+    }
+    // Discovering a cluster for locking cannot turn a caller-supplied
+    // override into the policy that cluster actually applies.
+    fs::write(temp.path().join("cluster.yaml"), "version: 1\ngraphs: {}\n").unwrap();
+    support::apply_cluster_fixture(temp.path()).await;
+    let error = omnigraph_server::open_multi_graph_state(
+        Vec::new(),
+        Vec::new(),
+        Some(&PolicySource::Inline(yaml.into())),
+        temp.path().to_owned(),
+        false,
+    )
+    .await
+    .err()
+    .expect("unapplied cluster override accepted");
+    assert!(error.to_string().contains("invariants"), "{error}");
+    assert!(!temp.path().join("__cluster/lock.json").exists());
+    let policy = omnigraph_policy::PolicyEngine::load_cluster_from_source(yaml).unwrap();
+    let error = AppState::new_multi(
+        Vec::new(),
+        Vec::new(),
+        Some(policy),
+        WorkloadController::from_env(),
+        None,
+    )
+    .err()
+    .expect("embedded state accepted unenforced constraints");
+    assert!(error.to_string().contains("invariants"), "{error}");
+}
+
 /// Deployment routes refuse with the error body: a server that resolves no
 /// actor refuses before anything else, and a body that does not decode keeps
 /// its own status and code once authorization admits the caller.

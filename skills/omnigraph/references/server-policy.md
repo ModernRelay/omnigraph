@@ -288,6 +288,21 @@ can refer to a different fork. Losing creation or source access leaves
 existing forks readable under their own grants. If `policy_fork_review_incomplete`
 appears, have an operator with current read access review the forks.
 
+Use the cluster policy's optional `invariants` list to require checks.
+`no_indirect_reads` rejects single-policy transfers into visible branches
+from hidden sources. After bootstrap, `no_new_graph_permissions` freezes
+graph and catalogue grants and `no_new_cluster_permissions` freezes cluster
+and inventory grants. Validate the source, then plan against the target.
+Applied and proposed constraints both bind the deployment. Inspect
+`policy_invariant_violation` before proceeding. Relaxing a constraint
+requires a separate authorized policy change.
+
+After an interrupted first deployment, reconcile the original ID. To
+finish creating a missing graph under the freeze, use a new ID, current
+authority and the exact original input while every incomplete receipt is
+retained. A management-only `bootstrap_serving` cannot set the graph
+freeze. Deploy graph grants before enabling it.
+
 ## Direct access is a separate trust boundary
 
 Served requests always use the server's policy engine. Embedded engine hosts

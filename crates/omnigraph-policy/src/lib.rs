@@ -19,6 +19,7 @@ pub use analysis::{
     PolicyGrant,
 };
 mod comparison;
+pub use comparison::PolicyInvariant;
 pub use comparison::{
     ForkChange, ForkDelta, PermissionChange, PermissionDelta, PolicyComparison, ProtectionChange,
 };
@@ -259,6 +260,9 @@ pub struct PolicyRule {
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
     pub version: u32,
+    /// Deployment constraints belong to the cluster bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<PolicyInvariant>,
     #[serde(default)]
     pub groups: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -392,6 +396,7 @@ enum Evaluation {
 
 #[derive(Clone)]
 pub struct PolicyEngine {
+    invariants: BTreeSet<PolicyInvariant>,
     graph_id: String,
     protected_branches: BTreeSet<String>,
     actor_groups: ActorGroups,
@@ -420,6 +425,13 @@ impl PolicyConfig {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
             bail!("policy version must be 1");
+        }
+
+        let mut seen = BTreeSet::new();
+        for invariant in &self.invariants {
+            if !seen.insert(invariant) {
+                bail!("duplicate policy invariant '{}'", invariant.as_str());
+            }
         }
 
         for (group, members) in &self.groups {
@@ -576,6 +588,7 @@ impl PolicyCompiler {
         }
 
         Ok(PolicyEngine {
+            invariants: config.invariants.iter().copied().collect(),
             graph_id: graph_id.to_string(),
             protected_branches: config.protected_branches.iter().cloned().collect(),
             actor_groups,
@@ -612,6 +625,10 @@ fn implicit_transfer_scopes(config: &PolicyConfig) -> Vec<String> {
 }
 
 impl PolicyEngine {
+    pub fn invariants(&self) -> &BTreeSet<PolicyInvariant> {
+        &self.invariants
+    }
+
     /// Transfers with one restricted end and an implicitly unrestricted other end.
     pub fn implicit_transfer_scopes(&self) -> &[String] {
         &self.implicit_transfer_scopes
@@ -892,6 +909,9 @@ impl PolicyEngine {
 /// a server file fails at load time instead of compiling cleanly
 /// and never matching a request.
 fn validate_kind_alignment(config: &PolicyConfig, kind: PolicyEngineKind) -> Result<()> {
+    if kind != PolicyEngineKind::Cluster && !config.invariants.is_empty() {
+        bail!("policy invariants require a cluster policy");
+    }
     for rule in &config.rules {
         for action in &rule.allow.actions {
             let allowed = match kind {

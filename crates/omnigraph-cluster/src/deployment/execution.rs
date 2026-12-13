@@ -119,12 +119,80 @@ async fn deployment_policies(
             return AppliedPolicies::load_optional(store, state).await;
         }
     }
-    if let DeploymentCaller::StorageOwner { .. } = caller {
-        return AppliedPolicies::load_optional(store, state).await;
+    let applied = match caller {
+        DeploymentCaller::StorageOwner { .. } => {
+            AppliedPolicies::load_optional(store, state).await?
+        }
+        DeploymentCaller::AuthenticatedIdentity(identity) => {
+            let policies = AppliedPolicies::load(store, state).await?;
+            policies.check_deployment(identity.actor(), state, bundle)?;
+            policies
+        }
+    };
+    if !pristine_bootstrap_state(state) {
+        policy_analysis::enforce_captured(bundle, Some((state, &applied)))?;
     }
-    let applied = AppliedPolicies::load(store, state).await?;
-    applied.check_deployment(caller.actor().unwrap(), state, bundle)?;
     Ok(applied)
+}
+
+/// A failed first installation can install the cluster freeze before
+/// creating all graphs. Only fresh attempts at the exact same input can
+/// finish that baseline. Losing any receipt or admitting another input
+/// ends the exception. No receipt conveys authority to deploy.
+pub(crate) fn unfinished_initial_graphs<'a>(
+    state: &'a ClusterState,
+    bundle: &CapturedDeployment,
+) -> Result<BTreeSet<&'a str>, Diagnostic> {
+    let results = state.deployment_results.as_deref().unwrap_or_default();
+    let Some(first) = results.first() else {
+        return Ok(BTreeSet::new());
+    };
+    if state.outstanding.is_some()
+        || state.applied_revision.config_digest.is_some()
+        || state.next_sequence != Some(results.len() as u64 + 1)
+        || !first.base.resource_digests.is_empty()
+        || !first.base.schema_contracts.is_empty()
+        || !first.base.graph_roots.is_empty()
+    {
+        return Ok(BTreeSet::new());
+    }
+    let mut revision = 0;
+    for (index, result) in results.iter().enumerate() {
+        if DeploymentId::parse(&result.id)?.sequence != index as u64 + 1
+            || result.base.result_revision != revision
+            || result.converged
+            || result.config_digest.is_some()
+            || result.input_digest != first.input_digest
+        {
+            return Ok(BTreeSet::new());
+        }
+        revision = result.result_revision;
+    }
+    if state.applied_revision.result_revision != Some(revision)
+        || bundle.input_digest()? != first.input_digest
+    {
+        return Ok(BTreeSet::new());
+    }
+    Ok(first
+        .graphs
+        .keys()
+        .filter(|graph| {
+            !state
+                .applied_revision
+                .resources
+                .contains_key(&graph_address(graph))
+                && results.iter().all(|result| {
+                    matches!(
+                        result.graphs.get(*graph),
+                        Some(
+                            GraphDeploymentResult::NotAttempted
+                                | GraphDeploymentResult::Refused { .. }
+                        )
+                    )
+                })
+        })
+        .map(String::as_str)
+        .collect())
 }
 
 // Before first convergence there is no applied management policy. Only the
@@ -1004,7 +1072,9 @@ fn validate_bundle_with_root(
             }
         }
     }
-    Ok(())
+    // Source-only validation cannot compare two deployments, but it can
+    // reject an unsafe initial configuration or an untrusted captured bundle.
+    policy_analysis::enforce_captured(bundle, None)
 }
 
 pub(crate) fn preview_deployment_scope(
@@ -1111,7 +1181,10 @@ fn affected_graphs(
     graphs
 }
 
-fn source_for<'a>(bundle: &'a DeploymentBundle, address: &str) -> Result<&'a str, Diagnostic> {
+pub(super) fn source_for<'a>(
+    bundle: &'a DeploymentBundle,
+    address: &str,
+) -> Result<&'a str, Diagnostic> {
     bundle
         .resources
         .get(address)

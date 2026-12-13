@@ -8,8 +8,9 @@ with the in-process server alongside the individual policy decisions.
 
 `Contract: keeps E6, branch:1, branch:4`. The [contract](../contract.md#decisions)
 leaves D9 open. The advisory runs on applied policies in `policy validate`
-and on candidates in `cluster validate` and `cluster plan`. Finding a
-possible indirect read does not change permissions or block deployment.
+and on candidates in `cluster validate` and `cluster plan`. A finding is
+advisory by default. The cluster policy can require
+[deployment invariants](README.md#deployment-invariants).
 
 ## Implementation status
 
@@ -144,8 +145,7 @@ equivalences such as `compile_correct` and `checkCaller_iff`.
 
 [The CLI's `policy validate`](../../../crates/omnigraph-cli/src/commands/control/mod.rs)
 inspects applied policies. Candidate checks use the same analysis.
-Each warning describes a possible transfer without
-changing permissions or blocking deployment. It checks a single caller across
+Each warning describes a possible transfer. It checks a single caller across
 all groups, counts both query and export, and considers future branches.
 These choices answer three questions for the diagnostic.
 
@@ -166,10 +166,11 @@ violation has a witness in the report and the report is empty exactly
 when `checkCaller` passes. Compare the paths, actions and rule IDs with
 Rust on generated cases. Check group names in Rust after rule lookup.
 
-A blocking rule requires a decision on D9, a compatibility plan and
-[candidate validation](../../../crates/omnigraph-cluster/src/config.rs).
-Rejecting a whole policy could also block useful transfers between two
-unprotected branches. Keep that decision separate from this audit.
+An operator can opt into `no_indirect_reads` to reject a candidate policy
+with any such finding. This checks the entire policy at deployment.
+The [comparison table](../../../verification/lean/InvariantTable.lean)
+also covers enabling and removing constraints and the distinction between
+bootstrap and later permission changes.
 
 ### 7. Run the baseline in CI early
 

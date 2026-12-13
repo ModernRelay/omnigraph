@@ -92,9 +92,9 @@ local files alone never changes serving behavior. See
 
 ### First boot from a bootstrap receipt
 
-Administrators using the `omnigraph-cluster` library can prepare a fresh S3
-cluster with `bootstrap_serving`, containing only its initial cluster management
-policy. After that initializer has stopped, supply its exact receipt at first boot:
+For fresh S3 clusters, `omnigraph_cluster::bootstrap_serving` installs only management policy.
+It rejects `no_new_graph_permissions`. [Freeze grants](../operations/policy-changes.md#block-unwanted-changes) after deploying them.
+After the initializer stops, supply its exact receipt at first boot.
 
 ```bash
 OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \

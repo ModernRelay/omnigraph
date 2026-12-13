@@ -72,6 +72,13 @@ pub struct PolicyComparison<'a> {
     after: Option<&'a PolicyEngine>,
     actors: BTreeSet<&'a str>,
     names: BTreeSet<&'a str>,
+    catalogue: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Report {
+    All,
+    FirstGain,
 }
 
 impl<'a> PolicyComparison<'a> {
@@ -87,6 +94,16 @@ impl<'a> PolicyComparison<'a> {
             after,
             actors,
             names,
+            catalogue: false,
+        }
+    }
+
+    /// The catalogue uses a graph policy, but can only ask for read
+    /// without a branch name. Both plans and constraints use this domain.
+    pub fn catalogue(before: Option<&'a PolicyEngine>, after: Option<&'a PolicyEngine>) -> Self {
+        Self {
+            catalogue: true,
+            ..Self::new(before, after)
         }
     }
 
@@ -106,14 +123,14 @@ impl<'a> PolicyComparison<'a> {
     }
 
     pub fn graph_changes(&self) -> Result<Vec<PermissionDelta<'a>>> {
-        self.changes(true)
+        self.changes(true, Report::All)
     }
 
     pub fn cluster_changes(&self) -> Result<Vec<PermissionDelta<'a>>> {
-        self.changes(false)
+        self.changes(false, Report::All)
     }
 
-    fn changes(&self, graph: bool) -> Result<Vec<PermissionDelta<'a>>> {
+    fn changes(&self, graph: bool, report: Report) -> Result<Vec<PermissionDelta<'a>>> {
         // Partition by how a name is classified on both sides. At most
         // four named classes plus omission, regardless of policy size.
         // The unlisted class always has multiple distinct future names.
@@ -144,7 +161,13 @@ impl<'a> PolicyComparison<'a> {
                 if (action.resource_kind() == PolicyResourceKind::Graph) != graph {
                     continue;
                 }
-                for &branch in choices(action.uses_branch_scope(), action == PolicyAction::Read) {
+                if self.catalogue && action != PolicyAction::Read {
+                    continue;
+                }
+                for &branch in choices(
+                    action.uses_branch_scope() && !self.catalogue,
+                    action == PolicyAction::Read,
+                ) {
                     for &target_branch in choices(action.uses_target_branch_scope(), false) {
                         // main cannot be created or deleted. A merge needs
                         // two distinct names, even within a single class.
@@ -173,6 +196,7 @@ impl<'a> PolicyComparison<'a> {
                         )?;
                         let change = match (before.allowed, after.allowed) {
                             (false, true) => PermissionChange::Gained,
+                            _ if report == Report::FirstGain => continue,
                             (true, false) => PermissionChange::Lost,
                             (true, true)
                                 if before.grants.iter().any(|g| !after.grants.contains(g)) =>
@@ -190,6 +214,9 @@ impl<'a> PolicyComparison<'a> {
                             before: before.grants,
                             after: after.grants,
                         });
+                        if report == Report::FirstGain {
+                            return Ok(deltas);
+                        }
                     }
                 }
             }
@@ -253,6 +280,121 @@ fn decision<'a>(
     match policy {
         Some(policy) => policy.audit_decision(actor, action, branch, target),
         None => Ok(Default::default()),
+    }
+}
+
+/// Constraints on the policy grants installed by a deployment. An empty
+/// set leaves the comparison advisory.
+#[derive(
+    Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyInvariant {
+    NoIndirectReads,
+    NoNewGraphPermissions,
+    NoNewClusterPermissions,
+}
+
+impl PolicyInvariant {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoIndirectReads => "no_indirect_reads",
+            Self::NoNewGraphPermissions => "no_new_graph_permissions",
+            Self::NoNewClusterPermissions => "no_new_cluster_permissions",
+        }
+    }
+}
+
+impl PermissionDelta<'_> {
+    fn gain_reason(&self) -> String {
+        let mut reason = format!("{:?} gains {}", self.actor, self.action);
+        let label = |protected| {
+            if protected {
+                "protected"
+            } else {
+                "unprotected"
+            }
+        };
+        for (slot, pair) in [("branch", self.branch), ("destination", self.target_branch)] {
+            if let Some((old, new)) = pair {
+                reason.push_str(&format!(" ({slot} {}", label(new)));
+                if old != new {
+                    reason.push_str(&format!(", previously {}", label(old)));
+                }
+                reason.push(')');
+            }
+        }
+        if self.action == PolicyAction::Read && self.branch.is_none() {
+            reason.push_str(" (no branch specified)");
+        }
+        if let Some(grant) = self.after.first() {
+            reason.push_str(&format!(
+                " via rule {:?} for group {:?}",
+                grant.rule, grant.group
+            ));
+        }
+        reason.push('.');
+        reason
+    }
+}
+
+impl PolicyComparison<'_> {
+    /// Both cluster bundles constrain this step. A fresh installation
+    /// establishes the baseline for the two permission comparisons.
+    pub fn violations(
+        &self,
+        applied: Option<&PolicyEngine>,
+        proposed: Option<&PolicyEngine>,
+        kind: PolicyResourceKind,
+        bootstrap: bool,
+    ) -> Result<Vec<PolicyInvariant>> {
+        Ok(self
+            .violation_details(applied, proposed, kind, bootstrap)?
+            .into_iter()
+            .map(|(constraint, _)| constraint)
+            .collect())
+    }
+
+    /// A deterministic witness for each failed constraint, using candidate
+    /// policy names only. No branch inventory or historical rows are needed.
+    pub fn violation_details(
+        &self,
+        applied: Option<&PolicyEngine>,
+        proposed: Option<&PolicyEngine>,
+        kind: PolicyResourceKind,
+        bootstrap: bool,
+    ) -> Result<Vec<(PolicyInvariant, String)>> {
+        use PolicyInvariant::*;
+        let graph = kind == PolicyResourceKind::Graph;
+        let mut violations = Vec::new();
+        let constraints = [applied, proposed]
+            .into_iter()
+            .flatten()
+            .flat_map(|policy| policy.invariants())
+            .copied()
+            .collect::<BTreeSet<_>>();
+        for constraint in constraints {
+            let cause = match constraint {
+                NoIndirectReads if graph && !self.catalogue => self
+                    .after
+                    .map(PolicyEngine::first_indirect_read)
+                    .transpose()?
+                    .flatten()
+                    .map(|finding| finding.to_string()),
+                NoNewGraphPermissions | NoNewClusterPermissions
+                    if !bootstrap && graph == (constraint == NoNewGraphPermissions) =>
+                {
+                    self.changes(graph, Report::FirstGain)?
+                        .first()
+                        .map(PermissionDelta::gain_reason)
+                }
+                _ => None,
+            };
+            if let Some(cause) = cause {
+                violations.push((constraint, cause));
+            }
+        }
+        Ok(violations)
     }
 }
 
@@ -393,5 +535,25 @@ rules:
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].change, ForkChange::Retained);
         assert!(diff.fork_changes("review", "main").unwrap().is_empty());
+    }
+
+    #[test]
+    fn invariants_are_explicit_cluster_constraints() {
+        let source = "version: 1\ninvariants: [no_indirect_reads]\n";
+        assert!(PolicyEngine::load_graph_from_source(source, "graph").is_err());
+        assert!(PolicyEngine::load_server_from_source(source).is_err());
+        for invalid in ["unknown", "no_indirect_reads, no_indirect_reads"] {
+            assert!(
+                PolicyEngine::load_cluster_from_source(
+                    &source.replace("no_indirect_reads", invalid)
+                )
+                .is_err()
+            );
+        }
+        let cluster = PolicyEngine::load_cluster_from_source(source).unwrap();
+        assert_eq!(
+            cluster.invariants().iter().copied().collect::<Vec<_>>(),
+            [PolicyInvariant::NoIndirectReads]
+        );
     }
 }

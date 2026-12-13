@@ -1208,6 +1208,200 @@ fn identity(actor: &str) -> DeploymentCaller {
     DeploymentCaller::AuthenticatedIdentity(IdentityAuthorization::authenticated(actor).unwrap())
 }
 
+fn invariant_violation(d: &Diagnostic) -> bool {
+    d.code == "policy_invariant_violation" && d.severity == DiagnosticSeverity::Error
+}
+
+fn assert_frozen<T>(result: Result<T, Diagnostic>) {
+    let Err(error) = result else {
+        panic!("accepted a change prohibited by a policy invariant");
+    };
+    assert!(invariant_violation(&error), "{error:?}");
+}
+
+#[tokio::test]
+async fn no_indirect_reads_rejects_the_candidate_before_bootstrap() {
+    let dir = crate::tests::identity_fixture();
+    let management = dir.path().join("management.policy.yaml");
+    let source = fs::read_to_string(&management).unwrap();
+    fs::write(management, source + "invariants: [no_indirect_reads]\n").unwrap();
+    fs::write(
+        dir.path().join("base.policy.yaml"),
+        r#"
+version: 1
+protected_branches: [main]
+groups:
+  members: [reader]
+rules:
+  - id: fork
+    allow: {actors: {group: members}, actions: [branch_create]}
+  - id: team's view
+    allow: {actors: {group: members}, actions: [read], branch_scope: unprotected}
+"#,
+    )
+    .unwrap();
+    let validated = validate_config_dir(dir.path());
+    assert!(
+        !validated.ok && validated.diagnostics.iter().any(invariant_violation),
+        "{validated:?}"
+    );
+    let refusal = validated
+        .diagnostics
+        .iter()
+        .find(|d| invariant_violation(d))
+        .unwrap();
+    for detail in [
+        "reader",
+        "branch_create",
+        "protected",
+        "unprotected",
+        "team's view",
+        "members",
+    ] {
+        assert!(refusal.message.contains(detail), "{refusal:?}");
+    }
+    assert_frozen(apply_deployment(dir.path(), None, &owner(), |_, _, _| {}).await);
+    assert!(!dir.path().join(CLUSTER_STATE_FILE).exists());
+
+    // A catalogue-only binding cannot create branches.
+    edit_config(dir.path(), |config| {
+        config["policies"]["base"]["applies_to"] = yaml_serde::from_str("[og_catalog]").unwrap();
+    });
+    assert!(validate_config_dir(dir.path()).ok);
+}
+
+#[tokio::test]
+async fn permission_freezes_cover_both_policies_and_every_deployment_path() {
+    let dir = crate::tests::identity_fixture();
+    let root = dir.path().to_str().unwrap();
+    let config = dir.path().join(CLUSTER_CONFIG_FILE);
+    let management = dir.path().join("management.policy.yaml");
+    let policy = dir.path().join("base.policy.yaml");
+    let ledger = dir.path().join(CLUSTER_STATE_FILE);
+    let source = fs::read_to_string(&config)
+        .unwrap()
+        .replace("graphs:\n", "graphs:\n  second:\n    schema: ./people.pg\n");
+    let cluster = fs::read_to_string(&management)
+        .unwrap()
+        .replace("configure-cluster", "owners' rule");
+    let frozen =
+        format!("{cluster}invariants: [no_new_graph_permissions, no_new_cluster_permissions]\n");
+    let graph = r#"
+version: 1
+protected_branches: [main, hidden]
+groups:
+  viewers: [reader, former]
+rules:
+  - id: team's view
+    allow: {actors: {group: viewers}, actions: [read], branch_scope: unprotected}
+"#;
+    fs::write(&config, &source).unwrap();
+    fs::write(&management, &frozen).unwrap();
+    fs::write(&policy, graph).unwrap();
+    bootstrap(dir.path()).await;
+    unlock(root).await;
+    let before = fs::read(&ledger).unwrap();
+    let member = graph.replace("[reader, former]", "[reader, former, new]");
+    let actor = IdentityAuthorization::authenticated("principal:owner").unwrap();
+    let evidence = plan_config_dir_authorized(dir.path(), &actor)
+        .await
+        .authorization
+        .unwrap();
+    let unprotected = graph.replace("[main, hidden]", "[main]");
+    let rebound = source.replace("[knowledge]", "[second]");
+    let catalogue = source.replace("[knowledge]", "[og_catalog]");
+    let catalogue_read = graph.replace(", branch_scope: unprotected", "");
+    // The catalogue only asks for read with no branch. A scoped read
+    // cannot grant it. The unscoped counterpart below must still fail.
+    fs::write(&config, &catalogue).unwrap();
+    let scoped = plan_config_dir_authorized(dir.path(), &actor).await;
+    assert!(
+        scoped.plan.ok && scoped.authorization.is_some(),
+        "{scoped:?}"
+    );
+    let promoted = cluster.replace("principal:collaborator]", "principal:collaborator, new]");
+    for (candidate, manager, rules) in [
+        (&source, &frozen, unprotected.as_str()),
+        (&rebound, &frozen, graph),
+        (&catalogue, &frozen, catalogue_read.as_str()),
+        (&source, &promoted, graph),
+        (&source, &cluster, member.as_str()),
+    ] {
+        fs::write(&config, candidate).unwrap();
+        fs::write(&management, manager).unwrap();
+        fs::write(&policy, rules).unwrap();
+        let plan = plan_config_dir_authorized(dir.path(), &actor).await;
+        assert!(!plan.plan.ok && plan.authorization.is_none());
+        assert!(
+            plan.plan.diagnostics.iter().any(invariant_violation),
+            "{plan:?}"
+        );
+        // Reauthorization does not run the plan preflight. The invariant
+        // must reject this request before comparing stale plan evidence.
+        let refusal = authorize_apply_plan(dir.path(), &actor, &evidence)
+            .await
+            .unwrap_err();
+        assert!(invariant_violation(&refusal), "{refusal:?}");
+        let details = if manager == &promoted {
+            &["new", "config_manage", "owners' rule", "owners"][..]
+        } else {
+            &["read", "team's view", "viewers"][..]
+        };
+        for detail in details {
+            assert!(refusal.message.contains(detail), "{refusal:?}");
+        }
+        if rules == member {
+            for detail in ["new", "unprotected"] {
+                assert!(refusal.message.contains(detail), "{refusal:?}");
+            }
+        }
+        assert_frozen(apply_deployment(dir.path(), None, &owner(), |_, _, _| {}).await);
+        assert_eq!(fs::read(&ledger).unwrap(), before);
+    }
+    // Dropping the old freeze and granting read in one deployment must
+    // also fail before the server drains or opens an affected graph.
+    let bundle = capture_deployment(dir.path()).unwrap();
+    let admission = acquire_cluster_admission(root, ClusterAdmissionPurpose::Serve)
+        .await
+        .unwrap()
+        .unwrap();
+    let caller = DeploymentCaller::AuthenticatedIdentity(actor);
+    assert_frozen(preflight_deployment(&bundle, &caller).await);
+    assert_frozen(prepare_deployment_preview(&bundle, &admission, &caller).await);
+    let live = BTreeMap::new();
+    assert_frozen(plan_captured_deployment(&bundle, &admission, &caller, &live).await);
+    let mut effects = false;
+    assert_frozen(
+        apply_captured_deployment(
+            &bundle,
+            None,
+            &caller,
+            &admission,
+            &live,
+            |_, _, _| {},
+            |_| panic!("accepted a frozen grant"),
+            &mut effects,
+        )
+        .await,
+    );
+    assert!(!effects);
+    admission.release_after_settlement().await.unwrap();
+
+    // Revocation and then removal are allowed. Restoring the freeze and
+    // granting in one step is refused. A later unfrozen grant is allowed.
+    fs::write(&policy, graph.replace("[reader, former]", "[reader]")).unwrap();
+    for active in [&frozen, &cluster] {
+        fs::write(&management, active).unwrap();
+        bootstrap(dir.path()).await;
+        unlock(root).await;
+    }
+    fs::write(&policy, &member).unwrap();
+    fs::write(&management, &frozen).unwrap();
+    assert_frozen(apply_deployment(dir.path(), None, &caller, |_, _, _| {}).await);
+    fs::write(&management, cluster).unwrap();
+    bootstrap(dir.path()).await;
+}
+
 fn delegated_fixture() -> tempfile::TempDir {
     let dir = crate::tests::identity_fixture();
     fs::write(

@@ -136,9 +136,13 @@ impl fmt::Display for IndirectReadFinding<'_> {
 impl PolicyEngine {
     /// The first witness in actor order, preferring creation to merge.
     pub fn indirect_read(&self) -> Result<Option<IndirectRead<'_>>> {
+        Ok(self.first_indirect_read()?.map(|finding| finding.path))
+    }
+
+    pub(super) fn first_indirect_read(&self) -> Result<Option<IndirectReadFinding<'_>>> {
         for findings in self.indirect_reads_by_actor() {
-            if let Some(first) = findings?.first() {
-                return Ok(Some(first.path));
+            if let Some(first) = findings?.into_iter().next() {
+                return Ok(Some(first));
             }
         }
         Ok(None)

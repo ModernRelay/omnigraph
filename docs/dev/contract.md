@@ -307,6 +307,11 @@ access and flags incomplete observations. A branch name alone cannot
 identify a fork across deletion and recreation. Delegated deployments
 require current authority for every effect. Only full cluster management
 can change the cluster policy. Graph permissions remain independent.
+An installation must satisfy the declared policy constraints of both
+revisions. The first installation establishes the permission baseline.
+An interrupted installation can finish its original graph grants only
+under current authority with the same captured input and a complete
+record of unsuccessful attempts from the empty base.
 Deployers can poll an exact ID before acceptance. Only a current cluster
 manager or the authenticated initiator may read a retained deployment
 receipt. Revocation preserves that initiator's access to the receipt alone.

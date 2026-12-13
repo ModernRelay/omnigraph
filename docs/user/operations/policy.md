@@ -205,8 +205,8 @@ restricted. `policy validate` checks the
 applied bundle and writes its warnings to standard error. Each indirect read warning
 names the actor, transfer, branch classes and every contributing rule and
 group. Cluster reports flag incomplete indirect read warnings above 16 MiB
-with `policy_analysis_failed`. Warnings leave permissions and validation
-success unchanged.
+with `policy_analysis_failed`. Warnings are advisory. To reject a change, declare
+[cluster policy invariants](policy-changes.md#block-unwanted-changes).
 
 An actor who cannot query or export protected `main` might be able to
 create an unprotected branch from it and query the inherited snapshot.

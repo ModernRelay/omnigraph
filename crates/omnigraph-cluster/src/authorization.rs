@@ -560,6 +560,7 @@ pub(crate) async fn authorize_candidate(
                 });
             }
         }
+        policy_analysis::enforce_captured(captured, Some((state, &policies)))?;
         // A read-write graph open also owns its recovery sweep. This caller
         // was authorized for the candidate effects, not an interrupted
         // writer's older data/schema/branch effects. Inspect every affected
