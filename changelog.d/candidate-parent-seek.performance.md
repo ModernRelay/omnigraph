@@ -1,1 +1,1 @@
-- A commit's changes, and a change-feed page, pass over the unchanged rows of an updated fragment by their keys, and start reading full rows only at a changed id, not at every row before it.
+- A commit's changes, and a change-feed page, pass over the unchanged rows of an updated fragment by their keys instead of reading each row in full; the fragment's keys are still read.

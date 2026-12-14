@@ -1,0 +1,1 @@
+- A commit's changes, and a change-feed page, read no full rows of a touched fragment for an id the commit inserted, even when the same commit updates rows of that fragment.
