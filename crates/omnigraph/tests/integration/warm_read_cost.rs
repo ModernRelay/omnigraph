@@ -2823,6 +2823,106 @@ struct CommitPagePoint {
     whole: (u64, u64),
 }
 
+/// An unpaged `list_commits` walks only the branch's first-parent chain, so
+/// cold `__history` reads stay bounded in the branch's own extents and do not
+/// grow with the number of merged branches' released history blocks (#1068).
+#[tokio::test]
+async fn a_cold_commit_list_skips_merged_branch_history_issue_1068() {
+    let mut read_counts = Vec::new();
+    for merged_branches in [0usize, 1, 3, 6] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let writer = init_and_load(&dir).await;
+        let release_writer = with_setting(&writer, "history_release_bytes", "2048");
+        let (probes, history) = HistoryPlane::install();
+        let (listed, cold_reads) = with_query_io_probes(
+            probes,
+            Box::pin(async {
+                for branch_idx in 0..merged_branches {
+                    let branch = format!("review_{branch_idx}");
+                    writer.branch_create(&branch).await.unwrap();
+                    let mut branch_wrote_history = false;
+                    for published in 1..=TAIL_MAX_COMMITS + 1 {
+                        mutate_branch(
+                            &release_writer,
+                            &branch,
+                            MUTATION_QUERIES,
+                            "insert_person",
+                            &mixed_params(
+                                &[("$name", &format!("b_{branch_idx}_{published}"))],
+                                &[("$age", 25)],
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        let (_, writes) = history.requests();
+                        if writes > 0 {
+                            branch_wrote_history = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        branch_wrote_history,
+                        "branch {branch} must release a __history block"
+                    );
+                    writer.branch_merge(&branch, "main").await.unwrap();
+                    writer.branch_delete(&branch).await.unwrap();
+                }
+                history.requests();
+                publish_until_history_is_written(&release_writer, &history, "main_tail").await;
+                let expected = writer.list_commits(Some("main")).await.unwrap();
+                let mut paged = Vec::new();
+                let mut next = None;
+                loop {
+                    let page = writer
+                        .list_commits_page(None, next.as_deref(), Some(4))
+                        .await
+                        .unwrap();
+                    paged.extend(page.commits);
+                    match page.next_page_token {
+                        Some(token) => next = Some(token),
+                        None => break,
+                    }
+                }
+                assert_eq!(
+                    expected, paged,
+                    "list_commits must match list_commits_page for merged_branches={merged_branches}"
+                );
+                history.requests();
+
+                let reader = session(Omnigraph::open(uri).await.unwrap());
+                history.requests();
+                let cold = reader.list_commits(Some("main")).await.unwrap();
+                assert_eq!(cold, expected);
+                let cold_reads = history.requests();
+                let warm = reader.list_commits(Some("main")).await.unwrap();
+                assert_eq!(warm, expected);
+                assert_eq!(
+                    history.requests(),
+                    (0, 0),
+                    "a warm list_commits reads no __history for merged_branches={merged_branches}"
+                );
+                (expected.len(), cold_reads)
+            }),
+        )
+        .await;
+        assert_eq!(cold_reads.1, 0, "list_commits writes nothing");
+        eprintln!(
+            "COMMIT LIST merged_branches={merged_branches} commits={listed}: cold_history_reads={}",
+            cold_reads.0
+        );
+        read_counts.push((merged_branches, cold_reads.0));
+    }
+    let baseline = read_counts[0].1;
+    for (merged_branches, reads) in &read_counts {
+        assert!(
+            *reads <= baseline,
+            "cold list_commits with {merged_branches} merged branches read {reads} __history \
+             extents vs baseline {baseline}: {read_counts:?}"
+        );
+    }
+}
+
 /// The `Person` rows of the graph as of `commit`, read by commit id.
 async fn people_as_of(db: &Session, commit: &omnigraph::db::GraphCommit) -> usize {
     let id = omnigraph::db::SnapshotId::new(commit.graph_commit_id.clone());

@@ -1664,7 +1664,7 @@ mod tests {
                 .is_none(),
             "the first load's commit left the buffer"
         );
-        coordinator.list_commits().await.unwrap();
+        coordinator.lineage().await.unwrap();
         let found = coordinator
             .captured_commit(&nonce)
             .unwrap()

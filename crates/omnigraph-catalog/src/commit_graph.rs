@@ -773,9 +773,15 @@ impl CommitGraph {
         })
     }
 
-    /// The commits of the branch in [`GraphCommit::lineage_key`] order.
+    /// The commits of the branch in [`GraphCommit::lineage_key`] order,
+    /// walking only the first-parent chain without reading merged branches.
     pub async fn load_commits(&self) -> Result<Vec<GraphCommit>> {
-        let mut commits = self.lineage().await?.first_parent_chain()?;
+        let (mut commits, end) = self
+            .read_first_parents(&self.head().graph_commit_id, usize::MAX)
+            .await?;
+        if let ChainEnd::Missing(id) = end {
+            return Err(missing_parent(&id));
+        }
         commits.sort_by(|a, b| a.lineage_key().cmp(&b.lineage_key()));
         Ok(commits)
     }
