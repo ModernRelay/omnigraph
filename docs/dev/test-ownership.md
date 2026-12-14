@@ -734,8 +734,10 @@ every one whose refusals print fixes to converge, and compares each
 declaration's typed IR with the hand rewrite of the same case and name in
 this tree. A difference passes as a row of
 `crates/omnigraph-gqt/lint-fix-gq-2.tsv` naming a reason (`REASONS` in
-the test; an `open:` reason prints a warning), and a row that matches nothing
-fails; a keyed `insert` the fix leaves, where the hand rewrite wrote the
+the test; an `open:` reason prints a warning, and a
+`map.test-kept-where-written` row is held to its claim: both texts are
+explained on an empty graph of the case's schema and their plans must be
+equal), and a row that matches nothing fails; a keyed `insert` the fix leaves, where the hand rewrite wrote the
 respelling map's `replace`, is recognized by applying that row. The in-tree
 cases run on every run; without the pinned tree it skips that corpus and says
 so, and `OMNIGRAPH_REQUIRE_GQ_2=1` fails instead.
