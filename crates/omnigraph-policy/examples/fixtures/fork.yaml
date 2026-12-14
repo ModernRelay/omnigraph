@@ -1,0 +1,12 @@
+version: 1
+groups: {team: [member], others: [other]}
+protected_branches: [main]
+rules:
+  - id: team-data
+    allow: {actors: {group: team}, actions: [read, change], branch_scope: unprotected}
+  - id: team-branches
+    allow: {actors: {group: team}, actions: [branch_create, branch_merge], target_branch_scope: unprotected}
+  - id: others-data
+    allow: {actors: {group: others}, actions: [read], branch_scope: any}
+  - id: others-branches
+    allow: {actors: {group: others}, actions: [branch_create], target_branch_scope: unprotected}

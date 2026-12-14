@@ -2515,7 +2515,12 @@ fn access_slot(action: omnigraph_policy::PolicyAction) -> Option<AccessSlot> {
         P::BranchCreate | P::BranchMerge => Some(AccessSlot::Transition),
         P::InvokeQuery => Some(AccessSlot::GraphWide),
         // Server- or operator-scoped: no graph's access report names them.
-        P::Admin | P::GraphList | P::ConfigManage => None,
+        P::Admin
+        | P::GraphList
+        | P::ConfigManage
+        | P::Deploy
+        | P::PolicyManage
+        | P::InfrastructureManage => None,
         // Cleanup runs only through the direct CLI and embedded callers; no
         // served operation performs it, so the report does not name it.
         P::Reclaim => None,
@@ -2556,12 +2561,11 @@ pub struct AccessOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
     pub graph_id: String,
-    /// Actions allowed with no branch named: the graph-scoped ones, and the
-    /// branch-scoped ones a single rule allows on every branch (a rule with no
-    /// branch scope, `branch_scope: any` or `target_branch_scope: any`).
-    /// Rules that cover every branch only together, one for protected
-    /// branches and one for the rest, allow each named branch but leave the
-    /// action out of this list; read `actions` for a branch.
+    /// Actions allowed with neither branch named. One rule must allow the
+    /// action with every applicable scope omitted or set to `any`. Separate
+    /// rules for protected and unprotected branches can cover all named
+    /// branches while leaving the action out of this list. See `actions`
+    /// for the decision on a particular branch or pair.
     pub graph_wide: Vec<AccessAction>,
     /// The branch asked about, when one was.
     pub branch: Option<String>,

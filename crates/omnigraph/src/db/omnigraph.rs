@@ -3102,6 +3102,20 @@ impl Omnigraph {
         request: crate::changes::ChangeFeedRequest,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::ChangeFeedPage> {
+        self.poll_change_feed_readable_under(request, &mut |_| true, lineage)
+            .await
+    }
+
+    /// Poll after the caller has authorized the requested branch. Check each
+    /// commit's authoring branch before deriving changes, including on resume.
+    /// Return a completed prefix at a denial, or [`OmniError::Policy`] when
+    /// the first pending commit is denied. The cursor never passes a denial.
+    pub async fn poll_change_feed_readable_under(
+        &self,
+        request: crate::changes::ChangeFeedRequest,
+        can_read: &mut ReadCheck<'_>,
+        lineage: ChangeLineage,
+    ) -> Result<crate::changes::ChangeFeedPage> {
         let branch = request
             .branch
             .as_deref()
@@ -3167,6 +3181,7 @@ impl Omnigraph {
             &graph_identity,
             &cut,
             &request,
+            can_read,
             lineage,
         )
         .await
@@ -4290,26 +4305,17 @@ impl Omnigraph {
         self.branch_create_as(name, None).await
     }
 
-    /// Create a branch from the coordinator's currently-open snapshot,
-    /// with an explicit actor for engine-layer policy enforcement
-    /// (MR-722 fan-out). Scope is `TargetBranch(name)` — symmetric with
-    /// `branch_delete_as`: the branch being acted upon is the target.
-    /// Cedar rules using `target_branch_scope: protected` therefore see
-    /// the new-branch name and can deny e.g. creating any branch named
-    /// `main` from a non-privileged actor.
+    /// Create from the bound branch. Use the same source and destination
+    /// for authorization and capture as an explicit branch start.
     pub async fn branch_create_as(&self, name: &str, actor: Option<&str>) -> Result<()> {
-        self.enforce(
-            omnigraph_policy::PolicyAction::BranchCreate,
-            &omnigraph_policy::ResourceScope::TargetBranch(name.to_string()),
-            actor,
-        )?;
+        let source = self.active_branch().await;
+        self.enforce_branch_create_from(source.as_deref().unwrap_or("main"), name, actor)?;
         let target = normalize_branch_name(name)?
             .ok_or_else(|| OmniError::manifest("cannot create branch 'main'".to_string()))?;
         let _export_exclusion = self.reserve_export_destructive_control()?;
         self.ensure_schema_state_valid()
             .await
             .map_err(OmniError::before_effect)?;
-        let source = self.active_branch().await;
         fail(&BRANCH_CONTROL_PRE_GATES).map_err(OmniError::before_effect)?;
         let _schema_permit = self.write_queue().acquire_schema_exclusive().await?;
         let _branch_guards = self
@@ -5981,7 +5987,8 @@ pub(crate) fn schema_for_table_key(catalog: &Catalog, table_key: &str) -> Result
 /// A caller's answer to "may it read this branch?", asked once per two-point
 /// graph diff side and, on a continuation, per commit the page token names
 /// that its side no longer resolves to ([`Omnigraph::diff_page_readable`]),
-/// and once per listed branch ([`Omnigraph::branch_list_detailed`]).
+/// per listed branch ([`Omnigraph::branch_list_detailed`]) and per feed
+/// commit ([`Omnigraph::poll_change_feed_readable_under`]).
 pub type ReadCheck<'a> = dyn FnMut(&str) -> bool + Send + 'a;
 
 /// The live graph branches, as [`Omnigraph::branch_list_detailed`] lists them.
@@ -6005,6 +6012,12 @@ pub struct BranchDetail {
     /// Whether this handle's admission holds that freshly observed epoch.
     pub held: bool,
     pub name: String,
+    /// Opaque identity of this named branch within its graph, stable until
+    /// deletion. Absent on `main` and for legacy branches without a stored ID.
+    pub lifetime_id: Option<String>,
+    /// Identity of the named source when this branch was created, even if
+    /// that name has since been reused. Absent for `main` or an unknown ID.
+    pub from_lifetime_id: Option<String>,
     /// The commit a read of the branch sees: its newest commit, or the commit
     /// it started at while it has written none. `None` while the branch has
     /// no tree to read: not ready, a create that wrote its row and no tree
@@ -6047,6 +6060,8 @@ impl BranchDetail {
         });
         Self {
             name: detail.name,
+            lifetime_id: detail.lifetime_id,
+            from_lifetime_id: detail.from_lifetime_id,
             writer_epoch: detail.writer_epoch,
             held: detail.held,
             head,
