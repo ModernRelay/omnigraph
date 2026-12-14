@@ -47,15 +47,21 @@ inline `s3://` graph, without `--graph`, serves the direct reads and `init`,
 Every direct writer on the root (`cluster apply`, `load`, maintenance) takes the
 cluster's admission lock. A write that finishes keeps it, and so does maintenance; `cluster
 apply` releases it after convergence and settlement on local storage and S3, and a
-write refused with `effects: none` (a policy denial, for one) releases it too.
+write that fails with `effects: none` (a policy denial, for one) releases it too,
+except on Azure or while its storage I/O is uncertain. A direct write prints the
+lock's ID when it acquires it and ends with one stderr line per lock:
+`cluster admission released` (take no action), `retained` (the root holds that
+ID), or `unconfirmed` (it may or may not). Its disposition then reports
+`effects: partial` or `unknown`. Recover only by the printed ID.
 If release is unconfirmed, compare the apply's admission ID with the current
 holder before taking any recovery action. Reading a recorded deployment ID
 leaves the lock unchanged. `cluster plan` and
 `cluster status` only observe the lock, and `cluster status --json` reports the
 current holder's `lock_id`. Before the next writer or the server starts,
 establish that the holder has stopped and its I/O has settled, then release
-that exact ID with `cluster force-unlock`. Never release a lock you only
-observed. Every other command (`mutate`, `branch create|delete|merge`, `commit
+the ID its owner printed with `cluster force-unlock`, only while status names
+that same ID. Never release a lock you only observed: after a release, status
+can name a successor's lock. Every other command (`mutate`, `branch create|delete|merge`, `commit
 publish|drop`, `blob put|clear`, `changes`, `cluster observe`, `policy`) and
 any `az://` address refuses an inline cloud target: select a registered server
 or managed target, whose host holds the cloud storage settings and

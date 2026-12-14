@@ -5382,8 +5382,20 @@ fn direct_graph_admission_cost_rows(replay: &str) -> String {
                 .count();
             assert_eq!(stamps, usize::from(fresh), "{label} ledger stamp PUTs");
         }
+        // A direct write refused with no effects ends by releasing its
+        // admission: closing its storage scope, then reading the exact lock
+        // and replacing it with a released marker by CAS.
+        omnigraph_dst::cost::set_label("DirectGraphAdmissionRelease");
+        let (held, left) = command.into_parts();
+        assert!(left.is_empty());
+        for owner in held {
+            owner.release_after_settlement().await.unwrap();
+        }
         rows.push_str(&ledger.render_calls());
         omnigraph_dst::cost::disarm();
+        let released: serde_json::Value =
+            serde_json::from_str(&storage.read_text(&lock).await.unwrap()).unwrap();
+        assert!(released["release_id"].is_string(), "{released}");
         rows
     })
 }

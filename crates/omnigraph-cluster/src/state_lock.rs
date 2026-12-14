@@ -29,6 +29,13 @@ pub(crate) const LOCK_RECORD_MAX_BYTES: u64 = 64 * 1024;
 pub(crate) enum StateLockError {
     #[error("{0}")]
     Storage(#[from] StorageError),
+    /// A request that would install the lock `lock_id` has an unknown
+    /// outcome (`StorageError::Unresolved`): a copy may still land.
+    #[error("{source}")]
+    LockUnresolved {
+        lock_id: String,
+        source: StorageError,
+    },
     #[error("could not encode cluster state lock: {0}")]
     LockEncode(serde_json::Error),
     #[error("could not parse cluster state lock: {0}")]
@@ -330,7 +337,11 @@ async fn acquire_state_lock_leased(
     // When the request that makes this record visible was sent: a lease
     // counts its owner's first deadline from here (`lease`).
     let mut lock_sent = tokio::time::Instant::now();
-    let created = adapter.write_text_if_absent(lock_uri, &payload).await?;
+    let installing = |error| installing(&lock, error);
+    let created = adapter
+        .write_text_if_absent(lock_uri, &payload)
+        .await
+        .map_err(installing)?;
     let acquired = if created {
         true
     } else if kind == StorageKind::Azure {
@@ -352,7 +363,8 @@ async fn acquire_state_lock_leased(
             kind == StorageKind::S3
                 && adapter
                     .write_text_if_match(lock_uri, &payload, &version)
-                    .await?
+                    .await
+                    .map_err(installing)?
                     .is_some()
         } else if let Some(seconds) = previous
             .lease_seconds()
@@ -395,6 +407,18 @@ async fn acquire_state_lock_leased(
         ));
     }
     Ok(StateLockAcquire::Held)
+}
+
+/// The error of a write that would install `lock`. One with no settled
+/// outcome leaves the lock possibly held, so it names the lock.
+fn installing(lock: &StateLockFile, error: StorageError) -> StateLockError {
+    match error {
+        StorageError::Unresolved(_) => StateLockError::LockUnresolved {
+            lock_id: lock.lock_id().to_owned(),
+            source: error,
+        },
+        error => StateLockError::Storage(error),
+    }
 }
 
 /// Take over an S3 leased lock whose owner has gone silent (`lease`): watch
@@ -440,7 +464,8 @@ async fn take_over(
     let sent = tokio::time::Instant::now();
     let replaced = adapter
         .write_text_if_match(lock_uri, payload, version)
-        .await?
+        .await
+        .map_err(|error| installing(lock, error))?
         .is_some();
     if replaced {
         tracing::warn!(

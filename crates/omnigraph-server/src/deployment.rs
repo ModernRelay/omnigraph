@@ -995,6 +995,7 @@ mod tests {
             message: "could not read state file".into(),
             detail: None,
             storage_failure,
+            admission_lock: None,
         };
         for (kind, status, action) in [
             (Kind::Transient, 503, DispositionAction::Retry),

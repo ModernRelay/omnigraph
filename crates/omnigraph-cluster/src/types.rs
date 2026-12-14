@@ -27,6 +27,36 @@ pub struct Diagnostic {
     /// says whether the same request can succeed later. Not serialized.
     #[serde(skip)]
     pub storage_failure: Option<omnigraph_storage::StorageFailureKind>,
+    /// The admission lock this failure leaves on its cluster root, when an
+    /// admission's acquisition or release fails after its lock request was
+    /// sent. `None` means the failure leaves no lock of the admission behind.
+    /// Not serialized.
+    #[serde(skip)]
+    pub admission_lock: Option<AdmissionLock>,
+}
+
+/// A cluster admission lock that a failed acquisition or release leaves on
+/// its root. Every write of an admission's lock protocol (the lock's
+/// creation, its ledger stamp, its release) either has a known outcome or
+/// does not, and that alone decides the variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmissionLock {
+    /// The root holds this exact lock, and every write of its protocol has a
+    /// known outcome. Recovering the root means force-unlocking this ID once
+    /// its owner has stopped and its I/O has settled.
+    Held { lock_id: String },
+    /// A write of this lock's protocol has an unknown outcome, so the root
+    /// may or may not hold it. Only a `cluster status` that names this exact
+    /// ID shows it held; any other holder is a successor.
+    Unconfirmed { lock_id: String },
+}
+
+impl AdmissionLock {
+    pub fn lock_id(&self) -> &str {
+        match self {
+            Self::Held { lock_id } | Self::Unconfirmed { lock_id } => lock_id,
+        }
+    }
 }
 
 impl Diagnostic {
@@ -42,7 +72,14 @@ impl Diagnostic {
             message: message.into(),
             detail: None,
             storage_failure: None,
+            admission_lock: None,
         }
+    }
+
+    /// Record the admission lock this failure leaves on its root.
+    pub(crate) fn leaving(mut self, lock: Option<AdmissionLock>) -> Self {
+        self.admission_lock = lock;
+        self
     }
 
     /// Keep the storage crate's class of the failed read this diagnostic
@@ -72,6 +109,7 @@ impl Diagnostic {
             message: message.into(),
             detail: None,
             storage_failure: None,
+            admission_lock: None,
         }
     }
 }

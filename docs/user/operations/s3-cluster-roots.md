@@ -21,13 +21,17 @@ judged by it, so `--as` names an actor the policy grants the command
 [direct writes](policy.md#actor-identity).
 
 Every direct writer on a root takes the cluster's admission lock. A
-maintenance command keeps it after it finishes. A `cluster apply` releases it
-after convergence and settlement. If release is unconfirmed, follow
+maintenance command keeps it after it finishes, and so does a direct write
+unless it fails with `effects: none`
+([writer topology](../deployment.md#writer-topology)). A `cluster apply`
+releases it after convergence and settlement. If release is unconfirmed, follow
 [direct apply recovery](../clusters/index.md#bootstrap-a-cluster).
 A stopped server's lock blocks the first direct command,
-and each kept lock blocks the next command and the server's boot. Read the held `lock_id` from `cluster status --json`,
-establish that its owner has settled, and release that exact ID with
-`cluster force-unlock` before the next writer or the server starts.
+and each kept lock blocks the next command and the server's boot. Release a
+kept lock by the exact ID its owner printed, with `cluster force-unlock`,
+once its owner has settled and `cluster status --json` names that same ID,
+before the next writer or the server starts. An ID read from status alone
+can be a successor's.
 
 The destination is captured once from the environment: the region from
 `AWS_REGION` or `AWS_DEFAULT_REGION` (required), the endpoint from
@@ -63,7 +67,7 @@ take a cluster root with `--graph`, which selects the graph under it, as for
 maintenance; `init` and `schema apply` take the graph's own address only. A
 `load` on a graph inside a cluster root is a direct writer on that root: it
 takes the cluster's admission lock and keeps it after the command, as
-maintenance does. The destination is captured from the environment as
+maintenance does, unless it fails with `effects: none`. The destination is captured from the environment as
 described above. A reader
 takes no lock and writes nothing. `load --mode overwrite` against an S3 graph
 needs `--yes`, as for any non-local target. Every other write on cloud storage

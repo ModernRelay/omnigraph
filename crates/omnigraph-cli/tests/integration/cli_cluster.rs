@@ -3665,9 +3665,12 @@ fn optimize_resolves_a_cluster_graph_by_id() {
 /// storage root (the graph's own root, the root itself, another graph's root,
 /// or the ledger directory) is refused before the command takes the
 /// cluster's admission, as `cluster validate` refuses a configured Blob base
-/// there: it reports no effects, retains no admission lock, and the graph
-/// does not move, so the corrected load is not blocked. `explain load csv`
-/// refuses the same sources, and a source outside the cluster root loads.
+/// there: it reports no effects, takes no admission (no custody line, and the
+/// ledger keeps its admission stamp), and the graph does not move, so the
+/// corrected load is not blocked. A refusal after admission would release
+/// the lock it took, so only the absence of the acquisition and of its stamp
+/// shows the refusal came first. `explain load csv` refuses the same
+/// sources, and a source outside the cluster root loads.
 #[test]
 fn load_statement_over_the_cluster_root_is_refused_before_admission() {
     let temp = applied_knowledge_cluster();
@@ -3675,6 +3678,8 @@ fn load_statement_over_the_cluster_root_is_refused_before_admission() {
     let other_graph = temp.path().join("graphs/other.omni");
     fs::create_dir_all(&other_graph).unwrap();
     let version_before = manifest_dataset_version(&graph);
+    let ledger = temp.path().join("__cluster/state.json");
+    let ledger_before = fs::read(&ledger).unwrap();
     let run = |statement: String| {
         cli()
             .arg("mutate")
@@ -3726,11 +3731,12 @@ fn load_statement_over_the_cluster_root_is_refused_before_admission() {
                 "{csv_path:?}: {refused}"
             );
             assert!(
-                !String::from_utf8_lossy(&output.stderr).contains("cluster admission retained"),
+                !String::from_utf8_lossy(&output.stderr).contains("cluster admission"),
                 "{csv_path:?}: {output:?}"
             );
         }
         assert!(!temp.path().join("__cluster/lock.json").exists());
+        assert_eq!(fs::read(&ledger).unwrap(), ledger_before, "{csv_path:?}");
         assert_eq!(manifest_dataset_version(&graph), version_before);
     }
 
@@ -3879,7 +3885,7 @@ async fn direct_cli_reads_preserve_admission_and_applied_state() {
         for args in reads {
             let output = output_success(cli().args(&args));
             assert!(
-                !String::from_utf8_lossy(&output.stderr).contains("admission retained"),
+                !String::from_utf8_lossy(&output.stderr).contains("cluster admission"),
                 "{args:?}: {output:?}"
             );
             assert_eq!(fs::read(&lock_path).ok(), before_lock, "{args:?}");

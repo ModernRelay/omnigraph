@@ -23,9 +23,9 @@ use crate::state_lock::{
     release_settled_lock,
 };
 use crate::{
-    CLUSTER_LOCK_FILE, CLUSTER_RECOVERIES_DIR, CLUSTER_RESOURCES_DIR, CLUSTER_STATE_FILE,
-    ClusterState, Diagnostic, RecoverySidecar, ResourceKind, StateLockFile, StateObservations,
-    sha256_hex,
+    AdmissionLock, CLUSTER_LOCK_FILE, CLUSTER_RECOVERIES_DIR, CLUSTER_RESOURCES_DIR,
+    CLUSTER_STATE_FILE, ClusterState, Diagnostic, RecoverySidecar, ResourceKind, StateLockFile,
+    StateObservations, sha256_hex,
 };
 
 #[derive(Debug, Clone)]
@@ -1411,6 +1411,14 @@ impl ClusterStore {
                     state_lock_held_message(observations),
                 ))
             }
+            Err(StateLockError::LockUnresolved { lock_id, source }) => Err(Diagnostic::error(
+                "state_lock_error",
+                CLUSTER_LOCK_FILE,
+                format!(
+                    "could not confirm state lock {lock_id}; compare this ID with lock_id in cluster status --json: {source}"
+                ),
+            )
+            .leaving(Some(AdmissionLock::Unconfirmed { lock_id }))),
             Err(StateLockError::LockEncode(err)) => Err(Diagnostic::error(
                 "state_lock_error",
                 CLUSTER_LOCK_FILE,
@@ -1442,11 +1450,15 @@ impl ClusterStore {
             scope.close();
             scope.wait_idle().await;
             if scope.is_uncertain() {
+                // No release request was sent: the lock is held.
                 return Err(Diagnostic::error(
                     "cluster_admission_io_uncertain",
                     CLUSTER_LOCK_FILE,
                     "accepted storage work is uncertain; retaining cluster admission",
-                ));
+                )
+                .leaving(Some(AdmissionLock::Held {
+                    lock_id: lock_id.to_owned(),
+                })));
             }
             Some(omnigraph_storage::StorageIoScope::new())
         } else {
@@ -1728,4 +1740,7 @@ fn release_unconfirmed(lock_id: &str, cause: impl std::fmt::Display) -> Diagnost
             "could not confirm release of admission {lock_id}; compare this ID with lock_id in cluster status --json: {cause}"
         ),
     )
+    .leaving(Some(AdmissionLock::Unconfirmed {
+        lock_id: lock_id.to_owned(),
+    }))
 }

@@ -116,8 +116,13 @@ impl Controlled {
             }
         };
         match fault {
+            // The storage contract surfaces a conditional write's lost
+            // answer only as `Unresolved`.
             Some(Fault::LostResponse)
-                if matches!(point, Some(Point::LedgerStamp | Point::OperationsStamp)) =>
+                if matches!(
+                    point,
+                    Some(Point::LedgerStamp | Point::OperationsStamp | Point::Claim)
+                ) =>
             {
                 Err(admission_stamps::unresolved())
             }
@@ -473,6 +478,38 @@ async fn committed_claim_with_lost_response_grants_no_replay_admission() {
     );
     assert!(claim_in_store(&store, &receipt).await.is_err());
     assert_eq!(adapter.read(CLUSTER_LOCK_FILE).await, lock);
+
+    // An ordinary admission's claim over a released lock whose answer is lost
+    // names that lock as unconfirmed: the claim may be what the root holds.
+    adapter.assert_no_forbidden_calls().await;
+    let (_directory, bundle, store, adapter) = fixture();
+    let receipt = bootstrap_in_store(&store, &bundle, &super::tests::owner())
+        .await
+        .unwrap();
+    let (_, _, owner) = claim_in_store(&store, &receipt).await.unwrap().into_parts();
+    owner.unwrap().release_after_settlement().await.unwrap();
+    let released = adapter.read(CLUSTER_LOCK_FILE).await;
+    adapter.arm(Point::Claim, Fault::LostResponse);
+    let error = crate::admission::acquire_with_store(
+        &store,
+        crate::ClusterAdmissionPurpose::GraphOperation,
+    )
+    .await
+    .unwrap_err();
+    assert!(adapter.fault.lock().unwrap().is_none());
+    let claimed = adapter.read(CLUSTER_LOCK_FILE).await;
+    assert_ne!(claimed, released);
+    let claimed_id = serde_json::from_str::<serde_json::Value>(&claimed).unwrap()["lock_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        error.admission_lock,
+        Some(crate::AdmissionLock::Unconfirmed {
+            lock_id: claimed_id
+        }),
+        "{error:?}"
+    );
     adapter.assert_no_forbidden_calls().await;
 }
 
@@ -680,6 +717,13 @@ async fn lost_release_acknowledgement_never_replays_over_the_successor() {
                 .await
                 .unwrap_err();
                 assert_eq!(error.code, "cluster_admission_release_failed");
+                // The release may have landed: the lock is unconfirmed, never held.
+                assert_eq!(
+                    error.admission_lock,
+                    Some(crate::AdmissionLock::Unconfirmed {
+                        lock_id: old_id.clone()
+                    })
+                );
                 assert!(error.message.contains(&receipt.deployment_id), "{error:?}");
                 assert!(error.message.contains(&old_id), "{error:?}");
                 assert!(

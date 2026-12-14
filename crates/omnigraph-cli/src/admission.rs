@@ -8,7 +8,10 @@ use color_eyre::eyre::{Result, eyre};
 use omnigraph::storage::{
     CapturedStorageBinding, StorageIoScope, storage_for_binding, storage_for_binding_scoped,
 };
-use omnigraph_cluster::{ClusterAdmission, DirectGraphAdmissions};
+use omnigraph_api_types::DispositionEffects;
+use omnigraph_cluster::{
+    AdmissionLock, ClusterAdmission, DirectGraphAdmissions, LeftAdmissionLock,
+};
 use tokio::sync::Mutex;
 
 use crate::command_outcome::{EngineWrite, PriorWrite, record_prior_write};
@@ -24,7 +27,7 @@ tokio::task_local! {
 }
 
 /// Run one CLI invocation, returning its output and the cluster admissions
-/// its writable opens took, which [`Admissions::end`] then settles.
+/// its writable opens took or left, which [`Admissions::settle`] then settles.
 pub(crate) async fn scope<F: Future>(explicit_claim: bool, future: F) -> (F::Output, Admissions) {
     let owners = Arc::<Mutex<DirectGraphAdmissions>>::default();
     let command = CommandAdmission {
@@ -38,55 +41,126 @@ pub(crate) async fn scope<F: Future>(explicit_claim: bool, future: F) -> (F::Out
         Ok(owners) => owners.into_inner(),
         Err(shared) => std::mem::take(&mut *shared.lock().await),
     };
-    (output, Admissions(owners.into_admissions()))
+    let (held, left) = owners.into_parts();
+    (output, Admissions { held, left })
 }
 
-/// The cluster admissions one invocation took, at its end.
-#[must_use = "an invocation's admissions are released or reported by `end`"]
-pub(crate) struct Admissions(Vec<ClusterAdmission>);
+/// The cluster admissions one invocation holds at its end, and the locks its
+/// failed acquisitions left.
+#[derive(Default)]
+#[must_use = "an invocation's admissions are released or reported by `settle`"]
+pub(crate) struct Admissions {
+    held: Vec<ClusterAdmission>,
+    left: Vec<LeftAdmissionLock>,
+}
 
 impl Admissions {
-    /// Settle the invocation's admissions once its output is written.
-    /// `refused_without_effects` says the command failed and its disposition
-    /// is `effects: none`: it changed nothing, so its admission is released
-    /// as soon as its storage has settled, and the next writer is admitted
-    /// without `cluster force-unlock`. Release proves that settlement itself
+    /// Admissions that hold nothing and record the locks failed acquisitions
+    /// left, as an invocation whose every acquisition failed ends.
+    #[cfg(test)]
+    pub(crate) fn left(left: Vec<LeftAdmissionLock>) -> Self {
+        Self {
+            held: Vec::new(),
+            left,
+        }
+    }
+
+    /// Settle the invocation's admissions before its outcome is reported, and
+    /// return what they leave on their roots as effects of the command: none
+    /// when no lock of the command remains, partial when one is held, and
+    /// unknown when one is unconfirmed ([`AdmissionLock`]).
+    ///
+    /// `release` says the command failed with `effects: none`: it changed
+    /// nothing, so each admission it holds is released as soon as its storage
+    /// has settled, and the next writer is admitted without `cluster
+    /// force-unlock`. Release proves that settlement itself
     /// ([`ClusterAdmission::release_after_settlement`]): it closes the
     /// command's storage scope, waits for every accepted request, and keeps
     /// the lock (`cluster_admission_io_uncertain`) while any is uncertain. A
-    /// backend with no tracked scope (Azure) keeps its lock. Any other
-    /// outcome keeps the lock too; the custody line the command printed when
-    /// it took the admission says how to recover it. Every kept lock is
-    /// reported on `stderr`; a write error there is ignored, since the
-    /// command's own outcome is already delivered.
-    pub(crate) async fn end(self, refused_without_effects: bool, stderr: &mut dyn Write) {
-        for owner in self.0 {
-            let root = omnigraph::storage::redacted_storage_uri(owner.canonical_root());
+    /// backend with no tracked scope (Azure) keeps its lock, and so does every
+    /// other outcome. A lock a failed acquisition left stays as it is.
+    ///
+    /// Each admission's end is reported on `stderr` by its exact lock ID:
+    /// released, retained, or unconfirmed. A write error there is ignored;
+    /// the returned effects carry the same account into the disposition.
+    pub(crate) async fn settle(self, release: bool, stderr: &mut dyn Write) -> DispositionEffects {
+        let mut ends: Vec<(String, AdmissionEnd)> = Vec::new();
+        for left in self.left {
+            ends.push((
+                left.root,
+                AdmissionEnd::Left(left.lock, "its acquisition failed".to_owned()),
+            ));
+        }
+        for owner in self.held {
+            let root = owner.canonical_root().to_owned();
             let lock_id = owner.lock_id().to_owned();
-            let kept = if !refused_without_effects {
-                "only a refusal that changed nothing releases a direct writer's admission"
-                    .to_owned()
+            let end = if !release {
+                AdmissionEnd::Left(
+                    AdmissionLock::Held { lock_id },
+                    "only a refusal that changed nothing releases a direct writer's admission"
+                        .to_owned(),
+                )
             } else if owner.io_scope().is_none() {
-                "this storage tracks no settlement".to_owned()
+                AdmissionEnd::Left(
+                    AdmissionLock::Held { lock_id },
+                    "this storage tracks no settlement".to_owned(),
+                )
             } else {
                 match owner.release_after_settlement().await {
-                    Ok(()) => {
-                        let _ = writeln!(
-                            stderr,
-                            "cluster admission released: root={root} lock_id={lock_id}"
-                        )
-                        .and_then(|()| stderr.flush());
-                        continue;
-                    }
-                    Err(error) => format!("[{}] {}", error.code, error.message),
+                    Ok(()) => AdmissionEnd::Released(lock_id),
+                    // A release error names what it left; one that names
+                    // nothing is taken as unconfirmed, never as held.
+                    Err(error) => AdmissionEnd::Left(
+                        error
+                            .admission_lock
+                            .unwrap_or(AdmissionLock::Unconfirmed { lock_id }),
+                        format!("[{}] {}", error.code, error.message),
+                    ),
                 }
             };
-            let _ = writeln!(
-                stderr,
-                "cluster admission retained: root={root} lock_id={lock_id}: {kept}. After stopping the owner and establishing graph/control I/O quiescence, use exact-ID cluster force-unlock."
-            )
-            .and_then(|()| stderr.flush());
+            ends.push((root, end));
         }
+        let mut effects = DispositionEffects::None;
+        for (root, end) in ends {
+            let root = omnigraph::storage::redacted_storage_uri(&root);
+            let line = match &end {
+                AdmissionEnd::Released(lock_id) => format!(
+                    "cluster admission released: root={root} lock_id={lock_id}. No unlock is needed for this lock_id."
+                ),
+                AdmissionEnd::Left(AdmissionLock::Held { lock_id }, reason) => format!(
+                    "cluster admission retained: root={root} lock_id={lock_id}: {reason}. After stopping the owner and establishing graph/control I/O quiescence, use exact-ID cluster force-unlock with this lock_id."
+                ),
+                AdmissionEnd::Left(AdmissionLock::Unconfirmed { lock_id }, reason) => format!(
+                    "cluster admission unconfirmed: root={root} lock_id={lock_id}: {reason}. Compare this lock_id with lock_id in cluster status --json; only if they match, stop the owner, establish graph/control I/O quiescence and use exact-ID cluster force-unlock with it. Take no action for any other lock_id."
+                ),
+            };
+            let left = match &end {
+                AdmissionEnd::Released(_) => None,
+                AdmissionEnd::Left(lock, _) => Some(lock),
+            };
+            effects = crate::command_outcome::stronger(effects, left_effects(left));
+            let _ = writeln!(stderr, "{line}").and_then(|()| stderr.flush());
+        }
+        effects
+    }
+}
+
+/// How one admission of an invocation ended on its root.
+enum AdmissionEnd {
+    /// Released: the root holds no lock of it. Carries the released lock ID.
+    Released(String),
+    /// A lock it left, and why it was not released.
+    Left(AdmissionLock, String),
+}
+
+/// The effect a lock an admission leaves has on its command's outcome: a
+/// held lock is a partial effect, the caller knows exactly what remains; an
+/// unconfirmed one is an unknown effect.
+fn left_effects(lock: Option<&AdmissionLock>) -> DispositionEffects {
+    match lock {
+        None => DispositionEffects::None,
+        Some(AdmissionLock::Held { .. }) => DispositionEffects::Partial,
+        Some(AdmissionLock::Unconfirmed { .. }) => DispositionEffects::Unknown,
     }
 }
 
@@ -268,7 +342,7 @@ pub(crate) async fn open_read_only_with_binding(
 /// standalone graph has no policy. `storage` builds the adapter the caller
 /// opens the graph with, within the admission's storage scope when it has
 /// one, so the admission's release can prove the command's writes settled
-/// ([`Admissions::end`]); it runs only once the graph is admitted, since
+/// ([`Admissions::settle`]); it runs only once the graph is admitted, since
 /// building a read-through adapter under `--base` writes the clone marker.
 /// `external_blob_policy`, when given, is installed on the opened handle as
 /// part of the open. A base over the storage root that holds the graph is
@@ -360,12 +434,13 @@ async fn ensure_graph_with_binding(
     let (owner, acquired) = owners.acquire(binding, root).await.map_err(report)?;
     if acquired {
         // Report before dispatch as well as before any command-local exit or
-        // lost output: a process that stops before its end leaves the lock.
-        // Success of an arbitrary CLI command is not a qualified native
-        // settlement proof; its persisted lock deliberately survives. Only a
-        // refusal that changed nothing is released ([`Admissions::end`]).
+        // lost output: a process that stops before its end leaves the lock,
+        // and this line is then the only record of its ID. Success of an
+        // arbitrary CLI command is not a qualified native settlement proof;
+        // its persisted lock deliberately survives. Only a refusal that
+        // changed nothing is released ([`Admissions::settle`]).
         let custody = format!(
-            "cluster admission acquired: root={} lock_id={}. Unless this command reports its release, stop the owner and establish graph/control I/O quiescence, then use exact-ID cluster force-unlock.",
+            "cluster admission acquired: root={} lock_id={}. Unless this command ends by reporting this lock_id released, recover the root by this lock_id: once cluster status --json names it, stop the owner, establish graph/control I/O quiescence and use exact-ID cluster force-unlock with it.",
             omnigraph::storage::redacted_storage_uri(owner.canonical_root()),
             owner.lock_id(),
         );

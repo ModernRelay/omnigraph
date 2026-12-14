@@ -260,6 +260,19 @@ async fn only_definite_conflicts_retry_each_stamp_up_to_six_times_issue_1589() {
                 let error = outcome.unwrap_err();
                 assert_eq!(error.code, "cluster_stamp_contention");
                 assert!(error.message.contains("lock retained"));
+                // Every stamp PUT was a definite conflict: the exact lock is
+                // held and nothing it wrote is in doubt.
+                let held = serde_json::from_str::<serde_json::Value>(
+                    &adapter.read(CLUSTER_LOCK_FILE).await,
+                )
+                .unwrap()["lock_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert_eq!(
+                    error.admission_lock,
+                    Some(crate::AdmissionLock::Held { lock_id: held })
+                );
                 let current = store
                     .read_state(&mut store.observations())
                     .await
@@ -310,7 +323,20 @@ async fn unknown_stamp_settles_only_on_its_own_readback_issue_1589() {
             if landed {
                 outcome.unwrap();
             } else {
-                assert_eq!(outcome.unwrap_err().code, "cluster_stamp_outcome_unknown");
+                let error = outcome.unwrap_err();
+                assert_eq!(error.code, "cluster_stamp_outcome_unknown");
+                // The lock stays, and a stamp it sent may still land.
+                let held = serde_json::from_str::<serde_json::Value>(
+                    &adapter.read(CLUSTER_LOCK_FILE).await,
+                )
+                .unwrap()["lock_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert_eq!(
+                    error.admission_lock,
+                    Some(crate::AdmissionLock::Unconfirmed { lock_id: held })
+                );
             }
         }
     }

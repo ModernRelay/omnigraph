@@ -405,6 +405,7 @@ mod tests {
             message: "admission original-lock remains held pending settlement".to_owned(),
             detail: None,
             storage_failure: None,
+            admission_lock: None,
         };
         let expected = "deployment_outcome_unknown cluster: admission original-lock remains held pending settlement";
         for json in [false, true] {

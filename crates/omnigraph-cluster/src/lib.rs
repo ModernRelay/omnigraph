@@ -49,8 +49,8 @@ pub mod lease_protocol {
     pub use crate::state_lock::leased_lock_record;
 }
 pub use admission::{
-    ClusterAdmission, ClusterAdmissionPurpose, DirectGraphAdmissions, OperationsLock,
-    OperationsUpdate, acquire_cluster_admission, acquire_graph_admission,
+    ClusterAdmission, ClusterAdmissionPurpose, DirectGraphAdmissions, LeftAdmissionLock,
+    OperationsLock, OperationsUpdate, acquire_cluster_admission, acquire_graph_admission,
     acquire_graph_admission_with_binding, canonical_graph_uri,
 };
 pub use authorization::{

@@ -404,9 +404,10 @@ async fn output_failures_retain_dispatch_evidence_without_leaking_to_the_next_in
             Some(MachineErrors::Json),
             false,
             &mut stdout,
-            &mut None,
+            crate::admission::Admissions::default(),
             &mut stderr,
         )
+        .await
         .unwrap_err();
         let undelivered = error.downcast_ref::<UndeliveredFailure>().unwrap();
         let failure = serde_json::to_value(&undelivered.failure).unwrap();
@@ -439,9 +440,10 @@ async fn output_failures_retain_dispatch_evidence_without_leaking_to_the_next_in
             Some(MachineErrors::Json),
             false,
             &mut stdout,
-            &mut None,
+            crate::admission::Admissions::default(),
             &mut stderr,
         )
+        .await
         .unwrap();
         assert_eq!(completion.code(), 1);
         let failure: Value = serde_json::from_slice(&stdout).unwrap();
@@ -475,9 +477,10 @@ async fn output_failures_retain_dispatch_evidence_without_leaking_to_the_next_in
             machine,
             false,
             &mut stdout,
-            &mut None,
+            crate::admission::Admissions::default(),
             &mut stderr,
         )
+        .await
         .unwrap_err();
         let undelivered = error.downcast_ref::<UndeliveredFailure>().unwrap();
         let failure = serde_json::to_value(&undelivered.failure).unwrap();
@@ -505,9 +508,10 @@ async fn output_failures_retain_dispatch_evidence_without_leaking_to_the_next_in
         None,
         false,
         &mut stdout,
-        &mut None,
+        crate::admission::Admissions::default(),
         &mut stderr,
     )
+    .await
     .unwrap_err();
     let undelivered = error.downcast_ref::<UndeliveredFailure>().unwrap();
     let failure = serde_json::to_value(&undelivered.failure).unwrap();
@@ -548,9 +552,10 @@ async fn a_failure_after_part_of_a_json_result_goes_to_stderr() {
             Some(MachineErrors::Json),
             result_started,
             &mut stdout,
-            &mut None,
+            crate::admission::Admissions::default(),
             &mut stderr,
         )
+        .await
         .unwrap();
         assert_eq!(completion.code(), 1);
         let (envelope, other) = if on_stdout {
@@ -614,9 +619,10 @@ async fn delivered_refusals_keep_their_exit_status_when_unused_stdout_cannot_flu
             None,
             false,
             &mut stdout,
-            &mut None,
+            crate::admission::Admissions::default(),
             &mut stderr,
         )
+        .await
         .unwrap();
         assert_eq!(completion.code(), expected);
         assert!(stdout.bytes.is_empty());
@@ -629,8 +635,65 @@ async fn delivered_refusals_keep_their_exit_status_when_unused_stdout_cannot_flu
     }
 }
 
-#[test]
-fn handled_nonzero_completions_do_not_flush_an_unrelated_or_failed_stream() {
+/// A refused write whose cluster admission stays on its root reports that
+/// lock in its disposition and names it on stderr: a lock the command knows
+/// it holds is a partial effect, to be force-unlocked by its exact ID, and
+/// one whose acquisition or release had an unknown outcome is an unknown
+/// effect, compared with `cluster status` before any action. Neither is
+/// reported as `effects: none`, which would tell the caller nothing stayed.
+#[tokio::test]
+async fn a_refused_write_reports_the_admission_lock_it_leaves() {
+    use omnigraph_cluster::{AdmissionLock, LeftAdmissionLock};
+    let lock_id = "01M9TVV771492PE6STAPWE4TRB".to_owned();
+    for (lock, disposition, line) in [
+        (
+            AdmissionLock::Held {
+                lock_id: lock_id.clone(),
+            },
+            json!({"effects": "partial", "action": "refresh"}),
+            "cluster admission retained: root=file:///cluster lock_id=01M9TVV771492PE6STAPWE4TRB: its acquisition failed. After stopping the owner",
+        ),
+        (
+            AdmissionLock::Unconfirmed {
+                lock_id: lock_id.clone(),
+            },
+            json!({"effects": "unknown", "action": "reconcile"}),
+            "cluster admission unconfirmed: root=file:///cluster lock_id=01M9TVV771492PE6STAPWE4TRB: its acquisition failed. Compare this lock_id with lock_id in cluster status --json",
+        ),
+    ] {
+        let (result, evidence) =
+            command_outcome::observe(command_outcome::CommandKind::Write, async {
+                Err::<Completion, _>(eyre!("[cluster_stamp_refused] admission stamp refused"))
+            })
+            .await;
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let completion = finish(
+            result,
+            Some(evidence),
+            None,
+            Some(MachineErrors::Json),
+            false,
+            &mut stdout,
+            crate::admission::Admissions::left(vec![LeftAdmissionLock {
+                root: "file:///cluster".into(),
+                lock: lock.clone(),
+            }]),
+            &mut stderr,
+        )
+        .await
+        .unwrap();
+        let failure: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(failure["disposition"], disposition, "{lock:?}: {failure}");
+        assert_eq!(completion.code(), 2, "{lock:?}");
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(stderr.starts_with(line), "{lock:?}: {stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn handled_nonzero_completions_do_not_flush_an_unrelated_or_failed_stream() {
     for code in [1, 2, 3, 4, 5, 6, 75] {
         for delivered_on_stdout in [false, true] {
             let mut delivered = b"already delivered and flushed\n".to_vec();
@@ -650,9 +713,10 @@ fn handled_nonzero_completions_do_not_flush_an_unrelated_or_failed_stream() {
                 None,
                 false,
                 stdout,
-                &mut None,
+                crate::admission::Admissions::default(),
                 stderr,
             )
+            .await
             .unwrap();
             assert_eq!(completion.code(), code);
             assert_eq!(delivered, b"already delivered and flushed\n");
@@ -938,9 +1002,10 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                         json.then_some(MachineErrors::Json),
                         false,
                         &mut stdout,
-                        &mut None,
+                        crate::admission::Admissions::default(),
                         &mut stderr,
-                    );
+                    )
+                    .await;
                     if json || matches!(fault, OutputFault::Flush) {
                         let error = completed.unwrap_err();
                         let undelivered = error.downcast_ref::<UndeliveredFailure>().unwrap();
@@ -1050,9 +1115,10 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
             Some(MachineErrors::Json),
             false,
             &mut stdout,
-            &mut None,
+            crate::admission::Admissions::default(),
             &mut stderr,
         )
+        .await
         .unwrap();
         assert_eq!(completion.code(), 1);
         let failure: Value = serde_json::from_slice(&stdout).unwrap();
@@ -1211,9 +1277,10 @@ async fn transfer_reads_use_the_supplied_sink_and_propagate_delivery_errors() {
                     None,
                     false,
                     &mut stdout,
-                    &mut None,
+                    crate::admission::Admissions::default(),
                     &mut stderr,
                 )
+                .await
                 .unwrap_err();
                 assert_eq!(
                     error.downcast_ref::<io::Error>().unwrap().kind(),
@@ -1342,9 +1409,10 @@ async fn schema_apply_delivery_failure_retains_publication_and_actor() {
                 json.then_some(MachineErrors::Json),
                 false,
                 &mut stdout,
-                &mut None,
+                crate::admission::Admissions::default(),
                 &mut stderr,
-            );
+            )
+            .await;
             if json || matches!(fault, OutputFault::Flush) {
                 let error = completed.unwrap_err();
                 let undelivered = error.downcast_ref::<UndeliveredFailure>().unwrap();
@@ -1491,9 +1559,10 @@ async fn init_output_failure_preserves_the_initialized_graph() {
             None,
             false,
             &mut stdout,
-            &mut None,
+            crate::admission::Admissions::default(),
             &mut stderr,
         )
+        .await
         .unwrap_err();
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
@@ -1629,9 +1698,10 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                 json.then_some(MachineErrors::Json),
                 false,
                 &mut stdout,
-                &mut None,
+                crate::admission::Admissions::default(),
                 &mut stderr,
             )
+            .await
             .unwrap_err();
             assert_eq!(
                 error.downcast_ref::<io::Error>().unwrap().kind(),

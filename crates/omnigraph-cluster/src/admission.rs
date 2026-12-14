@@ -6,7 +6,7 @@
 mod command;
 mod stamps;
 
-pub use command::DirectGraphAdmissions;
+pub use command::{DirectGraphAdmissions, LeftAdmissionLock};
 
 use stamps::{StampBudget, check_lock, check_record};
 pub(crate) use stamps::{
@@ -23,7 +23,7 @@ use omnigraph::db::SchemaContractDigest;
 
 use crate::state_lock::StateLockGuard;
 use crate::store::ClusterStore;
-use crate::{CLUSTER_STATE_FILE, Diagnostic};
+use crate::{AdmissionLock, CLUSTER_STATE_FILE, Diagnostic};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClusterAdmissionPurpose {
@@ -508,7 +508,10 @@ impl ClusterAdmission {
                         "admission {} still has live owners; retaining its lock",
                         owner.guard.lock_id()
                     ),
-                );
+                )
+                .leaving(Some(AdmissionLock::Held {
+                    lock_id: owner.guard.lock_id().to_owned(),
+                }));
                 drop_owner(owner);
                 return Err(error);
             }
@@ -582,6 +585,9 @@ impl ClusterAdmission {
                 refusal.message,
                 self.lock_id()
             ),
+            admission_lock: Some(AdmissionLock::Held {
+                lock_id: self.lock_id().to_owned(),
+            }),
             ..refusal
         }
     }
@@ -655,6 +661,7 @@ fn release_failure(refusal: Diagnostic, lock_id: &str, error: Diagnostic) -> Dia
             refusal.code, refusal.message, error.message
         ),
     )
+    .leaving(error.admission_lock)
 }
 
 /// The caller has completed a read-only phase after confirmed lock creation.
@@ -801,7 +808,10 @@ pub(crate) async fn acquire_with_store_checked(
             }
             return Err(release_refused_preflight(store, guard.lock_id(), error).await);
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            let left = left_lock(guard.lock_id(), &budget, &error);
+            return Err(error.leaving(left));
+        }
     };
     let serving_deployment = state.deployment_results.as_ref().and_then(|results| {
         results
@@ -832,10 +842,35 @@ pub(crate) async fn acquire_with_store_checked(
         operation_budget: Mutex::default(),
         purpose,
     })));
-    if admission.owner().purpose == ClusterAdmissionPurpose::Serve {
-        admission.stamp_for_startup().await?;
+    if admission.owner().purpose == ClusterAdmissionPurpose::Serve
+        && let Err(error) = admission.stamp_for_startup().await
+    {
+        let left = left_lock(
+            admission.lock_id(),
+            &admission
+                .owner()
+                .operation_budget
+                .lock()
+                .expect("stamp budget"),
+            &error,
+        );
+        return Err(error.leaving(left));
     }
     Ok(Some((admission, stamped_cas)))
+}
+
+/// The lock a failed acquisition leaves after its lock was created and not
+/// released: held as created unless its owner was observed to have lost it,
+/// and unconfirmed while a stamp it sent (`budget`) has no settled outcome.
+fn left_lock(lock_id: &str, budget: &StampBudget, error: &Diagnostic) -> Option<AdmissionLock> {
+    let lock_id = lock_id.to_owned();
+    if budget.unresolved() {
+        Some(AdmissionLock::Unconfirmed { lock_id })
+    } else if error.code == "cluster_admission_lost" {
+        None
+    } else {
+        Some(AdmissionLock::Held { lock_id })
+    }
 }
 
 /// Canonical process-owner identity for a graph URI, including local aliases.
@@ -1206,6 +1241,13 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::ZERO, write).await;
         let error = owner.release_after_settlement().await.unwrap_err();
         assert_eq!(error.code, "cluster_admission_io_uncertain");
+        // No release request was sent, so the error names the lock as held.
+        assert_eq!(
+            error.admission_lock,
+            Some(AdmissionLock::Held {
+                lock_id: lock_id.clone()
+            })
+        );
         let lock = std::fs::read_to_string(dir.path().join("__cluster/lock.json")).unwrap();
         assert!(lock.contains(&lock_id), "{lock}");
     }
