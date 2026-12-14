@@ -7,7 +7,7 @@ implementation: in-progress
 authors:
   - Ragnor Comerford (@ragnorc)
 created: 2026-12-01
-updated: 2026-12-02
+updated: 2026-12-14
 discussion: "https://github.com/ragnorc/omnigraph/pull/3"
 supersedes: []
 superseded_by: []
@@ -16,6 +16,9 @@ blocked_on:
 ---
 
 # RFC: A Lean harness for the GQ core
+
+"GQ 3" stays this RFC's working name for the language; users read it as GQ,
+and so do the harness's README, Lean documentation, messages and cases.
 
 ```text
 Contract: keeps read:1, read:10, read:11
@@ -676,11 +679,13 @@ Owners, per [the testing map](../dev/testing.md):
   name is never bound (`bindParams_clock`).
 
 **Tested, not proved:** that the engine and the reference implement the
-specification. On 2026-12-02, over the engine-versus-reference law at its
-gate and nightly breadths together (4,170 generated reads, with every
-metamorphic variant), Lean reached a verdict on 11,934 of 18,928 judgments
-and agreed with the reference on every one. The other 6,994 were
-unsupported: rankings, and registry rows the executable has no kernel for.
+specification. On 2026-12-14, over the engine-versus-reference law and the
+placement law at their gate and nightly breadths together (4,170 generated
+reads, with every metamorphic variant), Lean reached a verdict on 10,918 of
+17,237 judgments and agreed with the reference on every one. The other
+6,319 were unsupported: rankings, and registry rows the executable has no
+kernel for. On 2026-12-02 it was 11,934 of 18,928; the judgments are fewer
+because `case` is now the only second spelling a read is respelled with.
 
 The binding law: 64 declarations against 50 shapes of written value make
 12,750 cases at the gate, of which the table accepts 4,538 and refuses
@@ -692,7 +697,8 @@ Lean's on all, and the reference's on 5,454; every disagreement fell in
 through the compiler's one binder (`omnigraph_compiler::query::bind`), each
 reader agrees with the table on all 12,750, where every reader binds 9,076
 of 9,076 row sets hold the value the table binds, and `known.tsv` names no
-cell. With every value of every shape, 51,000 cases, the same holds.
+cell. With every value of every shape, 51,000 cases, the same holds: 36,304
+of 36,304 row sets. Measured again on 2026-12-14, with the same counts.
 
 **What the harness found.**
 
@@ -766,23 +772,28 @@ cell. With every value of every shape, 51,000 cases, the same holds.
    the engine lowers them to DataFusion's `min` and `max`, which compare the
    two zeros as IEEE 754 does, equal, so on its grouped path the answer
    depends on the order rows arrive in (without a group key it returns
-   `-0.0`). The GQ 3 RFC states the fixed value order for `Order`,
-   `distinct` and grouping, and leaves `min` and `max` unstated. Seen on the
-   GQ 3 branch at `40d45263` (DataFusion 55.3); whether DataFusion 54 did
-   the same is not established. Open, held by the `hunt:` test
-   `law_engine_reference::min_and_max_over_both_zeros_follow_the_fixed_value_order`.
+   `-0.0`). The GQ 3 RFC stated the fixed value order for `Order`,
+   `distinct` and grouping, and left `min` and `max` unstated. Seen on the
+   GQ 3 branch at `40d45263` (DataFusion 55.3). Settled on the GQ 3 branch
+   by `e28de904`: `min` and `max` take the least and greatest value in the
+   fixed value order, grouped or not, for `F32` and `F64` (contract
+   `read:10`). The `hunt:` test that held it gave way to the branch's
+   ordinary
+   `law_engine_reference::min_and_max_over_both_zeros_follow_the_fixed_value_order`,
+   which covers a group, the whole read, a correlated block and a `let`.
 12. *No row comparison saw the sign of a zero.* The corpus's comparison
    (`omnigraph_gqt_core::canonical_json`) folds `-0` into `0` and rounds a
    float to twelve decimals, which is why no law reported finding 11. The
    harness's own comparisons, Lean against the reference and each reader's
    bound value against Lean's, used it too; they now compare a float by its
-   bit pattern (`formal::exact_row`), and the two readers agree bit for bit.
-   The engine-versus-reference comparison is the GQ 3 branch's and is
-   unchanged.
+   bit pattern, and the two readers agree bit for bit. The GQ 3 branch
+   took the same comparison for the engine against the reference
+   (`eee15ffc`), so one function, `omnigraph_gqt_core::exact_row`, keys
+   every computed row the laws compare.
 
-Findings 8, 9 and 11 stay open. Findings 6, 10 and 12 are fixed here;
-findings 1 to 5 and 7 on the GQ 3 branch by the commits named, and this RFC
-changes none of its semantics.
+Findings 8 and 9 stay open. Findings 6 and 10 are fixed here, 12 here and
+on the GQ 3 branch; findings 1 to 5, 7 and 11 on the GQ 3 branch by the
+commits named, and this RFC changes none of its semantics.
 
 ## Rollout
 
@@ -839,3 +850,16 @@ moves to `partial` when stage 0 merges.
   grouping path (`f213c345`), as Lean's grouping and `distinct` already did
   by bit pattern; nothing in the model changed for it. Lean's comparisons
   became exact (finding 12), which exposed finding 11.
+- 2026-12-14: merged the GQ 3 branch at `628c9cad`, not rebased, since the
+  pull request's history is public. It brings main's two further merges,
+  the amendments and rulings (tests as elements of `match`, one spelling per
+  name and option, `T68`'s drawn-column exemption), the `lint --fix` fix,
+  property braces as parser sugar, and the user-facing name GQ. The core IR
+  and the binding table did not move: the wire pin, the binding law's
+  counts and `known.tsv` are unchanged, and braces lower to the written-out
+  term (`every_surface_form_lowers_to_the_term_the_table_names`), so no
+  Lean declaration changed. The harness's reads were respelled, which
+  changed the witness cases' query text and no row. The branch settled
+  finding 11 (`e28de904`) and took finding 12's comparison for the engine
+  (`eee15ffc`), so the harness's `hunt:` test and its copy of `exact_row`
+  are gone.
