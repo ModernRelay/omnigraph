@@ -4,6 +4,7 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::decision::CostDecision;
 use crate::gate::Unrouted;
 use crate::operation::{Operation, PageBudgetSpec, ScopeSpec};
 use crate::physical::StatisticSource;
@@ -162,6 +163,11 @@ pub struct Explain {
     pub pipelines: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub statistics: Option<Vec<StatisticSource>>,
+    /// One record per decision a cost rule made for the physical plan, with
+    /// the inputs it read and the plan node whose rows its row estimate
+    /// stands for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<CostDecision>,
     pub passes: Vec<&'static str>,
     /// What acceptance checked, on a read query's accepted plan.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,6 +189,7 @@ impl Explain {
             physical_plan: None,
             pipelines: None,
             statistics: None,
+            decisions: Vec::new(),
             passes: Vec::new(),
             validation: None,
         }

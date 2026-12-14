@@ -22,6 +22,16 @@ use tower::ServiceExt;
 
 use crate::support::*;
 
+mod operations;
+
+// contract: E6, branch:1. Compare the observed trace with OperationTable.lean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lean_operation_table() {
+    operations::transfers().await;
+    operations::groups().await;
+    operations::invocations().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() {
     let tokens = data_tokens::DataTokens::new();
@@ -50,9 +60,29 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
             failure: omnigraph_server::api::GraphStartupFailure::InvalidConfiguration,
         },
     )));
+    let open_entries = entries.clone();
+    // `loading` lets `writer` change unprotected branches and read nothing.
+    entries.push(omnigraph_server::GraphEntry::Loading(Arc::new(
+        omnigraph_server::LoadingGraph {
+            key: omnigraph_server::GraphKey::cluster(
+                omnigraph_server::GraphId::try_from("loading").unwrap(),
+            ),
+            uri: temp.path().join("loading").to_string_lossy().into_owned(),
+            policy: Some(Arc::new(
+                omnigraph_server::PolicyEngine::load_graph_from_source(
+                    "version: 1\nprotected_branches: [main]\ngroups:\n  writers: [writer]\nrules:\n  - id: write\n    allow: {actors: {group: writers}, actions: [change], branch_scope: unprotected}\n",
+                    "loading",
+                )
+                .unwrap(),
+            )),
+        },
+    )));
     let state = AppState::new_multi_entries(
         entries,
-        vec![("breakglass".into(), "static-token".into())],
+        vec![
+            ("breakglass".into(), "static-token".into()),
+            ("writer".into(), "writer-token".into()),
+        ],
         None,
         omnigraph_server::workload::WorkloadController::with_defaults(),
         None,
@@ -63,7 +93,7 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
     // open-mode read defaults, and does not disable healthy public graphs.
     let open = build_app(
         AppState::new_multi_entries(
-            state.routing().registry.entries(),
+            open_entries,
             vec![],
             None,
             omnigraph_server::workload::WorkloadController::with_defaults(),
@@ -86,6 +116,7 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
         catalog,
         json!({"graphs":[
             {"graph_id":"default","display_name":"default"},
+            {"graph_id":"loading","display_name":"loading"},
             {"graph_id":"unavailable","display_name":"unavailable"}
         ]})
     );
@@ -110,6 +141,36 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
             StatusCode::FORBIDDEN,
             "existence is not permission: {path}"
         );
+    }
+    // A graph that is not ready answers 503 to every caller that may know it
+    // exists: an admitted identity, which discovery names it to, and a holder
+    // of any grant on it, here `change` with no read of `main`. A refused
+    // configuration grants nothing, and any other caller gets the unknown
+    // graph's answer, so discovery names no graph that a route calls missing.
+    let (_, missing) =
+        json_response(&app, get_request("/graphs/missing/snapshot", &identity)).await;
+    for (token, path, unavailable) in [
+        (&identity[..], "/graphs/unavailable/snapshot", true),
+        (&identity[..], "/graphs/unavailable/access", true),
+        (&identity[..], "/graphs/loading/snapshot", true),
+        ("writer-token", "/graphs/loading/snapshot", true),
+        ("writer-token", "/graphs/unavailable/snapshot", false),
+        ("static-token", "/graphs/loading/snapshot", false),
+        ("static-token", "/graphs/unavailable/snapshot", false),
+    ] {
+        let caller = if token == identity { "identity" } else { token };
+        let (status, body) = json_response(&app, get_request(path, token)).await;
+        if unavailable {
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{caller} {path}: {body}"
+            );
+            assert_eq!(body["code"], "graph_unavailable", "{caller} {path}");
+        } else {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{caller} {path}: {body}");
+            assert_eq!(body, missing, "{caller} {path}");
+        }
     }
     let (status, _) = json_response(
         &app,
@@ -144,6 +205,23 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
         let (status, _) =
             json_response(&app, get_request("/graphs/default/schema", &identity)).await;
         assert_eq!(status, expected, "the same token follows activated policy");
+        // The same admitted identity can name this graph in either case.
+        // A data request reaches the parser only with a grant on the graph.
+        let request = Request::post(g("/query"))
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(AUTHORIZATION, format!("Bearer {identity}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"query":"not gq at all"}).to_string()))
+            .unwrap();
+        let (status, body) = json_response(&app, request).await;
+        if actors[0] == tokens.actor {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["diagnostic"]["code"], "Q001", "{body}");
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["code"], "forbidden", "{body}");
+            assert!(body.get("diagnostic").is_none(), "{body}");
+        }
     }
 }
 
@@ -305,6 +383,13 @@ async fn signed_identities_obey_current_policy_and_attribute_writes() {
             "load requires change and fork authority on the same graph",
         );
     }
+    // A read-only credential is denied a load on the target before and after
+    // its creation. A caller with change still gets the missing-branch error.
+    let (status, denied_before_create) =
+        json_response(&app, signed_load_request(&read, false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = json_response(&app, signed_load_request(&write, false)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (_, after_load_branches) = json_response(&app, get_request(&g("/branches"), &read)).await;
     let (_, after_load_commits) =
         json_response(&app, get_request(&g("/commits?branch=main"), &read)).await;
@@ -329,6 +414,10 @@ async fn signed_identities_obey_current_policy_and_attribute_writes() {
         "existing branch only needs change: {loaded_again}"
     );
     assert_eq!(loaded_again["branch_created"], false);
+    let (status, denied_after_create) =
+        json_response(&app, signed_load_request(&read, false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(denied_before_create, denied_after_create);
 }
 
 fn signed_load_request(token: &str, fork: bool) -> Request<Body> {
@@ -416,6 +505,24 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
             body,
             "signed load cannot bypass missing Cedar permission",
         );
+
+        // The JSON collector follows graph admission. This one-chunk request
+        // must be rejected before the collector polls its first byte.
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&polled);
+        let body = Body::from_stream(futures::stream::once(async move {
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{}"))
+        }));
+        let request = Request::post(g("/load"))
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(AUTHORIZATION, format!("Bearer {load_token}"))
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let (status, _) = json_response(denied_app, request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
     }
     let (_, after_load) = json_response(&app, get_request(&g("/branches"), "static-token")).await;
     assert_eq!(
@@ -431,6 +538,7 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
     let app = build_app(state);
     for (method, path) in [
         (Method::GET, "/snapshot"),
+        (Method::GET, "/index-status"),
         (Method::GET, "/blob"),
         (Method::HEAD, "/blob"),
         (Method::PUT, "/blob"),
@@ -2467,6 +2575,230 @@ async fn policy_merge_dry_run_needs_read_and_not_branch_merge() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
+async fn feed_app(root: &std::path::Path) -> axum::Router {
+    let policy_path = root.join("policy.yaml");
+    fs::write(
+        &policy_path,
+        r#"version: 1
+groups:
+  agents: [act-agent]
+  admins: [act-ada]
+protected_branches: [main, review]
+rules:
+  - id: agent-read
+    allow: {actors: {group: agents}, actions: [read], branch_scope: unprotected}
+  - id: admin-read
+    allow: {actors: {group: admins}, actions: [read], branch_scope: any}
+"#,
+    )
+    .unwrap();
+    build_app(
+        AppState::open_with_bearer_tokens_and_policy(
+            graph_path(root).to_string_lossy().to_string(),
+            vec![
+                ("act-agent".into(), "act-agent-token".into()),
+                ("act-ada".into(), "act-ada-token".into()),
+            ],
+            Some(&policy_path),
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+fn assert_feed_denied(status: StatusCode, body: Value) {
+    for field in [
+        "blocks",
+        "cursor",
+        "caught_up",
+        "next_page_token",
+        "change_diff_refusal",
+        "change_feed_gap",
+    ] {
+        assert!(body.get(field).is_none(), "{body}");
+    }
+    assert_forbidden(status, body, "change feed");
+}
+
+// Contract E6, read:5. History alternates between protected and readable
+// branches. Compare real HTTP observations with the Lean feed model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_feed_checks_read_on_the_branch_that_wrote_each_commit() {
+    use omnigraph_server::api::ChangeFeedOutput;
+
+    let temp = init_graph_with_schema_and_data(
+        "node Person { name: String @key }",
+        r#"{"type":"Person","data":{"name":"initial"}}"#,
+    )
+    .await;
+    let graph = graph_path(temp.path());
+    let db = session(Omnigraph::open(graph.to_str().unwrap()).await.unwrap());
+    let fork = async |source: &str, branch: &str, names: &[&str]| {
+        let created = db
+            .branch_create_from(ReadTarget::branch(source), branch)
+            .await
+            .unwrap();
+        let rows = names
+            .iter()
+            .map(|name| json!({"type":"Person","data":{"name":name}}).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        db.load_with_receipt(branch, &rows, LoadMode::Merge)
+            .await
+            .unwrap();
+        created.from_commit_id
+    };
+    let main = fork("main", "public", &["a", "b", "c"]).await;
+    fork("public", "review", &["restricted"]).await;
+    let fork_point = fork("review", "scratch", &["fork-only"]).await;
+    let heads = branch_heads(&db).await;
+    let app = feed_app(temp.path()).await;
+    let poll = async |actor: &str, step: &str, query: &str| {
+        let request = get_request(&g(&format!("/changes?{query}")), &format!("{actor}-token"));
+        let (status, body) = json_response(&app, request).await;
+        if status == StatusCode::FORBIDDEN {
+            let message = body["error"].as_str().unwrap().to_owned();
+            assert_feed_denied(status, body);
+            println!("OMNIGRAPH_TRACE feed {actor} {step} deny -");
+            return Err(message);
+        }
+        assert_eq!(status, StatusCode::OK, "{step}: {body}");
+        let page: ChangeFeedOutput = serde_json::from_value(body).unwrap();
+        let state = match (&page.next_page_token, &page.cursor, page.caught_up) {
+            (Some(_), None, None) => "partial",
+            (None, Some(_), Some(false)) => "boundary",
+            (None, Some(_), Some(true)) => "caught-up",
+            _ => panic!("inconsistent continuation in {page:?}"),
+        };
+        let blocks = page
+            .blocks
+            .iter()
+            .map(|block| {
+                let name = &block.cause.authored_branch;
+                assert_eq!(block.cause.graph_commit_id, heads[name]);
+                format!("{name}:{}", block.changes.len())
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        println!("OMNIGRAPH_TRACE feed {actor} {step} {state} {blocks}");
+        Ok(page)
+    };
+
+    let beginning = "branch=scratch&start=beginning";
+    let denial = poll("act-agent", "beginning", beginning).await.unwrap_err();
+    assert!(denial.contains("'main'"), "{denial}");
+    assert!(!denial.contains(&main), "{denial}");
+    let all = poll("act-ada", "beginning", beginning).await.unwrap();
+    assert_eq!(all.caught_up, Some(true));
+    assert_eq!(
+        all.blocks
+            .iter()
+            .map(|block| (block.cause.authored_branch.as_str(), block.changes.len()))
+            .collect::<Vec<_>>(),
+        [("main", 1), ("public", 3), ("review", 1), ("scratch", 1)]
+    );
+    let public = &all.blocks[1].changes;
+
+    // Two changes fit on the first page. Whether the next page has room
+    // to reach the protected commit must not affect the last readable row.
+    let partial = poll(
+        "act-agent",
+        "after-main",
+        &format!("branch=scratch&start=after:{main}&limit=2"),
+    )
+    .await
+    .unwrap();
+    let token = partial.next_page_token.unwrap();
+    assert_eq!(partial.blocks.len(), 1);
+    assert_eq!(partial.blocks[0].cause.authored_branch, "public");
+    assert_eq!(partial.blocks[0].changes, public[..2]);
+    let resume = async |step: &str, limit: usize| {
+        let page = poll(
+            "act-agent",
+            step,
+            &format!("branch=scratch&page_token={token}&limit={limit}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].cause.authored_branch, "public");
+        assert_eq!(page.blocks[0].changes, public[2..]);
+        assert_eq!(page.caught_up, Some(false));
+        page.cursor.unwrap()
+    };
+    let cursor = resume("resume-2", 2).await;
+    assert_eq!(cursor, resume("resume-1", 1).await);
+    let denial = poll(
+        "act-agent",
+        "cursor",
+        &format!("branch=scratch&cursor={cursor}"),
+    )
+    .await
+    .unwrap_err();
+    assert!(denial.contains("'review'"), "{denial}");
+    assert!(!denial.contains(&fork_point), "{denial}");
+
+    let tail = poll(
+        "act-agent",
+        "after-fork",
+        &format!("branch=scratch&start=after:{fork_point}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tail.caught_up, Some(true));
+    assert_eq!(tail.blocks.len(), 1);
+    assert_eq!(tail.blocks[0].cause.authored_branch, "scratch");
+    assert_eq!(tail.blocks[0].changes, all.blocks[3].changes);
+    assert_eq!(tail.blocks[0].changes[0].id, "fork-only");
+    poll("act-agent", "requested-denied", "branch=review&start=now")
+        .await
+        .unwrap_err();
+    assert_eq!(branch_heads(&db).await, heads);
+}
+
+// Authorization precedes schema diffing, including on continuation requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_feed_checks_read_before_exposing_a_schema_boundary() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let db = session(Omnigraph::open(graph.to_str().unwrap()).await.unwrap());
+    let before = branch_heads(&db).await;
+    db.apply_schema(&additive_schema_with_nickname())
+        .await
+        .unwrap();
+    let fork = db
+        .branch_create_from(ReadTarget::branch("main"), "scratch")
+        .await
+        .unwrap();
+    let app = feed_app(temp.path()).await;
+    let poll = async |token: &str, position: &str| {
+        json_response(
+            &app,
+            get_request(&g(&format!("/changes?branch=scratch&{position}")), token),
+        )
+        .await
+    };
+    let after = format!("start=after:{}", before["main"]);
+    let (status, error) = poll("act-ada-token", &after).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["change_diff_refusal"]["reason"], "schema_boundary");
+    assert_eq!(
+        error["change_diff_refusal"]["graph_commit_id"],
+        fork.from_commit_id
+    );
+    let (status, error) = poll("act-agent-token", &after).await;
+    assert!(!error.to_string().contains(&fork.from_commit_id), "{error}");
+    assert_feed_denied(status, error);
+
+    // The original poller can read main. The bearer presenting its mid-block
+    // token must independently pass the same author check.
+    let (status, page) = poll("act-ada-token", "start=beginning&limit=1").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let token = page["next_page_token"].as_str().unwrap();
+    let (status, error) = poll("act-agent-token", &format!("page_token={token}")).await;
+    assert_feed_denied(status, error);
+}
+
 /// A branch review's endpoints are the merge base and the source head, which
 /// can both be readable while the target is not; the base and the result
 /// would then reveal whether the target has incorporated the source. So the
@@ -2955,16 +3287,6 @@ fn statement_request(path: &str, token: &str, source: &str) -> Request<Body> {
         .header("content-type", "application/json")
         .body(Body::from(json!({"query": source}).to_string()))
         .unwrap()
-}
-
-fn assert_forbidden(status: StatusCode, body: Value, what: &str) {
-    assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
-    let error: ErrorOutput = serde_json::from_value(body).unwrap();
-    assert_eq!(
-        error.code,
-        Some(omnigraph_server::api::ErrorCode::Forbidden),
-        "{what}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,0 +1,1 @@
+- `omnigraph-bench run` records a scenario past its budget as not finished (`not_finished` in the `--json` summary) and runs the next scenario; the run exits 0 unless a scenario failed.

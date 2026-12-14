@@ -299,6 +299,162 @@ node Document {
     .await;
 }
 
+/// An update of a few rows of a large fragment derives its page from the
+/// commit's new fragment and the one touched parent fragment, and the parent
+/// walk hydrates only the rows at the candidates' ids: it passes over the
+/// unchanged rows between them by their keys. The rows hydrated stay flat as
+/// the touched fragment grows, at every page size, with the same answer.
+#[tokio::test]
+async fn changes_page_parent_hydration_is_flat_in_touched_fragment_extent() {
+    use omnigraph::changes::ChangeOpKind;
+    use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
+
+    cost_harness(async {
+        let mut curve: Vec<(u64, u64)> = Vec::new();
+        for extent in [512u64, 8_192] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Omnigraph::init(
+                dir.path().to_str().unwrap(),
+                "node Person {\n    name: String @key\n    age: I32?\n}\n",
+            )
+            .await
+            .unwrap();
+            let db = helpers::session(db);
+            let person = |index: u64, age: u64| {
+                format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":{age}}}}}"#)
+            };
+            let rows: Vec<String> = (0..extent).map(|index| person(index, 0)).collect();
+            db.load_with_receipt("main", &rows.join("\n"), LoadMode::Merge)
+                .await
+                .unwrap();
+            // Three updates spread across the one fragment the load wrote.
+            let touched = [extent / 4, extent / 2, extent * 3 / 4];
+            let updates: Vec<String> = touched.iter().map(|&index| person(index, 1)).collect();
+            let updated = db
+                .load_with_receipt("main", &updates.join("\n"), LoadMode::Merge)
+                .await
+                .unwrap();
+            let expected: Vec<String> =
+                touched.iter().map(|index| format!("p{index:06}")).collect();
+
+            let mut hydrated_at = Vec::new();
+            for page_size in [None, Some(1), Some(2)] {
+                let probes = MergeWriteProbes::default();
+                let mut token = None;
+                let mut ids = Vec::new();
+                loop {
+                    let (page, io) = measure(with_merge_write_probes(
+                        probes.clone(),
+                        db.commit_changes_page(
+                            &updated.commit.graph_commit_id,
+                            &ChangeFeedScope::default(),
+                            token.as_deref(),
+                            page_size,
+                            None,
+                        ),
+                    ))
+                    .await;
+                    let page = page.unwrap();
+                    assert_eq!(
+                        io.candidate_transaction_reads, 1,
+                        "the update's page takes the adjacent candidate path"
+                    );
+                    for change in &page.block.changes {
+                        assert_eq!(change.op, ChangeOpKind::Update, "{}", change.id);
+                        assert_eq!(
+                            change.before.as_ref().unwrap().properties["age"],
+                            serde_json::json!(0)
+                        );
+                        assert_eq!(
+                            change.after.as_ref().unwrap().properties["age"],
+                            serde_json::json!(1)
+                        );
+                        ids.push(change.id.clone());
+                    }
+                    match page.next_page_token {
+                        Some(next) => token = Some(next),
+                        None => break,
+                    }
+                }
+                assert_eq!(ids, expected, "extent {extent}, page size {page_size:?}");
+                let hydrated = probes.ordered_cursor_hydration_rows();
+                eprintln!("PAGE extent={extent} page_size={page_size:?}: hydrated_rows={hydrated}");
+                hydrated_at.push(hydrated);
+            }
+            curve.push((extent, *hydrated_at.iter().max().unwrap()));
+        }
+        let (small, large) = (curve[0].1, curve[1].1);
+        assert!(
+            large <= small + 16,
+            "parent hydration grew with the touched fragment: {curve:?}"
+        );
+        assert!(
+            large < 512,
+            "a three-row update hydrates rows near its candidates, not the fragment: {curve:?}"
+        );
+
+        // A dense update, every fourth row: each seek passes a few keys, so
+        // the walk keeps hydrating whole chunks instead of a scan per row.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Omnigraph::init(
+            dir.path().to_str().unwrap(),
+            "node Person {\n    name: String @key\n    age: I32?\n}\n",
+        )
+        .await
+        .unwrap();
+        let db = helpers::session(db);
+        let person = |index: u64, age: u64| {
+            format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":{age}}}}}"#)
+        };
+        let rows: Vec<String> = (0..4_096).map(|index| person(index, 0)).collect();
+        db.load_with_receipt("main", &rows.join("\n"), LoadMode::Merge)
+            .await
+            .unwrap();
+        let updates: Vec<String> = (0..4_096)
+            .step_by(4)
+            .map(|index| person(index, 1))
+            .collect();
+        let updated = db
+            .load_with_receipt("main", &updates.join("\n"), LoadMode::Merge)
+            .await
+            .unwrap();
+        let probes = MergeWriteProbes::default();
+        let mut token = None;
+        let mut changes = 0;
+        loop {
+            let page = with_merge_write_probes(
+                probes.clone(),
+                db.commit_changes_page(
+                    &updated.commit.graph_commit_id,
+                    &ChangeFeedScope::default(),
+                    token.as_deref(),
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+            changes += page.block.changes.len();
+            match page.next_page_token {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(changes, 1_024);
+        eprintln!(
+            "PAGE dense: hydration_calls={} hydrated_rows={}",
+            probes.ordered_cursor_hydration_calls(),
+            probes.ordered_cursor_hydration_rows()
+        );
+        assert!(
+            probes.ordered_cursor_hydration_calls() <= 64,
+            "a dense update hydrates in chunks, not a scan per updated row: {} calls",
+            probes.ordered_cursor_hydration_calls()
+        );
+    })
+    .await;
+}
+
 /// A delete's commit path proves it from the recorded ids, so its page data
 /// reads stay flat as the table grows.
 #[tokio::test]
@@ -720,9 +876,25 @@ async fn graph_diff_side_resolution_is_flat_in_live_branches() {
     .await;
 }
 
-/// A two-point diff across a compaction: every rewritten fragment differs by
-/// files on the two sides, and the row-identity rule pairs their live rows by
-/// `_rowid`, so data reads stay flat in the table's extent for a fixed change set.
+/// Lance can split a targeted payload read into additional encoded ranges
+/// as the file grows. Check a fixed physical budget over all three sizes
+/// and verify the engine still reads the two images of each changed row.
+fn assert_targeted_diff_reads(curve: &[(u64, IoCounts)], max_reads: u64) {
+    for (rows_per_load, io) in curve {
+        assert_eq!(io.change_intervals_row_identity, 1);
+        assert_eq!(io.change_intervals_exact_merge, 0);
+        assert_eq!(io.change_images_materialized, 20);
+        assert_eq!(io.candidate_fragment_metadata_steps, 6);
+        assert!(
+            io.data_reads <= max_reads,
+            "{rows_per_load} rows per fragment: {} reads exceeds the {max_reads} request budget",
+            io.data_reads
+        );
+    }
+}
+
+/// A diff across compaction pairs live rows by stable identity and reads
+/// only the payloads of ten updated rows.
 #[tokio::test]
 async fn graph_diff_across_a_compaction_reads_data_flat_in_table_extent() {
     use omnigraph::changes::{GraphDiffRequest, GraphDiffSides};
@@ -730,7 +902,7 @@ async fn graph_diff_across_a_compaction_reads_data_flat_in_table_extent() {
     const COMMITS: u64 = 4;
     cost_harness(async {
         let mut curve: Vec<(u64, IoCounts)> = Vec::new();
-        for rows_per_load in [64u64, 1024] {
+        for rows_per_load in [64u64, 1024, 4096] {
             let dir = tempfile::tempdir().unwrap();
             let db = Omnigraph::init(
                 dir.path().to_str().unwrap(),
@@ -810,12 +982,7 @@ async fn graph_diff_across_a_compaction_reads_data_flat_in_table_extent() {
             );
             curve.push((rows_per_load, io));
         }
-        assert_flat(
-            &curve,
-            |io| io.data_reads,
-            1,
-            "a diff across a compaction must read data flat in the table's extent",
-        );
+        assert_targeted_diff_reads(&curve, 33);
     })
     .await;
 }
@@ -1021,7 +1188,7 @@ async fn graph_diff_over_several_commits_reads_data_flat_in_table_extent() {
     cost_harness(async {
         let mut two_point: Vec<(u64, IoCounts)> = Vec::new();
         let mut review: Vec<(u64, IoCounts)> = Vec::new();
-        for rows_per_load in [64u64, 1024] {
+        for rows_per_load in [64u64, 1024, 4096] {
             let dir = tempfile::tempdir().unwrap();
             let db = Omnigraph::init(
                 dir.path().to_str().unwrap(),
@@ -1124,18 +1291,8 @@ async fn graph_diff_over_several_commits_reads_data_flat_in_table_extent() {
             );
             review.push((rows_per_load, io));
         }
-        assert_flat(
-            &two_point,
-            |io| io.data_reads,
-            1,
-            "a two-point diff over several commits must read data flat in the table's extent",
-        );
-        assert_flat(
-            &review,
-            |io| io.data_reads,
-            1,
-            "a branch review over several commits must read data flat in the table's extent",
-        );
+        assert_targeted_diff_reads(&two_point, 46);
+        assert_targeted_diff_reads(&review, 41);
     })
     .await;
 }

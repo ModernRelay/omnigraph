@@ -1,0 +1,1 @@
+- `serde_json` 1.0.157 fixes [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), where a `RawValue` deserialized from an untrusted map skipped JSON validation, and [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650), where parsing untrusted input could overflow the stack.

@@ -31,9 +31,10 @@ than failed: on S3 that conflict can answer the first request, still landing.
 ## Unknown publications
 
 The outcome stays unknown if no re-issue settles the request or the committed
-version cannot be read back reliably. A local filesystem error can also occur
-after a write has taken effect, so an error alone does not prove that nothing
-was published. When the outcome remains unknown, the write answers 500
+version cannot be read back reliably. On Windows local storage, for example,
+the rename can publish the manifest before the read that retrieves its ETag
+fails. Reopening the exact version can still confirm the write. When the
+outcome remains unknown, the write answers 500
 `outcome_unknown` on HTTP and MCP alike, and the server keeps serving. Each
 manifest version is created only if absent, so the request lands before the
 branch's next publication or never: the branch's next write either finds it and
@@ -102,6 +103,9 @@ restart on failure (Railway `ON_FAILURE`, Kubernetes `restartPolicy: Always`).
   the lock or `lock.json` no longer names it (after a takeover or a
   `cluster force-unlock` of its ID). A server whose first heartbeat is not
   answered within that time does not start serving.
+- Each acknowledged heartbeat renews the lease before the owner tries to delete
+  an old heartbeat. If that delete stalls, the next heartbeat takes priority.
+  Old heartbeats can remain in the lease directory until clean release.
 - A restarted server that finds the lock held watches those heartbeats. It
   refuses with `state_lock_held` while they continue, and takes the lock over
   once they have been silent for a lease and a half. A takeover leaves the
@@ -145,6 +149,14 @@ paths; each records the failure's class.
 - `re-issuing a conditional storage write whose answer was lost`, with the
   operation and the failure's class, for each re-issue of a control-object
   write.
+- A lease request warning records the heartbeat number (`beat`), the storage
+  step (`read_supersession`, `read_lock`, `write_beat`, or `prune_beat`),
+  and time spent on that step (`elapsed_ms`). For `prune_beat`, the owner
+  is deleting the heartbeat two numbers before `beat`. The `kind` field gives the
+  storage error class when the request returned an error. `unanswered` means
+  the owner stopped waiting while the request was pending. A pending write or
+  delete can still reach S3. If the lease expires between requests, the owner
+  reports the fence alone.
 - `took over a silent owner's cluster lock` when a restarted server takes over
   its predecessor's lock, and an error when an owner's lease lapses or another
   server claims it.

@@ -26,7 +26,7 @@ CONTRACT_PATH = DEV_DIR / "contract.md"
 # takes GUIDE_BUDGET.
 PAGE_BUDGETS = {
     "AGENTS.md": 15_000,
-    "docs/dev/contract.md": 53_000,
+    "docs/dev/contract.md": 59_000,
     "docs/dev/workload.md": 36_000,
     "docs/dev/invariants.md": 11_000,
     "docs/dev/testing.md": 7_500,

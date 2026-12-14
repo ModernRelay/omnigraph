@@ -28,7 +28,7 @@ Each has one home below. A fact has one owner; every other page cites it.
 
 | Kind | Where | Holds | Loaded | Budget |
 |---|---|---|---|---|
-| Contract | [contract.md](contract.md) | What each operation promises its caller: the target, the gaps and the open decisions | Every session | 53,000 bytes |
+| Contract | [contract.md](contract.md) | What each operation promises its caller: the target, the gaps and the open decisions | Every session | 59,000 bytes |
 | Work | [workload.md](workload.md) | What the system is optimized for, and the evidence | On demand | 36,000 bytes |
 | Rules | [invariants.md](invariants.md) | What an implementation must never do, each with its reason | Every session | 11,000 bytes |
 | Map | [`AGENTS.md`](../../AGENTS.md) | Which crate owns what, which page to read, the commands and the change discipline | Every session | 15,000 bytes |
@@ -116,10 +116,10 @@ format is in [`docs/decisions/README.md`](../decisions/README.md).
   with the reason in words.
 
 The design files that came before this system, under `docs/rfcs/`, are in
-git history. The last commit that holds them is `65e38056c`:
+git history. The last commit on `main` that holds them is `c576bd76a`:
 
 ```bash
-git show 65e38056c:docs/rfcs/README.md
+git show c576bd76a:docs/rfcs/README.md
 ```
 
 They are history, not guidance: many describe designs that were never built
@@ -330,19 +330,26 @@ not above the latest stable release ([release workflows](ci.md#release-workflows
 
 ### Release overviews
 
-A release may also have a curated `docs/releases/vX.Y.Z-overview.md`, linked
-from the generated release index. Reconcile superseded fragments against the
-code at the release tag and explain the final shipped behavior and upgrade
-actions. Write it for a reader deciding whether and how to upgrade: for each
-upgrade action, who is affected, what changes for them and why, and what to do;
-for each other change, what was slow, refused or wrong before and what works
-now. Keep the release page's sections, order and pull request links, so a
-reader finds each change where earlier releases put it. Link the complete
-immutable `vX.Y.Z.md` snapshot from the overview;
-do not edit the published snapshot or source notes to resolve contradictions.
-The overview is a maintained guide to that release, not a replacement for its
-recorded history. After adding it, regenerate the index with
-`python3 scripts/release_notes.py index --write`.
+The full changelog lives in the tagged `docs/releases/vX.Y.Z.md` snapshot.
+Keep its source notes and snapshot intact. Resolve superseded advice against
+the tagged code when preparing the following copy for readers.
+
+- **GitHub release page.** Maintain the reading copy in
+  `docs/releases/vX.Y.Z-overview.md`. Open with a brief user benefit. Follow
+  with highlights and the breaking changes that need action. Name the affected
+  users, what they should do and any consequence that matters before cutover.
+  Link the readable tagged changelog and the relevant upgrade guides.
+- **Slack.** Give the main benefit, the most important upgrade action and a
+  link to the GitHub release.
+- **Social.** Give the highlights and the release link. Keep both announcement
+  texts in the release's community document. [0.18.0 example](../releases/v0.18.0-community.md)
+
+Regenerate the release index with `python3 scripts/release_notes.py index --write`
+after adding an overview. To apply reviewed copy to GitHub, update the release
+description with the overview body, omitting its H1 because GitHub displays the
+release title. Use absolute links that already resolve for readers. An archive
+backfill renders the tagged snapshot again. Reapply the reviewed overview if
+the backfill restores the original description.
 
 ### Release checklist
 
@@ -353,6 +360,9 @@ Every release runs these steps in order.
 2. Smoke-test the candidate: install the edge build of the commit to be
    released ([release channels](../user/install.md#release-channels)) and run
    the [quickstart](../user/quickstart.md) against a fresh local graph.
+   Before first publishing AWS takeover support, or when the lock, stamp or
+   claim protocol changes, record the candidate’s
+   [native S3 qualification](native-s3-qualification.md#manual-release-qualification).
 3. Open the release-prep pull request. Run
    `python3 scripts/release_notes.py preview --working-tree`, read the page
    against the docs at that commit, fix each stale note in its own file, and
@@ -368,9 +378,17 @@ Every release runs these steps in order.
    commit the snapshot and the index to the same pull request, and merge it.
 7. Tag the merged commit `<version>` and push the tag. Tag CI audits it and
    `release.yml` publishes the archives and the GitHub release from the
-   snapshot. Do not edit the published page or its notes; correct a mistake
-   with a new note or in the release's overview.
-8. Open the next cycle: update `release.json` and the workspace package
+   snapshot. Apply the reviewed [release overview](#release-overviews) to the
+   GitHub description. Record later editorial corrections in the overview.
+8. Verify distribution against the published stable tag. Check the Homebrew
+   archive checksums and the container tags. Run the cookbooks with the
+   released CLI and server. Compare both SDKs' bundled OpenAPI files with the
+   tag, run their live suites and verify the published packages' server
+   targets on npm and PyPI. Record any lag in the release PR. Check Studio's
+   tested range and compiler pin separately from its managed conformance
+   pin. The [registry policy](versioning.md#registry-publication-status)
+   governs Rust packages.
+9. Open the next cycle: update `release.json` and the workspace package
    version as described above.
 
 ## Review checklist

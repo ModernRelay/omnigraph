@@ -15,6 +15,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::branch_merge::{BranchMergePlan, TARGET_BRANCH};
+use crate::executable::Executable;
 use crate::legacy::case::ValidatedCase;
 use crate::machine::MachineIdentityV1;
 use crate::reset::{MetadataDigest, PhysicalDigest};
@@ -44,7 +45,7 @@ const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SupervisionInput {
-    pub worker_executable: PathBuf,
+    pub worker_executable: Executable,
     pub expected_worker_executable_sha256: String,
     /// The first worker establishes this identity. Later workers must report
     /// it exactly before the supervisor sends Begin.
@@ -81,7 +82,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         .with_repetition(input.repetition));
     }
     let measurement_watchdog = measurement_watchdog(&input);
-    let mut command = Command::new(&input.worker_executable);
+    let mut command = input.worker_executable.command();
     configure_benchmark_worker_environment(&mut command, &input.worker_scratch_root);
     command
         .arg("__worker-v1")
@@ -94,7 +95,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             "worker_spawn_failed",
             format!(
                 "could not spawn repetition worker {}: {error}",
-                input.worker_executable.display()
+                input.worker_executable.path().display()
             ),
         )
         .with_repetition(input.repetition)
@@ -233,84 +234,9 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("prepare-protocol", "worker_protocol_error", message);
         }
     };
-    let (worker_build, machine) = match ready {
-        ChildFrameV1::Ready {
-            protocol_version,
-            repetition,
-            point_id,
-            case_digest,
-            worker_build,
-            machine,
-            physical_digest,
-            metadata_digest,
-        } if protocol_version == WORKER_PROTOCOL_VERSION
-            && repetition == input.repetition
-            && point_id == input.case.point_id
-            && case_digest == input.case.case_digest
-            && physical_digest == input.physical_digest
-            && metadata_digest == input.metadata_digest =>
-        {
-            if let Err(error) = validate_worker_build_attestation(
-                &worker_build,
-                &input.expected_worker_executable_sha256,
-            ) {
-                return worker.kill_error(
-                    "prepare-protocol",
-                    "worker_protocol_error",
-                    format!("worker build attestation was invalid: {}", error.message),
-                );
-            }
-            if let Err(error) = machine.validate() {
-                return worker.kill_error(
-                    "prepare-protocol",
-                    "worker_protocol_error",
-                    format!("worker machine identity was invalid: {error}"),
-                );
-            }
-            if input
-                .expected_machine
-                .as_ref()
-                .is_some_and(|expected| expected != &machine)
-            {
-                return worker.kill_error(
-                    "prepare-protocol",
-                    "worker_machine_identity_changed",
-                    "repetition worker machine identity differs from the first worker in this run",
-                );
-            }
-            (worker_build, machine)
-        }
-        ChildFrameV1::Failed {
-            stage,
-            code,
-            message,
-            settled_sample,
-            ..
-        } => {
-            if settled_sample.is_some()
-                || !matches!(
-                    stage,
-                    WorkerStageV1::Bootstrap
-                        | WorkerStageV1::Prepare
-                        | WorkerStageV1::Finalize
-                        | WorkerStageV1::Protocol
-                )
-            {
-                return worker.kill_error(
-                    "prepare-protocol",
-                    "worker_protocol_error",
-                    format!("worker sent an out-of-order {stage:?} failure before Ready"),
-                );
-            }
-            return worker.structured_failure(stage, code, message, settled_sample);
-        }
-        frame => {
-            return worker.kill_error(
-                "prepare-protocol",
-                "worker_protocol_error",
-                format!("worker sent an invalid ready frame: {frame:?}"),
-            );
-        }
+    let (worker_build, machine) = match admit_ready(ready, &input) {
+        Ok(admitted) => admitted,
+        Err(refusal) => return worker.refuse(refusal),
     };
 
     let begin = ParentFrameV1::Begin {
@@ -344,56 +270,11 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         );
         return worker.kill_error("measure-timeout", code, message);
     }
-    let settled_elapsed_us = match settled {
-        ChildFrameV1::Settled {
-            protocol_version,
-            repetition,
-            elapsed_us,
-        } if protocol_version == WORKER_PROTOCOL_VERSION && repetition == input.repetition => {
-            elapsed_us
-        }
-        ChildFrameV1::Failed {
-            stage,
-            code,
-            message,
-            settled_sample,
-            ..
-        } => {
-            if settled_sample.is_some()
-                || !matches!(
-                    stage,
-                    WorkerStageV1::Prepare
-                        | WorkerStageV1::Measure
-                        | WorkerStageV1::Finalize
-                        | WorkerStageV1::Protocol
-                )
-            {
-                return worker.kill_error(
-                    "measure-protocol",
-                    "worker_protocol_error",
-                    format!("worker sent an out-of-order {stage:?} failure before Settled"),
-                );
-            }
-            return worker.structured_failure(stage, code, message, settled_sample);
-        }
-        frame => {
-            return worker.kill_error(
-                "measure-protocol",
-                "worker_protocol_error",
-                format!("worker sent an invalid settled frame: {frame:?}"),
-            );
-        }
-    };
-    let supervisor_settled_elapsed_us = duration_us(supervisor_settled_elapsed);
-    if settled_elapsed_us > supervisor_settled_elapsed_us {
-        return worker.kill_error(
-            "measure-protocol",
-            "worker_protocol_error",
-            format!(
-                "worker reported elapsed_us={settled_elapsed_us}, but the parent observed only {supervisor_settled_elapsed_us}us from before Begin through Settled"
-            ),
-        );
-    }
+    let settled_elapsed_us =
+        match admit_settled(settled, &input, duration_us(supervisor_settled_elapsed)) {
+            Ok(elapsed_us) => elapsed_us,
+            Err(refusal) => return worker.refuse(refusal),
+        };
 
     let complete = match worker.receive(post_settle_deadline) {
         Ok(frame) => frame,
@@ -412,60 +293,10 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("verify-protocol", "worker_protocol_error", message);
         }
     };
-    let mut sample = match complete {
-        ChildFrameV1::Complete {
-            protocol_version,
-            point_id,
-            case_digest,
-            sample,
-        } if protocol_version == WORKER_PROTOCOL_VERSION
-            && point_id == input.case.point_id
-            && case_digest == input.case.case_digest =>
-        {
-            *sample
-        }
-        ChildFrameV1::Failed {
-            stage,
-            code,
-            message,
-            settled_sample,
-            ..
-        } => {
-            if !matches!(
-                stage,
-                WorkerStageV1::Measure
-                    | WorkerStageV1::Verify
-                    | WorkerStageV1::Finalize
-                    | WorkerStageV1::Protocol
-            ) {
-                return worker.kill_error(
-                    "verify-protocol",
-                    "worker_protocol_error",
-                    format!("worker sent an out-of-order {stage:?} failure after Settled"),
-                );
-            }
-            if let Some(sample) = settled_sample.as_deref()
-                && let Err(message) = validate_sample_admission(sample, &input, settled_elapsed_us)
-            {
-                return worker.kill_error(
-                    "verify-protocol",
-                    "worker_protocol_error",
-                    format!("worker failure carried an invalid settled sample: {message}"),
-                );
-            }
-            return worker.structured_failure(stage, code, message, settled_sample);
-        }
-        frame => {
-            return worker.kill_error(
-                "verify-protocol",
-                "worker_protocol_error",
-                format!("worker sent an invalid completion frame: {frame:?}"),
-            );
-        }
+    let mut sample = match admit_complete(complete, &input, settled_elapsed_us) {
+        Ok(sample) => sample,
+        Err(refusal) => return worker.refuse(refusal),
     };
-    if let Err(message) = validate_sample_admission(&sample, &input, settled_elapsed_us) {
-        return worker.kill_error("finalize-protocol", "worker_protocol_error", message);
-    }
 
     let child_exit = match worker.wait_for_exit(post_settle_deadline) {
         Ok(child_exit) => child_exit,
@@ -740,6 +571,22 @@ impl WorkerProcess {
                 group_gone,
                 capture,
             )))
+    }
+
+    fn refuse<T>(self, refusal: Refusal) -> RunnerResult<T> {
+        match refusal {
+            Refusal::Protocol {
+                stage,
+                code,
+                message,
+            } => self.kill_error(stage, code, message),
+            Refusal::Reported {
+                stage,
+                code,
+                message,
+                settled_sample,
+            } => self.structured_failure(stage, code, message, settled_sample),
+        }
     }
 
     fn finish_capture(&mut self) -> CaptureOutcome {
@@ -1180,6 +1027,8 @@ fn kill_process_group(process_group: i32) -> Result<(), String> {
     }
 }
 
+/// `EPERM` says the group still exists: macOS answers it while every member
+/// has exited and at least one awaits its reap.
 #[cfg(unix)]
 fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::errno::Errno;
@@ -1187,7 +1036,7 @@ fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::unistd::Pid;
 
     match kill(Pid::from_raw(-process_group), None) {
-        Ok(()) => Ok(false),
+        Ok(()) | Err(Errno::EPERM) => Ok(false),
         Err(Errno::ESRCH) => Ok(true),
         Err(error) => Err(error.to_string()),
     }
@@ -1205,6 +1054,256 @@ fn wait_for_process_group_gone(process_group: i32, timeout: Duration) -> Result<
         }
         std::thread::sleep(PROCESS_GROUP_POLL);
     }
+}
+
+/// How a repetition ends when the parent does not admit a frame.
+#[cfg(unix)]
+#[derive(Debug)]
+enum Refusal {
+    /// The frame breaks the protocol, and the worker is killed.
+    Protocol {
+        stage: &'static str,
+        code: &'static str,
+        message: String,
+    },
+    /// The worker reported its own failure in order, and is reaped.
+    Reported {
+        stage: WorkerStageV1,
+        code: String,
+        message: String,
+        settled_sample: Option<Box<RepObservation>>,
+    },
+}
+
+#[cfg(unix)]
+impl Refusal {
+    fn protocol(stage: &'static str, message: impl Into<String>) -> Self {
+        Self::Protocol {
+            stage,
+            code: "worker_protocol_error",
+            message: message.into(),
+        }
+    }
+}
+
+/// The worker's build and machine, once its `Ready` frame names this
+/// repetition, an attested build and the run's machine.
+#[cfg(unix)]
+fn admit_ready(
+    ready: ChildFrameV1,
+    input: &SupervisionInput,
+) -> Result<(WorkerBuildV1, MachineIdentityV1), Refusal> {
+    const STAGE: &str = "prepare-protocol";
+    match ready {
+        ChildFrameV1::Ready {
+            protocol_version,
+            repetition,
+            point_id,
+            case_digest,
+            worker_build,
+            machine,
+            physical_digest,
+            metadata_digest,
+        } if protocol_version == WORKER_PROTOCOL_VERSION
+            && repetition == input.repetition
+            && point_id == input.case.point_id
+            && case_digest == input.case.case_digest
+            && physical_digest == input.physical_digest
+            && metadata_digest == input.metadata_digest =>
+        {
+            if let Err(error) = validate_worker_build_attestation(
+                &worker_build,
+                &input.expected_worker_executable_sha256,
+            ) {
+                return Err(Refusal::protocol(
+                    STAGE,
+                    format!("worker build attestation was invalid: {}", error.message),
+                ));
+            }
+            if let Err(error) = machine.validate() {
+                return Err(Refusal::protocol(
+                    STAGE,
+                    format!("worker machine identity was invalid: {error}"),
+                ));
+            }
+            if input
+                .expected_machine
+                .as_ref()
+                .is_some_and(|expected| expected != &machine)
+            {
+                return Err(Refusal::Protocol {
+                    stage: STAGE,
+                    code: "worker_machine_identity_changed",
+                    message:
+                        "repetition worker machine identity differs from the first worker in this run"
+                            .to_string(),
+                });
+            }
+            Ok((worker_build, machine))
+        }
+        ChildFrameV1::Failed {
+            stage,
+            code,
+            message,
+            settled_sample,
+            ..
+        } => {
+            if settled_sample.is_some()
+                || !matches!(
+                    stage,
+                    WorkerStageV1::Bootstrap
+                        | WorkerStageV1::Prepare
+                        | WorkerStageV1::Finalize
+                        | WorkerStageV1::Protocol
+                )
+            {
+                return Err(Refusal::protocol(
+                    STAGE,
+                    format!("worker sent an out-of-order {stage:?} failure before Ready"),
+                ));
+            }
+            Err(Refusal::Reported {
+                stage,
+                code,
+                message,
+                settled_sample,
+            })
+        }
+        frame => Err(Refusal::protocol(
+            STAGE,
+            format!("worker sent an invalid ready frame: {frame:?}"),
+        )),
+    }
+}
+
+/// The elapsed time a `Settled` frame reports, never more than the parent
+/// observed from before `Begin` through that frame.
+#[cfg(unix)]
+fn admit_settled(
+    settled: ChildFrameV1,
+    input: &SupervisionInput,
+    supervisor_settled_elapsed_us: u64,
+) -> Result<u64, Refusal> {
+    const STAGE: &str = "measure-protocol";
+    let settled_elapsed_us = match settled {
+        ChildFrameV1::Settled {
+            protocol_version,
+            repetition,
+            elapsed_us,
+        } if protocol_version == WORKER_PROTOCOL_VERSION && repetition == input.repetition => {
+            elapsed_us
+        }
+        ChildFrameV1::Failed {
+            stage,
+            code,
+            message,
+            settled_sample,
+            ..
+        } => {
+            if settled_sample.is_some()
+                || !matches!(
+                    stage,
+                    WorkerStageV1::Prepare
+                        | WorkerStageV1::Measure
+                        | WorkerStageV1::Finalize
+                        | WorkerStageV1::Protocol
+                )
+            {
+                return Err(Refusal::protocol(
+                    STAGE,
+                    format!("worker sent an out-of-order {stage:?} failure before Settled"),
+                ));
+            }
+            return Err(Refusal::Reported {
+                stage,
+                code,
+                message,
+                settled_sample,
+            });
+        }
+        frame => {
+            return Err(Refusal::protocol(
+                STAGE,
+                format!("worker sent an invalid settled frame: {frame:?}"),
+            ));
+        }
+    };
+    if settled_elapsed_us > supervisor_settled_elapsed_us {
+        return Err(Refusal::protocol(
+            STAGE,
+            format!(
+                "worker reported elapsed_us={settled_elapsed_us}, but the parent observed only {supervisor_settled_elapsed_us}us from before Begin through Settled"
+            ),
+        ));
+    }
+    Ok(settled_elapsed_us)
+}
+
+/// The sample of a `Complete` frame, once the frame names this point and the
+/// sample passes [`validate_sample_admission`].
+#[cfg(unix)]
+fn admit_complete(
+    complete: ChildFrameV1,
+    input: &SupervisionInput,
+    settled_elapsed_us: u64,
+) -> Result<RepObservation, Refusal> {
+    const STAGE: &str = "verify-protocol";
+    let sample = match complete {
+        ChildFrameV1::Complete {
+            protocol_version,
+            point_id,
+            case_digest,
+            sample,
+        } if protocol_version == WORKER_PROTOCOL_VERSION
+            && point_id == input.case.point_id
+            && case_digest == input.case.case_digest =>
+        {
+            *sample
+        }
+        ChildFrameV1::Failed {
+            stage,
+            code,
+            message,
+            settled_sample,
+            ..
+        } => {
+            if !matches!(
+                stage,
+                WorkerStageV1::Measure
+                    | WorkerStageV1::Verify
+                    | WorkerStageV1::Finalize
+                    | WorkerStageV1::Protocol
+            ) {
+                return Err(Refusal::protocol(
+                    STAGE,
+                    format!("worker sent an out-of-order {stage:?} failure after Settled"),
+                ));
+            }
+            if let Some(sample) = settled_sample.as_deref()
+                && let Err(message) = validate_sample_admission(sample, input, settled_elapsed_us)
+            {
+                return Err(Refusal::protocol(
+                    STAGE,
+                    format!("worker failure carried an invalid settled sample: {message}"),
+                ));
+            }
+            return Err(Refusal::Reported {
+                stage,
+                code,
+                message,
+                settled_sample,
+            });
+        }
+        frame => {
+            return Err(Refusal::protocol(
+                STAGE,
+                format!("worker sent an invalid completion frame: {frame:?}"),
+            ));
+        }
+    };
+    validate_sample_admission(&sample, input, settled_elapsed_us)
+        .map_err(|message| Refusal::protocol("finalize-protocol", message))?;
+    Ok(sample)
 }
 
 #[cfg(unix)]
@@ -1475,14 +1574,16 @@ pub(crate) mod tests {
         }
     }
 
-    fn supervision_input(worker_executable: PathBuf) -> (tempfile::TempDir, SupervisionInput) {
+    fn supervision_input(
+        worker_executable: impl Into<Executable>,
+    ) -> (tempfile::TempDir, SupervisionInput) {
         let workspace = tempfile::tempdir().unwrap();
         let repetition_root = workspace.path().join("supervisor-test-fixture");
         let worker_scratch_root = workspace.path().join("worker-scratch-00000007");
         std::fs::create_dir(&repetition_root).unwrap();
         std::fs::create_dir(&worker_scratch_root).unwrap();
         let input = SupervisionInput {
-            worker_executable,
+            worker_executable: worker_executable.into(),
             expected_worker_executable_sha256: worker_build().executable_sha256,
             expected_machine: None,
             fixture_manifest_sha256: "e".repeat(64),
@@ -1590,35 +1691,17 @@ pub(crate) mod tests {
         format!("printf '%s\\n' {}\n", shell_quote(&encoded))
     }
 
-    /// Create the executable in an isolated process so concurrent test forks
-    /// cannot retain writable script handles and make Linux exec return ETXTBSY.
+    /// A stand-in worker that runs `body` under the name `worker-stub` in a
+    /// fresh directory, where the sidecar files it writes land.
     pub(crate) fn worker_script(
         body: &str,
-    ) -> (MutexGuard<'static, ()>, tempfile::TempDir, PathBuf) {
+    ) -> (MutexGuard<'static, ()>, tempfile::TempDir, Executable) {
         let guard = WORKER_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("worker-stub");
-        let mut creator = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "umask 077; cat > \"$1\" && chmod 700 \"$1\"",
-                "worker-script-creator",
-            ])
-            .arg(&path)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let written = creator
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("#!/bin/sh\n{body}").as_bytes());
-        let status = creator.wait().unwrap();
-        written.unwrap();
-        assert!(status.success(), "worker script creation failed: {status}");
-        (guard, directory, path)
+        let worker = Executable::shell(body, &directory.path().join("worker-stub"));
+        (guard, directory, worker)
     }
 
     fn normal_exchange(input: &SupervisionInput, complete: ChildFrameV1) -> String {
@@ -1667,31 +1750,282 @@ pub(crate) mod tests {
         assert_eq!(observed.machine, machine_identity());
     }
 
-    #[test]
-    fn worker_cannot_report_more_elapsed_time_than_the_parent_observed() {
-        let placeholder = PathBuf::from("/placeholder");
-        let (_workspace, mut input) = supervision_input(placeholder);
-        let forged = ChildFrameV1::Settled {
+    fn assert_protocol_refusal(
+        refusal: Refusal,
+        expected_stage: &str,
+        expected_code: &str,
+    ) -> String {
+        let Refusal::Protocol {
+            stage,
+            code,
+            message,
+        } = refusal
+        else {
+            panic!("the frame breaks the protocol: {refusal:?}")
+        };
+        assert_eq!((stage, code), (expected_stage, expected_code), "{message}");
+        message
+    }
+
+    fn over_reported_settled_frame(input: &SupervisionInput) -> ChildFrameV1 {
+        ChildFrameV1::Settled {
             protocol_version: WORKER_PROTOCOL_VERSION,
             repetition: input.repetition,
             elapsed_us: u64::MAX,
+        }
+    }
+
+    fn ready_frame_of_another_point(input: &SupervisionInput) -> ChildFrameV1 {
+        let mut forged = ready_frame(input);
+        if let ChildFrameV1::Ready { point_id, .. } = &mut forged {
+            *point_id = "0".repeat(64);
+        }
+        forged
+    }
+
+    fn sample_with_one_more_row(input: &SupervisionInput) -> RepObservation {
+        let mut sample = valid_sample(input);
+        sample.verification.rows += 1;
+        sample
+    }
+
+    #[test]
+    fn worker_cannot_report_more_elapsed_time_than_the_parent_observed() {
+        let (_workspace, input) = supervision_input(PathBuf::from("/unused"));
+        let observed_us = 10;
+        let at_the_bound = ChildFrameV1::Settled {
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            repetition: input.repetition,
+            elapsed_us: observed_us,
         };
+
+        assert_eq!(
+            admit_settled(at_the_bound, &input, observed_us).unwrap(),
+            observed_us
+        );
+        let message = assert_protocol_refusal(
+            admit_settled(over_reported_settled_frame(&input), &input, observed_us).unwrap_err(),
+            "measure-protocol",
+            "worker_protocol_error",
+        );
+        assert!(message.contains("the parent observed only"), "{message}");
+    }
+
+    #[test]
+    fn a_worker_refused_at_any_stage_is_killed_and_reaped() {
+        type Arrange = fn(&mut SupervisionInput);
+        type Stub = fn(&SupervisionInput) -> String;
+        let stages: &[(&str, &str, Arrange, Stub)] = &[
+            (
+                "prepare-protocol",
+                "worker_protocol_error",
+                |_| {},
+                |input| {
+                    format!(
+                        "IFS= read -r request || exit 90\n{}IFS= read -r begin && exit 0\n",
+                        emit(&ready_frame_of_another_point(input)),
+                    )
+                },
+            ),
+            (
+                "prepare-protocol",
+                "worker_machine_identity_changed",
+                |input| {
+                    let mut another = machine_identity();
+                    another.machine_label = format!("hostname-sha256:{}", "7".repeat(64));
+                    another.validate().unwrap();
+                    input.expected_machine = Some(another);
+                },
+                |input| {
+                    format!(
+                        "IFS= read -r request || exit 90\n{}IFS= read -r begin && exit 0\n",
+                        emit(&ready_frame(input)),
+                    )
+                },
+            ),
+            (
+                "measure-protocol",
+                "worker_protocol_error",
+                |_| {},
+                |input| {
+                    format!(
+                        "IFS= read -r request || exit 90\n{}IFS= read -r begin || exit 91\n{}",
+                        emit(&ready_frame(input)),
+                        emit(&over_reported_settled_frame(input)),
+                    )
+                },
+            ),
+            (
+                "verify-protocol",
+                "worker_protocol_error",
+                |_| {},
+                |input| {
+                    let out_of_order = ChildFrameV1::Failed {
+                        protocol_version: WORKER_PROTOCOL_VERSION,
+                        stage: WorkerStageV1::Prepare,
+                        code: "late-prepare-failure".to_string(),
+                        message: "a prepare failure arrived after Settled".to_string(),
+                        settled_sample: None,
+                    };
+                    format!(
+                        "IFS= read -r request || exit 90\n{}IFS= read -r begin || exit 91\n{}{}",
+                        emit(&ready_frame(input)),
+                        emit(&settled_frame(input)),
+                        emit(&out_of_order),
+                    )
+                },
+            ),
+            (
+                "finalize-protocol",
+                "worker_protocol_error",
+                |_| {},
+                |input| {
+                    normal_exchange(
+                        input,
+                        complete_frame(input, sample_with_one_more_row(input)),
+                    )
+                },
+            ),
+        ];
+
+        for (stage, code, arrange, stub) in stages {
+            let (_workspace, mut input) = supervision_input(PathBuf::from("/placeholder"));
+            arrange(&mut input);
+            let body = format!("{}IFS= read -r never\n", stub(&input));
+            let (_guard, _directory, worker) = worker_script(&body);
+            input.worker_executable = worker;
+
+            let error = assert_contained_failure(supervise_repetition(input), code, stage);
+            let evidence = error.context.child_process.unwrap();
+            assert_eq!(
+                (evidence.termination.as_str(), evidence.signal),
+                ("sigkill", Some(nix::libc::SIGKILL)),
+                "{stage} {code}"
+            );
+        }
+    }
+
+    fn reported_failure(
+        stage: WorkerStageV1,
+        settled_sample: Option<RepObservation>,
+    ) -> ChildFrameV1 {
+        ChildFrameV1::Failed {
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            stage,
+            code: "reported-code".to_string(),
+            message: "reported message".to_string(),
+            settled_sample: settled_sample.map(Box::new),
+        }
+    }
+
+    fn assert_reported(
+        refusal: Refusal,
+        expected_stage: &str,
+        expected_sample: Option<RepObservation>,
+    ) {
+        let Refusal::Reported {
+            stage,
+            code,
+            message,
+            settled_sample,
+        } = refusal
+        else {
+            panic!("the worker's own failure is passed on: {refusal:?}")
+        };
+        assert_eq!(format!("{stage:?}"), expected_stage);
+        assert_eq!(
+            (code.as_str(), message.as_str()),
+            ("reported-code", "reported message")
+        );
+        assert_eq!(settled_sample.map(|sample| *sample), expected_sample);
+    }
+
+    #[test]
+    fn an_in_order_failure_is_passed_on_with_what_the_worker_reported() {
+        let (_workspace, input) = supervision_input(PathBuf::from("/unused"));
+        let settled = valid_sample(&input);
+
+        assert_reported(
+            admit_ready(reported_failure(WorkerStageV1::Prepare, None), &input).unwrap_err(),
+            "Prepare",
+            None,
+        );
+        assert_reported(
+            admit_settled(
+                reported_failure(WorkerStageV1::Measure, None),
+                &input,
+                TEST_ELAPSED_US,
+            )
+            .unwrap_err(),
+            "Measure",
+            None,
+        );
+        assert_reported(
+            admit_complete(
+                reported_failure(WorkerStageV1::Verify, Some(settled.clone())),
+                &input,
+                TEST_ELAPSED_US,
+            )
+            .unwrap_err(),
+            "Verify",
+            Some(settled),
+        );
+    }
+
+    #[test]
+    fn an_invalid_sample_is_refused_at_verify_in_a_failure_and_at_finalize_in_a_completion() {
+        let (_workspace, input) = supervision_input(PathBuf::from("/unused"));
+        let in_a_failure = reported_failure(
+            WorkerStageV1::Verify,
+            Some(sample_with_one_more_row(&input)),
+        );
+        let in_a_completion = complete_frame(&input, sample_with_one_more_row(&input));
+
+        let message = assert_protocol_refusal(
+            admit_complete(in_a_failure, &input, TEST_ELAPSED_US).unwrap_err(),
+            "verify-protocol",
+            "worker_protocol_error",
+        );
+        assert!(message.contains("invalid settled sample"), "{message}");
+        assert_protocol_refusal(
+            admit_complete(in_a_completion, &input, TEST_ELAPSED_US).unwrap_err(),
+            "finalize-protocol",
+            "worker_protocol_error",
+        );
+    }
+
+    #[test]
+    fn a_worker_that_reports_its_own_failure_is_reaped_with_its_settled_sample() {
+        let (_workspace, mut input) = supervision_input(PathBuf::from("/placeholder"));
+        let settled = valid_sample(&input);
         let body = format!(
-            "IFS= read -r request || exit 90\n{}IFS= read -r begin || exit 91\n{}",
+            "IFS= read -r request || exit 90\n{}IFS= read -r begin || exit 91\n{}{}exit 1\n",
             emit(&ready_frame(&input)),
-            emit(&forged),
+            emit(&settled_frame(&input)),
+            emit(&reported_failure(
+                WorkerStageV1::Verify,
+                Some(settled.clone())
+            )),
         );
         let (_guard, _directory, worker) = worker_script(&body);
         input.worker_executable = worker;
 
-        let error = assert_contained_failure(
-            supervise_repetition(input),
-            "worker_protocol_error",
-            "measure-protocol",
+        let error = supervise_repetition(input).unwrap_err();
+
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str()),
+            ("reported-code", "reported message")
         );
+        assert_eq!(error.context.settled_sample.as_deref(), Some(&settled));
+        let evidence = error.context.child_process.unwrap();
+        assert_eq!(
+            (evidence.stage.as_str(), evidence.termination.as_str()),
+            ("Verify", "worker-failed")
+        );
+        assert_eq!(evidence.signal, None);
         assert!(
-            error.message.contains("the parent observed only"),
-            "{error:?}"
+            evidence.direct_child_reaped && evidence.process_group_gone,
+            "{evidence:?}"
         );
     }
 
@@ -1718,7 +2052,7 @@ pub(crate) mod tests {
             assert_eq!(sample, expected);
         }
 
-        let pid_log = PathBuf::from(format!("{}.pids", worker.display()));
+        let pid_log = PathBuf::from(format!("{}.pids", worker.name().display()));
         let mut pids = std::fs::read_to_string(pid_log)
             .unwrap()
             .lines()
@@ -1871,96 +2205,65 @@ pub(crate) mod tests {
 
     #[test]
     fn forged_ready_identity_is_rejected() {
-        let placeholder = PathBuf::from("/placeholder");
-        let (_workspace, mut input) = supervision_input(placeholder);
-        let mut forged = ready_frame(&input);
-        if let ChildFrameV1::Ready { point_id, .. } = &mut forged {
-            *point_id = "0".repeat(64);
-        }
-        let body = format!(
-            "IFS= read -r request || exit 90\n{}IFS= read -r begin || exit 91\n",
-            emit(&forged),
-        );
-        let (_guard, _directory, worker) = worker_script(&body);
-        input.worker_executable = worker;
+        let (_workspace, input) = supervision_input(PathBuf::from("/unused"));
 
-        assert_contained_failure(
-            supervise_repetition(input),
-            "worker_protocol_error",
+        assert_protocol_refusal(
+            admit_ready(ready_frame_of_another_point(&input), &input).unwrap_err(),
             "prepare-protocol",
+            "worker_protocol_error",
         );
     }
 
     #[test]
     fn incomplete_worker_build_attestation_is_rejected_before_measurement() {
-        let placeholder = PathBuf::from("/placeholder");
-        let (_workspace, mut input) = supervision_input(placeholder);
+        let (_workspace, input) = supervision_input(PathBuf::from("/unused"));
         let mut forged = ready_frame(&input);
         if let ChildFrameV1::Ready { worker_build, .. } = &mut forged {
             worker_build.rustc_version = "unknown".to_string();
         }
-        let body = format!(
-            "IFS= read -r request || exit 90\n{}IFS= read -r begin || exit 91\n",
-            emit(&forged),
-        );
-        let (_guard, _directory, worker) = worker_script(&body);
-        input.worker_executable = worker;
 
-        assert_contained_failure(
-            supervise_repetition(input),
-            "worker_protocol_error",
+        let message = assert_protocol_refusal(
+            admit_ready(forged, &input).unwrap_err(),
             "prepare-protocol",
+            "worker_protocol_error",
         );
+        assert!(message.contains("build attestation"), "{message}");
     }
 
     #[test]
     fn invalid_worker_machine_identity_is_rejected_before_measurement() {
-        let placeholder = PathBuf::from("/placeholder");
-        let (_workspace, mut input) = supervision_input(placeholder);
+        let (_workspace, input) = supervision_input(PathBuf::from("/unused"));
         let mut forged = ready_frame(&input);
         if let ChildFrameV1::Ready { machine, .. } = &mut forged {
             machine.logical_cores = 0;
         }
-        let body = format!(
-            "IFS= read -r request || exit 90\n{}IFS= read -r begin || exit 91\n",
-            emit(&forged),
-        );
-        let (_guard, _directory, worker) = worker_script(&body);
-        input.worker_executable = worker;
 
-        assert_contained_failure(
-            supervise_repetition(input),
-            "worker_protocol_error",
+        let message = assert_protocol_refusal(
+            admit_ready(forged, &input).unwrap_err(),
             "prepare-protocol",
+            "worker_protocol_error",
         );
+        assert!(message.contains("machine identity"), "{message}");
     }
 
     #[test]
     fn changed_worker_machine_identity_is_rejected_before_begin() {
-        let placeholder = PathBuf::from("/placeholder");
-        let (_workspace, mut input) = supervision_input(placeholder);
+        let (_workspace, mut input) = supervision_input(PathBuf::from("/unused"));
         let mut expected = machine_identity();
         expected.machine_label = format!("hostname-sha256:{}", "7".repeat(64));
         expected.validate().unwrap();
         input.expected_machine = Some(expected);
-        let body = format!(
-            "IFS= read -r request || exit 90\n{}IFS= read -r begin || exit 91\n",
-            emit(&ready_frame(&input)),
-        );
-        let (_guard, _directory, worker) = worker_script(&body);
-        input.worker_executable = worker;
 
-        assert_contained_failure(
-            supervise_repetition(input),
-            "worker_machine_identity_changed",
+        assert_protocol_refusal(
+            admit_ready(ready_frame(&input), &input).unwrap_err(),
             "prepare-protocol",
+            "worker_machine_identity_changed",
         );
     }
 
     #[test]
     fn out_of_order_failed_frame_cannot_smuggle_settled_evidence_before_ready() {
-        let placeholder = PathBuf::from("/placeholder");
-        let (_workspace, mut input) = supervision_input(placeholder);
+        let (_workspace, input) = supervision_input(PathBuf::from("/unused"));
         let forged = ChildFrameV1::Failed {
             protocol_version: WORKER_PROTOCOL_VERSION,
             stage: WorkerStageV1::Verify,
@@ -1968,31 +2271,24 @@ pub(crate) mod tests {
             message: "settled evidence arrived before Ready".to_string(),
             settled_sample: Some(Box::new(valid_sample(&input))),
         };
-        let body = format!("IFS= read -r request || exit 90\n{}", emit(&forged),);
-        let (_guard, _directory, worker) = worker_script(&body);
-        input.worker_executable = worker;
 
-        assert_contained_failure(
-            supervise_repetition(input),
-            "worker_protocol_error",
+        let message = assert_protocol_refusal(
+            admit_ready(forged, &input).unwrap_err(),
             "prepare-protocol",
+            "worker_protocol_error",
         );
+        assert!(message.contains("out-of-order"), "{message}");
     }
 
     #[test]
     fn forged_complete_sample_is_rejected_by_parent_admission() {
-        let placeholder = PathBuf::from("/placeholder");
-        let (_workspace, mut input) = supervision_input(placeholder);
-        let mut sample = valid_sample(&input);
-        sample.verification.rows += 1;
-        let body = normal_exchange(&input, complete_frame(&input, sample));
-        let (_guard, _directory, worker) = worker_script(&body);
-        input.worker_executable = worker;
+        let (_workspace, input) = supervision_input(PathBuf::from("/unused"));
+        let forged = complete_frame(&input, sample_with_one_more_row(&input));
 
-        assert_contained_failure(
-            supervise_repetition(input),
-            "worker_protocol_error",
+        assert_protocol_refusal(
+            admit_complete(forged, &input, TEST_ELAPSED_US).unwrap_err(),
             "finalize-protocol",
+            "worker_protocol_error",
         );
     }
 
@@ -2127,6 +2423,13 @@ pub(crate) mod tests {
             std::thread::sleep(PROCESS_GROUP_POLL);
         }
         assert!(wait_for_process_group_gone(process_group, REAP_DEADLINE).unwrap());
+    }
+
+    #[test]
+    fn a_process_group_of_unreaped_members_is_not_gone_until_the_reap() {
+        crate::gqt_supervisor::process_group_tests::assert_unreaped_process_group_is_not_gone(
+            wait_for_process_group_gone,
+        );
     }
 
     #[test]

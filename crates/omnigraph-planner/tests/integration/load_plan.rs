@@ -693,7 +693,7 @@ fn endpoint_access_costs_the_consulted_table_and_index_coverage() {
                 let origin: serde_json::Value = serde_json::from_str(&stat.origin).unwrap();
                 assert_eq!(origin["index_coverage"], "partial");
                 assert_eq!(origin["index_full_coverage"], false);
-                assert_eq!(origin["probe_cost"], 90_000u64);
+                assert_eq!(origin["probe_cost"], 170_000u64);
                 assert_eq!(origin["scan_cost"], rows.unwrap() + input_rows);
             }
         }

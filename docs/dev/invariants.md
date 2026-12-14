@@ -62,9 +62,11 @@ five more changes like this one?**
    (`branch:2`). Published table effects and the accepted schema contract
    are complete in one manifest publication. The collector never
    removes what a retained `__manifest` version on a live branch names, and
-   removes every table version that none names; its module doc
-   (`crates/omnigraph/src/db/omnigraph/collector.rs`) states both
-   properties. Foreign movement fails closed: a linear commit above a
+   removes every table version that none names, except staging whose
+   publication authority is still current; its module doc
+   (`crates/omnigraph/src/db/omnigraph/collector.rs`) states both. A staged
+   file no manifest names is the one effect reclaimed by age: a write proves
+   before it publishes that every object its commit added is younger. Foreign movement fails closed: a linear commit above a
    table's last linear version is reported by the collector (`cleanup`'s
    `foreign_versions`), never deleted and never adopted. Each crash
    window's outcome is in [recovery](recovery.md).

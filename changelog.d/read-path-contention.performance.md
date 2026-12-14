@@ -1,0 +1,1 @@
+- Concurrent reads now scale past four readers: the table-handle cache no longer queues each lookup behind an async lock, and a table's index facts are derived once per pinned version.

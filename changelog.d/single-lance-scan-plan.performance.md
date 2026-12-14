@@ -1,0 +1,1 @@
+- A point lookup no longer builds its Lance scan plan twice, once to plan and once to run; the run takes the plan planning built, which lowers a warm single-reader lookup by about a tenth.

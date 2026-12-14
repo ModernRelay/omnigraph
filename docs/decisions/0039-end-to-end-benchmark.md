@@ -2,7 +2,7 @@
 
 **Decides:** one harness measures time and storage calls through the product's own binaries, and every number cites an immutable run record whose point identity is the digest of its complete typed run spec.
 **Contract:** none; serves invariant 13
-**Code:** `crates/omnigraph-bench`, `benchmarks/benchmarks.yaml`, `crates/omnigraph-bench/src/record.rs`, `crates/omnigraph-bench/src/store.rs`, `crates/omnigraph-bench/src/gqt_supervisor.rs`, `crates/omnigraph-bench/src/gqt_owned_server.rs`
+**Code:** `crates/omnigraph-bench`, `benchmarks/benchmarks.yaml`, `crates/omnigraph-bench/src/record.rs`, `crates/omnigraph-bench/src/store.rs`, `crates/omnigraph-bench/src/gqt_supervisor.rs`, `crates/omnigraph-bench/src/gqt_owned_server.rs`, `crates/omnigraph-bench/src/export.rs`, `crates/omnigraph-bench/projection/schema.pg`
 **Cited as:** RFC 0039
 
 ## Context
@@ -32,10 +32,20 @@ different experiments never compare silently.
 - A record is written once, put-if-absent, as `records/<sha256>.json`. It is
   `complete`, or `censored` after a verified prefix and then never eligible
   for a claim; a failure at the first repetition publishes nothing.
-- A frozen fixture is keyed by its logical identity and its storage format,
-  never by the commit that built it. A repetition opens an empty clone over
-  it (`clone`), or starts its own server and loads the fixture through it
-  (`rebuild`).
+- A frozen fixture is keyed by its logical identity, the place it lives in
+  and its storage format, never by the commit that built it. A run can name
+  several bases locations (`--bases`). It looks a fixture up in each, in
+  order, and builds a missing one in the last.
+- A repetition opens an empty clone over the frozen fixture (`clone`). For a
+  server scenario the run starts the build's `omnigraph-server` on an empty
+  clone root over a frozen cluster root: the fixture loaded once through the
+  product's own server, then never written. No run plans the `rebuild`
+  reset, and its records keep their meaning.
+- `--server` is the one server flag. A URL names a provisioned server. No
+  value or a path names the server binary the run starts.
+- The record archive is the source of truth. `projection export` writes the
+  records and their catalogs as rows that `omnigraph load --mode merge`
+  loads into a graph under `projection/schema.pg`. That graph is rebuildable.
 - A case is declarative: GQT dataset and query files plus versioned YAML.
   The run, not the case, names the backend and the surface, and a case
   without explicit verification is refused.
@@ -54,6 +64,9 @@ different experiments never compare silently.
   full URI, so a copied fixture reads its branches from the wrong place.
 - **An engine linked into the harness:** it ties the measured commit to the
   harness's own build.
+- **A branch per repetition on a provisioned server:** it writes the
+  fixture's own root, so a repetition does not start from the bytes the one
+  before it started from.
 - **Gating CI on wall-clock:** variance on shared runners turns a gate into a
   lottery.
 

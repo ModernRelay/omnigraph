@@ -1,6 +1,6 @@
 # Embeddings
 
-OmniGraph can turn query text into a vector for
+Omnigraph can turn query text into a vector for
 `nearest($document.embedding, $text)`. Use the same provider and model that
 produced the stored document vectors; vectors from different models are not
 comparable.
@@ -67,8 +67,10 @@ graphs:
     embedding_provider: default
 ```
 
-Inline API keys are rejected. `${ENV_VAR}` references are resolved when the
-server starts, not when the cluster configuration is planned or applied.
+Inline API keys are rejected. The server resolves `${ENV_VAR}` at startup
+and when checking affected graphs during a served plan or apply. Review
+[deployment permissions](../operations/deployment-permissions.md) before
+granting access to provider settings.
 
 ## Schema annotation
 

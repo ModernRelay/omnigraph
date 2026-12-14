@@ -1737,6 +1737,39 @@ async fn fresh_device_selection_refuses_substitutions_without_changing_cached_cu
     }
 }
 
+/// The new profile is written from the types this CLI knows, so a file with a
+/// field it does not know refuses before the sign-in starts, not after the
+/// session exists.
+#[tokio::test]
+async fn profile_registration_refuses_a_file_it_cannot_rewrite_before_signing_in() {
+    let home = tempfile::tempdir().unwrap();
+    let input = crate::operator::InvocationConfig::at(Some(home.path().to_owned()), None);
+    let api = IntentApiFixture::new(vec![]);
+    let config = input.config_path().unwrap();
+    let document = "version: 1\nstudio: {theme: dark}\n";
+    std::fs::write(&config, document).unwrap();
+    let registration = crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        crate::commands::targets::onboard(
+            &input,
+            "work",
+            &api.origin,
+            Some("org_test"),
+            OrganizationChoice::Refuse,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .await
+    });
+    let refusal = coordination::TEST_LOCK_DIRECTORY
+        .scope(home.path().join("locks"), registration)
+        .await
+        .unwrap_err();
+    assert!(refusal.to_string().contains("studio"), "{refusal}");
+    assert!(api.requests().is_empty(), "a request was sent");
+    assert_eq!(std::fs::read_to_string(config).unwrap(), document);
+    api.assert_complete();
+}
+
 #[tokio::test]
 async fn queued_profile_registration_refuses_before_using_the_winners_session() {
     let home = tempfile::tempdir().unwrap();

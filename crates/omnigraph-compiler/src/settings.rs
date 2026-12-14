@@ -52,6 +52,10 @@ pub struct SettingSpec {
     pub scope: SettingScope,
     /// The environment variable the process doors read the default from.
     pub env: &'static str,
+    /// The resource names a refusal raises when this setting's limit is
+    /// exceeded (`ResourceLimitExceeded.resource`); empty for a setting that
+    /// bounds no resource. The one place that ties a refusal to its setting.
+    pub limits: &'static [&'static str],
     /// What the setting chooses, the sentence the user docs table and the
     /// OpenAPI schema print.
     pub doc: &'static str,
@@ -64,6 +68,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "v2",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_ENGINE",
+        limits: &[],
         doc: "the engine a read query runs on; `v2`, the plan runner, is the one value; this setting does not change change-feed or merge execution",
     },
     SettingSpec {
@@ -72,6 +77,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "auto",
         scope: SettingScope::Process,
         env: "OMNIGRAPH_RRF_PLAN",
+        limits: &[],
         doc: "the reciprocal rank fusion plan on a traversal-constrained `nearest`, for diagnosis",
     },
     SettingSpec {
@@ -80,6 +86,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "on",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_MERGE_LINEAGE",
+        limits: &[],
         doc: "how a merge finds the entities it classifies: the full-scan walk, the lineage path, or both compared",
     },
     SettingSpec {
@@ -88,6 +95,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "on",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_CHANGE_LINEAGE",
+        limits: &[],
         doc: "how a graph diff or commit page finds the entities it compares across a window with no adjacent transaction: the exact ordered merge of both versions, the entities paired by stable identity, or both compared",
     },
     SettingSpec {
@@ -96,6 +104,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "20",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_ANN_NPROBES",
+        limits: &[],
         doc: "the partition cap per index delta of a `nearest` scan; `0` is no cap",
     },
     SettingSpec {
@@ -107,6 +116,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "8",
         scope: SettingScope::Process,
         env: "OMNIGRAPH_LOAD_CONCURRENCY",
+        limits: &[],
         doc: "the width of the staged-write fan-out for `load` and `mutate`: tables staged at once, and in one `load csv` overwrite the Lance writers and the streams that parse the source (one per 8 MiB of it, at most this many)",
     },
     SettingSpec {
@@ -118,6 +128,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "1000000",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_TRAVERSAL_WORK_LIMIT",
+        limits: &[],
         doc: "the finite work budget shared by edge selections in one query; exhaustion terminates the query with an error",
     },
     SettingSpec {
@@ -126,6 +137,11 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "33554432",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_WRITE_MAX_BYTES",
+        limits: &[
+            "staged_write_input_bytes",
+            "strict_input_arrow_bytes",
+            "retained keyed batch bytes per operation",
+        ],
         doc: "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit",
     },
     SettingSpec {
@@ -134,7 +150,8 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "33554432",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
-        doc: "the largest object a `load csv` statement reads, checked before any payload byte is fetched; a served load is additionally bounded by the server's workload admission",
+        limits: &["load_source_bytes", "csv_source_bytes"],
+        doc: "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission",
     },
     SettingSpec {
         name: "query_memory_bytes",
@@ -142,6 +159,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "157286400",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_QUERY_MEMORY_BYTES",
+        limits: &["query_memory_bytes"],
         doc: "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold",
     },
     SettingSpec {
@@ -153,6 +171,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "262144",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_HISTORY_RELEASE_BYTES",
+        limits: &[],
         doc: "the byte budget of a branch's buffer of unreleased commits; a mutate, load or branch merge of this session whose buffer and head reach it closes a history block and the publish after it writes the block under `__history`; query results never change, only where settled commits are stored and how many requests a publish makes",
     },
     SettingSpec {
@@ -161,6 +180,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "",
         scope: SettingScope::Process,
         env: "OMNIGRAPH_EXPLAIN_DUMP_DIR",
+        limits: &[],
         doc: "the directory each finished explain document is written into, one `<operation>_<logical_hash>.explain.json` per planned operation; empty disables the write",
     },
 ];

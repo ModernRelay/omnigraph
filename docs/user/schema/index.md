@@ -1,6 +1,6 @@
 # Schema Language (`.pg`)
 
-A schema declares the node and edge types a graph accepts. OmniGraph validates
+A schema declares the node and edge types a graph accepts. Omnigraph validates
 the same schema and constraints for mutation queries, loads, and branch merges.
 Actor attribution on a commit does not create a graph node. Applications may
 declare their own `Actor`, `OmniActor`, or other provenance types; these are
@@ -59,7 +59,7 @@ letter (`worksAt` for `WorksAt`); lookup is otherwise case-insensitive.
 Property names starting with `_` are reserved for system columns and are
 rejected when a schema is admitted. The reserved namespace covers Lance's
 virtual system columns (`_rowid`, `_rowaddr`, `_rowoffset`,
-`_row_created_at_version`, `_row_last_updated_at_version`) and OmniGraph's
+`_row_created_at_version`, `_row_last_updated_at_version`) and Omnigraph's
 own implicit stored columns, spelled `__id` on nodes and edges and
 `__src`/`__dst` on edges for newly created graphs.
 Supported existing graphs without the `system-columns` feature keep the earlier spellings `id`, `src`,
@@ -205,7 +205,7 @@ is always a user property of that name.
   created by this binary.
 
 For hand-authored load data, omit a keyed node's or keyed edge's top-level `id`
-and let OmniGraph derive it; a supplied id on a keyed edge must equal the
+and let Omnigraph derive it; a supplied id on a keyed edge must equal the
 derived id exactly. Export includes ids so a graph can be rebuilt without losing edge
 references.
 
@@ -231,6 +231,12 @@ Always preview a direct schema change before applying it:
 omnigraph schema plan --schema next.pg --target ./graph.omni
 omnigraph schema apply --schema next.pg --target ./graph.omni
 ```
+
+Apply needs `main` to be the graph's only branch, and refuses while any other
+branch exists. A merge keeps its source branch, so merge with
+`omnigraph branch merge <name> --into main --delete-branch --target ./graph.omni`,
+or delete a merged branch with
+`omnigraph branch delete <name> --target ./graph.omni`, before applying.
 
 Supported changes include adding types, adding nullable properties, renaming
 nodes, edges, or properties with `@rename_from`, adding index declarations,
@@ -272,7 +278,7 @@ Applying changed schema text, including comments or formatting, records the new
 source in one graph commit even when no table changes are needed. Applying the
 same accepted source again leaves the graph unchanged.
 
-Changes such as adding a required property to existing entities (add it nullable,
+Changes such as adding a required property to an existing type (add it nullable,
 then promote it), changing a property
 type (except enum widening and making a property required), changing edge endpoints, raising an edge's `@card` minimum or lowering its maximum, adding an
 edge type with a non-zero `@card` minimum from an existing node type, changing a
@@ -305,7 +311,7 @@ cannot be undone. See [optimize](../operations/maintenance.md#optimize) and
 [cleanup](../operations/maintenance.md#cleanup).
 
 Cluster-managed graphs change schema through `omnigraph cluster apply`. Direct
-schema apply and the server schema-apply endpoint refuse cluster-managed graphs.
+`omnigraph schema apply` refuses them.
 
 ## Diagnostic codes
 
@@ -314,10 +320,7 @@ code rather than the message text.
 
 | Code | Meaning |
 |---|---|
-| `OG-DS-102` | Drop a node type that contains entities. |
-| `OG-DS-103` | Drop an edge type that contains entities. |
-| `OG-DS-104` | Drop a populated property. |
-| `OG-MF-103` | Add a required property to a populated type. |
+| `OG-MF-103` | Add a required property to an existing type, whether or not it holds rows. |
 | `OG-MF-104` | Make a property required while a stored row holds a null (reported by `schema apply`). |
 | `OG-MF-106` | Change a property's type, including enum narrowing or renaming. |
 | `OG-MF-107` | Add an edge type with a non-zero `@card` minimum from an existing node type. |

@@ -18,6 +18,7 @@ pub mod archive;
 pub mod branch_merge;
 pub mod case;
 pub mod catalog;
+pub mod check;
 pub mod counting;
 pub mod dataset_cache;
 pub mod dataset_identity;
@@ -26,6 +27,8 @@ pub mod dataset_worker;
 pub mod discovery;
 pub mod driver;
 pub mod environment;
+mod executable;
+pub mod export;
 pub mod fixture_reference;
 #[doc(hidden)]
 #[cfg(test)]
@@ -48,6 +51,7 @@ pub mod gqt_worker;
 pub mod legacy;
 pub mod machine;
 pub mod model;
+pub mod not_finished;
 mod preparation;
 pub mod projection;
 pub mod real_graph;
@@ -76,6 +80,7 @@ pub use fixture_reference::{
     normalize_fixture_reference, parse_fixture_reference,
 };
 pub use model::{Diagnostic, DiagnosticSeverity, ValidationOutcome};
+pub use not_finished::{NotFinishedBudget, NotFinishedRun};
 pub use runner::{BuildEvidence, RUNNER_OUTPUT_VERSION, RunnerError};
 pub use suite::{
     ResolvedRun, ResolvedSuite, SuiteRunV1, SuiteV1, load_suite, parse_suite, validate_suite,

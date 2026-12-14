@@ -2,7 +2,7 @@
 
 **Decides:** a graph shallow clone is an object store below Lance that answers from a clone root and falls through to an unchanged base, with deletes of base objects recorded as durable whiteouts in a reserved `__clone` directory.
 **Contract:** keeps E1, E2, E4
-**Code:** `crates/omnigraph-storage/src/read_through.rs`, `crates/omnigraph-storage/src/read_through_contract.rs`, `crates/omnigraph-core/src/lance_access/read_through.rs`, `crates/omnigraph-cli/src/admission.rs`, `crates/omnigraph/tests/integration/shallow_clone.rs`, `crates/omnigraph-gqt/tests/fixtures/runner/clone`, `crates/omnigraph-bench/src/gqt_tests.rs`
+**Code:** `crates/omnigraph-storage/src/read_through.rs`, `crates/omnigraph-storage/src/read_through_contract.rs`, `crates/omnigraph-core/src/lance_access/read_through.rs`, `crates/omnigraph-cli/src/admission.rs`, `crates/omnigraph-cluster/src/store.rs`, `crates/omnigraph-server/src/main.rs`, `crates/omnigraph/tests/integration/shallow_clone.rs`, `crates/omnigraph-gqt/tests/fixtures/runner/clone`, `crates/omnigraph-bench/src/gqt_tests.rs`
 
 ## Context
 
@@ -16,6 +16,7 @@ A caller wants a private, writable copy of a whole graph (every branch, commit a
 - A delete of a base key puts `__clone/deleted/<key>` first, then hides the key in memory, then deletes the clone root's own object. An acknowledged delete survives a reopen.
 - A rename whose source the base holds is refused: its copy would take no turn against a concurrent write.
 - `__clone` is hidden from reads and listings, and writes under it are refused. The first build writes `__clone/created`. A base holding `__clone` is refused, so a clone of a clone is refused. A non-empty clone root without `__clone/created` is refused. The CLI refuses to open a clone root without `--base`.
+- `omnigraph-server --cluster <clone root> --base <base>` serves a base cluster root through a clone root: one mount for the cluster's own objects and one for each graph. Every write lands under the clone root, the server's lock and ledger included. The server refuses a deployment plan or apply, a config directory as `--cluster`, `--base` beside `--bootstrap-handoff`, `--data-token-trust` or `--oidc-identity-trust`, and a clone root started without `--base`. It creates, lists and drops no clone.
 - Base and clone root are one kind, local or `s3://`, and neither contains the other. A local base holding a symbolic link is refused.
 - The mount travels with the handle's `StorageAdapter` (`read_through_mount()`) into a per-handle Lance object-store registry. A wrapper adapter must forward it. `delete_prefix` deletes key by key through the store, so it whiteouts base objects.
 - The base is never written. Dropping a clone is deleting its clone root.

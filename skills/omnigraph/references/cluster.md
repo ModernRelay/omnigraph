@@ -15,7 +15,7 @@ company-brain/                 # declared source, safe to version in Git
 └── graph.policy.yaml
 
 company-data/                  # selected direct root, never version in Git
-├── graphs/<id>.omni            # created by apply
+├── graphs/<id>.<incarnation>.omni            # created by apply
 └── __cluster/                 # deployment authority
 ```
 
@@ -41,7 +41,9 @@ accept local paths and `file://` URIs and, with the server stopped, an inline
 `s3://` cluster root for `cluster plan`, `apply`, `status`, `force-unlock` and
 `upgrade-ledger` and for direct maintenance with `--graph` (region from
 `AWS_REGION` or `AWS_DEFAULT_REGION`; see
-[S3 cluster roots](../../../docs/user/operations/s3-cluster-roots.md)).
+[S3 cluster roots](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/s3-cluster-roots.md)); an
+inline `s3://` graph, without `--graph`, serves the direct reads and `init`,
+`schema apply` and `load` for a graph nobody serves.
 Every direct writer on the root (`cluster apply`, maintenance) takes the
 cluster's admission lock. Maintenance keeps it after it finishes; `cluster
 apply` releases it after convergence and settlement on local storage and S3.
@@ -52,9 +54,11 @@ leaves the lock unchanged. `cluster plan` and
 current holder's `lock_id`. Before the next writer or the server starts,
 establish that the holder has stopped and its I/O has settled, then release
 that exact ID with `cluster force-unlock`. Never release a lock you only
-observed. Every other command and any `az://` address refuses an inline
-cloud target: select a registered server or managed target, whose host holds
-the cloud storage settings and credentials.
+observed. Every other command (`mutate`, `branch create|delete|merge`, `commit
+publish|drop`, `blob put|clear`, `changes`, `cluster observe`, `policy`) and
+any `az://` address refuses an inline cloud target: select a registered server
+or managed target, whose host holds the cloud storage settings and
+credentials.
 
 ## Direct bootstrap
 
@@ -84,7 +88,7 @@ not fencing for older binaries or raw storage tools. Azure writers also require
 ## Live server deployment
 
 Configure `production` as a server target with `auth: {provider: token, source: {store: {}}}`;
-see [operator configuration](../../../docs/user/cli/targets.md).
+see [operator configuration](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md).
 
 ```bash
 printf '%s' "$TOKEN" | omnigraph credentials set --target production --stdin
@@ -99,9 +103,12 @@ inline URLs and Unix socket targets are unsupported.
 The server derives the actor from authentication;
 `--as` on a server `plan` or `apply` only asserts it, and another actor is
 refused with `actor_mismatch` and exit 4 before anything is submitted. The
-applied policy must grant `config_manage`, plus graph
+applied policy must grant `config_manage` or `deploy` with the appropriate
+extra grants for graph policies and infrastructure, plus graph
 permissions required by schema changes or deletion. Proposed permissions cannot
-authorize their own installation.
+authorize their own installation. Edits to `metadata.name` or local source
+paths alone need only `deploy` if contents, resource names and bindings stay
+the same.
 
 Live apply keeps the process and writer owner, drains affected requests, applies
 schemas and installs matching queries/policies/runtime bindings. Other graphs
@@ -114,7 +121,9 @@ source objects are not deleted; provider version retention may keep older bytes.
 Apply reports its original deployment ID before submission. It normally waits
 for convergence and activation; `--no-wait` returns after acceptance. A timeout
 (default 300 seconds, maximum 3600) stops local waiting, not execution. Observe
-the same ID instead of creating a new attempt. `active` describes this runtime;
+the same ID instead of creating a new attempt. A poll during preparation
+can return `not_recorded` with `in_progress: true`. Keep polling that ID.
+`active` describes this runtime;
 a durable completion receipt alone does not prove activation. Wait for
 `in_progress: false` before another deployment. An initiating actor can observe
 its retained receipt after losing management permission; aggregate status and
@@ -142,22 +151,43 @@ before recovery takes the lock.
 
 Reconciliation never replays uncertain schema execution or graph creation.
 Unknown results stay outstanding. Accepted deletion can continue removing only
-its originally recorded root. A settled partial result permits a corrective
+its originally recorded root. Declaring the graph ID again allocates a fresh root.
+Select the current graph with the cluster target and `--graph <id>`. A settled partial result permits a corrective
 successor from achieved state; it does not roll back completed graphs. Output
 failure also leaves outcome uncertain, so retain the ID, root and lock.
+On `deployment_root_mismatch`, run `cluster status --deployment-id ID` at the
+original root named in the error. Reconcile the same ID there if it is still
+outstanding. If the original root is missing, stop writers, settle prior I/O,
+and restore the backup at the original path before checking the ID.
 
-For recognized prior ledger formats or obsolete completed-result fields, stop
-all owners and run `cluster upgrade-ledger --target ROOT --writers-stopped`.
-This changes ledger representation only. Finish outstanding work with its
-originating build before upgrading. Missing graph roots and schema drift require authoritative repair or
-backup restoration; apply does not adopt or recreate them.
+Create a fresh cluster root for ledger v5. Use the originating build to
+operate older roots. The current release stamps
+`state.json` for every writer admission and `operations.json` before serving.
+Managed claims require graph storage format 19 or later. The serving admission
+claims each graph's `main` before accepting writes.
+To publish directly on a stopped cluster's claimed `main`, pass `--claim`
+to the direct command and supply an actor permitted `branch_claim` when
+policy is installed. A direct command reuses its admission on subsequent
+opens of that root. Use `--claim` with `commit publish` when taking ownership
+to publish a proposal. Creating a proposal with `as commit` refuses the flag.
+On a cluster graph the flag claims `main` only. For a `load --from` that
+creates a branch, the actor needs `change` on the destination and
+`branch_create` from the source to the destination before the claim.
+A merge that retires a named source with `--delete-branch` also publishes on
+`main`. A command that writes only to a named branch refuses `--claim`,
+including a merge from `main`, which cannot be retired.
+After stamp contention inspect the current lock and status before retrying.
+A server that observes a replaced lock or stamp closes admission on every graph.
+Look up prior work by its original ID with the current owner. Finish outstanding
+work with its originating build before upgrading. Missing graph roots and schema
+drift require authoritative repair or backup restoration.
 
 ## Managed clusters
 
 A profile pins API, organization and one auth provider for one identity. A managed
 target references it and pins cluster ID/incarnation plus an optional endpoint.
 Graph work needs that endpoint and an explicit/default graph. See
-[registration](../../../docs/user/cli/targets.md#login-and-registration).
+[registration](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md#login-and-registration).
 
 ```bash
 omnigraph login --profile work
@@ -189,7 +219,8 @@ submit operations; resume with the original verified principal and original key.
 Managed graph commands acquire missing identity credentials without replaying
 submitted mutations. Credential issuance grants connectivity, not graph
 permissions; applied Cedar policy remains authoritative. `cluster token --target
-production --ttl 1h` administers the cached credential explicitly.
+production` administers the cached credential explicitly; `--ttl` requests a
+lifetime the service may shorten, and `expires_at` reports the one it issued.
 
 ## Serving and references
 
@@ -200,6 +231,6 @@ unless `--require-all-graphs` is set; global failures refuse startup. `/readyz`
 reports graph counts and `/graphs` requires `graph_list`. The bounded shutdown
 uses `--shutdown-grace-seconds` (default 25) and exits 2 if drain expires.
 
-See the repository's `docs/user/clusters/index.md` for deployment and recovery,
-`docs/user/clusters/config.md` for configuration and limits, and
-`docs/user/cli/managed-lifecycle.md` for service operations and custody.
+See [clusters](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/clusters/index.md) for deployment and recovery,
+[cluster configuration](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/clusters/config.md) for configuration and limits, and
+[managed lifecycle](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/managed-lifecycle.md) for service operations and custody.

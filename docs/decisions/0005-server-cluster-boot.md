@@ -12,7 +12,7 @@ A cluster's operator edits `cluster.yaml` and applies it. If a server read that 
 ## Decision
 
 - `--cluster` takes a configuration directory or a storage-root URI. It is the only boot mode; there is no single-graph or file-configured boot.
-- The served graph set, stored queries and policies are the ledger's applied revision plus the content-addressed objects it names. Desired configuration is never read for resource content; a divergence is served as applied and shows in `cluster plan`.
+- The served graph set, stored queries and policies are the ledger's applied revision plus the content-addressed objects it names. Boot opens each graph at the root the ledger records for it, never at a path derived from the graph id. Desired configuration is never read for resource content; a divergence is served as applied and shows in `cluster plan`.
 - The ledger is serving-sufficient: a policy's bindings (`cluster` or `graph.<id>`) are recorded in the applied revision at apply time, so boot never consults the source bundle.
 - A catalog object that is missing or fails its digest refuses boot. So does a missing, malformed or unsupported ledger.
 - A graph-local failure (root that does not open, stored query that does not type-check, unresolved provider binding, unsafe Blob policy, legacy recovery evidence) blocks that graph; the others serve. `--require-all-graphs` turns every graph-local failure into a boot failure.
@@ -20,7 +20,7 @@ A cluster's operator edits `cluster.yaml` and applies it. If a server read that 
 - An applied zero-graph revision is a valid boot: the server opens nothing, creates nothing, and reports that revision. An empty desired definition that was never applied is not.
 - Listen address and credentials are process facts given by flags and environment, not cluster facts.
 
-The ledger itself, its admission and online activation are in [Server runtime and online deployment](2026-09-29-server-runtime-and-online-deployment.md); the storage root in [Object-storage cluster roots](0006-object-storage-cluster-roots.md); readiness in [Control-plane seams](0049-control-plane-seams.md).
+The ledger itself, its admission and online activation are in [Server runtime and online deployment](2026-09-29-server-runtime-and-online-deployment.md); the storage root in [Object-storage cluster roots](0006-object-storage-cluster-roots.md); readiness in [Control-plane seams](0049-control-plane-seams.md). Recorded graph roots and the claims a boot makes are in [Server takeover and recovery](2026-11-29-server-state-transitions-and-recovery.md).
 
 ## Rejected
 

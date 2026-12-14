@@ -7,7 +7,7 @@ use lance_namespace::Error as LanceNamespaceError;
 
 use crate::error::{OmniError, Result};
 use crate::instrumentation::VersionResolution;
-use crate::storage::{StorageKind, join_uri, storage_kind_for_uri};
+use crate::storage::{join_uri, storage_kind_for_uri};
 
 use super::TableIdentity;
 
@@ -52,8 +52,8 @@ pub(crate) fn branch_tree_error(error: lance::Error, branch: &str) -> OmniError 
     }
 }
 
-/// Whether `main`'s stamp keeps the branch set in its rows, so a tree is
-/// opened through them and never through a ref.
+/// Whether `main`'s rows decide graph branch existence. Lance uses the
+/// registered native ref to open its physical tree.
 pub fn has_branch_rows(main: &Dataset) -> bool {
     crate::migrations::guard_stamp(main).is_ok_and(crate::migrations::supports_branch_rows)
 }
@@ -289,13 +289,42 @@ pub(crate) async fn open_main_manifest_of_graph(
 }
 
 /// A native branch of the opened `main`, at its latest or at a known version.
-async fn checkout_manifest_branch(
+pub async fn checkout_manifest_branch(
     main: &Dataset,
     native: &str,
     resolution: VersionResolution,
 ) -> lance::Result<Dataset> {
     match resolution {
-        VersionResolution::Latest => main.checkout_branch(native).await,
+        VersionResolution::Latest => {
+            let result = main.checkout_branch(native).await;
+            if matches!(&result, Err(lance::Error::RefNotFound { .. })) && has_branch_rows(main) {
+                // Registration precedes both the native ref and the clone. A
+                // missing ref on a tree with existing versions is damage.
+                use futures::TryStreamExt;
+                let versions = main
+                    .branch_location()
+                    .find_branch(Some(native))?
+                    .path
+                    .join("_versions");
+                let store = main.object_store(None).await?;
+                if store
+                    .read_dir_all(&versions, None)
+                    .try_next()
+                    .await?
+                    .is_none()
+                {
+                    return Err(lance::Error::not_found(versions.to_string()));
+                }
+                return Err(lance::Error::RefConflict {
+                    message: format!(
+                        "branch '{native}' has stored versions but its native ref could not be verified. \
+                         Restore the graph from a matching backup, or export a graph created without refs \
+                         with the binary that wrote it"
+                    ),
+                });
+            }
+            result
+        }
         VersionResolution::At(version) => main.checkout_version((native, version)).await,
     }
 }
@@ -376,10 +405,10 @@ pub(crate) async fn open_manifest_branch_with_identifier(
             .ok_or_else(|| OmniError::BranchNotFound {
                 branch: branch.to_string(),
             })?;
-        let branch_dataset = dataset
-            .checkout_branch(&row.native)
-            .await
-            .map_err(|error| branch_tree_error(error, branch))?;
+        let branch_dataset =
+            checkout_manifest_branch(&dataset, &row.native, VersionResolution::Latest)
+                .await
+                .map_err(|error| branch_tree_error(error, branch))?;
         return Ok(OpenedBranch {
             dataset: branch_dataset,
             branch_identifier: row.identifier,
@@ -451,12 +480,12 @@ pub(crate) fn table_uri_for_path(
             dataset_location = join_uri(&dataset_location, segment);
         }
     }
-    match storage_kind_for_uri(root_uri)? {
-        StorageKind::Local => Ok(url::Url::from_file_path(&dataset_location)
-            .map(|uri| uri.to_string())
-            .unwrap_or(dataset_location)),
-        StorageKind::S3 | StorageKind::Azure => Ok(dataset_location),
+    if storage_kind_for_uri(root_uri)?.is_object_store()
+        || !omnigraph_storage::names_local_path(&dataset_location)
+    {
+        return Ok(dataset_location);
     }
+    Ok(omnigraph_storage::LocalRoot::parse_as_written(&dataset_location)?.to_file_uri())
 }
 
 #[cfg(any(test, feature = "test-util"))]

@@ -1,6 +1,7 @@
 //! Graph operations execute through one captured direct or served target.
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
@@ -14,13 +15,13 @@ use omnigraph_api_types::{
     BranchMergeOutcome, BranchMergeOutput, BranchMergeRequest, BranchOutcomeOutput,
     ChangeBaselineOutput, ChangeBaselineRecord, ChangeBaselineRequest, ChangeFeedOutput, ChangeOp,
     ChangeOutput, ChangeRequest, CommitChangesOutput, CommitListOutput, CommitOutput, DiffOutput,
-    EntityKind, ExportRequest, GraphBatchLoadOutput, GraphDiscoveryOutput, GraphListOutput,
-    InvokeStoredQueryRequest, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
+    EntityKind, ExportRequest, GraphDiscoveryOutput, GraphListOutput, InvokeStoredQueryRequest,
+    LoadReportOutput, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
     SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
-    change_scope, commit_changes_output, commit_output, diff_output,
-    graph_batch_load_receipt_output, load_executed_output, merge_base_output, read_output,
-    schema_apply_output, show_read_output, snapshot_payload,
+    change_scope, commit_changes_output, commit_output, diff_output, load_executed_output,
+    load_index_check_output, merge_base_output, read_output, schema_apply_output, show_read_output,
+    snapshot_payload,
 };
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::query::ast::{BranchCreateFrom, BranchRead, BranchWrite, CommitWrite};
@@ -39,20 +40,47 @@ use crate::cli::CliLoadMode;
 use crate::command_outcome::{EngineWrite as _, EngineWriteError};
 #[cfg(test)]
 use crate::graph_http::ApiContractError;
-use crate::graph_http::GraphHttpClient;
+use crate::graph_http::{GraphHttpClient, RequestDeadline};
 use crate::helpers::{
     ContradictoryReply, PreconditionFailedCli, apply_bearer_token, branch_statement_change_request,
     branch_statement_query_request, missing_credential, precondition_failed_cli,
-    query_params_from_json, remote_json_bounded, remote_no_content, remote_response_json_bounded,
-    remote_url, resolve_actor_with_config, select_named_query,
+    query_params_from_json, remote_json_bounded, remote_json_bounded_within, remote_no_content,
+    remote_response_json_bounded, remote_url, resolve_actor_with_config, select_named_query,
 };
 use crate::operator::InvocationConfig;
 use crate::targets::{ResolvedTarget, TargetBinding};
 
-const MANAGED_LOAD_REQUEST_LIMIT: usize = 32 * 1024 * 1024;
-// Managed load transport has its own longer bounded receipt wait.
-// Managed queries and mutations share a thirty-second total request deadline.
-const MANAGED_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// What a load does beyond its mode: a dry run, and bounded skipping of
+/// record-level faults.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LoadRequestOptions {
+    pub(crate) check: bool,
+    /// `Some(max)`: skip record-level faults, refusing the load past `max`.
+    pub(crate) skip_max: Option<usize>,
+}
+
+const REMOTE_LOAD_REQUEST_LIMIT: usize = 32 * 1024 * 1024;
+
+/// A merge compares both sides since their base, so its time grows with what
+/// they changed. Every merge request, published or previewed, through the
+/// dedicated route or a GQ statement, gets the data deadline (#1457).
+const MERGE_DEADLINE: RequestDeadline = RequestDeadline::Data;
+
+/// The deadline of a GQ branch write sent to `/mutate`.
+fn branch_write_deadline(write: &BranchWrite) -> RequestDeadline {
+    match write {
+        BranchWrite::Merge { .. } => MERGE_DEADLINE,
+        BranchWrite::Create { .. } | BranchWrite::Delete { .. } => RequestDeadline::Standard,
+    }
+}
+
+/// The deadline of a GQ branch read sent to `/query`.
+fn branch_read_deadline(read: &BranchRead) -> RequestDeadline {
+    match read {
+        BranchRead::MergeDryRun { .. } => MERGE_DEADLINE,
+        BranchRead::Diff { .. } | BranchRead::MergeBase { .. } => RequestDeadline::Standard,
+    }
+}
 
 /// A success response must describe the merge that was submitted. A receipt
 /// cannot be recovered by reading a mutable HEAD after receiving bad evidence.
@@ -144,34 +172,94 @@ fn validate_merge_output(
     }
 }
 
-/// The engine owns parsed-table limits. This bound covers only the exact
-/// UTF-8 NDJSON body sent to the existing server route, before any request.
-fn read_managed_load_data(path: &str) -> Result<String> {
+/// Read the NDJSON file a remote load sends, under the one source rule: the
+/// file's length is checked against the server's fixed ingest ceiling before a
+/// byte is read, and the read stops one byte past it. The engine owns the
+/// parsed-table limits; this bound covers only the exact UTF-8 body sent to
+/// the existing server route, before any request.
+fn read_remote_load_data(path: &str) -> Result<String> {
     use std::io::Read;
 
+    let limit = REMOTE_LOAD_REQUEST_LIMIT as u64;
     let file = std::fs::File::open(path)?;
+    omnigraph::loader::check_load_source_len(file.metadata()?.len(), limit)?;
     let mut bytes = Vec::new();
-    file.take(MANAGED_LOAD_REQUEST_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MANAGED_LOAD_REQUEST_LIMIT {
-        bail!("managed load request exceeds 32 MiB; split the input into bounded batches");
-    }
-    String::from_utf8(bytes).map_err(|_| eyre!("managed load input must be valid UTF-8"))
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    omnigraph::loader::check_load_source_len(bytes.len() as u64, limit)?;
+    String::from_utf8(bytes).map_err(|_| eyre!("load input must be valid UTF-8"))
 }
 
-fn load_request(
-    request: reqwest::RequestBuilder,
-    data: String,
-    managed: bool,
-) -> reqwest::RequestBuilder {
-    let request = if managed {
-        request.timeout(MANAGED_LOAD_TIMEOUT)
-    } else {
-        request
-    };
+fn load_request(request: reqwest::RequestBuilder, data: String) -> reqwest::RequestBuilder {
     request
         .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
         .body(data)
+}
+
+/// Only a verified native body timeout proves that this attempt could not
+/// have created a branch or committed data. Keep the captured request and
+/// bound all attempts, discovery and receipt reads by the managed load budget.
+async fn send_load(
+    http: &GraphHttpClient,
+    request: reqwest::RequestBuilder,
+    token: Option<&str>,
+    response_limit: Option<usize>,
+) -> Result<LoadReportOutput> {
+    use omnigraph_api_types::{
+        DispositionAction, DispositionEffects, DispositionOutput, ErrorCode,
+    };
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    if response_limit.is_none() {
+        return remote_response_json_bounded(http.send(request).await?, token, response_limit)
+            .await;
+    }
+    let deadline = Instant::now() + RequestDeadline::Data.managed();
+    let mut backoffs = [Duration::from_millis(250), Duration::from_millis(500)].into_iter();
+    loop {
+        let attempt = request
+            .try_clone()
+            .ok_or_else(|| eyre!("load request body could not be retained"))?;
+        let response = timeout_at(deadline, http.send(attempt)).await??;
+        let retry_after: Vec<_> = response
+            .headers()
+            .get_all(reqwest::header::RETRY_AFTER)
+            .iter()
+            .cloned()
+            .collect();
+        let result = timeout_at(
+            deadline,
+            remote_response_json_bounded(response, token, response_limit),
+        )
+        .await?;
+        let Err(error) = &result else { return result };
+        let Some(refusal) = error.downcast_ref::<crate::helpers::RemoteErrorCli>() else {
+            return result;
+        };
+        if refusal.status != StatusCode::REQUEST_TIMEOUT
+            || refusal.output.code != Some(ErrorCode::RequestTimeout)
+            || refusal.output.disposition
+                != Some(DispositionOutput {
+                    effects: DispositionEffects::None,
+                    action: DispositionAction::Retry,
+                })
+            || refusal.output.error.trim().is_empty()
+            || !crate::command_outcome::is_plain_refusal(&refusal.output)
+        {
+            return result;
+        }
+        let Some(delay) = backoffs
+            .next()
+            .and_then(|backoff| crate::command_outcome::retry_delay(&retry_after, backoff))
+        else {
+            return result;
+        };
+        let now = Instant::now();
+        if delay >= deadline.saturating_duration_since(now) {
+            return result;
+        }
+        crate::command_outcome::settle_refused_retry();
+        sleep_until(now + delay).await;
+    }
 }
 
 fn blob_transport_error(error: color_eyre::Report) -> color_eyre::Report {
@@ -463,7 +551,7 @@ impl GraphClient {
 
     /// Read dispatch uses no writable opener or retained writer admission.
     /// Settings are still checked before storage access, as for write dispatch.
-    async fn open_read_session(
+    pub(crate) async fn open_read_session(
         uri: &str,
         binding: &CapturedStorageBinding,
         base: Option<&str>,
@@ -703,6 +791,44 @@ impl GraphClient {
                     .map_err(|error| eyre!(error))
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("snapshot")),
+        }
+    }
+
+    /// `index status`: the state of every declared index of `branch`, read
+    /// from one pinned snapshot. Both arms return the route's body: the remote
+    /// arm as the server sent it, the embedded arm built by the constructor the
+    /// route uses.
+    pub(crate) async fn index_status(
+        &self,
+        branch: &str,
+    ) -> Result<omnigraph_api_types::IndexStatusReportOutput> {
+        match self {
+            GraphClient::Remote {
+                http,
+                base_url,
+                token,
+                response_limit,
+                ..
+            } => {
+                remote_json_bounded(
+                    http,
+                    Method::GET,
+                    remote_url(base_url, &["index-status"], &[("branch", branch)])?,
+                    None,
+                    token.as_deref(),
+                    None,
+                    *response_limit,
+                )
+                .await
+            }
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
+                let report = db.index_status(branch, None).await?;
+                Ok(omnigraph_api_types::index_status_report_output(&report))
+            }
+            GraphClient::Catalogue => Err(catalogue_scope_refusal("index status")),
         }
     }
 
@@ -1292,6 +1418,7 @@ impl GraphClient {
     /// arm as the server sent it, the embedded arm built from the engine
     /// receipt by the constructor the route uses, attributed to this
     /// process's actor.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn load(
         &self,
@@ -1301,7 +1428,32 @@ impl GraphClient {
         mode: CliLoadMode,
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
-    ) -> Result<GraphBatchLoadOutput> {
+    ) -> Result<LoadReportOutput> {
+        self.load_with_options(
+            branch,
+            from,
+            data,
+            mode,
+            settings,
+            LoadRequestOptions::default(),
+            stderr,
+        )
+        .await
+    }
+
+    /// [`Self::load`] under `options`: a dry run (`check`) and/or `skip` of
+    /// record-level faults, reported in the same envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn load_with_options(
+        &self,
+        branch: &str,
+        from: Option<&str>,
+        data: &str,
+        mode: CliLoadMode,
+        settings: &[(SettingId, SettingValue)],
+        options: LoadRequestOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<LoadReportOutput> {
         match self {
             GraphClient::Remote {
                 http,
@@ -1313,30 +1465,31 @@ impl GraphClient {
                 if !settings.is_empty() {
                     bail!("{}", SETTINGS_AT_SERVED_LOAD);
                 }
-                let data = if response_limit.is_some() {
-                    read_managed_load_data(data)?
-                } else {
-                    std::fs::read_to_string(data)?
-                };
+                let data = read_remote_load_data(data)?;
                 let mut query = vec![("branch", branch), ("mode", mode.as_str())];
                 if let Some(from) = from {
                     query.push(("from", from));
                 }
+                let max_rejected = options.skip_max.map(|max| max.to_string());
+                if options.check {
+                    query.push(("check", "true"));
+                }
+                if let Some(max) = &max_rejected {
+                    query.push(("on_error", "skip"));
+                    query.push(("max_rejected", max));
+                }
                 let request = load_request(
                     apply_bearer_token(
-                        http.request(
+                        http.request_within(
                             Method::POST,
                             remote_url(base_url, &["load", "ndjson"], &query)?,
+                            RequestDeadline::Data,
                         )?,
                         token.as_deref(),
                     ),
                     data,
-                    response_limit.is_some(),
                 );
-                // One attempt only. A lost response may follow a committed
-                // load or a created branch; neither can be replayed blindly.
-                let response = http.send(request).await?;
-                remote_response_json_bounded(response, token.as_deref(), *response_limit).await
+                send_load(http, request, token.as_deref(), *response_limit).await
             }
             GraphClient::Embedded {
                 uri: _,
@@ -1345,23 +1498,51 @@ impl GraphClient {
                 base,
             } => {
                 refuse_noncanonical_branches([Some(branch), from])?;
-                let data = std::fs::read_to_string(data)?;
+                // The effective `load_source_max_bytes` (environment, then
+                // `--set`) refuses an oversized file from its metadata, and
+                // the file is read, before storage is opened or claimed.
+                let mut effective = omnigraph::settings::from_env()?.0;
+                for (id, value) in settings {
+                    effective.set(*id, value)?;
+                }
+                let data = match omnigraph::loader::read_load_source_file(
+                    data,
+                    effective.load_source_max_bytes(),
+                ) {
+                    Ok(data) => data,
+                    Err(omnigraph::error::OmniError::Io(error)) => return Err(error.into()),
+                    Err(error) => return Err(error).engine_write(),
+                };
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
+                // A check writes nothing, so it claims nothing.
+                if !options.check {
+                    crate::admission::claim_for_load(&session, branch, from, actor.as_deref())
+                        .await?;
+                }
                 // A missing branch is forked first, which publishes on its
                 // own; the engine marks a later refusal as following it.
-                let receipt = session
-                    .load_graph_batch_as_with_receipt(
+                let engine_options = omnigraph::loader::LoadOptions {
+                    check: options.check,
+                    on_error: match options.skip_max {
+                        Some(max_rejected) => omnigraph::loader::OnError::Skip { max_rejected },
+                        None => omnigraph::loader::OnError::Fail,
+                    },
+                };
+                let outcome = session
+                    .load_graph_batch_with_options_as(
                         branch,
                         from,
                         &data,
                         mode.into(),
                         actor.as_deref(),
+                        engine_options,
                     )
                     .await
                     .engine_write()?;
-                Ok(graph_batch_load_receipt_output(
-                    &receipt,
+                Ok(omnigraph_api_types::load_report(
+                    None,
+                    &outcome,
                     &session.catalog(),
                     mode.into(),
                     actor.clone(),
@@ -1376,8 +1557,8 @@ impl GraphClient {
     /// `expected_head` is the `--if-commit` compare-and-swap precondition:
     /// the write runs only if the branch head commit still equals it. A
     /// mismatch preserves typed precondition details on both transports.
-    /// The command boundary reserves exit 4 for verified remote refusals
-    /// without earlier whole-command effects.
+    /// The command boundary reserves exit 4 for verified refusals, served or
+    /// embedded, without earlier whole-command effects.
     ///
     /// A `--set` value travels in the `settings` field of `POST /mutate`.
     #[allow(clippy::too_many_arguments)]
@@ -1433,9 +1614,18 @@ impl GraphClient {
                     select_named_query(parse_query(query_source)?, query_name)?;
                 let params = query_params_from_json(&query_params, params_json)?;
                 refuse_noncanonical_branches([branch])?;
+                if crate::admission::explicit_claim() {
+                    let decl = omnigraph_compiler::find_named_query(query_source, &selected_name)?;
+                    crate::admission::require_publishing(matches!(
+                        decl.write_mode,
+                        omnigraph_compiler::query::ast::MutationWriteMode::Publish
+                    ))?;
+                }
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
+                crate::admission::claim_for_write(&session, branch.unwrap_or("main"), actor)
+                    .await?;
                 let receipt = session
                     .mutate_as_with_optional_branch_receipt(
                         branch,
@@ -1466,6 +1656,8 @@ impl GraphClient {
                     commit: receipt.commit.as_ref().map(commit_output),
                     outcome: None,
                     executed: None,
+                    indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("mutate")),
@@ -1486,6 +1678,13 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<ChangeOutput> {
+        crate::admission::require_publishing(!matches!(
+            write,
+            BranchWrite::Merge {
+                as_commit: true,
+                ..
+            }
+        ))?;
         match self {
             GraphClient::Remote {
                 http,
@@ -1496,7 +1695,7 @@ impl GraphClient {
             } => {
                 let mut request = branch_statement_change_request(query_source);
                 request.settings = Self::remote_settings(settings)?;
-                let output: ChangeOutput = remote_json_bounded(
+                let output: ChangeOutput = remote_json_bounded_within(
                     http,
                     Method::POST,
                     remote_url(base_url, &["mutate"], &[])?,
@@ -1504,6 +1703,7 @@ impl GraphClient {
                     token.as_deref(),
                     None,
                     *response_limit,
+                    branch_write_deadline(&write),
                 )
                 .await?;
                 if let BranchWrite::Merge {
@@ -1588,6 +1788,8 @@ impl GraphClient {
                             Self::open_write_session(binding, base.as_deref(), settings, stderr)
                                 .await?;
                         Self::apply_prefix(&mut session, query_source)?;
+                        crate::admission::claim_for_write(&session, &target, actor.as_deref())
+                            .await?;
                         let result = session
                             .branch_merge_as_with_options(
                                 &source,
@@ -1618,6 +1820,8 @@ impl GraphClient {
                     commit,
                     outcome: Some(outcome),
                     executed: None,
+                    indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("branch write statement")),
@@ -1635,6 +1839,7 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<ChangeOutput> {
+        crate::admission::require_publishing(!matches!(write, CommitWrite::Drop { .. }))?;
         match self {
             GraphClient::Remote {
                 http,
@@ -1696,6 +1901,8 @@ impl GraphClient {
                     .unwrap_or_else(|| "main".to_string());
                 let (commit, outcome) = match write {
                     CommitWrite::Publish { graph_commit_id } => {
+                        crate::admission::claim_for_write(&session, &target, actor.as_deref())
+                            .await?;
                         let published = session
                             .publish_commit_as(&graph_commit_id, actor.as_deref())
                             .await
@@ -1722,6 +1929,8 @@ impl GraphClient {
                     commit,
                     outcome: Some(outcome),
                     executed: None,
+                    indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("commit write statement")),
@@ -1781,11 +1990,19 @@ impl GraphClient {
                 )
                 .await?;
                 Self::apply_prefix(&mut session, query_source)?;
+                crate::admission::claim_for_write(
+                    &session,
+                    branch.unwrap_or("main"),
+                    actor.as_deref(),
+                )
+                .await?;
                 let receipt = session
                     .load_csv_as_with_receipt(branch.unwrap_or("main"), &request, actor.as_deref())
                     .await
                     .engine_write()?;
                 let executed = receipt.executed_plan().map(load_executed_output);
+                let (indexes_not_current, index_check_error) =
+                    load_index_check_output(&receipt.index_status);
                 Ok(ChangeOutput {
                     branch: receipt.result.branch,
                     query_name,
@@ -1795,6 +2012,8 @@ impl GraphClient {
                     commit: Some(commit_output(&receipt.commit)),
                     outcome: None,
                     executed,
+                    indexes_not_current,
+                    index_check_error,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("load statement")),
@@ -1835,6 +2054,15 @@ impl GraphClient {
             } => {
                 let session =
                     Self::open_write_session(binding, base.as_deref(), &[], stderr).await?;
+                if crate::admission::explicit_claim() {
+                    let commit = session.get_commit(commit_id).await.engine_write()?;
+                    crate::admission::claim_for_write(
+                        &session,
+                        commit.graph_branch.as_deref().unwrap_or("main"),
+                        actor.as_deref(),
+                    )
+                    .await?;
+                }
                 commit_output(
                     &session
                         .publish_commit_as(commit_id, actor.as_deref())
@@ -1947,7 +2175,7 @@ impl GraphClient {
             } => {
                 let mut request = branch_statement_query_request(query_source);
                 request.settings = Self::remote_settings(settings)?;
-                remote_json_bounded(
+                remote_json_bounded_within(
                     http,
                     Method::POST,
                     remote_url(base_url, &["query"], &[])?,
@@ -1955,6 +2183,7 @@ impl GraphClient {
                     token.as_deref(),
                     None,
                     *response_limit,
+                    branch_read_deadline(&read),
                 )
                 .await
             }
@@ -2329,6 +2558,7 @@ impl GraphClient {
             } => {
                 let db = Self::open_write(binding, base.as_deref(), stderr).await?;
                 let actor = actor.as_deref();
+                crate::admission::claim_for_write(&db, "main", actor).await?;
                 let created = db
                     .branch_create_from_as(start, name, actor)
                     .await
@@ -2377,6 +2607,7 @@ impl GraphClient {
             } => {
                 let db = Self::open_write(binding, base.as_deref(), stderr).await?;
                 let actor = actor.as_deref();
+                crate::admission::claim_for_write(&db, "main", actor).await?;
                 db.branch_delete_as(name, actor).await.engine_write()?;
                 Ok(BranchDeleteOutput {
                     uri: uri.clone(),
@@ -2402,6 +2633,7 @@ impl GraphClient {
         // Dispatch, receipt validation and optional deletion all use the names
         // as given, so refuse one the engine and the server would refuse before
         // any storage or HTTP work: none can then fail after publication.
+        crate::admission::require_publishing(!as_commit && !dry_run)?;
         refuse_noncanonical_branches([Some(source), Some(into)])?;
         let output = match self {
             GraphClient::Remote {
@@ -2411,7 +2643,7 @@ impl GraphClient {
                 response_limit,
                 ..
             } => {
-                remote_json_bounded(
+                remote_json_bounded_within(
                     http,
                     Method::POST,
                     remote_url(base_url, &["branches", "merge"], &[])?,
@@ -2426,6 +2658,7 @@ impl GraphClient {
                     token.as_deref(),
                     None,
                     *response_limit,
+                    MERGE_DEADLINE,
                 )
                 .await?
             }
@@ -2459,6 +2692,13 @@ impl GraphClient {
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
+                // Only a named source can publish a retired row on `main`.
+                let claims: &[&str] = if delete_branch && source != "main" {
+                    &[into, "main"]
+                } else {
+                    &[into]
+                };
+                crate::admission::claim_for_writes(&session, claims, actor).await?;
                 let result = session
                     .branch_merge_as_with_options(source, into, actor, as_commit)
                     .await
@@ -2637,6 +2877,7 @@ impl GraphClient {
                 base,
             } => {
                 let db = Self::open_write(binding, base.as_deref(), stderr).await?;
+                crate::admission::claim_for_write(&db, "main", actor.as_deref()).await?;
                 let result = db
                     .apply_schema_as_with_catalog_check(schema_source, actor.as_deref(), validate)
                     .await
@@ -2898,6 +3139,7 @@ impl GraphClient {
             } => {
                 let session =
                     Self::open_write_session(binding, base.as_deref(), &[], stderr).await?;
+                crate::admission::claim_for_write(&session, branch, actor.as_deref()).await?;
                 let cell = blob_write_cell(query);
                 let outcome = match bytes {
                     Some(bytes) => {
@@ -3972,11 +4214,17 @@ mod tests {
                     "affected_edges": 0, "actor_id": "principal:alice", "commit": commit
                 });
                 if form == "branch" {
-                    reply["query_name"] = json!("branch merge");
+                    // A branch create publishes no graph commit: the server
+                    // answers `commit: null` with the `created` outcome.
+                    reply["branch"] = json!("review");
+                    reply["query_name"] = json!("branch create");
                     reply["affected_nodes"] = json!(0);
+                    reply["commit"] = Value::Null;
                     reply["outcome"] = json!({
-                        "kind": "merged", "source": "review", "target": "main",
-                        "merge": "fast_forward"
+                        "kind": "created",
+                        "from": "main",
+                        "name": "review",
+                        "from_commit_id": "head-before"
                     });
                 }
                 let server = IntentApiFixture::graph_with_response_delay(
@@ -4002,11 +4250,10 @@ mod tests {
                         "branch" => (
                             client
                                 .branch_write_statement(
-                                    "branch merge review into main",
-                                    BranchWrite::Merge {
-                                        source: "review".into(),
-                                        into: Some("main".into()),
-                                        as_commit: false,
+                                    "branch create review from main",
+                                    BranchWrite::Create {
+                                        name: "review".into(),
+                                        from: Some(BranchCreateFrom::Branch("main".into())),
                                     },
                                     &[],
                                     &mut std::io::sink(),
@@ -4053,7 +4300,18 @@ mod tests {
                     if !expect_timeout {
                         let result = result.unwrap_or_else(|error| panic!("{form}: {error}"));
                         assert!(started.elapsed() >= std::time::Duration::from_secs(10));
-                        assert_eq!(serde_json::to_value(result.commit).unwrap(), commit);
+                        if form == "branch" {
+                            assert!(result.commit.is_none(), "{form}");
+                            assert_eq!(
+                                serde_json::to_value(&result.outcome).unwrap(),
+                                json!({
+                                    "kind": "created", "from": "main", "name": "review",
+                                    "from_commit_id": "head-before"
+                                })
+                            );
+                        } else {
+                            assert_eq!(serde_json::to_value(result.commit).unwrap(), commit);
+                        }
                         assert_eq!(result.actor_id.as_deref(), Some("principal:alice"));
                     } else {
                         let error =
@@ -4447,40 +4705,291 @@ mod tests {
     }
 
     #[test]
-    fn managed_load_request_has_its_own_deadline_and_exact_input_bound() {
+    fn remote_load_request_has_its_own_deadline_and_exact_input_bound() {
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(32 * 1024 * 1024).unwrap();
         assert_eq!(
-            read_managed_load_data(file.path().to_str().unwrap())
+            read_remote_load_data(file.path().to_str().unwrap())
                 .unwrap()
                 .len(),
             32 * 1024 * 1024
         );
         file.as_file().set_len(32 * 1024 * 1024 + 1).unwrap();
         assert!(
-            read_managed_load_data(file.path().to_str().unwrap())
+            read_remote_load_data(file.path().to_str().unwrap())
                 .unwrap_err()
                 .to_string()
                 .contains("32 MiB")
         );
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap();
-        for (managed, expected) in [
-            (true, Some(std::time::Duration::from_secs(300))),
-            (false, None),
+        let request = load_request(
+            reqwest::Client::new().post("https://data.example"),
+            "{}\n".into(),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            request.headers()[reqwest::header::CONTENT_TYPE],
+            "application/x-ndjson"
+        );
+        assert_eq!(request.body().unwrap().as_bytes(), Some(b"{}\n".as_slice()));
+    }
+
+    /// One deadline policy: the managed transport bounds each request by
+    /// its kind, a self-hosted one by none, and every merge request, published
+    /// or previewed by either route, is of the data kind (#1457).
+    #[test]
+    fn managed_request_deadline_follows_its_kind_and_every_merge_is_data_issue_1457() {
+        use std::time::Duration;
+        let url = || "https://data.example/graphs/knowledge/query".to_owned();
+        for (http, deadline, expected) in [
+            (
+                GraphHttpClient::managed("https://data.example").unwrap(),
+                RequestDeadline::Standard,
+                Some(Duration::from_secs(30)),
+            ),
+            (
+                GraphHttpClient::managed("https://data.example").unwrap(),
+                RequestDeadline::Data,
+                Some(Duration::from_secs(300)),
+            ),
+            (
+                GraphHttpClient::new("https://data.example").unwrap(),
+                RequestDeadline::Data,
+                None,
+            ),
+            (
+                GraphHttpClient::new("https://data.example").unwrap(),
+                RequestDeadline::Standard,
+                None,
+            ),
         ] {
-            let request = load_request(http.post("https://data.example"), "{}\n".into(), managed)
+            let request = http
+                .request_within(Method::POST, url(), deadline)
+                .unwrap()
                 .build()
                 .unwrap();
-            assert_eq!(request.timeout().copied(), expected);
-            assert_eq!(
-                request.headers()[reqwest::header::CONTENT_TYPE],
-                "application/x-ndjson"
-            );
-            assert_eq!(request.body().unwrap().as_bytes(), Some(b"{}\n".as_slice()));
+            assert_eq!(request.timeout().copied(), expected, "{deadline:?}");
         }
+        // `request` is the standard kind, and Blob delivery keeps no deadline.
+        let managed = GraphHttpClient::managed("https://data.example").unwrap();
+        let request = managed
+            .request(Method::POST, url())
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.timeout().copied(), Some(Duration::from_secs(30)));
+        let blob = managed.blob_delivery().unwrap();
+        let request = blob
+            .request_within(Method::GET, url(), RequestDeadline::Data)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.timeout(), None);
+
+        assert_eq!(MERGE_DEADLINE, RequestDeadline::Data);
+        let into = Some("main".to_owned());
+        for (write, expected) in [
+            (
+                BranchWrite::Merge {
+                    source: "review".into(),
+                    into: into.clone(),
+                    as_commit: false,
+                },
+                RequestDeadline::Data,
+            ),
+            (
+                BranchWrite::Merge {
+                    source: "review".into(),
+                    into: into.clone(),
+                    as_commit: true,
+                },
+                RequestDeadline::Data,
+            ),
+            (
+                BranchWrite::Create {
+                    name: "review".into(),
+                    from: None,
+                },
+                RequestDeadline::Standard,
+            ),
+            (
+                BranchWrite::Delete {
+                    name: "review".into(),
+                },
+                RequestDeadline::Standard,
+            ),
+        ] {
+            assert_eq!(branch_write_deadline(&write), expected, "{write:?}");
+        }
+        for (read, expected) in [
+            (
+                BranchRead::MergeDryRun {
+                    source: "review".into(),
+                    into: into.clone(),
+                },
+                RequestDeadline::Data,
+            ),
+            (
+                BranchRead::MergeBase {
+                    source: "review".into(),
+                    into: into.clone(),
+                },
+                RequestDeadline::Standard,
+            ),
+            (
+                BranchRead::Diff {
+                    sides: omnigraph_compiler::query::ast::BranchDiffSides::Branch {
+                        source: "review".into(),
+                        into,
+                    },
+                    page: Default::default(),
+                },
+                RequestDeadline::Standard,
+            ),
+        ] {
+            assert_eq!(branch_read_deadline(&read), expected, "{read:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "nightly: waits out the real 30 s managed deadline for four merge forms"]
+    async fn managed_branch_merge_outlives_the_thirty_second_deadline_issue_1457() {
+        // The server answers each merge, published or previewed, through the
+        // dedicated route or a GQ statement, at 30.25 s: past the standard
+        // thirty seconds and well inside the data deadline every merge gets.
+        // Before #1457 the CLI gave up at 30 s, so a published merge was
+        // reported with unknown effects and a preview failed.
+        let commit = json!({
+            "graph_commit_id": "head-after", "graph_branch": "main",
+            "graph_manifest_version": 7, "parent_commit_id": "head-before",
+            "merged_parent_commit_id": "head-source",
+            "actor_id": "principal:alice", "created_at": 12345,
+            "published": true, "kind": "published", "root_commit_id": null
+        });
+        futures::future::join_all(
+            ["route", "route-dry-run", "statement", "statement-dry-run"]
+                .into_iter()
+                .map(|form| {
+                    let reply = match form {
+                        "route" => json!({
+                            "source": "review", "target": "main", "outcome": "merged",
+                            "commit": commit, "actor_id": "principal:alice"
+                        }),
+                        "route-dry-run" => json!({
+                            "source": "review", "target": "main", "outcome": "merged",
+                            "commit": null, "actor_id": "principal:alice", "dry_run": true
+                        }),
+                        "statement" => json!({
+                            "branch": "main", "query_name": "branch merge",
+                            "affected_nodes": 0, "affected_edges": 0,
+                            "actor_id": "principal:alice", "commit": commit,
+                            "outcome": {
+                                "kind": "merged", "source": "review", "target": "main",
+                                "merge": "fast_forward"
+                            }
+                        }),
+                        _ => json!({
+                            "query_name": "branch merge dry run",
+                            "target": {"branch": null, "snapshot": null},
+                            "row_count": 1, "columns": ["source", "target", "outcome"],
+                            "rows": [{"source": "review", "target": "main", "outcome": "merged"}]
+                        }),
+                    };
+                    let server = IntentApiFixture::graph_with_response_delay(
+                        vec![IntentReply::json(200, reply)],
+                        std::time::Duration::from_millis(30_250),
+                    );
+                    let client = crate::operator_routing::test_transport_scope_sync(
+                        &[&server.origin],
+                        || {
+                            GraphClient::managed(
+                                &server.origin,
+                                "knowledge",
+                                crate::credential_sources::test_credential(
+                                    &server.origin,
+                                    "data-credential",
+                                ),
+                            )
+                        },
+                    )
+                    .unwrap();
+                    let commit = commit.clone();
+                    // Finish synchronous client setup before join_all polls requests.
+                    async move {
+                        let started = std::time::Instant::now();
+                        let (result, path) = match form {
+                            "route" | "route-dry-run" => (
+                                client
+                                    .branch_merge(
+                                        "review",
+                                        "main",
+                                        false,
+                                        false,
+                                        form == "route-dry-run",
+                                        &[],
+                                        &mut std::io::sink(),
+                                    )
+                                    .await
+                                    .map(|output| serde_json::to_value(output).unwrap()),
+                                "/graphs/knowledge/branches/merge",
+                            ),
+                            "statement" => (
+                                client
+                                    .branch_write_statement(
+                                        "branch merge review into main",
+                                        BranchWrite::Merge {
+                                            source: "review".into(),
+                                            into: Some("main".into()),
+                                            as_commit: false,
+                                        },
+                                        &[],
+                                        &mut std::io::sink(),
+                                    )
+                                    .await
+                                    .map(|output| serde_json::to_value(output).unwrap()),
+                                "/graphs/knowledge/mutate",
+                            ),
+                            _ => (
+                                client
+                                    .branch_read_statement(
+                                        "branch merge review into main dry run",
+                                        BranchRead::MergeDryRun {
+                                            source: "review".into(),
+                                            into: Some("main".into()),
+                                        },
+                                        &[],
+                                    )
+                                    .await
+                                    .map(|output| serde_json::to_value(output).unwrap()),
+                                "/graphs/knowledge/query",
+                            ),
+                        };
+                        let elapsed = started.elapsed();
+                        let output = result.unwrap_or_else(|error| {
+                            panic!(
+                                "{form} answered at 30.25 s was cut off after {elapsed:?}: {error}"
+                            )
+                        });
+                        assert!(elapsed >= std::time::Duration::from_secs(30), "{form}");
+                        match form {
+                            "route" | "statement" => assert_eq!(output["commit"], commit),
+                            "route-dry-run" => {
+                                assert_eq!(output["dry_run"], true);
+                                assert_eq!(output["commit"], Value::Null);
+                            }
+                            _ => assert_eq!(output["rows"][0]["outcome"], "merged"),
+                        }
+                        let requests = server.workflow_requests();
+                        assert_eq!(requests.len(), 1, "{form} must not be retried");
+                        assert_eq!(requests[0].path, path);
+                        if form == "route-dry-run" {
+                            assert_eq!(requests[0].body["dry_run"], true);
+                        }
+                        server.assert_complete();
+                    }
+                }),
+        )
+        .await;
     }
 
     fn content_range_headers(value: &'static str) -> reqwest::header::HeaderMap {

@@ -1,0 +1,1 @@
+- `omnigraph-bench check <suite|scenario> --sources` probes every `load csv` source by the engine's `HEAD` and one versioned `GET` of its first byte, no row loaded; exit 1 on a source not `ok`.

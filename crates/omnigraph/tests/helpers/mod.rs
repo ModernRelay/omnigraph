@@ -71,6 +71,22 @@ pub fn node_blob_cell(
     }
 }
 
+pub fn files_under(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut files = std::collections::BTreeSet::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.insert(path);
+            }
+        }
+    }
+    files
+}
+
 /// Collect a managed Blob through the public bounded-range reader.
 ///
 /// Integration tests use this only for small fixtures, but keeping every read
@@ -813,6 +829,17 @@ pub async fn lance_append_inline(ds: &mut lance::Dataset, batch: RecordBatch) {
         ..Default::default()
     };
     ds.append(reader, Some(params)).await.unwrap();
+}
+
+/// Unique per-run graph root under `OMNIGRAPH_GCS_TEST_BUCKET`, or `None` to
+/// skip. Credentials come from Google's application-default chain.
+pub fn gcs_test_graph_uri(suite: &str) -> Option<String> {
+    let bucket = std::env::var("OMNIGRAPH_GCS_TEST_BUCKET").ok()?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("gs://{bucket}/omnigraph-itests/{suite}/{unique}"))
 }
 
 pub fn s3_test_graph_uri(suite: &str) -> Option<String> {

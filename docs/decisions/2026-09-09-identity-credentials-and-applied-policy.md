@@ -27,7 +27,11 @@ data or schema.
 - `GET /graphs/discovery` returns each graph's id and display name, the
   unavailable ones included, to any admitted identity. It needs no policy
   grant and returns no data, schema, roots or diagnostics. `/graphs` keeps
-  its own authorization.
+  its own authorization, the `graph_list` action.
+- A registered graph that is unavailable answers `graph_unavailable`, not
+  not-found, to every admitted identity, to a holder of any grant on it and
+  to a holder of `graph_list`. Discovery therefore names no graph that
+  routing hides.
 - Schema reads need `read`; schema application needs `schema_apply` on the
   graph's main. Configuration administration, including policy and group
   changes and adding a graph, is the cluster-scoped `config_manage`. The

@@ -34,7 +34,7 @@ Tools that support `@` imports include these automatically:
 ## Repository snapshot
 
 - Rust stable, edition 2024; toolchain pinned in `rust-toolchain.toml`
-- Storage substrate: Lance 13.0.0
+- Storage substrate: Lance 15.0.0
 - License: MIT
 
 Omnigraph is a typed property-graph engine coordinating many versioned Lance
@@ -53,7 +53,7 @@ compiler: parse, typecheck, IR, lowering
 engine: snapshots, execution, graph publication, recovery
         |
         v
-Lance datasets on file, S3-compatible, or Azure Blob storage
+Lance datasets on file, S3-compatible, Azure Blob, or Google Cloud Storage
 ```
 
 Workspace members live under `crates/`, plus `skills/` and
@@ -71,7 +71,8 @@ Workspace members live under `crates/`, plus `skills/` and
 - **Policy and serving:** `omnigraph-policy`, `omnigraph-api-types`,
   `omnigraph-cluster`, `omnigraph-server`, `omnigraph-mcp` (MCP protocol and
   catalog), `omnigraph-azure-admission` (Azure admission wrapper).
-- **Clients:** `omnigraph-cli` and `omnigraph-skill` (rooted at `skills/`;
+- **Clients:** `omnigraph-cli`, `omnigraph-config` (the operator file's one
+  reader, shared with Studio) and `omnigraph-skill` (rooted at `skills/`;
   embeds the `skills/omnigraph` agent skill in the CLI and MCP).
 - **GQT:** `omnigraph-gqt` (the `.gqt` logic-test corpus and its runner; one
   libtest test per case), `omnigraph-gqt-core` (the GQT format and its
@@ -145,6 +146,10 @@ concepts than the specific one (parsimony).
 Validate every assumption. Do not assume how a function, module or symbol
 behaves: read it. For Lance internals, read the upstream implementation.
 
+Before every design, review the Lance primitives that bear on it and use them
+fully: build beside one only where its upstream source shows it cannot serve
+or a [compatibility fence](docs/dev/lance-fences.md) forbids it.
+
 Reason about Omnigraph from first principles, not from database categories. A
 database is **an observable contract, implemented by physical mechanisms
 optimized for an expected distribution of work**. State which contract and
@@ -159,11 +164,10 @@ exception lands a [decision record](docs/decisions/README.md) that argues it.
 
 ## Build and test
 
-`protoc` is a build dependency. The engine directory is `crates/omnigraph`, but
-its Cargo package is `omnigraph-engine`.
+`protoc` is a build dependency.
 
 In a new worktree, run `sh scripts/seed-target.sh` once before the first build
-to clone a warm `target/` (a Claude Code session-start hook already does), and
+to clone a warm `target/`, and
 prefer the `cargo dev-test` / `dev-nextest` aliases, which share one feature
 set, and `cargo dev-clippy`; see [local builds](docs/dev/local-builds.md).
 
@@ -185,15 +189,15 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- \
   -D warnings -W clippy::dbg_macro
 
-# Docs changes. Activate the documentation environment first; see docs/dev/documentation.md.
+# Docs changes; the environment is in docs/dev/documentation.md.
 bash scripts/check-agents-md.sh
 python3 scripts/check-docs.py
-typos                                   # from the repository root; version pinned in ci.yml
+typos   # from the repository root; version pinned in ci.yml
 ```
 
 Workflow, CI-gate, test-owner and dependency changes each have their own check
 script. [Local pre-push checks](docs/dev/ci.md#local-pre-push-checks) lists
-every one and when to run it.
+each and when to run it.
 
 The separate `GQ Logic Tests` context owns the complete GQT corpus. Also run
 `cargo test -p omnigraph-gqt --locked` and

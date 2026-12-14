@@ -14,7 +14,7 @@
 use color_eyre::eyre::{Result, bail};
 use omnigraph_api_types::{
     BlobContentKindOutput, BlobStatOutput, BranchOutcomeOutput, ChangeOutput, CommitKind,
-    CommitOutput, ErrorOutput, GraphBatchLoadOutput, SchemaApplyOutput, SnapshotDatasetOutput,
+    CommitOutput, ErrorOutput, LoadReportOutput, SchemaApplyOutput, SnapshotDatasetOutput,
 };
 use omnigraph_cluster::{DiagnosticSeverity, PlanOutput, StateSyncOutput, ValidateOutput};
 use omnigraph_compiler::{
@@ -63,7 +63,6 @@ mod schema_upgrade;
 mod scope;
 mod skill;
 mod stats;
-mod target_identity;
 mod targets;
 #[cfg(test)]
 #[path = "../tests/support/tls_gateway.rs"]

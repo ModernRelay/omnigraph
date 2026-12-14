@@ -7,8 +7,8 @@ use crate::api::{GraphAvailability, GraphAvailabilityAction};
 use crate::challenge::Unauthenticated;
 use crate::operations::OwnedResult;
 use crate::redacted_cause::RedactedCause;
-use crate::registry::{GraphEntry, RegistryCapture, StartupFailure};
-use crate::serving::GraphRequest;
+use crate::registry::{GraphEntry, StartupFailure};
+use crate::serving::{GraphRequest, ServingView};
 use crate::workload::{AdmissionGuard, IngressLease};
 use futures::StreamExt;
 use omnigraph::Session;
@@ -113,6 +113,19 @@ pub(crate) async fn server_ready(
     let blocked_graph_count = served_graph_count - ready_graph_count - loading_graph_count;
     let ready =
         !draining && loading_graph_count == 0 && (served_graph_count == 0 || ready_graph_count > 0);
+    // Answer the last index-coverage figure without waiting; a stale or
+    // missing one is refreshed in the background for the next request.
+    let (coverage, ticket) = state.index_coverage.observe();
+    if let Some(ticket) = ticket {
+        let engines = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                GraphEntry::Ready(view) => Some(Arc::clone(&view.handle().engine)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        tokio::spawn(ticket.run(engines));
+    }
     let output = ReadinessOutput {
         ready,
         status: if draining {
@@ -135,6 +148,7 @@ pub(crate) async fn server_ready(
         loading_graph_count,
         blocked_graph_count,
         shutdown_grace_seconds: state.shutdown_grace.as_secs(),
+        index_counts: coverage,
     };
     let status = if ready {
         StatusCode::OK
@@ -503,6 +517,25 @@ pub(crate) async fn resolve_graph_handle(
     mut request: Request,
     next: Next,
 ) -> std::result::Result<Response, ApiError> {
+    let key = request_graph_key(&request)?;
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .ok_or_else(|| ApiError::internal("graph admission is missing its matched route"))?;
+    let handle = resolve_registered_graph(
+        &state,
+        &key,
+        request.extensions().get::<AuthenticatedActor>(),
+        ingress::graph_grant(request.method(), route.as_str()),
+    )?;
+
+    // Per-request observability. No enclosing span declares a graph_id field.
+    info!(graph_id = %key.graph_id, "graph routed");
+    request.extensions_mut().insert(handle);
+    ingress::admit(&state, request, next).await
+}
+
+fn request_graph_key(request: &Request) -> std::result::Result<GraphKey, ApiError> {
     // `Router::nest("/graphs/{graph_id}", inner)` rewrites
     // `request.uri().path()` to the inner suffix (e.g. `/snapshot`).
     // The pre-rewrite URI is preserved in the `OriginalUri`
@@ -510,11 +543,11 @@ pub(crate) async fn resolve_graph_handle(
     // extract `{graph_id}`. Fall back to the current URI only if
     // the extension is missing, which shouldn't happen for
     // nested routes but is safe defensive code.
-    let original_path: String = request
+    let original_path = request
         .extensions()
         .get::<OriginalUri>()
-        .map(|OriginalUri(uri)| uri.path().to_string())
-        .unwrap_or_else(|| request.uri().path().to_string());
+        .map(|OriginalUri(uri)| uri.path())
+        .unwrap_or_else(|| request.uri().path());
     let graph_id_str = original_path
         .strip_prefix("/graphs/")
         .and_then(|rest| rest.split('/').next())
@@ -522,50 +555,137 @@ pub(crate) async fn resolve_graph_handle(
         .ok_or_else(|| {
             ApiError::bad_request("cluster route missing /graphs/{graph_id} prefix".to_string())
         })?;
-    let graph_id = GraphId::try_from(graph_id_str.to_string())
-        .map_err(|err| ApiError::bad_request(err.to_string()))?;
-    let key = GraphKey::cluster(graph_id.clone());
-    let handle = resolve_registered_graph(
-        &state,
-        &key,
-        request.extensions().get::<AuthenticatedActor>(),
-    )?;
-
-    // Per-request observability. `Span::current().record` would silently
-    // no-op here because no upstream `#[tracing::instrument(...)]` macro
-    // declares a `graph_id` field; emit an explicit event instead so the
-    // routing decision actually lands in logs.
-    info!(graph_id = %handle.key.graph_id, "graph routed");
-
-    request.extensions_mut().insert(handle);
-    ingress::admit(&state, request, next).await
+    GraphId::try_from(graph_id_str)
+        .map(GraphKey::cluster)
+        .map_err(|err| ApiError::bad_request(err.to_string()))
 }
 
-/// HTTP and MCP share identity and unavailable-graph disclosure.
+#[derive(Clone, Copy)]
+pub(crate) enum GraphGrant {
+    AnyAction,
+    InvokeQuery,
+}
+
+impl GraphGrant {
+    pub(crate) fn for_query(stored: bool) -> Self {
+        if stored {
+            Self::InvokeQuery
+        } else {
+            Self::AnyAction
+        }
+    }
+
+    fn authorize(
+        self,
+        actor: Option<&AuthenticatedActor>,
+        policy: Option<&PolicyEngine>,
+    ) -> std::result::Result<(), ApiError> {
+        if matches!(self, Self::InvokeQuery) {
+            return match authorize(
+                actor,
+                policy,
+                PolicyRequest {
+                    action: PolicyAction::InvokeQuery,
+                    branch: None,
+                    target_branch: None,
+                },
+            )? {
+                Authz::Allowed => Ok(()),
+                Authz::Denied(_) => Err(ApiError::not_found("stored query not found")),
+            };
+        }
+        match holds_graph_grant(actor, policy)? {
+            Authz::Allowed => Ok(()),
+            Authz::Denied(message) => Err(ApiError::forbidden(message)),
+        }
+    }
+}
+
+/// Whether `actor` holds any grant on a graph bound to `policy`. One
+/// predicate admits a data request to a ready graph and tells a caller that
+/// a graph is unavailable.
+fn holds_graph_grant(
+    actor: Option<&AuthenticatedActor>,
+    policy: Option<&PolicyEngine>,
+) -> std::result::Result<Authz, ApiError> {
+    if let (Some(actor), Some(policy)) = (actor, policy) {
+        let allowed = policy
+            .may_act_on_graph(actor.actor_id.as_ref())
+            .map_err(|err| ApiError::internal(format!("policy: {err}")))?;
+        return Ok(if allowed {
+            Authz::Allowed
+        } else {
+            Authz::Denied("the graph policy grants no action to this credential".to_string())
+        });
+    }
+    // With no applied policy, read is the only possible static-token
+    // grant. The ordinary decision also handles open and signed-token modes.
+    authorize(
+        actor,
+        policy,
+        PolicyRequest {
+            action: PolicyAction::Read,
+            branch: Some("main".into()),
+            target_branch: None,
+        },
+    )
+}
+
+/// A data request must have a graph grant before it can own the serving
+/// epoch or reserve input capacity. The handler still authorizes its action.
 pub(crate) fn resolve_registered_graph(
     state: &AppState,
     key: &GraphKey,
     actor: Option<&AuthenticatedActor>,
+    grant: GraphGrant,
 ) -> std::result::Result<GraphRequest, ApiError> {
-    let (captured, server_policy) = state
-        .routing()
-        .registry
-        .capture_with_policy(&state.operations, key)?;
-    let (policy, invalid_policy, message) = match captured {
-        RegistryCapture::Loading(graph) => (
-            graph.policy.clone(),
+    state.routing().registry.with_current_entry(
+        &state.operations,
+        key,
+        |entry, server_policy| {
+            let view = ready_graph(entry, server_policy, actor)?;
+            grant.authorize(actor, view.policy.as_deref())?;
+            Ok(view)
+        },
+        |view| view.capture(),
+    )
+}
+
+/// An access report needs only the effective policy. It can report zero
+/// actions without taking any ownership of the graph.
+pub(crate) fn resolve_graph_policy(
+    state: &AppState,
+    key: &GraphKey,
+    actor: Option<&AuthenticatedActor>,
+) -> std::result::Result<Option<Arc<PolicyEngine>>, ApiError> {
+    state.routing().registry.with_current_entry(
+        &state.operations,
+        key,
+        |entry, server_policy| Ok(ready_graph(entry, server_policy, actor)?.policy.clone()),
+        Ok,
+    )
+}
+
+fn ready_graph(
+    entry: Option<&GraphEntry>,
+    server_policy: Option<&PolicyEngine>,
+    actor: Option<&AuthenticatedActor>,
+) -> std::result::Result<Arc<ServingView>, ApiError> {
+    let (policy, invalid_policy, message) = match entry {
+        Some(GraphEntry::Ready(view)) => return Ok(Arc::clone(view)),
+        None => return Err(ApiError::not_found("graph not found")),
+        Some(GraphEntry::Loading(graph)) => (
+            graph.policy.as_deref(),
             false,
             "graph is loading; wait for its startup attempt to complete",
         ),
-        RegistryCapture::Ready(handle) => return Ok(handle),
-        RegistryCapture::Gone => return Err(ApiError::not_found("graph not found")),
-        RegistryCapture::Transitioning(view) => (
-            view.policy.clone(),
+        Some(GraphEntry::Transitioning(view)) => (
+            view.policy.as_deref(),
             false,
             "graph admission is closed for a serving transition",
         ),
-        RegistryCapture::Blocked(graph) => (
-            graph.policy.clone(),
+        Some(GraphEntry::Blocked(graph)) => (
+            graph.policy.as_deref(),
             matches!(
                 graph.failure,
                 StartupFailure::InvalidPolicy | StartupFailure::InvalidConfiguration
@@ -573,27 +693,18 @@ pub(crate) fn resolve_registered_graph(
             "graph is unavailable; an operator must apply an explicit correction or restart after fixing startup configuration",
         ),
     };
-    // Invalid policy is not equivalent to the operator choosing no policy.
-    // Both startup failures and transitions preserve authorization before
-    // disclosing a known graph's unavailability.
-    let readable = !invalid_policy
-        && matches!(
-            authorize(
-                actor,
-                policy.as_deref(),
-                PolicyRequest {
-                    action: PolicyAction::Read,
-                    branch: Some("main".into()),
-                    target_branch: None,
-                }
-            )?,
-            Authz::Allowed
-        );
-    let listable = readable
+    // A caller that may know the graph exists is told it is unavailable: an
+    // admitted identity, which discovery names every registered graph to, a
+    // holder of any grant on the graph, which a ready graph would admit, and
+    // a holder of `graph_list`. Any other caller gets the unknown graph's
+    // answer. Invalid policy is not equivalent to the operator choosing no
+    // policy, so it grants nothing.
+    let known = actor.is_some_and(AuthenticatedActor::is_identity)
+        || (!invalid_policy && matches!(holds_graph_grant(actor, policy)?, Authz::Allowed))
         || matches!(
             authorize(
                 actor,
-                server_policy.as_deref(),
+                server_policy,
                 PolicyRequest {
                     action: PolicyAction::GraphList,
                     branch: None,
@@ -602,7 +713,7 @@ pub(crate) fn resolve_registered_graph(
             )?,
             Authz::Allowed
         );
-    if !listable {
+    if !known {
         return Err(ApiError::not_found("graph not found"));
     }
     Err(ApiError::new(ErrorCode::GraphUnavailable, message))
@@ -782,6 +893,50 @@ pub(crate) fn authorize_request(
 
 #[utoipa::path(
     get,
+    path = "/index-status",
+    tag = "indexes",
+    params(IndexStatusQuery),
+    responses(
+        (status = 200, description = "State of every declared index of the branch", body = api::IndexStatusReportOutput),
+        (status = 401, description = "Unauthorized", body = ErrorOutput),
+        (status = 403, description = "Forbidden", body = ErrorOutput),
+        (status = 404, description = "Unknown branch", body = ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
+    ),
+    security(("bearer_token" = [])),
+)]
+/// Report the state of every declared index of a branch.
+///
+/// Each index is `current`, `missing`, `lagging`, `incompatible` or
+/// `unbuildable`, with a reason and the entities it covers and does not, read
+/// from one pinned snapshot. A load builds no index, so a freshly loaded type
+/// reports `missing` until `index build` or a served `optimize` runs. A read:
+/// it builds nothing, and is gated like every graph read. Defaults to `main`.
+pub(crate) async fn server_index_status(
+    Extension(handle): Extension<GraphRequest>,
+    actor: Option<Extension<AuthenticatedActor>>,
+    ApiQuery(query): ApiQuery<IndexStatusQuery>,
+) -> std::result::Result<Json<api::IndexStatusReportOutput>, ApiError> {
+    let branch = query.branch.unwrap_or_else(|| "main".to_string());
+    authorize_request(
+        actor.as_ref().map(|Extension(actor)| actor),
+        handle.policy.as_deref(),
+        PolicyRequest {
+            action: PolicyAction::Read,
+            branch: Some(branch.clone()),
+            target_branch: None,
+        },
+    )?;
+    let report = handle
+        .engine
+        .index_status(&branch, None)
+        .await
+        .map_err(ApiError::from_omni)?;
+    Ok(Json(api::index_status_report_output(&report)))
+}
+
+#[utoipa::path(
+    get,
     path = "/snapshot",
     tag = "snapshots",
     params(SnapshotQuery),
@@ -832,6 +987,42 @@ pub(crate) async fn server_snapshot(
     Ok(Json(output))
 }
 
+/// A policy report holds only the policy observed when its graph was resolved.
+/// Keeping the HTTP or MCP response open cannot hold a graph transition open.
+#[derive(Clone)]
+pub(crate) struct GraphAccess {
+    graph_id: GraphId,
+    policy: Option<Arc<PolicyEngine>>,
+}
+
+impl GraphAccess {
+    pub(crate) fn capture(
+        state: &AppState,
+        key: GraphKey,
+        actor: Option<&AuthenticatedActor>,
+    ) -> std::result::Result<Self, ApiError> {
+        let policy = resolve_graph_policy(state, &key, actor)?;
+        Ok(Self {
+            graph_id: key.graph_id,
+            policy,
+        })
+    }
+}
+
+pub(crate) async fn resolve_graph_access(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> std::result::Result<Response, ApiError> {
+    let access = GraphAccess::capture(
+        &state,
+        request_graph_key(&request)?,
+        request.extensions().get::<AuthenticatedActor>(),
+    )?;
+    request.extensions_mut().insert(access);
+    ingress::admit(&state, request, next).await
+}
+
 #[utoipa::path(
     get,
     path = "/access",
@@ -852,12 +1043,12 @@ pub(crate) async fn server_snapshot(
 /// that performs it shapes them. It needs no graph action itself, reads no
 /// graph data, and never checks whether a named branch exists.
 pub(crate) async fn server_access(
-    Extension(handle): Extension<GraphRequest>,
+    Extension(access): Extension<GraphAccess>,
     actor: Option<Extension<AuthenticatedActor>>,
     ApiQuery(query): ApiQuery<api::AccessQuery>,
 ) -> std::result::Result<Json<api::AccessOutput>, ApiError> {
     Ok(Json(access_body(
-        &handle,
+        &access,
         actor.as_ref().map(|Extension(actor)| actor),
         query,
     )?))
@@ -866,7 +1057,7 @@ pub(crate) async fn server_access(
 /// The access route's answer, shared by `GET /access` and the MCP `access`
 /// tool.
 pub(crate) fn access_body(
-    handle: &GraphRequest,
+    graph: &GraphAccess,
     actor: Option<&AuthenticatedActor>,
     query: api::AccessQuery,
 ) -> std::result::Result<api::AccessOutput, ApiError> {
@@ -876,10 +1067,10 @@ pub(crate) fn access_body(
         ));
     }
     require_canonical_branches([query.branch.as_deref(), query.target_branch.as_deref()])?;
-    let policy = handle.policy.as_deref();
+    let policy = graph.policy.as_deref();
     let mut output = api::AccessOutput::evaluate(
         actor.map(|actor| actor.actor_id.to_string()),
-        handle.key.graph_id.to_string(),
+        graph.graph_id.to_string(),
         query.branch,
         query.target_branch,
         |access, branch, target_branch| {
@@ -906,6 +1097,7 @@ pub(crate) fn access_body(
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 409, description = "A full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required), neither cleared by retrying; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
+        (status = 410, description = "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)", body = ErrorOutput),
         (status = 424, description = "A load explain could not probe an allowed external source", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
     ),
@@ -1811,6 +2003,8 @@ pub(crate) async fn run_mutate(
             commit: receipt.commit.as_ref().map(api::commit_output),
             outcome: None,
             executed: None,
+            indexes_not_current: None,
+            index_check_error: None,
         })
     })
     .await
@@ -2070,6 +2264,7 @@ fn engine_error_with_cause(error: OmniError) -> (ApiError, Option<RedactedCause>
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 404, description = "`branch delete` of a branch that does not exist, as DELETE /branches/{branch_name} answers", body = ErrorOutput),
         (status = 409, description = "Write-authority conflict; also `branch create` of a branch that exists (`branch_exists`), a conflicting `branch merge`, whose body carries `merge_conflicts`, and a branch that was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
+        (status = 410, description = "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)", body = ErrorOutput),
         (status = 413, description = "Keyed write exceeds the per-commit entity or byte ceiling", body = ErrorOutput),
         (status = 424, description = "An allowed external Blob source could not be probed or read", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
@@ -2317,27 +2512,7 @@ async fn invoke_stored_query(
     const NOT_FOUND: &str = "stored query not found";
     let actor_ref = actor.as_ref().map(|Extension(actor)| actor);
 
-    // Boundary gate (authentication already ran in `require_bearer_auth`).
-    // A denial is hidden as 404 (deny == missing, so the catalog can't be
-    // probed without the grant), but operational failures (401 missing bearer,
-    // 500 policy-evaluation error) propagate with their true status via `?`
-    // rather than being masked as a missing query.
-    match authorize(
-        actor_ref,
-        handle.policy.as_deref(),
-        PolicyRequest {
-            action: PolicyAction::InvokeQuery,
-            // Graph-scoped: no branch dimension. The per-branch/snapshot
-            // access is enforced by the inner read/change gate in the
-            // runner, so the outer gate must not resolve a branch (doing so
-            // was wrong for snapshot reads).
-            branch: None,
-            target_branch: None,
-        },
-    )? {
-        Authz::Allowed => {}
-        Authz::Denied(_) => return Err(ApiError::not_found(NOT_FOUND)),
-    }
+    GraphGrant::InvokeQuery.authorize(actor_ref, handle.policy.as_deref())?;
 
     // Resolve against the per-graph registry (same 404 on a miss).
     let stored = handle
@@ -2518,6 +2693,15 @@ async fn authorize_load_scope(
     from: Option<&str>,
 ) -> std::result::Result<(), ApiError> {
     require_canonical_branches([Some(branch), from])?;
+    authorize_request(
+        actor,
+        handle.policy.as_deref(),
+        PolicyRequest {
+            action: PolicyAction::Change,
+            branch: Some(branch.to_string()),
+            target_branch: None,
+        },
+    )?;
     let branch_exists = handle
         .engine
         .branch_list()
@@ -2547,28 +2731,19 @@ async fn authorize_load_scope(
             )?,
         }
     }
-    authorize_request(
-        actor,
-        handle.policy.as_deref(),
-        PolicyRequest {
-            action: PolicyAction::Change,
-            branch: Some(branch.to_string()),
-            target_branch: None,
-        },
-    )?;
     Ok(())
 }
 
 /// JSON `POST /load`:
 /// branch-exists / fork-if-`from` check, Cedar authorization, admission, the
-/// bulk `load_as`, and the `IngestOutput` mapping.
+/// bulk `load_as`, and the `LoadReportOutput` mapping.
 async fn run_json_load(
     state: AppState,
     handle: GraphRequest,
     ingress: IngressLease,
     actor: Option<&AuthenticatedActor>,
     request: IngestRequest,
-) -> std::result::Result<IngestOutput, ApiError> {
+) -> std::result::Result<LoadReportOutput, ApiError> {
     let branch = request.branch.unwrap_or_else(|| "main".to_string());
     let from = request.from;
     let mode = request.mode.unwrap_or(omnigraph::loader::LoadMode::Merge);
@@ -2578,28 +2753,40 @@ async fn run_json_load(
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
 
     authorize_load_scope(&handle, actor, &branch, from.as_deref()).await?;
+    // The one source rule, before admission: the `data` string is already
+    // in memory, so only its length is left to refuse.
+    let session = state.session(&handle, None)?;
+    omnigraph::loader::check_load_source_len(
+        request.data.len() as u64,
+        session.settings().load_source_max_bytes(),
+    )
+    .map_err(ApiError::from_omni)?;
     let est_bytes = request.data.len() as u64;
     let admission = state
         .workload
         .try_admit(&actor_arc, est_bytes)
         .map_err(ApiError::from_workload_reject)?;
-    let session = state.session(&handle, None)?;
     let actor_id = actor_id.map(str::to_owned);
+    let options = omnigraph::loader::LoadOptions {
+        check: request.check.unwrap_or(false),
+        on_error: omnigraph::loader::OnError::Fail,
+    };
     owned_write(&state, admission, ingress, handle.clone(), async move {
-        let receipt = session
-            .load_as_with_receipt(
+        let outcome = session
+            .load_with_options_as(
                 &branch,
                 from.as_deref(),
                 &request.data,
                 mode,
                 actor_id.as_deref(),
+                options,
             )
             .await
             .map_err(ApiError::from_omni)?;
 
-        Ok(ingest_receipt_output(
-            handle.uri.as_str(),
-            &receipt,
+        Ok(api::load_report(
+            Some(handle.uri.as_str()),
+            &outcome,
             &session.catalog(),
             mode,
             actor_id,
@@ -2614,7 +2801,7 @@ async fn run_json_load(
     tag = "mutations",
     request_body = IngestRequest,
     responses(
-        (status = 200, description = "Load results", body = IngestOutput),
+        (status = 200, description = "Load results", body = LoadReportOutput),
         (status = 400, description = "Bad request", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
@@ -2642,7 +2829,7 @@ pub(crate) async fn server_load(
     Extension(ingress): Extension<IngressLease>,
     actor: Option<Extension<AuthenticatedActor>>,
     ApiJson(request): ApiJson<IngestRequest>,
-) -> std::result::Result<Json<IngestOutput>, ApiError> {
+) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     Ok(Json(
         run_json_load(
             state,
@@ -2655,7 +2842,10 @@ pub(crate) async fn server_load(
     ))
 }
 
-async fn collect_graph_batch_body(body: Body) -> std::result::Result<Bytes, ApiError> {
+async fn collect_graph_batch_body(
+    body: Body,
+    source_max_bytes: u64,
+) -> std::result::Result<Bytes, ApiError> {
     let mut body = body.into_data_stream();
     let mut data = Vec::new();
     while let Some(chunk) = body.next().await {
@@ -2663,6 +2853,9 @@ async fn collect_graph_batch_body(body: Body) -> std::result::Result<Bytes, ApiE
             ApiError::bad_request(format!("failed to read graph-batch request body: {err}"))
         })?;
         let actual = data.len().saturating_add(chunk.len());
+        // The one source rule, before the transport ceiling below.
+        omnigraph::loader::check_load_source_len(actual as u64, source_max_bytes)
+            .map_err(ApiError::from_omni)?;
         if actual > INGEST_REQUEST_BODY_LIMIT_BYTES {
             return Err(ApiError::resource_limit(
                 format!(
@@ -2692,7 +2885,7 @@ async fn collect_graph_batch_body(body: Body) -> std::result::Result<Bytes, ApiE
         description = "Strict raw graph-level NDJSON. Each nonblank line is exactly one node envelope {\"type\":\"<Node>\",\"id\":\"<entity-id>\",\"data\":{...}} or edge envelope {\"edge\":\"<Edge>\",\"id\":\"<entity-id>\",\"from\":\"<src-id>\",\"to\":\"<dst-id>\",\"data\":{...}}. `data` defaults to {} and holds user properties; the optional top-level `id` follows ordinary ID semantics. Legacy-vintage graphs also accept `data.id` as identity when top-level `id` is absent and refuse both placements together. Duplicate, unknown, reserved physical, and noncanonical supplied entity-ID members are refused."
     ),
     responses(
-        (status = 200, description = "One committed graph-batch result", body = GraphBatchLoadOutput),
+        (status = 200, description = "One committed graph-batch result", body = LoadReportOutput),
         (status = 400, description = "Malformed query or graph batch", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
@@ -2719,7 +2912,7 @@ pub(crate) async fn server_load_ndjson(
     actor: Option<Extension<AuthenticatedActor>>,
     ApiQuery(query): ApiQuery<GraphBatchLoadQuery>,
     request: Request,
-) -> std::result::Result<Json<GraphBatchLoadOutput>, ApiError> {
+) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     let ingress = request
         .extensions()
         .get::<IngressLease>()
@@ -2729,6 +2922,15 @@ pub(crate) async fn server_load_ndjson(
     let branch = query.branch.unwrap_or_else(|| "main".to_string());
     let from = query.from;
     let mode = query.mode.unwrap_or(omnigraph::loader::LoadMode::Merge);
+    let options = omnigraph::loader::LoadOptions {
+        check: query.check.unwrap_or(false),
+        on_error: match query.on_error.unwrap_or(api::LoadOnError::Fail) {
+            api::LoadOnError::Fail => omnigraph::loader::OnError::Fail,
+            api::LoadOnError::Skip => omnigraph::loader::OnError::Skip {
+                max_rejected: query.max_rejected.unwrap_or(api::DEFAULT_MAX_REJECTED),
+            },
+        },
+    };
 
     authorize_load_scope(&handle, actor, &branch, from.as_deref()).await?;
 
@@ -2744,12 +2946,21 @@ pub(crate) async fn server_load_ndjson(
         ));
     }
 
-    if let Some(actual) = request
+    let session = state.session(&handle, None)?;
+    let source_max_bytes = session.settings().load_source_max_bytes();
+    let declared_length = request
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|actual| *actual > INGEST_REQUEST_BODY_LIMIT_BYTES as u64)
+        .and_then(|value| value.parse::<u64>().ok());
+    // The one source rule, from the declared length alone, before a body byte
+    // is polled.
+    if let Some(actual) = declared_length {
+        omnigraph::loader::check_load_source_len(actual, source_max_bytes)
+            .map_err(ApiError::from_omni)?;
+    }
+    if let Some(actual) =
+        declared_length.filter(|actual| *actual > INGEST_REQUEST_BODY_LIMIT_BYTES as u64)
     {
         return Err(ApiError::resource_limit(
             format!(
@@ -2769,9 +2980,12 @@ pub(crate) async fn server_load_ndjson(
         .get::<ingress::BodyDeadline>()
         .copied()
         .ok_or_else(|| ApiError::internal("missing request body deadline"))?;
-    let data = tokio::time::timeout_at(deadline.0, collect_graph_batch_body(request.into_body()))
-        .await
-        .map_err(|_| ingress::body_timeout())??;
+    let data = tokio::time::timeout_at(
+        deadline.0,
+        collect_graph_batch_body(request.into_body(), source_max_bytes),
+    )
+    .await
+    .map_err(|_| ingress::body_timeout())??;
     ingress
         .shrink(data.len() as u64)
         .map_err(ApiError::from_workload_reject)?;
@@ -2787,21 +3001,22 @@ pub(crate) async fn server_load_ndjson(
         .try_admit(&actor_arc, data.len() as u64)
         .map_err(ApiError::from_workload_reject)?;
 
-    let session = state.session(&handle, None)?;
     let actor_id = actor_id.map(str::to_owned);
     owned_write(&state, admission, ingress, handle.clone(), async move {
-        let receipt = session
-            .load_graph_batch_as_with_receipt(
+        let outcome = session
+            .load_graph_batch_with_options_as(
                 &branch,
                 from.as_deref(),
                 &data,
                 mode,
                 actor_id.as_deref(),
+                options,
             )
             .await
             .map_err(ApiError::from_omni)?;
-        Ok(Json(graph_batch_load_receipt_output(
-            &receipt,
+        Ok(Json(api::load_report(
+            None,
+            &outcome,
             &session.catalog(),
             mode,
             actor_id,
@@ -2925,7 +3140,7 @@ async fn branch_list_body(
         // one that does not exist.
         (status = 404, description = "`from` names no branch, or `from_commit` names no commit the actor may branch from", body = ErrorOutput),
         (status = 409, description = "The branch exists (`branch_exists`), its source was deleted under the create or the commit it starts at is on a deleted branch (`branch_deleted`), another process holds `main` (`writer_fenced`), or the commit `from_commit` names cannot start a branch; see branch_start_refusal", body = ErrorOutput),
-        (status = 410, description = "The commit `from_commit` names is no longer retained; see branch_start_refusal", body = ErrorOutput),
+        (status = 410, description = "Cleanup released the commit named by `from_commit` (snapshot_released)", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
         (status = 503, description = "An overlapping durable recovery intent must be resolved before retry", body = ErrorOutput),
@@ -3252,6 +3467,7 @@ async fn branch_delete_body(
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 409, description = "Merge conflict, or a branch that was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
+        (status = 410, description = "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)", body = ErrorOutput),
         (status = 413, description = "Merge entity, byte, or recovery-chain ceiling exceeded before effects", body = ErrorOutput),
         (status = 424, description = "A merge could not probe or read an allowed external Blob source", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
@@ -4920,9 +5136,11 @@ pub(crate) async fn server_changes_feed(
     let params = parse_change_query(raw.as_deref(), CHANGE_FEED_PARAMS)?;
     validate_change_http_limit(params.limit)?;
     let branch = requested_branch(params.branch.as_deref())?;
+    let actor = actor.as_ref().map(|Extension(actor)| actor);
+    let policy = handle.policy.as_deref();
     authorize_request(
-        actor.as_ref().map(|Extension(actor)| actor),
-        handle.policy.as_deref(),
+        actor,
+        policy,
         PolicyRequest {
             action: PolicyAction::Read,
             branch: Some(branch.clone()),
@@ -4948,9 +5166,13 @@ pub(crate) async fn server_changes_feed(
     };
 
     let scope = api::change_scope(&params.kinds, &params.types, &params.ops);
-    let page = {
-        let db = &handle.engine;
-        db.poll_change_feed_under(
+    // A new poll, including a cursor or page token, uses this request's
+    // actor and policy. Reuse grants only within that poll.
+    let mut checked = std::collections::BTreeSet::new();
+    let mut failure = None;
+    let page = handle
+        .engine
+        .poll_change_feed_readable_under(
             omnigraph::changes::ChangeFeedRequest {
                 branch: Some(branch.clone()),
                 position,
@@ -4959,11 +5181,26 @@ pub(crate) async fn server_changes_feed(
                 max_bytes: None,
                 max_commits: None,
             },
+            &mut |authored| {
+                if authored == branch || checked.contains(authored) {
+                    return true;
+                }
+                if !read_decision(actor, policy, &mut failure, authored) {
+                    return false;
+                }
+                checked.insert(authored.to_owned());
+                true
+            },
             state.change_lineage(),
         )
-        .await
-        .map_err(change_route_error)?
-    };
+        .await;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let page = page.map_err(|error| match error {
+        OmniError::Policy(message) => ApiError::forbidden(message),
+        other => change_route_error(other),
+    })?;
     Ok(Json(api::change_feed_output(&page)))
 }
 

@@ -55,6 +55,8 @@ impl DisplayAs for MetadataCountExec {
 }
 
 impl ExecutionPlan for MetadataCountExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "MetadataCountExec"
     }

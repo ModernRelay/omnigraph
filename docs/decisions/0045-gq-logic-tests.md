@@ -28,6 +28,17 @@ only the choices behind it.
 - Every case declares its execution in a required runner section. There is
   no default target, storage, seed or timeout. A combination the runner does
   not support is refused, never skipped or replaced by another environment.
+- Admission is a capability match. Each execution kind offers a fixed set of
+  capabilities, and each section, header pin and runner flag needs one. One
+  refusal names every need the route lacks. Every selected environment must
+  offer a section's need. One of them must offer a flag's.
+- Storage cost is a case claim: `--- expect requests` bounds a step's store
+  requests in total, by class or by class prefix. Such a case runs only
+  under DST environments, which hold the request ledger.
+- `--- optimize` is a step. It runs the engine's optimize on `main` and takes
+  no expect. The steps after it assert what changed.
+- A DST seed executes twice. The second execution can run beside the first
+  on a spare worker slot (`--jobs`). The report keeps the listed order.
 - The format fails closed: an unknown section, an unknown header key or a
   missing required header is a refusal, so an older runner never misreads a
   newer case.

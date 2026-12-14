@@ -1,6 +1,6 @@
 # Search
 
-OmniGraph combines vector, full-text, and graph patterns in one `.gq` query.
+Omnigraph combines vector, full-text, and graph patterns in one `.gq` query.
 Search expressions can filter or order a matched node set; a `limit` is required
 for nearest-neighbor ordering.
 
@@ -25,16 +25,28 @@ must also be non-null; vector elements must convert to finite F32 values.
 Filters in the `match` block are applied before ranking, so `limit 10` means the
 top ten matches that satisfy the graph and property filters.
 
-A `bm25()` ordering reads every matching entity before applying the final
-limit. Equal scores are then ordered by entity identity, including when the
-smallest identity lies beyond the first search candidates.
+A `bm25()` ordering reads every match before applying the final limit. Scores
+include statistics from indexed and newly appended rows, so an append can
+change the scores and order of earlier matches. Equal scores are ordered by
+entity identity even beyond the first search candidates. When a traversal
+constrains the ranked variable, the scan first takes the entities that can
+satisfy the traversal's first hop: those with a neighbor over its edge, and
+when the traversal is a single hop whose destination carries a property
+filter, those with a neighbor the
+filter keeps (`$p passageOfRevision $r` with `$r: SourceRevision {
+matter_number: $m }` scores only the passages of the matter's revisions). The
+scan is smaller and the rows and scores are the same; a scope that admits
+more than a tenth of the type keeps the full scan. Where the scope is a
+property of the ranked type itself, filter on it directly: the filter then
+sits inside the ranked scan and no traversal is needed.
 
 Full-text rankings inside `rrf()` are
 never bounded this way: each full-text arm scans every matching entity, and
 fusion ranks the entities that satisfy the graph and property filters, so
 bounding an arm could silently drop an entity's contribution and shift fused
 results. When a traversal constrains the ranked variable and the graph shows
-few entities could satisfy it, the full-text arms instead rank only those
+few entities could satisfy it, by its first hop and the destination's filter,
+the full-text arms instead rank only those
 entities (an unbounded, index-served prefilter — results are identical, the
 scan is just smaller); broad traversals keep the full scan. A `nearest()`
 ranking inside `rrf()` is inherently top-k, as vector
@@ -53,7 +65,7 @@ query similar($q: Vector(4)) {
 }
 ```
 
-Raw vectors are ranked with L2 distance. Vectors produced by OmniGraph's
+Raw vectors are ranked with L2 distance. Vectors produced by Omnigraph's
 embedding client are normalized, so L2 and cosine similarity produce the same
 ordering for those generated vectors. See [Embeddings](embeddings.md) for text
 queries and provider configuration.
@@ -82,8 +94,9 @@ the whole type (every row with an embedding ranked, no cap), taken sooner
 once a rung would cover the whole type anyway, so `limit` is
 filled whenever that many survivors exist; a query whose survivors are permanently fewer than
 `limit` pays that whole-type pass on every execution. A `nearest` ordering constrained by a traversal is first restricted
-to the entities that can satisfy the traversal's first hop when few entities
-can (the same gate `rrf()` uses), and ranks only those. A `nearest()` arm
+to the entities that can satisfy the traversal's first hop, the destination's
+property filter included, when few entities
+can (the same gate `rrf()` and `bm25()` use), and ranks only those. A `nearest()` arm
 inside `rrf()` is a top-k window: the arm's scan widens its own cap, but a
 traversal that drops the arm's rows shortens the fused answer. As with every
 IVF search, a full candidate count does not make the ANN ranking exact; the
@@ -231,7 +244,7 @@ has no `ranking`.
 ## Indexes
 
 `@index` and `@key` declare index intent. For a single-property node declaration,
-OmniGraph currently creates:
+Omnigraph currently creates:
 
 | Property | Index use |
 |---|---|
@@ -261,7 +274,10 @@ omnigraph optimize --target ./graph.omni
 ```
 
 after a large load or merge, and on a regular maintenance cadence, to refresh
-coverage and compact data on `main`. On another branch, `index build` builds the
+BTREE and vector coverage and compact data on `main`. Full-text coverage needs
+`omnigraph index rebuild --kind full-text`; see
+[Rebuild full-text indexes](../operations/maintenance.md#rebuild-full-text-indexes).
+On another branch, `index build` builds the
 branch's missing indexes and refreshes lagging BTREE and vector coverage; see
 [Build indexes](../operations/maintenance.md#build-indexes). An empty vector property remains pending until it has a
 non-null vector to index.

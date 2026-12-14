@@ -87,13 +87,11 @@ from the [predecessor registry](test-ownership.md#predecessor-binaries), its
 required cases and four scopes; the cases are in
 [test ownership](test-ownership.md#cross-version-rebuild-and-storage-upgrade).
 
-The released 0.12 cluster-ledger journey is separate
-[manual release qualification](test-ownership.md#manual-012-cluster-upgrade-qualification).
 The complete current-version live-apply CLI journey runs in `Tests slow nightly`.
 `Test Workspace` retains the focused deployment and delivery-loss tests.
 
 `GQ Logic Tests` (`gq-logic-tests.yml`) owns the complete `.gqt` corpus as a
-required context aggregating four qualification jobs. `GQT (ordinary)` checks
+required context aggregating five qualification jobs. `GQT (ordinary)` checks
 unavailable-DST refusal and the unit tests of `omnigraph-gqt`,
 `omnigraph-gqt-core` and `omnigraph-bench` under an empty `RUSTFLAGS`, then
 runs the seam guard (`crates/omnigraph-seams/tests/failpoint_names_guard.rs`)
@@ -105,6 +103,13 @@ generated branch-merge corpus case.
 `GQT (dst)` runs the whole package, on engine v2, the one engine; a step's
 `--- expect same as v1` comparison runs inside it, so no job selects an
 engine. `GQT (dst-clippy)` checks all package targets with Clippy.
+`GQT (second)` runs the case corpus alone (`--test gq_logic_tests`) a second
+time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=forwarder`, so every direct and DST
+worker installs a second publisher on the publisher seam before it opens a
+graph: the forwarder, which hands each call to the `__manifest` publisher. A
+worker whose seed loaded rows and that counts no publication through it fails
+its case, so the job cannot pass with the variable unread. It selects the
+packages `GQT (dst)` selects.
 `GQT (served)` runs `crates/omnigraph-gqt-served/tests/gqt_served_conformance.rs`
 and `gqt_served_count.rs`.
 The same cell builds `omnigraph`, `omnigraph-server` and `omnigraph-gqt`, then
@@ -115,10 +120,10 @@ redaction in the retained report and replay refusal. It is ignored outside this
 cell because the GQT binary must be built first.
 This is the one job that builds the tests-only `omnigraph-gqt-served` crate,
 so `Test Workspace` excludes it beside `omnigraph-gqt`. All
-four run from the repository root. `dst` and `dst-clippy` build under the
+five run from the repository root. `dst`, `dst-clippy` and `second` build under the
 workspace Cargo configuration, which enables the seeded Tokio runtime; every
 `ordinary` and `served` step clears `RUSTFLAGS`.
-The workflow's header says how the four jobs aggregate into the context and
+The workflow's header says how the five jobs aggregate into the context and
 what they upload; the budget policy is the cache rule under
 [Full correctness graphs](#full-correctness-graphs).
 Every corpus case is enrolled, including cases whose required graph
@@ -271,6 +276,14 @@ why the step keeps a `cargo test --doc` call. The `ci` profile in
 it and what the log prints. The local command in
 [test ownership](test-ownership.md#commands) stays `cargo test`; the two run the same binaries.
 
+The workspace job also runs the [Lean policy audit](lean/README.md) on
+every full CI run. It checks the proofs, compares the policy engine and
+in-process HTTP server with the model, and tests the comparison against
+single changes to the model. The step verifies the Linux archive against
+the SHA-256 published for the [pinned toolchain](../../verification/lean/lean-toolchain).
+Update the checksum in the workflow when changing that pin. Ordinary Cargo
+builds and tests run without Lean.
+
 Every run, red or green, uploads that report as `test-workspace-junit` and
 the compile step's `--timings` page as `test-workspace-build-timings`, both
 kept 14 days: per-test durations and per-crate compile and link times on the
@@ -286,7 +299,10 @@ when red (`cache-on-failure`): dependency artifacts are valid
 whatever the test verdict, and a red seed run would otherwise leave every
 pull request cold until `main` is green again.
 
-The active PR-path Rust jobs also install `sccache` through the
+The active PR-path Rust jobs, and the `Bench Binaries` build job (three
+release builds of the lab's binaries, one package per call, where the
+workspace crates `rust-cache` drops were about sixteen minutes of each
+call), also install `sccache` through the
 commit-pinned `mozilla-actions/sccache-action`, with the binary version
 pinned to `v0.16.0`. Each job sets `RUSTC_WRAPPER=sccache` and
 `SCCACHE_GHA_ENABLED=true`. `SCCACHE_GHA_RW_MODE` is `READ_WRITE` on
@@ -297,12 +313,15 @@ does not control `sccache`. Both caches share the repository's Actions
 cache quota. The vocabulary audit (nightly toolchain, disabled) and the
 release and publish workflows carry no `sccache` step.
 
-The same jobs, and the nightly and DST test jobs, install `mold` with the
-other system packages. `.cargo/config.toml` links every Linux target through
+The same jobs, and the nightly and DST test jobs, install `protoc` and `mold`
+through `.github/actions/build-deps`, which fetches each from a pinned GitHub
+release and checks its sha256, so no apt source is on their path.
+`.cargo/config.toml` links every Linux target through
 `scripts/cargo-linker.sh`, which uses mold when it is on `PATH` and the
 default `cc` linker otherwise; linking is the uncached part of each test
-binary. The release and publish workflows do not install it and link with
-the default `cc` linker ([local builds](local-builds.md#linker)).
+binary. The release and publish workflows keep their apt install of
+`protobuf-compiler`, since they build a source commit that may predate the
+action; they install no mold and link with the default `cc` linker ([local builds](local-builds.md#linker)).
 
 `rust-cache` restores an archive keyed on the toolchain, build environment,
 manifests and `Cargo.lock`, with prefix fallback when dependencies change.
@@ -341,7 +360,8 @@ The remaining jobs own contracts that need special infrastructure. They run afte
   public Rust against the reviewed terminology inventory (audit steps disabled; see
   [branch-protection.md](branch-protection.md), CI Gate).
 - **V5 ↔ V10 format fence** provisions the `stamp-5` predecessor (the final v5-writing commit, built from source) and proves mutual refusal plus the documented export/init/load rebuild. It also runs on every pull request that changes engine input, as a reporting context: the rebuild check compares the rebuilt export against the predecessor's, so a loss or a spelling change in what it compares reports on the pull request; wait for it before clicking Merge when ready. A red fence on a pull request that touched neither the export, the loader, nor the format is inherited from `main`: compare with the latest `main` run before reading it as the pull request's.
-- **RustFS S3 integration** runs configured engine, server, cluster, CLI, and recovery owners. A configured test that skips is a failure. It also runs on every pull request that changes engine input, as a reporting context: the configured S3 owners run nowhere else, so a contract change that updates only the local-FS twin of an object-store test reports on the pull request instead of first appearing on `main`; wait for both shards before clicking Merge when ready. A red shard on a pull request that touched no object-store code, or one that names no test (the 60-minute ceiling, the image pull, RustFS readiness), is inherited from `main` or from infrastructure: compare with the latest `main` run before reading it as the pull request's. To reproduce locally, the job's `env` block and its `Start RustFS` and `Create RustFS test bucket` steps in `ci.yml` are the complete recipe.
+- **Windows Local Roots** (`windows_local_roots` in `ci.yml`) runs the storage and cluster lib tests on `windows-latest` on every pull request that changes engine input, as a reporting context: the `cfg(windows)` code of `LocalRoot` (verbatim prefixes, drive letters, shares, reserved names) runs nowhere else. It is not part of `CI Gate`.
+- **RustFS S3 integration** runs configured S3 tests on each pull request that changes engine input and after merge. Wait for all three shards before merging. The default shard selects the engine, server, cluster, CLI and benchmark packages together for every Cargo invocation, so they share one cold dependency build. GQT's bucket clone test enables DST through its runner and builds separately. The failpoints shard builds the engine alone for the recovery tests. Running these builds in series previously exhausted a 60-minute job before the benchmark tests ran. Each shard keeps that ceiling and fails if an enrolled test is missing or emits its unconfigured skip. If a shard fails to pull the image, start RustFS, or finish within that budget, compare it with the latest `main` run. To reproduce locally, use the job's `env` block and the `Start RustFS` and `Create RustFS test bucket` steps in `ci.yml`.
 - **Azurite Azure integration** exercises configured storage, admission-lease,
   recovery, cluster, server, and CLI owners against a digest-pinned Azurite
   image, then verifies that control objects, Lance data, and the admission
@@ -390,7 +410,7 @@ list):
   the concurrent fleet's `wild` mode makes no replay claim.
 
 `gq-logic-tests.yml` separately owns authored GQT execution through DST. Every
-step runs from the repo root; the `dst` and `dst-clippy` cells build under
+step runs from the repo root; the `dst`, `dst-clippy` and `second` cells build under
 the workspace Cargo configuration, the refusal step clears `RUSTFLAGS` to
 build the one flagless shape, and the seam guard step runs under the same
 empty `RUSTFLAGS` to share its artifacts. An

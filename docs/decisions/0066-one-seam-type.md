@@ -1,8 +1,8 @@
 # One seam type for test-time substitution
 
-**Decides:** every place a test substitutes engine behavior (decision sites, clock, id source, write gate, storage and object-store decoration) is a static of one type, `Seam<B, S>`, with an empty slot in production.
+**Decides:** every place a test substitutes engine behavior (decision sites, clock, id source, write gate, storage, object-store and publisher decoration) is a static of one type, `Seam<B, S>`, with an empty slot in production.
 **Contract:** none; serves invariant 13
-**Code:** `crates/omnigraph-seams`, `crates/omnigraph-core/src/seams.rs`, `crates/omnigraph/src/seams/catalog.rs`, `crates/omnigraph-dst/src/store_places.rs`, `crates/omnigraph-gqt/src/dst_runner/seams.rs`, `scripts/seam_corpus.py`
+**Code:** `crates/omnigraph-seams`, `crates/omnigraph-core/src/seams.rs`, `crates/omnigraph/src/seams/catalog.rs`, `crates/omnigraph-catalog/src/publisher_seam.rs`, `crates/omnigraph-dst/src/store_places.rs`, `crates/omnigraph-gqt/src/dst_runner/seams.rs`, `scripts/seam_corpus.py`
 **Cited as:** RFC 0066
 
 ## Context
@@ -23,7 +23,7 @@ proof, because installing one stopped the point from firing.
   follow the reader, so a build cannot arm a seam it never consults.
 - The slot scope follows where the seam is crossed. Decision seams,
   `STORAGE` and `OBJECT_STORE` are global, since worker and Lance pool threads
-  cross them. `CLOCK`, `IDS` and `GATE` are thread-local, one per actor
+  cross them. `PUBLISHER` is global too. `CLOCK`, `IDS` and `GATE` are thread-local, one per actor
   thread.
 - Installing returns a guard that empties the slot on drop. Installing over a
   filled slot panics, so two guards never hold one seam.
@@ -46,6 +46,9 @@ proof, because installing one stopped the point from firing.
   `STORE_PLACES`, its action must be in the declared set, and its step must
   be of the seam's operation. Delivery is proved by the installed decider's
   own count, reported as `seam_delivered`. `--- fault` is refused.
+- `PUBLISHER` decorates the manifest publisher where a coordinator chooses
+  it. The catalog crate declares it, because the engine may not re-export
+  the publisher trait.
 - Store places live in `STORE_PLACES` beside the storage decoration. A cell is
   admitted only when the decoration implements it, and a step admits at most
   one store action.

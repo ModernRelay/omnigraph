@@ -130,6 +130,8 @@ impl DisplayAs for ValidateExec {
 }
 
 impl ExecutionPlan for ValidateExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "ValidateExec"
     }

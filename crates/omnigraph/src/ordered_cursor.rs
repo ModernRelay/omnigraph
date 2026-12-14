@@ -177,6 +177,14 @@ pub(crate) struct OrderedRowCursor {
     /// first measurement; the seed row count governs until then. Planning
     /// only — the retained-byte ceiling is enforced independently.
     max_row_bytes: u64,
+    /// After [`Self::skip_below`] passed over more keys than one chunk read
+    /// straight on would hydrate, the most rows the next chunk plans,
+    /// doubling with each chunk that follows until the planned size governs
+    /// again: a walk that jumps hydrates a few rows at its target, not a
+    /// chunk sized for reading straight on. A shorter seek keeps the planned
+    /// size, since hydrating through the rows it passed costs less than a scan
+    /// per target. `None` for a walk reading straight on.
+    after_seek: Option<usize>,
 }
 
 impl OrderedRowCursor {
@@ -254,6 +262,7 @@ impl OrderedRowCursor {
             hydrated_pos: 0,
             chunks: 0,
             max_row_bytes: 0,
+            after_seek: None,
         })
     }
 
@@ -332,6 +341,78 @@ impl OrderedRowCursor {
         }))
     }
 
+    /// Pass over every row whose id sorts below `target` without hydrating
+    /// it: the rest of the current hydrated chunk up to `target` is dropped,
+    /// and keys not yet hydrated are passed over in the narrow key batches,
+    /// each searched for `target` rather than read row by row. The next row
+    /// [`Self::next`] answers is the first whose id is `target` or above.
+    /// Answers how many rows were passed over.
+    pub(crate) async fn skip_below(&mut self, target: &str) -> Result<u64> {
+        let mut skipped = 0u64;
+        // Keys passed over without being hydrated, by this call.
+        let mut jumped = 0usize;
+        if let Some(chunk) = &self.hydrated {
+            while self.hydrated_pos < chunk.order.len() {
+                let (batch, row) = chunk.order[self.hydrated_pos];
+                if row_id_ref(&chunk.batches[batch], row, self.id_col)? >= target {
+                    return Ok(skipped);
+                }
+                self.hydrated_pos += 1;
+                skipped += 1;
+            }
+            self.hydrated = None;
+            self.hydrated_pos = 0;
+        }
+        loop {
+            if let Some(keys) = &self.key_batch {
+                // Keys arrive sorted by id: find the first at or above
+                // `target` in the rows this walk has not yet passed.
+                let (mut low, mut high) = (self.key_row, keys.num_rows());
+                while low < high {
+                    let middle = low + (high - low) / 2;
+                    if row_id_ref(keys, middle, self.id_col)? < target {
+                        low = middle + 1;
+                    } else {
+                        high = middle;
+                    }
+                }
+                skipped += (low - self.key_row) as u64;
+                jumped += low - self.key_row;
+                self.key_row = low;
+                if low < keys.num_rows() {
+                    self.note_jump(jumped);
+                    return Ok(skipped);
+                }
+                self.key_batch = None;
+                self.key_row = 0;
+            }
+            let Some(stream) = self.key_stream.as_mut() else {
+                return Ok(skipped);
+            };
+            match stream.try_next().await {
+                Ok(Some(batch)) => {
+                    self.key_batch = Some(batch);
+                    self.key_row = 0;
+                }
+                Ok(None) => {
+                    self.key_stream = None;
+                    return Ok(skipped);
+                }
+                Err(err) => {
+                    return Err(self.with_scan_context(TableStore::ordered_scan_error(err)));
+                }
+            }
+        }
+    }
+
+    /// After a seek that passed over `jumped` keys it never hydrated: a jump
+    /// longer than one chunk read straight on starts the next chunks small.
+    fn note_jump(&mut self, jumped: usize) {
+        if jumped >= self.reading_on_chunk_rows() {
+            self.after_seek = Some(HYDRATION_CHUNK_SEED_ROWS);
+        }
+    }
+
     /// The rest of the current hydrated chunk, or the next one, as a single
     /// batch in key order. For a caller that consumes rows in bulk; it copies
     /// at most one chunk (the hard retained ceiling), once: the rows are
@@ -393,6 +474,12 @@ impl OrderedRowCursor {
     /// Planning only: the retained-byte ceiling bounds memory regardless of
     /// this value; a good plan merely avoids abort-and-retry work.
     fn planned_chunk_rows(&self) -> usize {
+        self.reading_on_chunk_rows()
+            .min(self.after_seek.unwrap_or(usize::MAX))
+    }
+
+    /// Rows a chunk plans for a walk reading straight on.
+    fn reading_on_chunk_rows(&self) -> usize {
         let planned = match self.chunk_bytes.checked_div(self.max_row_bytes) {
             // No width measured yet: the seed governs.
             None => HYDRATION_CHUNK_SEED_ROWS,
@@ -434,6 +521,10 @@ impl OrderedRowCursor {
                     let average = (bytes / len as u64).max(1);
                     self.max_row_bytes = average.max(self.max_row_bytes / 2);
                     self.key_row = start + len;
+                    self.after_seek = self
+                        .after_seek
+                        .map(|rows| rows.saturating_mul(2))
+                        .filter(|rows| *rows < self.chunk_rows);
                     self.hydrated = Some(chunk);
                     self.hydrated_pos = 0;
                     self.chunks += 1;
@@ -668,6 +759,77 @@ mod ordered_rows_tests {
             shuffled[(index * 7919) % len] = pick;
         }
         (batches, shuffled)
+    }
+
+    /// `skip_below` passes over rows by their keys: inside the hydrated chunk,
+    /// across narrow key batches it never hydrates, to a target it is already
+    /// at or past, and past the end. The walk then answers the first row at
+    /// or above each target, in key order, as `next` alone would.
+    #[tokio::test]
+    async fn skip_below_seeks_by_key_across_chunks_and_key_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("{}/keys", dir.path().to_str().unwrap());
+        // 200 ids written out of order over several fragments.
+        let ids: Vec<String> = (0..200u32)
+            .map(|index| format!("k{:04}", (index * 7) % 200))
+            .collect();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(ids)) as ArrayRef],
+        )
+        .unwrap();
+        let reader = arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let params = lance::dataset::WriteParams {
+            max_rows_per_file: 64,
+            ..Default::default()
+        };
+        // forbidden-api-allow: test writes a scratch Lance dataset, not a graph table.
+        let dataset = Dataset::write(reader, &uri, Some(params)).await.unwrap();
+        assert!(dataset.get_fragments().len() > 1);
+        let mut cursor = OrderedRowCursor::open(
+            Some(dataset),
+            KeyOrder {
+                fragments: None,
+                filter: None,
+                key_batch_rows: 7,
+                key_batch_bytes: 1024 * 1024,
+                chunk_rows: 5,
+                chunk_bytes: HYDRATION_CHUNK_TARGET_BYTES,
+            },
+            WalkSubject {
+                operation: "test",
+                table: uri.clone(),
+                role: "test",
+            },
+            "id",
+        )
+        .await
+        .unwrap();
+        let next =
+            async |cursor: &mut OrderedRowCursor| cursor.next().await.unwrap().map(|row| row.id);
+        assert_eq!(next(&mut cursor).await.as_deref(), Some("k0000"));
+        // Within the hydrated chunk.
+        assert_eq!(cursor.skip_below("k0003").await.unwrap(), 2);
+        assert_eq!(next(&mut cursor).await.as_deref(), Some("k0003"));
+        // Across many key batches, none of them hydrated.
+        assert_eq!(cursor.skip_below("k0150").await.unwrap(), 146);
+        assert_eq!(next(&mut cursor).await.as_deref(), Some("k0150"));
+        // A target at or below where the walk is passes nothing.
+        assert_eq!(cursor.skip_below("k0151").await.unwrap(), 0);
+        assert_eq!(cursor.skip_below("k0100").await.unwrap(), 0);
+        assert_eq!(next(&mut cursor).await.as_deref(), Some("k0151"));
+        // An id between two keys lands on the next key.
+        assert_eq!(cursor.skip_below("k0160a").await.unwrap(), 9);
+        assert_eq!(next(&mut cursor).await.as_deref(), Some("k0161"));
+        // Past the end.
+        assert_eq!(cursor.skip_below("z").await.unwrap(), 38);
+        assert_eq!(next(&mut cursor).await, None);
+        assert_eq!(cursor.skip_below("zz").await.unwrap(), 0);
     }
 
     /// The ordered rows equal the concat-then-take's, schema and values,

@@ -5,7 +5,7 @@ or the Lance dependency
 **Authority:** the required upstream reading and the dependency bump
 checklist; the Lance behaviors Omnigraph depends on are in
 [Lance compatibility fences](lance-fences.md)
-**Pinned dependency:** unmodified crates.io Lance 13.0.0, complete package
+**Pinned dependency:** unmodified crates.io Lance 15.0.0, complete package
 family. Omnigraph does not vendor or patch Lance.
 
 Lance is Omnigraph's storage substrate. Before changing a Lance-shaped
@@ -137,7 +137,7 @@ credentials, or storage fault tests.
 
 ## Current compatibility fences
 
-Omnigraph's deltas over stock Lance 13 are in
+Omnigraph's deltas over stock Lance 15 are in
 [Lance compatibility fences](lance-fences.md), one section per surface with
 its test owners, among them [file format](lance-fences.md#file-format),
 [detached commits](lance-fences.md#detached-commits),

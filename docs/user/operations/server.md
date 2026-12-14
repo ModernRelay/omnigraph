@@ -20,6 +20,7 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
 
 For object storage, replace `./company-brain` with the cluster root, for example
 `s3://company-data/omnigraph/company-brain`.
+`--base URI` serves an empty root over another cluster root: [serve a graph shallow clone](shallow-clone-server.md).
 
 The default bind address is `127.0.0.1:8080`. `--require-all-graphs` makes any
 graph startup failure fatal. Otherwise failed graphs remain in the authorized
@@ -233,6 +234,7 @@ describes sign-in, which resource identifier to choose, and the endpoint's tools
 | `/graphs/{graph_id}/schema` | Show the accepted schema |
 | `GET /graphs/{graph_id}/access` | The caller's own actor and the actions its credential allows; see [Learn your access](policy.md#learn-your-access) |
 | `/graphs/{graph_id}/export` | Stream a branch snapshot as JSONL |
+| `/graphs/{graph_id}/operations` | Submit a [recorded](recorded-operations.md) optimize (`POST /operations/optimize`), look one up (`GET /operations/{operation_id}`) or cancel it (`POST /operations/{operation_id}/cancel`); off unless `OMNIGRAPH_OPERATION_ROUTES=true` |
 
 `/query` also serves `branch list`, the branch reads (`branch diff`, `branch merge-base`, `branch merge … dry run`), `show`, and [explain](../queries/explain.md).
 `/mutate` serves `branch create`, `branch delete`, `branch merge`, `commit publish`,
@@ -299,17 +301,17 @@ If its effective head differs, the server returns `412` with
 `precondition_failure { expected, actual? }` and writes nothing. Re-read and
 decide again.
 
-Successful mutation and load responses contain `commit`, the exact commit
-receipt for that attempt. A successful mutation with no matching entities
-returns `"commit": null`.
+A response to a published mutation or load contains `commit`, the exact commit
+receipt for that attempt. A mutation with no matching entities, a checked
+load and a load that rejected every record return `"commit": null`. Read the
+[load report](../mutations/load-check-and-report.md) before acknowledging a batch.
 
 ## Load NDJSON
 
 `POST /graphs/{graph_id}/load/ndjson` accepts logical node and edge records with
 `Content-Type: application/x-ndjson`. The request is one bounded atomic graph
-batch; it is not a durable stream or an unbounded ingestion session. Split a
-larger feed into batches and wait for each response before acknowledging it
-upstream.
+batch. Split a larger feed into batches and wait for each response before
+acknowledging it upstream.
 
 HTTP loading defaults to `mode=merge` and branch `main`. A missing target branch
 is an error unless the request supplies `from`. This differs from the CLI,

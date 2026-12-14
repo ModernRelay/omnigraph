@@ -15,7 +15,18 @@ A query runs against one resolved `ReadTarget`:
 4. Gather the planning inputs once: bound parameters (`now()` among them),
    constants folded to their values, statistics, settings and the index
    facts the full-text coverage of every ranked property is derived from.
+   The statistics and index facts of a table are functions of its pinned
+   version alone, so a live branch read derives them once per pin and keeps
+   them with the held table handle (`TableHandleCache::derived`): a write,
+   a branch or an index build names another pin and starts from none, and
+   evicting the handle drops them. On a location with no e_tag (a local
+   filesystem) the pin cannot tell a table deleted and recreated at a reused
+   version from the old one; the facts inherit the handle's answer, the
+   `invalidate_all` of a refresh that reloads rows. The cache's byte budget
+   weighs manifests only, so a derived type must stay small.
 5. Plan the query and accept the plan (see [Plan acceptance](#plan-acceptance)).
+   Planning builds a node scan's Lance plan to see which index it reads, and
+   the scan reuses it (`crates/omnigraph/src/engine/planned_scans.rs`).
 6. Bind the accepted plan's values and execute it against the same snapshot.
 7. Serialize result batches at the calling boundary.
 
@@ -62,6 +73,17 @@ table view.
 The key, its eviction on writes and its retention across branch deletes are
 in `crates/omnigraph/src/runtime_cache.rs`; held table handles stay until their
 LRU drops them (64 handles or 64 MiB).
+
+One artifact load or scan build runs at a time per handle
+(`RuntimeCache::build_gate`). Queries that miss the cache together wait for
+the gate and are then served the index its holder produced, so a scope's edge
+tables are scanned once and not once per query; a miss on one scope also
+waits for a build of another. A build that fails caches nothing and the next
+waiter builds. A historical read (`run_query_at`) takes its index from the
+same cache as a live read. Its key includes every requested edge name, even
+when the table is absent at that snapshot. Nothing bounds the
+bytes the cache retains or a build's peak memory
+([contract](contract.md#gaps) `G15`).
 
 An explicitly bound edge must scan its edge table because topology alone does
 not contain edge properties. Every edge probe (`scan_edges_stream` and
@@ -279,16 +301,19 @@ Whether an operator holds its input is one planner fact,
 `PhysicalNode::shape()` (`PipelineShape::Streaming` or `Breaker`), and the
 inputs a node drains whole before its streamed input runs are
 `PhysicalNode::collected_sides()`; explain's `pipelines`, the push executor
-and the engine read both. The engine makes the shape a consequence of
-construction (`engine/operators/shape.rs`), so the lowering compares nothing
-but DataFusion's own `AggregateExec`.
+and the engine read both. The engine's lowering checks the fact at `built`,
+where every node meets its operator: a node whose operator's emission
+disagrees with its cut is refused. The engine makes the shape a consequence of
+construction (`engine/operators/shape.rs`), so no operator declares an
+emission beside the stream it builds; DataFusion's own `AggregateExec` is
+built through no shape and meets the same check.
 
 Node scans, indexed traversal scans, edge-property reads and destination
 hydration build Lance plans through `TableStore::scan_plan_with` and execute
 them with the query's `TaskContext`. `WorkMemory::stream` preserves a declared
-ordering when combining partitions and wraps each scan-plan `SortExec` input in
-`HardCapBatchSizeExec`, capped at one quarter of the query memory budget and at
-most 37.5 MiB.
+ordering when combining partitions and caps each scan-plan `SortExec` input at one quarter of the
+query memory budget and at most 37.5 MiB. Lance splits and deep-copies oversized
+batches. If a single copied row exceeds the cap, the scan reports its measured bytes.
 The outer plan's `SortExec` is omnigraph's and holds its whole input under the
 pool instead. Retained scan batches are admitted through the shared Arrow
 accounting.
@@ -461,15 +486,18 @@ during synchronous optimization. Async scan
 - Every switch the run may take is declared on the node whose operator
   takes it, as the planned choice plus the allowed alternative: `fallback:
   id_lookup` on a `HashJoin` (a join whose plan declares none lets a build
-  refusal propagate), and `mode` plus `ExpandPolicy` on an `Expand`
-  (`Costed { inputs }` may take the other mode, `Pinned`, `Budgeted` and `Uncosted` may not; explain prints `alternatives`). The operator sets its `switch` gauge
+  refusal propagate), `mode` plus `ExpandPolicy` on an `Expand`
+  (`Costed { inputs }` may take the other mode, `Pinned`, `Budgeted` and `Uncosted` may not; explain prints `alternatives`), and `fallback:
+  id_lookup` on an `exists` `AntiJoin` over the table scan of its binding
+  (a block whose plan declares none always reads that scan). The operator sets its `switch` gauge
   metric to the side it took, and the report says which side ran:
   `Attempt.ran` is `true` / `false` (polled or not) on an operator without a
-  choice, and on `HashJoinExec` and `ExpandExec` the side taken (`hash_join`
-  / `id_lookup`, `csr` / `indexed_scan`, the mode the traversal ended on);
+  choice, and on `HashJoinExec`, `ExpandExec` and an `AntiJoinMaskExec` with
+  a declared fallback the side taken (`hash_join` / `id_lookup`, `csr` /
+  `indexed_scan`, the mode the traversal ended on, `sequential` / `id_lookup`);
   an operator with a declared switch that polled but took no side (an empty
-  probe) reports `true`. The GQT lines `hash join $d ran id_lookup` and `expand … : mode csr ran
-  csr` read it from the report of the same run, joined by node `id`.
+  probe) reports `true`. The GQT lines `hash join $d ran id_lookup`, `expand … : mode csr ran
+  csr` and `anti join $p: key_set ran id_lookup` read it from the report of the same run, joined by node `id`.
 - A pre-pass is a `Prefilter` on the node it serves: `RankFuse.prefilter`
   feeds the `bm25` arms' scans, `RankedAccess.prefilter` on a standalone
   `nearest` scan feeds that scan. It names the ranked type, the required
@@ -581,7 +609,32 @@ report. Every node of the physical explain JSON carries its `id`, the key the
 report rows use, and the key the `ran` lines of a case's `--- expect plan`
 read ([test ownership](test-ownership.md#plan-replay)).
 
+### Cost decision records
 
+A query's cost pass decides through a function of named inputs in
+`omnigraph_planner::cost` (`choose_access_path`, `choose_expand_mode`,
+`choose_materialization`, `choose_anti_join_strategy`) and pushes a
+`CostDecision` (`decision.rs`) where it decides: the pass, the choice, the
+inputs, and `rows_of`, the physical node whose output rows its row estimate
+stands for. A rule that was not asked, or that did not decide, leaves none.
+The records are `Optimized::decisions` and the explain document's
+`decisions`; the bound plan does not carry them, so a replay has none.
+`Executed::profile` asks each record's function again
+(`CostDecision::chosen_from`) with the rows the last pass counted for its
+`rows_of` node (`ExecutionReport::again`) and appends one `decision` row per
+record whose node that pass polled. The
+join rule of a diff or merge plan (`late_materialization_wins`) and a load's
+`choose_validate_access` record nothing. The GQT runner holds the records of
+every inspected query to the document's own physical plan
+(`validate_decisions`), so a lowering arm that builds a `HashJoin`, a costed
+`Expand`, a `HydrateColumns` binding or a `key_set` block without its record
+fails every case that reaches it. The second arm of an `rrf` plan is a copy
+of the first (`PhysicalPlan::duplicate`), so its nodes stand on the first
+arm's records. A new cost pass takes the same steps: a
+`choose_*` function with no input beside its arguments, a record at the
+decision, a row in the
+[cost decisions guide](../user/queries/cost-decisions.md), and its node in
+that check.
 
 ## Plan acceptance
 

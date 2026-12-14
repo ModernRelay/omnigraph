@@ -1,0 +1,1 @@
+- `load --check` validates without writing; `--on-error skip` sets aside each faulty record and edges to it, bounded; one report answers every load door; limit refusals name the setting and a passing value.

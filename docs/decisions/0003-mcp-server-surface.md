@@ -11,7 +11,7 @@ Agents reach a graph through MCP clients, some of which speak only Streamable HT
 
 ## Decision
 
-- One endpoint, `POST /mcp`, per server. Graph-scoped tools take a `graph` argument and resolve it as an HTTP request does: unknown or undisclosed is 404, authorized but unavailable is 503.
+- One endpoint, `POST /mcp`, per server. Graph-scoped tools take a `graph` argument and resolve it as an HTTP request does. An unknown graph is 404. An unavailable graph is 503 to an admitted identity and to a caller that holds any permission on the graph or the server's `graph_list` permission, and 404 to every other caller. On a ready graph the handler checks the requested action and can answer 403.
 - `/mcp` is mounted whenever the server has a bearer credential source (static tokens, signed data tokens or OIDC), and is never mounted without one.
 - The transport is the official Rust SDK in stateless mode. Every HTTP request authenticates again; no MCP session holds an actor.
 - Each tool is a static catalog entry that decodes its arguments (`deny_unknown_fields`) and calls the route's handler. The tool list is the shared operation inventory; listing a tool grants nothing.

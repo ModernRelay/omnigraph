@@ -52,6 +52,27 @@ pub(crate) fn sync_dir(_dir: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The line every failed invocation ends with on stderr, after its own report:
+/// where the guide to the query language, commands and errors is. An agent
+/// that read the skill passes about twice as often as one that guesses, and
+/// one that never reads it rarely finds it on its own.
+pub const SKILL_HINT: &str = "hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors";
+
+/// Whether a failed invocation with these arguments ends with [`SKILL_HINT`]:
+/// every one except a parsed `omnigraph skill`, whose own refusal lists the
+/// skill's files. A refused command line carries it, `skill`'s included.
+/// Parsing reads no configuration, credentials or input.
+pub fn hints_skill<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    match invocation::parse_from(args) {
+        Ok(parsed) => !matches!(parsed.cli.command, Command::Skill { .. }),
+        Err(_) => true,
+    }
+}
+
 /// Invoke the CLI without installing process hooks or terminating the caller.
 /// Clap keeps its original output stream for help and refusals; a refused
 /// command line exits 64.
@@ -116,6 +137,7 @@ async fn execute(
     // The dispatch future contains every command variant. Keep that
     // large state off reusable callers' stacks (including libtest threads).
     let mut stdout = StartedOutput::new(stdout);
+    let explicit_claim = cli.claim;
     let invocation = Box::pin(run(
         cli,
         explicit_config,
@@ -128,10 +150,11 @@ async fn execute(
         stderr,
     ));
     let (result, evidence) = if let Some(kind) = observe {
-        let (result, evidence) = admission::scope(command_outcome::observe(kind, invocation)).await;
+        let (result, evidence) =
+            admission::scope(explicit_claim, command_outcome::observe(kind, invocation)).await;
         (result, Some(evidence))
     } else {
-        (admission::scope(invocation).await, None)
+        (admission::scope(explicit_claim, invocation).await, None)
     };
     let (evidence, observed) = if kind.is_some() {
         (evidence, None)
@@ -477,6 +500,12 @@ async fn run(
     stdout_is_terminal: bool,
     stderr: &mut dyn Write,
 ) -> Result<Completion> {
+    // Before the statistics recorder exists: a refused client secret
+    // destination must not be written by any output, the recorder included.
+    let operator = operator.with_path(cli.operator_config.as_deref(), &std::env::current_dir()?);
+    if let Some((failure, json)) = managed::output_collision(&cli, &operator) {
+        return Ok(Completion::exit(failure.emit(json, stdout, stderr)?));
+    }
     let Some(stats) = cli.stats.clone() else {
         return run_resolved(
             cli,
@@ -543,6 +572,39 @@ async fn run_resolved(
         return complete_onboarding(result, *json, stdout, stderr);
     }
     let mut target = scope::resolve(&cli, &operator, &cwd, explicit_config, stderr)?;
+    if cli.claim {
+        let direct = matches!(
+            target.as_ref().map(|target| &target.binding),
+            Some(
+                targets::TargetBinding::DirectGraph { .. }
+                    | targets::TargetBinding::DirectRoot { .. }
+            )
+        );
+        let can_claim = command_outcome::kind(&cli) == Some(command_outcome::CommandKind::Write)
+            || matches!(
+                cli.command,
+                Command::Optimize(_)
+                    | Command::Index {
+                        command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
+                    }
+                    | Command::RebuildFullTextIndexes(_)
+                    | Command::Schema {
+                        command: SchemaCommand::UpgradeSystemColumns { check: false, .. },
+                        ..
+                    }
+            );
+        let drops_commit = matches!(
+            cli.command,
+            Command::Commit {
+                command: CommitCommand::Drop { .. }
+            }
+        );
+        if !direct || !can_claim || drops_commit {
+            color_eyre::eyre::bail!(
+                "--claim requires a direct graph command that publishes or a confirmed cleanup"
+            );
+        }
+    }
     let authentication = crate::operator_routing::authentication(&cli, &operator, target.as_ref())?;
     if let Some(target) = &mut target {
         let label = target.label().to_owned();
@@ -627,12 +689,17 @@ async fn dispatch(
             auth.token().await?;
         }
     }
+    let mut input = crate::input::Input {
+        reader: stdin,
+        is_terminal: stdin_is_terminal,
+    };
     if let Some(targets::ResolvedTarget {
         binding: targets::TargetBinding::Managed(binding),
         ..
     }) = &target
     {
-        if let Some(result) = managed::dispatch(&cli, binding, &operator, stderr).await {
+        if let Some(result) = managed::dispatch(&cli, binding, &operator, &mut input, stderr).await
+        {
             return Ok(Completion::exit(result.emit(stdout, stderr)?));
         }
     }
@@ -640,10 +707,6 @@ async fn dispatch(
         target
             .as_ref()
             .expect("operation applicability requires a target")
-    };
-    let mut input = crate::input::Input {
-        reader: stdin,
-        is_terminal: stdin_is_terminal,
     };
     match cli.command {
         Command::Login { .. } | Command::Logout { .. } => {
