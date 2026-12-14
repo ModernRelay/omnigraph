@@ -29,20 +29,20 @@ Writing `.gq` query files in Omnigraph.
 ## Linting
 
 ```bash
-omnigraph lint --schema schema.pg --query queries/signals.gq
+omnigraph lint --schema schema.pg --query queries/signals.gq --json
 ```
 
 Or lint against a local graph’s accepted schema:
 
 ```bash
-omnigraph lint --query queries/signals.gq --target ./graph.omni
+omnigraph lint --query queries/signals.gq --target ./graph.omni --json
 ```
 
-Lint returns:
+With `--json`, lint returns:
 - `"status": "ok"` — all queries passed
 - `"errors": N` — count of type errors (exit 1 when nonzero)
-- `"warnings": N` — count of `L201` warnings (a nullable property that no update query sets)
-- `"infos": N` — the canonical forms, each finding with its `fix`: `L203` (`count { } > 0` → `exists`), `L206` (nested `union` → flat), `L207` (`<e>` ends and alternation members in name order), `L208` (drop `asc`), `L209` (drop an alias equal to its column), `L210` (options in registry order, defaults dropped), `L211` (`bm25` over `terms(q, mode: any)` → the String), `L212` (`case … end` → nested `if`), `L217` (`$x is null desc, $x` → `$x nulls first`), `L218` (`knows{1,1}` → `knows`); warnings `L219` (a read shadows a registry row added later) and `L220` (two triples over one edge type that may match one edge: add `$b != $c`); `L204`/`L205` (`count { } >= 1` / `= 0`: same rows as `exists` / `not exists`, your choice). Write the canonical form
+- `"warnings": N` — count of per-query warnings in `results[].warnings` (such as a mutation that declares no params) plus `L201` findings in `findings` (a nullable property that no update query sets)
+- `"infos": N` — count of info findings: the canonical forms, each finding with its `fix`: `L203` (`count { } > 0` → `exists`), `L206` (nested `union` → flat), `L207` (`<e>` ends and alternation members in name order), `L208` (drop `asc`), `L209` (drop an alias equal to its column), `L210` (options in registry order, defaults dropped), `L211` (`bm25` over `terms(q, mode: any)` → the String), `L212` (`case … end` → nested `if`), `L217` (`$x is null desc, $x` → `$x nulls first`), `L218` (`knows{1,1}` → `knows`); warnings `L219` (a read shadows a registry row added later) and `L220` (two triples over one edge type that may match one edge: add `$b != $c`); `L204`/`L205` (`count { } >= 1` / `= 0`: same rows as `exists` / `not exists`, your choice). Write the canonical form
 
 Every refusal and canonical form in `--json` carries its `fix` and, when it
 is machine-applicable, `suggestion.edits`: the byte-range edits `--fix`

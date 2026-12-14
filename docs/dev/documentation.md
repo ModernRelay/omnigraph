@@ -354,7 +354,15 @@ Every release runs these steps in order.
    `release.yml` publishes the archives and the GitHub release from the
    snapshot. Apply the reviewed [release overview](#release-overviews) to the
    GitHub description. Record later editorial corrections in the overview.
-8. Open the next cycle: update `release.json` and the workspace package
+8. Verify distribution against the published stable tag. Check the Homebrew
+   archive checksums and the container tags. Run the cookbooks with the
+   released CLI and server. Compare both SDKs' bundled OpenAPI files with the
+   tag, run their live suites and verify the published packages' server
+   targets on npm and PyPI. Record any lag in the release PR. Check Studio's
+   tested range and compiler pin separately from its managed conformance
+   pin. The [registry policy](versioning.md#registry-publication-status)
+   governs Rust packages.
+9. Open the next cycle: update `release.json` and the workspace package
    version as described above.
 
 ## Review checklist

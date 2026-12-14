@@ -184,6 +184,8 @@ pub enum InsertError {
     InvalidUri { uri: String, message: String },
     #[error("graph '{0}' has a live serving transition and cannot initialize a new registry")]
     Transitioning(GraphKey),
+    #[error("policy invariants require a managed cluster deployment")]
+    UnmanagedPolicyInvariants,
 }
 
 struct RegistryState {

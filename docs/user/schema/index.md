@@ -258,6 +258,12 @@ omnigraph schema plan --schema next.pg --target ./graph.omni
 omnigraph schema apply --schema next.pg --target ./graph.omni
 ```
 
+Apply needs `main` to be the graph's only branch, and refuses while any other
+branch exists. A merge keeps its source branch, so merge with
+`omnigraph branch merge <name> --into main --delete-branch --target ./graph.omni`,
+or delete a merged branch with
+`omnigraph branch delete <name> --target ./graph.omni`, before applying.
+
 Supported changes include adding types, adding nullable properties, renaming
 nodes, edges, or properties with `@rename_from`, adding index declarations,
 widening an enum with new values, making a nullable property required, adding
@@ -309,7 +315,7 @@ Applying changed schema text, including comments or formatting, records the new
 source in one graph commit even when no table changes are needed. Applying the
 same accepted source again leaves the graph unchanged.
 
-Changes such as adding a required property to existing entities (add it nullable,
+Changes such as adding a required property to an existing type (add it nullable,
 then promote it), changing a property
 type (except enum widening and making a property required), changing edge endpoints, raising an edge's `@card` minimum or lowering its maximum, adding an
 edge type with a non-zero `@card` minimum from an existing node type, changing a
