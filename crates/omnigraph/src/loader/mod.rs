@@ -852,34 +852,31 @@ impl Omnigraph {
         // Fork-if-missing only when a base branch was explicitly given.
         // `requested == None` is `main`, which always exists.
         let mut branch_created = false;
-        // A check writes nothing, so it never forks the branch: against a
-        // missing target it reads the base the fork would start from.
-        let mut check_reads_base = false;
-        if options.check
-            && let (Some(target), Some(_)) = (requested.as_deref(), base_branch.as_deref())
+        let mut read_branch = requested.as_deref();
+        if let (Some(target), Some(base_name)) = (requested.as_deref(), base_branch.as_deref())
             && self.load_destination_missing(target).await?
         {
-            check_reads_base = true;
-        }
-        if !options.check
-            && let (Some(target), Some(base_name)) = (requested.as_deref(), base_branch.as_deref())
-            && self.load_destination_missing(target).await?
-        {
-            self.branch_create_from_as(crate::db::ReadTarget::branch(base_name), target, actor_id)
+            if options.check {
+                // A check reads the base in place of creating the fork.
+                // Authorize the same transfer before validating against it.
+                self.enforce_branch_create_from(base_name, target, actor_id)?;
+                read_branch = Some(base_name);
+            } else {
+                self.branch_create_from_as(
+                    crate::db::ReadTarget::branch(base_name),
+                    target,
+                    actor_id,
+                )
                 .await?;
-            branch_created = true;
-            // The implicit fork is durable before the load stages its rows.
-            fail(&LOAD_POST_BRANCH_CREATE_PRE_STAGE)
-                .map_err(OmniError::after_earlier_publication)?;
+                branch_created = true;
+                // The implicit fork is durable before the load stages its rows.
+                fail(&LOAD_POST_BRANCH_CREATE_PRE_STAGE)
+                    .map_err(OmniError::after_earlier_publication)?;
+            }
         }
         // Direct-to-target writes: no Run state machine, no `__run__` staging
         // branch. Cross-table OCC is enforced by the publisher's
         // `expected_table_versions` CAS inside the load attempt.
-        let read_branch = if check_reads_base {
-            base_branch.as_deref()
-        } else {
-            requested.as_deref()
-        };
         let mut outcome = self
             .load_direct_on_branch(
                 read_branch,

@@ -112,7 +112,8 @@ fn validate_bootstrap_bundle(
             "fresh serving bootstrap accepts cluster-scoped management policies only",
         ));
     }
-    execution::authorize_bootstrap_bundle(bundle, caller)
+    execution::authorize_bootstrap_bundle(bundle, caller)?;
+    Ok(())
 }
 
 async fn bootstrap_in_store(
@@ -121,6 +122,22 @@ async fn bootstrap_in_store(
     caller: &DeploymentCaller,
 ) -> Result<BootstrapServingReceipt, Diagnostic> {
     validate_bootstrap_bundle(bundle, caller)?;
+    for address in bundle.resources.keys() {
+        let policy =
+            omnigraph_policy::PolicyConfig::from_source(execution::source_for(bundle, address)?)
+                .map_err(|error| refusal("bootstrap_policy_required", error.to_string()))?;
+        if policy
+            .invariants
+            .contains(&omnigraph_policy::PolicyInvariant::NoNewGraphPermissions)
+        {
+            return Err(Diagnostic::error(
+                "policy_invariant_violation",
+                address,
+                "Serving bootstrap installs management policy only. Deploy the graph grants first, then enable no_new_graph_permissions in a separate deployment.",
+            ));
+        }
+    }
+
     store.require_fresh_bootstrap(false).await?;
     let (guard, lock_version) = store.acquire_bootstrap_lock().await?;
     // The lock is retained from this point, even if the second freshness read
@@ -542,6 +559,22 @@ mod tests {
             IdentityAuthorization::bootstrap_config_dir("principal:owner", dir.path()).unwrap(),
         );
         validate_bootstrap_bundle(&bundle, &allowed).unwrap();
+        // This path has no graphs whose intended grants it could capture.
+        fs::write(
+            dir.path().join("policy.yaml"),
+            format!("{POLICY}invariants: [no_new_graph_permissions]\n"),
+        )
+        .unwrap();
+        let frozen = capture_deployment(dir.path()).unwrap();
+        let error = bootstrap_in_store(&store, &frozen, &owner())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "policy_invariant_violation");
+        assert!(error.message.contains("no_new_graph_permissions"));
+        for path in [CLUSTER_LOCK_FILE, CLUSTER_STATE_FILE] {
+            assert!(!adapter.exists(&format!("{ROOT}/{path}")).await.unwrap());
+        }
+        fs::write(dir.path().join("policy.yaml"), POLICY).unwrap();
         fs::write(
             dir.path().join(CLUSTER_CONFIG_FILE),
             format!("version: 1\nstorage: {ROOT}\n"),

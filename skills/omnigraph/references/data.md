@@ -29,9 +29,16 @@ edits.
 > **`--mode` is required** — there is no default. Overwrite is destructive, so
 > the CLI never picks a mode for you.
 
-> **Check, skip and the report.** `load --check` (HTTP `check=true`, MCP `check`) runs every
+> **Before a remote check**, verify with `GET /healthz` that every backend runs 0.18.0
+> or later. Older servers can accept HTTP contract `0.14` and **write the data** despite
+> the flag. If unsure, do not send it.
+>
+> **Check, skip and the report.** `load --check` (`"check": true` in the JSON body of
+> `POST /load`, `check=true` on `POST /load/ndjson`, MCP `check`) runs every
 > validation and resolution (not staging or publication) and writes nothing, reporting what would
-> load with `status: checked` and `commit: null`. `load --on-error skip [--max-rejected N]`
+> load with `status: checked` and `commit: null`. Under policy it needs `change` on the target
+> and, for a missing target with `--from`, `branch_create` from the base to that target.
+> `load --on-error skip [--max-rejected N]`
 > (`POST /load/ndjson?on_error=skip`) rejects each fault one record carries by line (a bad line, an
 > unknown type or property, a missing required property or key, a value its type or `@range`,
 > `@check` or an enum refuses) and each edge to a rejected node (`endpoint rejected at line N`),
@@ -291,8 +298,12 @@ omnigraph commit list --target $REPO --branch main --json        # history
 > ID`, and before restarting the server release the lock the direct write
 > keeps: once that write has finished and its I/O has settled, read its
 > `lock_id` from `cluster status --target ROOT --json`, then
-> `cluster force-unlock <LOCK_ID> --target ROOT`. Data commands refuse an
-> inline cloud URI; an `s3://` root reaches only cluster and maintenance
-> commands, except a graph shallow clone: `--base s3://BASE` with an inline
-> `s3://` clone root reaches graph reads and writes, and every reopen of the
-> clone passes the same `--base`.
+> `cluster force-unlock <LOCK_ID> --target ROOT`. An inline `s3://` graph (no
+> `--graph`) serves the direct reads and `init`, `schema apply` and `load`; the
+> reads and `load` also take an `s3://` cluster root with `--graph`, and such a
+> `load` takes the cluster's admission lock and keeps it;
+> `mutate`, `branch create|delete|merge`, `commit publish|drop`,
+> `blob put|clear` and `changes` on cloud storage go through a server. A graph
+> shallow clone, `--base s3://BASE` with an inline `s3://` clone root, also
+> reaches graph reads and writes, and every reopen of the clone passes the
+> same `--base`.
