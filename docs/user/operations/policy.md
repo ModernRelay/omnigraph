@@ -1,10 +1,9 @@
 # Authorization and actors
 
 Omnigraph uses Cedar policy bundles to authorize graph, server, and cluster
-configuration actions.
-Policies are declared in `cluster.yaml` and installed by `cluster apply`.
-Servers load applied policies at startup and activate policy changes during
-live deployment, including changes to existing graphs.
+configuration actions. Policies are declared in `cluster.yaml` and installed by
+`cluster apply`. Servers load applied policies at startup and activate policy
+changes during live deployment, including changes to existing graphs.
 
 ## Actions
 
@@ -215,13 +214,12 @@ group. Cluster reports flag incomplete indirect read warnings above 16 MiB
 with `policy_analysis_failed`. Warnings are advisory. To reject a change, declare
 [cluster policy invariants](policy-changes.md#block-unwanted-changes).
 
-An actor who cannot query or export protected `main` might be able to
-create an unprotected branch from it and query the inherited snapshot.
-Check all of the actor's groups together. The check includes export,
-merge and possible future branches. It excludes creating `main`, which
-already exists. A load that forks requires the same creation grant.
-The check does not predict which rows survive a merge or consider sharing
-between different actors.
+An actor who cannot query or export protected `main` might be able to create an
+unprotected branch from it and query the inherited snapshot. Check all of the
+actor's groups together. The check includes export, merge and possible future
+branches. It excludes creating `main`, which already exists. A load that forks
+requires the same creation grant. The check does not predict which rows survive
+a merge or consider sharing between different actors.
 
 Before changing grants, [compare the applied and proposed policies](policy-changes.md)
 with `cluster plan`. Someone who can create a branch today might gain
@@ -257,23 +255,21 @@ With the [readers policy](#bind-a-policy), `act-alice` gets:
   OAuth client it was issued to. The actor stays the person's
   `principal:<id>`, so policy decides alike for every client a person uses.
 - `graph_wide` lists actions allowed with neither branch named. One rule
-  must allow the action with every applicable scope omitted or set to `any`.
-  Separate rules for protected and unprotected branches can cover all named
-  branches while leaving the action out of `graph_wide`. See `actions` for
-  the decision on a particular branch or pair.
-  `read` here also decides the reads that name no branch: listing branches, the
-  schema, `show` and `commit show`. A commit list authorizes `read` on its
-  branch, `main` when the query names none.
-- With `branch`, `actions` lists the actions allowed on it: `read`, `export`,
-  `change` and `maintain` (served optimize asks it on `main`), and
-  `branch_delete`, `commit_publish`, `commit_drop` and `schema_apply` with that
-  branch as their target. Schema apply and the
-  system-column upgrade target `main` only, and a storage upgrade authorizes
-  each live branch, so `schema_apply` on another branch does not make schema
-  apply possible there. The direct CLI also checks `branch_claim` for an
-  explicit `--claim`. The access report omits that direct action.
-- With `target_branch` as well, `actions` also lists `branch_create` from
-  `branch` into the target and `branch_merge` of `branch` into it.
+must allow the action with every applicable scope omitted or set to `any`.
+Separate rules for protected and unprotected branches can cover all named
+branches while leaving the action out of `graph_wide`. See `actions` for the
+decision on a particular branch or pair. `read` here also decides the reads that
+name no branch: listing branches, the schema, `show` and `commit show`. A commit
+list authorizes `read` on its branch, `main` when the query names none. - With
+`branch`, `actions` lists the actions allowed on it: `read`, `export`, `change`
+and `maintain` (served optimize asks it on `main`), and `branch_delete`,
+`commit_publish`, `commit_drop` and `schema_apply` with that branch as their
+target. Schema apply and the system-column upgrade target `main` only, and a
+storage upgrade authorizes each live branch, so `schema_apply` on another branch
+does not make schema apply possible there. The direct CLI also checks
+`branch_claim` for an explicit `--claim`. The access report omits that direct
+action. - With `target_branch` as well, `actions` also lists `branch_create`
+from `branch` into the target and `branch_merge` of `branch` into it.
 
 The route evaluates the installed policy for the caller's resolved actor, each
 action shaped as the route that performs it shapes it, so it answers exactly as
