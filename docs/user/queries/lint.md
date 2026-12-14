@@ -25,7 +25,7 @@ and `suggestion`, the same fix as byte-range edits of the source.
 
 | Code | Severity | Finding |
 |---|---|---|
-| `L219` | warning | a read named like a registry row added after GQ 3's first release: in its file every call of the name reads the read, and the row is unreachable there; rename the read to call the row |
+| `L219` | warning | a read named like a registry row added after Omnigraph 0.19.0: in its file every call of the name reads the read, and the row is unreachable there; rename the read to call the row |
 | `L220` | warning | two single-hop triples over one edge type that meet at one node with no `!=` between their other ends or their edges, so both may match one edge (`$a knows $b, $a knows $c` binds `$b` and `$c` to one node too); write `$b != $c` if two edges are meant |
 
 Neither has a fix: whether to rename the read, and which inequality is
@@ -118,6 +118,6 @@ An older keyed `insert T { … }` still compiles, as a strict insert that fails
 with `key_conflict` on an existing key where the older release replaced the
 row. No refusal prints that respelling, so `--fix` leaves it: write
 `replace T { … }` where the whole row is meant
-([Upgrading to GQ 3](upgrading-to-gq3.md)). A binding's property braces,
-`$p: Person { name: $n }`, are GQ 3 too, so `--fix` leaves them as written;
+([Upgrading queries](upgrading-queries.md)). A binding's property braces,
+`$p: Person { name: $n }`, are current too, so `--fix` leaves them as written;
 a fix of a test written in them writes the binding and its tests out.

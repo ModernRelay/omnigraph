@@ -19,8 +19,8 @@ the construct to use, not the rule broken; with no fix, the decision is named.
 
 The one-line `error` text is the code and the expectation in the legacy form
 (`parse error: …`, `type error: T6: …`, `plan error: P002: …`); the other
-fields travel beside it. Codes that moved in GQ 3 are listed in
-[Upgrading queries to GQ 3](upgrading-to-gq3.md#moved-error-codes).
+fields travel beside it. Codes that moved in Omnigraph 0.19.0 are listed in
+[Upgrading queries](upgrading-queries.md#moved-error-codes).
 
 ## Every refusal in one pass
 
@@ -192,7 +192,7 @@ expected format instead, without an edit.
 | `Q014` | A spelling from another language (`==`, `&&`, `!`, `count(*)`, `like`, `\|\|`, `<>`, a single-quoted string, a keyword or function name in another letter case, …); the fix prints the GQ form. `case` is the one other spelling accepted ([other spellings](functions.md#other-accepted-spellings)). |
 | `Q015` | A form the language does not have yet; the message names it: a type test `$x is T` or `$x is not T`, a union binding `$x: A \| B`, a type-variable binding `$x: $t`, `offset`, `returning`, … |
 | `Q016` | Two elements, return items, order keys, call arguments or assignments are separated by whitespace alone; the fix is the comma. |
-| `Q010`, `Q017`, `Q018`, `Q021`, `Q022` | Retired, their numbers never reused: `Q010` refused a binding's property braces, which GQ 3 keeps as the binding and its equality tests (`Q027` refuses braces holding anything else); `Q017` moved a test into a `where`, which GQ 3 does not have (`Q025` moves it back); `Q018` admitted a bare alias in `order` (`Q024`); `Q021` asked for `name = value` (`Q023`); `Q022` refused `as $n`, now the only spelling of an alias (`Q026`). |
+| `Q010`, `Q017`, `Q018`, `Q021`, `Q022` | Retired, their numbers never reused: `Q010` refused a binding's property braces, which the language keeps as the binding and its equality tests (`Q027` refuses braces holding anything else); `Q017` moved a test into a `where`, which the language does not have (`Q025` moves it back); `Q018` admitted a bare alias in `order` (`Q024`); `Q021` asked for `name = value` (`Q023`); `Q022` refused `as $n`, now the only spelling of an alias (`Q026`). |
 | `Q019` | A call named by a keyword or a reserved word (`exists(x)`, `where(…)`, `and(a, b)`), or `from` over a parenthesized relation. |
 | `Q020` | A read body's parts are missing, misplaced or unbraced. |
 | `Q023` | A named argument written `name = value`, `@budget(plan = 100)`; the fix is `name: value`, as in calls and schemas. |

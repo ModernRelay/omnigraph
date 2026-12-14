@@ -15,8 +15,8 @@ server and integrations together. See [server policy](server-policy.md).
 `omnigraph version` and `omnigraph-server --version` print the GQ language
 version, `gq-language 3.0`
 (`gq_language: "3.0"` in `--json` and in `/healthz`); a binary that reports
-none is a GQ language 2 build, which speaks the older query syntax under the
-same version and contract numbers.
+none is a release before 0.19.0, which speaks the older query syntax under
+the same version and contract numbers.
 
 ## Storage formats this binary serves
 

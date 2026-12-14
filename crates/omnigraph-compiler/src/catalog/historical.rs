@@ -1,4 +1,4 @@
-//! A read at an earlier commit sees the schema accepted there (RFC GQ 3,
+//! A read at an earlier commit sees the schema accepted there (the query language RFC,
 //! axiom A2): each property under its current name through its stable
 //! identity, and only the properties whose identities exist at the commit.
 //! [`Catalog::at_commit`] is the one place that decides that shape, before

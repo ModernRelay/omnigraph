@@ -73,8 +73,8 @@ search output carries those columns. A graph whose schema already declared
 either name before this reservation keeps opening; only new schemas are
 refused.
 
-On edge types the names `from` and `to` are also reserved, since GQ 2
-assigned endpoints with them; a write assigns them as `@src` and `@dst`. A node type and an edge type may share a name; a write's `@src`/`@dst` assignments then select the edge type ([mutations](../mutations/index.md)).
+On edge types the names `from` and `to` are also reserved, since queries
+before Omnigraph 0.19.0 assigned endpoints with them; a write assigns them as `@src` and `@dst`. A node type and an edge type may share a name; a write's `@src`/`@dst` assignments then select the edge type ([mutations](../mutations/index.md)).
 An edge type may not be named `In`, `And`, `Or`, `Not`, `Is` or `Null`, since its triple spelling would be a [reserved word](../queries/index.md#boolean-expressions-and-nulls).
 `init`, `schema plan`, `schema apply` and `cluster plan` refuse such a schema, naming the edge, with the fix that renames it under `@rename_from`; an accepted schema that declares one still opens.
 

@@ -63,7 +63,7 @@ key). Name rules depend on the graph's vintage:
   `__src`/`__dst` on edges, and Lance's virtual column names (`_rowid`,
   `_rowaddr`, …). Other `_` names are still accepted there, but they block
   `schema upgrade-system-columns`.
-- **All vintages:** `from` and `to` are reserved edge property names (GQ 2's
+- **All vintages:** `from` and `to` are reserved edge property names (the earlier
   endpoint assignments; writes assign `@src` and `@dst`), and
   `_distance`/`_score` are refused as property names. An edge named `In`,
   `And`, `Or`, `Not`, `Is` or `Null` is refused at admission (its triple

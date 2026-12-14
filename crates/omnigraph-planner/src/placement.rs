@@ -1,4 +1,4 @@
-//! The placement law: where a test's conjunct runs (the GQ 3 RFC, section
+//! The placement law: where a test's conjunct runs (the query language RFC, section
 //! 3, order of evaluation).
 //!
 //! A scope's elements run in written order, and a test's conjuncts filter

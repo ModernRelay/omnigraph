@@ -1,4 +1,4 @@
-//! The plan budget's meter (the GQ 3 RFC, section 2, `Call` and the plan
+//! The plan budget's meter (the query language RFC, section 2, `Call` and the plan
 //! budget; invariant 11).
 //!
 //! A declaration's plan budget, `@budget(plan: n)` or

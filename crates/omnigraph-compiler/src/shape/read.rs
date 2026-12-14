@@ -1,4 +1,4 @@
-//! A core read as the planner lowers it (the GQ 3 RFC,
+//! A core read as the planner lowers it (the query language RFC,
 //! section 11, "One IR").
 //!
 //! The type checker types one core term per read ([`CoreRead`]). [`ReadShape::of`] decomposes it into what the logical
@@ -61,7 +61,7 @@ pub struct ReadShape {
     /// planning, so the plan's cut is that value and a replay folds the
     /// value its own value table holds.
     pub limit_param: Option<String>,
-    /// The match's columns in written column order (the GQ 3 RFC, section
+    /// The match's columns in written column order (the query language RFC, section
     /// 2, `Order`'s tie rule): the order the core term adds them, which the
     /// steps' run order need not keep (an `optional` and a `union` run after
     /// the scope's traversals). The tie rule orders reference columns by it.
@@ -274,7 +274,7 @@ pub enum PatternStep {
         /// row, and nothing moves below it (A3).
         fails: bool,
     },
-    /// `from rrf(arm, …)`, the core's `Fuse` (the GQ 3 RFC,
+    /// `from rrf(arm, …)`, the core's `Fuse` (the query language RFC,
     /// section 4, Fusion): each arm is its own pipeline from nothing, the
     /// steps the same ranking would take standing alone, ending on the rows
     /// it ranks; every arm binds `target`, a node of `target_type`. Each arm
@@ -359,7 +359,7 @@ impl ArmRank {
 }
 
 /// What a `from` over an inline read with its own aggregate, `distinct`,
-/// `order` or `limit` returns (the GQ 3 RFC, section 3: an
+/// `order` or `limit` returns (the query language RFC, section 3: an
 /// inner `order` and `limit` belong to the inner read, so an outer test
 /// never widens the inner cut and an outer `limit` never becomes it).
 ///
@@ -396,7 +396,7 @@ pub struct InnerRead {
     /// vote), per outer row when the read is correlated.
     pub window: Option<TargetWindow>,
     /// A called read's `limit $k` bound to an argument computed in the
-    /// caller's scope (the GQ 3 RFC, section 2, `Call`: an argument is
+    /// caller's scope (the query language RFC, section 2, `Call`: an argument is
     /// evaluated in the caller's scope and bound to the parameter): the cut
     /// is that value, evaluated on each outer row (once, uncorrelated), and
     /// a value that is no count in `0..` refuses the read's input.

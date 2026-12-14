@@ -16311,7 +16311,7 @@
               "string",
               "null"
             ],
-            "description": "The GQ language version this server compiles, `major.minor` (`\"3.0\"`).\nA server that omits the field is a GQ language 2 build."
+            "description": "The GQ language version this server compiles, `major.minor` (`\"3.0\"`).\nA server that omits the field is a release before Omnigraph 0.19.0."
           },
           "internal_schema_version": {
             "type": "integer",

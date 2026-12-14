@@ -68,7 +68,7 @@ impl StoredQuery {
 /// under this release (a parse or a type refusal, or a declaration the
 /// registry key does not name). The graph stays served; this query alone is
 /// unavailable, listed with its refusal, and invoking it answers that
-/// refusal (the GQ 3 RFC, Compatibility).
+/// refusal (the query language RFC, Compatibility).
 #[derive(Debug, Clone)]
 pub struct UnavailableQuery {
     pub name: String,

@@ -772,7 +772,7 @@ pub struct EarlierGroupChange {
 
 /// The first group of `write` whose selection reads a table an earlier group
 /// changes, or `None`. Every group selects on the write's one snapshot (the
-/// GQ 3 RFC, section 2, the sinks), so such a group would read the table as
+/// query language RFC, section 2, the sinks), so such a group would read the table as
 /// it was before the earlier group's effects, where reading it after them
 /// would answer differently; the type checker refuses it (`T91`). A group
 /// with no `match` selects nothing, and a statement's keyed effects (an

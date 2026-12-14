@@ -51,13 +51,13 @@ pub use ir::ParamMap;
 /// `(2, 2)` adds the `as commit` clause and the `commit publish` / `commit drop`
 /// statements (`docs/rfcs/2026-10-10-unpublished-graph-commits.md`);
 /// `(2, 3)` adds `branch create <name> from commit "<id>"`;
-/// `(3, 0)` is GQ 3, which replaces the
-/// language whole.
+/// `(3, 0)` removes forms earlier versions accepted (Omnigraph 0.19.0).
 pub const GQ_LANGUAGE_VERSION: (u16, u16) = (3, 0);
 
 /// [`GQ_LANGUAGE_VERSION`] rendered `major.minor` (`"3.0"`): the one spelling
 /// `omnigraph version` and `/healthz` report as `gq_language`, so an operator
-/// can tell builds apart; a binary that reports none is a GQ language 2 build.
+/// can tell builds apart; a binary that reports none is a release before
+/// Omnigraph 0.19.0.
 pub fn gq_language_version() -> String {
     let (major, minor) = GQ_LANGUAGE_VERSION;
     format!("{major}.{minor}")

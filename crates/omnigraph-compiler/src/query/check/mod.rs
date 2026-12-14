@@ -1,4 +1,4 @@
-//! The type checker (the GQ 3 RFC, sections 2, 3 and 5).
+//! The type checker (the query language RFC, sections 2, 3 and 5).
 //!
 //! It reads the parse tree ([`crate::query::syntax`]) of one source unit and
 //! types every declaration into the core IR ([`crate::ir::core`]), or
@@ -1818,7 +1818,7 @@ impl Scope {
 }
 
 /// The order keys with each `is null` key followed by the key it tests
-/// read as that key with its nulls placed (the GQ 3 RFC, section 6):
+/// read as that key with its nulls placed (the query language RFC, section 6):
 /// `$x is null desc, $x` is `$x nulls first` and `$x is null, $x desc` is
 /// `$x desc nulls last`, so the sugar and its desugaring are one typed term.
 fn null_keys_folded(order: Vec<(SExpr, bool, Option<bool>)>) -> Vec<(SExpr, bool, Option<bool>)> {
@@ -8394,7 +8394,7 @@ fn endpoint_respelling(end: &str, at: &SourceSpan) -> E {
     let fixed = if end == "from" { "@src" } else { "@dst" };
     let mut d = QueryDiagnostic::typecheck(
         T11,
-        format!("an edge's endpoints are assigned as `@src` and `@dst`; `{end}:` is GQ 2's spelling of `{fixed}:`"),
+        format!("an edge's endpoints are assigned as `@src` and `@dst`; `{end}:` is the earlier spelling of `{fixed}:`"),
     )
     .with_fix(format!("{fixed}: <endpoint>"));
     if at.end > at.start {
@@ -9195,7 +9195,7 @@ fn untyped_list_refusal() -> E {
     )
 }
 
-/// A `null` whose type nothing fixes (the GQ 3 RFC, section 5).
+/// A `null` whose type nothing fixes (the query language RFC, section 5).
 fn untyped_null_refusal() -> E {
     err_fix(
         T7,

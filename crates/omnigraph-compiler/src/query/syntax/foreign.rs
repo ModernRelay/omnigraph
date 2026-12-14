@@ -1,5 +1,5 @@
 //! The foreign-habit table of the query front end
-//! (the GQ 3 RFC, section 5).
+//! (the query language RFC, section 5).
 //!
 //! Some habits an agent brings from other languages are lexical: a grammar
 //! rule cannot hold them without admitting them (`==`, `&&`, `!`, `?x`, an

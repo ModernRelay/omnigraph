@@ -234,7 +234,7 @@ fn parse_schema_diagnostic_with_modes(
     Ok(schema)
 }
 
-/// The words the query grammar owns between and after operands (the GQ 3
+/// The words the query grammar owns between and after operands (the query language
 /// RFC, section 3): no edge's triple spelling, its name with the first
 /// letter lower-cased, is one, so a query's tokens tell a triple from a
 /// test. The set is closed.

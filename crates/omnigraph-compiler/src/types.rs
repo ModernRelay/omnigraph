@@ -254,7 +254,7 @@ pub enum IndexDeclaration {
 }
 
 /// One index a one-column `@index` or `@key` declaration builds on a node
-/// property (the GQ 3 RFC, section 4, "Scalar indexes"): a
+/// property (the query language RFC, section 4, "Scalar indexes"): a
 /// BTREE for equality, ranges and order, a BITMAP for an enum or `Bool`, a
 /// LABEL_LIST for a list's `in`, an NGRAM for a String's `contains`, the
 /// full-text inverted index, or a vector index.

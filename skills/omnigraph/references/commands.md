@@ -366,7 +366,7 @@ a null `graph_commit_id`. Read `indexes` (`kind`, `action`: `built` or
 `refreshed`) and `pending_indexes`: vector properties with no vectors. No
 query reads a full-text index, so its coverage is never pending and the build
 never recommends `index rebuild --kind full-text`, after which a binary before
-GQ 3 refuses full-text reads until its own rebuild. Only those are pending: a rebuild that fails for another reason, a storage
+Omnigraph 0.19.0 refuses full-text reads until its own rebuild. Only those are pending: a rebuild that fails for another reason, a storage
 failure for one, fails the command.
 No query waits on it: matching and `bm25` read the rows, not the index.
 

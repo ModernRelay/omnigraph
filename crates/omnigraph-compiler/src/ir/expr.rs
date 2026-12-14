@@ -2273,7 +2273,7 @@ impl std::fmt::Debug for IRExpr {
     }
 }
 
-/// The scalar registry rows an expression calls (the GQ 3 RFC,
+/// The scalar registry rows an expression calls (the query language RFC,
 /// section 2). A comparison row (`contains`, `starts_with`), a search
 /// predicate and `now()` keep their own nodes; these are the rows with no
 /// other spelling.
@@ -2568,7 +2568,7 @@ impl IROrdering {
     }
 
     /// Whether the fixed value order puts nulls first in a key of this
-    /// direction. Null follows every value (the GQ 3 RFC, section 2), so an
+    /// direction. Null follows every value (the query language RFC, section 2), so an
     /// ascending key puts nulls last and a descending key, which reverses
     /// the order, puts them first. Every sort that follows the fixed order
     /// (an order key with no written placement, the tie rule, a list in

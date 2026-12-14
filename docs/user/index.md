@@ -15,7 +15,7 @@ deployment.
 - [Schema language](schema/index.md) and [schema migration codes](schema/migration-codes.md)
 - [Query language](queries/index.md), [functions and operators](queries/functions.md), [session settings](queries/settings.md), [explain](queries/explain.md), [cost decisions](queries/cost-decisions.md), [explaining a load statement](queries/explain-load.md), [lint](queries/lint.md), and the [engine catalogue](queries/catalogue.md)
 - [Traversal patterns and edge selections](queries/traversal.md)
-- [Diagnostics](queries/diagnostics.md) and [upgrading queries to GQ 3](queries/upgrading-to-gq3.md)
+- [Diagnostics](queries/diagnostics.md) and [upgrading queries](queries/upgrading-queries.md)
 - [Mutations and loading](mutations/index.md), [conditional mutations](mutations/conditional.md) and [load check, skip and report](mutations/load-check-and-report.md)
 - [Search](search/index.md), [fusion](search/fusion.md), [full-text analyzers](search/analyzers.md), [vector distances](search/distances.md) and [embeddings](search/embeddings.md)
 - [Blob values](blobs.md)

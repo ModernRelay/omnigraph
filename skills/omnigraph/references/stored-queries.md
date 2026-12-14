@@ -53,7 +53,7 @@ omnigraph queries list --target prod --graph dev --json # a server's GET /graphs
   invoking it answers 409 `stored_query_unavailable` with the same diagnostic.
   `OMNIGRAPH_STRICT_STORED_QUERIES=1` instead quarantines the graph
   (`invalid_stored_queries`); startup is fatal when no healthy graph remains
-  or `--require-all-graphs` is set. To upgrade across GQ 3: validate with the
+  or `--require-all-graphs` is set. To upgrade to Omnigraph 0.19.0: validate with the
   new binary, rewrite the failing sources from their fixes (`omnigraph lint
   --fix --config <dir>` applies them), and apply the rewritten registry in the
   same step as the binary switch.

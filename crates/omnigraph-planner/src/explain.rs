@@ -32,7 +32,7 @@ use crate::validate::ValidationSummary;
 /// Version 8: the write node kind `DeltaSource` was added (a write's staged
 /// delta of one table, the leaf under its `Validate`), and `operation`
 /// carries `write` and `committed` for a write.
-/// Version 9 (GQ 3): the node kind `RankFuse` was removed and `Fuse` added,
+/// Version 9 (Omnigraph 0.19.0): the node kind `RankFuse` was removed and `Fuse` added,
 /// a fusion of 2 to 16 arm subtrees, each naming how it ranks its targets,
 /// and the node kinds `TargetCut`, `Score`, `Let`, `Union`, `OptionalJoin`
 /// and `Correlate` were added, and `TextSearch` was removed.

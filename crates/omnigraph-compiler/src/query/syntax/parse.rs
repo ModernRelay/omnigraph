@@ -1,4 +1,4 @@
-//! The parser (the GQ 3 RFC, sections 5, 6 and 7).
+//! The parser (the query language RFC, sections 5, 6 and 7).
 //!
 //! [`parse_source`] parses a source into the surface tree ([`super`]). Every refusal is a [`Refusal`]: a
 //! diagnostic whose `suggestion` holds byte-range edits of the original
@@ -3369,7 +3369,7 @@ fn element_span(p: &Pair<Rule>) -> SourceSpan {
 }
 
 /// The message of `Q025`, a `where` in any scope.
-const WHERE_MESSAGE: &str = "`where` is not GQ 3: a test is an element of the `match` list, joined to the others by `and`; its expression moves into the list as the last element";
+const WHERE_MESSAGE: &str = "`where` is not GQ: a test is an element of the `match` list, joined to the others by `and`; its expression moves into the list as the last element";
 
 /// `Q025` for the `where`s of one element list, when they are its only
 /// problem: each expression appended to the list as its last element, the

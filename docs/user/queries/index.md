@@ -8,8 +8,8 @@ statement, never beside a declaration: a branch statement (`branch create`,
 History](../branching/index.md)) or `show`. An `explain` statement, which
 answers a read's plan instead of its rows ([Explain](explain.md)), ends its
 file, after any declarations its read calls. Any of them may open with [session
-settings](#session-settings) lines. A source written before GQ 3 no longer
-compiles: see [Upgrading queries to GQ 3](upgrading-to-gq3.md).
+settings](#session-settings) lines. A query written before Omnigraph 0.19.0 that uses
+a removed form no longer compiles: see [Upgrading queries](upgrading-queries.md).
 
 ```gq
 query engineers($title: String) @description("People with a title") {

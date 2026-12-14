@@ -1,9 +1,10 @@
-# Upgrading queries to GQ 3
+# Upgrading queries
 
-GQ 3 replaces the query language. This release parses GQ 3 only: a source
-declares no language version, and there is no older parser. A source written
-for an earlier release fails to compile like any other invalid source, and
-most older forms that GQ 3 refuses print a fix, as text and, where one edit
+Omnigraph 0.19.0 changes the query language, GQ: some forms that earlier
+releases accepted are removed, and this release parses the current language
+only. A source declares no language version, and there is no older parser. A
+query written before Omnigraph 0.19.0 that uses a removed form fails to
+compile like any other invalid source, and most removed forms print a fix, as text and, where one edit
 set makes the text legal, as byte-range edits ([Diagnostics](diagnostics.md)). `omnigraph lint --fix` applies those fixes
 to a file, a directory or a cluster configuration's stored queries
 ([Lint](lint.md#fix)):
@@ -19,8 +20,8 @@ that text still compiles (the map's `insert` row).
 
 ## Stored queries at upgrade
 
-An older server cannot load GQ 3 sources, and this release cannot load
-older ones, so a deployment's stored queries change in the same step as the
+A server before Omnigraph 0.19.0 cannot load sources in the current
+language, and this release cannot load sources that use a removed form, so a deployment's stored queries change in the same step as the
 binary:
 
 1. **Validate with the new binary first.** Before stopping anything, run the
@@ -38,7 +39,7 @@ binary:
    server, apply the bundle directly with the new CLI (`omnigraph cluster
    apply --target <cluster-root> --config <bundle>`; direct apply requires
    stopped serving), then start the new server. The old server never reads
-   a GQ 3 source. The new CLI and server report `gq_language` `3.0`
+   a rewritten source. The new CLI and server report `gq_language` `3.0`
    (`omnigraph version`, `GET /healthz`); an old one reports none
    ([Verify](../install.md#verify)).
 
@@ -66,14 +67,14 @@ of a stored file fails, as before this release, and with
 
 ## The respelling map
 
-Each row is an older form, the GQ 3 form, and the refusal that prints the
-fix.
+Each row is an older form, the current form, and the refusal that prints
+the fix.
 
-| Older form | GQ 3 | Code |
+| Older form | Current form | Code |
 |---|---|---|
 | `mutation name(…) { … }` | `query name(…) { … }` | `Q009` |
 | a filter clause in `match` or a block, `match { $p: Person  $p.age > 30 }` | the same clause in its place, a test of the list, with commas: `match { $p: Person, $p.age > 30 }` | `Q016` |
-| `$x: T { p: v }` over a list property, which GQ 2 matched by membership | `$x: T, "v" in $x.p`: braces stay GQ 3, meaning `$x: T, $x.p = v`, equality only, so a list compared with an element is refused and the fix writes the binding and its tests out | `T7` |
+| `$x: T { p: v }` over a list property, which earlier releases matched by membership | `$x: T, "v" in $x.p`: the braces stay, meaning `$x: T, $x.p = v`, equality only, so a list compared with an element is refused and the fix writes the binding and its tests out | `T7` |
 | elements, `return` items, order keys, arguments or assignments separated by whitespace | commas | `Q016` |
 | `not { P }` | `not exists { P }`, a test where it stands | `Q012` |
 | `not { φ }`, a block holding only filters, `not { $p.age > 30 }` | `not coalesce(φ, false)`, which keeps the rows a null `φ` kept | `Q012` |
@@ -136,7 +137,7 @@ query near($v: Vector(3)) {
 }
 ```
 
-| Older form | GQ 3 |
+| Older form | Current form |
 |---|---|
 | `order { nearest($d.e, $q) }  limit n` | `from nearest($pop, $d.e, $q, k: n) as $distance` and `order { $distance }`; the window `k` and the `limit` are separate values |
 | `order { bm25($d.t, $q) }`, a bare rank key sorting descending | `from bm25($pop, $d.t, $q) as $score` and `order { $score desc }` |
@@ -159,7 +160,7 @@ population instead ([Fusion](../search/fusion.md#populations)).
 A code keeps its meaning, so a refusal that changed meaning took another
 code. Scripts and agents that match codes need these changes.
 
-| Before | Situation | GQ 3 |
+| Before | Situation | Now |
 |---|---|---|
 | `T2` | a property the type does not declare, read in a query (`$p.id`) | `T6` |
 | `T11` | a property or meta-field the type does not have, in a write's filter | `T6`; an assignment of one stays `T11` |
@@ -254,7 +255,7 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   every row whether its test holds or not: move the test out of it if it
   should filter, or delete the `optional`.
 - `fuzzy(f, q, n)` with `n` above 2 is refused: its `T6` edit writes
-  `max_edits: n`, which is then `T71` (`max_edits` is 0 to 2) with no edit. The older release searched with any budget, and no GQ 3 form
+  `max_edits: n`, which is then `T71` (`max_edits` is 0 to 2) with no edit. The older release searched with any budget, and no current form
   matches more than two edits; choose a budget of 2 or less by hand, which
   can match fewer rows.
 - Three texts the older release refused now run: an empty list `[]` assigned

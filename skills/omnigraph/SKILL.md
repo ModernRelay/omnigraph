@@ -22,7 +22,7 @@ Every section ends with the file that holds the rest; print one with
 | Setting up for a new user: install, first graph, next steps | `references/onboarding.md` |
 | `.pg` syntax, types, constraints; `schema plan`/`apply` | `references/schema.md` |
 | Designing or reviewing a schema | `references/schema-design.md` |
-| `.gq` reads, traversal, aggregates, mutations, grammar; rewriting a pre-GQ 3 source | `references/queries.md` |
+| `.gq` reads, traversal, aggregates, mutations, grammar; rewriting a source written before Omnigraph 0.19.0 | `references/queries.md` |
 | `mutate` or `load`, load modes, review branches | `references/data.md` |
 | Commits, history, diffs, change feeds | `references/changes.md` |
 | Full-text and vector search, embeddings | `references/search.md` |
@@ -163,7 +163,7 @@ query team_contributors($team: String) {
   Run an inline one: `omnigraph query -e 'query q() { … }' --target …`.
 
 More: `references/queries.md` (traversal, blocks, grammar facts, rewriting a
-pre-GQ 3 source), `references/search.md`.
+source written before Omnigraph 0.19.0), `references/search.md`.
 
 ## Mutations
 

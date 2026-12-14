@@ -2875,7 +2875,7 @@ pub struct HealthOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_version: Option<String>,
     /// The GQ language version this server compiles, `major.minor` (`"3.0"`).
-    /// A server that omits the field is a GQ language 2 build.
+    /// A server that omits the field is a release before Omnigraph 0.19.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gq_language: Option<String>,
 }

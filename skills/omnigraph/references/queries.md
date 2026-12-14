@@ -157,7 +157,7 @@ query recent_signals() {
 ```
 
 An order key's nulls come last ascending and first descending (null follows
-every value, as in Cypher and PostgreSQL; GQ 2 put them first ascending); write
+every value, as in Cypher and PostgreSQL; releases before 0.19.0 put them first ascending); write
 `nulls first` or `nulls last` after the key to place them
 (`order { $s.score desc nulls last }`). Only that key's nulls move: rows
 whose key is null fall to the later keys.
@@ -651,7 +651,7 @@ query link_signal_forms_pattern($signal: String, $pattern: String) {
 ```
 
 A propertyless edge needs only `@src` and `@dst`, the logical endpoint IDs or
-bound references; GQ 2's `from:` and `to:` are refused (`T11`) with that
+bound references; the earlier `from:` and `to:` are refused (`T11`) with that
 fix. GQ has no nested `data {}` block. A test reads the same names:
 `match { $x: FormsPattern, $x.@src = $signal }  delete $x`.
 
@@ -775,7 +775,7 @@ Outcome and receipt semantics differ from data mutations; see
 
 ## Upgrading from the Older Syntax
 
-The release parses GQ 3 only. A stored query that no longer compiles is
+Omnigraph 0.19.0 removes older query forms. A stored query that no longer compiles is
 unavailable while the rest of its graph serves, and the boot log, `queries
 validate --json` and `cluster plan --json` give its code, position, fix and
 byte edits. `omnigraph lint --fix` applies those fixes to files, a directory
@@ -784,11 +784,11 @@ or `--config <dir>`; it leaves a refusal with no fix, a `needs_review` fix
 `replace` (it compiles, and fails with `key_conflict` on an existing key).
 Rewrite what it leaves from the fix and this map:
 
-| Older form | GQ 3 | Code |
+| Older form | Current form | Code |
 |---|---|---|
 | `mutation name(…)` | `query name(…)` | `Q009` |
 | a filter clause in `match` or a block | the clause kept in place as a test, with commas | `Q016` |
-| `$x: T { p: v }` over a list property (GQ 2 matched membership) | `$x: T, "v" in $x.p`; braces stay, meaning `$x.p = v`, equality only | `T7` |
+| `$x: T { p: v }` over a list property (earlier releases matched membership) | `$x: T, "v" in $x.p`; braces stay, meaning `$x.p = v`, equality only | `T7` |
 | items separated by whitespace | commas | `Q016` |
 | `not { P }` | `not exists { P }`, a test where it stands; `not { φ }` holding only filters is `not coalesce(φ, false)` | `Q012` |
 | `not exists { $p: Person, φ }` (re-mentions an outer binding) | `not (φ)`, or `not coalesce(φ, false)` when φ can be null; under `count` or an aggregate, the scalar the block folds to over its one row (`if(φ, 1, 0)` for `count`) | `T68` |
@@ -814,7 +814,7 @@ in `return` (`T35`) runs as a Boolean; `T32`/`T33`/`T54` are `T65`; `T58` is `T9
 `T59` is `T75`; a bare name (`T45`, `T36`) is `Q024`; `lint` parse refusals
 carry their own `Q…` code instead of `Q000`. A read named after a function
 (`lower`, `length`, `round`, …) or an element keyword is `T74`; the list is
-GQ 3's functions and never grows, so a function added later never refuses an
+the functions of Omnigraph 0.19.0 and never grows, so a function added later never refuses an
 existing read's name; over grouped rows every order key must be returned
 (`T42`). With no edit for `lint --fix` to apply (`T91` prints a
 prose fix): a later `update`/`delete … where` reading a type an
@@ -825,7 +825,7 @@ of tests alone, `optional { $p.age > 3 }`, binds nothing and keeps every row;
 move the test out of it. Every fix keeps the
 comments it touches. Two keyed inserts of one key in one
 write fail with `key_conflict`. The full map is the user guide's "Upgrading
-queries to GQ 3" page.
+queries" page.
 
 ## Naming Convention
 
@@ -859,7 +859,7 @@ The non-obvious facts that bite, then the full grammar:
 - **Result column names must be distinct** (`T25`): alias projections that would collide.
 - **Stored-query metadata**: `@description("…")` / `@instruction("…")` may follow the param list.
 - **Casing**: type names uppercase-initial (`Signal`); idents/edges lowercase-initial (`formsPattern`); variables `$`-prefixed. `//` and `/* */` comments only.
-- **Write the canonical spelling**: lowercase keywords and function names, double-quoted strings, `!=`, `concat(a, b)`, `if(c, a, b)`, named arguments `name: value` (`@budget(plan: 100)`; `=` is `Q023`). `WHERE`, `'x'`, `<>`, `a || b`, `==`, `&&` and `!` are refused (`Q014`) with the GQ form as the fix; `case when … end` is the one other spelling that parses, as nested `if` (`L212`). `omnigraph lint --fix` applies the printed fixes, to GQ 2 text too.
+- **Write the canonical spelling**: lowercase keywords and function names, double-quoted strings, `!=`, `concat(a, b)`, `if(c, a, b)`, named arguments `name: value` (`@budget(plan: 100)`; `=` is `Q023`). `WHERE`, `'x'`, `<>`, `a || b`, `==`, `&&` and `!` are refused (`Q014`) with the GQ form as the fix; `case when … end` is the one other spelling that parses, as nested `if` (`L212`). `omnigraph lint --fix` applies the printed fixes, to queries written before Omnigraph 0.19.0 too.
 
 The compiler grammar in `crates/omnigraph-compiler/src/query/syntax/grammar.pest` is the
 single source of truth.

@@ -1,4 +1,4 @@
-//! The surface tree (the GQ 3 RFC, sections 3, 6 and 7):
+//! The surface tree (the query language RFC, sections 3, 6 and 7):
 //! what the parser builds and the type checker ([`super::check`]) reads.
 //! The front door hands each declaration on as a
 //! [`super::file::QueryDecl`] carrying this tree
@@ -96,7 +96,7 @@ pub struct Decl {
 }
 
 /// A non-canonical spelling the parser admits and lowers to its canonical
-/// form's typed IR (the GQ 3 RFC, section 6): `case` for nested `if` and a
+/// form's typed IR (the query language RFC, section 6): `case` for nested `if` and a
 /// hop range `{1,1}` for the single hop. Lint names each one with `fix`
 /// replacing `start..end` as its byte-range fix. The parser records `||`,
 /// `<>`, a single-quoted string and another letter case here too, only to
@@ -482,7 +482,7 @@ impl PartialEq for GroupSpans {
     }
 }
 
-/// What a keyed statement does when an entity already has its key (the GQ 3
+/// What a keyed statement does when an entity already has its key (the query language
 /// RFC, section 3, Keyed writes). On a new key every mode creates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

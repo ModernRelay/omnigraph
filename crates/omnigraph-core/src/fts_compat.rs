@@ -66,7 +66,7 @@ struct Certificate {
 
 /// What a full-text index's postings were built with, as built: recorded in
 /// its certificate beside the field's analyzer fingerprint, never in the
-/// fingerprint (the GQ 3 RFC, section 4: whether an index stores term
+/// fingerprint (the query language RFC, section 4: whether an index stores term
 /// positions is a build option of the index). A native path that reads the
 /// postings is qualified against these facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,7 +191,8 @@ pub async fn write_certificate(
 /// 2. this binary's native fingerprint for `profile` equals its profile
 ///    analyzer's (parity between the index and the exact scan).
 ///
-/// A certificate of GQ 2's analysis (format 1) never qualifies. Every
+/// A certificate of the analysis of releases before Omnigraph 0.19.0
+/// (format 1) never qualifies. Every
 /// refusal is [`OmniError::FullTextIndexRebuildRequired`], its reason naming
 /// the check; a refusal is never cached.
 pub async fn verify_index(
@@ -384,7 +385,8 @@ fn verify_payload(
         FORMAT_VERSION_DEFAULT_ANALYSIS => {
             return Err(rebuild_required(
                 index,
-                "index was built with GQ 2's analysis, which is not an analyzer profile; \
+                "index was built with the analysis of a release before Omnigraph 0.19.0, which is \
+                 not an analyzer profile; \
                  rebuild it with the field's profile",
             ));
         }
@@ -849,7 +851,10 @@ mod tests {
             "sha256:english",
             &running("sha256:native"),
         ));
-        assert!(reason.contains("GQ 2's analysis"), "{reason}");
+        assert!(
+            reason.contains("the analysis of a release before Omnigraph 0.19.0"),
+            "{reason}"
+        );
     }
 
     /// The certificate this binary writes records its own measured native
