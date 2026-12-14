@@ -26,7 +26,8 @@ pub(crate) struct LoadArgs {
     pub(crate) settings: Vec<String>,
     /// Run every validation and resolution the load would, write nothing, and
     /// report what it would load (no commit). Exits 0 when the load would
-    /// succeed and nonzero with the refusal otherwise.
+    /// succeed and nonzero with the refusal otherwise. Remote checks require
+    /// a server with /load/ndjson/check and never fall back to a write route.
     #[arg(long)]
     pub(crate) check: bool,
     /// What a faulty record does: `fail` refuses the whole load (the default);

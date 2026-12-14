@@ -134,7 +134,8 @@ pub(crate) async fn admit(
     // A raw route authorizes before it polls its body, and collects the body
     // itself under the deadline and the lease reserved here.
     let blob_put = parts.method == Method::PUT && route == "/blob";
-    let raw = receives_body && (route == "/load/ndjson" || blob_put);
+    let ndjson = matches!(route, "/load/ndjson" | "/load/ndjson/check");
+    let raw = receives_body && (ndjson || blob_put);
     let limit = if !receives_body {
         0
     } else if blob_put {
@@ -144,7 +145,7 @@ pub(crate) async fn admit(
         crate::deployment::REQUEST_BYTES
     } else if route == "/mcp" {
         crate::mcp::REQUEST_BYTES
-    } else if matches!(route, "/load/ndjson" | "/load") {
+    } else if ndjson || matches!(route, "/load" | "/load/check") {
         INGEST_REQUEST_BODY_LIMIT_BYTES
     } else {
         DEFAULT_REQUEST_BODY_LIMIT_BYTES
