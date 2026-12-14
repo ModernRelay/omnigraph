@@ -23,7 +23,7 @@ node Doc { slug: String @key year: I32 published: Bool }
 --- query
 query first_two() {
     match { $d: Doc }
-    return { $d.slug as document }
+    return { $d.slug as $document }
     limit 2
 }
 
@@ -37,7 +37,7 @@ document: String
 --- query
 query first_two_by_slug() {
     match { $d: Doc }
-    return { $d.slug as document }
+    return { $d.slug as $document }
     order { $d.slug }
     limit 2
 }

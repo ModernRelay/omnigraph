@@ -71,18 +71,39 @@ fn scan_to_rec_ref(term: &mut Term, var: &str, name: &str) {
     }
 }
 
+/// The output column `from` of `term`'s top projection renamed `to`:
+/// whether there was one.
+fn renamed_output(term: &mut Term, from: &str, to: &str) -> bool {
+    match term {
+        Term::Project { items, .. } => match items.iter_mut().find(|(n, _)| n == from) {
+            Some((name, _)) => {
+                *name = to.to_string();
+                true
+            }
+            None => false,
+        },
+        Term::Order { input, .. } | Term::Cut { input, .. } => {
+            renamed_output(Arc::make_mut(input), from, to)
+        }
+        _ => false,
+    }
+}
+
 /// Everyone `$from` reaches through `knows`, as a least fixpoint: the base
 /// arm unioned with one more hop from the recursive relation.
 fn reachable(catalog: &Catalog) -> CoreRead {
     let mut terms = reads(
         catalog,
-        "query base($from: String) { match { $p: Person, $p knows $q } where $p.name = $from \
+        "query base($from: String) { match { $p: Person, $p knows $q, $p.name = $from } \
          return { $q } }
-query step() { match { $q: Person, $q knows $r } return { $r as q } }",
+query step() { match { $q: Person, $q knows $r } return { $r as $next } }",
     )
     .into_iter();
     let base = terms.next().unwrap();
     let mut step = terms.next().unwrap().term;
+    // The step names its column `next`, since a return alias never names a
+    // bound variable (`T68`); the recursion reads it as `q`.
+    assert!(renamed_output(&mut step, "next", "q"));
     scan_to_rec_ref(&mut step, "q", "reachable");
     let mut read = base.clone();
     read.term = Term::Fix {
@@ -151,10 +172,10 @@ fn lean_equals_the_reference_on_a_call_of_a_declared_read() {
     };
     let catalog = build_catalog(&parse_schema(SCHEMA).unwrap()).unwrap();
     let graph = Graph::from_export(&catalog, DATA).unwrap();
-    let source = "query friends($n: String) { match { $p: Person, $p knows $q } \
-                  where $p.name = $n return { $q } }
-query of_ann() { match { from friends(\"ann\") } return { $q.name as friend } }
-query of($who: String) { match { from friends($who) } return { $q.name as friend } }";
+    let source = "query friends($n: String) { match { $p: Person, $p knows $q, $p.name = $n } \
+                  return { $q } }
+query of_ann() { match { from friends(\"ann\") } return { $q.name as $friend } }
+query of($who: String) { match { from friends($who) } return { $q.name as $friend } }";
     let reads = reads(&catalog, source);
     for (name, who, friends) in [
         ("of_ann", None, 1),

@@ -26,13 +26,13 @@ query published_among_the_newest_two() {
     match {
         from {
             match { $d: Doc }
-            return { $d.slug as slug, $d.published as published, $d.year as year }
+            return { $d.slug as $slug, $d.published as $published, $d.year as $year }
             order { $d.year desc }
             limit 2
         },
+        $published = true,
     }
-    where $published = true
-    return { $slug as document }
+    return { $slug as $document }
     order { $year desc }
 }
 
@@ -44,9 +44,8 @@ document: String
 
 --- query
 query newest_two_published() {
-    match { $d: Doc }
-    where $d.published = true
-    return { $d.slug as document }
+    match { $d: Doc, $d.published = true }
+    return { $d.slug as $document }
     order { $d.year desc }
     limit 2
 }
@@ -63,13 +62,13 @@ query published_among_the_newest_three() {
     match {
         from {
             match { $d: Doc }
-            return { $d.slug as slug, $d.published as published, $d.year as year }
+            return { $d.slug as $slug, $d.published as $published, $d.year as $year }
             order { $d.year desc }
             limit 3
         },
+        $published = true,
     }
-    where $published = true
-    return { $slug as document }
+    return { $slug as $document }
     order { $year desc }
 }
 
@@ -82,9 +81,8 @@ document: String
 
 --- query
 query newest_three_published() {
-    match { $d: Doc }
-    where $d.published = true
-    return { $d.slug as document }
+    match { $d: Doc, $d.published = true }
+    return { $d.slug as $document }
     order { $d.year desc }
     limit 3
 }

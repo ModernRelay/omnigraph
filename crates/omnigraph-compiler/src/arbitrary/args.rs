@@ -274,7 +274,7 @@ impl Declaration {
 pub enum ParamUse {
     /// The read never reads it: only the refusal shows.
     Unused,
-    /// The read's `where` compares it with a stored property.
+    /// A test of the read's `match` compares it with a stored property.
     Compared,
     /// The read returns it, so every row holds the bound value itself.
     Returned,
@@ -698,15 +698,13 @@ impl GenBinding {
             ParamUse::Compared => declaration.comparison(),
             ParamUse::Unused | ParamUse::Returned => None,
         }
-        .map_or(String::new(), |comparison| {
-            format!("  where {comparison}\n")
-        });
+        .map_or(String::new(), |comparison| format!(", {comparison}"));
         let returned = match usage {
-            ParamUse::Returned => ", $x as x",
+            ParamUse::Returned => ", $x as $value",
             ParamUse::Unused | ParamUse::Compared => "",
         };
         let source = format!(
-            "query q($x: {}) {{\n  match {{ $n: A }}\n{condition}  return {{ $n.k as k{returned} }}\n}}",
+            "query q($x: {}) {{\n  match {{ $n: A{condition} }}\n  return {{ $n.k as $k{returned} }}\n}}",
             declaration.spelling(),
         );
         let mut params = vec![("x".to_string(), declaration.value())];

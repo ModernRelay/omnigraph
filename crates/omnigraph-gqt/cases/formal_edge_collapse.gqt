@@ -30,9 +30,8 @@ edge Knows: Person -> Person
 
 --- query
 query ann_edge_rows() {
-    match { $s: Person, $s $e:knows $d }
-    where $s.handle = "ann"
-    return { $d.handle as friend }
+    match { $s: Person, $s $e:knows $d, $s.handle = "ann" }
+    return { $d.handle as $friend }
 }
 
 --- expect unordered
@@ -45,9 +44,8 @@ friend: String
 
 --- query
 query ann_friend_rows() {
-    match { $s: Person, $s knows $d }
-    where $s.handle = "ann"
-    return { $d.handle as friend }
+    match { $s: Person, $s knows $d, $s.handle = "ann" }
+    return { $d.handle as $friend }
 }
 
 --- expect unordered
@@ -59,9 +57,8 @@ friend: String
 
 --- query
 query bob_edge_rows() {
-    match { $s: Person, $s $e:knows $d }
-    where $s.handle = "bob"
-    return { $d.handle as friend }
+    match { $s: Person, $s $e:knows $d, $s.handle = "bob" }
+    return { $d.handle as $friend }
 }
 
 --- expect unordered
@@ -73,9 +70,8 @@ friend: String
 
 --- query
 query bob_friend_rows() {
-    match { $s: Person, $s knows $d }
-    where $s.handle = "bob"
-    return { $d.handle as friend }
+    match { $s: Person, $s knows $d, $s.handle = "bob" }
+    return { $d.handle as $friend }
 }
 
 --- expect unordered
@@ -87,9 +83,8 @@ friend: String
 
 --- query
 query cy_by_an_edge() {
-    match { $s: Person, let $found = exists { $d: Person, $s $e:knows $d where $d.handle = "cy" } }
-    where $s.handle = "ann"
-    return { $found as knows_cy }
+    match { $s: Person, let $found = exists { $d: Person, $s $e:knows $d, $d.handle = "cy" }, $s.handle = "ann" }
+    return { $found as $knows_cy }
 }
 
 --- expect unordered
@@ -100,9 +95,8 @@ knows_cy: Bool
 
 --- query
 query cy_as_a_friend() {
-    match { $s: Person, let $found = exists { $d: Person, $s knows $d where $d.handle = "cy" } }
-    where $s.handle = "ann"
-    return { $found as knows_cy }
+    match { $s: Person, let $found = exists { $d: Person, $s knows $d, $d.handle = "cy" }, $s.handle = "ann" }
+    return { $found as $knows_cy }
 }
 
 --- expect unordered
@@ -118,15 +112,15 @@ query cy_among_the_first_two_edge_rows() {
         let $found = exists {
             from {
                 match { $d: Person, $s $e:knows $d }
-                return { $d.handle as friend }
+                return { $d.handle as $friend }
                 order { $d.handle }
                 limit 2
-            }
-            where $friend = "cy"
+            },
+            $friend = "cy",
         },
+        $s.handle = "ann",
     }
-    where $s.handle = "ann"
-    return { $found as cy_among_first_two }
+    return { $found as $cy_among_first_two }
 }
 
 --- expect unordered
@@ -142,15 +136,15 @@ query cy_among_the_first_two_friends() {
         let $found = exists {
             from {
                 match { $d: Person, $s knows $d }
-                return { $d.handle as friend }
+                return { $d.handle as $friend }
                 order { $d.handle }
                 limit 2
-            }
-            where $friend = "cy"
+            },
+            $friend = "cy",
         },
+        $s.handle = "ann",
     }
-    where $s.handle = "ann"
-    return { $found as cy_among_first_two }
+    return { $found as $cy_among_first_two }
 }
 
 --- expect unordered

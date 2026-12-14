@@ -68,16 +68,14 @@ private def parallelEdges : List String := [
 
 private def hop (name source edge : String) : String × String :=
   (name, s!"query {name}() \{
-    match \{ $s: Person, $s {edge} $d }
-    where $s.handle = \"{source}\"
-    return \{ $d.handle as friend }
+    match \{ $s: Person, $s {edge} $d, $s.handle = \"{source}\" }
+    return \{ $d.handle as $friend }
 }")
 
 private def hopExists (name edge : String) : String × String :=
   (name, s!"query {name}() \{
-    match \{ $s: Person, let $found = exists \{ $d: Person, $s {edge} $d where $d.handle = \"cy\" } }
-    where $s.handle = \"ann\"
-    return \{ $found as knows_cy }
+    match \{ $s: Person, let $found = exists \{ $d: Person, $s {edge} $d, $d.handle = \"cy\" }, $s.handle = \"ann\" }
+    return \{ $found as $knows_cy }
 }")
 
 private def hopBelowCut (name edge : String) : String × String :=
@@ -87,15 +85,15 @@ private def hopBelowCut (name edge : String) : String × String :=
         let $found = exists \{
             from \{
                 match \{ $d: Person, $s {edge} $d }
-                return \{ $d.handle as friend }
+                return \{ $d.handle as $friend }
                 order \{ $d.handle }
                 limit 2
-            }
-            where $friend = \"cy\"
+            },
+            $friend = \"cy\",
         },
+        $s.handle = \"ann\",
     }
-    where $s.handle = \"ann\"
-    return \{ $found as cy_among_first_two }
+    return \{ $found as $cy_among_first_two }
 }")
 
 /-- The single hop with and without its edge, over parallel edges. -/
@@ -140,21 +138,20 @@ private def cutThenFilter (name : String) (k : Nat) : String × String :=
     match \{
         from \{
             match \{ $d: Doc }
-            return \{ $d.slug as slug, $d.published as published, $d.year as year }
+            return \{ $d.slug as $slug, $d.published as $published, $d.year as $year }
             order \{ $d.year desc }
             limit {k}
         },
+        $published = true,
     }
-    where $published = true
-    return \{ $slug as document }
+    return \{ $slug as $document }
     order \{ $year desc }
 }")
 
 private def filterThenCut (name : String) (k : Nat) : String × String :=
   (name, s!"query {name}() \{
-    match \{ $d: Doc }
-    where $d.published = true
-    return \{ $d.slug as document }
+    match \{ $d: Doc, $d.published = true }
+    return \{ $d.slug as $document }
     order \{ $d.year desc }
     limit {k}
 }")
@@ -193,12 +190,12 @@ def limitWithoutOrder : Witness where
   queries := [
     ("first_two", "query first_two() {
     match { $d: Doc }
-    return { $d.slug as document }
+    return { $d.slug as $document }
     limit 2
 }"),
     ("first_two_by_slug", "query first_two_by_slug() {
     match { $d: Doc }
-    return { $d.slug as document }
+    return { $d.slug as $document }
     order { $d.slug }
     limit 2
 }")]
