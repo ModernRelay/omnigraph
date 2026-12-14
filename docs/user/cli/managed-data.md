@@ -167,9 +167,12 @@ omnigraph load --target production --graph knowledge --data batch-01.jsonl --mod
 omnigraph load --target production --graph knowledge --data batch-02.jsonl --mode append --branch review --json
 ```
 
-Every load requires `change` for that graph. `--from` additionally requires
-`branch_create` when creating the target branch. Applied Cedar policy owns
-target change permission and the base-to-target creation permission.
+Use [`--check`](../mutations/load-check-and-report.md#check-a-load-without-writing)
+to validate a batch without writing. If the cluster lacks the check route,
+the CLI stops. Every load, including a check, requires `change` for that graph.
+`--from` also requires `branch_create` if the target branch is missing.
+Applied Cedar policy owns target change permission and the base-to-target
+creation permission.
 Identity credentials add no action ceiling. `invoke_query` is not required for loading.
 Review and merge use the existing branch operations and their separate
 permissions; a load does not merge its target branch.

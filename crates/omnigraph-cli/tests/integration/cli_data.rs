@@ -6077,6 +6077,88 @@ fn overwrite_load_against_non_local_scope_refuses_without_yes() {
     bucket.assert_complete();
 }
 
+// write:8 and E4. An older server can accept the same HTTP contract and
+// ignore an unknown check flag on a publishing route, even for overwrite.
+#[test]
+fn remote_load_check_never_posts_to_a_write_route() {
+    use crate::support::managed_http::{IntentApiFixture, IntentReply};
+
+    let check = |reply| {
+        let server = IntentApiFixture::graph(vec![reply]);
+        let output = output_failure(
+            cli()
+                .args(["load", "--mode", "overwrite", "--check", "--data"])
+                .arg(fixture("test.jsonl"))
+                .arg("--target")
+                .fixture_target(&server.origin)
+                .args(["--graph", "knowledge", "--json"]),
+        );
+        let requests = server.workflow_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(
+            requests[0].path,
+            "/graphs/knowledge/load/ndjson/check?branch=main&mode=overwrite"
+        );
+        server.assert_complete();
+        parse_stdout_json(&output)
+    };
+
+    let refused = check(IntentReply::json(
+        404,
+        json!({
+            "error":"no route matches the request path", "code":"not_found",
+            "disposition":{"effects":"none","action":"fix"}
+        }),
+    ));
+    assert_eq!(refused["code"], "not_found", "{refused}");
+    assert_eq!(refused["http_status"], 404);
+    assert_eq!(refused["disposition"]["effects"], "none");
+
+    // Refuse to report a successful check when the reply indicates effects
+    // or describes a different load.
+    let checked = json!({
+        "branch":"main", "base_branch":null, "branch_created":false,
+        "mode":"overwrite", "nodes":[], "edges":[], "total_entities":0,
+        "embedding_generation":null, "status":"checked", "commit":null
+    });
+    for (field, value) in [
+        ("status", json!("published")),
+        ("status", json!("nothing_published")),
+        ("branch_created", json!(true)),
+        ("indexes_not_current", json!([])),
+        ("index_check_error", json!("load published")),
+        ("branch", json!("other")),
+        ("base_branch", json!("other")),
+        ("mode", json!("merge")),
+        (
+            "commit",
+            json!({
+                "graph_commit_id":"head-load", "graph_branch":"main",
+                "graph_manifest_version":7, "parent_commit_id":"before",
+                "merged_parent_commit_id":null, "actor_id":"principal:alice",
+                "created_at":12345, "published":true, "kind":"published", "root_commit_id":null
+            }),
+        ),
+    ] {
+        let mut report = checked.clone();
+        report[field] = value;
+        let refused = check(IntentReply::json(200, report));
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid load check response"),
+            "{field}: {refused}"
+        );
+        assert_eq!(
+            refused["disposition"],
+            json!({"effects":"unknown", "action":"reconcile"}),
+            "{field}: {refused}"
+        );
+    }
+}
+
 #[test]
 fn cleanup_against_non_local_scope_refuses_without_yes() {
     let bucket = crate::support::managed_http::IntentApiFixture::new(vec![]);

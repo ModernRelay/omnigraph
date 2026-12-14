@@ -282,12 +282,11 @@ External-only admission can also report `materialized external blob payload byte
 `<table>` names the type as `node:<Type>` or `edge:<Type>`, for example
 `keyed entity bytes for node:Document`.
 
-The HTTP load request body is also capped at 32 MiB. That cap counts the
-encoded request, so one request carries about 24 MiB of decoded `base64:`
-data. A Blob `PUT` carries raw bytes, not `base64:` text, so its 32 MiB body
-holds a full 32 MiB value. Every HTTP request other than a load (`/load` and
-`/load/ndjson`) or a Blob `PUT` is bounded by the default 1 MiB request body
-limit, so a `base64:` literal in an HTTP mutation hits that limit first.
+HTTP loads and [load checks](mutations/load-check-and-report.md#check-a-load-without-writing)
+have a 32 MiB request body limit. That cap counts the encoded request, so one
+request carries about 24 MiB of decoded `base64:` data. A Blob `PUT` carries
+raw bytes, so its 32 MiB body holds a full 32 MiB value. A `base64:` literal
+in an HTTP mutation hits the default 1 MiB request body limit first.
 
 Values larger than these limits stay readable. The CLI and the HTTP server
 read managed values in 4 MiB ranges, so a large value streams without a

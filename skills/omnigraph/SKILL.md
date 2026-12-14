@@ -210,6 +210,8 @@ omnigraph load --data f.jsonl --mode merge --target ./graph.omni
   edge line carries a stable top-level `"id"` (or the edge type has
   `@key(@src, @dst)`).
 - `Date` is `"YYYY-MM-DD"`; `DateTime` is ISO 8601 to the millisecond.
+- `load --check` validates without writing. For remote checks, upgrade the CLI
+  and server together. Never fall back to a write route if the check fails.
 - `load --from main --branch review/x` forks a review branch and loads into it.
   CSV loads are a `load csv` statement run with `mutate`.
 

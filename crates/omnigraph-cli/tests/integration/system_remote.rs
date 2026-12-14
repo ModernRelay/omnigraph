@@ -1723,9 +1723,9 @@ fn remote_load_round_trips_and_requires_from_for_new_branches() {
         "error should name the missing branch"
     );
 
-    // With --from, the remote load forks and lands the rows.
-    let payload = parse_stdout_json(&output_success(
-        cli()
+    let load_from_main = || {
+        let mut command = cli();
+        command
             .arg("load")
             .arg("--target")
             .fixture_target(&server.base_url)
@@ -1739,8 +1739,21 @@ fn remote_load_round_trips_and_requires_from_for_new_branches() {
             .arg("feature-load")
             .arg("--from")
             .arg("main")
-            .arg("--json"),
-    ));
+            .arg("--json");
+        command
+    };
+
+    // Checking a proposed fork validates the rows against the base. Only
+    // the subsequent load can create the branch and publish the rows.
+    let check = parse_stdout_json(&output_success(load_from_main().arg("--check")));
+    assert_eq!(check["status"], "checked");
+    assert_eq!(check["branch"], "feature-load");
+    assert_eq!(check["base_branch"], "main");
+    assert_eq!(check["branch_created"], false);
+    assert_eq!(check["total_entities"], 1);
+    assert!(check["commit"].is_null());
+
+    let payload = parse_stdout_json(&output_success(&mut load_from_main()));
     assert_eq!(payload["branch"], "feature-load");
     assert_eq!(payload["base_branch"], "main");
     assert_eq!(payload["branch_created"], true);
