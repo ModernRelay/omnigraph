@@ -42,7 +42,7 @@ is a test like any other, and written first it guards the elements after it. Und
 a guard (the later operand of `and` or `or`, an `if` branch, a later
 `coalesce` argument), a block runs only on the rows that guard selects, its
 own tests, a `let` inside it and its aggregate's argument included. A
-`where`, after the braces or inside them, is refused (`Q025`) with the fix that moves its expression into the list as the last element, and so is a missing comma (`Q016`); a property map `$p: Person { handle: $h }` is refused (`Q010`) with the binding and the test after it, `$p: Person, $p.handle = $h`, and `not { ... }` with `not exists { ... }` (`Q012`). Each refusal prints the corrected text.
+`where`, after the braces or inside them, is refused (`Q025`) with the fix that moves its expression into the list as the last element, and so is a missing comma (`Q016`); braces holding a comparison, `$d: Doc { year >= 2025 }`, are refused (`Q027`) with the binding and the test after it, `$d: Doc, $d.year >= 2025`, and `not { ... }` with `not exists { ... }` (`Q012`). Each refusal prints the corrected text.
 
 Omitted bounds always mean exactly `{1,1}`. Explicit `{1,1}` is equivalent.
 Multiple hops require a finite `{min,max}` with `1 <= min <= max`; `*` selects

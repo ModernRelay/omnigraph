@@ -186,20 +186,20 @@ expected format instead, without an edit.
 | `Q007` | A traversal is written with an arrow; the fix is the triple. |
 | `Q008` | An `update` or `delete` statement carries a `where`; the fix is the group's `match`, its filter a test there, as in `match { $x: Person, $x.email = $e }  delete $x`. A statement written after it that selects nothing of its own (an `insert`) stays ahead of the group the fix opens, so it runs once, not once per selected row. |
 | `Q009` | `mutation` is not a declaration keyword; the fix is `query`. |
-| `Q010` | A binding carries a property map or braces; the fix is the binding and the test after it, `$p: Person, $p.handle = $h`. |
 | `Q011` | A read body carries `as commit` or `as unattached branch`. |
 | `Q012` | A respelling the language refuses (`not { … }`, fixed to `not exists { … }` where it stands, a chained comparison, a one-name edge group `(knows)`, a quoted edge name `$p "knows" $f`, an annotation's empty parentheses `@name()`); the fix prints the legal form. An edge whose triple spelling is a reserved word is renamed in the schema; until then a binding `$k: In` reaches it. |
 | `Q013` | A write's elements are written without `match { }`, or after a statement; the fix is the group's `match`. |
 | `Q014` | A spelling from another language (`==`, `&&`, `!`, `count(*)`, `like`, `\|\|`, `<>`, a single-quoted string, a keyword or function name in another letter case, …); the fix prints the GQ form. `case` is the one other spelling accepted ([other spellings](functions.md#other-accepted-spellings)). |
 | `Q015` | A form the language does not have yet; the message names it: a type test `$x is T` or `$x is not T`, a union binding `$x: A \| B`, a type-variable binding `$x: $t`, `offset`, `returning`, … |
 | `Q016` | Two elements, return items, order keys, call arguments or assignments are separated by whitespace alone; the fix is the comma. |
-| `Q017`, `Q018`, `Q021`, `Q022` | Retired, their numbers never reused: `Q017` moved a test into a `where`, which GQ 3 does not have (`Q025` moves it back); `Q018` admitted a bare alias in `order` (`Q024`); `Q021` asked for `name = value` (`Q023`); `Q022` refused `as $n`, now the only spelling of an alias (`Q026`). |
+| `Q010`, `Q017`, `Q018`, `Q021`, `Q022` | Retired, their numbers never reused: `Q010` refused a binding's property braces, which GQ 3 keeps as the binding and its equality tests (`Q027` refuses braces holding anything else); `Q017` moved a test into a `where`, which GQ 3 does not have (`Q025` moves it back); `Q018` admitted a bare alias in `order` (`Q024`); `Q021` asked for `name = value` (`Q023`); `Q022` refused `as $n`, now the only spelling of an alias (`Q026`). |
 | `Q019` | A call named by a keyword or a reserved word (`exists(x)`, `where(…)`, `and(a, b)`), or `from` over a parenthesized relation. |
 | `Q020` | A read body's parts are missing, misplaced or unbraced. |
 | `Q023` | A named argument written `name = value`, `@budget(plan = 100)`; the fix is `name: value`, as in calls and schemas. |
 | `Q024` | A bare name where a value is read, `order` included: a property is `$x.name`, a parameter or a return alias `$name`, a string `"name"`; the fix is `$name` where a name the query binds bears it, however its declaration is spelled: a return alias (also `as n` or `as "n"`), a parameter, a binding, a triple's end, `let` or `from … as`. |
 | `Q025` | A `where`, after `match { }` or inside a scope's braces; the fix moves its expression into the `match` list as the last element, the same term, and `lint --fix` applies it. |
 | `Q026` | An alias written bare after `as`, `return { $p.name as n }` or `from … as dist`; the fix is `as $n`. The result column keeps the name without `$`. |
+| `Q027` | A binding's braces hold something other than `property: value` equalities (`$d: Doc { year >= 2025 }`, `{}`, `{ @id: … }`), or an element starts with braces; the fix is the binding and the test after it, `$d: Doc, $d.year >= 2025`. |
 
 Type codes are listed where the construct they guard is described, in
 [Query language](index.md).

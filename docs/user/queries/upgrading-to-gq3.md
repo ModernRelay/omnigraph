@@ -73,7 +73,7 @@ fix.
 |---|---|---|
 | `mutation name(…) { … }` | `query name(…) { … }` | `Q009` |
 | a filter clause in `match` or a block, `match { $p: Person  $p.age > 30 }` | the same clause in its place, a test of the list, with commas: `match { $p: Person, $p.age > 30 }` | `Q016` |
-| `$x: T { p: v }` | `$x: T` and the test after it, `$x: T, $x.p = v`; over a list property, the next pass's `"v" in $x.p` | `Q010`, then `T7` |
+| `$x: T { p: v }` over a list property, which GQ 2 matched by membership | `$x: T, "v" in $x.p`: braces stay GQ 3, meaning `$x: T, $x.p = v`, equality only, so a list compared with an element is refused and the fix writes the binding and its tests out | `T7` |
 | elements, `return` items, order keys, arguments or assignments separated by whitespace | commas | `Q016` |
 | `not { P }` | `not exists { P }`, a test where it stands | `Q012` |
 | `not { φ }`, a block holding only filters, `not { $p.age > 30 }` | `not coalesce(φ, false)`, which keeps the rows a null `φ` kept | `Q012` |
@@ -163,7 +163,7 @@ code. Scripts and agents that match codes need these changes.
 |---|---|---|
 | `T2` | a property the type does not declare, read in a query (`$p.id`) | `T6` |
 | `T11` | a property or meta-field the type does not have, in a write's filter | `T6`; an assignment of one stays `T11` |
-| `T3` | list equality written in property braces | `Q010`, then `T7` on the fixed text |
+| `T3` | list equality written in property braces | `T7`, at the brace item |
 | `T7` | an aggregate call in a filter, `count($m) > 2` | `T8`, whose fix is a block |
 | `T40` | a block aggregate compared with a value of another type | `T7` |
 | `T40` | a block compared with a property of the outer row | accepted |

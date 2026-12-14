@@ -115,9 +115,9 @@ More: `references/schema.md`; for design choices, `references/schema-design.md`.
 ```gq
 query team_contributors($team: String) {
     match {
-        $t: Team,                     // bindings name a type, no property braces
+        $t: Team { slug: $team },     // braces: the binding and `$t.slug = $team`
         $t owns $proj,                // edge Owns, written lowerCamelCase
-        $p worksOn $proj, $t.slug = $team, $p.level >= 3   // commas; tests are elements
+        $p worksOn $proj, $p.level >= 3   // commas; tests are elements
     }
     return distinct { $p.name }
     order { $p.name }
@@ -361,7 +361,7 @@ command and flag: `references/commands.md`. Targets, storage and credentials: `r
 | Standalone `enum Foo { ... }` block | `parse error: expected EOI or schema_decl` | Inline: `kind: enum(a, b)` |
 | `[Category]` (list of enum) | compile error | Use `[String]`; lists must contain scalars |
 | `mutation` keyword or wrapper in `.gq` | `Q009` (`mutation` is not a declaration keyword), or a parse error at its `{` | Use `query <name>(...) { insert T { ... } }` |
-| Habits from other languages: a `where`, `$p: Person { name: $n }`, `not { … }`, elements without commas, a write's bindings written without `match { }` | `Q025`, `Q010`, `Q012`, `Q016`, `Q013` | `match { $p: Person, $p knows $q, $p.name = $n, not exists { … } }`; each diagnostic prints the fix |
+| Habits from other languages: a `where`, a comparison in a binding's braces (`$d: Doc { year >= 2025 }`), `not { … }`, elements without commas, a write's bindings written without `match { }` | `Q025`, `Q027`, `Q012`, `Q016`, `Q013` | `match { $p: Person { name: $n }, $p knows $q, $d: Doc, $d.year >= 2025, not exists { … } }`; property braces hold equalities only; each diagnostic prints the fix |
 | `update T set { … } where …`, `delete T where …` | `Q008` | `match { $x: T, $x.prop = $v }  update $x set { … }` / `delete $x`; the diagnostic prints it |
 | Mixing `delete` with `insert`/`upsert`/`replace`/`update` in one query | `T76` | Split into two mutations |
 | `insert` of a key that exists | `key_conflict`; nothing published | `upsert` to set the named properties, `replace` to write the whole row |

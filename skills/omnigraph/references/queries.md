@@ -80,7 +80,7 @@ The compiler typechecks parameter values against declared types.
 ### Match → Return → Order → Limit
 
 `match { … }` holds the elements: bindings
-`$x: Type` (no property braces), triples `$a edge $b`, `optional { … }` (every row
+`$x: Type`, triples `$a edge $b`, `optional { … }` (every row
 of the elements before it, with its matches or once with the names it
 introduces null; an inner scope like a block, so it binds a name new to it,
 `optional { $c: Company, $p worksAt $c }` (`T84`), and reads an outer one
@@ -93,9 +93,12 @@ remove the rows on which they are not true. They are separated by commas and
 joined by `and` (a trailing comma is allowed; a newline is not a separator),
 and run in written order, each seeing only the elements before it. There is
 no `where`: one, in any scope, is `Q025`, whose fix moves its expression into
-the list as the last element. A property map `$s: Signal { slug: $slug }` is
-`Q010`, fixed to `$s: Signal, $s.slug = $slug`, and a missing comma is
-`Q016`; each prints the corrected text. Every list takes commas:
+the list as the last element. A binding's property braces,
+`$s: Signal { slug: $slug, rank: 2 }`, mean exactly the binding and one
+equality test per item, `$s: Signal, $s.slug = $slug, $s.rank = 2`, in any
+element list, each value any expression; braces holding a comparison
+(`{ rank > 2 }`) are `Q027` and a missing comma is `Q016`; each prints the
+corrected text. Every list takes commas:
 return items, order keys, call arguments and assignments.
 
 Elements that share no variable multiply their rows. A binding, triple,
@@ -784,7 +787,8 @@ Rewrite what it leaves from the fix and this map:
 | Older form | GQ 3 | Code |
 |---|---|---|
 | `mutation name(…)` | `query name(…)` | `Q009` |
-| a filter clause in `match` or a block; `$x: T { p: v }` | the clause kept in place as a test, with commas; `match { $x: T, $x.p = v, … }` (over a list property, then `"v" in $x.p`, `T7`) | `Q016`, `Q010` |
+| a filter clause in `match` or a block | the clause kept in place as a test, with commas | `Q016` |
+| `$x: T { p: v }` over a list property (GQ 2 matched membership) | `$x: T, "v" in $x.p`; braces stay, meaning `$x.p = v`, equality only | `T7` |
 | items separated by whitespace | commas | `Q016` |
 | `not { P }` | `not exists { P }`, a test where it stands; `not { φ }` holding only filters is `not coalesce(φ, false)` | `Q012` |
 | `not exists { $p: Person, φ }` (re-mentions an outer binding) | `not (φ)`, or `not coalesce(φ, false)` when φ can be null; under `count` or an aggregate, the scalar the block folds to over its one row (`if(φ, 1, 0)` for `count`) | `T68` |
@@ -803,7 +807,7 @@ Rewrite what it leaves from the fix and this map:
 | unaliased ranking in `return` (column `d._distance`, `d._score`) | `$distance as $_distance`, `$score as $_score` (`bm25` scores are now `F64`) | `T65` |
 
 Moved codes: `T2` (unknown property in a read) and `T11` in a write's filter
-are `T6`; list equality in braces `T3` is `T7`; an aggregate call in a filter
+are `T6`; list equality in braces `T3` is `T7`, at the brace item; an aggregate call in a filter
 (`T7`, `T44`) is `T8`; a block compared with a value of another type (`T40`)
 is `T7`; a bare edge binding returned (`T23`) runs as its edge object, and a full-text call
 in `return` (`T35`) runs as a Boolean; `T32`/`T33`/`T54` are `T65`; `T58` is `T9`;
@@ -840,7 +844,7 @@ The non-obvious facts that bite, then the full grammar:
 
 - **Scalar param types**: `String Bool I32 I64 U32 U64 F32 F64 DateTime Date Blob`. Modifiers: `T?` (optional), `[T]` (list), `Vector(N)`; `$min: I32 = 18` declares a default (a literal of the type, else `T3`) that an omitted parameter takes, while a supplied value or explicit `null` replaces it; a defaulted parameter is followed only by defaulted ones (`T88`), since a call's arguments bind by position. There is **no `Int`** — use `I64`. An integer parameter takes its type's whole range (`U64` up to `18446744073709551615`); send a 64-bit value above 2^53 in `--params` as a decimal string so no client rounds it through a double.
 - **A read is `match { … }`, then `return`** (`order`/`limit` optional); a write ends in `insert`/`upsert`/`replace`/`update`/`delete` statements instead of `return`.
-- **`match` holds every element, tests included.** Elements are bindings `$x: Type` (no property braces), triples, `optional { … }` (every row of the elements before it, once per match or once with the names it introduces null; those names are nullable after it; each adds compile work in proportion to its pattern and the names around it; a read's compile work is bounded by its plan budget, 32768 units unless it declares `@budget(plan: n)`, and a read past it is `T70`; a declared budget above the `plan_budget_limit` setting, 65536 by default and the operator's on a server, is `T89`, never clamped), `let`, `from` and tests (any Boolean expression; `$p.active` alone is one), separated by commas and joined by `and` (trailing comma allowed; a newline is not a separator). They run in written order: a test, a `let`, a `from` or an `optional` runs only on the rows the tests written before it keep, so `$n != 0, $t / $n > 1` is safe and the reverse order fails where `$n` is 0 (`E2`; `E1` for overflow): write the guarding test first, guard the value with `if(cond, value, 0)` or compute it in `return`; inside a test, `and`/`or` guard left to right too: `match { $p: Person, $p worksAt $c, $p.handle = $h, $c.name != "x" }`. A `where` in any scope (`Q025`, fixed by moving its expression into the list as the last element), a property map `$p: Person { handle: $h }` (`Q010`) and a missing comma (`Q016`) are parse errors that print the fix. Every list takes commas: return items, order keys, arguments, assignments.
+- **`match` holds every element, tests included.** Elements are bindings `$x: Type` (property braces `$x: T { p: e }` are exactly `$x: T, $x.p = e`), triples, `optional { … }` (every row of the elements before it, once per match or once with the names it introduces null; those names are nullable after it; each adds compile work in proportion to its pattern and the names around it; a read's compile work is bounded by its plan budget, 32768 units unless it declares `@budget(plan: n)`, and a read past it is `T70`; a declared budget above the `plan_budget_limit` setting, 65536 by default and the operator's on a server, is `T89`, never clamped), `let`, `from` and tests (any Boolean expression; `$p.active` alone is one), separated by commas and joined by `and` (trailing comma allowed; a newline is not a separator). They run in written order: a test, a `let`, a `from` or an `optional` runs only on the rows the tests written before it keep, so `$n != 0, $t / $n > 1` is safe and the reverse order fails where `$n` is 0 (`E2`; `E1` for overflow): write the guarding test first, guard the value with `if(cond, value, 0)` or compute it in `return`; inside a test, `and`/`or` guard left to right too: `match { $p: Person, $p worksAt $c, $p.handle = $h, $c.name != "x" }`. A `where` in any scope (`Q025`, fixed by moving its expression into the list as the last element), a comparison in a binding's braces `$d: Doc { year >= 2025 }` (`Q027`) and a missing comma (`Q016`) are parse errors that print the fix. Every list takes commas: return items, order keys, arguments, assignments.
 - **A bare name is not a value** (`Q024`): a property is `$x.name`, a parameter or a return alias `$name`, a string `"name"`. Every name the query binds is written `$n`, an alias included (`as $n`, `from … as $dist`; a bare one is `Q026`). A read may not be named after a function or an element keyword (`nearest`, `contains`, `lower`, `round`, `count`, `exists`, …: `T74`), and a keyword or reserved word is never a call (`where(…)`, `and(a, b)`: `Q019`). An annotation without arguments takes no parentheses (`@name`, not `@name()`: `Q012`).
 - **A block, an `optional` or an inline read binds every name new to it** (`T84`): `not exists { $q: Person, $p knows $q }`, `optional { $c: Company, $p worksAt $c }`, `from { match { $p: Person, $c: Company, $p worksAt $c } return { … } }`; a name read from the enclosing scope correlates. A triple naming a name neither in scope nor bound there is `T84`, and the diagnostic inserts the binding with the edge's end type. Binding an outer name inside a block or an `optional` is `T68`: read it unbound to correlate; `not exists { $p: Person, $p.name = "bob" }` is written `not ($p.name = "bob")`, or `not coalesce($p.age > 30, false)` when the test can be null (a bare `not` drops the rows whose test is null, which the block kept), and a negated text search `not match_terms($d.title, terms($q, mode: any))`. `$_`, an edge binding `$k:e` and the read's own `match` need no binding; the names an `optional` binds enter the enclosing scope, nullable, and a triple outside it reading one is `T90` (it would drop the rows where the name is null), whose fix moves the triple inside.
 - **`limit` takes an integer literal or parameter** — `limit 50` or `limit $n`, the parameter bound to a non-negative count (a negative or null one is refused).

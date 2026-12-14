@@ -53,7 +53,10 @@ elements run in written order. There is no `where`: one is refused (`Q025`),
 and its fix moves the expression into the list as the last element. A triple
 is written source first (`T82`). Elements that share no variable are a
 product, refused (`T81`) unless all but one are single bindings pinned to a
-row by their `@key` or `@id`. For the elements, edges, hops, products and inner scopes, with their
+row by their `@key` or `@id`. A binding's property braces,
+`$p: Person { handle: $h, age: 30 }`, mean exactly the binding and one
+equality test per item, `$p: Person, $p.handle = $h, $p.age = 30`, in any
+element list; each value is any expression, typed and refused as the test's. For the elements, edges, hops, products and inner scopes, with their
 refusals and fixes, see [Traversal and match patterns](traversal.md). `from`
 draws a ranking's rows in, and `let` names a relation; see [Search](../search/index.md).
 

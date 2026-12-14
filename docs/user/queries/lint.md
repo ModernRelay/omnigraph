@@ -118,4 +118,6 @@ An older keyed `insert T { … }` still compiles, as a strict insert that fails
 with `key_conflict` on an existing key where the older release replaced the
 row. No refusal prints that respelling, so `--fix` leaves it: write
 `replace T { … }` where the whole row is meant
-([Upgrading to GQ 3](upgrading-to-gq3.md)).
+([Upgrading to GQ 3](upgrading-to-gq3.md)). A binding's property braces,
+`$p: Person { name: $n }`, are GQ 3 too, so `--fix` leaves them as written;
+a fix of a test written in them writes the binding and its tests out.
