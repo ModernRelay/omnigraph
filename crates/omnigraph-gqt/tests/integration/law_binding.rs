@@ -200,13 +200,13 @@ fn binds_another_value(reader: &str) -> String {
     format!("{reader} binds another value")
 }
 
-/// A reader's rows as a bag compared exactly ([`formal::exact_row`]): a
+/// A reader's rows as a bag compared exactly ([`omnigraph_gqt_core::exact_row`]): a
 /// number keeps its kind and every bit. The corpus's row comparison takes
 /// `2` and `2.0` as one number and `-0.0` as `0.0`, which is right for a
 /// column and wrong for a parameter: an `I64` that holds the float 2.0, or
 /// an `F64` that lost its sign, is not bound as the table binds it.
 fn kinded_rows(rows: &[serde_json::Value]) -> Vec<String> {
-    let mut rows: Vec<String> = rows.iter().map(formal::exact_row).collect();
+    let mut rows: Vec<String> = rows.iter().map(omnigraph_gqt_core::exact_row).collect();
     rows.sort_unstable();
     rows
 }

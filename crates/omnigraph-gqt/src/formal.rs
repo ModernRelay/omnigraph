@@ -808,41 +808,16 @@ pub enum Agreement {
     Disagrees(String),
 }
 
-/// The Lean answer against the reference's.
-/// One row as a string that two rows share exactly when they hold the same
-/// values: object keys sorted, an integer as itself and a float as its bit
-/// pattern, so `-0.0` is not `0.0` and no digit is rounded away. The Lean
-/// specification and the reference interpreter apply the same exact float
-/// rules, so their rows agree bit for bit; the corpus's row comparison
-/// (`omnigraph_gqt_core::canonical_json`), which rounds to twelve decimals
-/// and folds `-0` into `0`, would hide a difference in either.
-pub fn exact_row(row: &Json) -> String {
-    fn exact(value: &Json) -> Json {
-        match value {
-            Json::Number(number) => Json::String(match number.as_f64() {
-                Some(float) if number.is_f64() => format!("float {:016x}", float.to_bits()),
-                _ => format!("integer {number}"),
-            }),
-            Json::Array(items) => Json::Array(items.iter().map(exact).collect()),
-            Json::Object(fields) => Json::Object(
-                fields
-                    .iter()
-                    .map(|(name, value)| (name.clone(), exact(value)))
-                    .collect(),
-            ),
-            other => other.clone(),
-        }
-    }
-    omnigraph_gqt_core::canonical_json(&exact(row))
-}
-
+/// The Lean answer against the reference's, each row compared bit for bit
+/// ([`omnigraph_gqt_core::exact_row`]): the two apply the same exact float
+/// rules, so `-0.0` is not `0.0` and no digit is rounded away.
 pub fn compare(
     formal: &Result<Vec<Json>, ReferenceRefusal>,
     reference: &Result<Vec<Json>, ReferenceRefusal>,
     ordered: bool,
 ) -> Agreement {
     let canonical = |rows: &[Json]| {
-        let mut rows: Vec<String> = rows.iter().map(exact_row).collect();
+        let mut rows: Vec<String> = rows.iter().map(omnigraph_gqt_core::exact_row).collect();
         if !ordered {
             rows.sort();
         }
