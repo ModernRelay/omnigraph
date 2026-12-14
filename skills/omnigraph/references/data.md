@@ -29,17 +29,20 @@ edits.
 > **`--mode` is required** — there is no default. Overwrite is destructive, so
 > the CLI never picks a mode for you.
 
-> **Before a remote check**, verify with `GET /healthz` that every backend runs 0.18.0
-> or later. Older servers can accept HTTP contract `0.14` and **write the data** despite
-> the flag. If unsure, do not send it.
+> **Remote checks.** Use `POST /graphs/{graph_id}/load/ndjson/check` for raw NDJSON
+> (the CLI route) or `POST /graphs/{graph_id}/load/check` for a JSON envelope.
+> Both routes only validate. Omit the `check` flag. Servers through 0.18.1 refuse
+> these routes. Upgrade both ends and never fall back to a write route.
+> The 0.18.0 and 0.18.1 CLIs send `check=true` to a write route. Servers before
+> 0.18.0 can ignore it and **publish the batch**, even under HTTP contract `0.14`.
+> A health probe can reach a different backend.
 >
-> **Check, skip and the report.** `load --check` (`"check": true` in the JSON body of
-> `POST /load`, `check=true` on `POST /load/ndjson`, MCP `check`) runs every
+> **Check, skip and the report.** `load --check` (MCP `load` with `check: true`) runs every
 > validation and resolution (not staging or publication) and writes nothing, reporting what would
 > load with `status: checked` and `commit: null`. Under policy it needs `change` on the target
 > and, for a missing target with `--from`, `branch_create` from the base to that target.
 > `load --on-error skip [--max-rejected N]`
-> (`POST /load/ndjson?on_error=skip`) rejects each fault one record carries by line (a bad line, an
+> (`on_error=skip` on either NDJSON route) rejects each fault one record carries by line (a bad line, an
 > unknown type or property, a missing required property or key, except an `upsert` record whose new
 > key omits a required property, which refuses the load; a value its type or `@range`,
 > `@check` or an enum refuses) and each edge to a rejected node (`endpoint rejected at line N`),
@@ -66,8 +69,8 @@ edits.
 > including `overwrite`; ordinary streamed overwrite can exceed the keyed
 > envelope. Check the selected transport's limits before splitting an import.
 > A JSONL source over `load_source_max_bytes` (default 32 MiB) is refused from
-> its length before it is read or parsed, at every door (CLI file, `POST /load`,
-> `POST /load/ndjson`, MCP `load`), as `resource_limit` `load_source_bytes`;
+> its length before it is read or parsed, at every door (CLI file, HTTP load
+> and check routes, MCP `load`), as `resource_limit` `load_source_bytes`;
 > the message names the setting and the CSV path. For more than that, load CSV:
 > `mutate -e 'load csv "<uri>" into node:<Type> mode overwrite header'`.
 > Each 32 MiB allowance above, except the HTTP request body, is the

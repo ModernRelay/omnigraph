@@ -125,9 +125,11 @@ binary. Check `omnigraph version` and the [release notes](../releases/).
 Upgrade the CLI, server and HTTP integrations together. Compare
 `omnigraph version` with the server's `GET /healthz` response. The
 [HTTP contract](operations/server.md#http-contract) must match exactly.
-Omnigraph 0.18.1 still speaks contract `0.14`. The header alone cannot tell
-you which operations and options a server supports. In particular, verify
-the server release before [checking a load](mutations/load-check-and-report.md#check-a-load-without-writing).
+Omnigraph 0.18.1 still speaks contract `0.14`. Neither the header nor a
+health check guarantees that the backend handling the next request supports
+every option. The 0.18.0 and 0.18.1 CLIs can **write data** during a remote
+`load --check` against a pre-0.18 server. Upgrade both ends to use the
+[validation-only routes](mutations/load-check-and-report.md#check-a-load-without-writing).
 
 Choose an SDK by the server release it targets. Check the published package
 before installing, since SDK releases can follow the server release.
