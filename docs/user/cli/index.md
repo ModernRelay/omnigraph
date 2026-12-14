@@ -220,6 +220,15 @@ Structured execution errors use the selected JSON, JSONL, or TOON format. Mutati
 require explicit `--json` for structured errors. Target diagnostics go to
 stderr and cannot be suppressed by a quiet flag.
 
+Every command that fails, in any output format, ends stderr with one line:
+
+```text
+hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors
+```
+
+It follows the failure's own report and never reaches stdout. `omnigraph skill`
+itself omits it, since its refusal lists the skill's files.
+
 Each invocation reads operator configuration once when needed. Edits cannot
 change its destination or presentation defaults during execution. Unknown
 fields, duplicate YAML keys and legacy routing sections are errors. Local

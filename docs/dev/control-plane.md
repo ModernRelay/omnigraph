@@ -242,10 +242,12 @@ sequences never execute again; after eviction even acceptance of a requested
 nonce is unknown. Applied result revision is distinct from server activation.
 
 `DeploymentCaller` preserves the storage-owner trust boundary and an optional
-actor label. Authenticated identity callers recheck current cluster
-`ConfigManage`; schema effects/recovery additionally require affected graph
-`Read` and `SchemaApply`. Deployment status and results expose management metadata
-under `ConfigManage`, without requiring data access on unrelated graphs.
+actor label. Authenticated identity callers need current cluster
+`ConfigManage` or `Deploy` and the extra grants for each proposed effect.
+Schema effects and recovery also require affected graph `Read` and
+`SchemaApply`. Delegation excludes recovery and cluster policy changes.
+Deployment status requires current deployment authority, independently
+of data access on unrelated graphs.
 Original authority stays immutable; recovery records the current executor while
 preserving the authored engine receipt. The accepted
 [server runtime RFC](../rfcs/2026-09-29-server-runtime-and-online-deployment.md)
@@ -499,9 +501,10 @@ A directory lets the server resolve the storage root from `cluster.yaml`; a URI 
 Serving captures ledger/resource digests, graph identity, expected contracts and validated policies before binding the listener. The captured registry initially contains loading or preflight-blocked entries, with the same captured policy later installed on the engine. One process-owned startup batch opens at most four graphs concurrently, checks accepted contracts, projects external-Blob policy, and validates stored queries. Each completed graph becomes ready or blocked through the process/registry admission boundary; shutdown prevents late activation and drains entered opens. Default startup admits healthy graphs individually. `--require-all-graphs` installs successful handles atomically only when every graph succeeds; any failure stops startup. A nonempty inventory with zero healthy graphs fails after the batch finishes. There is no attempt timeout, startup retry, reopen or native-settlement proof.
 
 `POST /cluster/deployments` submits a bounded immutable bundle and original ID
-to the running owner. The bearer actor needs applied cluster `ConfigManage` and
-the graph permissions required by the shared executor. Graph-scoped data tokens
-cannot deploy. One process gate owns execution and activation after caller
+to the running owner. The bearer actor needs applied cluster management or
+[delegated deployment permissions](../user/operations/deployment-permissions.md)
+and the graph permissions required by the shared executor. A signed identity
+can deploy under those grants. Legacy graph-scoped tokens cannot deploy. One process gate owns execution and activation after caller
 disconnect; no polling worker or second storage-writing CLI is involved.
 POST returns 202 after the outstanding ledger CAS confirms acceptance. The CLI
 then polls exact-ID GET; its wait deadline does not cancel the owned operation.
@@ -512,10 +515,13 @@ receipt can precede activation. A missing receipt during preparation is not proo
 of refusal, and an outstanding receipt
 without a live owner requires recovery.
 
-Exact receipt reads also permit the authenticated initiating actor recorded in
-that receipt, even after management permission is revoked. This narrow observation
-cannot disclose current inventory, next sequence or lock identity and grants no
-effect permission. Aggregate status still needs current management permission.
+A current deployer can poll before acceptance or get a payload-free
+`identity_mismatch`, `different_ledger` or `result_expired` disposition.
+Only a current owner or the exact authenticated initiator can read an
+outstanding or completed receipt. Attribution by a storage owner does
+not authenticate an initiator. Revocation preserves the initiator's
+receipt access until eviction, without access to inventory, next sequence,
+lock identity or new deployments.
 
 `POST /cluster/plan` shares captured-input/current-policy validation and resource
 diffs. It plans migrations against a coherent accepted schema view without graph
@@ -744,7 +750,39 @@ server. Public actor construction cannot grant signed-token permissions.
 `IdentityTokenClaims` is the strict signed identity type; its read-only accessor
 on `AuthenticatedActor` exposes only verified claims.
 
+For [delegated deployments](../user/operations/deployment-permissions.md),
+compare the validated resource maps under the applied policy before resolving
+provider credentials. Compose permissions across effects and keep graph
+schema checks independent. A change only to `metadata.name` or a local
+source path may change the desired config digest and result revision.
+The server consumes captured bytes at its admitted root. Unchanged
+resource identities, contents and bindings need no extra grants.
+
+The [optional policy invariants](../user/operations/policy-changes.md#block-unwanted-changes)
+run over captured policy bytes. Source validation checks indirect reads.
+Deployment compares both revisions under the union of their constraints
+after loading the applied authority and before effects. A fresh cluster
+sets the initial baseline. An unbound graph in an existing cluster has
+zero policy grants. If the first graph creation failed, a fresh deployment
+may compare a still-missing graph against its original authorized input.
+The retained results must span sequence 1 through the current revision,
+start from an empty base and show only nonconverged attempts with the
+same input digest. Every attempt must have refused or skipped that graph.
+The ledger keeps at most 32 results and 4 MiB of result data. Eviction
+ends this option. No retained result grants authority or replays effects.
+
+The management-only `bootstrap_serving` path refuses a graph permission
+freeze before taking the lock. Standalone server constructors reject
+deployment constraints with `InsertError::UnmanagedPolicyInvariants`.
+Use the cluster's applied management policy for these checks. Rust callers
+matching `InsertError` exhaustively must handle the additional variant.
+
+Branch observations remain advisory, so enforcement
+does not depend on a potentially stale listing. Rust literals for
+`PolicyConfig` include the `invariants` list.
+
 Policy embedders must handle `PolicyAction::ConfigManage`,
+`PolicyAction::Deploy`, `PolicyAction::PolicyManage`, `PolicyAction::InfrastructureManage`,
 `PolicyAction::Maintain`, `PolicyAction::Reclaim`,
 `PolicyResourceKind::Cluster`, and `PolicyEngineKind::Cluster`. These public
 enums are exhaustive, so an external exhaustive match must add the relevant

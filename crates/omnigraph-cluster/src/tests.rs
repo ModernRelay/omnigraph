@@ -120,7 +120,7 @@ async fn identity_manifest_version(dir: &Path) -> u64 {
         .graph_manifest_version()
 }
 
-fn expand_identity_schema(dir: &Path) {
+pub(crate) fn expand_identity_schema(dir: &Path) {
     fs::write(
         dir.join("people.pg"),
         SCHEMA.replace("age: I32?", "age: I32?\n  email: String?"),
@@ -4946,6 +4946,16 @@ async fn plan_observes_graph_removal_and_policy_rebinding() {
                     .iter()
                     .any(|change| change.resource == "policy.base" && change.binding_change)
             );
+            // The policy bytes are identical. Moving the binding still
+            // changes which graph the reader can see.
+            for (path, code) in [
+                ("graph.knowledge", "policy_permission_lost"),
+                ("graph.second", "policy_permission_gained"),
+            ] {
+                assert!(plan.diagnostics.iter().any(|d| d.path == path
+                    && d.code == code
+                    && d.message.contains("principal:reader")));
+            }
         }
         let wire = serde_json::to_value(&plan).unwrap();
         assert!(wire.get("approvals_required").is_none());

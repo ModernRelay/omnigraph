@@ -2794,21 +2794,119 @@ fn export_jsonl_outputs_source_rows_for_selected_branch_and_type() {
 
 #[test]
 fn policy_validate_accepts_cluster_bundle() {
-    let cluster = converged_loaded_cluster("knowledge", Some(POLICY_YAML));
-
-    let output = output_success(
-        cli()
-            .arg("policy")
-            .arg("validate")
-            .arg("--target")
-            .arg(cluster.path())
-            .arg("--graph")
-            .arg("knowledge"),
-    );
+    let validate = |policy: &str| {
+        let cluster = converged_loaded_cluster("knowledge", Some(policy));
+        output_success(
+            cli()
+                .arg("policy")
+                .arg("validate")
+                .arg("--target")
+                .arg(cluster.path())
+                .arg("--graph")
+                .arg("knowledge"),
+        )
+    };
+    let output = validate(POLICY_YAML);
     let stdout = stdout_string(&output);
-
     assert!(stdout.contains("policy valid:"));
     assert!(stdout.contains("[2 actors]"));
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains("admins-promote") && warning.contains("any source"),
+        "{warning}"
+    );
+    let explicit = validate(&POLICY_YAML.replace(
+        "target_branch_scope: protected",
+        "branch_scope: any\n      target_branch_scope: protected",
+    ));
+    assert!(only_target_report(&explicit), "{explicit:?}");
+
+    // A scoped change rule also permits transfers into protected branches
+    // if those actions share the rule and omit the destination.
+    let mixed = validate(&POLICY_YAML.replace("[change]", "[change, branch_create, branch_merge]"));
+    let warning = String::from_utf8_lossy(&mixed.stderr);
+    for action in ["branch_create", "branch_merge"] {
+        assert!(
+            warning.lines().any(|s| s.contains("team-write")
+                && s.contains(action)
+                && s.contains("any destination")),
+            "{warning}"
+        );
+    }
+
+    // The same actor can merge into main and read it, but can no longer
+    // read the source. Validation still succeeds with the same stdout.
+    let policy = POLICY_YAML.replace("branch_scope: any", "branch_scope: protected");
+    let restricted = validate(&policy);
+    assert_eq!(restricted.stdout, output.stdout);
+    let warning = String::from_utf8_lossy(&restricted.stderr);
+    assert!(
+        warning.contains(r#"possible indirect read by "act-andrew" via branch_merge from unprotected to protected"#),
+        "{warning}"
+    );
+
+    assert!(warning.contains(r#"Rule "admins-promote" grants branch_merge to group "admins"."#));
+    assert!(warning.contains(r#"Rule "team-read" grants read to group "team"."#));
+    assert!(!warning.contains("team-write"));
+
+    let both = policy.replace("admins: [act-andrew]", "admins: [act-andrew, act-bruno]");
+    let output = validate(&both);
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        warning.matches("possible indirect read").count(),
+        2,
+        "{warning}"
+    );
+    assert!(warning.contains(r#"possible indirect read by "act-bruno" via branch_merge"#));
+
+    // The same bundle applied only to the catalogue has no possible transfers.
+    let catalogue = tempdir().unwrap();
+    fs::write(catalogue.path().join("policy.yaml"), policy).unwrap();
+    fs::write(
+        catalogue.path().join("cluster.yaml"),
+        "version: 1\npolicies:\n  catalogue:\n    file: ./policy.yaml\n    applies_to: [graph.og_catalog]\n",
+    )
+    .unwrap();
+    apply_cluster_fixture(catalogue.path());
+    let output = output_success(
+        cli()
+            .args(["policy", "validate", "--target"])
+            .arg(catalogue.path()),
+    );
+    assert!(stdout_string(&output).contains("policy valid: bundle 'catalogue'"));
+    assert!(only_target_report(&output), "{output:?}");
+
+    let management = tempdir().unwrap();
+    fs::write(
+        management.path().join("policy.yaml"),
+        r#"
+version: 1
+groups:
+  submitters: [alice, bob]
+  editors: [alice, chris]
+rules:
+  - id: ship
+    allow: {actors: {group: submitters}, actions: [deploy]}
+  - id: edit
+    allow: {actors: {group: editors}, actions: [policy_manage]}
+"#,
+    )
+    .unwrap();
+    fs::write(management.path().join("cluster.yaml"),
+        "version: 1\npolicies:\n  management:\n    file: ./policy.yaml\n    applies_to: [cluster]\n").unwrap();
+    apply_cluster_fixture(management.path());
+    let output = output_success(
+        cli()
+            .args(["policy", "validate", "--target"])
+            .arg(management.path()),
+    );
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains(r#""alice" can edit graph policies"#),
+        "{warning}"
+    );
+    assert!(warning.contains("submitters") && warning.contains("editors"));
+    assert!(!warning.contains("bob") && !warning.contains("chris"));
 }
 
 #[test]
@@ -4855,13 +4953,8 @@ fn remote_human_and_invalid_json_errors_remain_diagnostics() {
             );
             assert_eq!(failure["http_status"], 403);
             assert_eq!(failure["disposition"]["effects"], "none");
-            // Only the resolved destination precedes it, on stderr.
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .lines()
-                    .all(|line| line.starts_with("target ")),
-                "{output:?}"
-            );
+            // Only the resolved destination and the skill hint are on stderr.
+            assert!(only_target_report(&output), "{output:?}");
         } else {
             assert!(output.stdout.is_empty(), "{output:?}");
             assert!(
@@ -7434,8 +7527,20 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
 
     // A cluster graph through a root target: its applied policy decides for
     // the declared actor.
-    let cluster = converged_loaded_cluster("knowledge", Some(POLICY_YAML));
-    let decide = |actor: Option<&str>, branch: &str| -> Value {
+    let policy = [
+        POLICY_YAML,
+        r#"
+  - id: team-transfers
+    allow:
+      actors: {group: team}
+      actions: [branch_create, branch_merge]
+      branch_scope: protected
+      target_branch_scope: unprotected
+"#,
+    ]
+    .concat();
+    let cluster = converged_loaded_cluster("knowledge", Some(&policy));
+    let access = |actor: Option<&str>, branch: &str, target: Option<&str>| -> Value {
         let mut command = cli();
         command
             .arg("access")
@@ -7445,8 +7550,34 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
         if let Some(actor) = actor {
             command.args(["--as", actor]);
         }
+        if let Some(target) = target {
+            command.args(["--target-branch", target]);
+        }
         parse_stdout_json(&output_success(&mut command))
     };
+    // Contract E6. A rule constraining both ends grants only that pair
+    // of classes and never appears as graph-wide access.
+    for (source, target, allowed) in [
+        ("main", "review", true),
+        ("feature", "review", false),
+        ("main", "main", false),
+        ("review", "main", false),
+    ] {
+        let report = access(Some("act-bruno"), source, Some(target));
+        for action in ["branch_create", "branch_merge"] {
+            let action = action.to_string();
+            assert_eq!(
+                actions(&report, "actions").contains(&action),
+                allowed,
+                "{report}"
+            );
+            assert!(
+                !actions(&report, "graph_wide").contains(&action),
+                "{report}"
+            );
+        }
+    }
+    let decide = |actor: Option<&str>, branch: &str| access(actor, branch, None);
     let feature = decide(Some("act-bruno"), "feature");
     assert_eq!(feature["protocol"], 2, "{feature}");
     assert_eq!(feature["source"], "direct", "{feature}");

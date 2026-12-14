@@ -8,24 +8,24 @@ live deployment, including changes to existing graphs.
 
 ## Actions
 
-Graph-scoped actions:
+Each graph action supports the following [branch scopes](#branch-scopes).
 
-| Action | Covers |
-|---|---|
-| `read` | Queries, snapshots, branches, and commits |
-| `export` | Snapshot export |
-| `change` | Mutations, loads, and source metadata probes for `explain load csv` |
-| `schema_apply` | Schema changes |
-| `branch_create` | Branch creation |
-| `branch_delete` | Branch deletion |
-| `branch_merge` | Branch merge |
-| `branch_claim` | Claim of a branch's [writer epoch](troubleshooting.md#writer-epoch) |
-| `commit_publish` | Publication of an unpublished commit onto its recorded target branch |
-| `commit_drop` | Drop of an unpublished commit |
-| `maintain` | Content-preserving maintenance: optimize, index builds and the full-text rebuild |
-| `reclaim` | Cleanup, which permanently removes table versions and files no retained commit needs |
-| `invoke_query` | Entry to a stored query |
-| `admin` | Reserved graph administration |
+| Action | Covers | Optional scope |
+|---|---|---|
+| `read` | Queries, snapshots, branches and commits | `branch_scope` |
+| `export` | Snapshot export | `branch_scope` |
+| `change` | Mutations, loads and source metadata probes for `explain load csv` | `branch_scope` |
+| `schema_apply` | Schema changes | `target_branch_scope` |
+| `branch_create` | Branch creation | `branch_scope`, `target_branch_scope`, or both |
+| `branch_delete` | Branch deletion | `target_branch_scope` |
+| `branch_merge` | Branch merge | `branch_scope`, `target_branch_scope`, or both |
+| `branch_claim` | Claim of a branch's [writer epoch](troubleshooting.md#writer-epoch) | `target_branch_scope` |
+| `commit_publish` | Publish an unpublished commit onto its recorded target | `target_branch_scope` |
+| `commit_drop` | Drop an unpublished commit | `target_branch_scope` |
+| `maintain` | Optimize, index builds and the full-text rebuild | `branch_scope` |
+| `reclaim` | Permanently remove table versions and files no retained commit needs | None |
+| `invoke_query` | Entry to a stored query | None |
+| `admin` | Reserved graph administration | None |
 
 `graph_list` is server-scoped and controls the metadata catalog at
 `GET /graphs`. It does not control the minimal identity-authenticated
@@ -39,27 +39,20 @@ before the server reads or parses the request body. Once admitted to the
 graph, the caller gets the usual syntax diagnostics and the server checks
 the permission for the requested operation.
 
-`config_manage` is cluster-scoped. It authorizes configuration changes through
-the identity-authorized cluster API, including stored queries, graph creation,
-and policy membership/binding changes on existing graphs. Grants and revocations
-are authorized by the currently applied policy, never the proposed policy.
-Changing an existing
-graph's schema requires that graph's `schema_apply` permission;
-reading its remote schema or migration preview requires `read` on `main`.
+`config_manage` gives full cluster management authority, including permission
+to grant yourself new permissions. To [delegate deployments](deployment-permissions.md),
+use `deploy`, adding `policy_manage` for graph policy changes and
+`infrastructure_manage` for infrastructure changes. Existing schema changes
+and graph deletions also need `read` and `schema_apply` on `main`.
 The reserved graph `admin` action does not grant cluster management.
 
 A stored mutation requires both `invoke_query` and `change`. A stored read
 requires `invoke_query` and `read`.
 
-`maintain` and `reclaim` are separate from `change`, so an automation account
-can compact a graph without the right to write data, and can hold `maintain`
-without the right to delete history. `maintain` is judged on the branch the
-operation maintains (`main` for optimize) and takes
-`branch_scope`; `reclaim` covers every branch's history and takes no branch
-scope. `change` admits no maintenance: index builds and the full-text rebuild
-need `maintain` on their branch. The engine checks these actions whenever a policy is installed on the
-graph handle, which a direct command on a cluster graph does (see
-[direct writes](#actor-identity)).
+`maintain` lets an automation account compact a graph without the right to
+write data (`change`) or delete history (`reclaim`). The engine checks
+`maintain` on the branch it maintains (`main` for optimize) and `reclaim` for
+the whole graph, including on [direct writes](#actor-identity).
 
 ## Bind a policy
 
@@ -119,7 +112,7 @@ rules:
       actions: [graph_list]
 ```
 
-`config_manage` uses the Cedar `Cluster::"root"` resource; `graph_list` uses
+Management actions use the Cedar `Cluster::"root"` resource. `graph_list` uses
 `Server::"root"`. Put them in separate rules and do not give either a branch
 scope. Bind this file with `applies_to: [cluster]` as above.
 
@@ -132,24 +125,18 @@ policy under an exact bootstrap capability; missing policy on an existing
 cluster is an error, not permission to bootstrap again. Existing storage-holder
 cluster APIs keep their explicit trust boundary.
 
-Graph rules may use `branch_scope` for a source branch or
-`target_branch_scope` for a destination branch. Values are `any`, `protected`,
-or `unprotected`; a rule may not set both. A branch is protected when the
-bundle's `protected_branches` list names it exactly:
+## Branch scopes
 
-```yaml
-protected_branches: [main, release]
-```
+A branch, including `main`, is protected exactly when its name appears in
+`protected_branches`. An empty name, surrounding whitespace or a control
+character fails validation and causes a bad request before policy evaluation
+(see [branch names](../branching/index.md#branch-names)).
 
-Branch names are compared as written. A `protected_branches` entry that is
-empty, has leading or trailing whitespace, or contains a control character
-fails policy validation, and a request naming such a branch is refused as a
-bad request before any rule is evaluated (see
-[branch names](../branching/index.md#branch-names)). Server actions and graph-wide
-`invoke_query` and `reclaim` rules do not take branch scopes. `commit_publish` and
-`commit_drop` take `target_branch_scope`: the scope is the branch the
-unpublished commit recorded as its target. `branch_claim` takes
-`target_branch_scope` too: the scope is the branch the claim names. Writing an unpublished commit
+Each scope accepts `protected`, `unprotected` or `any`. Omitting a scope means
+`any`. Every action in a rule must support every scope it sets.
+
+For `commit_publish` and `commit_drop`, the target is the branch recorded by
+the unpublished commit. Writing an unpublished commit
 needs no new action: a mutation `as commit` is a `change` on its branch and a
 merge `as commit` is a `branch_merge`, so an actor with ordinary write rights
 can omit `as commit`; this is a voluntary review workflow, not an approval
@@ -161,17 +148,43 @@ the target the base snapshot recorded, whatever branch the request names.
 snapshot need `read` on that recorded target; `commit show <id>` keeps its
 scope-free `read`; `commit drop` takes `commit_drop` on the recorded target as
 for an unpublished commit (see [Unattached graph branches](../../rfcs/2026-10-11-unattached-graph-branches.md)).
-`branch_create` from a branch checks that branch as the source and the new
-branch as the target. A start at a commit (`from_commit`) checks the branch
-that wrote the commit as the source; a denial answers `404`, as an id no
-commit has does, so the id discloses nothing (see
-[start a branch at a commit](../branching/index.md#start-a-branch-at-a-commit)).
+
+### Restrict branch creation and merge
+
+Put `branch_scope` on the source and `target_branch_scope` on the destination
+in **one rule** to require both. Separate rules grant access independently
+across all the actor's groups. Policy validation warns if you restrict one
+end and omit the other. Write `any` explicitly to leave that end open.
+Split transfers from `change` to restrict their destination. A rule with
+only `branch_scope: unprotected` can still grant merges **into** `main`.
+
+```yaml
+version: 1
+groups: {agents: [act-alice]}
+protected_branches: [main]
+rules:
+  - id: agent-branches
+    allow:
+      actors: {group: agents}
+      actions: [branch_create, branch_merge]
+      branch_scope: unprotected
+      target_branch_scope: unprotected
+```
+
+This policy allows a fork from `feature` to `review` and refuses a fork from
+`main` or a merge into `main`. Neither action requires or grants source `read`.
+Creating a branch defaults to `main` as source. A [start at a commit](../branching/index.md#start-a-branch-at-a-commit)
+uses the branch that wrote it. A denial there returns the same `404` as an unknown commit.
+
+A load needs `change` on the destination. For a missing destination,
+`load --from` also needs `branch_create` from the named base to the new
+branch, including on [a dry run](../mutations/load-check-and-report.md#check-a-load-without-writing).
 
 ## Validate and test
 
 Policy commands read the applied bundles from a cluster and ask the bundle a
 server asks: graph actions go to the bundle bound to `--graph`, and
-`graph_list` and `config_manage` go to the bundle bound to `cluster`.
+`graph_list` and cluster management actions go to the bundle bound to `cluster`.
 `validate` checks each of the two that is applied, as its own kind; `test`
 runs each case against the bundle for its action. An action whose scope has
 no applied bundle is refused; the other scope's bundle never answers it.
@@ -182,8 +195,31 @@ omnigraph policy test --tests policy.tests.yaml \
   --target ./company-brain --graph knowledge
 omnigraph policy explain \
   --target ./company-brain --graph knowledge \
-  --actor act-alice --action read --branch main
+  --actor act-alice --action branch-create --branch main --target-branch review
 ```
+
+`cluster validate` and `cluster plan` report possible indirect reads in the
+candidate as `policy_indirect_read` warnings. They also flag an omitted
+transfer scope as `policy_implicit_transfer_scope` when the other end is
+restricted. `policy validate` checks the
+applied bundle and writes its warnings to standard error. Each indirect read warning
+names the actor, transfer, branch classes and every contributing rule and
+group. Cluster reports flag incomplete indirect read warnings above 16 MiB
+with `policy_analysis_failed`. Warnings are advisory. To reject a change, declare
+[cluster policy invariants](policy-changes.md#block-unwanted-changes).
+
+An actor who cannot query or export protected `main` might be able to
+create an unprotected branch from it and query the inherited snapshot.
+Check all of the actor's groups together. The check includes export,
+merge and possible future branches. It excludes creating `main`, which
+already exists. A load that forks requires the same creation grant.
+The check does not predict which rows survive a merge or consider sharing
+between different actors.
+
+Before changing grants, [compare the applied and proposed policies](policy-changes.md)
+with `cluster plan`. Someone who can create a branch today might gain
+permission to read it tomorrow. Removing `branch_create` alone leaves
+existing forks in place.
 
 Edit the policy file or its `applies_to` bindings, then run
 `cluster apply --target NAME --config DIR` using a registered server target.
@@ -203,7 +239,7 @@ curl -H "Authorization: Bearer $TOKEN" -H "Omnigraph-Http-Api: 0.14" \
   "https://graph.example/graphs/knowledge/access?branch=feature&target_branch=main"
 ```
 
-With the example graph policy above, `act-alice` gets:
+With the [readers policy](#bind-a-policy), `act-alice` gets:
 
 ```json
 {"actor_id":"act-alice","graph_id":"knowledge","graph_wide":["read","invoke_query"],
@@ -213,11 +249,11 @@ With the example graph policy above, `act-alice` gets:
 - `client_id` appears when the credential is a verified OIDC access token: the
   OAuth client it was issued to. The actor stays the person's
   `principal:<id>`, so policy decides alike for every client a person uses.
-- `graph_wide` is the decision with no branch named: `invoke_query`, and an
-  action one rule allows on every branch, with no branch scope, `branch_scope:
-  any` or `target_branch_scope: any`. Rules that cover every branch only
-  together, one for protected branches and one for the rest, allow each named
-  branch but not the decision without one, so read `actions` for a branch.
+- `graph_wide` lists actions allowed with neither branch named. One rule
+  must allow the action with every applicable scope omitted or set to `any`.
+  Separate rules for protected and unprotected branches can cover all named
+  branches while leaving the action out of `graph_wide`. See `actions` for
+  the decision on a particular branch or pair.
   `read` here also decides the reads that name no branch: listing branches, the
   schema, `show` and `commit show`. A commit list authorizes `read` on its
   branch, `main` when the query names none.

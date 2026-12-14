@@ -303,10 +303,19 @@ pub fn stdout_string(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).unwrap()
 }
 
-/// Machine output may still carry the mandatory resolved-target line on stderr.
+/// The line every failed command ends stderr with, `omnigraph skill` aside.
+pub const SKILL_HINT: &str = "hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors";
+
+/// Machine output may still carry the mandatory resolved-target line on
+/// stderr, and a failed command ends it with the skill hint.
 pub fn only_target_report(output: &Output) -> bool {
-    String::from_utf8_lossy(&output.stderr)
-        .lines()
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut lines = stderr.lines().collect::<Vec<_>>();
+    if !output.status.success() && lines.pop() != Some(SKILL_HINT) {
+        return false;
+    }
+    lines
+        .iter()
         .all(|line| line.starts_with("target ") || line.starts_with("profile "))
 }
 

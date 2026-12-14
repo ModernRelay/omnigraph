@@ -9,13 +9,20 @@ report every door answers in the same shape.
 
 ## Check a load without writing
 
+> **Remote checks require a server that supports them.** Check the server
+> version with `GET /healthz` first. Omnigraph added load checks in 0.18.0.
+> Older servers can accept HTTP contract `0.14`, ignore the check flag and
+> **write the data**. If you cannot confirm support on every backend, do
+> not send the request.
+
 ```bash
 omnigraph load --mode merge --check --data people.jsonl --target ./graph.omni
 omnigraph load --mode merge --check --json --data people.jsonl --target http://localhost:8080 --graph knowledge
 curl -X POST "$SERVER/graphs/knowledge/load/ndjson?mode=merge&check=true" --data-binary @people.jsonl ...
 ```
 
-`--check` (`check=true` on the HTTP routes, `check` in the MCP `load` tool)
+`--check` (`"check": true` in the JSON body of `POST /load`,
+`check=true` in the query string of `POST /load/ndjson`, or `check` in the MCP `load` tool)
 runs every step a load would run before it stages a file: it parses the
 source, types each record, resolves every key and edge endpoint against the
 branch, and judges the whole set against the schema (`@key`, `@unique`, enums,
@@ -31,8 +38,12 @@ that lands between the check and the load can still make the load refuse. A
 check reports no index state (`indexes_not_current` is absent): it builds
 nothing and reads the indexes of no commit.
 
-A check needs the same permission as the load. It does not confirm an
-`overwrite`, which it cannot make. Writing nothing is a promise about the graph:
+With a policy installed, a check needs `change` on the target branch. If
+`--from` names the base for a missing target, the check also needs
+[`branch_create` from that base to the target](../operations/policy.md#restrict-branch-creation-and-merge)
+before reading the base, even in the direct CLI. An existing target needs
+only `change`. A check does not confirm an `overwrite`, which it cannot make.
+Writing nothing is a promise about the graph:
 a direct CLI check still opens the graph for writing, which can run a crash
 recovery that an earlier interrupted write left pending.
 
