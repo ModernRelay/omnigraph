@@ -2223,6 +2223,73 @@ async fn an_envelope_of_another_version_asks_for_the_query_again() {
     }
 }
 
+/// A plan saved under semantics version 2 casts `[9007199254740993, 2.0]`
+/// to `[I64]` through its `F64` rounding and matches the row holding 2^53;
+/// version 3 builds the written members and matches the row holding 2^53 + 1
+/// (#1650). The recorded plan is the same under both, so only its semantics
+/// version tells them apart: a version-2 envelope is refused as a conflict
+/// that asks for the query again, never replayed to another row.
+#[tokio::test]
+async fn an_older_semantics_plan_of_a_narrowed_literal_asks_for_the_query_again_issue_1650() {
+    const SOURCE: &str = r#"query member() {
+    match { $p: P $p.n in [9007199254740993, 2.0] }
+    return { $p.slug }
+}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let db = session(
+        Omnigraph::init(
+            dir.path().to_str().unwrap(),
+            "node P { slug: String @key n: I64 }",
+        )
+        .await
+        .unwrap(),
+    );
+    db.load_jsonl(
+        r#"{"type":"P","data":{"slug":"a","n":9007199254740993}}
+{"type":"P","data":{"slug":"b","n":9007199254740992}}"#,
+        LoadMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    let db = with_setting(&db, "engine", "v2");
+    let run = db
+        .query_inspected(
+            ReadTarget::branch("main"),
+            SOURCE,
+            "member",
+            &ParamMap::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_of(&run.result),
+        vec![serde_json::json!({"p.slug": "a"})]
+    );
+    let envelope = run.replay_envelope(SOURCE, "member");
+    let replay = db
+        .replay_bound_plan(ReadTarget::branch("main"), &envelope)
+        .await
+        .unwrap();
+    assert_eq!(rows_of(&replay.result), rows_of(&run.result));
+
+    let mut saved: Value = serde_json::from_slice(&envelope).unwrap();
+    saved["semantics_version"] = serde_json::json!(2);
+    let error = db
+        .replay_bound_plan(
+            ReadTarget::branch("main"),
+            &serde_json::to_vec(&saved).unwrap(),
+        )
+        .await
+        .err()
+        .expect("a version-2 plan of this query must not replay");
+    assert!(
+        matches!(&error, OmniError::Manifest(manifest)
+            if manifest.kind == ManifestErrorKind::Conflict)
+            && error.to_string().contains("semantics_version 2"),
+        "{error}"
+    );
+}
+
 /// A replay re-establishes the full-text coverage its plan records from the
 /// pinned snapshot instead of trusting the envelope: an envelope claiming
 /// full coverage of a partially indexed property, with its bm25 scan and

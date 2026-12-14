@@ -28,8 +28,11 @@ pub const REPLAY_VERSION: u32 = 1;
 /// keeps its meaning within one version.
 pub const RULES_VERSION: u32 = 2;
 
-/// The compiler and operator semantics a plan was built under.
-pub const SEMANTICS_VERSION: u32 = 2;
+/// The compiler and operator semantics a plan was built under. A plan
+/// records its expressions, not their meaning: a change to what a recorded
+/// plan evaluates to on the same snapshot bumps it, so an old plan is refused
+/// as replan-required instead of replaying to other rows.
+pub const SEMANTICS_VERSION: u32 = 3;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.

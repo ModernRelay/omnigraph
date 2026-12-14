@@ -704,8 +704,12 @@ schema identities and snapshot facts remain fixed through execution.
 As built, the replay envelope carries the query source and name, the scope,
 the digest of the accepted schema, the bound plan (whose values are the
 captured parameters) and a member's derivation, under `replay_version` 1,
-`rules_version` 2 and `semantics_version` 2 (the typed lowering and the
-step 5 total order). A version mismatch, a different
+`rules_version` 2 and `semantics_version` 3 (2: the typed lowering and the
+step 5 total order; 3: a cast that narrows a literal evaluates to its members
+as written, [#1650](https://github.com/ModernRelay/omnigraph/issues/1650)).
+A change to what a saved plan evaluates to on the same snapshot bumps the
+semantics version, since the plan records its expressions and not their
+meaning. A version mismatch, a different
 schema digest and a dataset the plan did not pin are conflicts (409) that ask
 for the query again; malformed evidence or a plan failing a check is a bad
 request (400); exhaustion is `ResourceLimitExceeded` (413). The recorded
