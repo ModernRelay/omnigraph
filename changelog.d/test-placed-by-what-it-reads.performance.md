@@ -1,0 +1,1 @@
+- A test that cannot fail plans the same wherever it is written in a `match` or a block, so a test between a binding and its triple no longer scans that binding on its own. Results are unchanged.

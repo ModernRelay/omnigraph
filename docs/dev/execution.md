@@ -766,7 +766,14 @@ writes the same fact on every element that can fail: a `let`, a `from`, an
 facts (`PatternStep::Filter { fails }` and the `fails` of `AntiJoin`,
 `Optional` and `Correlate`), and the logical plan carries them on `Filter`,
 `AntiJoin`, `OptionalJoin` and `Correlate`; no other layer decides what can
-fail. A conjunct that cannot fail moves down from where it is written into the
+fail. Where a test that cannot fail is written decides no step: it splits
+nothing, so a binding is reached by the triples written on either side of it,
+and the same tests written anywhere among the same bindings and triples, in a
+`match` or a block, plan alike. The steps split only at a `let`, at the end of
+a test that can fail, and at an `optional` or a `from` that can fail, or a
+`union`, written after a test since the last split, so a term that can fail
+runs on the rows the elements and tests written before it keep
+(`Facts::splits` in `crates/omnigraph-compiler/src/shape/read.rs`). A conjunct that cannot fail moves down from where it is written into the
 scan of the one binding it reads (`ScanSpec.filter`, a `Predicate::Gq`, when
 `QuerySource::filter_pushable` accepts it; the dependent scan that hydrates an
 expansion destination included), or to just above the lowest node whose

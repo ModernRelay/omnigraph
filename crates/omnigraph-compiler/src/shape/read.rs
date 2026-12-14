@@ -735,7 +735,7 @@ struct Facts {
     bindings: Vec<BindingFact>,
     traversals: Vec<TraversalFact>,
     /// The scope's tests' conjuncts in written order: the steps place each
-    /// after the elements written before it ([`Facts::barriers`]), and the
+    /// after the elements of its segment ([`Facts::splits`]), and the
     /// planner's placement law moves the ones that may move.
     conjuncts: Vec<ConjunctFact>,
     /// The `optional { }` elements, in written order.
@@ -769,12 +769,33 @@ struct Facts {
     /// stated: the steps place those first, then the value's column, then
     /// the rest.
     checks: Vec<LetCheck>,
-    /// After each test, how many facts of each kind the elements up to it,
-    /// the test included, stated: the elements of a scope run in written
-    /// order, so the steps place those before the elements written after
-    /// the test, and a term that can fail sees only the rows the tests
-    /// written before it keep (section 3, order of evaluation).
-    barriers: Vec<Marks>,
+    /// The places where the steps may split, in written order: after each
+    /// test, and before each `optional`, `from` over a correlated read and
+    /// `union`. A term that can fail sees only the rows the elements and
+    /// tests written before it keep (section 3, order of evaluation);
+    /// [`Facts::splits`] says which places split the steps.
+    barriers: Vec<Barrier>,
+}
+
+/// A place among a scope's facts where the steps may split: how many facts
+/// of each kind the elements before it stated, and what stands there.
+#[derive(Debug, Clone, Copy)]
+struct Barrier {
+    marks: Marks,
+    at: BarrierAt,
+}
+
+/// What stands at a [`Barrier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarrierAt {
+    /// The end of a test, which can fail or not; its marks count it.
+    Test { fails: bool },
+    /// The start of the `optional` its marks index.
+    Optional,
+    /// The start of the `from` over a correlated read its marks index.
+    Correlate,
+    /// The start of the `union` its marks index.
+    Union,
 }
 
 /// One conjunct of a test, as the type checker wrote it.
@@ -876,9 +897,95 @@ impl Facts {
         }
     }
 
-    /// A test was stated: the elements after it are placed after it.
-    fn barrier(&mut self) {
-        self.barriers.push(self.marks());
+    /// A test was stated, which can fail or not.
+    fn barrier(&mut self, fails: bool) {
+        let marks = self.marks();
+        self.barriers.push(Barrier {
+            marks,
+            at: BarrierAt::Test { fails },
+        });
+    }
+
+    /// An `optional`, after the elements written before it.
+    fn push_optional(&mut self, optional: OptionalFact) {
+        self.element(BarrierAt::Optional);
+        self.optionals.push(optional);
+    }
+
+    /// A `from` over a correlated read, after the elements written before it.
+    fn push_correlate(&mut self, correlate: CorrelateFact) {
+        self.element(BarrierAt::Correlate);
+        self.correlates.push(correlate);
+    }
+
+    /// A `union`, after the elements written before it.
+    fn push_union(&mut self, union: UnionFact) {
+        self.element(BarrierAt::Union);
+        self.unions.push(union);
+    }
+
+    fn element(&mut self, at: BarrierAt) {
+        let marks = self.marks();
+        self.barriers.push(Barrier { marks, at });
+    }
+
+    /// Where the steps split, in written order, with the `let` that stands
+    /// at each split, if any: the elements before a split are placed before
+    /// those after it. A `let` splits at its place. A test that can fail
+    /// splits at its end, since the rows it is evaluated on are those of the
+    /// elements written before it. A test that cannot fail commutes with
+    /// every binding, triple and term that cannot fail, so it splits
+    /// nothing: the steps place it by what it reads, and a binding is
+    /// reached by the triples of the whole segment, wherever the test is
+    /// written among them. What it does not commute with is an element that
+    /// can fail written after it, an `optional` or a `from` (a `union`
+    /// counts as one, since its arms are placed first), which must run on
+    /// the rows the test keeps: such an element splits at its start when a
+    /// test was written since the last split. So two spellings that differ
+    /// only in where a test that cannot fail stands between two such places
+    /// have the same steps, and the conjuncts keep their written order
+    /// wherever they are placed.
+    fn splits(&self) -> Vec<(Marks, Option<&LetCheck>)> {
+        let end = self.marks();
+        // Marks are snapshots of counts that only grow, so their sums order
+        // them. At one point a test's end comes before a `let`, and a `let`
+        // before the element written after it.
+        let mut places: Vec<(Marks, Option<BarrierAt>, Option<&LetCheck>)> = self
+            .barriers
+            .iter()
+            .map(|barrier| (barrier.marks, Some(barrier.at), None))
+            .chain(
+                self.checks
+                    .iter()
+                    .map(|check| (check.marks, None, Some(check))),
+            )
+            .collect();
+        let rank = |at: &Option<BarrierAt>| match at {
+            Some(BarrierAt::Test { .. }) => 0,
+            None => 1,
+            Some(_) => 2,
+        };
+        places.sort_by_key(|(marks, at, _)| (marks.total(), rank(at)));
+        let mut last = Marks::default();
+        let mut splits = Vec::new();
+        for (marks, at, check) in places {
+            let splits_here = match at {
+                None => true,
+                Some(BarrierAt::Test { fails }) => fails && marks != end,
+                Some(BarrierAt::Optional) => {
+                    self.optionals[marks.optionals].fails && marks.conjuncts > last.conjuncts
+                }
+                Some(BarrierAt::Correlate) => {
+                    self.correlates[marks.correlates].fails && marks.conjuncts > last.conjuncts
+                }
+                Some(BarrierAt::Union) => marks.conjuncts > last.conjuncts,
+            };
+            if splits_here {
+                splits.push((marks, check));
+                last = marks;
+            }
+        }
+        splits
     }
 
     /// `other`'s facts after this scope's, its `let` checks at their place
@@ -923,7 +1030,11 @@ impl Facts {
             check.marks = shift(check.marks);
             check
         }));
-        self.barriers.extend(barriers.into_iter().map(shift));
+        self.barriers
+            .extend(barriers.into_iter().map(|barrier| Barrier {
+                marks: shift(barrier.marks),
+                at: barrier.at,
+            }));
         self.correlates
             .extend(correlates.into_iter().map(|mut correlate| {
                 correlate.optionals_before = at.optionals;
@@ -2683,7 +2794,7 @@ impl<'a> Shaper<'a> {
                             ));
                         };
                         let value = self.block_value(input, column, agg, *fails, facts)?;
-                        facts.correlates.push(value);
+                        facts.push_correlate(value);
                     } else if let Some((input, items, bindings)) = read_parts(inner) {
                         self.inline_read(input, items, bindings, facts)?;
                     } else if is_ranking(inner) {
@@ -2794,7 +2905,7 @@ impl<'a> Shaper<'a> {
         let columns: HashSet<String> = inner.checks.iter().map(|c| c.name.clone()).collect();
         facts.optional_names.extend(introduced);
         // Its `Correlate`'s flag is set by the element that wrote it.
-        facts.optionals.push(OptionalFact {
+        facts.push_optional(OptionalFact {
             inner,
             fails: false,
         });
@@ -2952,7 +3063,7 @@ impl<'a> Shaper<'a> {
             outer: outer.clone(),
         };
         if !reads_outer {
-            facts.unions.push(union);
+            facts.push_union(union);
             return Ok(());
         }
         // Arms reading the enclosing scope run per outer row: the union is
@@ -2961,7 +3072,7 @@ impl<'a> Shaper<'a> {
             inlined: facts.inlined,
             ..Facts::default()
         };
-        inner.unions.push(union);
+        inner.push_union(union);
         inner.types.extend(node_types(&columns));
         let values = self.shaped(format_args!("r{}", facts.inlined));
         facts.inlined += 1;
@@ -2986,7 +3097,7 @@ impl<'a> Shaper<'a> {
             window: None,
             limit_expr: None,
         };
-        facts.correlates.push(CorrelateFact {
+        facts.push_correlate(CorrelateFact {
             inner,
             outer,
             read,
@@ -3110,7 +3221,7 @@ impl<'a> Shaper<'a> {
                     },
                 );
             }
-            facts.unions.push(union);
+            facts.push_union(union);
             return Ok(());
         }
         // Arms reading the enclosing scope run per outer row: the union is
@@ -3120,7 +3231,7 @@ impl<'a> Shaper<'a> {
             inlined: facts.inlined,
             ..Facts::default()
         };
-        inner.unions.push(union);
+        inner.push_union(union);
         inner.types.extend(node_types(&nodes));
         let read_values = self.shaped(format_args!("r{}", facts.inlined));
         facts.inlined += 1;
@@ -3156,7 +3267,7 @@ impl<'a> Shaper<'a> {
                 },
             );
         }
-        facts.correlates.push(CorrelateFact {
+        facts.push_correlate(CorrelateFact {
             inner,
             outer,
             read: InnerRead {
@@ -3628,7 +3739,7 @@ impl<'a> Shaper<'a> {
                 );
             }
         }
-        facts.correlates.push(CorrelateFact {
+        facts.push_correlate(CorrelateFact {
             inner,
             outer,
             read,
@@ -3825,7 +3936,7 @@ impl<'a> Shaper<'a> {
                 );
             }
         }
-        facts.correlates.push(CorrelateFact {
+        facts.push_correlate(CorrelateFact {
             inner,
             outer,
             read: InnerRead {
@@ -3931,7 +4042,7 @@ impl<'a> Shaper<'a> {
             }
             None => Vec::new(),
         };
-        facts.correlates.push(CorrelateFact {
+        facts.push_correlate(CorrelateFact {
             inner: Facts::default(),
             outer,
             read: InnerRead {
@@ -4037,7 +4148,7 @@ impl<'a> Shaper<'a> {
             fails,
             values: Vec::new(),
         });
-        facts.barrier();
+        facts.barrier(fails);
         Ok(())
     }
 
@@ -4107,7 +4218,7 @@ impl<'a> Shaper<'a> {
                 fails,
                 values,
             });
-            facts.barrier();
+            facts.barrier(fails);
             return Ok(());
         };
         for ((inner, _, agg, env, _), (op, right)) in groups.into_iter().zip(comparisons) {
@@ -4140,7 +4251,7 @@ impl<'a> Shaper<'a> {
                 fails,
             });
         }
-        facts.barrier();
+        facts.barrier(fails);
         Ok(())
     }
 
@@ -4471,16 +4582,7 @@ impl<'a> Shaper<'a> {
         outer_physical_names: &HashSet<String>,
         fresh: &mut FreshNames,
     ) -> Result<(), ShapeError> {
-        let end = facts.marks();
-        // The `let`s and the tests at their written places; a test that
-        // ends the scope splits nothing.
-        let mut splits: Vec<(Marks, Option<&LetCheck>)> = facts
-            .barriers
-            .iter()
-            .filter(|marks| **marks != end)
-            .map(|marks| (*marks, None))
-            .chain(facts.checks.iter().map(|check| (check.marks, Some(check))))
-            .collect();
+        let splits = facts.splits();
         if splits.is_empty() {
             return self.place_scope(
                 facts,
@@ -4491,9 +4593,6 @@ impl<'a> Shaper<'a> {
                 fresh,
             );
         }
-        // Marks are snapshots of counts that only grow, so their sums order
-        // them; at one point a test's split comes before a `let`'s.
-        splits.sort_by_key(|(marks, check)| (marks.total(), check.is_some()));
         let mut from = Marks::default();
         for (marks, check) in splits {
             let before = facts.segment(from, marks);

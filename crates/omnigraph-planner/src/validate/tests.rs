@@ -793,6 +793,69 @@ fn a_key_narrowing_is_accepted_only_with_the_derived_id() {
     assert_eq!(check, "predicate origin", "{detail}");
 }
 
+/// Two key equalities narrow a scan to the least of their ids, whichever is
+/// written first: the narrowing is a function of the set of conjuncts.
+#[test]
+fn a_key_narrowing_does_not_depend_on_the_written_order() {
+    let narrowed = |text: &str| {
+        let fixture = Fixture::new(
+            text,
+            &[
+                ("s", Literal::String("b".into())),
+                ("t", Literal::String("a".into())),
+            ],
+        );
+        let source = fixture
+            .source
+            .clone()
+            .with_canonical_key_ids(fixture.params.clone())
+            .with_index_facts(
+                "node:Doc",
+                vec![crate::source::IndexFact {
+                    name: "id_idx".into(),
+                    column: fixture.catalog.system_columns.id.to_string(),
+                    kind: crate::source::IndexKind::Btree { usable: true },
+                    coverage: Some(crate::source::FragmentCoverage {
+                        covered: 1,
+                        total: 1,
+                    }),
+                }],
+            );
+        let accepted = futures::executor::block_on(crate::gate::accept_query(
+            &fixture.input(),
+            &source,
+            &BOUNDS,
+        ))
+        .expect("the narrowed plan is accepted");
+        let ids: Vec<IRExpr> = ["id:a", "id:b"]
+            .map(|id| identity(&fixture.catalog, id))
+            .into_iter()
+            .filter(|identity| {
+                node_ids(accepted.plan(), |node| {
+                    matches!(node, PhysicalNode::Scan { .. })
+                })
+                .into_iter()
+                .any(|id| match accepted.plan().node(id) {
+                    Some(PhysicalNode::Scan { spec, .. }) => spec
+                        .filter
+                        .as_ref()
+                        .is_some_and(|filter| filter.gq_filters().contains(identity)),
+                    _ => false,
+                })
+            })
+            .collect();
+        ids
+    };
+    let first = narrowed(
+        "query q($s: String, $t: String) { match { $d: Doc, $d.slug = $s, $d.slug = $t } return { $d.title } }",
+    );
+    let second = narrowed(
+        "query q($s: String, $t: String) { match { $d: Doc, $d.slug = $t, $d.slug = $s } return { $d.title } }",
+    );
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first, second);
+}
+
 #[test]
 fn edited_hop_bounds_fail_traversal_identity() {
     let fixture = Fixture::new(
