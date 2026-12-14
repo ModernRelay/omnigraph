@@ -167,7 +167,7 @@ remain rebuild territory. Value *order* never matters (values are normalized).
 
 Changing the key field is effectively a replace — it invalidates every external reference to the node. `schema plan` refuses adding, removing, or changing `@key` on an existing node or edge type; an identity change is an export/rebuild migration, not a casual field rename.
 
-### Constraints: `@index` and a node's `@unique` are added in place
+### Adding constraints in place
 
 Adding `@index` is metadata only. Adding `@unique` to a node type, and making a
 nullable property required (`T?` → `T`, node or edge), first read the stored
@@ -178,8 +178,13 @@ promote it. Promotion may be combined with a `@rename_from` of the same property
 A `@unique` naming a nullable property added in the same apply needs no row
 check: every stored row holds a null there, and a key with a null part is exempt.
 
-Adding another constraint (`@key`, `@range`, `@check`, an edge `@unique`)
-to an existing type, removing a constraint from a property that stays,
+Adding a node `@check` or `@range` scans live rows under the apply locks. A
+violation reports a node ID with OG-MF-109 and leaves the graph unchanged.
+Once the rows pass, apply publishes the new rule without changing the table
+version. Later writes enforce it.
+
+Adding `@key` or an edge `@unique` to an existing type, removing a constraint
+from a property that stays,
 changing edge endpoints, raising an edge's `@card` minimum or lowering its
 maximum, and adding an edge type with a non-zero `@card` minimum from an
 existing node type (OG-MF-107) are refused as unsupported. Widening a `@card`
@@ -189,7 +194,7 @@ property drops every constraint that names only dropped properties (its own
 `@index`, `@unique`, `@range` or `@check`); a drop that would remove a `@key`,
 or a constraint that also names a field that stays, is refused. In-place
 migrations are additions of nullable properties and types, `@index` and node
-`@unique` additions, nullable-to-required promotion, enum widening, `@card`
+`@unique`, `@check`, and `@range` additions, nullable-to-required promotion, enum widening, `@card`
 widening, renames, and drops; any other tightening means a rebuild.
 
 ### `schema apply` blocks writes while running

@@ -1,4 +1,9 @@
 use super::*;
+use futures::TryStreamExt;
+use omnigraph_compiler::catalog::{CheckConstraint, RangeConstraint};
+use omnigraph_compiler::lint::codes::OG_MF_109;
+use omnigraph_compiler::schema::ast::Constraint;
+
 use crate::seams::{decide_seam, fail};
 
 mod prepared;
@@ -7,6 +12,112 @@ pub use prepared::{PreparedSchemaApply, SchemaApplyReconciliation, SchemaContrac
 pub(super) use prepared::{prepare_schema_apply, reconcile_schema_apply};
 pub use settlement::{PreparedSchemaSettlement, SchemaApplySettlement, SchemaNonPublicationProof};
 pub(super) use settlement::{prepare_schema_settlement, settle_prepared_schema};
+
+/// Check only the added rules, with one projected scan of the live rows.
+async fn validate_added_value_constraints(
+    dataset: &Dataset,
+    node_name: &str,
+    system_columns: SystemColumns,
+    constraints: &[&Constraint],
+    stored_column: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    use crate::loader::{compile_check_constraint, first_check_failure, range_constraint_failure};
+
+    enum ValueCheck {
+        Range(RangeConstraint),
+        Check(CheckConstraint, regex::Regex),
+    }
+
+    let mut checks = Vec::new();
+    for constraint in constraints {
+        let (property, check) = match constraint {
+            Constraint::Range { property, min, max } => (
+                property,
+                ValueCheck::Range(RangeConstraint {
+                    property: property.clone(),
+                    min: min.as_ref().map(Into::into),
+                    max: max.as_ref().map(Into::into),
+                }),
+            ),
+            Constraint::Check { property, pattern } => {
+                let constraint = CheckConstraint {
+                    property: property.clone(),
+                    pattern: pattern.clone(),
+                };
+                let pattern = compile_check_constraint(node_name, &constraint)?;
+                (property, ValueCheck::Check(constraint, pattern))
+            }
+            _ => {
+                return Err(OmniError::manifest_internal(
+                    "expected a node value constraint",
+                ));
+            }
+        };
+        // Both rules accept null, the value of an added property in every
+        // existing row. Compile the pattern even if no scan is needed.
+        if let Some(column) = stored_column(property) {
+            checks.push((column, check));
+        }
+    }
+    if checks.is_empty() {
+        return Ok(());
+    }
+    let projection = std::iter::once(system_columns.id)
+        .chain(checks.iter().map(|(column, _)| column.as_str()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut stream =
+        TableStore::scan_stream_with(dataset, Some(&projection), None, None, false, |scanner| {
+            scanner.pipelined();
+            Ok(())
+        })
+        .await?;
+    while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
+        let ids = batch
+            .column_by_name(system_columns.id)
+            .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| {
+                OmniError::manifest_internal("constraint scan lost the node ID column")
+            })?;
+        for (column, check) in &checks {
+            let values = batch.column_by_name(column).ok_or_else(|| {
+                OmniError::manifest_internal(format!("constraint scan lost column '{column}'"))
+            })?;
+            let (property, rule, failure) = match check {
+                ValueCheck::Range(constraint) => (
+                    &constraint.property,
+                    "@range",
+                    range_constraint_failure(values, node_name, constraint).map(|(row, _)| row),
+                ),
+                ValueCheck::Check(constraint, pattern) => {
+                    let strings =
+                        values
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .ok_or_else(|| {
+                                OmniError::manifest_internal(format!(
+                                    "constraint scan expected Utf8 values in '{column}'"
+                                ))
+                            })?;
+                    (
+                        &constraint.property,
+                        "@check",
+                        first_check_failure(strings, pattern).map(|(row, _)| row),
+                    )
+                }
+            };
+            if let Some(row) = failure {
+                let id = ids.value(row);
+                return Err(OmniError::manifest(format!(
+                    "[{}] node '{node_name}' with ID {id:?} violates {rule} on '{property}'",
+                    OG_MF_109.code
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 fn resolve_desired_schema_ir(
     accepted_ir: &SchemaIR,
@@ -350,6 +461,7 @@ where
     let mut property_renames = HashMap::<String, HashMap<String, String>>::new();
     let mut promotion_required = HashMap::<String, Vec<String>>::new();
     let mut promotion_unique = HashMap::<String, Vec<Vec<String>>>::new();
+    let mut promotion_values = BTreeMap::<String, Vec<&Constraint>>::new();
     // Properties this apply adds, by desired table and name: no stored column
     // holds them yet.
     let mut added_properties = HashMap::<String, HashSet<String>>::new();
@@ -407,14 +519,8 @@ where
                     .or_default()
                     .insert(to.clone(), from.clone());
             }
-            // A node's `@unique` (the arm below) is a promotion, checked
-            // against the stored rows. Any other AddConstraint is an `@index`
-            // addition (every other added constraint plans as
-            // UnsupportedChange). It records intent
-            // in the desired catalog/IR; the physical index is built off the
-            // critical path by ensure_indices/optimize (iss-848), so the apply
-            // does no table work for it — a pure metadata change like the two
-            // metadata steps below.
+            // A node's `@unique` and value constraints check stored rows.
+            // An index addition records intent in the desired catalog/IR.
             // ExtendEnum is a pure widening (planner-verified superset): every
             // committed row is valid under the wider set, so no table data is
             // touched — the accepted catalog update alone makes the unified
@@ -426,7 +532,7 @@ where
             SchemaMigrationStep::AddConstraint {
                 type_kind,
                 type_name,
-                constraint: omnigraph_compiler::schema::ast::Constraint::Unique(columns),
+                constraint: Constraint::Unique(columns),
             } => {
                 let table_key = schema_table_key(*type_kind, type_name);
                 promotion_unique
@@ -434,6 +540,16 @@ where
                     .or_default()
                     .push(columns.clone());
                 evolved_tables.insert(table_key);
+            }
+            SchemaMigrationStep::AddConstraint {
+                type_kind,
+                type_name,
+                constraint: constraint @ (Constraint::Check { .. } | Constraint::Range { .. }),
+            } => {
+                promotion_values
+                    .entry(schema_table_key(*type_kind, type_name))
+                    .or_default()
+                    .push(constraint);
             }
             SchemaMigrationStep::RequireProperty {
                 type_kind,
@@ -679,6 +795,50 @@ where
         existing_heads.insert(entry.type_key.clone(), head);
     }
 
+    // Resolve desired property names to stored columns using the plan's
+    // identity-preserving renames. A new property has no stored values.
+    let stored_column = |table_key: &str, name: &str| -> Option<String> {
+        if added_properties
+            .get(table_key)
+            .is_some_and(|added| added.contains(name))
+        {
+            return None;
+        }
+        Some(
+            property_renames
+                .get(table_key)
+                .and_then(|renamed| renamed.get(name))
+                .map_or(name, String::as_str)
+                .to_owned(),
+        )
+    };
+
+    // These constraints validate live values and change only the graph
+    // contract. Keep their scan independent of Lance schema evolution.
+    for (table_key, constraints) in &promotion_values {
+        let source_key = renamed_tables.get(table_key).unwrap_or(table_key);
+        let source = existing_heads.get(source_key).ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "missing preflighted source table '{source_key}' for constraint validation"
+            ))
+        })?;
+        let node_name = table_key.strip_prefix("node:").ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "expected node table for constraints on '{table_key}'"
+            ))
+        })?;
+        // Keep the scan's future out of the apply frame, including for
+        // migrations that never execute this loop.
+        Box::pin(validate_added_value_constraints(
+            source.dataset(),
+            node_name,
+            accepted_ir.system_columns(),
+            constraints,
+            |property| stored_column(table_key, property),
+        ))
+        .await?;
+    }
+
     // Plan every table's schema evolution from its manifest before any table
     // moves: a column whose type or nullability would change, a required
     // added column or a mismatched property identity refuses here, with the
@@ -707,25 +867,7 @@ where
             .unwrap_or_default();
         renames.sort();
         let source_dataset = source_ds.dataset();
-        // #721: a promotion judges the stored rows under the gates held here,
-        // before any table moves; a violation leaves the graph as is. The
-        // steps name desired columns. Each resolves by property identity,
-        // from the plan's AddProperty and RenameProperty steps, to the stored
-        // column the scan reads: a property this apply adds has none, a
-        // renamed one reads its source column, any other its own name.
-        let added = added_properties.get(table_key);
-        let renamed = property_renames.get(table_key);
-        let stored_column = |name: &String| -> Option<String> {
-            if added.is_some_and(|added| added.contains(name)) {
-                return None;
-            }
-            Some(
-                renamed
-                    .and_then(|renamed| renamed.get(name))
-                    .unwrap_or(name)
-                    .clone(),
-            )
-        };
+        let stored_column = |name: &String| stored_column(table_key, name);
         // The planner refuses a new required property (`OG-MF-103`), so a
         // required promotion always has a stored column.
         let required = promotion_required

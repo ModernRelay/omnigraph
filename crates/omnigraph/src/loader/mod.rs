@@ -4529,14 +4529,26 @@ pub(crate) fn value_constraint_failures(
     batch: &RecordBatch,
     node_type: &omnigraph_compiler::catalog::NodeType,
 ) -> Vec<(usize, usize, OmniError)> {
-    let ranges = node_type
-        .range_constraints
-        .iter()
-        .map(|rc| range_constraint_failure(batch, node_type, rc));
-    let checks = node_type
-        .check_constraints
-        .iter()
-        .map(|cc| check_constraint_failure(batch, node_type, cc));
+    let ranges = node_type.range_constraints.iter().map(|rc| {
+        let column = batch.column_by_name(&rc.property)?;
+        range_constraint_failure(column, &node_type.name, rc)
+    });
+    let checks = node_type.check_constraints.iter().map(|cc| {
+        let pattern = match compile_check_constraint(&node_type.name, cc) {
+            Ok(pattern) => pattern,
+            Err(error) => return Some((0, error)),
+        };
+        let column = batch.column_by_name(&cc.property)?;
+        let strings = column.as_any().downcast_ref::<StringArray>()?;
+        let (row, value) = first_check_failure(strings, &pattern)?;
+        Some((
+            row,
+            OmniError::manifest(format!(
+                "@check violation on {}.{}: value '{}' does not match pattern '{}'",
+                node_type.name, cc.property, value, cc.pattern
+            )),
+        ))
+    });
     ranges
         .chain(checks)
         .enumerate()
@@ -4547,15 +4559,14 @@ pub(crate) fn value_constraint_failures(
 /// The first row of `batch` outside `rc`'s bounds; a list property bounds
 /// each element, and nulls are never bounded, so an all-null column passes
 /// whatever its physical type.
-fn range_constraint_failure(
-    batch: &RecordBatch,
-    node_type: &omnigraph_compiler::catalog::NodeType,
+pub(crate) fn range_constraint_failure(
+    col: &ArrayRef,
+    node_name: &str,
     rc: &omnigraph_compiler::catalog::RangeConstraint,
 ) -> Option<(usize, OmniError)> {
     use arrow_array::Array;
     use arrow_array::cast::AsArray;
 
-    let col = batch.column_by_name(&rc.property)?;
     if col.logical_null_count() == col.len() {
         return None;
     }
@@ -4570,7 +4581,7 @@ fn range_constraint_failure(
         if value.is_nan() {
             return Err(OmniError::manifest(format!(
                 "@range violation on {}.{}: value is NaN",
-                node_type.name, rc.property
+                node_name, rc.property
             )));
         }
         for (bound, refused, relation, name) in bounds {
@@ -4580,13 +4591,13 @@ fn range_constraint_failure(
             let order = value.compare(bound).ok_or_else(|| {
                 OmniError::manifest(format!(
                     "@range on {}.{} has a NaN {name} bound",
-                    node_type.name, rc.property
+                    node_name, rc.property
                 ))
             })?;
             if order == refused {
                 return Err(OmniError::manifest(format!(
                     "@range violation on {}.{}: value {value} {relation} {name} {bound}",
-                    node_type.name, rc.property
+                    node_name, rc.property
                 )));
             }
         }
@@ -4595,7 +4606,7 @@ fn range_constraint_failure(
     let unchecked = |data_type: &DataType| {
         OmniError::manifest(format!(
             "@range on {}.{} cannot check values of type {data_type}",
-            node_type.name, rc.property
+            node_name, rc.property
         ))
     };
     if let DataType::List(_) = col.data_type() {
@@ -4631,43 +4642,29 @@ fn range_constraint_failure(
     None
 }
 
-/// The first row of `batch` whose text leaves `cc`'s pattern.
-fn check_constraint_failure(
-    batch: &RecordBatch,
-    node_type: &omnigraph_compiler::catalog::NodeType,
+pub(crate) fn compile_check_constraint(
+    node_name: &str,
     cc: &omnigraph_compiler::catalog::CheckConstraint,
-) -> Option<(usize, OmniError)> {
+) -> Result<regex::Regex> {
+    regex::Regex::new(&cc.pattern).map_err(|error| {
+        OmniError::manifest(format!(
+            "@check on {}.{} has invalid regex '{}': {}",
+            node_name, cc.property, cc.pattern, error
+        ))
+    })
+}
+
+/// The first row of the column whose text leaves the compiled pattern.
+pub(crate) fn first_check_failure<'a>(
+    strings: &'a StringArray,
+    pattern: &regex::Regex,
+) -> Option<(usize, &'a str)> {
     use arrow_array::Array;
 
-    let re = match regex::Regex::new(&cc.pattern) {
-        Ok(re) => re,
-        Err(e) => {
-            return Some((
-                0,
-                OmniError::manifest(format!(
-                    "@check on {}.{} has invalid regex '{}': {}",
-                    node_type.name, cc.property, cc.pattern, e
-                )),
-            ));
-        }
-    };
-    let col = batch.column_by_name(&cc.property)?;
-    let str_col = col.as_any().downcast_ref::<StringArray>()?;
-    (0..str_col.len())
-        .filter(|&row| !str_col.is_null(row))
-        .find(|&row| !re.is_match(str_col.value(row)))
-        .map(|row| {
-            (
-                row,
-                OmniError::manifest(format!(
-                    "@check violation on {}.{}: value '{}' does not match pattern '{}'",
-                    node_type.name,
-                    cc.property,
-                    str_col.value(row),
-                    cc.pattern
-                )),
-            )
-        })
+    (0..strings.len())
+        .filter(|&row| !strings.is_null(row))
+        .find(|&row| !pattern.is_match(strings.value(row)))
+        .map(|row| (row, strings.value(row)))
 }
 
 /// Every enum-typed property of `properties` with a value of `batch` outside

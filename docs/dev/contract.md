@@ -324,7 +324,7 @@ this page promises.
 | **read** | head at start, or a named commit | nothing | commit reclaimed; search index missing | rows touched |
 | **write** | head at publish; a `.gq` mutation may require a named head `D3` `D4` | one commit on one branch; none when no value would change `G6` | constraint broken; named head moved; a staged file the store dates more than seven days before the write's detached commit, or no longer holds, because the write stalled past `cleanup`'s orphan age (`StagedObjectExpired`, `staged_object_expired`: nothing published, sending it again can succeed) | what changed |
 | **merge** | two heads and their ancestor | one commit on the target, or none | sides disagree on an entity `D5`; constraint broken | what both sides changed |
-| **schema** | head of `main` at publish | one commit on `main` that changes the schema, or none | stored data breaks a new rule; another branch is live `D6` | types changed |
+| **schema** | head of `main` at publish | one commit on `main` that changes the schema, or none | stored data breaks a new rule; another branch is live `D6` | types changed and stored columns scanned for new constraints |
 | **branch** | a commit to start from | a name, never data `D1` | name taken | not the graph's size |
 | **maintain** | all heads | physical state, never an answer `G3` | graph is held; the branch moved since it began | what is out of shape |
 | **reclaim** | all branches | removes commits | consent missing; graph is held | history removed |
@@ -548,7 +548,7 @@ Full rules: [merge](../user/branching/merge.md).
    refuses the ones the data breaks.
 3. `schema:3` Apply admits: a new type; a new optional property, which
    existing entities read as null; a rename; a dropped type or property; a
-   new `@index`; a new `@unique` on a node type; a wider enum or
+   new `@index`; a new node `@unique`, `@check`, or `@range`; a wider enum or
    cardinality; and a property made required when no stored value is null.
    It refuses: a new required property; a changed property type; a `@key`
    added or dropped; changed edge endpoints; and a tighter cardinality.

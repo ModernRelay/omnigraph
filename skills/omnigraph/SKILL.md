@@ -227,13 +227,14 @@ omnigraph schema apply --schema next.pg --target ./graph.omni
   delete merged branches first.
 - Rename with `@rename_from("title")` on the new name; that keeps the data.
 - Applied in place: new nullable properties and types, `@index`, a node
-  `@unique`, new enum values, wider `@card`, renames, drops, and `T?` → `T`
-  once every row has a value.
+  `@unique`, `@check`, and `@range`, new enum values, wider `@card`, renames,
+  drops, and `T?` → `T` once every row has a value. Adding a node `@check` or
+  `@range` refuses with OG-MF-109 if an existing row violates the rule.
 - A required property on a populated type takes three steps: add it as `T?`
   and apply, fill it with `update` or `load --mode merge`, then make it `T`
   and apply.
-- Refused, and needing a rebuild: changing `@key`, narrowing enums, adding
-  `@range`, `@check` or an edge `@unique` to an existing type.
+- Refused, and needing a rebuild: changing `@key`, narrowing enums, and adding
+  an edge `@unique` to an existing type.
 - A cluster-managed graph changes through `omnigraph cluster apply`, not
   `schema apply`.
 

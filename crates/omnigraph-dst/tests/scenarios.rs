@@ -5349,6 +5349,50 @@ fn direct_graph_admission_cost_rows(replay: &str) -> String {
     })
 }
 
+fn schema_value_constraint_cost_rows(replay: &str) -> String {
+    struct AddValueConstraint;
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for AddValueConstraint {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            const SCHEMA: &str = "node Item {\n    slug: String @key\n    priority: I64\n}\n";
+            const CONSTRAINED: &str = "node Item {\n    slug: String @key\n    priority: I64\n    @range(priority, 0..10)\n}\n";
+
+            omnigraph_dst::cost::set_label("_schema_value_constraint_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            db.load_jsonl(
+                r#"{"type":"Item","data":{"slug":"a","priority":10}}"#,
+                LoadMode::Append,
+            )
+            .await
+            .unwrap();
+            omnigraph_dst::cost::set_label("SchemaAddValueConstraint");
+            let result = db.apply_schema(CONSTRAINED).await.unwrap();
+            assert!(result.supported && result.applied);
+        }
+    }
+
+    labeled_cost_rows(
+        format!("shared-memory://dst-schema-value-constraint-cost-{replay}"),
+        &AddValueConstraint,
+        "SchemaAddValueConstraint",
+    )
+}
+
 /// Storage calls per op kind plus reopened merge-history, branch-write, diff,
 /// commit-list and overwrite scenarios, replayed identically and compared with
 /// `cost_table.txt` (DST_REGEN_COSTS=1 to regen).
@@ -5385,6 +5429,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&carried_write_cost_rows("a"));
     table.push_str(&writer_claim_cost_rows("a"));
     table.push_str(&direct_graph_admission_cost_rows("a"));
+    table.push_str(&schema_value_constraint_cost_rows("a"));
     let ledger2 = omnigraph_dst::cost::arm();
     let _ = run_universe("shared-memory://dst-bench-cost-b", &sc);
     let mut table2 = ledger2.render_calls();
@@ -5408,6 +5453,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&carried_write_cost_rows("b"));
     table2.push_str(&writer_claim_cost_rows("b"));
     table2.push_str(&direct_graph_admission_cost_rows("b"));
+    table2.push_str(&schema_value_constraint_cost_rows("b"));
     assert_eq!(
         table, table2,
         "the counting pass must replay identically before any golden claim"

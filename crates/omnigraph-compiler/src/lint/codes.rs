@@ -120,6 +120,15 @@ pub const OG_MF_108: DiagnosticCode = DiagnosticCode {
     short: "add @unique to populated node type",
 };
 
+/// Add a node's `@check` or `@range` while a stored row violates it.
+pub const OG_MF_109: DiagnosticCode = DiagnosticCode {
+    code: "OG-MF-109",
+    family: Family::MF,
+    tier: SafetyTier::Validated,
+    default_severity: Severity::Error,
+    short: "add a value constraint violated by a stored node",
+};
+
 /// Narrow a scalar (e.g. I64 → I32, F64 → F32). Lossy cast that may
 /// truncate or overflow. Today emitted on any `prop_type` change since
 /// the v1 planner doesn't yet distinguish widening from narrowing.
@@ -135,7 +144,7 @@ pub const OG_MF_106: DiagnosticCode = DiagnosticCode {
 /// (uniqueness, family coverage).
 pub const ALL_CODES: &[DiagnosticCode] = &[
     OG_DS_101, OG_DS_102, OG_DS_103, OG_DS_104, OG_DS_105, OG_MF_103, OG_MF_104, OG_MF_106,
-    OG_MF_107, OG_MF_108,
+    OG_MF_107, OG_MF_108, OG_MF_109,
 ];
 
 /// Codes actually emitted by the planner in v0 (i.e. not reserved).
