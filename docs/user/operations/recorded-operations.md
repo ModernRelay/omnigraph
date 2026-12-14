@@ -61,9 +61,10 @@ more bytes than the budget is therefore never optimized by a served run. To
 optimize it, raise the budget, or stop the server and run `omnigraph optimize`
 on the cluster root directly, which applies neither. Give that run
 `--datasets <type key>` (for example `--datasets node:Document`) to optimize only
-the oversized table, so the server restarts sooner. A direct run keeps the
-root's admission lock: release it with `cluster force-unlock`, as after a
-[direct apply](../clusters/index.md#bootstrap-a-cluster), before the server
+the oversized table, so the server restarts sooner. A direct run releases the
+root's admission lock when it ends; one that reports `cluster admission
+retained` needs the exact-ID recovery of a
+[direct apply](../clusters/index.md#bootstrap-a-cluster) before the server
 starts again.
 
 ## Submit, look up, cancel

@@ -21,11 +21,12 @@ stored-query, policy, provider and Blob-rule changes, new graphs and graph
 removals without a restart; a direct `cluster apply` needs the server stopped.
 There is no single-graph server mode. On local and S3 roots a clean shutdown
 releases the server's cluster lock, and on S3 a restarted server takes over a
-crashed predecessor's lock through its lease. A local server that exited
-uncertainly, any Azure server, and every direct CLI writer on the cluster
-root (`load`, maintenance, a `cluster apply` that fails or does not
-converge, and any `cluster apply` on Azure; a standalone graph takes no
-cluster lock) keep the lock: once that
+crashed predecessor's lock through its lease. A direct CLI writer on a
+local or S3 cluster root (`load`, maintenance) releases the lock when it ends.
+A local server that exited uncertainly, any Azure server or direct writer, a
+direct writer whose storage outcome is uncertain, and a `cluster apply` that
+fails or does not converge (a standalone graph takes no cluster lock) keep
+the lock: once that
 owner's writes have settled,
 clear it with `cluster force-unlock <LOCK_ID>` before the next start (see
 [cluster mode](cluster.md)).

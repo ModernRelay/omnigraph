@@ -611,7 +611,7 @@ impl GraphClient {
         stderr: &mut dyn Write,
     ) -> Result<Session> {
         let (defaults, sources) = omnigraph::settings::from_env()?;
-        let storage = crate::admission::embedded_storage(binding, base);
+        let storage = |scope| crate::admission::embedded_storage(binding, base, scope);
         let db =
             crate::admission::open_writable(binding, storage, external_blob_policy, stderr).await?;
         let mut session = Arc::new(db).session(defaults, sources);

@@ -117,7 +117,7 @@ pub(crate) async fn run_optimize(
     let actor = resolve_actor(scope.operator, scope.actor, stderr)?;
     let db = crate::admission::open_writable(
         &binding,
-        async { Ok(omnigraph::storage::storage_for_binding(&binding)?) },
+        |scope| async { crate::admission::bound_storage(&binding, scope) },
         None,
         stderr,
     )
@@ -170,7 +170,7 @@ pub(crate) async fn run_index(
             let actor = resolve_actor(scope.operator, scope.actor, stderr)?;
             let db = crate::admission::open_writable(
                 &binding,
-                async { Ok(omnigraph::storage::storage_for_binding(&binding)?) },
+                |scope| async { crate::admission::bound_storage(&binding, scope) },
                 None,
                 stderr,
             )
@@ -230,7 +230,7 @@ pub(crate) async fn rebuild_full_text_indexes(
     let uri = binding.uri();
     let db = crate::admission::open_writable(
         binding,
-        async { Ok(omnigraph::storage::storage_for_binding(binding)?) },
+        |scope| async { crate::admission::bound_storage(binding, scope) },
         None,
         stderr,
     )
@@ -286,7 +286,7 @@ pub(crate) async fn run_cleanup(
     let actor = resolve_actor(scope.operator, scope.actor, stderr)?;
     let db = crate::admission::open_writable(
         &binding,
-        async { Ok(omnigraph::storage::storage_for_binding(&binding)?) },
+        |scope| async { crate::admission::bound_storage(&binding, scope) },
         None,
         stderr,
     )

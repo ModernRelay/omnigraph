@@ -51,8 +51,9 @@ fn cluster_e2e_azure_live_apply_without_restart() {
 }
 
 /// With no server, an inline S3 root takes the stopped-writer doors a local
-/// root has: deploy, observe and replay by ID, unlock by exact ID, and run
-/// direct maintenance on one of its graphs (#1163, #1082).
+/// root has: deploy, observe and replay by ID, run direct maintenance on one
+/// of its graphs, which releases its lock (#1163, #1082), and unlock a lock a
+/// stopped writer left by exact ID.
 #[test]
 fn cluster_e2e_s3_direct_root_deploys_unlocks_and_maintains_issue_1163() {
     let Ok(bucket) = std::env::var("OMNIGRAPH_S3_TEST_BUCKET") else {
@@ -177,14 +178,31 @@ fn cluster_e2e_s3_direct_root_deploys_unlocks_and_maintains_issue_1163() {
             "--json",
         ],
     ] {
-        output_success(&mut rooted(&maintenance));
-        let retained = status();
-        unlock(
-            retained["lock_id"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{maintenance:?} retains its lock: {retained}")),
+        // Direct maintenance releases its admission once its S3 requests
+        // have settled (#1082), so the next command needs no unlock.
+        let output = output_success(&mut rooted(&maintenance));
+        let after = status();
+        assert!(after["lock_id"].is_null(), "{maintenance:?}: {after}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cluster admission released"),
+            "{maintenance:?}: {output:?}"
         );
     }
+
+    // A writer that stops before its end leaves its lock, which the exact-ID
+    // unlock clears: an admission dropped without its release never unlocks.
+    let held = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let owner = omnigraph_cluster::acquire_cluster_admission(
+            &root,
+            omnigraph_cluster::ClusterAdmissionPurpose::GraphOperation,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        owner.lock_id().to_owned()
+    });
+    assert_eq!(status()["lock_id"], held.as_str());
+    unlock(&held);
     assert!(status()["lock_id"].is_null());
 }
 
