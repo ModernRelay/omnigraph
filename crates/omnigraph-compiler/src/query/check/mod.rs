@@ -279,7 +279,8 @@ pub fn check_decl(
 ) -> Result<CheckedDecl, QueryDiagnostic> {
     match typed_decl(catalog, unit, decl) {
         Typed::Checked(checked) => {
-            lowering::admit(catalog, decl, &checked.core)?;
+            lowering::admit(catalog, decl, &checked.core)
+                .map_err(|refused| written_in_braces(decl, refused))?;
             Ok(checked)
         }
         Typed::Refused {
@@ -299,9 +300,34 @@ pub fn check_decl(
             {
                 refusals.push(unlowered);
             }
+            let refusals = refusals
+                .into_iter()
+                .map(|d| written_in_braces(decl, d))
+                .collect();
             Err(in_source_order(refusals, &decl.at).expect("a refused declaration holds a refusal"))
         }
     }
+}
+
+/// `d` with each edit of its suggestion that rewrites a test or a binding
+/// written as a binding's property braces written against the element's
+/// written-out form ([`crate::query::syntax::BraceSpans::lift`]): the
+/// checker's fixes are of the desugared elements.
+fn written_in_braces(decl: &Decl, mut d: QueryDiagnostic) -> QueryDiagnostic {
+    let mut braces = Vec::new();
+    crate::query::syntax::each_pattern(decl, &mut |p| braces.extend(p.spans.braces.iter()));
+    if let Some(s) = d.suggestion.as_deref_mut() {
+        for b in &braces {
+            s.edits = b.lift(std::mem::take(&mut s.edits));
+        }
+    }
+    if let Some(extra) = d.extra.as_deref_mut() {
+        extra.further = std::mem::take(&mut extra.further)
+            .into_iter()
+            .map(|f| written_in_braces(decl, f))
+            .collect();
+    }
+    d
 }
 
 /// Type-check one declaration into its core term, lowered by this release

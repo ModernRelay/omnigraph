@@ -239,10 +239,10 @@ fn a_where_a_with_and_a_starred_range_print_their_fixes() {
 }
 
 /// A test is an element wherever it stands, a block of tests alone
-/// included. The recognizers among the elements (a property map, braces on
-/// a binding, `not { }`) are repaired in place, the list keeping its written
-/// order, and each repair reparses to the intended tree (section 3's
-/// table).
+/// included, and a binding's property braces are the binding and its tests.
+/// The recognizers among the elements (braces holding a comparison, `not {
+/// }`) are repaired in place, the list keeping its written order, and each
+/// repair reparses to the intended tree (section 3's table).
 #[test]
 fn a_test_is_an_element_and_a_recognizer_is_repaired_in_place() {
     for src in [
@@ -255,15 +255,18 @@ fn a_test_is_an_element_and_a_recognizer_is_repaired_in_place() {
     ] {
         read(src);
     }
+    assert_eq!(
+        parsed(
+            "query q($h: String) { match { $p: Person { handle: $h }, $p knows $q } return { $q } }"
+        ),
+        parsed(
+            "query q($h: String) { match { $p: Person, $p.handle = $h, $p knows $q } return { $q } }"
+        ),
+    );
     for (src, code, intended) in [
         (
-            "query q($h: String) { match { $p: Person { handle: $h }, $p knows $q } return { $q } }",
-            "Q010",
-            "query q($h: String) { match { $p: Person, $p.handle = $h, $p knows $q } return { $q } }",
-        ),
-        (
             "query q() { match { $d: Doc { year >= 2025 } } return { $d } }",
-            "Q010",
+            "Q027",
             "query q() { match { $d: Doc, $d.year >= 2025 } return { $d } }",
         ),
         (
@@ -317,6 +320,162 @@ fn a_test_is_an_element_and_a_recognizer_is_repaired_in_place() {
             "{src}\n{fixed}"
         );
     }
+}
+
+/// A binding's property braces are defined by their desugaring alone:
+/// `$x: T { p1: e1, p2: e2 }` parses to the tree of `$x: T, $x.p1 = e1,
+/// $x.p2 = e2`, in every element list (a `match`, a block, `not exists`, an
+/// `optional`, a write group's `match`), for every value (a literal, a
+/// parameter, `now()`, a property of another binding, any expression), a
+/// trailing comma included. The binding's element span is `$x: T` and each
+/// test's its item, the comparison's operand ranges the key and the value;
+/// the braces' spans record the element for the fixes written in it.
+#[test]
+fn property_braces_are_the_binding_and_its_tests() {
+    for (braces, written_out) in [
+        (
+            r#"$p: Person { handle: "a" }"#,
+            r#"$p: Person, $p.handle = "a""#,
+        ),
+        (
+            "$p: Person { handle: $h, age: 30 }",
+            "$p: Person, $p.handle = $h, $p.age = 30",
+        ),
+        ("$p: Person { age: 30, }", "$p: Person, $p.age = 30"),
+        ("$p: Person { born: now() }", "$p: Person, $p.born = now()"),
+        (
+            "$q: Person, $p: Person { name: $q.name }",
+            "$q: Person, $p: Person, $p.name = $q.name",
+        ),
+        (
+            "$p: Person { age: 25 + 5, name: lower($h) }",
+            "$p: Person, $p.age = 25 + 5, $p.name = lower($h)",
+        ),
+        (
+            "$p: Person, exists { $q: Person { age: 3 }, $p knows $q }",
+            "$p: Person, exists { $q: Person, $q.age = 3, $p knows $q }",
+        ),
+        (
+            "$p: Person, not exists { $p knows $q, $q: Person { age: 3 } }",
+            "$p: Person, not exists { $p knows $q, $q: Person, $q.age = 3 }",
+        ),
+        (
+            "$p: Person, count { $p knows $q, $q: Person { age: 3 } } > 1",
+            "$p: Person, count { $p knows $q, $q: Person, $q.age = 3 } > 1",
+        ),
+        (
+            "$p: Person, optional { $p worksAt $c, $c: Company { slug: $h } }",
+            "$p: Person, optional { $p worksAt $c, $c: Company, $c.slug = $h }",
+        ),
+    ] {
+        let read = |list: &str| {
+            parsed(&format!(
+                "query q($h: String) {{ match {{ {list} }} return {{ $p }} }}"
+            ))
+        };
+        assert_eq!(read(braces), read(written_out), "{braces}");
+    }
+    assert_eq!(
+        parsed(
+            r#"query w($h: String) { match { $p: Person { handle: $h } }  update $p set { city: "x" } }"#
+        ),
+        parsed(
+            r#"query w($h: String) { match { $p: Person, $p.handle = $h }  update $p set { city: "x" } }"#
+        ),
+    );
+
+    // The spans: `$p: Person`, then each item.
+    let src = r#"query q($h: String) { match { $p: Person { handle: $h,  age: 30 }, $p knows $q } return { $q } }"#;
+    let body = read(src);
+    let at = |s: &SourceSpan| &src[s.start..s.end];
+    let spans = &body.pattern.spans.elements;
+    assert_eq!(spans.len(), body.pattern.elements.len());
+    let written: Vec<&str> = spans.iter().map(at).collect();
+    assert_eq!(
+        written,
+        ["$p: Person", "handle: $h", "age: 30", "$p knows $q"]
+    );
+    let Element::Test(Expr::Compare { at: cmp, .. }) = &body.pattern.elements[2] else {
+        panic!("{:?}", body.pattern.elements[2])
+    };
+    let ranges: Vec<&str> = cmp.ranges.iter().map(|&(s, e)| &src[s..e]).collect();
+    assert_eq!((at(cmp), ranges), ("age: 30", vec!["age", "30"]));
+    let [braces] = body.pattern.spans.braces.as_slice() else {
+        panic!("{:?}", body.pattern.spans.braces)
+    };
+    assert_eq!(
+        &src[braces.region.0..braces.region.1],
+        "$p: Person { handle: $h,  age: 30 }"
+    );
+}
+
+/// A fix of an element written in braces is written against the element's
+/// desugaring: an edit inside a value or inside `$x: T` stays as written,
+/// and any other rewrites the element out, `$x: T, $x.p = e, …`, edited. An
+/// edit across the element's edge keeps its replacement outside it.
+#[test]
+fn a_fix_in_property_braces_writes_the_element_out() {
+    let src = r#"match { $p: Person { name: "a", age: null }, $q: Person }"#;
+    let start = src.find("$p").unwrap();
+    let end = src.find("},").unwrap() + 1;
+    let find = |s: &str| {
+        let at = src.find(s).unwrap();
+        (at, at + s.len())
+    };
+    let braces = BraceSpans {
+        region: (start, end),
+        head: find("$p: Person"),
+        head_text: "$p: Person".into(),
+        variable: "$p".into(),
+        items: vec![
+            BraceItem {
+                key: find("name"),
+                key_text: "name".into(),
+                value: find(r#""a""#),
+                value_text: r#""a""#.into(),
+            },
+            BraceItem {
+                key: find("age"),
+                key_text: "age".into(),
+                value: find("null"),
+                value_text: "null".into(),
+            },
+        ],
+    };
+    let apply = |edits: Vec<TextEdit>| super::parse::apply_edits(src, &braces.lift(edits));
+    let edit = |(start, end): (usize, usize), replacement: &str| TextEdit {
+        start,
+        end,
+        replacement: replacement.into(),
+    };
+    // Inside a value, or the type name: as written.
+    assert_eq!(
+        apply(vec![edit(find(r#""a""#), r#""b""#)]),
+        r#"match { $p: Person { name: "b", age: null }, $q: Person }"#
+    );
+    assert_eq!(
+        apply(vec![edit(find("Person"), "Company")]),
+        r#"match { $p: Company { name: "a", age: null }, $q: Person }"#
+    );
+    // The whole test `$p.age = null`: written out.
+    assert_eq!(
+        apply(vec![edit(find("age: null"), "$p.age is null")]),
+        r#"match { $p: Person, $p.name = "a", $p.age is null, $q: Person }"#
+    );
+    // The binding dropped, up to the next element's start.
+    let (b, _) = find("$p: Person");
+    let (n, _) = find("name");
+    assert_eq!(
+        apply(vec![edit((b, n), "")]),
+        r#"match { $p.name = "a", $p.age = null, $q: Person }"#
+    );
+    // From the last item's end to the next element's end: the deletion
+    // reaches outside the braces.
+    let (_, null_end) = find("null");
+    assert_eq!(
+        apply(vec![edit((null_end, src.len() - 2), "")]),
+        r#"match { $p: Person, $p.name = "a", $p.age = null }"#
+    );
 }
 
 #[test]
@@ -1517,7 +1676,6 @@ const SYNTAX_RULES: &[&str] = &[
     "between_rec",
     "binding",
     "binding_brace_filter",
-    "binding_braces_rec",
     "binding_lower_rec",
     "binding_paren_head",
     "binding_paren_rec",
@@ -1755,6 +1913,7 @@ const SYNTAX_RULES: &[&str] = &[
     "projection",
     "prop_access",
     "prop_chain_rec",
+    "prop_map",
     "prop_match",
     "prop_match_list",
     "prop_method_head",

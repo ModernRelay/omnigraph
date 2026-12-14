@@ -867,7 +867,7 @@ mod tests {
 
     /// A file of four declarations: `fine` compiles, `old_form` is refused
     /// by the parser, `caller` calls it, and `helper_user` calls `fine`.
-    const MIXED_FILE: &str = "query fine() {\n  match { $u: User }\n  return { $u }\n}\n\nquery old_form() {\n  match { $u: User { name: \"a\" } }\n  return { $u.name }\n}\n\nquery caller() {\n  match { from old_form() }\n  return { $u.name }\n}\n\nquery helper_user() {\n  match { from fine() }\n  return { $u.name }\n}\n";
+    const MIXED_FILE: &str = "query fine() {\n  match { $u: User }\n  return { $u }\n}\n\nquery old_form() {\n  match { $u: User  $u.name = \"a\" }\n  return { $u.name }\n}\n\nquery caller() {\n  match { from old_form() }\n  return { $u.name }\n}\n\nquery helper_user() {\n  match { from fine() }\n  return { $u.name }\n}\n";
 
     #[test]
     fn each_declaration_of_a_file_is_available_on_its_own() {
@@ -882,7 +882,7 @@ mod tests {
         // line of the file.
         let old_form = registry.lookup_unavailable("old_form").unwrap();
         let diagnostic = old_form.diagnostic.as_ref().unwrap();
-        assert_eq!(diagnostic.code.as_str(), "Q010");
+        assert_eq!(diagnostic.code.as_str(), "Q016");
         assert_eq!(diagnostic.position.as_ref().unwrap().line, 7);
         assert_eq!(&*old_form.source, MIXED_FILE);
         // Its caller is unavailable naming it, with no diagnostic of its own.

@@ -266,10 +266,10 @@ group_by_rec = { fw_group ~ fw_by ~ expr ~ ("," ~ expr)* }
 having_rec = { fw_having ~ ("{" ~ brace_body ~ "}" | expr) }
 
 // Elements: the forms that produce rows, the test, and the recognizers.
-// `not { }`, a binding's braces and the foreign forms are recognised here
-// only to be refused with a fix. An element that is exactly a triple is a
+// `not { }`, braces holding a comparison and the foreign forms are
+// recognised here only to be refused with a fix. An element that is exactly a triple is a
 // triple; anything else that is no other element is a test.
-element = { arrow_traversal | cypher_pattern | list_to_rows | prefix_rec | with_rec | call_block_rec | match_prefix_rec | let_clause | from_clause | from_paren_rec | negation_rec | optional_block | optional_rec | blockless_rec | binding_brace_filter | binding_braces_rec | binding_paren_rec | binding | binding_lower_rec | traversal | star_range_rec | test | stray_braces_rec }
+element = { arrow_traversal | cypher_pattern | list_to_rows | prefix_rec | with_rec | call_block_rec | match_prefix_rec | let_clause | from_clause | from_paren_rec | negation_rec | optional_block | optional_rec | blockless_rec | binding_brace_filter | binding_paren_rec | binding | binding_lower_rec | traversal | star_range_rec | test | stray_braces_rec }
 let_clause     = { kw_let ~ variable ~ "=" ~ (inline_read | expr) }
 // `from` is the element when the next token is `{`, `$` or a call; `as`
 // names a ranking's score.
@@ -279,7 +279,11 @@ from_paren_rec = { kw_from ~ "(" ~ relation_expr ~ ")" }
 inline_read    = { "{" ~ (read_body ~ &"}" | matchless_read_rec) ~ "}" }
 matchless_read_rec = { !kw_match ~ (!kw_return ~ element ~ ","?)+ ~ return_clause ~ read_tail* }
 optional_block = { kw_optional ~ "{" ~ block_body ~ "}" }
-binding = { variable ~ ":" ~ type_name ~ !"{" }                                   // a node or an edge type
+binding = { variable ~ ":" ~ type_name ~ (prop_map | !"{") }                      // a node or an edge type
+// `$p: Person { handle: $h, age: 30 }`: property braces, defined by their
+// desugaring alone: the binding, then the test `$p.handle = $h` for each
+// item, in written order.
+prop_map = { "{" ~ prop_match_list ~ "}" }
 // `$a knows* $b` or `$a knows*{1,3} $b`: Cypher's star on a hop range.
 star_range_rec = { variable ~ edge_binding? ~ edge_ident ~ star_mark ~ traversal_bounds? ~ variable }
 star_mark = { "*" }
@@ -311,9 +315,6 @@ test = { expr }
 // Recognizers in element position.
 // `not { … }`: the negated block is the test `not exists { … }`.
 negation_rec = { kw_not ~ "{" ~ block_body ~ "}" }
-// `$p: Person { handle: $h }`: a property map, a second spelling of the
-// test `$p.handle = $h`.
-binding_braces_rec = { variable ~ ":" ~ type_name ~ "{" ~ prop_match_list ~ "}" }
 prop_match_list = { prop_match ~ ("," ~ prop_match)* ~ ","? }
 prop_match = { ident ~ ":" ~ expr }
 // Braces where an element starts.

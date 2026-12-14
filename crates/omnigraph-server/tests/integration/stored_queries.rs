@@ -465,7 +465,7 @@ async fn a_stored_query_that_fails_to_compile_is_unavailable_and_the_graph_serve
         .iter()
         .find(|q| q["name"] == "old_mate")
         .unwrap();
-    assert_eq!(old_mate["diagnostic"]["code"], "Q010", "{old_mate}");
+    assert_eq!(old_mate["diagnostic"]["code"], "Q016", "{old_mate}");
     assert_eq!(
         old_mate["diagnostic"]["position"]["line"], 7,
         "the refusal is placed in the file: {old_mate}"
@@ -535,7 +535,7 @@ async fn a_stored_query_that_fails_to_compile_is_unavailable_and_the_graph_serve
 
 /// A stored-query file whose declarations compile one by one: a refused
 /// declaration (line 7) and its caller sit beside one that serves.
-const MIXED_GQ: &str = "query fine_mate() {\n  match { $p: Person }\n  return { $p.name }\n}\n\nquery old_mate() {\n  match { $p: Person { name: \"Alice\" } }\n  return { $p }\n}\n\nquery calls_old() {\n  match { from old_mate() }\n  return { $p.name }\n}\n";
+const MIXED_GQ: &str = "query fine_mate() {\n  match { $p: Person }\n  return { $p.name }\n}\n\nquery old_mate() {\n  match { $p: Person  $p.name = \"Alice\" }\n  return { $p }\n}\n\nquery calls_old() {\n  match { from old_mate() }\n  return { $p.name }\n}\n";
 
 /// The strict registry keeps today's behavior: one stored query that fails
 /// to compile refuses the graph.

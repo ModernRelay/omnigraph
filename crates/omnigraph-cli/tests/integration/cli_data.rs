@@ -2626,7 +2626,9 @@ fn lint_fix_over_one_file_adds_the_fix_to_the_lint_report() {
     let schema_path = temp.path().join("schema.pg");
     write_file(&schema_path, "node Person {\n    name: String @key\n}\n");
     let query_path = temp.path().join("queries.gq");
-    let gq_2 = "query named($n: String) { match { $p: Person { name: $n } } return { $p.name } }\n";
+    // GQ 2's missing comma is fixed; its property braces are GQ 3's too, and
+    // stay as written.
+    let gq_2 = "query named($n: String) { match { $p: Person { name: $n }  $p.name != \"\" } return { $p.name } }\n";
     write_query_file(&query_path, gq_2);
 
     let unfixed = output_failure(
@@ -2658,10 +2660,10 @@ fn lint_fix_over_one_file_adds_the_fix_to_the_lint_report() {
     assert_eq!(report["results"][0]["name"], "named");
     assert_eq!(report["fix"]["status"], "fixed");
     assert_eq!(report["fix"]["written"], true);
-    assert_eq!(report["fix"]["applied"], serde_json::json!({"Q010": 1}));
+    assert_eq!(report["fix"]["applied"], serde_json::json!({"Q016": 1}));
     assert_eq!(
         fs::read_to_string(&query_path).unwrap(),
-        "query named($n: String) { match { $p: Person, $p.name = $n } return { $p.name } }\n"
+        "query named($n: String) { match { $p: Person { name: $n }, $p.name != \"\" } return { $p.name } }\n"
     );
 
     // A second run finds nothing to fix.

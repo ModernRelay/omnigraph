@@ -613,7 +613,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         intended: Some("query big() { match { $c: Company } return { $c.name } }"),
     },
     Row {
-        code: "Q010",
+        code: "Q027",
         shape: "comparison in binding braces",
         schema: COMMON,
         source: "query q() { match { $d: Doc { year >= 2025 } } return { $d.title } }",
@@ -621,22 +621,12 @@ query q() { match { $p: Person } return { $p.name } }"#,
         fix: Some("match { $d: Doc, $d.year >= 2025 }"),
         intended: Some("query q() { match { $d: Doc, $d.year >= 2025 } return { $d.title } }"),
     },
+    // A binding's property braces are accepted, the binding and its tests
+    // (`property_braces_are_the_binding_and_its_tests.gqt`); braces holding
+    // anything but `property: value` equalities, and braces opening an
+    // element, are `Q027`.
     Row {
-        code: "Q010",
-        shape: "a property map",
-        schema: CHECKED,
-        source: r#"query q($h: String) {
-  match { $p: Person { handle: $h }, $p knows $q }
-  return { $q.name }
-}"#,
-        message: "",
-        fix: Some("match { $p: Person, $p.handle = $h, $p knows $q }"),
-        intended: Some(
-            "query q($h: String) { match { $p: Person, $p.handle = $h, $p knows $q } return { $q.name } }",
-        ),
-    },
-    Row {
-        code: "Q010",
+        code: "Q027",
         shape: "a comparison inside binding braces",
         schema: CHECKED,
         source: r#"query q() {
@@ -648,7 +638,7 @@ query q() { match { $p: Person } return { $p.name } }"#,
         intended: Some("query q() { match { $p: Person, $p.age > 30 } return { $p.name } }"),
     },
     Row {
-        code: "Q010",
+        code: "Q027",
         shape: "a colon comparison inside binding braces",
         schema: CHECKED,
         source: r#"query q() {
@@ -658,6 +648,66 @@ query q() { match { $p: Person } return { $p.name } }"#,
         message: "",
         fix: Some("match { $p: Person, $p.age > 30 }"),
         intended: Some("query q() { match { $p: Person, $p.age > 30 } return { $p.name } }"),
+    },
+    Row {
+        code: "Q027",
+        shape: "an equality beside a comparison inside binding braces",
+        schema: CHECKED,
+        source: r#"query q() { match { $p: Person { name: "a", age > 30 } } return { $p.name } }"#,
+        message: "a binding's braces hold `property: value` equalities only",
+        fix: Some(r#"match { $p: Person, $p.name = "a", $p.age > 30 }"#),
+        intended: Some(
+            r#"query q() { match { $p: Person, $p.name = "a", $p.age > 30 } return { $p.name } }"#,
+        ),
+    },
+    Row {
+        code: "Q027",
+        shape: "empty binding braces",
+        schema: CHECKED,
+        source: "query q() { match { $p: Person {} } return { $p.name } }",
+        message: "a binding's braces hold `property: value` equalities only",
+        fix: Some("match { $p: Person, $p.<property> = <value> }"),
+        intended: None,
+    },
+    Row {
+        code: "Q027",
+        shape: "a meta-field inside binding braces",
+        schema: CHECKED,
+        source: r#"query q() { match { $p: Person { @id: "a" } } return { $p.name } }"#,
+        message: "a binding's braces hold `property: value` equalities only",
+        fix: Some("match { $p: Person, $p.<property> = <value> }"),
+        intended: None,
+    },
+    Row {
+        code: "Q027",
+        shape: "braces opening an element",
+        schema: CHECKED,
+        source: "query q() { match { $p: Person, { age: 3 } } return { $p.name } }",
+        message: "an element does not start with `{`",
+        fix: Some("match { $x: Type, $x.<property> = <value> }"),
+        intended: None,
+    },
+    // A brace value is typed as the written-out test's right operand, and
+    // refused as it is, at its item.
+    Row {
+        code: "T6",
+        shape: "an undeclared property inside binding braces",
+        schema: CHECKED,
+        source: "query q() { match { $p: Person { nope: 1 } } return { $p.name } }",
+        message: "type `Person` has no property `nope`",
+        fix: None,
+        intended: None,
+    },
+    Row {
+        code: "T7",
+        shape: "a null value inside binding braces",
+        schema: CHECKED,
+        source: r#"query q() { match { $p: Person { name: "a", age: null } } return { $p.name } }"#,
+        message: "a comparison with `null` is null on every row",
+        fix: Some("$p.age is null"),
+        intended: Some(
+            r#"query q() { match { $p: Person, $p.name = "a", $p.age is null } return { $p.name } }"#,
+        ),
     },
     Row {
         code: "Q011",
@@ -861,16 +911,16 @@ query q() { match { $p: Person } return { $p.name } }"#,
     },
     Row {
         code: "Q013",
-        shape: "a write's elements without match, with a property map",
+        shape: "a write's elements without match, with property braces",
         schema: CHECKED,
         source: r#"query w($h: String) {
   $p: Person { handle: $h }
   update $p set { age: 3 }
 }"#,
         message: "",
-        fix: Some("match { $p: Person, $p.handle = $h }"),
+        fix: Some("match { $p: Person { handle: $h } }"),
         intended: Some(
-            "query w($h: String) { match { $p: Person, $p.handle = $h } update $p set { age: 3 } }",
+            "query w($h: String) { match { $p: Person { handle: $h } } update $p set { age: 3 } }",
         ),
     },
     Row {

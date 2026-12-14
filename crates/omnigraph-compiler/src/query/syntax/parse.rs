@@ -30,8 +30,8 @@ use super::statement::{
 use super::*;
 use super::{QueryParser, Rule};
 use crate::query::codes::{
-    Q001, Q002, Q004, Q005, Q007, Q008, Q009, Q010, Q011, Q012, Q013, Q014, Q015, Q016, Q019, Q020,
-    Q023, Q024, Q025, Q026, T83,
+    Q001, Q002, Q004, Q005, Q007, Q008, Q009, Q011, Q012, Q013, Q014, Q015, Q016, Q019, Q020, Q023,
+    Q024, Q025, Q026, Q027, T83,
 };
 use crate::query::diagnostic::{
     Applicability, LineIndex, Position, QueryCode, QueryDiagnostic, Suggestion, TextEdit,
@@ -1166,10 +1166,7 @@ fn collect_ctx(pair: &Pair<Rule>) -> Ctx {
     let mut ctx = Ctx::default();
     for p in pair.clone().into_inner().flatten() {
         match p.as_rule() {
-            Rule::binding
-            | Rule::binding_brace_filter
-            | Rule::binding_braces_rec
-            | Rule::binding_paren_rec => {
+            Rule::binding | Rule::binding_brace_filter | Rule::binding_paren_rec => {
                 let mut inner = p.clone().into_inner();
                 let v = inner.next().map(|v| v.as_str()[1..].to_string());
                 let t = inner.find_map(|t| match t.as_rule() {
@@ -3109,24 +3106,6 @@ impl Pieces {
                     at,
                 );
             }
-            Rule::binding_braces_rec => {
-                let mut inner = k.clone().into_inner();
-                let var = inner.next().unwrap().as_str();
-                let ty = inner.next().unwrap().as_str();
-                self.push_element(format!("{var}: {ty}"));
-                for pm in child(&k, Rule::prop_match_list).unwrap().into_inner() {
-                    let mut kv = pm.into_inner();
-                    let key = kv.next().unwrap().as_str();
-                    let value = kv.next().unwrap();
-                    self.push_element(format!("{var}.{key} = {}", token_text(&value).trim()));
-                }
-                note_problem(
-                    &mut self.problem,
-                    Q010,
-                    "a binding takes no property map: `$x: T { p: v }` is the binding and the test `$x.p = v` after it",
-                    at,
-                );
-            }
             Rule::binding_brace_filter if child(&k, Rule::brace_items_rec).is_some() => {
                 let mut inner = k.clone().into_inner();
                 let var = inner.next().unwrap().as_str();
@@ -3150,8 +3129,8 @@ impl Pieces {
                 }
                 note_problem(
                     &mut self.problem,
-                    Q010,
-                    "a binding takes no braces: a comparison on its property is a test after it",
+                    Q027,
+                    "a binding's braces hold `property: value` equalities only: a comparison on its property is a test after it",
                     at,
                 );
             }
@@ -3234,7 +3213,7 @@ fn build_elements(
     own: Option<Pair<Rule>>,
     region: (usize, usize),
     rebuild: impl Fn(&Pieces) -> String,
-) -> R<(Vec<Element>, Vec<SourceSpan>)> {
+) -> R<(Vec<Element>, Vec<SourceSpan>, Vec<BraceSpans>)> {
     let input = input_of(list);
     let problem = pieces.problem.take();
     let pairs: Vec<Pair<Rule>> = list
@@ -3267,12 +3246,92 @@ fn build_elements(
         refused.diagnostic.position = Some(Position::at(input, at));
         return Err(refused);
     }
-    let spans = pairs.iter().map(element_span).collect();
+    let mut spans = Vec::new();
     let mut elements = Vec::new();
+    let mut braces = Vec::new();
     for (i, p) in pairs.iter().enumerate() {
         elements.extend(recovered(element(p.clone(), &pairs[..i])));
+        match prop_map(p) {
+            None => spans.push(element_span(p)),
+            Some((head, items, written)) => {
+                spans.push(head);
+                for item in items {
+                    if let Some((test, span)) = recovered(item) {
+                        elements.push(test);
+                        spans.push(span);
+                    }
+                }
+                braces.push(written);
+            }
+        }
     }
-    Ok((elements, spans))
+    Ok((elements, spans, braces))
+}
+
+/// A binding's property braces desugared: the span of the binding `$x: T`,
+/// the test `$x.p = e` of each item with its span, the item `p: e`, and the
+/// braces' spans.
+type Desugared = (SourceSpan, Vec<R<(Element, SourceSpan)>>, BraceSpans);
+
+/// A binding written with property braces, `$x: T { p: e, … }`, desugared,
+/// its tests in written order. The braces are defined by this desugaring
+/// alone: the tree is the written-out form's. `None` for any other element.
+fn prop_map(p: &Pair<Rule>) -> Option<Desugared> {
+    let c = kind(p);
+    if c.as_rule() != Rule::binding {
+        return None;
+    }
+    let map = child(&c, Rule::prop_map)?;
+    let input = input_of(p);
+    let mut inner = c.clone().into_inner();
+    let var = inner.next().unwrap();
+    let ty = inner.next().unwrap();
+    let head = (var.as_span().start(), token_end(&ty));
+    let variable = var.as_str()[1..].to_string();
+    let mut items = Vec::new();
+    let mut written = Vec::new();
+    for pm in child(&map, Rule::prop_match_list).unwrap().into_inner() {
+        let item = span_of(&pm);
+        let mut kv = pm.into_inner();
+        let key = kv.next().unwrap();
+        let value = kv.next().unwrap();
+        let (key_range, value_range) = (written_range(&key), written_range(&value));
+        let value_text = token_text(&value).trim().to_string();
+        written.push(BraceItem {
+            key: key_range,
+            key_text: key.as_str().to_string(),
+            value: value_range,
+            value_text: value_text.clone(),
+        });
+        let property = key.as_str().to_string();
+        let left = format!("{}.{property}", var.as_str());
+        let test = expr(value).map(|right| {
+            let at = SourceSpan {
+                operands: vec![left, value_text],
+                ranges: vec![key_range, value_range],
+                ..SourceSpan::of(input, item.0, item.1)
+            };
+            let test = Expr::Compare {
+                op: CompOp::Eq,
+                left: Box::new(Expr::Prop {
+                    variable: variable.clone(),
+                    property,
+                }),
+                right: Box::new(right),
+                at,
+            };
+            (Element::Test(test), SourceSpan::of(input, item.0, item.1))
+        });
+        items.push(test);
+    }
+    let spans = BraceSpans {
+        region: span_of(p),
+        head,
+        head_text: input[head.0..head.1].to_string(),
+        variable: var.as_str().to_string(),
+        items: written,
+    };
+    Some((SourceSpan::of(input, head.0, head.1), items, spans))
 }
 
 /// An element's [`SourceSpan`]; a triple's carries the byte ranges of its
@@ -3388,13 +3447,15 @@ fn match_pattern(m: &Pair<Rule>, after: &[Pair<Rule>]) -> R<Pattern> {
             );
         }
     }
-    let (elements, spans) = build_elements(&list, pieces, own, region, Pieces::render_match)?;
+    let (elements, spans, braces) =
+        build_elements(&list, pieces, own, region, Pieces::render_match)?;
     let close = input[..m.as_span().end()].trim_end().len();
     Ok(Pattern {
         elements,
         spans: PatternSpans {
             elements: spans,
             close: Some(close),
+            braces,
         },
     })
 }
@@ -3421,12 +3482,14 @@ fn block_pattern(body: &Pair<Rule>) -> R<Pattern> {
         }
     }
     let region = span_of(body);
-    let (elements, spans) = build_elements(&list, pieces, own, region, Pieces::render_block)?;
+    let (elements, spans, braces) =
+        build_elements(&list, pieces, own, region, Pieces::render_block)?;
     Ok(Pattern {
         elements,
         spans: PatternSpans {
             elements: spans,
             close: None,
+            braces,
         },
     })
 }
@@ -3661,8 +3724,8 @@ fn element(pair: Pair<Rule>, before: &[Pair<Rule>]) -> R<Element> {
                 let ty = inner.next().unwrap().as_str();
                 Err(refusal_note(
                     input,
-                    Q010,
-                    "a binding takes no braces; a test of its properties is a comparison after the binding",
+                    Q027,
+                    "a binding's braces hold `property: value` equalities only; any other test of its properties is a comparison after the binding",
                     span,
                     format!("match {{ {var}: {ty}, {var}.<property> = <value> }}"),
                 ))
@@ -3807,13 +3870,13 @@ fn element(pair: Pair<Rule>, before: &[Pair<Rule>]) -> R<Element> {
             }
             Rule::stray_braces_rec => Err(refusal_note(
                 input,
-                Q010,
+                Q027,
                 "an element does not start with `{`; a test of a binding's properties is a comparison after the binding",
                 span,
                 "match { $x: Type, $x.<property> = <value> }",
             )),
-            // A recognizer the list repairs in place (`not { … }`, a
-            // property map, a blockless pattern test, `filter`), met inside
+            // A recognizer the list repairs in place (`not { … }`, braces
+            // holding a comparison, a blockless pattern test, `filter`), met inside
             // another recognizer's own elements: its repair alone.
             _ => {
                 let mut pieces = Pieces::default();

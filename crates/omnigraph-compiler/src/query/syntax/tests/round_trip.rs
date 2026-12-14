@@ -972,6 +972,10 @@ const NOT_GENERATED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "sugar: a binding's property braces parse to the binding and its tests `$x.p = e`, the tree the written-out form parses to, which `print_file` writes; `syntax::tests::property_braces_are_the_binding_and_its_tests` holds the desugaring",
+        &["prop_map", "prop_match_list", "prop_match"],
+    ),
+    (
         "inside an atomic token, whose inner rules leave no pair",
         &["ident_chars", "string_char", "sq_string_char", "call_word"],
     ),
@@ -992,7 +996,7 @@ const NOT_GENERATED: &[(&str, &[&str])] = &[
             // A statement beside a declaration.
             "statement_trailer",
             // Foreign element forms: `for … in`, `unwind`, `let $x in`,
-            // arrows, Cypher patterns, property maps and braces after a
+            // arrows, Cypher patterns, braces holding a comparison after a
             // binding, Cypher's star range, `WITH` items.
             "list_to_rows",
             "kw_for",
@@ -1016,8 +1020,6 @@ const NOT_GENERATED: &[(&str, &[&str])] = &[
             // GQ 2's statement `where`, refused with the group form.
             "where_stmt",
             "binding_brace_filter",
-            "prop_match_list",
-            "prop_match",
             "brace_item",
             "brace_colon_compare",
             "brace_compare",

@@ -643,6 +643,10 @@ const FORMS: &[(&str, &str)] = &[
         "property_equality",
         "query f($h: String) { match { $p: Person, $p.handle = $h } return { $p } }",
     ),
+    (
+        "property_braces",
+        "query f($h: String) { match { $p: Person { handle: $h } } return { $p } }",
+    ),
     // A triple is written in its edge's declared order, source first; the
     // reversed triple is `T82`, so the formatter has no order to restore.
     (
@@ -788,11 +792,11 @@ const FORMS: &[(&str, &str)] = &[
 ];
 
 /// Lint's list of canonical forms (section 6): each pair is (non-canonical
-/// form, canonical form), with the same typed IR. The five collisions of the clause-list surface (a property map
-/// beside its equality, `not { }` beside `not exists { }`, a top-level `and`
+/// form, canonical form), with the same typed IR. Four collisions of the
+/// clause-list surface (`not { }` beside `not exists { }`, a top-level `and`
 /// beside two filter clauses, a filter's position among the clauses, and
 /// `return` items with and without commas) are spellings the grammar no
-/// longer has.
+/// longer has; the fifth, a property map beside its equality, is [`SUGAR`].
 const CANONICAL_FORMS: &[(&str, &str)] = &[
     ("count_gt_0", "exists"),
     ("union_nested", "union_flat"),
@@ -814,12 +818,19 @@ const LINT_ONLY: &[(&str, &str)] = &[("count_ge_1", "exists"), ("count_eq_0", "n
 /// A6's one standing exception: a literal and a reference to the same value.
 const LITERAL_AND_REFERENCE: &[(&str, &str)] = &[("let_rel_then_from", "from_inline")];
 
-/// The canonical form lint names for `id`.
+/// Sugar the grammar keeps, defined by its desugaring alone (the 2026-12-14
+/// decision): (sugar, the form it desugars to). The two parse to one tree,
+/// so they share a term, and lint names neither, since the sugar is not a
+/// form to rewrite.
+const SUGAR: &[(&str, &str)] = &[("property_braces", "property_equality")];
+
+/// The canonical form lint names for `id`, or the form a sugar desugars to.
 fn canonical(id: &str) -> &str {
     let mut id = id;
     while let Some((_, to)) = CANONICAL_FORMS
         .iter()
         .chain(LITERAL_AND_REFERENCE)
+        .chain(SUGAR)
         .find(|(from, _)| *from == id)
     {
         id = to;
@@ -829,7 +840,8 @@ fn canonical(id: &str) -> &str {
 
 /// Lint names each non-canonical form of the list with its canonical form as
 /// the fix, and each rows-equal rewrite with its own code; it names nothing
-/// on a canonical spelling. The fix lowers to the canonical form's term.
+/// on a canonical spelling, nor on a sugar. The fix lowers to the canonical
+/// form's term.
 #[test]
 fn lint_names_each_non_canonical_form_with_its_canonical_fix() {
     use crate::query::lint::{QueryLintSchemaSource, lint_query_file};
@@ -846,6 +858,10 @@ fn lint_names_each_non_canonical_form_with_its_canonical_fix() {
         .filter_map(|f| f.fix.map(|fix| (f.code, fix)))
         .collect()
     };
+    for (sugar, to) in SUGAR {
+        assert_eq!(named(source(sugar)), Vec::new(), "{sugar}");
+        assert_eq!(named(source(to)), Vec::new(), "{to}");
+    }
     for (from, to) in CANONICAL_FORMS.iter().chain(LINT_ONLY) {
         let found = named(source(from));
         assert_eq!(found.len(), 1, "{from}: {found:?}");
@@ -885,7 +901,8 @@ fn two_forms_share_a_term_only_when_lint_names_one_canonical() {
     let lowered: Vec<(&str, CoreDecl)> = FORMS.iter().map(|(id, src)| (*id, lower(src))).collect();
     let term = |id: &str| &lowered.iter().find(|(i, _)| *i == id).unwrap().1;
     // Every collision is two spellings lint's list of canonical forms names
-    // (or A6's literal and reference); a new one fails here.
+    // (or A6's literal and reference, or a sugar the grammar keeps); a new
+    // one fails here.
     let mut unlisted = BTreeSet::new();
     for (i, (a, ta)) in lowered.iter().enumerate() {
         for (b, tb) in &lowered[..i] {
@@ -897,7 +914,11 @@ fn two_forms_share_a_term_only_when_lint_names_one_canonical() {
     assert_eq!(unlisted, BTreeSet::new(), "collisions no list names");
     // Every canonical form is a collision: its fix never changes the typed
     // IR.
-    for (from, to) in CANONICAL_FORMS.iter().chain(LITERAL_AND_REFERENCE) {
+    for (from, to) in CANONICAL_FORMS
+        .iter()
+        .chain(LITERAL_AND_REFERENCE)
+        .chain(SUGAR)
+    {
         assert_eq!(term(from), term(to), "{from} -> {to}");
     }
     // Lint's rows are not: they change the IR, which is why they are lint's.
@@ -914,6 +935,79 @@ fn two_forms_share_a_term_only_when_lint_names_one_canonical() {
         let ta = &lowered.iter().find(|(i, _)| *i == a).unwrap().1;
         let tb = &lowered.iter().find(|(i, _)| *i == b).unwrap().1;
         assert_ne!(ta, tb, "{a} / {b}");
+    }
+}
+
+/// A binding's property braces are refused as their written-out tests are:
+/// the same code, at the brace item, and a fix that, applied, gives the
+/// text the written-out form's fix gives, the element written out wherever
+/// the fix rewrites a test or the binding whole.
+#[test]
+fn a_refusal_in_property_braces_is_its_written_out_tests_refusal() {
+    use crate::query::check::check_source_all;
+    use crate::query::syntax::parse::apply_edits;
+    let cat = catalog();
+    let read = |list: &str| format!("query q() {{ match {{ {list} }} return {{ 1 as $one }} }}");
+    for (braces, written_out, item, fix) in [
+        // No such property, and a value of another type: no edit.
+        (
+            "$p: Person { nope: 1 }",
+            "$p: Person, $p.nope = 1",
+            "nope: 1",
+            None,
+        ),
+        (
+            r#"$p: Person { age: "x" }"#,
+            r#"$p: Person, $p.age = "x""#,
+            r#"age: "x""#,
+            None,
+        ),
+        // A comparison with `null`, whose fix rewrites the test whole.
+        (
+            r#"$p: Person { name: "a", age: null }"#,
+            r#"$p: Person, $p.name = "a", $p.age = null"#,
+            "age: null",
+            Some(r#"$p: Person, $p.name = "a", $p.age is null"#),
+        ),
+        // A list compared with an element, whose fix is membership.
+        (
+            r#"$d: Doc { tags: "y" }"#,
+            r#"$d: Doc, $d.tags = "y""#,
+            r#"tags: "y""#,
+            Some(r#"$d: Doc, "y" in $d.tags"#),
+        ),
+        // An outer binding bound again in a block, whose fix drops the
+        // binding.
+        (
+            "$p: Person, exists { $p: Person { age: 3 }, $p knows $q }",
+            "$p: Person, exists { $p: Person, $p.age = 3, $p knows $q }",
+            "$p: Person { age: 3 }",
+            Some("$p: Person, exists { $p.age = 3, $p knows $q }"),
+        ),
+    ] {
+        let (b, w) = (read(braces), read(written_out));
+        let (db, dw) = (check_source_all(&cat, &b), check_source_all(&cat, &w));
+        let codes = |d: &[crate::query::diagnostic::QueryDiagnostic]| {
+            d.iter().map(|d| d.code.as_str()).collect::<Vec<_>>()
+        };
+        assert_eq!(codes(&db), codes(&dw), "{braces}\n{db:?}");
+        assert!(!db.is_empty(), "{braces}: accepted");
+        let at = db[0].position.unwrap().byte as usize;
+        assert!(b[at..].starts_with(item), "{braces}: at {}", &b[at..]);
+        let fixed = |src: &str, d: &[crate::query::diagnostic::QueryDiagnostic]| {
+            d[0].suggestion.as_ref().map(|s| apply_edits(src, &s.edits))
+        };
+        let (fb, fw) = (fixed(&b, &db), fixed(&w, &dw));
+        assert_eq!(fb, fix.map(read), "{braces}: {db:?}");
+        assert_eq!(fb.is_some(), fw.is_some(), "{braces}: {db:?}");
+        if let (Some(fb), Some(fw)) = (fb, fw) {
+            assert_eq!(
+                crate::query::syntax::parse::parse_source(&fb)
+                    .unwrap_or_else(|e| panic!("{fb}\n{e}")),
+                crate::query::syntax::parse::parse_source(&fw).unwrap(),
+                "{braces}\n{fb}\n{fw}"
+            );
+        }
     }
 }
 

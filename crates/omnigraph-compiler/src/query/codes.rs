@@ -29,7 +29,9 @@ codes! {
     Q007 = "a traversal is written with an arrow; the fix is the triple";
     Q008 = "an update or delete statement carries a where; the fix is the group's match, the predicate its last test";
     Q009 = "`mutation` is not a declaration keyword; the fix is `query`";
-    Q010 = "a binding carries a property map or braces; the fix is the binding and the test after it";
+    // Q010 is retired: it refused a binding's property braces, which GQ 3
+    // keeps as defined sugar (`$x: T { p: e }` is `$x: T, $x.p = e`); braces
+    // holding anything else are `Q027`.
     Q011 = "a read body carries `as commit` or `as unattached branch`";
     Q012 = "a respelling the language refuses; the fix prints the legal form";
     Q013 = "a write's elements are written without match, or after a statement; the fix is the group's match";
@@ -49,6 +51,7 @@ codes! {
     Q024 = "a bare name where a value is read, `order` included; the fix is `$name` where a return alias or a variable bears that name";
     Q025 = "a `where` clause, in any scope; the fix moves its expression into the `match` list as the last element";
     Q026 = "an alias written bare after `as`; the fix is `as $name`";
+    Q027 = "a binding's braces hold a comparison, or an element starts with braces; the fix is the binding and the test after it";
 
     // Typechecker.
     T1 = "unknown node type";

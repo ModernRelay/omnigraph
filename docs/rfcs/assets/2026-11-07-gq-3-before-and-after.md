@@ -35,21 +35,13 @@ and `distance` options are edition 3's additive declarations.
 
 ## 1. Lookups and filters
 
-**Key lookup.** Edition 3 has no property map: the key becomes an equality
-in `where`.
+**Key lookup.** Unchanged: edition 3 keeps the property braces as sugar
+for the binding and its equality, `$p: Person, $p.handle = $h`, the same
+term (2026-12-14).
 
 ```gq
-// edition 2
 query person($h: String) {
   match { $p: Person { handle: $h } }
-  return { $p.name, $p.city }
-}
-```
-
-```gq
-// edition 3
-query person($h: String) {
-  match { $p: Person, $p.handle = $h }
   return { $p.name, $p.city }
 }
 ```

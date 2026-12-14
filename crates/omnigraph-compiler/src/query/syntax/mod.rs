@@ -9,7 +9,7 @@
 
 use pest_derive::Parser;
 
-use super::diagnostic::Position;
+use super::diagnostic::{Position, TextEdit};
 use super::file::{FileBody, MutationWriteMode, SettingStmt};
 use super::value::{AggFunc, CompOp, Literal};
 
@@ -227,6 +227,159 @@ pub struct PatternSpans {
     /// The byte of the closing brace of `match { … }`, the end of its last
     /// element's text: where an element appended to the list is written.
     pub close: Option<usize>,
+    /// Each binding written with property braces, whose elements are the
+    /// binding and one test per item.
+    pub braces: Vec<BraceSpans>,
+}
+
+/// A binding written with property braces, `$x: T { p: e, … }`, which means
+/// exactly `$x: T, $x.p = e, …`: the binding's element span is `$x: T`, and
+/// each test's element span, and its comparison's, is its item `p: e`, its
+/// operands' ranges the key and the value. A fix of those elements is
+/// written against that spelling, so one that edits the text between them
+/// ([`BraceSpans::lift`]) writes the element out in it.
+#[derive(Debug, Clone)]
+pub struct BraceSpans {
+    /// The element, from `$x` to its closing brace.
+    pub region: (usize, usize),
+    /// `$x: T`.
+    pub head: (usize, usize),
+    pub head_text: String,
+    /// `$x`, as written.
+    pub variable: String,
+    pub items: Vec<BraceItem>,
+}
+
+/// One item `p: e` of [`BraceSpans`].
+#[derive(Debug, Clone)]
+pub struct BraceItem {
+    pub key: (usize, usize),
+    pub key_text: String,
+    pub value: (usize, usize),
+    pub value_text: String,
+}
+
+/// A range written in the braces, and the range it lands on in the
+/// element's written-out text.
+type Piece = ((usize, usize), (usize, usize));
+
+impl BraceSpans {
+    /// The element as its desugaring writes it, `$x: T, $x.p = e, …`, and
+    /// where each piece written in the braces lands in it: the head, then
+    /// each item's key (as `$x.p`) and value, source range to target range.
+    fn written_out(&self) -> (String, Vec<Piece>) {
+        let mut text = self.head_text.clone();
+        let mut pieces = vec![(self.head, (0, text.len()))];
+        for item in &self.items {
+            text.push_str(", ");
+            let left = text.len();
+            text.push_str(&format!("{}.{}", self.variable, item.key_text));
+            pieces.push((item.key, (left, text.len())));
+            text.push_str(" = ");
+            let value = text.len();
+            text.push_str(&item.value_text);
+            pieces.push((item.value, (value, text.len())));
+        }
+        (text, pieces)
+    }
+
+    /// A byte of the region in [`Self::written_out`]'s text: a piece's ends
+    /// map to its ends and a byte inside it to the same offset (clamped),
+    /// and a byte between two pieces to the start of the next one.
+    fn map(pieces: &[Piece], total: usize, at: usize) -> usize {
+        for &((s, e), (ts, te)) in pieces {
+            if at < s {
+                return ts;
+            }
+            if at == e {
+                return te;
+            }
+            if at < e {
+                return (ts + (at - s)).min(te);
+            }
+        }
+        total
+    }
+
+    /// Whether `e` reads the region as the braces write it: it lies outside
+    /// the region (an insertion before or after it included), inside one
+    /// value, or inside the head, short of an insertion at its end, where
+    /// the braces follow.
+    fn keeps(&self, e: &TextEdit) -> bool {
+        let (r0, r1) = self.region;
+        let within = |(s, end): (usize, usize)| s <= e.start && e.end <= end;
+        let at_head_end = e.start == e.end && e.start == self.head.1;
+        e.end <= r0
+            || e.start >= r1
+            || self.items.iter().any(|i| within(i.value))
+            || (within(self.head) && !at_head_end)
+    }
+
+    /// The edits of one suggestion, those that edit the braces otherwise
+    /// than [`Self::keeps`] admits written as one edit replacing the region
+    /// with its written-out form, edited. An edit across the region's edge
+    /// is split there, its replacement kept outside.
+    pub fn lift(&self, edits: Vec<TextEdit>) -> Vec<TextEdit> {
+        if edits.iter().all(|e| self.keeps(e)) {
+            return edits;
+        }
+        let (r0, r1) = self.region;
+        let mut outside = Vec::new();
+        let mut inside = Vec::new();
+        for e in edits {
+            if e.end <= r0 || e.start >= r1 {
+                outside.push(e);
+                continue;
+            }
+            let (s, end) = (e.start.max(r0), e.end.min(r1));
+            let mut replacement = Some(e.replacement);
+            if e.start < r0 {
+                outside.push(TextEdit {
+                    start: e.start,
+                    end: r0,
+                    replacement: replacement.take().unwrap_or_default(),
+                });
+            }
+            let after = (e.end > r1).then_some((r1, e.end));
+            let inner = match after {
+                Some(_) => String::new(),
+                None => replacement.take().unwrap_or_default(),
+            };
+            inside.push(TextEdit {
+                start: s,
+                end,
+                replacement: inner,
+            });
+            if let Some((a, b)) = after {
+                outside.push(TextEdit {
+                    start: a,
+                    end: b,
+                    replacement: replacement.take().unwrap_or_default(),
+                });
+            }
+        }
+        let (mut text, pieces) = self.written_out();
+        let total = text.len();
+        let mut mapped: Vec<(usize, usize, String)> = inside
+            .into_iter()
+            .map(|e| {
+                let s = Self::map(&pieces, total, e.start);
+                let end = Self::map(&pieces, total, e.end).max(s);
+                (s, end, e.replacement)
+            })
+            .collect();
+        mapped.sort_by_key(|(s, e, _)| std::cmp::Reverse((*s, *e)));
+        for (s, e, replacement) in mapped {
+            text.replace_range(s..e, &replacement);
+        }
+        outside.push(TextEdit {
+            start: r0,
+            end: r1,
+            replacement: text,
+        });
+        outside.sort_by_key(|e| (e.start, e.end));
+        outside
+    }
 }
 
 impl PartialEq for PatternSpans {

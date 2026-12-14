@@ -949,12 +949,13 @@ fn cluster_e2e_lint_fix_respells_a_stored_query_that_apply_then_serves() {
     assert_eq!(people["fix"]["written"], true);
     assert_eq!(
         people["fix"]["applied"],
-        serde_json::json!({"Q010": 1, "Q016": 1}),
+        serde_json::json!({"Q016": 1}),
         "{people}"
     );
+    // The property braces are GQ 3's too: the fix leaves them as written.
     assert_eq!(
         fs::read_to_string(temp.path().join("people.gq")).unwrap(),
-        "query find_person($name: String) {\n  match { $p: Person, $p.name = $name }\n  return { $p.name, $p.age }\n}\n"
+        "query find_person($name: String) {\n  match { $p: Person { name: $name } }\n  return { $p.name, $p.age }\n}\n"
     );
 
     live_apply(temp.path(), &server, "live-deployment-token");
