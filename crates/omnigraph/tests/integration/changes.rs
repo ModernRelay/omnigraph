@@ -3761,7 +3761,23 @@ async fn change_feed_commits_examined_ceiling_bounds_sparse_polls() {
     let mut bounded = feed_request(None, ChangeFeedPosition::Start(ChangeFeedStart::Beginning));
     bounded.max_commits = Some(2);
     let mut collected = Vec::new();
-    let mut page = db.poll_change_feed(bounded).await.unwrap();
+    // The lookahead commit establishes that more history exists. Its
+    // permission belongs to the next poll's caller and policy.
+    let mut checked = 0;
+    let mut page = db
+        .poll_change_feed_readable_under(
+            bounded,
+            &mut |branch| {
+                assert_eq!(branch, "main");
+                checked += 1;
+                true
+            },
+            db.settings().change_lineage(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(checked, 2);
+    assert_eq!(page.blocks.len(), checked);
     loop {
         assert!(
             page.blocks.len() <= 2,

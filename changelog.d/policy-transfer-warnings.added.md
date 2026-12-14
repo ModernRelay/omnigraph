@@ -1,0 +1,1 @@
+- `cluster validate`, `cluster plan` and `policy validate` report each possible indirect read through a fork or merge, including the rules and groups that grant access.
