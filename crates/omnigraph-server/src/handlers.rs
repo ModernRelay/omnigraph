@@ -2730,10 +2730,25 @@ async fn authorize_load_scope(
     Ok(())
 }
 
-/// JSON `POST /load`:
-/// branch-exists / fork-if-`from` check, Cedar authorization, admission, the
-/// bulk `load_as`, and the `LoadReportOutput` mapping.
+/// Both load formats select the effect from the route before the engine
+/// decides whether to fork or stage rows. Only the original routes consult
+/// the compatibility flag.
+enum LoadRoute {
+    Standard,
+    Check,
+}
+
+impl LoadRoute {
+    fn check_only(self, requested: Option<bool>) -> bool {
+        match self {
+            Self::Standard => requested.unwrap_or(false),
+            Self::Check => true,
+        }
+    }
+}
+
 async fn run_json_load(
+    route: LoadRoute,
     state: AppState,
     handle: GraphRequest,
     ingress: IngressLease,
@@ -2764,7 +2779,7 @@ async fn run_json_load(
         .map_err(ApiError::from_workload_reject)?;
     let actor_id = actor_id.map(str::to_owned);
     let options = omnigraph::loader::LoadOptions {
-        check: request.check.unwrap_or(false),
+        check: route.check_only(request.check),
         on_error: omnigraph::loader::OnError::Fail,
     };
     owned_write(&state, admission, ingress, handle.clone(), async move {
@@ -2819,6 +2834,9 @@ async fn run_json_load(
 /// it; without `from`, `branch` must already exist — a missing branch is a
 /// 404, never an implicit fork. **Destructive** when `mode` is `overwrite`
 /// or when the load produces conflicting writes.
+///
+/// For validation use `POST /load/check`. Older servers can ignore the
+/// compatibility flag `check: true` on this route and publish.
 pub(crate) async fn server_load(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2828,6 +2846,53 @@ pub(crate) async fn server_load(
 ) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     Ok(Json(
         run_json_load(
+            LoadRoute::Standard,
+            state,
+            handle,
+            ingress,
+            actor.as_ref().map(|Extension(actor)| actor),
+            request,
+        )
+        .await?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/load/check",
+    tag = "mutations",
+    request_body = IngestRequest,
+    responses(
+        (status = 200, description = "Validated load with status `checked`, `commit: null` and `branch_created: false`", body = LoadReportOutput),
+        (status = 400, description = "Invalid load request or batch", body = ErrorOutput),
+        (status = 401, description = "Unauthorized", body = ErrorOutput),
+        (status = 403, description = "Forbidden", body = ErrorOutput),
+        (status = 404, description = "Target branch missing without `from`", body = ErrorOutput),
+        (status = 409, description = "Load conflict", body = ErrorOutput),
+        (status = 413, description = "Request, load, or external Blob admission exceeds a bounded ceiling", body = ErrorOutput),
+        (status = 424, description = "An allowed external Blob source could not be probed or read", body = ErrorOutput),
+        (status = 429, description = "Per-actor admission cap exceeded", body = ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`) during validation", body = ErrorOutput),
+        (status = 503, description = "An overlapping durable recovery intent must be resolved before retry", body = ErrorOutput),
+    ),
+    security(("bearer_token" = [])),
+)]
+/// Check a JSON load without creating a branch or publishing a commit.
+///
+/// Applies the same permissions, limits, validation and resolution as
+/// `POST /load`. A missing target with `from` is checked against its base.
+/// The route always checks, even if `check` is omitted or false. If the
+/// server lacks this route, never retry through `POST /load`.
+pub(crate) async fn server_load_check(
+    State(state): State<AppState>,
+    Extension(handle): Extension<GraphRequest>,
+    Extension(ingress): Extension<IngressLease>,
+    actor: Option<Extension<AuthenticatedActor>>,
+    ApiJson(request): ApiJson<IngestRequest>,
+) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
+    Ok(Json(
+        run_json_load(
+            LoadRoute::Check,
             state,
             handle,
             ingress,
@@ -2881,7 +2946,7 @@ async fn collect_graph_batch_body(
         description = "Strict raw graph-level NDJSON. Each nonblank line is exactly one node envelope {\"type\":\"<Node>\",\"id\":\"<entity-id>\",\"data\":{...}} or edge envelope {\"edge\":\"<Edge>\",\"id\":\"<entity-id>\",\"from\":\"<src-id>\",\"to\":\"<dst-id>\",\"data\":{...}}. `data` defaults to {} and holds user properties; the optional top-level `id` follows ordinary ID semantics. Legacy-vintage graphs also accept `data.id` as identity when top-level `id` is absent and refuse both placements together. Duplicate, unknown, reserved physical, and noncanonical supplied entity-ID members are refused."
     ),
     responses(
-        (status = 200, description = "One committed graph-batch result", body = LoadReportOutput),
+        (status = 200, description = "Graph-batch load report", body = LoadReportOutput),
         (status = 400, description = "Malformed query or graph batch", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
@@ -2899,9 +2964,11 @@ async fn collect_graph_batch_body(
 /// Load one strict, bounded graph-level NDJSON batch.
 ///
 /// Bearer authentication runs in middleware. This handler completes both
-/// branch authorization checks before polling the raw body. A successful
-/// response describes logical schema declarations only and is returned after
-/// the ordinary graph commit is visible.
+/// branch authorization checks before polling the raw body. The report
+/// describes logical schema declarations and names the commit if published.
+///
+/// For validation use `POST /load/ndjson/check`. Older servers can ignore
+/// the compatibility parameter `check=true` on this route and publish.
 pub(crate) async fn server_load_ndjson(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2909,17 +2976,86 @@ pub(crate) async fn server_load_ndjson(
     ApiQuery(query): ApiQuery<GraphBatchLoadQuery>,
     request: Request,
 ) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
+    run_ndjson_load(
+        LoadRoute::Standard,
+        state,
+        handle,
+        actor.as_ref().map(|Extension(actor)| actor),
+        query,
+        request,
+    )
+    .await
+}
+
+#[utoipa::path(
+    post,
+    path = "/load/ndjson/check",
+    tag = "mutations",
+    params(GraphBatchLoadQuery),
+    request_body(
+        content = String,
+        content_type = "application/x-ndjson",
+        description = "The same strict node and edge envelopes as POST /load/ndjson, one per nonblank line."
+    ),
+    responses(
+        (status = 200, description = "Validated load with status `checked`, `commit: null` and `branch_created: false`", body = LoadReportOutput),
+        (status = 400, description = "Invalid load request or batch", body = ErrorOutput),
+        (status = 401, description = "Unauthorized", body = ErrorOutput),
+        (status = 403, description = "Forbidden", body = ErrorOutput),
+        (status = 404, description = "Target branch missing without `from`", body = ErrorOutput),
+        (status = 409, description = "Load conflict", body = ErrorOutput),
+        (status = 413, description = "Request, load, or external Blob admission exceeds a bounded ceiling", body = ErrorOutput),
+        (status = 415, description = "Content-Type must be application/x-ndjson", body = ErrorOutput),
+        (status = 424, description = "An allowed external Blob source could not be probed or read", body = ErrorOutput),
+        (status = 429, description = "Per-actor admission cap exceeded", body = ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`) during validation", body = ErrorOutput),
+        (status = 503, description = "An overlapping durable recovery intent must be resolved before retry", body = ErrorOutput),
+    ),
+    security(("bearer_token" = [])),
+)]
+/// Check a strict NDJSON load without creating a branch or publishing a commit.
+///
+/// Applies the same permissions, limits, validation and resolution as
+/// `POST /load/ndjson`. A missing target with `from` is checked against its
+/// base. Authorization precedes reading the body. The route always checks,
+/// even if `check` is omitted or false. If the server lacks this route,
+/// never retry through `POST /load/ndjson`.
+pub(crate) async fn server_load_ndjson_check(
+    State(state): State<AppState>,
+    Extension(handle): Extension<GraphRequest>,
+    actor: Option<Extension<AuthenticatedActor>>,
+    ApiQuery(query): ApiQuery<GraphBatchLoadQuery>,
+    request: Request,
+) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
+    run_ndjson_load(
+        LoadRoute::Check,
+        state,
+        handle,
+        actor.as_ref().map(|Extension(actor)| actor),
+        query,
+        request,
+    )
+    .await
+}
+
+async fn run_ndjson_load(
+    route: LoadRoute,
+    state: AppState,
+    handle: GraphRequest,
+    actor: Option<&AuthenticatedActor>,
+    query: GraphBatchLoadQuery,
+    request: Request,
+) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     let ingress = request
         .extensions()
         .get::<IngressLease>()
         .cloned()
         .ok_or_else(|| ApiError::internal("missing ingress reservation"))?;
-    let actor = actor.as_ref().map(|Extension(actor)| actor);
     let branch = query.branch.unwrap_or_else(|| "main".to_string());
     let from = query.from;
     let mode = query.mode.unwrap_or(omnigraph::loader::LoadMode::Merge);
     let options = omnigraph::loader::LoadOptions {
-        check: query.check.unwrap_or(false),
+        check: route.check_only(query.check),
         on_error: match query.on_error.unwrap_or(api::LoadOnError::Fail) {
             api::LoadOnError::Fail => omnigraph::loader::OnError::Fail,
             api::LoadOnError::Skip => omnigraph::loader::OnError::Skip {

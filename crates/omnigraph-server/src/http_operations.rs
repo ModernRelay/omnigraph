@@ -133,6 +133,9 @@ impl HttpRoutes {
 }
 
 pub(crate) fn graph() -> HttpRoutes {
+    let json_load_limit = |route: MethodRouter<AppState>| {
+        route.layer(DefaultBodyLimit::max(INGEST_REQUEST_BODY_LIMIT_BYTES))
+    };
     let routes = HttpRoutes::new(handlers::CLUSTER_PATH_PREFIX)
         .route("snapshot", handlers::server_snapshot)
         .route("index status", handlers::server_index_status)
@@ -155,10 +158,10 @@ pub(crate) fn graph() -> HttpRoutes {
             handlers::server_invoke_query_if_graph_commit,
         )
         .route("schema show", handlers::server_schema_get)
-        .route_with("load", handlers::server_load, |route| {
-            route.layer(DefaultBodyLimit::max(INGEST_REQUEST_BODY_LIMIT_BYTES))
-        })
+        .route_with("load", handlers::server_load, json_load_limit)
+        .route_with("load check", handlers::server_load_check, json_load_limit)
         .route("load ndjson", handlers::server_load_ndjson)
+        .route("load ndjson check", handlers::server_load_ndjson_check)
         .route("branch list", handlers::server_branch_list)
         .route("branch create", handlers::server_branch_create)
         // Keep one dynamic route: DELETE accepts every name, while the

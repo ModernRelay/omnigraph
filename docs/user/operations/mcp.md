@@ -246,7 +246,7 @@ The user can still supply a graph id for other tools. The `initialize` instructi
 |---|---|---|---|
 | `mutate` | `graph`, `query`, optional `name`, `params`, `branch`, `if_graph_commit` | `POST /graphs/{graph_id}/mutate`, or `/mutate/if-graph-commit` with `if_graph_commit` | `change`; a branch statement takes its branch action |
 | `mutate`, stored | `graph`, `name`, optional `params`, `branch`, `if_graph_commit` | `POST /graphs/{graph_id}/queries/{query_name}`, or `/queries/{query_name}/if-graph-commit` with `if_graph_commit` | `invoke_query`, then `change` |
-| `load` | `graph`, `mode`, `data`, optional `branch`, `from` | `POST /graphs/{graph_id}/load` | `change`, plus `branch_create` when `from` creates the branch |
+| `load` | `graph`, `mode`, `data`, optional `branch`, `from`, [`check`](../mutations/load-check-and-report.md#check-a-load-without-writing) | `POST /graphs/{graph_id}/load` handler | `change`, plus `branch_create` when `from` would create the branch |
 | `blobs_clear` | `graph`, `entity`, `type`, `id`, `property`, optional `branch`, `if_match` | `DELETE /graphs/{graph_id}/blob` | `change` |
 | `branches_create` | `graph`, `name`, optional `from`, `from_commit` | `POST /graphs/{graph_id}/branches` | `branch_create` |
 | `branches_delete` | `graph`, `name` | `DELETE /graphs/{graph_id}/branches/{branch_name}` | `branch_delete` |
@@ -281,7 +281,8 @@ Write tools follow one contract:
   below the MCP TypeScript SDK's default 60 second request timeout; a client with
   a shorter timeout loses the answer.
 - **Size.** The whole call, including `load` data, fits in the 64 KiB request.
-  Use `POST /load/ndjson` for larger loads.
+  For larger batches, use `POST /load/ndjson` to write or
+  `POST /load/ndjson/check` to validate.
 
 Schema changes and cluster deployments are not MCP tools; operators run them with
 `omnigraph cluster plan` and `apply`. Byte streams are not tools either: Blob

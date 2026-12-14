@@ -1095,8 +1095,8 @@ pub enum LoadStatus {
     NothingPublished,
 }
 
-/// The one report every load door answers (the CLI's `--json`, `POST /load`,
-/// `POST /load/ndjson` and the MCP `load` tool), built from the engine's
+/// The shared report for the CLI, HTTP load and check routes, and MCP
+/// `load` tool, built from the engine's
 /// outcome by [`load_report`]: the counts per type, the commit, the index
 /// states, the records a `skip` load rejected and the stage timings.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -2356,14 +2356,14 @@ pub struct IngestRequest {
         example = "{\"type\": \"Person\", \"data\": {\"name\": \"Alice\", \"age\": 30}}\n{\"type\": \"Person\", \"data\": {\"name\": \"Bob\", \"age\": 25}}"
     )]
     pub data: String,
-    /// Run every validation and resolution the load would, write nothing, and
-    /// report what it would load (`check: true` in the report, no commit).
-    /// Defaults to `false`.
+    /// On `POST /load`, `true` asks for validation only (default `false`).
+    /// Older servers can ignore this flag and publish. Use `POST /load/check`,
+    /// which always validates without writing, regardless of this field.
     #[serde(default)]
     pub check: Option<bool>,
 }
 
-/// Query parameters for `POST /load/ndjson`.
+/// Query parameters for `POST /load/ndjson` and `POST /load/ndjson/check`.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct GraphBatchLoadQuery {
@@ -2374,14 +2374,16 @@ pub struct GraphBatchLoadQuery {
     /// How existing entities are handled. Defaults to `merge`.
     #[param(value_type = Option<LoadModeSchema>)]
     pub mode: Option<LoadMode>,
-    /// Run every validation and resolution the load would, write nothing, and
-    /// report what it would load. Defaults to `false`.
+    /// On `POST /load/ndjson`, `true` asks for validation only (default `false`).
+    /// Older servers can ignore this flag and publish. Use `POST /load/ndjson/check`,
+    /// which always validates without writing, regardless of this parameter.
     #[serde(default)]
     pub check: Option<bool>,
     /// What a faulty record does: `fail` (the default) refuses the whole load,
     /// `skip` rejects record-level faults (an unparseable line, an unknown
-    /// type, a value of the wrong type), loads the rest as one atomic commit,
-    /// and lists the rejected records. A fault of the set as a whole (a
+    /// type, a value of the wrong type) and lists the rejected records.
+    /// A load commits the rest atomically. A check only reports what it
+    /// would load. A fault of the set as a whole (a
     /// duplicate key, an edge with no endpoint) is never skipped. `skip` is
     /// refused with `mode=overwrite`.
     #[serde(default)]

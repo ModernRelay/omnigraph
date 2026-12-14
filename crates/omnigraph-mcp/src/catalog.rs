@@ -599,7 +599,7 @@ pub(super) fn load_schema() -> Value {
             "from": text_schema("Create `branch` from this branch when it does not exist."),
             "mode": {"type": "string", "enum": ["merge", "append", "overwrite"], "description": "How existing keys are handled."},
             "data": text_schema("NDJSON: one `{\"type\": \"<Type>\", \"data\": {...}}` record per line."),
-            "check": {"type": "boolean", "description": "Run every validation the load would, write nothing, and report what it would load (`check: true`, `commit: null`). Defaults to false."},
+            "check": {"type": "boolean", "description": "Run every validation the load would, write nothing, and report what it would load (`status: checked`, `commit: null`). Defaults to false."},
         }),
         &["mode", "data"],
     )

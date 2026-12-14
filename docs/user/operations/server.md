@@ -229,6 +229,7 @@ describes sign-in, which resource identifier to choose, and the endpoint's tools
 | `/graphs/{graph_id}/mutate/if-graph-commit` | Run an inline conditional mutation |
 | `/graphs/{graph_id}/queries` | List and invoke stored queries, including conditional mutations |
 | `/graphs/{graph_id}/load`, `/load/ndjson` | Bounded batch loading |
+| `/graphs/{graph_id}/load/check`, `/load/ndjson/check` | [Validate a batch without writing](../mutations/load-check-and-report.md#check-a-load-without-writing) |
 | `/graphs/{graph_id}/blob` | GET/HEAD one Blob cell; PUT/DELETE to replace or clear it |
 | `/graphs/{graph_id}/branches` | Branch management and merge, a detailed listing (`GET /branches?detailed=true`), a merge dry run (`dry_run: true`), a branch's diff against its merge base (`GET /branches/diff`) and that merge base (`GET /branches/merge-base`) |
 | `/graphs/{graph_id}/snapshot`, `/commits` | Snapshot (`internal_schema_version`, `graph_manifest_version`, and the datasets of one captured graph version), history (paged with `limit` and `page_token`), per-commit changes, and the unpublished commits of a branch (`GET /commits?listing=unpublished`, `POST /commits/{commit_id}/publish`, `DELETE /commits/{commit_id}`) |
@@ -303,24 +304,22 @@ If its effective head differs, the server returns `412` with
 `precondition_failure { expected, actual? }` and writes nothing. Re-read and
 decide again.
 
-A response to a published mutation or load contains `commit`, the exact commit
-receipt for that attempt. A mutation with no matching entities, a checked
-load and a load that rejected every record return `"commit": null`. Read the
-[load report](../mutations/load-check-and-report.md) before acknowledging a batch.
+A published mutation or load returns its exact `commit` receipt. A mutation with
+no matches, a checked load or a load that rejects every record returns `"commit": null`.
 
 ## Load NDJSON
 
-`POST /graphs/{graph_id}/load/ndjson` accepts logical node and edge records with
-`Content-Type: application/x-ndjson`. The request is one bounded atomic graph
-batch. Split a larger feed into batches and wait for each response before
-acknowledging it upstream.
+`POST /graphs/{graph_id}/load/ndjson` takes one bounded atomic batch of
+[node and edge records](../mutations/index.md) with `Content-Type: application/x-ndjson`.
+Split larger feeds and read each [load report](../mutations/load-check-and-report.md)
+before acknowledging the batch upstream. HTTP defaults to `mode=merge` and branch
+`main`. A missing target requires `from`. The CLI requires `--mode`.
+For [CSV statements](../mutations/index.md#csv-loading), use `/mutate`.
 
-HTTP loading defaults to `mode=merge` and branch `main`. A missing target branch
-is an error unless the request supplies `from`. This differs from the CLI,
-where `--mode` is always required.
-
-See [Mutations and loading](../mutations/index.md) for the record shape and load
-modes, including [CSV statements on `/mutate`](../mutations/index.md#csv-loading).
+For validation, append `/check` to the NDJSON or JSON load path. Proxies must
+preserve that suffix. Removing it can publish the batch. **Upgrade the CLI and
+server before remote checks.** The 0.18.0 and 0.18.1 CLIs can publish the batch
+on servers older than 0.18.0.
 
 ## Deliver Blob values
 
