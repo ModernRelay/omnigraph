@@ -2796,6 +2796,7 @@ fn commit_changes_cost_rows(replay: &str) -> String {
     struct CommitChangesCost {
         extent: usize,
         label: &'static str,
+        continuation: &'static str,
     }
 
     impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for CommitChangesCost {
@@ -2835,42 +2836,48 @@ fn commit_changes_cost_rows(replay: &str) -> String {
                     .await
                     .unwrap(),
             ));
-            omnigraph_dst::cost::set_label(self.label);
-            let page = db
-                .commit_changes_page(
+            let page = async |token: Option<String>| {
+                db.commit_changes_page(
                     &updated.commit.graph_commit_id,
                     &ChangeFeedScope::default(),
-                    None,
-                    None,
+                    token.as_deref(),
+                    Some(1),
                     None,
                 )
                 .await
-                .unwrap();
+                .unwrap()
+            };
+            omnigraph_dst::cost::set_label(self.label);
+            let first = page(None).await;
+            omnigraph_dst::cost::set_label(self.continuation);
+            let next = page(Some(first.next_page_token.unwrap())).await;
             omnigraph_dst::cost::set_label("_changes_verify");
-            assert!(page.next_page_token.is_none());
-            assert_eq!(
-                page.block
-                    .changes
-                    .iter()
-                    .map(|change| (change.id.as_str(), change.op))
-                    .collect::<Vec<_>>(),
-                [
-                    ("p000000", ChangeOpKind::Update),
-                    ("p000128", ChangeOpKind::Update)
-                ]
-            );
+            assert!(next.next_page_token.is_none());
+            for (block, id) in [(first.block, "p000000"), (next.block, "p000128")] {
+                assert_eq!(block.changes.len(), 1);
+                assert_eq!(block.changes[0].id, id);
+                assert_eq!(block.changes[0].op, ChangeOpKind::Update);
+            }
         }
     }
 
     let mut rows = String::new();
-    for (extent, label) in [
-        (512, "CommitChangesPage512"),
-        (8_192, "CommitChangesPage8192"),
+    for (extent, label, continuation) in [
+        (512, "CommitChangesPage512", "CommitChangesContinuation512"),
+        (
+            8_192,
+            "CommitChangesPage8192",
+            "CommitChangesContinuation8192",
+        ),
     ] {
-        rows.push_str(&labeled_cost_rows(
+        rows.push_str(&labeled_cost_rows_of(
             format!("shared-memory://dst-changes-cost-{replay}-{label}"),
-            &CommitChangesCost { extent, label },
-            label,
+            &CommitChangesCost {
+                extent,
+                label,
+                continuation,
+            },
+            &[label, continuation],
         ));
     }
     rows

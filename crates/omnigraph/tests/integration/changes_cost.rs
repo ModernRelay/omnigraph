@@ -313,32 +313,36 @@ async fn changes_page_parent_hydration_is_flat_in_touched_fragment_extent() {
         let mut cases = Vec::new();
         for extent in [512u64, 8_192] {
             cases.extend([
-                ("first then gap", extent, vec![0, 128], sparse),
+                ("first then gap", extent, vec![0, 128], sparse, None),
+                ("insert between updates", extent, vec![0, 64, 128], sparse, Some(64)),
                 (
                     "spread",
                     extent,
                     vec![extent / 4, extent / 2, extent * 3 / 4],
                     sparse,
+                    None,
                 ),
                 (
                     "alternating",
                     extent,
                     (0..256).step_by(2).collect(),
                     batched,
+                    None,
                 ),
                 (
                     "run then gap",
                     extent,
                     (0..128).chain([extent - 8]).collect(),
                     batched,
+                    None,
                 ),
-                ("contiguous", extent, (0..256).collect(), batched),
+                ("contiguous", extent, (0..256).collect(), batched, None),
             ]);
         }
         let dense: Vec<_> = (0..4_096).step_by(4).collect();
         let dense_pages = [None, Some(dense.len())];
-        cases.push(("dense", 4_096, dense, &dense_pages));
-        for (name, extent, touched, page_sizes) in cases {
+        cases.push(("dense", 4_096, dense, &dense_pages, None));
+        for (name, extent, touched, page_sizes, inserted) in cases {
             let dir = tempfile::tempdir().unwrap();
             let db = Omnigraph::init(
                 dir.path().to_str().unwrap(),
@@ -350,7 +354,10 @@ async fn changes_page_parent_hydration_is_flat_in_touched_fragment_extent() {
             let person = |index: u64, age: u64| {
                 format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":{age}}}}}"#)
             };
-            let rows: Vec<String> = (0..extent).map(|index| person(index, 0)).collect();
+            let rows: Vec<String> = (0..extent)
+                .filter(|&index| Some(index) != inserted)
+                .map(|index| person(index, 0))
+                .collect();
             db.load_with_receipt("main", &rows.join("\n"), LoadMode::Merge)
                 .await
                 .unwrap();
@@ -394,17 +401,27 @@ async fn changes_page_parent_hydration_is_flat_in_touched_fragment_extent() {
                     // On a complete page the two bounds coincide.
                     let hydrated = probes.ordered_cursor_hydration_rows() - before;
                     let remaining = (expected.len() - ids.len()) as u64;
+                    // Each candidate has a child image. Only updates have a parent.
+                    let images = |count: u64| {
+                        let candidates = &touched[ids.len()..][..count as usize];
+                        count + candidates.iter().filter(|&&id| Some(id) != inserted).count() as u64
+                    };
                     assert!(
-                        (2 * io.candidate_rows_examined..=2 * remaining).contains(&hydrated),
+                        (images(io.candidate_rows_examined)..=images(remaining)).contains(&hydrated),
                         "{case}: hydrated {hydrated} rows for {} examined of {remaining} candidates",
                         io.candidate_rows_examined
                     );
                     for change in &page.block.changes {
-                        assert_eq!(change.op, ChangeOpKind::Update, "{}", change.id);
-                        assert_eq!(
-                            change.before.as_ref().unwrap().properties["age"],
-                            serde_json::json!(0)
-                        );
+                        if Some(touched[ids.len()]) == inserted {
+                            assert_eq!(change.op, ChangeOpKind::Insert);
+                            assert!(change.before.is_none());
+                        } else {
+                            assert_eq!(change.op, ChangeOpKind::Update, "{}", change.id);
+                            assert_eq!(
+                                change.before.as_ref().unwrap().properties["age"],
+                                serde_json::json!(0)
+                            );
+                        }
                         assert_eq!(
                             change.after.as_ref().unwrap().properties["age"],
                             serde_json::json!(1)

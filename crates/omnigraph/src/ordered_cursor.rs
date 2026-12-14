@@ -518,6 +518,11 @@ impl OrderedRowCursor {
     /// peak memory is the ceiling plus one in-flight batch for any row-width
     /// shape — no sample or estimate is load-bearing for the bound.
     async fn hydrate_chunk(&mut self, positions: &[usize]) -> Result<()> {
+        self.hydrate_with_limit(positions, HYDRATION_CHUNK_HARD_BYTES)
+            .await
+    }
+
+    async fn hydrate_with_limit(&mut self, positions: &[usize], retained_limit: u64) -> Result<()> {
         let dataset = self
             .dataset
             .clone()
@@ -528,7 +533,10 @@ impl OrderedRowCursor {
             .ok_or_else(|| OmniError::manifest_internal("hydration without a key batch"))?;
         let mut len = positions.len();
         loop {
-            match self.scan_chunk(&dataset, &keys, &positions[..len]).await? {
+            match self
+                .scan_chunk(&dataset, &keys, &positions[..len], retained_limit)
+                .await?
+            {
                 ChunkScan::Complete { chunk, bytes } => {
                     crate::instrumentation::record_ordered_cursor_hydration(len, bytes);
                     // Fold the measured chunk into the planning estimate with
@@ -569,6 +577,7 @@ impl OrderedRowCursor {
         dataset: &Dataset,
         keys: &RecordBatch,
         positions: &[usize],
+        retained_limit: u64,
     ) -> Result<ChunkScan> {
         let len = positions.len();
         let addresses_column = keys
@@ -638,7 +647,7 @@ impl OrderedRowCursor {
                     batches.push(batch);
                     // A single key must hydrate whatever its width — that one
                     // indivisible row is the only allowance above the ceiling.
-                    if len > 1 && retained_bytes > HYDRATION_CHUNK_HARD_BYTES {
+                    if len > 1 && retained_bytes > retained_limit {
                         return Ok(ChunkScan::OverBudget {
                             retained_bytes,
                             retained_rows,
@@ -806,25 +815,42 @@ mod ordered_rows_tests {
         // forbidden-api-allow: test writes a scratch Lance dataset, not a graph table.
         let dataset = Dataset::write(reader, &uri, Some(params)).await.unwrap();
         assert!(dataset.get_fragments().len() > 1);
-        let mut cursor = OrderedRowCursor::open(
-            Some(dataset),
-            KeyOrder {
-                fragments: None,
-                filter: None,
-                key_batch_rows: 7,
-                key_batch_bytes: 1024 * 1024,
-                chunk_rows: 5,
-                chunk_bytes: HYDRATION_CHUNK_TARGET_BYTES,
-            },
-            WalkSubject {
-                operation: "test",
-                table: uri.clone(),
-                role: "test",
-            },
-            "id",
-        )
-        .await
-        .unwrap();
+        let open = || {
+            OrderedRowCursor::open(
+                Some(dataset.clone()),
+                KeyOrder {
+                    fragments: None,
+                    filter: None,
+                    key_batch_rows: 7,
+                    key_batch_bytes: 1024 * 1024,
+                    chunk_rows: 5,
+                    chunk_bytes: HYDRATION_CHUNK_TARGET_BYTES,
+                },
+                WalkSubject {
+                    operation: "test",
+                    table: uri.clone(),
+                    role: "test",
+                },
+                "id",
+            )
+        };
+        // A one-byte ceiling forces the sparse request down to one indivisible
+        // row. Resume after its physical position in the key batch, leaving
+        // the unhydrated suffix available to the next match.
+        let mut retry = open().await.unwrap();
+        retry.fill_keys().await.unwrap();
+        retry.hydrate_with_limit(&[1, 3, 5], 1).await.unwrap();
+        assert_eq!(retry.key_row, 2);
+        for id in ["k0001", "k0003", "k0005"] {
+            let row = retry
+                .next_matching(id, std::iter::empty())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.id, id);
+        }
+
+        let mut cursor = open().await.unwrap();
         let next =
             async |cursor: &mut OrderedRowCursor| cursor.next().await.unwrap().map(|row| row.id);
         assert_eq!(next(&mut cursor).await.as_deref(), Some("k0000"));
