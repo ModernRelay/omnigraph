@@ -524,10 +524,13 @@ fn fragment_version_metadata_is_loadable(fragment: &Fragment) -> bool {
 
 /// Emitter for a proven adjacent row-set-preserving interval. Candidate child
 /// rows and the transaction-touched parent fragments are both scanned in id
-/// order and merged one row at a time. No BTREE is required, so a missing or
-/// partially covered index cannot turn the parent lookup into a hidden
-/// full-dataset scan. At most one prepared row from either stream is retained;
-/// scanner batch targets come from the current page budget.
+/// order and merged. The parent walk seeks to each candidate's id through its
+/// narrow sorted keys, so it hydrates only the parent rows at or after a
+/// candidate, never the unchanged rows a touched fragment carries between
+/// candidates. No BTREE is required, so a missing or partially covered index
+/// cannot turn the parent lookup into a hidden full-dataset scan. At most one
+/// prepared row from either stream is retained; scanner batch targets come
+/// from the current page budget.
 pub(crate) struct CandidateUpserts {
     parent_dataset: Dataset,
     parents: Option<OrderedRows>,
@@ -618,20 +621,17 @@ impl CandidateUpserts {
 
             let mut before = None;
             if let Some(parents) = self.parents.as_mut() {
-                loop {
-                    let parent_id = parents.peek().await?.map(|row| row.id.clone());
-                    match parent_id {
-                        Some(parent_id) if parent_id < candidate.id => {
-                            // An unrelated row carried by a touched source
-                            // fragment; it cannot be this candidate's before image.
-                            parents.pop().await?;
-                        }
-                        Some(parent_id) if parent_id == candidate.id => {
-                            before = parents.pop().await?;
-                            break;
-                        }
-                        _ => break,
-                    }
+                // The rows of a touched source fragment below the candidate
+                // are rows this commit did not change; none can be its
+                // before image. Pass over them by their keys alone, so a
+                // one-row update of a large fragment hydrates one parent row.
+                parents.skip_below(&candidate.id).await?;
+                if parents
+                    .peek()
+                    .await?
+                    .is_some_and(|parent| parent.id == candidate.id)
+                {
+                    before = parents.pop().await?;
                 }
             }
 
