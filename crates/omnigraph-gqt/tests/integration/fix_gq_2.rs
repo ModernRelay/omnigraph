@@ -68,10 +68,6 @@ const REASONS: &[(&str, &str)] = &[
         "A block among the elements naming a name only a later element binds stays in place as a `let` in both texts; the fix names it `$block` and keeps a `not` inside it, the hand rewrite named it for what it tests and renamed the block's own names. The case's expectations hold for both.",
     ),
     (
-        "open:fix-conjunct-order",
-        "The fix keeps each test where GQ 2 wrote it, a brace's tests right after its binding, as section 6's map says; where that binding is inside a negated block, the planner plans the anti join `correlated` for the fix's text and `key_set` for the hand rewrite's, which writes the test last. The rows are equal and the plans are not, so section 6's claim that a test is placed wherever it is written does not hold there yet; the hand rewrite keeps the case's plan claim until the planner places the test alike.",
-    ),
-    (
         PLAN_EQUAL,
         "Section 6's respelling rows keep each filter where GQ 2 wrote it, a brace's tests right after its binding, where the hand rewrite wrote the test later in the list. No GQ 2 filter can fail, and a test that cannot fail is placed by the planner wherever it is written, so the two reads plan alike: the test checks that both texts have the same logical and physical plans on an empty graph of the case's schema.",
     ),
