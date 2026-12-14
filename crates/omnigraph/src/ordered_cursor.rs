@@ -75,6 +75,20 @@ pub(crate) fn row_id_ref<'a>(batch: &'a RecordBatch, row: usize, id_col: &str) -
     Ok(ids.value(row))
 }
 
+/// First key at or above `target` in the unconsumed suffix.
+fn lower_bound(keys: &RecordBatch, id_col: &str, mut low: usize, target: &str) -> Result<usize> {
+    let mut high = keys.num_rows();
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if row_id_ref(keys, middle, id_col)? < target {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    Ok(low)
+}
+
 /// The rows of `batches` at `order` (`(batch, row)` pairs), in that order,
 /// as one batch: a single interleave that copies each picked row once.
 fn ordered_rows(batches: &[RecordBatch], order: &[(usize, usize)]) -> Result<RecordBatch> {
@@ -177,14 +191,6 @@ pub(crate) struct OrderedRowCursor {
     /// first measurement; the seed row count governs until then. Planning
     /// only — the retained-byte ceiling is enforced independently.
     max_row_bytes: u64,
-    /// After [`Self::skip_below`] passed over more keys than one chunk read
-    /// straight on would hydrate, the most rows the next chunk plans,
-    /// doubling with each chunk that follows until the planned size governs
-    /// again: a walk that jumps hydrates a few rows at its target, not a
-    /// chunk sized for reading straight on. A shorter seek keeps the planned
-    /// size, since hydrating through the rows it passed costs less than a scan
-    /// per target. `None` for a walk reading straight on.
-    after_seek: Option<usize>,
 }
 
 impl OrderedRowCursor {
@@ -262,7 +268,6 @@ impl OrderedRowCursor {
             hydrated_pos: 0,
             chunks: 0,
             max_row_bytes: 0,
-            after_seek: None,
         })
     }
 
@@ -325,20 +330,24 @@ impl OrderedRowCursor {
         if !self.fill().await? {
             return Ok(None);
         }
+        self.pop_hydrated().map(Some)
+    }
+
+    fn pop_hydrated(&mut self) -> Result<HydratedRow> {
         let chunk = self
             .hydrated
             .as_ref()
-            .expect("fill leaves a chunk with rows remaining");
+            .expect("a row is ready in the current chunk");
         let (batch_index, row_index) = chunk.order[self.hydrated_pos];
         self.hydrated_pos += 1;
         let batch = chunk.batches[batch_index].clone();
-        Ok(Some(HydratedRow {
+        Ok(HydratedRow {
             id: row_id_at(&batch, row_index, self.id_col)?,
             batch,
             row_index,
             chunk: self.chunks,
             batch_index,
-        }))
+        })
     }
 
     /// Pass over every row whose id sorts below `target` without hydrating
@@ -347,10 +356,8 @@ impl OrderedRowCursor {
     /// each searched for `target` rather than read row by row. The next row
     /// [`Self::next`] answers is the first whose id is `target` or above.
     /// Answers how many rows were passed over.
-    pub(crate) async fn skip_below(&mut self, target: &str) -> Result<u64> {
+    async fn skip_below(&mut self, target: &str) -> Result<u64> {
         let mut skipped = 0u64;
-        // Keys passed over without being hydrated, by this call.
-        let mut jumped = 0usize;
         if let Some(chunk) = &self.hydrated {
             while self.hydrated_pos < chunk.order.len() {
                 let (batch, row) = chunk.order[self.hydrated_pos];
@@ -364,53 +371,70 @@ impl OrderedRowCursor {
             self.hydrated_pos = 0;
         }
         loop {
-            if let Some(keys) = &self.key_batch {
-                // Keys arrive sorted by id: find the first at or above
-                // `target` in the rows this walk has not yet passed.
-                let (mut low, mut high) = (self.key_row, keys.num_rows());
-                while low < high {
-                    let middle = low + (high - low) / 2;
-                    if row_id_ref(keys, middle, self.id_col)? < target {
-                        low = middle + 1;
-                    } else {
-                        high = middle;
-                    }
-                }
-                skipped += (low - self.key_row) as u64;
-                jumped += low - self.key_row;
-                self.key_row = low;
-                if low < keys.num_rows() {
-                    self.note_jump(jumped);
-                    return Ok(skipped);
-                }
-                self.key_batch = None;
-                self.key_row = 0;
-            }
-            let Some(stream) = self.key_stream.as_mut() else {
+            self.fill_keys().await?;
+            let Some(keys) = &self.key_batch else {
                 return Ok(skipped);
             };
-            match stream.try_next().await {
-                Ok(Some(batch)) => {
-                    self.key_batch = Some(batch);
-                    self.key_row = 0;
-                }
-                Ok(None) => {
-                    self.key_stream = None;
-                    return Ok(skipped);
-                }
-                Err(err) => {
-                    return Err(self.with_scan_context(TableStore::ordered_scan_error(err)));
-                }
+            let low = lower_bound(keys, self.id_col, self.key_row, target)?;
+            skipped += (low - self.key_row) as u64;
+            self.key_row = low;
+            if low < keys.num_rows() {
+                return Ok(skipped);
             }
         }
     }
 
-    /// After a seek that passed over `jumped` keys it never hydrated: a jump
-    /// longer than one chunk read straight on starts the next chunks small.
-    fn note_jump(&mut self, jumped: usize) {
-        if jumped >= self.reading_on_chunk_rows() {
-            self.after_seek = Some(HYDRATION_CHUNK_SEED_ROWS);
+    /// Borrow the remaining sorted ids without pulling another chunk.
+    pub(crate) fn remaining_ids(&self) -> impl Iterator<Item = Result<&str>> + Send {
+        let start = self.hydrated_pos;
+        let id_col = self.id_col;
+        self.hydrated.iter().flat_map(move |chunk| {
+            chunk.order[start..]
+                .iter()
+                .map(move |&(batch, row)| row_id_ref(&chunk.batches[batch], row, id_col))
+        })
+    }
+
+    /// Intersect this walk with an increasing stream of targets. The caller
+    /// will visit `following` in order after `target`. Only exact matches can
+    /// enter a hydration request, even at the beginning or end of a run.
+    pub(crate) async fn next_matching<'a>(
+        &mut self,
+        target: &str,
+        following: impl Iterator<Item = Result<&'a str>>,
+    ) -> Result<Option<HydratedRow>> {
+        self.skip_below(target).await?;
+        let current = self.remaining_ids().next().transpose()?;
+        if let Some(id) = current {
+            if id != target {
+                return Ok(None);
+            }
+        } else {
+            let Some(keys) = &self.key_batch else {
+                return Ok(None);
+            };
+            if row_id_ref(keys, self.key_row, self.id_col)? != target {
+                return Ok(None);
+            }
+
+            // Stay inside both current batches. Missing targets are inserts,
+            // so leave the next greater key available for a later match.
+            let mut positions = vec![self.key_row];
+            let mut start = self.key_row + 1;
+            for id in following.take(self.planned_chunk_rows() - 1) {
+                let id = id?;
+                start = lower_bound(keys, self.id_col, start, id)?;
+                if start == keys.num_rows() {
+                    break;
+                }
+                if row_id_ref(keys, start, self.id_col)? == id {
+                    positions.push(start);
+                    start += 1;
+                }
+            }
+            self.hydrate_chunk(&positions).await?;
         }
+        self.pop_hydrated().map(Some)
     }
 
     /// The rest of the current hydrated chunk, or the next one, as a single
@@ -433,53 +457,48 @@ impl OrderedRowCursor {
 
     /// Make a hydrated chunk with rows remaining current; false at the end.
     async fn fill(&mut self) -> Result<bool> {
-        loop {
-            if let Some(chunk) = &self.hydrated {
-                if self.hydrated_pos < chunk.order.len() {
-                    return Ok(true);
-                }
-                self.hydrated = None;
-                self.hydrated_pos = 0;
+        if let Some(chunk) = &self.hydrated {
+            if self.hydrated_pos < chunk.order.len() {
+                return Ok(true);
             }
+            self.hydrated = None;
+            self.hydrated_pos = 0;
+        }
+        self.fill_keys().await?;
+        let Some(keys) = &self.key_batch else {
+            return Ok(false);
+        };
+        let end = (self.key_row + self.planned_chunk_rows()).min(keys.num_rows());
+        let positions: Vec<_> = (self.key_row..end).collect();
+        self.hydrate_chunk(&positions).await?;
+        Ok(true)
+    }
 
-            if let Some(keys) = &self.key_batch {
-                if self.key_row < keys.num_rows() {
-                    self.hydrate_next_chunk().await?;
-                    continue;
-                }
-                self.key_batch = None;
-                self.key_row = 0;
-            }
-
+    /// Leave the next unconsumed key current, or no batch at end of stream.
+    async fn fill_keys(&mut self) -> Result<()> {
+        while self
+            .key_batch
+            .as_ref()
+            .is_none_or(|keys| self.key_row == keys.num_rows())
+        {
+            self.key_batch = None;
+            self.key_row = 0;
             let Some(stream) = self.key_stream.as_mut() else {
-                return Ok(false);
+                break;
             };
             match stream.try_next().await {
-                Ok(Some(batch)) => {
-                    self.key_batch = Some(batch);
-                    self.key_row = 0;
-                }
-                Ok(None) => {
-                    self.key_stream = None;
-                    return Ok(false);
-                }
-                Err(err) => {
-                    return Err(self.with_scan_context(TableStore::ordered_scan_error(err)));
-                }
+                Ok(Some(batch)) => self.key_batch = Some(batch),
+                Ok(None) => self.key_stream = None,
+                Err(err) => return Err(self.with_scan_context(TableStore::ordered_scan_error(err))),
             }
         }
+        Ok(())
     }
 
     /// Rows the next chunk may plan, from the pessimistic width estimate.
     /// Planning only: the retained-byte ceiling bounds memory regardless of
     /// this value; a good plan merely avoids abort-and-retry work.
     fn planned_chunk_rows(&self) -> usize {
-        self.reading_on_chunk_rows()
-            .min(self.after_seek.unwrap_or(usize::MAX))
-    }
-
-    /// Rows a chunk plans for a walk reading straight on.
-    fn reading_on_chunk_rows(&self) -> usize {
         let planned = match self.chunk_bytes.checked_div(self.max_row_bytes) {
             // No width measured yet: the seed governs.
             None => HYDRATION_CHUNK_SEED_ROWS,
@@ -498,7 +517,7 @@ impl OrderedRowCursor {
     /// retained ceiling drops the stream and retries with half the rows, so
     /// peak memory is the ceiling plus one in-flight batch for any row-width
     /// shape — no sample or estimate is load-bearing for the bound.
-    async fn hydrate_next_chunk(&mut self) -> Result<()> {
+    async fn hydrate_chunk(&mut self, positions: &[usize]) -> Result<()> {
         let dataset = self
             .dataset
             .clone()
@@ -507,11 +526,9 @@ impl OrderedRowCursor {
             .key_batch
             .clone()
             .ok_or_else(|| OmniError::manifest_internal("hydration without a key batch"))?;
-        let start = self.key_row;
-        let available = keys.num_rows().saturating_sub(start).max(1);
-        let mut len = self.planned_chunk_rows().min(available);
+        let mut len = positions.len();
         loop {
-            match self.scan_chunk(&dataset, &keys, start, len).await? {
+            match self.scan_chunk(&dataset, &keys, &positions[..len]).await? {
                 ChunkScan::Complete { chunk, bytes } => {
                     crate::instrumentation::record_ordered_cursor_hydration(len, bytes);
                     // Fold the measured chunk into the planning estimate with
@@ -520,11 +537,8 @@ impl OrderedRowCursor {
                     // staying at single-row chunks forever.
                     let average = (bytes / len as u64).max(1);
                     self.max_row_bytes = average.max(self.max_row_bytes / 2);
-                    self.key_row = start + len;
-                    self.after_seek = self
-                        .after_seek
-                        .map(|rows| rows.saturating_mul(2))
-                        .filter(|rows| *rows < self.chunk_rows);
+                    // A byte-budget retry consumes only the successful prefix.
+                    self.key_row = positions[len - 1] + 1;
                     self.hydrated = Some(chunk);
                     self.hydrated_pos = 0;
                     self.chunks += 1;
@@ -545,7 +559,7 @@ impl OrderedRowCursor {
         }
     }
 
-    /// One bounded chunk-scan attempt over `len` sorted keys from `start`.
+    /// One bounded chunk-scan attempt over selected keys in sorted order.
     /// Blob columns come back as descriptors (the typed comparator's identity
     /// unit); `_rowid` and `_rowaddr` ride along for the comparator's Blob
     /// tie-break and fragment-identity mapping. Rows are emitted in scan
@@ -554,23 +568,24 @@ impl OrderedRowCursor {
         &mut self,
         dataset: &Dataset,
         keys: &RecordBatch,
-        start: usize,
-        len: usize,
+        positions: &[usize],
     ) -> Result<ChunkScan> {
+        let len = positions.len();
         let addresses_column = keys
             .column_by_name(lance_core::ROW_ADDR)
             .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
             .ok_or_else(|| {
                 OmniError::manifest_internal("ordered cursor key batch is missing row addresses")
             })?;
-        let addresses: Vec<u64> = (start..start + len)
-            .map(|row| addresses_column.value(row))
+        let addresses: Vec<u64> = positions
+            .iter()
+            .map(|&row| addresses_column.value(row))
             .collect();
         // The chunk's sorted key range is the only stable row identity safely
         // available at this layer; carry it so an operator can find the
         // offending rows without replaying the walk.
-        let first_id = row_id_at(keys, start, self.id_col)?;
-        let last_id = row_id_at(keys, start + len - 1, self.id_col)?;
+        let first_id = row_id_at(keys, positions[0], self.id_col)?;
+        let last_id = row_id_at(keys, positions[len - 1], self.id_col)?;
 
         let fragment_ids: HashSet<u64> = addresses.iter().map(|address| address >> 32).collect();
         let fragments: Vec<Fragment> = dataset
@@ -673,7 +688,7 @@ impl OrderedRowCursor {
                 .get(address)
                 .ok_or_else(|| self.hydration_internal("is missing a requested row"))?;
             if row_id_ref(&batches[batch_index], row, self.id_col)?
-                != row_id_ref(keys, start + offset, self.id_col)?
+                != row_id_ref(keys, positions[offset], self.id_col)?
             {
                 return Err(self.hydration_internal("returned a row out of key order"));
             }
@@ -826,8 +841,17 @@ mod ordered_rows_tests {
         // An id between two keys lands on the next key.
         assert_eq!(cursor.skip_below("k0160a").await.unwrap(), 9);
         assert_eq!(next(&mut cursor).await.as_deref(), Some("k0161"));
+        // A missing target must not consume the next match, even if it
+        // was already batched. Continue over a key batch boundary.
+        let targets = ["k0170a", "k0171", "k0171a", "k0173", "k0180"];
+        for (index, target) in targets.iter().enumerate() {
+            let following = targets[index + 1..].iter().copied().map(Ok);
+            let row = cursor.next_matching(target, following).await.unwrap();
+            let expected = (!target.ends_with('a')).then_some(*target);
+            assert_eq!(row.as_ref().map(|row| row.id.as_str()), expected);
+        }
         // Past the end.
-        assert_eq!(cursor.skip_below("z").await.unwrap(), 38);
+        assert_eq!(cursor.skip_below("z").await.unwrap(), 19);
         assert_eq!(next(&mut cursor).await, None);
         assert_eq!(cursor.skip_below("zz").await.unwrap(), 0);
     }
