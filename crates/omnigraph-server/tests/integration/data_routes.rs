@@ -5226,15 +5226,16 @@ async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collect
 async fn load_doors_answer_one_report_with_check_and_skip() {
     let (_temp, app) = app_for_loaded_graph().await;
     let head = main_head_commit_id(&app).await;
-    let ndjson = |query: &str, body: &str| {
+    let raw = |path: &str, body: &str| {
         Request::builder()
             .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-            .uri(g(&format!("/load/ndjson?{query}")))
+            .uri(g(path))
             .method(Method::POST)
             .header("content-type", "application/x-ndjson")
             .body(Body::from(body.to_string()))
             .unwrap()
     };
+    let ndjson = |query: &str, body: &str| raw(&format!("/load/ndjson?{query}"), body);
     let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}"#;
 
     // Strict door, check: no commit, the would-be counts, the report fields.
@@ -5284,6 +5285,67 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
     ] {
         assert!(report.get(field).is_some(), "the JSON door reports {field}");
     }
+
+    // A dedicated check never publishes, even when the legacy flag is false.
+    // Check both an existing target and a load that would first create a branch.
+    let mixed = format!("{valid}\nnot json");
+    let edge = r#"{"edge":"Knows","from":"Diana","to":"Alice"}"#;
+    for (request, branch, rejected) in [
+        (
+            json_post(
+                "/load/check",
+                &json!({"data": edge, "mode": "overwrite", "check": false}),
+            ),
+            "main",
+            0,
+        ),
+        (
+            raw("/load/ndjson/check?mode=overwrite&check=false", edge),
+            "main",
+            0,
+        ),
+        (
+            json_post(
+                "/load/check",
+                &json!({"branch": "planned", "from": "main", "data": valid}),
+            ),
+            "planned",
+            0,
+        ),
+        (
+            raw(
+                "/load/ndjson/check?branch=planned&from=main&on_error=skip&max_rejected=1",
+                &mixed,
+            ),
+            "planned",
+            1,
+        ),
+    ] {
+        let path = request.uri().to_string();
+        let (status, report) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {report}");
+        assert_eq!(report["status"], "checked", "{path}: {report}");
+        assert_eq!(report.get("commit"), Some(&Value::Null), "{path}: {report}");
+        assert_eq!(report["branch"], branch, "{path}: {report}");
+        assert_eq!(report["branch_created"], false, "{path}: {report}");
+        assert_eq!(report["total_entities"], 1, "{path}: {report}");
+        assert_eq!(report["rejected_count"], rejected, "{path}: {report}");
+    }
+    for request in [
+        json_post(
+            "/load/check",
+            &json!({"branch": "planned", "from": "main", "data": "not json"}),
+        ),
+        raw("/load/ndjson/check?branch=planned&from=main", "not json"),
+    ] {
+        let (status, error) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["disposition"]["effects"], "none", "{error}");
+    }
+    assert_eq!(main_head_commit_id(&app).await, head);
+    let (status, branches) = get_json(&app, g("/branches")).await;
+    assert_eq!(status, StatusCode::OK, "{branches}");
+    assert_eq!(branches["branches"], json!(["main"]), "{branches}");
 
     // Strict door, skip: the faulty records are rejected by line, the rest is one commit.
     let source = format!(
@@ -6313,36 +6375,25 @@ async fn invalid_raw_graph_batch_has_no_effect() {
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_graph_batch_requires_ndjson_and_enforces_body_cap() {
     let (_temp, app) = app_for_loaded_graph().await;
-    let wrong_type = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                .uri(g("/load/ndjson?branch=main"))
-                .method(Method::POST)
-                .header("content-type", "application/json")
-                .body(Body::from("{}"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(wrong_type.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-
-    let oversized = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                .uri(g("/load/ndjson?branch=main"))
-                .method(Method::POST)
-                .header("content-type", "application/x-ndjson")
-                .header("content-length", (32_u64 * 1024 * 1024 + 1).to_string())
-                .body(Body::from("{}"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for path in ["/load/ndjson?branch=main", "/load/ndjson/check?branch=main"] {
+        let post = || Request::post(g(path)).header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT);
+        let wrong_type = post()
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let oversized = post()
+            .header("content-type", "application/x-ndjson")
+            .header("content-length", (32_u64 * 1024 * 1024 + 1).to_string())
+            .body(Body::from("{}"))
+            .unwrap();
+        for (request, expected) in [
+            (wrong_type, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (oversized, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6352,34 +6403,36 @@ async fn raw_graph_batch_policy_refusal_does_not_poll_body() {
         INGEST_CREATE_ONLY_POLICY_YAML,
     )
     .await;
-    let polled = Arc::new(AtomicBool::new(false));
-    let body_polled = Arc::clone(&polled);
-    let body = Body::from_stream(futures::stream::once(async move {
-        body_polled.store(true, Ordering::SeqCst);
-        Ok::<Bytes, Infallible>(Bytes::from_static(
-            br#"{"type":"Person","data":{"name":"Denied","age":1}}"#,
-        ))
-    }));
+    for path in ["/load/ndjson?branch=main", "/load/ndjson/check?branch=main"] {
+        let polled = Arc::new(AtomicBool::new(false));
+        let body_polled = Arc::clone(&polled);
+        let body = Body::from_stream(futures::stream::once(async move {
+            body_polled.store(true, Ordering::SeqCst);
+            Ok::<Bytes, Infallible>(Bytes::from_static(
+                br#"{"type":"Person","data":{"name":"Denied","age":1}}"#,
+            ))
+        }));
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                .uri(g("/load/ndjson?branch=main"))
-                .method(Method::POST)
-                .header("authorization", "Bearer team-token")
-                .header("content-type", "application/x-ndjson")
-                .body(body)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert!(
-        !polled.load(Ordering::SeqCst),
-        "Cedar refusal must happen before the NDJSON body is polled"
-    );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .uri(g(path))
+                    .method(Method::POST)
+                    .header("authorization", "Bearer team-token")
+                    .header("content-type", "application/x-ndjson")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "Cedar refusal must happen before the NDJSON body is polled"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

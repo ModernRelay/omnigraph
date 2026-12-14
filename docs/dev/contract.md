@@ -549,10 +549,12 @@ Full rules: [queries](../user/queries/index.md),
    unknown outcome (`E4`).
 8. `write:8` A `load` can be checked: it runs every validation and every key
    and edge resolution the load would run, writes nothing, moves no head and
-   creates no branch, and reports what it would load and no commit. A check
-   refuses with the error the load would for everything it runs; the errors of
-   staging and publication, and a commit that lands between the check and the
-   load, are outside it. A load can set aside the faults one record carries
+   creates no branch, and reports what it would load and no commit. The CLI
+   sends a remote check only to a validation route. A server without that
+   route refuses the check. A check reports the same errors as a load for
+   the steps it runs. It cannot predict staging or publication errors or
+   a commit that lands between the check and the load. A load can set aside
+   the faults one record carries
    (a line that does not parse; an unknown type or property; a missing
    required property or key, except that under `upsert` an omitted property
    of a new key refuses the load, since whether the stored entity keeps it

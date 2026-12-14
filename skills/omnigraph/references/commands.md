@@ -286,7 +286,9 @@ omnigraph load --data delta.jsonl --branch feature-x --from main --mode replace 
 ```
 
 `--mode` is **required** (no default): `insert`, `upsert`, `replace` or `overwrite`, each the write statement of its name; `append` and `merge` are refused with `insert` and `replace` as fixes.
-Address either direct storage or a served graph. See [`data.md`](data.md).
+Use `--check` to validate without writing on a direct or served target.
+For remote checks, see the
+[client and server requirements](data.md).
 
 `omnigraph load` reads JSONL only. Load one CSV object into one type with a
 `load csv` statement: `omnigraph mutate --target $REPO -e 'load csv
@@ -644,7 +646,8 @@ do not offer `arrow`; for a whole branch use `export` (JSONL).
 
 Mutations do not take `--format`; use `--json`. Successful `mutate --json` and
 `load --json` include the exact published `commit` (`null` for a no-op
-mutation). `load --json` prints the HTTP load route's body on direct, served and
+mutation, a check or a load that rejected every record).
+`load --json` prints the HTTP load report on direct, served and
 managed targets alike: `actor_id` is the write's actor and `base_branch` is `null`
 without `--from`; it carries no `uri`. `query --json` includes `graph_commit_id` when the read snapshot has
 an effective graph head (a fresh pre-commit graph can omit it). When returned,
