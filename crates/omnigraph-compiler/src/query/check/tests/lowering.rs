@@ -901,3 +901,67 @@ fn a_let_that_can_fail_runs_before_where_and_the_elements_after_it() {
         "{shape:#?}"
     );
 }
+
+/// The steps of the one read `text` declares, as the planner receives them.
+fn pipeline(text: &str) -> String {
+    let catalog = catalog();
+    let decls = check_source(&catalog, text).unwrap_or_else(|e| panic!("parse: {e}\n{text}"));
+    let CoreDecl::Read(read) = decls.into_iter().next().unwrap().1.expect("accepted").core else {
+        panic!("a read");
+    };
+    let shape = ReadShape::of(&read, &catalog).expect("shapes");
+    format!("{:#?}", shape.pipeline)
+}
+
+/// A test that cannot fail commutes with every binding and triple of its
+/// scope, so where it is written decides no step: in braces on its binding,
+/// between the binding and the triple that reaches it, or last, in a match
+/// and in a block, the steps are the same. A test that can fail is evaluated
+/// on the rows of the elements written before it, so written between the
+/// binding and its triple it still runs before the triple.
+#[test]
+fn a_test_that_cannot_fail_is_placed_by_what_it_reads() {
+    let spellings = |test: &str| {
+        let scopes = [
+            (
+                "match { $p: Person, $q: Person { age: 30 }, $p knows $q }".to_string(),
+                format!("match {{ $p: Person, $q: Person, {test}, $p knows $q }}"),
+                format!("match {{ $p: Person, $q: Person, $p knows $q, {test} }}"),
+            ),
+            (
+                "match { $p: Person, not exists { $q: Person { age: 30 }, $p knows $q } }"
+                    .to_string(),
+                format!("match {{ $p: Person, not exists {{ $q: Person, {test}, $p knows $q }} }}"),
+                format!("match {{ $p: Person, not exists {{ $q: Person, $p knows $q, {test} }} }}"),
+            ),
+        ];
+        scopes.map(|(braces, between, last)| {
+            [braces, between, last]
+                .map(|scope| pipeline(&format!("query q() {{ {scope} return {{ $p.handle }} }}")))
+        })
+    };
+    for [braces, between, last] in spellings("$q.age = 30") {
+        assert_eq!(braces, last);
+        assert_eq!(between, last);
+    }
+    for [_, between, last] in spellings("$q.age + 2147483647 > 30") {
+        assert_ne!(between, last, "a test that can fail kept its place");
+    }
+    // An `optional` that can fail runs on the rows the tests written before
+    // it keep, so a test that cannot fail stays before it, and is placed
+    // among the bindings and triples written before it by what it reads.
+    let optional =
+        "optional { $c: Company, $q worksAt $c, $c.name = \"x\" or $q.age + 2147483647 > 30 }";
+    let read = |scope: String| pipeline(&format!("query q() {{ {scope} return {{ $p.handle }} }}"));
+    let between = read(format!(
+        "match {{ $p: Person, $q: Person, $q.age = 30, $p knows $q, {optional} }}"
+    ));
+    let before = read(format!(
+        "match {{ $p: Person, $q: Person, $p knows $q, $q.age = 30, {optional} }}"
+    ));
+    let after = read(format!(
+        "match {{ $p: Person, $q: Person, $p knows $q, {optional}, $q.age = 30 }}"
+    ));
+    assert_eq!(between, before);
+    assert_ne!(before, after, "the test moved past the `optional`");
+}

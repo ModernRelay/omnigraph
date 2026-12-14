@@ -91,8 +91,9 @@ on such a row, left out of the JSON row), `let`
 and `from`, which produce rows, and tests, any Boolean expression, which
 remove the rows on which they are not true. They are separated by commas and
 joined by `and` (a trailing comma is allowed; a newline is not a separator),
-and run in written order, each seeing only the elements before it. There is
-no `where`: one, in any scope, is `Q025`, whose fix moves its expression into
+and run in written order, each seeing only the elements before it; a test
+that cannot fail plans the same wherever it is written. There is no
+`where`: one, in any scope, is `Q025`, whose fix moves its expression into
 the list as the last element. A binding's property braces,
 `$s: Signal { slug: $slug, rank: 2 }`, mean exactly the binding and one
 equality test per item, `$s: Signal, $s.slug = $slug, $s.rank = 2`, in any

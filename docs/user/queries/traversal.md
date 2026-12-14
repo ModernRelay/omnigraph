@@ -36,8 +36,9 @@ each sees only the elements before it: a test, a `let`, a `from` and an
 `optional` run only on the rows the tests written before them keep. So
 `$n != 0, $t / $n > 1` never divides by zero, while `let $r = $t / $n,
 $n != 0` fails where `$n` is 0: write the test first or guard the value with
-`if(...)`. The order decides only whether a read fails, never its rows; `and`
-and `or` guard left to right the same way. A block such as `exists { ... }`
+`if(...)`. The order decides only whether a read fails, never its rows, and
+a test that cannot fail plans the same wherever it is written; `and` and
+`or` guard left to right the same way. A block such as `exists { ... }`
 is a test like any other, and written first it guards the elements after it. Under
 a guard (the later operand of `and` or `or`, an `if` branch, a later
 `coalesce` argument), a block runs only on the rows that guard selects, its
