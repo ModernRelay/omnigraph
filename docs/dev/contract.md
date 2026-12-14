@@ -291,7 +291,12 @@ policy. An admitted identity can discover every registered graph's ID and
 display name. Its access report describes the actions its credential may
 perform on a ready graph, including an empty set. The engine checks every
 write against the installed policy before the first lasting effect, so a
-denied write changes nothing. A direct CLI write to a cluster graph uses
+denied write changes nothing. A rule for branch creation or merge can
+constrain both the source and destination. Both must match the same rule.
+A fork from a commit uses its authoring branch as the source. A load that
+would fork, including a check, needs the same creation grant as an explicit
+fork as well as permission to change the target.
+A direct CLI write to a cluster graph uses
 that cluster's policy. Reads through the engine or the
 direct CLI are not checked `D9`, and a direct or embedded caller states its
 own actor. A served graph with no policy denies authenticated graph data
@@ -299,7 +304,22 @@ operations, unless the operator lets static tokens read it. An operator can
 also start a server with no authentication. Both choices are logged at startup. A policy
 change binds the requests admitted after it; a request already admitted
 finishes under the policy it was admitted with. A write that selects with
-`match` needs permission to read as well as to change `G16`. The CLI,
+`match` needs permission to read as well as to change `G16`. A plan compares applied
+and proposed permissions using the branch names each operation requires.
+It reports live fork observations under current
+access and flags incomplete observations. A branch name alone cannot
+identify a fork across deletion and recreation. Delegated deployments
+require current authority for every effect. Only full cluster management
+can change the cluster policy. Graph permissions remain independent.
+An installation must satisfy the declared policy constraints of both
+revisions. The first installation establishes the permission baseline.
+An interrupted installation can finish its original graph grants only
+under current authority with the same captured input and a complete
+record of unsuccessful attempts from the empty base.
+Deployers can poll an exact ID before acceptance. Only a current cluster
+manager or the authenticated initiator may read a retained deployment
+receipt. Revocation preserves that initiator's access to the receipt alone.
+The CLI,
 HTTP and MCP share one list of operations, one set of error codes and one
 failure shape; the embedded engine returns its own error type.
 *Why:* agents of different authority share one graph.
@@ -418,16 +438,21 @@ the guide has the full rules and this page keeps the promise.
    so it compares across commits. A full-text search and a `bm25` score are
    answered whatever the index state: with no index or a partial one, an
    exact scan gives the rows and scores a complete index gives `G3` `G16`.
-5. `read:5` The change feed delivers a branch's own commits in order from a
-   cursor the caller holds and never skips one. A merge commit carries what
-   it merged, and the merged branch's own commits do not appear. A feed can
+5. `read:5` The change feed follows a branch's first-parent history in order
+   from a cursor the caller holds and never skips a commit. This includes
+   history inherited at a fork. A merge commit carries what it merged,
+   without replaying the merged branch's individual commits. A feed can
    start at any retained commit of that history. A consumer sees each commit
    at least once, and a commit delivered again is the same block with the
    same commit id, so a consumer that stores the commit id or the cursor
    with its effect applies each commit once. Two branches' feeds have no
    order between them. Reclaimed history, a schema change and a cursor from
-   an earlier branch of the same name are refusals, never silent gaps. A
-   change is the net change of its commit against its first parent: the
+   an earlier branch of the same name are refusals, never silent gaps.
+   The server requires `read` on the requested branch and checks `read` on
+   the branch that wrote each commit before deriving its changes. At a
+   denial it returns any completed blocks with a cursor just before the
+   denied commit. A poll that would start with that commit is refused.
+   A change is the net change of its commit against its first parent: the
    entity after an insert, before and after an update, before a delete.
 6. `read:6` Any two commits can be compared, except across a schema change
    over tables that hold rows, which is refused.

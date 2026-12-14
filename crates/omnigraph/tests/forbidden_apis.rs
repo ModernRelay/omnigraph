@@ -343,6 +343,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph.rs", "diff_page_readable_under"),
     ("db/omnigraph.rs", "commit_changes_page_under"),
     ("db/omnigraph.rs", "poll_change_feed_under"),
+    ("db/omnigraph.rs", "poll_change_feed_readable_under"),
     ("session.rs", "diff_page"),
     ("session.rs", "diff_page_readable"),
     ("session.rs", "commit_changes_page"),

@@ -4844,6 +4844,10 @@ fn carried_write_cost_rows(replay: &str) -> String {
 
 fn branch_write_cost_rows(replay: &str) -> String {
     struct BranchWriteCost;
+    const DETAILS: [(i64, &str); 2] = [
+        (3, "BranchListDetailedHistory3"),
+        (32, "BranchListDetailedHistory32"),
+    ];
 
     impl BranchWriteCost {
         async fn set_age(db: &Session, age: i64) {
@@ -4890,13 +4894,48 @@ fn branch_write_cost_rows(replay: &str) -> String {
                 .find(|(name, _, _)| name == "Alice")
                 .unwrap();
             assert_eq!(alice.1, 33);
+
+            // Policy planning observes an advanced fork and an unchanged
+            // child through the already open handle. Deepening the fork's
+            // history must leave the cost of reading their origins flat.
+            omnigraph_dst::cost::set_label("_branch_details_setup");
+            db.branch_create_from(omnigraph::db::ReadTarget::branch("feature"), "nested")
+                .await
+                .unwrap();
+            let mut written = 3;
+            for (depth, label) in DETAILS {
+                omnigraph_dst::cost::set_label("_branch_details_setup");
+                for revision in written..depth {
+                    Self::set_age(&db, 31 + revision).await;
+                }
+                written = depth;
+                let reader = Omnigraph::open_read_only_with_storage(
+                    &resources.root,
+                    resources.adapter.clone(),
+                )
+                .await
+                .unwrap();
+                omnigraph_dst::cost::set_label(label);
+                let listing = reader.branch_list_detailed(&mut |_| true).await.unwrap();
+                omnigraph_dst::cost::set_label("_branch_details_verify");
+                assert_eq!(listing.branches, ["main", "feature", "nested"]);
+                let [_, feature, nested] = listing.details.as_slice() else {
+                    panic!("expected details for every branch");
+                };
+                assert!(feature.lifetime_id.is_some());
+                assert_eq!(nested.from_lifetime_id, feature.lifetime_id);
+                assert_eq!(
+                    nested.from_commit_id.as_ref().unwrap(),
+                    &nested.head.as_ref().unwrap().graph_commit_id
+                );
+            }
         }
     }
 
-    labeled_cost_rows(
+    labeled_cost_rows_of(
         format!("shared-memory://dst-branch-write-cost-{replay}"),
         &BranchWriteCost,
-        "BranchWrite",
+        &["BranchWrite", DETAILS[0].1, DETAILS[1].1],
     )
 }
 

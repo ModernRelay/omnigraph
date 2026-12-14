@@ -59,19 +59,18 @@ letter (`worksAt` for `WorksAt`); lookup is otherwise case-insensitive.
 Property names starting with `_` are reserved for system columns and are
 rejected when a schema is admitted. The reserved namespace covers Lance's
 virtual system columns (`_rowid`, `_rowaddr`, `_rowoffset`,
-`_row_created_at_version`, `_row_last_updated_at_version`) and Omnigraph's
-own implicit stored columns, spelled `__id` on nodes and edges and
-`__src`/`__dst` on edges for newly created graphs.
-Supported existing graphs without the `system-columns` feature keep the earlier spellings `id`, `src`,
-and `dst` for their implicit columns. They reserve `id` on nodes and edges,
-and `src`/`dst` on edges. On current graphs all three names are ordinary
-property names. Query meta-fields use `@id`, `@src`, and `@dst`; projected
-node objects use `@id`, and JSONL exports use a top-level `id`. The schema
-endpoint (`GET /schema`) reports the physical spellings in `system_columns`.
-`_distance` and `_score` are also reserved for new declarations: a ranking's
-search output carries those columns. A graph whose schema already declared
-either name before this reservation keeps opening; only new schemas are
-refused.
+`_row_created_at_version`, `_row_last_updated_at_version`) and Omnigraph's own
+implicit stored columns, spelled `__id` on nodes and edges and `__src`/`__dst`
+on edges for newly created graphs. Supported existing graphs without the
+`system-columns` feature keep the earlier spellings `id`, `src`, and `dst` for
+their implicit columns. They reserve `id` on nodes and edges, and `src`/`dst` on
+edges. On current graphs all three names are ordinary property names. Query
+meta-fields use `@id`, `@src`, and `@dst`; projected node objects use `@id`, and
+JSONL exports use a top-level `id`. The schema endpoint (`GET /schema`) reports
+the physical spellings in `system_columns`. `_distance` and `_score` are also
+reserved for new declarations: a ranking's search output carries those columns.
+A graph whose schema already declared either name before this reservation keeps
+opening; only new schemas are refused.
 
 On edge types the names `from` and `to` are also reserved, since queries
 before Omnigraph 0.19.0 assigned endpoints with them; a write assigns them as `@src` and `@dst`. A node type and an edge type may share a name; a write's `@src`/`@dst` assignments then select the edge type ([mutations](../mutations/index.md)).
@@ -188,9 +187,8 @@ edges. Declare such an edge with its source type, or without a minimum.
 Schema apply widens an existing edge type's range in place: lowering `min`, or
 raising or removing `max`, as in `@card(1..1)` to `@card(0..1)`, rewrites no
 data, because every stored count inside the old range is also inside the new
-one. The new range holds from the next write. Raising `min` or lowering `max`
-is refused, because the stored counts would need a check that apply does not
-make.
+one. The new range holds from the next write. Raising `min` or lowering `max` is
+refused, because the stored counts would need a check that apply does not make.
 
 Earlier Omnigraph versions did not count inserted source nodes, so a graph they
 wrote can hold nodes below the minimum. Each is counted the next time a write
@@ -258,14 +256,19 @@ omnigraph schema plan --schema next.pg --target ./graph.omni
 omnigraph schema apply --schema next.pg --target ./graph.omni
 ```
 
+Apply needs `main` to be the graph's only branch, and refuses while any other
+branch exists. A merge keeps its source branch, so merge with
+`omnigraph branch merge <name> --into main --delete-branch --target ./graph.omni`,
+or delete a merged branch with
+`omnigraph branch delete <name> --target ./graph.omni`, before applying.
+
 Supported changes include adding types, adding nullable properties, renaming
 nodes, edges, or properties with `@rename_from`, adding index declarations,
 widening an enum with new values, making a nullable property required, adding
-`@unique` to a node type, declaring, changing or removing a full-text
-analyzer or scorer, changing a vector's distance, updating descriptions or
-instructions, and
-dropping node, edge, or property declarations. Dropping a property also drops
-every constraint that names only dropped properties: its own `@index`,
+`@unique` to a node type, declaring, changing or removing a full-text analyzer
+or scorer, changing a vector's distance, updating descriptions or instructions,
+and dropping node, edge, or property declarations. Dropping a property also
+drops every constraint that names only dropped properties: its own `@index`,
 `@unique`, `@range` or `@check`, and a composite constraint whose members are
 all dropped.
 
@@ -309,7 +312,7 @@ Applying changed schema text, including comments or formatting, records the new
 source in one graph commit even when no table changes are needed. Applying the
 same accepted source again leaves the graph unchanged.
 
-Changes such as adding a required property to existing entities (add it nullable,
+Changes such as adding a required property to an existing type (add it nullable,
 then promote it), changing a property
 type (except enum widening and making a property required), changing edge endpoints, raising an edge's `@card` minimum or lowering its maximum, adding an
 edge type with a non-zero `@card` minimum from an existing node type, changing a
@@ -342,9 +345,5 @@ cannot be undone. See [optimize](../operations/maintenance.md#optimize) and
 [cleanup](../operations/maintenance.md#cleanup).
 
 Cluster-managed graphs change schema through `omnigraph cluster apply`. Direct
-`omnigraph schema apply` refuses them.
-
-## Diagnostic codes
-
-Migration rejections may include a stable `OG-...` code, listed in
-[Schema migration codes](migration-codes.md).
+`omnigraph schema apply` refuses them. Migration rejections may include a stable
+`OG-...` code, listed in [Schema migration codes](migration-codes.md).

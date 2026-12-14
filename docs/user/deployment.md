@@ -197,7 +197,7 @@ docker run --rm -p 8080:8080 \
   -e AWS_ACCESS_KEY_ID \
   -e AWS_SECRET_ACCESS_KEY \
   -e OMNIGRAPH_SERVER_BEARER_TOKENS_JSON \
-  ghcr.io/modernrelay/omnigraph-server:<tag>
+  docker.io/modernrelay/omnigraph-server:<tag>
 ```
 
 Mount the whole cluster at its original absolute path inside the container.
@@ -208,7 +208,7 @@ docker run --rm -p 8080:8080 \
   -v /srv/company-brain:/srv/company-brain \
   -e OMNIGRAPH_CLUSTER=/srv/company-brain \
   -e OMNIGRAPH_SERVER_BEARER_TOKEN \
-  ghcr.io/modernrelay/omnigraph-server:<tag>
+  docker.io/modernrelay/omnigraph-server:<tag>
 ```
 
 Terminate TLS at a load balancer or trusted reverse proxy. Keep bearer tokens

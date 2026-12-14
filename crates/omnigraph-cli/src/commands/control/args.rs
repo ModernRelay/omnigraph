@@ -29,7 +29,9 @@ pub(crate) enum PolicyCommand {
     ///
     /// Sources the bundle(s) from the cluster's applied policies
     /// (`--target <root>`); pass the global `--graph <id>` to pick one
-    /// graph's bundle when several apply.
+    /// graph's bundle when several apply. Warns on stderr about a possible
+    /// indirect read through branch creation or merge. The warning does
+    /// not affect validation success.
     Validate {},
     /// Run declarative policy tests against a cluster's applied bundle.
     ///

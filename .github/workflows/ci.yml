@@ -798,6 +798,25 @@ jobs:
             --output-has "crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v09_graph_end_to_end=v0.9 refusal and export/import rebuild completed" \
             --output-lacks "crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v6_and_v6_refuses_v10=skipping: predecessor"
 
+      # Reuse the workspace test binaries for the HTTP comparison. The Lean
+      # toolchain stays out of Cargo builds and the Rust cache.
+      - name: Verify policy proofs and compare Rust and HTTP decisions
+        env:
+          LEAN_LINUX_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+        run: |
+          set -euo pipefail
+          pin=$(cat verification/lean/lean-toolchain)
+          version=${pin##*:v}
+          tools=$(mktemp -d "$RUNNER_TEMP/lean.XXXXXXXX")
+          trap 'rm -rf "$tools"' EXIT
+          curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+            --output "$tools/lean.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst"
+          echo "$LEAN_LINUX_SHA256  $tools/lean.tar.zst" | sha256sum --check
+          tar --zstd -xf "$tools/lean.tar.zst" --strip-components=1 -C "$tools"
+          rm "$tools/lean.tar.zst"
+          PATH="$tools/bin:$PATH" verification/lean/check.sh
+
       # Kept on every run, red or green: per-test durations and the compile's
       # unit timings are what a change to this job's scheduling is sized from.
       - name: Retain the nextest JUnit report
@@ -1087,7 +1106,7 @@ jobs:
       # comparison).
       - name: Build the GQ 2 GQT runner and CLI
         env:
-          GQ_2_SOURCE_COMMIT: 1bf364f7d57d0f2c9c263476904947a144e8151c
+          GQ_2_SOURCE_COMMIT: e94ac5fc96076709f66de190e34514f6015c098e
         run: |
           set -euo pipefail
           gq2_source="$RUNNER_TEMP/omnigraph-gq-2"

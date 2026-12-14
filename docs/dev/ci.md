@@ -486,6 +486,14 @@ summary line, so a log of the workspace's tests opens in GitHub's viewer and
 reads as its failures. The local command in
 [test ownership](test-ownership.md#commands) stays `cargo test`; the two run the same binaries.
 
+The workspace job also runs the [Lean policy audit](lean/README.md) on
+every full CI run. It checks the proofs, compares the policy engine and
+in-process HTTP server with the model, and tests the comparison against
+single changes to the model. The step verifies the Linux archive against
+the SHA-256 published for the [pinned toolchain](../../verification/lean/lean-toolchain).
+Update the checksum in the workflow when changing that pin. Ordinary Cargo
+builds and tests run without Lean.
+
 Every run, red or green, uploads that report as `test-workspace-junit` and
 the compile step's `--timings` page as `test-workspace-build-timings`, both
 kept 14 days: per-test durations and per-crate compile and link times on the

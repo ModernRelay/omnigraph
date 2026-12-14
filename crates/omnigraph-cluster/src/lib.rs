@@ -34,6 +34,7 @@ mod graph_id;
 mod graph_read;
 mod lease;
 mod operations;
+mod policy_analysis;
 mod policy_binding;
 mod serve;
 mod state_lock;
@@ -153,7 +154,38 @@ fn store_for_parsed_config(
 }
 
 pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
-    let mut outcome = config::capture_desired_source(config_dir.as_ref()).outcome;
+    let config::CapturedDesired {
+        mut outcome,
+        sources,
+    } = config::capture_desired_source(config_dir.as_ref());
+    if !has_errors(&outcome.diagnostics)
+        && let Some(desired) = &outcome.desired
+    {
+        let mut remaining = deployment::MAX_BUNDLE_BYTES;
+        let inputs = desired.policy_bindings.iter().map(|(address, bindings)| {
+            let source = desired
+                .resource_digests
+                .get(address)
+                .and_then(|digest| sources.get(digest));
+            (address, bindings.as_slice(), source.map(AsRef::as_ref))
+        });
+        for (address, bindings, source) in inputs.clone() {
+            policy_analysis::analyze(
+                address,
+                bindings,
+                source,
+                &mut remaining,
+                &mut outcome.diagnostics,
+            );
+        }
+        if let Err(diagnostic) = policy_analysis::enforce(
+            inputs.map(|(_, bindings, source)| (bindings, source)),
+            None,
+            &BTreeSet::new(),
+        ) {
+            outcome.diagnostics.push(diagnostic);
+        }
+    }
     // This release intentionally tightens the historical permissive URI
     // behavior. Keep the notice on the validate surface (rather than every
     // plan/apply invocation): a valid graph with no bases must make its
@@ -423,7 +455,7 @@ async fn plan_config_dir_impl(
     if !has_errors(&diagnostics) {
         if let (Some(identity), Ok(captured)) = (identity, &bundle) {
             match authorization::authorize_candidate(
-                &backend, &desired, captured, &snapshot, &changes, identity, false,
+                &backend, &desired, captured, &snapshot, &changes, identity,
             )
             .await
             {
@@ -442,7 +474,15 @@ async fn plan_config_dir_impl(
             None => DeploymentCaller::storage_owner(actor),
         };
         let preflight = match bundle {
-            Ok(bundle) => preflight_deployment_at(&bundle, &caller, snapshot, &backend).await,
+            Ok(bundle) => preflight_deployment_at(
+                &bundle,
+                &caller,
+                snapshot,
+                &backend,
+                Some(&mut diagnostics),
+            )
+            .await
+            .inspect(|_| policy_analysis::captured(&bundle, &mut diagnostics)),
             Err(error) => Err(error),
         };
         match preflight {

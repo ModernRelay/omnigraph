@@ -1,0 +1,8 @@
+version: 1
+groups: {creators: [member], readers: [member, other]}
+protected_branches: [main]
+rules:
+  - id: create
+    allow: {actors: {group: creators}, actions: [branch_create], target_branch_scope: unprotected}
+  - id: read
+    allow: {actors: {group: readers}, actions: [read], branch_scope: unprotected}

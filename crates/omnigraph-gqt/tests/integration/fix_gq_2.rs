@@ -21,7 +21,9 @@
 //! occurrence, counting the steps each side ran. Their typed IR, each
 //! compiled against its own case's schema, must be equal, or the difference
 //! must be a row of `lint-fix-gq-2.tsv` naming one of [`REASONS`]; a
-//! row that matches no difference fails too.
+//! row that matches no difference fails too. A row naming [`PLAN_EQUAL`]
+//! is held to its claim: both texts are explained on an empty graph of the
+//! case's schema, and their plans must be equal.
 //!
 //! GQ 2 text written after the pinned commit lives in this tree under
 //! [`GQ_2_DIR`] (a repro of a respelling defect), each case paired with
@@ -67,9 +69,17 @@ const REASONS: &[(&str, &str)] = &[
     ),
     (
         "open:fix-conjunct-order",
-        "Applied pass by pass, the printed fixes of a property brace and of filters among nested blocks write the `where` conjuncts in another order than section 6's map (the brace's conjuncts leading, the rest in written order); the hand rewrite follows the map.",
+        "The fix keeps each test where GQ 2 wrote it, a brace's tests right after its binding, as section 6's map says; where that binding is inside a negated block, the planner plans the anti join `correlated` for the fix's text and `key_set` for the hand rewrite's, which writes the test last. The rows are equal and the plans are not, so section 6's claim that a test is placed wherever it is written does not hold there yet; the hand rewrite keeps the case's plan claim until the planner places the test alike.",
+    ),
+    (
+        PLAN_EQUAL,
+        "Section 6's respelling rows keep each filter where GQ 2 wrote it, a brace's tests right after its binding, where the hand rewrite wrote the test later in the list. No GQ 2 filter can fail, and a test that cannot fail is placed by the planner wherever it is written, so the two reads plan alike: the test checks that both texts have the same logical and physical plans on an empty graph of the case's schema.",
     ),
 ];
+
+/// The reason whose rows the test holds to plan equality as well
+/// ([`plans_agree`]).
+const PLAN_EQUAL: &str = "map.test-kept-where-written";
 
 const TABLE: &str = "lint-fix-gq-2.tsv";
 
@@ -554,6 +564,7 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
     let mut counts = Counts::default();
     let mut paired_in_tree = 0;
     let mut comment_violations: Vec<String> = Vec::new();
+    let mut plan_checks: Vec<PlanCheck> = Vec::new();
     for unit in gq_2 {
         let catalog = unit.schema.as_deref().and_then(catalog_of);
         let Some(catalog) = catalog else {
@@ -679,6 +690,15 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
             };
             if let Some(reason) = rows.get(&key) {
                 counts.listed += 1;
+                if reason == PLAN_EQUAL {
+                    plan_checks.push(PlanCheck {
+                        case: unit.path.clone(),
+                        declaration: name.clone(),
+                        schema: other.schema.clone().unwrap_or_default(),
+                        respelled: text.clone(),
+                        hand: hand_text.clone(),
+                    });
+                }
                 if reason.starts_with("open:") {
                     warnings.push(format!(
                         "{}\t{name}\t{occurrence}\t{aspect}\t{reason}",
@@ -753,4 +773,134 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
         stale.is_empty(),
         "{TABLE} rows that match no difference: {stale:?}"
     );
+    let disagreeing = plans_agree(&plan_checks);
+    println!(
+        "rows held to plan equality ({PLAN_EQUAL}): {}",
+        plan_checks.len()
+    );
+    assert!(
+        disagreeing.is_empty(),
+        "{TABLE} rows listed as `{PLAN_EQUAL}` whose two texts plan differently:\n{}",
+        disagreeing.join("\n")
+    );
+}
+
+/// A respelled declaration and its hand rewrite listed as
+/// [`PLAN_EQUAL`], with the hand rewrite's schema.
+struct PlanCheck {
+    case: String,
+    declaration: String,
+    schema: String,
+    respelled: String,
+    hand: String,
+}
+
+/// The rows of `checks` whose two texts do not plan alike: each pair is
+/// explained on an empty graph of its schema, one graph per schema, with
+/// the same value for each declared parameter, and the logical plan, the
+/// physical plan and the logical hash compared.
+fn plans_agree(checks: &[PlanCheck]) -> Vec<String> {
+    use omnigraph::Session;
+    use omnigraph::db::{Omnigraph, ReadTarget};
+    use omnigraph::settings::SessionSettings;
+    use omnigraph_compiler::query_input::{
+        JsonParamMode, find_named_query, json_params_to_param_map,
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    // One value of each declared type, the same for both texts.
+    fn value_of(type_name: &str) -> Value {
+        let t = type_name.trim();
+        if t.starts_with('[') {
+            return json!([]);
+        }
+        if let Some(rest) = t.strip_prefix("Vector(") {
+            let n = rest
+                .split([',', ')'])
+                .next()
+                .and_then(|n| n.trim().parse::<usize>().ok())
+                .unwrap_or(1);
+            return json!(vec![0.5; n]);
+        }
+        match t {
+            "String" => json!("x"),
+            "Bool" => json!(true),
+            "F32" | "F64" => json!(0.5),
+            "Date" => json!("2024-01-01"),
+            "DateTime" => json!("2024-01-01T00:00:00Z"),
+            _ => json!(1),
+        }
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let mut by_schema: BTreeMap<&str, Vec<&PlanCheck>> = BTreeMap::new();
+    for check in checks {
+        by_schema
+            .entry(check.schema.as_str())
+            .or_default()
+            .push(check);
+    }
+    let mut disagreeing = Vec::new();
+    for (schema, checks) in by_schema {
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("a directory");
+            let db = match Omnigraph::init(dir.path().to_str().unwrap(), schema).await {
+                Ok(db) => db,
+                Err(e) => {
+                    for c in &checks {
+                        disagreeing.push(format!("{}\t{}: init: {e}", c.case, c.declaration));
+                    }
+                    return;
+                }
+            };
+            let session = Session::from_defaults(Arc::new(db), SessionSettings::default());
+            for c in checks {
+                let mut plans = Vec::new();
+                for text in [&c.respelled, &c.hand] {
+                    let params = find_named_query(text, &c.declaration)
+                        .ok()
+                        .and_then(|decl| {
+                            let values: serde_json::Map<String, Value> = decl
+                                .params
+                                .iter()
+                                .map(|p| (p.name.clone(), value_of(&p.type_name)))
+                                .collect();
+                            json_params_to_param_map(
+                                Some(&Value::Object(values)),
+                                &decl.params,
+                                JsonParamMode::Standard,
+                            )
+                            .ok()
+                        });
+                    let explained = session
+                        .explain_query(
+                            ReadTarget::branch("main"),
+                            text,
+                            &c.declaration,
+                            &params.unwrap_or_default(),
+                        )
+                        .await
+                        .map(|e| {
+                            (
+                                e["logical_plan"].clone(),
+                                e["physical_plan"].clone(),
+                                e["logical_hash"].clone(),
+                            )
+                        })
+                        .map_err(|e| e.to_string());
+                    plans.push(explained);
+                }
+                match (&plans[0], &plans[1]) {
+                    (Ok(a), Ok(b)) if a == b => {}
+                    (Ok(_), Ok(_)) => {
+                        disagreeing.push(format!("{}\t{}: the plans differ", c.case, c.declaration))
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        disagreeing.push(format!("{}\t{}: explain: {e}", c.case, c.declaration))
+                    }
+                }
+            }
+        });
+    }
+    disagreeing
 }

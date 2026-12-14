@@ -354,7 +354,7 @@ pub(crate) fn refusal(code: &str, message: impl Into<String>) -> Diagnostic {
     Diagnostic::error(code, CLUSTER_STATE_FILE, bounded_message(message.into()))
 }
 
-fn bounded_message(mut message: String) -> String {
+pub(crate) fn bounded_message(mut message: String) -> String {
     const SUFFIX: &str = " [truncated]";
     if message.len() > MAX_DIAGNOSTIC_BYTES {
         let mut end = MAX_DIAGNOSTIC_BYTES - SUFFIX.len();

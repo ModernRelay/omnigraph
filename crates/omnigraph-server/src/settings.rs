@@ -1295,6 +1295,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admitted_startup_accepts_applied_invariants() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("cluster.yaml"),
+            "version: 1\npolicies:\n  management:\n    file: policy.yaml\n    applies_to: [cluster]\n").unwrap();
+        fs::write(
+            dir.path().join("policy.yaml"),
+            "version: 1\ninvariants: [no_indirect_reads]\nrules: []\n",
+        )
+        .unwrap();
+        let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);
+        omnigraph_cluster::apply_deployment(dir.path(), None, &caller, |_, _, _| {})
+            .await
+            .unwrap();
+        let settings =
+            super::load_server_settings(Some(&dir.path().to_owned()), None, false, false)
+                .await
+                .unwrap();
+        let ServerConfigMode::Multi {
+            graphs,
+            config_path,
+            server_policy,
+            ..
+        } = settings.mode;
+        let state = super::open_multi_graph_state_admitted(
+            graphs,
+            Vec::new(),
+            server_policy.as_ref(),
+            config_path,
+            false,
+            settings.cluster_admission,
+        )
+        .await
+        .unwrap();
+        let snapshot = state.routing.registry.snapshot_ref();
+        assert!(
+            snapshot
+                .server_policy
+                .as_ref()
+                .unwrap()
+                .invariants()
+                .contains(&omnigraph_policy::PolicyInvariant::NoIndirectReads)
+        );
+    }
+
+    #[tokio::test]
     async fn server_settings_require_cluster_boot_source() {
         // RFC-011 cluster-only: with no --cluster the server refuses to
         // start and names the cluster-required remedy.

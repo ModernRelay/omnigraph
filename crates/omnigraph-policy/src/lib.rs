@@ -13,6 +13,17 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+mod analysis;
+pub use analysis::{
+    EscalationFinding, EscalationScope, IndirectReadFinding, InfrastructureTrustFinding,
+    PolicyGrant,
+};
+mod comparison;
+pub use comparison::PolicyInvariant;
+pub use comparison::{
+    ForkChange, ForkDelta, PermissionChange, PermissionDelta, PolicyComparison, ProtectionChange,
+};
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyAction {
@@ -28,7 +39,7 @@ pub enum PolicyAction {
     /// Target-branch scoped: the scope is the branch claimed.
     BranchClaim,
     /// Publish an unpublished graph commit onto its recorded target branch
-    /// (`commit publish "<id>"`). Target-branch scoped like `branch_merge`:
+    /// (`commit publish "<id>"`). Target-branch scoped:
     /// the scope is the branch the commit lands on.
     CommitPublish,
     /// Drop an unpublished graph commit (`commit drop "<id>"`). Target-branch
@@ -46,7 +57,8 @@ pub enum PolicyAction {
     /// Reserved action; no current engine or HTTP operation uses this grant.
     Admin,
     /// List the server's graph registry. This is server-scoped, with no branch
-    /// scope. Add or remove graphs through `cluster apply` using `config_manage`.
+    /// scope. Graph creation and deletion need `config_manage` or both
+    /// `deploy` and `infrastructure_manage`.
     GraphList,
     /// Invoke a stored query by name. This graph-scoped grant covers every
     /// stored query on that graph; the query's own read or change permission
@@ -56,6 +68,12 @@ pub enum PolicyAction {
     /// graph creation, and the initial schema of a newly created graph.
     /// Existing graph schema changes additionally require `read` and `schema_apply`.
     ConfigManage,
+    /// Submit an ordinary deployment or plan and inspect deployment status.
+    Deploy,
+    /// Edit a graph or catalogue policy in a deployment.
+    PolicyManage,
+    /// Manage graph lifecycles, provider settings and external Blob controls.
+    InfrastructureManage,
 }
 
 impl PolicyAction {
@@ -77,13 +95,21 @@ impl PolicyAction {
             Self::GraphList => "graph_list",
             Self::InvokeQuery => "invoke_query",
             Self::ConfigManage => "config_manage",
+            Self::Deploy => "deploy",
+            Self::PolicyManage => "policy_manage",
+            Self::InfrastructureManage => "infrastructure_manage",
         }
     }
 
     fn uses_branch_scope(self) -> bool {
         matches!(
             self,
-            Self::Read | Self::Export | Self::Change | Self::Maintain
+            Self::Read
+                | Self::Export
+                | Self::Change
+                | Self::Maintain
+                | Self::BranchCreate
+                | Self::BranchMerge
         )
     }
 
@@ -108,7 +134,9 @@ impl PolicyAction {
     pub fn resource_kind(self) -> PolicyResourceKind {
         match self {
             Self::GraphList => PolicyResourceKind::Server,
-            Self::ConfigManage => PolicyResourceKind::Cluster,
+            Self::ConfigManage | Self::Deploy | Self::PolicyManage | Self::InfrastructureManage => {
+                PolicyResourceKind::Cluster
+            }
             Self::Read
             | Self::Export
             | Self::Change
@@ -190,6 +218,9 @@ impl FromStr for PolicyAction {
             "graph_list" => Ok(Self::GraphList),
             "invoke_query" => Ok(Self::InvokeQuery),
             "config_manage" => Ok(Self::ConfigManage),
+            "deploy" => Ok(Self::Deploy),
+            "policy_manage" => Ok(Self::PolicyManage),
+            "infrastructure_manage" => Ok(Self::InfrastructureManage),
             other => bail!("unknown policy action '{other}'"),
         }
     }
@@ -229,6 +260,9 @@ pub struct PolicyRule {
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
     pub version: u32,
+    /// Deployment constraints belong to the cluster bundle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<PolicyInvariant>,
     #[serde(default)]
     pub groups: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -334,6 +368,22 @@ pub struct PolicyDecision {
     pub message: String,
 }
 
+/// An actor can transfer data between branch classes and query or export
+/// the destination, while neither operation is allowed on the source.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct IndirectRead<'a> {
+    pub actor: &'a str,
+    pub action: PolicyAction,
+    pub source_protected: bool,
+}
+
+impl IndirectRead<'_> {
+    /// Within one class the source and destination have identical visibility.
+    pub fn target_protected(&self) -> bool {
+        !self.source_protected
+    }
+}
+
 pub struct PolicyCompiler;
 
 /// One policy evaluation: an actor the policy does not know, or the allow or
@@ -346,13 +396,16 @@ enum Evaluation {
 
 #[derive(Clone)]
 pub struct PolicyEngine {
+    invariants: BTreeSet<PolicyInvariant>,
     graph_id: String,
     protected_branches: BTreeSet<String>,
-    known_actors: BTreeSet<String>,
+    actor_groups: ActorGroups,
+    audit: analysis::Audit,
     schema: Schema,
     entities: Entities,
     policies: PolicySet,
-    policy_to_rule: HashMap<String, String>,
+    policy_to_rule: HashMap<PolicyId, PolicyGrant>,
+    implicit_transfer_scopes: Vec<String>,
 }
 
 impl PolicyConfig {
@@ -372,6 +425,13 @@ impl PolicyConfig {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
             bail!("policy version must be 1");
+        }
+
+        let mut seen = BTreeSet::new();
+        for invariant in &self.invariants {
+            if !seen.insert(invariant) {
+                bail!("duplicate policy invariant '{}'", invariant.as_str());
+            }
         }
 
         for (group, members) in &self.groups {
@@ -416,12 +476,8 @@ impl PolicyConfig {
             if rule.allow.actions.is_empty() {
                 bail!("policy rule '{}' must include at least one action", rule.id);
             }
-            if rule.allow.branch_scope.is_some() && rule.allow.target_branch_scope.is_some() {
-                bail!(
-                    "policy rule '{}' may specify branch_scope or target_branch_scope, not both",
-                    rule.id
-                );
-            }
+            // A transfer can constrain both ends in one permit. Every
+            // action must supply every slot the rule constrains.
             if rule.allow.branch_scope.is_some() {
                 for action in &rule.allow.actions {
                     if !action.uses_branch_scope() {
@@ -518,8 +574,9 @@ impl PolicyCompiler {
         if !schema_warnings.is_empty() {
             bail!("policy schema warnings:\n{}", schema_warnings.join("\n"));
         }
-        let entities = compile_entities(config, graph_id, &schema)?;
-        let (policies, policy_to_rule) = compile_policies(config, graph_id)?;
+        let (entities, actor_groups) = compile_entities(config, graph_id, &schema)?;
+        let mut audit = analysis::Audit::default();
+        let (policies, policy_to_rule) = compile_policies(config, graph_id, &mut audit)?;
         let validator = Validator::new(schema.clone());
         let validation = validator.validate(&policies, ValidationMode::Strict);
         let errors = validation
@@ -530,24 +587,53 @@ impl PolicyCompiler {
             bail!("policy validation failed:\n{}", errors.join("\n"));
         }
 
-        let known_actors = config
-            .groups
-            .values()
-            .flat_map(|members| members.iter().cloned())
-            .collect();
         Ok(PolicyEngine {
+            invariants: config.invariants.iter().copied().collect(),
             graph_id: graph_id.to_string(),
             protected_branches: config.protected_branches.iter().cloned().collect(),
-            known_actors,
+            actor_groups,
+            audit,
             schema,
             entities,
             policies,
             policy_to_rule,
+            implicit_transfer_scopes: implicit_transfer_scopes(config),
         })
     }
 }
 
+fn implicit_transfer_scopes(config: &PolicyConfig) -> Vec<String> {
+    use PolicyBranchScope::{Protected, Unprotected};
+    let mut warnings = Vec::new();
+    for rule in &config.rules {
+        let allow = &rule.allow;
+        let (side, field) = match (allow.branch_scope, allow.target_branch_scope) {
+            (Some(Protected | Unprotected), None) => ("destination", "target_branch_scope"),
+            (None, Some(Protected | Unprotected)) => ("source", "branch_scope"),
+            _ => continue,
+        };
+        for action in &allow.actions {
+            if action.uses_branch_scope() && action.uses_target_branch_scope() {
+                warnings.push(format!(
+                    "Rule {:?} grants {} to group {:?} with any {side}. Set {field} explicitly, using any if intended.",
+                    rule.id, action.as_str(), allow.actors.group
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 impl PolicyEngine {
+    pub fn invariants(&self) -> &BTreeSet<PolicyInvariant> {
+        &self.invariants
+    }
+
+    /// Transfers with one restricted end and an implicitly unrestricted other end.
+    pub fn implicit_transfer_scopes(&self) -> &[String] {
+        &self.implicit_transfer_scopes
+    }
+
     /// Load a per-graph policy file. Rejects rules whose actions are
     /// server-scoped (e.g. `graph_list`) — those belong in a server
     /// policy file, not a per-graph one.
@@ -663,11 +749,9 @@ impl PolicyEngine {
     }
 
     /// Whether `actor_id` holds any graph-scoped action on this graph, for
-    /// some branch. A rule's scope is the one its action uses (validation
-    /// refuses any other), and the request context a decision tests holds
-    /// only whether a branch is named and whether it is protected, never its
-    /// name. So each action is decided exactly by one protected and one
-    /// unprotected branch in its scope, or by no branch when it has none.
+    /// some choice of branches. The decision depends only on presence and
+    /// protection in each slot. Enumerate the two classes independently so
+    /// a transfer allowed only between different classes is counted too.
     pub fn may_act_on_graph(&self, actor_id: &str) -> Result<bool> {
         let classes = |scoped: bool| -> Vec<Option<bool>> {
             match (scoped, self.protected_branches.is_empty()) {
@@ -703,10 +787,32 @@ impl PolicyEngine {
         branch_protected: Option<bool>,
         target_branch_protected: Option<bool>,
     ) -> Result<Evaluation> {
-        if !self.known_actors.contains(actor_id) {
+        if !self.actor_groups.contains_key(actor_id) {
             return Ok(Evaluation::UnknownActor);
         }
+        let decision = self.evaluate_permits(
+            &self.policies,
+            actor_id,
+            action,
+            branch_protected,
+            target_branch_protected,
+        )?;
+        let rule = decision.grants.first().map(|g| g.rule.clone());
+        Ok(if decision.allowed {
+            Evaluation::Allow(rule)
+        } else {
+            Evaluation::Deny(rule)
+        })
+    }
 
+    fn evaluate_permits(
+        &self,
+        permits: &PolicySet,
+        actor_id: &str,
+        action: PolicyAction,
+        branch_protected: Option<bool>,
+        target_branch_protected: Option<bool>,
+    ) -> Result<analysis::AuditDecision<'_>> {
         let principal = entity_uid("Actor", actor_id)?;
         let action_uid = entity_uid("Action", action.as_str())?;
         // Pick the resource entity based on the action's `resource_kind`.
@@ -727,8 +833,7 @@ impl PolicyEngine {
         let context = Context::from_json_value(context_value, Some((&self.schema, &action_uid)))?;
         let cedar_request =
             Request::new(principal, action_uid, resource, context, Some(&self.schema))?;
-        let response =
-            Authorizer::new().is_authorized(&cedar_request, &self.policies, &self.entities);
+        let response = Authorizer::new().is_authorized(&cedar_request, permits, &self.entities);
         let errors = response
             .diagnostics()
             .errors()
@@ -738,18 +843,20 @@ impl PolicyEngine {
             bail!("policy evaluation failed:\n{}", errors.join("\n"));
         }
 
-        let matched_rule_id = response
-            .diagnostics()
-            .reason()
-            .filter_map(|policy_id| {
-                let key: &str = policy_id.as_ref();
-                self.policy_to_rule.get(key).cloned()
-            })
-            .min();
-        Ok(match response.decision() {
-            Decision::Allow => Evaluation::Allow(matched_rule_id),
-            Decision::Deny => Evaluation::Deny(matched_rule_id),
-        })
+        let allowed = response.decision() == Decision::Allow;
+        let mut grants = Vec::new();
+        for id in response.diagnostics().reason() {
+            let grant = self
+                .policy_to_rule
+                .get(id)
+                .ok_or_else(|| eyre!("unmapped Cedar policy ID {id:?}"))?;
+            grants.push(grant);
+        }
+        if allowed == grants.is_empty() {
+            bail!("Cedar decision disagrees with determining permits");
+        }
+        grants.sort_unstable_by_key(|g| &g.rule);
+        Ok(analysis::AuditDecision { allowed, grants })
     }
 
     pub fn run_tests(&self, tests: &PolicyTestConfig) -> Result<()> {
@@ -784,7 +891,7 @@ impl PolicyEngine {
     }
 
     pub fn known_actor_count(&self) -> usize {
-        self.known_actors.len()
+        self.actor_groups.len()
     }
 
     fn deny(&self, matched_rule_id: Option<String>, message: String) -> PolicyDecision {
@@ -802,6 +909,9 @@ impl PolicyEngine {
 /// a server file fails at load time instead of compiling cleanly
 /// and never matching a request.
 fn validate_kind_alignment(config: &PolicyConfig, kind: PolicyEngineKind) -> Result<()> {
+    if kind != PolicyEngineKind::Cluster && !config.invariants.is_empty() {
+        bail!("policy invariants require a cluster policy");
+    }
     for rule in &config.rules {
         for action in &rule.allow.actions {
             let allowed = match kind {
@@ -833,7 +943,13 @@ fn validate_kind_alignment(config: &PolicyConfig, kind: PolicyEngineKind) -> Res
     Ok(())
 }
 
-fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> Result<Entities> {
+type ActorGroups = BTreeMap<String, BTreeSet<String>>;
+
+fn compile_entities(
+    config: &PolicyConfig,
+    graph_id: &str,
+    schema: &Schema,
+) -> Result<(Entities, ActorGroups)> {
     let mut group_entities = Vec::new();
     for group in config.groups.keys() {
         group_entities.push(Entity::new(
@@ -843,7 +959,7 @@ fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> R
         )?);
     }
 
-    let mut actor_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut actor_groups = ActorGroups::new();
     for (group, members) in &config.groups {
         for actor in members {
             actor_groups
@@ -854,13 +970,13 @@ fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> R
     }
 
     let mut actor_entities = Vec::new();
-    for (actor, groups) in actor_groups {
+    for (actor, groups) in &actor_groups {
         let parents = groups
             .iter()
             .map(|group| entity_uid("Group", group))
             .collect::<Result<HashSet<_>>>()?;
         actor_entities.push(Entity::new(
-            entity_uid("Actor", &actor)?,
+            entity_uid("Actor", actor)?,
             HashMap::new(),
             parents,
         )?);
@@ -895,11 +1011,12 @@ fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> R
             HashSet::<EntityUid>::new(),
         )?);
     }
-    if config
-        .rules
-        .iter()
-        .any(|rule| rule.allow.actions.contains(&PolicyAction::ConfigManage))
-    {
+    if config.rules.iter().any(|rule| {
+        rule.allow
+            .actions
+            .iter()
+            .any(|action| action.resource_kind() == PolicyResourceKind::Cluster)
+    }) {
         entities.push(Entity::new(
             entity_uid("Cluster", CLUSTER_RESOURCE_ID)?,
             HashMap::new(),
@@ -907,13 +1024,17 @@ fn compile_entities(config: &PolicyConfig, graph_id: &str, schema: &Schema) -> R
         )?);
     }
 
-    Ok(Entities::from_entities(entities, Some(schema))?)
+    Ok((
+        Entities::from_entities(entities, Some(schema))?,
+        actor_groups,
+    ))
 }
 
 fn compile_policies(
     config: &PolicyConfig,
     graph_id: &str,
-) -> Result<(PolicySet, HashMap<String, String>)> {
+    audit: &mut analysis::Audit,
+) -> Result<(PolicySet, HashMap<PolicyId, PolicyGrant>)> {
     let mut policies = Vec::new();
     let mut policy_to_rule = HashMap::new();
 
@@ -922,7 +1043,15 @@ fn compile_policies(
             let policy_id = PolicyId::new(format!("{}:{}", rule.id, action.as_str()));
             let source = compile_policy_source(rule, action, graph_id);
             let policy = Policy::parse(Some(policy_id.clone()), source.as_str())?;
-            policy_to_rule.insert(policy_id.to_string(), rule.id.clone());
+            audit.add(&rule.allow.actors.group, *action, policy.clone())?;
+            policy_to_rule.insert(
+                policy_id,
+                PolicyGrant {
+                    rule: rule.id.clone(),
+                    group: rule.allow.actors.group.clone(),
+                    action: *action,
+                },
+            );
             policies.push(policy);
         }
     }
@@ -1039,6 +1168,9 @@ namespace Omnigraph {
 
     action "graph_list" appliesTo { principal: Actor, resource: Server, context: RequestContext };
     action "config_manage" appliesTo { principal: Actor, resource: Cluster, context: RequestContext };
+    action "deploy" appliesTo { principal: Actor, resource: Cluster, context: RequestContext };
+    action "policy_manage" appliesTo { principal: Actor, resource: Cluster, context: RequestContext };
+    action "infrastructure_manage" appliesTo { principal: Actor, resource: Cluster, context: RequestContext };
 }
 "#
 }
@@ -1344,14 +1476,66 @@ rules:
   - id: bad
     allow:
       actors: { group: team }
-      actions: [branch_merge]
+      actions: [branch_merge, branch_delete]
       branch_scope: protected
 "#,
         )
         .unwrap();
 
         let err = policy.validate().unwrap_err();
-        assert!(err.to_string().contains("unsupported action"));
+        assert!(
+            err.to_string()
+                .contains("unsupported action 'branch_delete'")
+        );
+        // Adding a valid transfer action cannot give the others a second slot.
+        let mut combined = policy;
+        combined.rules[0].allow.actions = vec![PolicyAction::BranchCreate, PolicyAction::Read];
+        combined.rules[0].allow.target_branch_scope = Some(super::PolicyBranchScope::Unprotected);
+        let err = combined.validate().unwrap_err();
+        assert!(err.to_string().contains("unsupported action 'read'"));
+    }
+
+    #[test]
+    fn transfer_scopes_must_match_together_within_one_grant() {
+        let source = r#"version: 1
+protected_branches: [main, release]
+groups:
+  publishers: [pat]
+rules:
+  - id: promote
+    allow:
+      actors: {group: publishers}
+      actions: [branch_create, branch_merge]
+      branch_scope: unprotected
+      target_branch_scope: protected
+  - id: fork
+    allow:
+      actors: {group: publishers}
+      actions: [branch_create, branch_merge]
+      branch_scope: protected
+      target_branch_scope: unprotected
+"#;
+        let engine = PolicyEngine::load_graph_from_source(source, "graph").unwrap();
+        assert!(engine.may_act_on_graph("pat").unwrap());
+        for action in [PolicyAction::BranchCreate, PolicyAction::BranchMerge] {
+            for (from, to, rule) in [
+                (Some("main"), Some("dev"), Some("fork")),
+                (Some("dev"), Some("release"), Some("promote")),
+                (Some("main"), Some("release"), None),
+                (Some("dev"), Some("other"), None),
+                (None, Some("release"), None),
+                (Some("main"), None, None),
+            ] {
+                let request = PolicyRequest {
+                    action,
+                    branch: from.map(String::from),
+                    target_branch: to.map(String::from),
+                };
+                let decision = engine.authorize("pat", &request).unwrap();
+                assert_eq!(decision.allowed, rule.is_some(), "{request:?}");
+                assert_eq!(decision.matched_rule_id.as_deref(), rule, "{request:?}");
+            }
+        }
     }
 
     #[test]
@@ -1713,7 +1897,176 @@ rules:
             }
             assert!(engine.may_act_on_graph("act-writer").unwrap());
             assert!(!engine.may_act_on_graph("act-unknown").unwrap());
+            // Separate readers and publishers do not give one actor both grants.
+            assert_eq!(engine.indirect_read().unwrap(), None);
         }
+    }
+
+    #[test]
+    fn indirect_read_combines_grants_and_checks_possible_destinations() {
+        use PolicyAction::{BranchCreate, BranchMerge};
+        // Both actors can transfer by one group and see rows by the other.
+        // Policy-only checks include future branches, except a new main.
+        for (protected, scope, actions, expected) in [
+            ("", "unprotected", "branch_create", None),
+            ("main", "protected", "branch_create", None),
+            (
+                "main",
+                "protected",
+                "branch_create, branch_merge",
+                Some(BranchMerge),
+            ),
+            (
+                "main, release",
+                "protected",
+                "branch_create",
+                Some(BranchCreate),
+            ),
+            (
+                "main",
+                "unprotected",
+                "branch_merge, branch_create",
+                Some(BranchCreate),
+            ),
+            ("main", "any", "branch_create", None),
+        ] {
+            let policy = format!(
+                r#"version: 1
+protected_branches: [{protected}]
+groups:
+  authors: [zoe, amy]
+  readers: [zoe, amy]
+rules:
+  - id: transfer
+    allow: {{actors: {{group: authors}}, actions: [{actions}], target_branch_scope: {scope}}}
+  - id: see
+    allow: {{actors: {{group: readers}}, actions: [export], branch_scope: {scope}}}
+"#
+            );
+            let engine = PolicyEngine::load_graph_from_source(&policy, "knowledge").unwrap();
+            assert_eq!(
+                engine.indirect_read().unwrap(),
+                expected.map(|action| super::IndirectRead {
+                    actor: "amy",
+                    action,
+                    source_protected: scope == "unprotected",
+                }),
+                "{policy}"
+            );
+            // Restricting transfers to the visible class removes the
+            // indirect path without requiring access to any other source.
+            let restricted = policy.replace(
+                "target_branch_scope:",
+                &format!("branch_scope: {scope}, target_branch_scope:"),
+            );
+            let engine = PolicyEngine::load_graph_from_source(&restricted, "knowledge").unwrap();
+            assert_eq!(engine.indirect_read().unwrap(), None, "{restricted}");
+        }
+    }
+
+    #[test]
+    fn indirect_reads_include_all_contributing_groups_and_rules() {
+        let mut config: PolicyConfig = yaml_serde::from_str(
+            r#"version: 1
+protected_branches: [main]
+groups:
+  creators: [zoe, amy]
+  writers: [amy]
+  readers: [amy, zoe]
+rules:
+  - id: see
+    allow: {actors: {group: readers}, actions: [read, export], branch_scope: unprotected}
+  - id: create
+    allow: {actors: {group: creators}, actions: [branch_create]}
+  - id: publish
+    allow: {actors: {group: writers}, actions: [branch_merge, branch_create]}
+  - id: local
+    allow: {actors: {group: writers}, actions: [branch_merge], branch_scope: unprotected}
+"#,
+        )
+        .unwrap();
+        for id in ["team's view", "a\"b", "a\\b", "a\tb"] {
+            config.rules[0].id = id.to_owned();
+            let policy = PolicyCompiler::compile(&config, "graph").unwrap();
+            let request = PolicyRequest {
+                action: PolicyAction::Read,
+                branch: Some("scratch".into()),
+                target_branch: None,
+            };
+            let decision = policy.authorize("amy", &request).unwrap();
+            assert!(decision.allowed);
+            assert_eq!(decision.matched_rule_id.as_deref(), Some(id));
+            let paths = policy.indirect_reads().unwrap();
+            assert_eq!(paths.len(), 3);
+            assert!(paths.iter().all(|f| f.grants.iter().any(|g| g.rule == id)));
+            config.rules[0].allow.branch_scope = None;
+            let unrestricted = PolicyCompiler::compile(&config, "graph").unwrap();
+            assert!(unrestricted.indirect_reads().unwrap().is_empty());
+            config.rules[0].allow.branch_scope = Some(super::PolicyBranchScope::Unprotected);
+        }
+        config.rules[0].id = "see".into();
+        let engine = PolicyCompiler::compile(&config, "graph").unwrap();
+        // Compare every cached group union with the unpartitioned Cedar set.
+        // Amy and Zoe overlap but do not belong to exactly the same groups.
+        use clap::ValueEnum;
+        for actor in ["amy", "zoe"] {
+            for &action in PolicyAction::value_variants() {
+                for branch in [None, Some(false), Some(true)] {
+                    for target in [None, Some(false), Some(true)] {
+                        let full = engine
+                            .evaluate_permits(&engine.policies, actor, action, branch, target)
+                            .unwrap();
+                        let audit = engine
+                            .audit_decision(actor, action, branch, target)
+                            .unwrap();
+                        assert_eq!(audit.allowed, full.allowed);
+                        assert_eq!(audit.grants, full.grants);
+                    }
+                }
+            }
+        }
+        let all = engine.indirect_reads().unwrap();
+        assert_eq!(
+            all.iter()
+                .map(|f| (f.path.actor, f.path.action))
+                .collect::<Vec<_>>(),
+            [
+                ("amy", PolicyAction::BranchCreate),
+                ("amy", PolicyAction::BranchMerge),
+                ("zoe", PolicyAction::BranchCreate)
+            ]
+        );
+        assert_eq!(engine.indirect_read().unwrap(), Some(all[0].path));
+        let reasons = |i: usize| {
+            all[i]
+                .grants
+                .iter()
+                .map(|g| (g.rule.as_str(), g.group.as_str(), g.action))
+                .collect::<Vec<_>>()
+        };
+        let see = [
+            ("see", "readers", PolicyAction::Export),
+            ("see", "readers", PolicyAction::Read),
+        ];
+        let create = ("create", "creators", PolicyAction::BranchCreate);
+        assert_eq!(
+            reasons(0),
+            [
+                create,
+                ("publish", "writers", PolicyAction::BranchCreate),
+                see[0],
+                see[1]
+            ]
+        );
+        assert_eq!(
+            reasons(1),
+            [
+                ("publish", "writers", PolicyAction::BranchMerge),
+                see[0],
+                see[1]
+            ]
+        );
+        assert_eq!(reasons(2), [create, see[0], see[1]]);
     }
 
     // ─── MR-668 — server-scoped action (graph_list) ─

@@ -1214,7 +1214,10 @@ async fn authenticated_bootstrap_reconciles_only_its_original_identity() {
     use omnigraph_cluster::{DeploymentCaller, GraphDeploymentResult, IdentityAuthorization};
     let _scenario = FailScenario::setup();
     let dir = fixture();
-    fs::write(dir.path().join("management.policy.yaml"), "version: 1\ngroups:\n  creators: [creator]\nrules:\n  - id: creator\n    allow: {actors: {group: creators}, actions: [config_manage]}\n").unwrap();
+    let policy = dir.path().join("base.policy.yaml");
+    let grants = "version: 1\ngroups:\n  viewers: [reader]\nrules:\n  - id: view\n    allow: {actors: {group: viewers}, actions: [read]}\n";
+    fs::write(&policy, grants).unwrap();
+    fs::write(dir.path().join("management.policy.yaml"), "version: 1\ninvariants: [no_new_graph_permissions, no_new_cluster_permissions, no_indirect_reads]\ngroups:\n  creators: [creator]\nrules:\n  - id: creator\n    allow: {actors: {group: creators}, actions: [config_manage]}\n").unwrap();
     let config = fs::read_to_string(dir.path().join("cluster.yaml")).unwrap();
     fs::write(
         dir.path().join("cluster.yaml"),
@@ -1317,6 +1320,104 @@ async fn authenticated_bootstrap_reconciles_only_its_original_identity() {
     let ordinary = DeploymentCaller::AuthenticatedIdentity(
         IdentityAuthorization::authenticated("creator").unwrap(),
     );
+    let actor = IdentityAuthorization::authenticated("creator").unwrap();
+    let before = fs::read(state_path(dir.path())).unwrap();
+    // The retained input commits to the entire captured deployment.
+    // A changed graph grant or an unrelated source edit loses that proof.
+    let query = dir.path().join("people.gq");
+    for (file, changed) in [
+        (&policy, grants.replace("[reader]", "[reader, other]")),
+        (&query, format!("{QUERY}\n")),
+    ] {
+        let original = fs::read(file).unwrap();
+        fs::write(file, changed).unwrap();
+        let plan = omnigraph_cluster::plan_config_dir_authorized(dir.path(), &actor).await;
+        assert!(
+            plan.plan
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "policy_invariant_violation"),
+            "{plan:?}"
+        );
+        assert_eq!(
+            apply_deployment(dir.path(), None, &ordinary, |_, _, _| panic!(
+                "edited input admitted"
+            ))
+            .await
+            .unwrap_err()
+            .code,
+            "policy_invariant_violation"
+        );
+        assert_eq!(fs::read(state_path(dir.path())).unwrap(), before);
+        fs::write(file, original).unwrap();
+    }
+    // Exact input does not revive bootstrap authority, authorize another
+    // actor or execute the original ID a second time.
+    let denied = DeploymentCaller::AuthenticatedIdentity(
+        IdentityAuthorization::authenticated("other").unwrap(),
+    );
+    for (who, code) in [
+        (&caller, "bootstrap_already_initialized"),
+        (&denied, "policy_denied"),
+    ] {
+        assert_eq!(
+            apply_deployment(dir.path(), None, who, |_, _, _| panic!(
+                "unauthorized retry"
+            ))
+            .await
+            .unwrap_err()
+            .code,
+            code
+        );
+    }
+    assert!(matches!(
+        apply_deployment(dir.path(), Some(&id), &ordinary, |_, _, _| panic!("replayed original")).await.unwrap(),
+        DeploymentLookup::Complete { result } if !result.converged
+    ));
+    // A second interrupted attempt keeps the same baseline, provided
+    // the bounded ledger still has the entire sequence from the start.
+    let mut retry = String::new();
+    {
+        let _fail = omnigraph_cluster::seams::catalog::DEPLOYMENT_AFTER_ACCEPTANCE.fire_always();
+        let error = Box::pin(apply_deployment(
+            dir.path(),
+            None,
+            &ordinary,
+            |issued, _, _| retry = issued.into(),
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "injected_failpoint");
+    }
+    assert_ne!(id, retry);
+    unlock_offline(dir.path()).await;
+    let settled = Box::pin(omnigraph_cluster::reconcile_deployment(
+        root, &retry, true, &ordinary,
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(settled, DeploymentLookup::Complete { result }
+        if matches!(result.graphs["knowledge"], GraphDeploymentResult::NotAttempted)));
+    unlock_offline(dir.path()).await;
+    let path = state_path(dir.path());
+    let retained = fs::read(&path).unwrap();
+    let mut evicted: serde_json::Value = serde_json::from_slice(&retained).unwrap();
+    evicted["deployment_results"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    fs::write(&path, serde_json::to_vec(&evicted).unwrap()).unwrap();
+    let plan = omnigraph_cluster::plan_config_dir_authorized(dir.path(), &actor).await;
+    assert!(
+        plan.plan
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "policy_invariant_violation"),
+        "{plan:?}"
+    );
+    fs::write(&path, retained).unwrap();
+    let plan = omnigraph_cluster::plan_config_dir_authorized(dir.path(), &actor).await;
+    assert!(plan.plan.ok && plan.authorization.is_some(), "{plan:?}");
     let successor = apply_deployment(dir.path(), None, &ordinary, |_, _, _| {})
         .await
         .unwrap();

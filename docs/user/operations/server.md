@@ -303,17 +303,17 @@ If its effective head differs, the server returns `412` with
 `precondition_failure { expected, actual? }` and writes nothing. Re-read and
 decide again.
 
-Successful mutation and load responses contain `commit`, the exact commit
-receipt for that attempt. A successful mutation with no matching entities
-returns `"commit": null`.
+A response to a published mutation or load contains `commit`, the exact commit
+receipt for that attempt. A mutation with no matching entities, a checked
+load and a load that rejected every record return `"commit": null`. Read the
+[load report](../mutations/load-check-and-report.md) before acknowledging a batch.
 
 ## Load NDJSON
 
 `POST /graphs/{graph_id}/load/ndjson` accepts logical node and edge records with
 `Content-Type: application/x-ndjson`. The request is one bounded atomic graph
-batch; it is not a durable stream or an unbounded ingestion session. Split a
-larger feed into batches and wait for each response before acknowledging it
-upstream.
+batch. Split a larger feed into batches and wait for each response before
+acknowledging it upstream.
 
 HTTP loading defaults to `mode=replace` and branch `main`. A missing target branch
 is an error unless the request supplies `from`. This differs from the CLI,

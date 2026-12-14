@@ -53,7 +53,8 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `GET /healthz`, `/openapi.json` | Process metadata |
 | `GET /readyz` | Replica readiness, applied revision and served/ready/loading/blocked counts |
 | `GET /graphs` | List graphs with their availability (`graph_list`) |
-| `POST /cluster/plan`, `POST /cluster/deployments`, `GET /cluster/deployments[/{id}]` | Plan, submit and inspect a `cluster apply --target` deployment (`config_manage`) |
+| `POST /cluster/plan`, `POST /cluster/deployments`, `GET /cluster/deployments` | Plan, submit and inspect current deployment status (`config_manage` or delegated `deploy`) |
+| `GET /cluster/deployments/{id}` | Poll with current deployment permission. Only the owner or authenticated initiator can read the retained receipt |
 | `/graphs/{graph_id}/query`, `/mutate` | Inline GQ reads and writes |
 | `/graphs/{graph_id}/mutate/if-graph-commit` | Conditional inline mutation (header `Omnigraph-If-Graph-Commit`) |
 | `/graphs/{graph_id}/queries` | List/invoke stored queries; `/queries/{query_name}/if-graph-commit` for conditional writes |
@@ -184,14 +185,22 @@ Graph-scoped actions are:
 | `invoke_query` | Entry to a stored query |
 | `admin` | Reserved; no current public operation |
 
-`graph_list` is cluster-scoped and controls `GET /graphs`. `config_manage` is
-cluster-scoped too and authorizes `cluster apply --target`; put it in a rule
-of its own. A stored read needs
+`graph_list` controls `GET /graphs`. Keep it in a separate rule.
+`config_manage` gives full cluster management. To delegate deployments,
+grant `deploy`, adding `policy_manage` for graph policies and
+`infrastructure_manage` for graph lifecycles, embedding providers and
+external Blob access. The latter requires trust with the host's credentials.
+Only `config_manage` may change cluster policy. Review `policy_admin_escalation`
+for actors who can give themselves graph or cluster permissions, and
+`policy_infrastructure_trust` for actors trusted with provider credentials.
+Validation lists all such actors. Plans warn on new authority.
+A stored read needs
 `invoke_query` plus `read`; a stored mutation needs `invoke_query` plus
 `change`. A denied and unknown stored-query name both appear as `404` to a
-caller lacking `invoke_query`. A load with `from` also needs `branch_create`
-for the fork, and a merge with `delete_branch` needs `branch_delete` for the
-cleanup step (a denied deletion leaves the merge successful).
+caller lacking `invoke_query`. A load needs `change` on the destination. For
+a missing destination, `from` also requires `branch_create` from the base to
+the new branch, even for `--check`. A merge with `delete_branch` needs
+`branch_delete` for cleanup (a denied deletion leaves the merge successful).
 
 ## Declare and test policy
 
@@ -226,12 +235,20 @@ rules:
       actions: [invoke_query]
 ```
 
-`branch_scope` is valid only with `read`, `export`, `change`, and `maintain`;
-`target_branch_scope` only with `branch_create`, `branch_delete`,
-`branch_merge`, `branch_claim`, `schema_apply`, `commit_publish`, and `commit_drop`. Any other pairing, or both scopes on one
-rule, is refused. Values are `any`, `protected`, or `unprotected`, where
-protected branches are the bundle's top-level `protected_branches: [main, …]`
-list. `invoke_query`, `reclaim`, `graph_list` and `config_manage` take no branch scope.
+Use `branch_scope` for `read`, `export`, `change` and `maintain`. Use
+`target_branch_scope` for `branch_delete`, `branch_claim`, `schema_apply`,
+`commit_publish` and `commit_drop`. Only `branch_create` and `branch_merge`
+accept either scope or both. All other actions take no branch scope.
+
+For creation or merge, set `branch_scope` on the source and
+`target_branch_scope` on the destination in **one rule** to require both.
+Separate rules grant independently. Omitting a scope means `any`. The other
+values are `protected` and `unprotected`, decided by exact membership in
+`protected_branches`, including for `main`. A start at a commit checks the
+branch that wrote it. Neither operation requires or grants source `read`.
+`policy validate` warns if one end is restricted and the other omitted.
+Set the omitted scope to `any` if intentional. Split transfers from `change`
+to set a destination scope.
 
 ```bash
 omnigraph policy validate --target ./company-data --graph knowledge
@@ -247,10 +264,44 @@ requests before activating the new permissions. Current applied permissions
 authorize the deployment, so a newly granted administrator cannot authorize
 that grant.
 Each action is answered by the bundle the server asks for it: a graph action
-by the bundle bound to `--graph <id>`, `graph_list` and `config_manage` by the
+by the bundle bound to `--graph <id>`, `graph_list` and management actions by the
 bundle bound to `cluster`. `validate` checks both, each as its own kind, and
 `test` runs each case against its action's bundle. There is no fallback
 between the two: an action whose scope has no applied bundle is refused.
+
+Check `policy_implicit_transfer_scope` warnings for unintentionally open
+transfer sources or destinations. Review each `policy_indirect_read` warning in `cluster validate` or
+`cluster plan` before deployment. `policy validate` reports the applied
+bundle's warnings on stderr. Check all named rules and groups together. The actor can use
+`branch_create` or `branch_merge` and can query or export the destination
+but can do neither on the source. The check reports all such transfers,
+including future branches, without changing permissions. If the warnings
+exceed 16 MiB, cluster commands flag the incomplete report with
+`policy_analysis_failed`. Review the rules before deployment.
+Run `cluster plan` to compare current and proposed grants. Check gains,
+losses, surviving groups and changed branch protection. Graph-wide read
+can omit a name. Branch creation and merge check both names. Inspect
+`policy_inherited_access` and `policy_fork_access_retained` by branch
+lifetime and starting commit. Save repeated `cluster plan --json` outputs
+and compare graph and lifetime IDs in the warning messages. A reused name
+can refer to a different fork. Losing creation or source access leaves
+existing forks readable under their own grants. If `policy_fork_review_incomplete`
+appears, have an operator with current read access review the forks.
+
+Use the cluster policy's optional `invariants` list to require checks.
+`no_indirect_reads` rejects single-policy transfers into visible branches
+from hidden sources. After bootstrap, `no_new_graph_permissions` freezes
+graph and catalogue grants and `no_new_cluster_permissions` freezes cluster
+and inventory grants. Validate the source, then plan against the target.
+Applied and proposed constraints both bind the deployment. Inspect
+`policy_invariant_violation` before proceeding. Relaxing a constraint
+requires a separate authorized policy change.
+
+After an interrupted first deployment, reconcile the original ID. To
+finish creating a missing graph under the freeze, use a new ID, current
+authority and the exact original input while every incomplete receipt is
+retained. A management-only `bootstrap_serving` cannot set the graph
+freeze. Deploy graph grants before enabling it.
 
 ## Direct access is a separate trust boundary
 

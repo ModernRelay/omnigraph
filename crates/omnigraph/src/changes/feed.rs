@@ -25,9 +25,9 @@ use super::token::{
     self, BranchScopeV1, FEED_PURPOSE, FeedCursorV1, FeedPageTokenV1, KIND_FEED_CURSOR,
     KIND_FEED_PAGE, cursor_rejected,
 };
-use crate::db::Snapshot;
 use crate::db::commit_graph::Lineage;
 use crate::db::manifest::{CommitBuffer, HistoryRecord, history};
+use crate::db::{ReadCheck, Snapshot};
 use crate::error::{OmniError, Result};
 use crate::table_store::TableStore;
 
@@ -224,6 +224,7 @@ pub(crate) async fn poll(
     graph_identity: &str,
     cut: &ChangeFeedCut,
     request: &ChangeFeedRequest,
+    can_read: &mut ReadCheck<'_>,
     lineage: ChangeLineage,
 ) -> Result<ChangeFeedPage> {
     let max_changes = request
@@ -291,13 +292,9 @@ pub(crate) async fn poll(
     let mut budget = PageBudget::new(max_changes, max_bytes);
     let mut blocks: Vec<GraphChangeBlock> = Vec::new();
     let mut after_completed = position.after_commit_id.clone();
-    let mut snapshots = PollSnapshots::read(root_uri, cut, &after_completed, &chain).await?;
-    let mut parent_snapshot = snapshots.of(&after_completed).await?;
+    let mut opened = None;
 
     for (index, commit_id) in chain.iter().enumerate() {
-        let commit = cut.lineage.get_commit(commit_id).ok_or_else(|| {
-            OmniError::manifest_internal(format!("lineage is missing commit '{commit_id}'"))
-        })?;
         let boundary_stop =
             |blocks: Vec<GraphChangeBlock>, after: &str| -> Result<ChangeFeedPage> {
                 Ok(ChangeFeedPage {
@@ -317,6 +314,31 @@ pub(crate) async fn poll(
             return boundary_stop(blocks, &after_completed);
         }
 
+        // The requested branch can inherit history from several other
+        // branches. Authorize before opening the first parent or deriving a
+        // diff, which can itself reveal a schema boundary or a history gap.
+        let commit = cut.lineage.get_commit(commit_id).ok_or_else(|| {
+            OmniError::manifest_internal(format!("lineage is missing commit '{commit_id}'"))
+        })?;
+        let authored = commit.graph_branch.as_deref().unwrap_or("main");
+        if !can_read(authored) {
+            if blocks.is_empty() {
+                return Err(OmniError::Policy(format!(
+                    "reading this change feed requires read on branch '{authored}'"
+                )));
+            }
+            return boundary_stop(blocks, &after_completed);
+        }
+
+        let (snapshots, parent_snapshot) = match &mut opened {
+            Some(pair) => pair,
+            None => {
+                let mut snapshots =
+                    PollSnapshots::read(root_uri, cut, &after_completed, &chain).await?;
+                let parent = snapshots.of(&after_completed).await?;
+                opened.insert((snapshots, parent))
+            }
+        };
         let child_snapshot = match snapshots.of(commit_id).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -338,7 +360,7 @@ pub(crate) async fn poll(
         let mut changes: Vec<GraphEntityChange> = Vec::new();
         let outcome = enumerate_commit_changes(
             store,
-            &parent_snapshot,
+            parent_snapshot,
             &child_snapshot,
             graph_identity,
             commit_id,
@@ -354,7 +376,7 @@ pub(crate) async fn poll(
             Ok(CommitEnumeration::Complete) => {
                 blocks.push(GraphChangeBlock { cause, changes });
                 after_completed = commit_id.clone();
-                parent_snapshot = child_snapshot;
+                *parent_snapshot = child_snapshot;
             }
             Ok(CommitEnumeration::Truncated(key)) => {
                 let page_token = scope.mint_page_token(
