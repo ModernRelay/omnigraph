@@ -1670,10 +1670,10 @@ impl Omnigraph {
     /// instead of re-resolving per table. Strict operations, the fork path and
     /// the commit-time revalidation keep their own reads:
     /// `revalidate_write_txn` probes the manifest and reopens the branch only
-    /// on a mismatch. Edge endpoint and cardinality validation
-    /// (`ensure_node_id_exists`, the loader's checks) read live committed
-    /// state through `snapshot_for_branch`, not this base. Write-side opens
-    /// attach the shared per-graph `Session`.
+    /// on a mismatch. Edge endpoint validation reads this base; only the
+    /// `@card` count reads live committed state
+    /// (`CommittedState::open_cardinality`). Write-side opens attach the
+    /// shared per-graph `Session`.
     pub(crate) async fn open_write_txn(&self, branch: Option<&str>) -> Result<WriteTxn> {
         let branch = normalize_branch_name(branch.unwrap_or("main"))?;
 

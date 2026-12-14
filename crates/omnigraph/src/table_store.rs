@@ -1101,7 +1101,7 @@ pub const INDEX_BUILD_CONCURRENCY: usize = 4;
 /// request order, so a waiting full-text build is not starved by later steps.
 /// The pass never has more steps in flight than its width.
 ///
-/// An index pass's width is `INDEX_BUILD_CONCURRENCY`. An optimize run's
+/// An optimize run's
 /// width is its rewrite concurrency, shared with every compaction task, so a
 /// full-text or vector build runs one at a time across the whole run with no
 /// compaction task or other build beside it, and a table waiting for its
@@ -6722,11 +6722,9 @@ impl TableStore {
     /// dataset's full logical schema. The caller holds no pending row of the
     /// table, so this scan has no merge-shadow side.
     ///
-    /// A filtered scan returns matched rows as slices of a batch decoded from
-    /// their fragment, and a slice pins its parent's buffers, so each batch of
-    /// matched rows is copied into buffers of its own before it is charged or
-    /// kept: the charge is the matched rows' own bytes, not the rows stored
-    /// beside them. What remains is Arrow's fixed bookkeeping per scan batch,
+    /// The charge is the matched rows' own bytes (each batch is copied out of
+    /// its fragment's buffers first). What remains is Arrow's fixed
+    /// bookkeeping per scan batch,
     /// about a hundred bytes per carried column, so an index on the assigned
     /// column or the fragment a row shares changes cost, never admission.
     /// Payload lengths come from the descriptors, so a row rewrite's Blob

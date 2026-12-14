@@ -89,7 +89,6 @@ impl ServingSnapshot {
 }
 
 /// A serving snapshot paired with the canonical root of the same opened store.
-/// Do not reconstruct the pair by reopening a caller-supplied path.
 ///
 /// The binding is read-only metadata for managed boot trust, not a writer fence
 /// or a guarantee that the ledger has not changed since this snapshot was read.

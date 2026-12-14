@@ -218,6 +218,8 @@ API changes regenerate `openapi.json` ([CONTRIBUTING.md](CONTRIBUTING.md#openapi
   workload revises [the work](docs/dev/workload.md) in the same pull request.
 - Preserve unrelated work in a dirty tree. Never discard user changes.
 - Make the smallest coherent change that closes the behavior and test surface.
+- A comment says why, or states what the code cannot: an invariant, an
+  external fact, a consequence elsewhere. Delete one that restates the code.
 - Never weaken, skip or delete a check to make a change pass. A test, guard,
   golden or pin changes only when what it guards changes, and the pull request
   says so.
@@ -258,10 +260,8 @@ API changes regenerate `openapi.json` ([CONTRIBUTING.md](CONTRIBUTING.md#openapi
   why, and what was rejected. No plans, status or history in `docs/`.
 - Add a permanent `changelog.d/<slug>.<category>.md` note for user-visible changes;
   follow [release-note authoring](docs/dev/documentation.md#release-notes).
-  Keep private tickets and planning shorthand out of public history.
-- When a change alters or removes something an unreleased `changelog.d` note
-  describes, edit or delete that note in the same pull request; notes stay
-  editable until their release is tagged.
+  Keep private tickets and planning shorthand out of public history. A change
+  that alters what an unreleased note describes edits or deletes that note.
 - Title a pull request `type(scope)!: description` and read the title back
   after opening it; the `PR Title` check refuses every other shape, and the
   squash subject on `main` is that title

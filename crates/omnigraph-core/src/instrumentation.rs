@@ -1827,10 +1827,7 @@ impl MergeWriteProbes {
         self.merge_timing_total_us(MergeTimingPhase::OuterRestoreRefresh)
     }
 
-    /// Snapshot all completed merge timing intervals in deterministic order:
-    /// for every phase, the total, the maximum and the exact interval count,
-    /// which stays meaningful when a short interval rounds down to zero
-    /// microseconds.
+    /// Snapshot all completed merge timing intervals in deterministic order.
     ///
     /// Take the snapshot after the [`with_merge_write_probes`] future completes.
     /// `phase` is the stable identifier: callers must match by name rather than

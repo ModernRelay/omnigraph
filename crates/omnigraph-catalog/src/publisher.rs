@@ -507,9 +507,8 @@ impl PublishedRows {
     }
 }
 
-/// Whether `dataset` is the image `manifest` and `location` describe: the
-/// same path, version and naming scheme, no differing known ETag or size, the
-/// same Lance manifest and the same schema metadata.
+/// Whether `dataset` is the image `manifest` and `location` describe; an ETag
+/// or size unknown on either side does not differ.
 pub(crate) fn manifest_image_matches(
     manifest: &Manifest,
     location: &ManifestLocation,
@@ -1644,10 +1643,8 @@ impl ManifestBatchPublisher for GraphNamespacePublisher {
     /// marked `Unpublished` unless the attempt that put it marked it in
     /// doubt; a typed refusal is returned as it is.
     ///
-    /// The claim publishes under `PublishPrecondition::ExactBranchIdentity`:
-    /// the branch's name and Lance-native identifier, with no head compare,
-    /// so a moved head does not refuse it and a branch created again under
-    /// its name does. It writes the loaded rows with the `writer_epoch` row at
+    /// The claim publishes under `PublishPrecondition::ExactBranchIdentity`.
+    /// It writes the loaded rows with the `writer_epoch` row at
     /// `E + 1` and a fresh attempt id as the next `__manifest` version, which
     /// records no graph commit and moves no head. A put that loses its version
     /// loads again and asserts the epoch its first load read, so of two racing

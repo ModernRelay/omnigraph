@@ -179,9 +179,7 @@ impl HistoryCache {
     }
 
     /// The registry rows of the cold fragments of `dataset`'s version,
-    /// cached by data-file path while retained in this handle. A merge reads
-    /// the source's cold rows through this cache and imports only the rows
-    /// absent from the target.
+    /// cached by data-file path while retained in this handle.
     pub(crate) async fn cold_registry(&self, dataset: &Dataset) -> Result<LineageRegistry> {
         let fragments = crate::state::cold_fragments(dataset);
         let mut registry = LineageRegistry::default();

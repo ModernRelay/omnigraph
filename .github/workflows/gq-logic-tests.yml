@@ -5,9 +5,9 @@ name: GQ Logic Tests
 # with its own 60-minute budget and cache key, and the `gq_logic_tests` job,
 # which fails unless classification and every cell succeeded, so a cancelled
 # or skipped cell is red. Matrix fail-fast cancels the remaining cells when one
-# fails; Cargo keeps its default fail-fast between test targets. Test cells
-# upload invocation reports, and every cell uploads its Cargo build timings,
-# failure included.
+# fails; Cargo keeps its default fail-fast between test targets. The `ordinary`
+# and `dst` cells upload invocation reports, and every cell uploads its Cargo
+# build timings, failure included.
 
 on:
   # Code-bearing events only. The body and label events belong to

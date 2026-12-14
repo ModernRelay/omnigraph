@@ -1,6 +1,6 @@
 //! The `--- expect plan` section: assertions over the plan a query step runs
-//! under, checked against the engine's explain document without
-//! executing the query. Each line names one fact of one node; nothing is
+//! under, checked against the explain document of the step's own run, with no
+//! second planning run. Each line names one fact of one node; nothing is
 //! compared as rendered text.
 //!
 //! ```text

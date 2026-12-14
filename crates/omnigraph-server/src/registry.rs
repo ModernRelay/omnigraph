@@ -729,8 +729,6 @@ impl GraphRegistry {
             } else if !record.unavailable.iter().any(|old| old.key == key) {
                 return Err(ServingTransitionError::InvalidBindings);
             }
-            // Only a completed deletion receipt can retire an exact closed
-            // predecessor. No retired-engine or re-adoption cache is created.
             graphs.remove(&key);
         }
         let mut epochs = HashMap::with_capacity(views.len());

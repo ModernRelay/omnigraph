@@ -4,7 +4,7 @@
 //! It refuses unsupported command and backend combinations. A graph is
 //! selected explicitly or by the target's `default_graph`; discovery never
 //! selects one. Local tooling ignores defaults and refuses routing flags that
-//! do not apply to it. Diagnostics go to stderr.
+//! do not apply to it.
 
 use crate::cli::*;
 use crate::targets::{ResolvedTarget, TargetBinding};

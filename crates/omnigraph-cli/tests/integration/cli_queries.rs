@@ -1,6 +1,5 @@
-//! Stored-query commands and alias resolution, with exact unlock refusals,
-//! graph filtering and wrong-plane refusal before configuration or HTTP
-//! access.
+//! Stored-query commands and alias resolution, with graph filtering and
+//! wrong-plane refusal before configuration or HTTP access.
 
 use std::{
     fs,

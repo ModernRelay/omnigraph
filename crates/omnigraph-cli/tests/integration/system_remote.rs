@@ -1,6 +1,6 @@
 //! The actual CLI, server and fault proxy end to end, in the ordinary
-//! workspace gate. `Test Workspace` requires its cells by name, so a removed or
-//! ignored case fails the job.
+//! workspace gate. `Test Workspace` requires the cells its owner list in `ci.yml`
+//! names, so removing or ignoring one of those fails the job.
 //!
 //! The lost-delivery matrix covers a disconnect, a truncated response, a proxy
 //! 504 and a caller timeout without replaying a committed merge or a commit

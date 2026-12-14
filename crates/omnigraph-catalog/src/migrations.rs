@@ -169,7 +169,8 @@ use crate::state::{SchemaContractHead, SchemaContractRow};
 ///   its first publish, and only `omnigraph upgrade`'s stamp-only route
 ///   raises a served graph's live refs above 16, with every process on the
 ///   graph stopped. A cluster-managed graph, which `omnigraph upgrade`
-///   refuses, therefore stays at 16.
+///   refuses, therefore keeps the stamp its publishes write back: 16 for one
+///   that began at 14, 15 or 16.
 ///
 /// - v18 — a branch's existence is a `branch` row in main's version file:
 ///   `omnigraph.branch.<native>` in the config map, holding the lifetime

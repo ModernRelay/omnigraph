@@ -4210,8 +4210,7 @@ fn schema_drift(decl: &QueryDecl, inferred: &Schema, result: &QueryResult) -> Op
     None
 }
 
-/// Serializes and deserializes an executed step's `BoundPlan` and requires the
-/// copy to carry the same decisions, without executing another query.
+/// Runs no query.
 fn check_bound_plan_round_trip(bound: &BoundPlan) -> Result<(), String> {
     let encoded = serde_json::to_vec(bound)
         .map_err(|error| format!("bound plan serialization failed: {error}"))?;
@@ -4220,10 +4219,6 @@ fn check_bound_plan_round_trip(bound: &BoundPlan) -> Result<(), String> {
     check_restored_plan(bound, &restored)
 }
 
-/// Compares a plan with its deserialized copy: valid aggregate specs and typed
-/// plans on both sides, equal physical explain documents, and per node equal
-/// stored schemas, return declarations, named node-object types and complete
-/// block predicates and specs.
 fn check_restored_plan(bound: &BoundPlan, restored: &BoundPlan) -> Result<(), String> {
     omnigraph_planner::validate_aggregate_specs(&bound.plan).map_err(|error| error.to_string())?;
     omnigraph_planner::validate_aggregate_specs(&restored.plan)
@@ -4353,9 +4348,6 @@ fn check_inferred_results(
     Ok(())
 }
 
-/// The plan root's declared result schema against the executed columns: names
-/// in order, full Arrow types (node `Struct` members included) and no null cell
-/// in a column declared non-null.
 fn check_planned_results(bound: &BoundPlan, result: &QueryResult) -> Result<(), String> {
     let declared = declared_result_schema(bound)?;
     let executed = result.schema();

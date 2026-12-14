@@ -1,7 +1,8 @@
 //! Expand aligns source rows with destinations in bounded output batches.
 //! Budgeted traversals stream source windows; legacy multi-hop uses a breaker.
 //!
-//! A bound edge runs per input batch: the batch is held, its matched pairs
+//! A bound edge runs per input batch, or per source window on a budgeted
+//! step: the batch or window is held, its matched pairs
 //! come through a two-batch queue whose batches each own a memory lease,
 //! DataFusion sorts them under the query's memory and scratch budgets (a
 //! blocking stage per batch that may spill), and destination hydration sends

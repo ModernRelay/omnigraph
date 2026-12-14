@@ -756,9 +756,7 @@ impl OptimizeRequest {
 
     /// Run `hook` once, after the run's updates are prepared and before the
     /// coordinator lock and the publisher's first attempt, with the lineage
-    /// intent's nonce and the captured head; the shared publication helper
-    /// `table_ops::commit_updates_on_branch_with_expected` makes the call, and
-    /// its other callers pass no hook. The hook runs under every writer gate
+    /// intent's nonce and the captured head. The hook runs under every writer gate
     /// with no bound of its own, so it is part of the publication in the
     /// writer wait `OptimizeLimits::max_gate_hold` describes.
     pub fn with_before_publish(mut self, hook: OptimizeBeforePublish) -> Self {

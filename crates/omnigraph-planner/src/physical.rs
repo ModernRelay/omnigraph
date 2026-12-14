@@ -631,8 +631,8 @@ fn sum_counts(left: &[usize], right: &[usize]) -> Vec<usize> {
 /// `row_cut` and `order` are matches with one arm per kind, so a line without
 /// a token does not compile at that line. The matches that read fields stay
 /// hand-written and are named in `tests/physical_node_matches.rs`, which
-/// refuses a default arm beside named kinds and a match over kinds at any
-/// other site.
+/// refuses a default arm in a match that names half the kinds or more, and a
+/// match over two or more kinds at any other site.
 macro_rules! physical_nodes {
     (
         $order_of:ident ;

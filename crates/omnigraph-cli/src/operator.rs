@@ -90,7 +90,6 @@ pub(crate) fn operator_dir() -> Option<PathBuf> {
     env::home_dir().map(|home| home.join(OPERATOR_DIR))
 }
 
-/// The operator home and its configuration, captured once per invocation.
 #[derive(Debug)]
 pub(crate) struct InvocationConfig {
     directory: Option<PathBuf>,
