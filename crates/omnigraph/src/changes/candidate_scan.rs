@@ -525,9 +525,11 @@ fn fragment_version_metadata_is_loadable(fragment: &Fragment) -> bool {
 /// Emitter for a proven adjacent row-set-preserving interval. Candidate child
 /// rows and the transaction-touched parent fragments are both scanned in id
 /// order and merged. The parent walk seeks to each candidate's id through its
-/// narrow sorted keys, so it hydrates only the parent rows at or after a
-/// candidate, never the unchanged rows a touched fragment carries between
-/// candidates. No BTREE is required, so a missing or partially covered index
+/// narrow sorted keys, and hydrates only where a parent key is a candidate's
+/// id: the unchanged rows a touched fragment carries between candidates are
+/// passed over by key, though a hydrated chunk may carry a few of the rows
+/// after its first. The keys of every touched fragment are still read and
+/// sorted. No BTREE is required, so a missing or partially covered index
 /// cannot turn the parent lookup into a hidden full-dataset scan. At most one
 /// prepared row from either stream is retained; scanner batch targets come
 /// from the current page budget.
@@ -619,21 +621,15 @@ impl CandidateUpserts {
             };
             crate::instrumentation::record_candidate_row_examined();
 
-            let mut before = None;
-            if let Some(parents) = self.parents.as_mut() {
-                // The rows of a touched source fragment below the candidate
-                // are rows this commit did not change; none can be its
-                // before image. Pass over them by their keys alone, so a
-                // one-row update of a large fragment hydrates one parent row.
-                parents.skip_below(&candidate.id).await?;
-                if parents
-                    .peek()
-                    .await?
-                    .is_some_and(|parent| parent.id == candidate.id)
-                {
-                    before = parents.pop().await?;
-                }
-            }
+            // The rows of a touched source fragment below the candidate are
+            // rows this commit did not change; none can be its before image.
+            // The walk passes over them by their keys alone, and hydrates a
+            // parent row only when its key is the candidate's id, so an
+            // inserted candidate costs no parent hydration.
+            let before = match self.parents.as_mut() {
+                Some(parents) => parents.take(&candidate.id).await?,
+                None => None,
+            };
 
             let emit = match before {
                 None => Emit::Insert(candidate),

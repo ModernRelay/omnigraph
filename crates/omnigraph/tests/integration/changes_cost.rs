@@ -301,9 +301,11 @@ node Document {
 
 /// An update of a few rows of a large fragment derives its page from the
 /// commit's new fragment and the one touched parent fragment, and the parent
-/// walk hydrates only the rows at the candidates' ids: it passes over the
-/// unchanged rows between them by their keys. The rows hydrated stay flat as
-/// the touched fragment grows, at every page size, with the same answer.
+/// walk starts a hydrated chunk only at a candidate's id: it passes over the
+/// unchanged rows between them by their keys, and a candidate with no parent
+/// row (an insert) hydrates none. The rows hydrated stay flat as the touched
+/// fragment grows, at every page size, with the same answer; the touched
+/// fragment's keys are still read and sorted.
 #[tokio::test]
 async fn changes_page_parent_hydration_is_flat_in_touched_fragment_extent() {
     use omnigraph::changes::ChangeOpKind;
@@ -355,9 +357,16 @@ async fn changes_page_parent_hydration_is_flat_in_touched_fragment_extent() {
                     ))
                     .await;
                     let page = page.unwrap();
+                    // The transaction read alone also precedes the row
+                    // identity plan; only the candidate emitter examines
+                    // candidate rows, so both together name the seek's path.
                     assert_eq!(
                         io.candidate_transaction_reads, 1,
-                        "the update's page takes the adjacent candidate path"
+                        "the update's page reads the adjacent transaction"
+                    );
+                    assert!(
+                        io.candidate_rows_examined > 0,
+                        "the update's page takes the candidate emitter, not row identity"
                     );
                     for change in &page.block.changes {
                         assert_eq!(change.op, ChangeOpKind::Update, "{}", change.id);
@@ -450,6 +459,57 @@ async fn changes_page_parent_hydration_is_flat_in_touched_fragment_extent() {
             probes.ordered_cursor_hydration_calls() <= 64,
             "a dense update hydrates in chunks, not a scan per updated row: {} calls",
             probes.ordered_cursor_hydration_calls()
+        );
+
+        // An insert beside an update of the same fragment, far apart. The
+        // insert's seek lands on an unchanged parent row and finds no before
+        // image by its key alone, so it hydrates nothing: one chunk holds
+        // both new rows, and one parent chunk holds the update's before image.
+        let mixed = db
+            .load_with_receipt(
+                "main",
+                &[
+                    r#"{"type":"Person","data":{"name":"p000512x","age":2}}"#.to_string(),
+                    person(3_001, 2),
+                ]
+                .join("\n"),
+                LoadMode::Merge,
+            )
+            .await
+            .unwrap();
+        let probes = MergeWriteProbes::default();
+        let (page, io) = measure(with_merge_write_probes(
+            probes.clone(),
+            db.commit_changes_page(
+                &mixed.commit.graph_commit_id,
+                &ChangeFeedScope::default(),
+                None,
+                None,
+                None,
+            ),
+        ))
+        .await;
+        let page = page.unwrap();
+        assert!(page.next_page_token.is_none());
+        let changes: Vec<(&str, ChangeOpKind)> = page
+            .block
+            .changes
+            .iter()
+            .map(|change| (change.id.as_str(), change.op))
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                ("p000512x", ChangeOpKind::Insert),
+                ("p003001", ChangeOpKind::Update)
+            ]
+        );
+        assert_eq!(io.candidate_transaction_reads, 1);
+        assert_eq!(io.candidate_rows_examined, 2);
+        assert_eq!(
+            probes.ordered_cursor_hydration_calls(),
+            2,
+            "the insert's miss hydrates no parent row: one candidate chunk, one before image"
         );
     })
     .await;

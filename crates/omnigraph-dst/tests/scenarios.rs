@@ -4650,6 +4650,127 @@ fn diff_cost_rows(replay: &str) -> String {
     rows
 }
 
+/// One commit's changes on a reopened handle, a page of one change at a time,
+/// for an update of two rows far apart in a single touched fragment of `rows`
+/// rows. The page finds its before images in that fragment by key: it reads
+/// the fragment's id column whole (its bytes grow with the fragment, its calls
+/// do not) and hydrates only at the updated ids, so the calls stay level from
+/// 1,024 to 4,096 rows but for one more read of the larger file's metadata. A
+/// parent walk that hydrated every row it passed over read the fragment once
+/// per page-sized chunk: 785 calls for this first page at 1,024 rows.
+fn commit_changes_cost_rows(replay: &str) -> String {
+    use omnigraph::changes::{ChangeFeedScope, ChangeOpKind};
+
+    const SCHEMA: &str = "node Person {\n    name: String @key\n    age: I32?\n}\n";
+
+    struct CommitChangesCost {
+        rows: u64,
+        first: &'static str,
+        next: &'static str,
+    }
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for CommitChangesCost {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            omnigraph_dst::cost::set_label("_commit_changes_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let person = |index: u64, age: u64| {
+                format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":{age}}}}}"#)
+            };
+            let rows: Vec<String> = (0..self.rows).map(|index| person(index, 0)).collect();
+            db.load_jsonl(&rows.join("\n"), LoadMode::Merge)
+                .await
+                .unwrap();
+            let touched = [self.rows / 4, self.rows * 3 / 4];
+            let updates: Vec<String> = touched.iter().map(|&index| person(index, 1)).collect();
+            let updated = db
+                .load_with_receipt("main", &updates.join("\n"), LoadMode::Merge)
+                .await
+                .unwrap()
+                .commit
+                .graph_commit_id;
+            drop(db);
+            let db = session(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            );
+            let page = |token: Option<String>| {
+                let db = &db;
+                let updated = &updated;
+                async move {
+                    db.commit_changes_page(
+                        updated,
+                        &ChangeFeedScope::default(),
+                        token.as_deref(),
+                        Some(1),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            omnigraph_dst::cost::set_label(self.first);
+            let first = page(None).await;
+            omnigraph_dst::cost::set_label(self.next);
+            let next = page(first.next_page_token.clone()).await;
+            omnigraph_dst::cost::set_label("_commit_changes_verify");
+            let ids: Vec<(String, ChangeOpKind)> = [&first, &next]
+                .iter()
+                .flat_map(|page| page.block.changes.iter())
+                .map(|change| (change.id.clone(), change.op))
+                .collect();
+            assert_eq!(
+                ids,
+                touched
+                    .iter()
+                    .map(|index| (format!("p{index:06}"), ChangeOpKind::Update))
+                    .collect::<Vec<_>>()
+            );
+            assert!(next.next_page_token.is_none());
+        }
+    }
+
+    let mut rows = String::new();
+    for (size, first, next) in [
+        (
+            1_024,
+            "ChangesPageSparseUpdate1024",
+            "ChangesContinuationSparseUpdate1024",
+        ),
+        (
+            4_096,
+            "ChangesPageSparseUpdate4096",
+            "ChangesContinuationSparseUpdate4096",
+        ),
+    ] {
+        rows.push_str(&labeled_cost_rows_of(
+            format!("shared-memory://dst-commit-changes-cost-{replay}-{size}"),
+            &CommitChangesCost {
+                rows: size,
+                first,
+                next,
+            },
+            &[first, next],
+        ));
+    }
+    rows
+}
+
 /// One page of `main`'s commit list on a reopened handle, after `publishes`
 /// commits under a 2048-byte history release, so most of them sit in
 /// `__history`. The newest page starts at the head; the oldest continues from
@@ -5389,8 +5510,8 @@ fn direct_graph_admission_cost_rows(replay: &str) -> String {
 }
 
 /// Storage calls per op kind plus reopened merge-history, branch-write, diff,
-/// commit-list and overwrite scenarios, replayed identically and compared with
-/// `cost_table.txt` (DST_REGEN_COSTS=1 to regen).
+/// commit-changes, commit-list and overwrite scenarios, replayed identically
+/// and compared with `cost_table.txt` (DST_REGEN_COSTS=1 to regen).
 #[test]
 #[serial]
 fn dst_bench_cost_count_golden() {
@@ -5408,6 +5529,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&merge_history_cost_rows("a"));
     table.push_str(&branch_write_cost_rows("a"));
     table.push_str(&diff_cost_rows("a"));
+    table.push_str(&commit_changes_cost_rows("a"));
     table.push_str(&commit_list_cost_rows("a"));
     table.push_str(&writer_buffer_cost_rows("a"));
     table.push_str(&overwrite_removal_cost_rows("a"));
@@ -5431,6 +5553,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&merge_history_cost_rows("b"));
     table2.push_str(&branch_write_cost_rows("b"));
     table2.push_str(&diff_cost_rows("b"));
+    table2.push_str(&commit_changes_cost_rows("b"));
     table2.push_str(&commit_list_cost_rows("b"));
     table2.push_str(&writer_buffer_cost_rows("b"));
     table2.push_str(&overwrite_removal_cost_rows("b"));

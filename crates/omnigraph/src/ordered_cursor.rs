@@ -177,7 +177,7 @@ pub(crate) struct OrderedRowCursor {
     /// first measurement; the seed row count governs until then. Planning
     /// only — the retained-byte ceiling is enforced independently.
     max_row_bytes: u64,
-    /// After [`Self::skip_below`] passed over more keys than one chunk read
+    /// After [`Self::seek`] passed over more keys than one chunk read
     /// straight on would hydrate, the most rows the next chunk plans,
     /// doubling with each chunk that follows until the planned size governs
     /// again: a walk that jumps hydrates a few rows at its target, not a
@@ -342,23 +342,23 @@ impl OrderedRowCursor {
     }
 
     /// Pass over every row whose id sorts below `target` without hydrating
-    /// it: the rest of the current hydrated chunk up to `target` is dropped,
-    /// and keys not yet hydrated are passed over in the narrow key batches,
-    /// each searched for `target` rather than read row by row. The next row
-    /// [`Self::next`] answers is the first whose id is `target` or above.
-    /// Answers how many rows were passed over.
-    pub(crate) async fn skip_below(&mut self, target: &str) -> Result<u64> {
-        let mut skipped = 0u64;
+    /// it, and answer whether the next row is the one whose id is `target`.
+    /// The rest of the current hydrated chunk up to `target` is dropped, and
+    /// keys not yet hydrated are passed over in the narrow key batches, each
+    /// searched for `target` rather than read row by row. The answer comes
+    /// from the keys too, so a seek that finds no row at `target` hydrates
+    /// nothing; [`Self::next`] then answers the first row above `target`.
+    pub(crate) async fn seek(&mut self, target: &str) -> Result<bool> {
         // Keys passed over without being hydrated, by this call.
         let mut jumped = 0usize;
         if let Some(chunk) = &self.hydrated {
             while self.hydrated_pos < chunk.order.len() {
                 let (batch, row) = chunk.order[self.hydrated_pos];
-                if row_id_ref(&chunk.batches[batch], row, self.id_col)? >= target {
-                    return Ok(skipped);
+                let id = row_id_ref(&chunk.batches[batch], row, self.id_col)?;
+                if id >= target {
+                    return Ok(id == target);
                 }
                 self.hydrated_pos += 1;
-                skipped += 1;
             }
             self.hydrated = None;
             self.hydrated_pos = 0;
@@ -376,18 +376,18 @@ impl OrderedRowCursor {
                         high = middle;
                     }
                 }
-                skipped += (low - self.key_row) as u64;
                 jumped += low - self.key_row;
                 self.key_row = low;
                 if low < keys.num_rows() {
+                    let found = row_id_ref(keys, low, self.id_col)? == target;
                     self.note_jump(jumped);
-                    return Ok(skipped);
+                    return Ok(found);
                 }
                 self.key_batch = None;
                 self.key_row = 0;
             }
             let Some(stream) = self.key_stream.as_mut() else {
-                return Ok(skipped);
+                return Ok(false);
             };
             match stream.try_next().await {
                 Ok(Some(batch)) => {
@@ -396,7 +396,7 @@ impl OrderedRowCursor {
                 }
                 Ok(None) => {
                     self.key_stream = None;
-                    return Ok(skipped);
+                    return Ok(false);
                 }
                 Err(err) => {
                     return Err(self.with_scan_context(TableStore::ordered_scan_error(err)));
@@ -761,12 +761,14 @@ mod ordered_rows_tests {
         (batches, shuffled)
     }
 
-    /// `skip_below` passes over rows by their keys: inside the hydrated chunk,
+    /// `seek` passes over rows by their keys: inside the hydrated chunk,
     /// across narrow key batches it never hydrates, to a target it is already
-    /// at or past, and past the end. The walk then answers the first row at
-    /// or above each target, in key order, as `next` alone would.
+    /// at or past, and past the end. It answers from the keys whether the walk
+    /// stands at the target, so a miss hydrates nothing, and the walk then
+    /// answers the first row at or above each target, in key order, as `next`
+    /// alone would.
     #[tokio::test]
-    async fn skip_below_seeks_by_key_across_chunks_and_key_batches() {
+    async fn seek_finds_by_key_across_chunks_and_key_batches() {
         let dir = tempfile::tempdir().unwrap();
         let uri = format!("{}/keys", dir.path().to_str().unwrap());
         // 200 ids written out of order over several fragments.
@@ -813,23 +815,30 @@ mod ordered_rows_tests {
         let next =
             async |cursor: &mut OrderedRowCursor| cursor.next().await.unwrap().map(|row| row.id);
         assert_eq!(next(&mut cursor).await.as_deref(), Some("k0000"));
+        assert_eq!(cursor.chunks, 1);
         // Within the hydrated chunk.
-        assert_eq!(cursor.skip_below("k0003").await.unwrap(), 2);
+        assert!(cursor.seek("k0003").await.unwrap());
         assert_eq!(next(&mut cursor).await.as_deref(), Some("k0003"));
-        // Across many key batches, none of them hydrated.
-        assert_eq!(cursor.skip_below("k0150").await.unwrap(), 146);
+        // Across many key batches, none of them hydrated: the seek answers
+        // from the keys, and only `next` hydrates the row it found.
+        assert!(cursor.seek("k0150").await.unwrap());
+        assert_eq!(cursor.chunks, 1);
         assert_eq!(next(&mut cursor).await.as_deref(), Some("k0150"));
-        // A target at or below where the walk is passes nothing.
-        assert_eq!(cursor.skip_below("k0151").await.unwrap(), 0);
-        assert_eq!(cursor.skip_below("k0100").await.unwrap(), 0);
+        assert_eq!(cursor.chunks, 2);
+        // A target at the walk's position is found; one below it is not
+        // there, and the walk stays where it is.
+        assert!(cursor.seek("k0151").await.unwrap());
+        assert!(!cursor.seek("k0100").await.unwrap());
         assert_eq!(next(&mut cursor).await.as_deref(), Some("k0151"));
-        // An id between two keys lands on the next key.
-        assert_eq!(cursor.skip_below("k0160a").await.unwrap(), 9);
+        // An id between two keys is a miss that hydrates nothing; the walk
+        // stands at the next key.
+        assert!(!cursor.seek("k0160a").await.unwrap());
+        assert_eq!(cursor.chunks, 2);
         assert_eq!(next(&mut cursor).await.as_deref(), Some("k0161"));
         // Past the end.
-        assert_eq!(cursor.skip_below("z").await.unwrap(), 38);
+        assert!(!cursor.seek("z").await.unwrap());
         assert_eq!(next(&mut cursor).await, None);
-        assert_eq!(cursor.skip_below("zz").await.unwrap(), 0);
+        assert!(!cursor.seek("zz").await.unwrap());
     }
 
     /// The ordered rows equal the concat-then-take's, schema and values,

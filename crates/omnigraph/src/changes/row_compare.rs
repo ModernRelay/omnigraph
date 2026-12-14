@@ -397,19 +397,23 @@ impl OrderedRows {
         })
     }
 
-    /// Pass over every row whose id sorts below `target`, reading only the
-    /// walk's narrow keys for the rows it has not yet hydrated
-    /// ([`OrderedRowCursor::skip_below`]). The next row this walk answers
-    /// is the first whose id is `target` or above.
-    pub(crate) async fn skip_below(&mut self, target: &str) -> Result<u64> {
+    /// The row whose id is `id`, if the walk holds one. Every row below `id`
+    /// is passed over by the walk's narrow keys alone
+    /// ([`OrderedRowCursor::seek`]), and a row is hydrated only when its key
+    /// is `id`, so a miss hydrates nothing. Either way, the next row this walk
+    /// answers is the first whose id is above `id`.
+    pub(crate) async fn take(&mut self, id: &str) -> Result<Option<RawRow>> {
         if let Some(row) = &self.pending {
-            if row.id.as_str() >= target {
-                return Ok(0);
+            match row.id.as_str().cmp(id) {
+                std::cmp::Ordering::Greater => return Ok(None),
+                std::cmp::Ordering::Equal => return Ok(self.pending.take()),
+                std::cmp::Ordering::Less => self.pending = None,
             }
-            self.pending = None;
-            return Ok(1 + self.rows.skip_below(target).await?);
         }
-        self.rows.skip_below(target).await
+        if !self.rows.seek(id).await? {
+            return Ok(None);
+        }
+        self.pop().await
     }
 
     pub(crate) async fn peek(&mut self) -> Result<Option<&RawRow>> {
