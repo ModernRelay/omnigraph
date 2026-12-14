@@ -71,6 +71,11 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `/graphs/{graph_id}/export` | Stream a branch snapshot |
 | `GET /graphs/{graph_id}/access` | The caller's actor and allowed actions (`?branch=`, `&target_branch=`); check before a write instead of learning from a 403 |
 
+Use only documented keys. Put `branch` in the body for JSON loads, mutations
+and stored queries, and in the URL for raw NDJSON loads. For a merge preview
+send `"dry_run": true` in the JSON body. Unknown JSON request fields and
+branch selectors return `400`. Older servers can ignore them and write to `main`.
+
 Every request to a graph, registry or deployment route must carry exactly one
 `Omnigraph-Http-Api: 0.14` header; a missing, repeated or other value is
 refused with `400 api_contract_mismatch` before graph access. Responses carry

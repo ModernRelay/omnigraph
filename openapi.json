@@ -15457,7 +15457,8 @@
             "type": "string",
             "description": "Name of the new branch. Must not already exist."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "BranchDeleteOutput": {
         "type": "object",
@@ -15683,7 +15684,8 @@
             ],
             "description": "Target branch that will receive the merge. Defaults to `main`."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "BranchOutcomeOutput": {
         "oneOf": [
@@ -15890,7 +15892,8 @@
               "type": "string"
             }
           }
-        }
+        },
+        "additionalProperties": false
       },
       "ChangeBlockOutput": {
         "type": "object",
@@ -17335,7 +17338,8 @@
               }
             ]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "InvokeStoredQueryOutput": {
         "oneOf": [
@@ -17367,7 +17371,7 @@
             "description": "The kind the caller expects: `Some(false)` for\n`omnigraph query <name>`, `Some(true)` for `omnigraph mutate <name>`.\nWhen set and it disagrees with the stored query's actual kind, the\nserver rejects the call (400) so the verb asserts the kind. `None`\n(the default) skips the check — preserving older clients and aliases."
           },
           "params": {
-            "description": "JSON object whose keys match the stored query's declared parameters."
+            "description": "JSON object keyed by declared parameter name. Unknown names are\nrejected even when the omitted parameter is nullable."
           },
           "snapshot": {
             "type": [
@@ -17376,7 +17380,8 @@
             ],
             "description": "Snapshot id to read from (read queries only — rejected for a stored\nmutation). Mutually exclusive with `branch`."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "KeyConflictOutput": {
         "type": "object",
