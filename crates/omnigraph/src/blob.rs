@@ -29,6 +29,8 @@ use crate::db::{Omnigraph, ReadTarget, ResolvedTarget};
 use crate::error::{OmniError, Result};
 use crate::seams::{decide_seam, fail};
 
+pub(crate) mod value;
+
 /// Inclusive raw-byte ceiling for one configured or input external Blob URI.
 ///
 /// This is checked before trimming, URL parsing, percent decoding, or file

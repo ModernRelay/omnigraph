@@ -1,10 +1,7 @@
 mod sort_input;
 
 use crate::storage_layer::WriteBudget;
-use arrow_array::{
-    Array, ArrayRef, LargeBinaryArray, RecordBatch, StringArray, StructArray, UInt64Array,
-    builder::StringBuilder,
-};
+use arrow_array::{Array, ArrayRef, RecordBatch, StringArray, StructArray, UInt64Array};
 use arrow_schema::SchemaRef;
 use datafusion::common::{
     DataFusionError,
@@ -26,7 +23,6 @@ use datafusion::physical_plan::{
 use datafusion::prelude::Expr;
 use futures::{StreamExt, TryStreamExt, future::BoxFuture};
 use lance::Dataset;
-use lance::blob::BlobArrayBuilder;
 use lance::dataset::index::DatasetIndexRemapperOptions;
 use lance::dataset::optimize::IndexRemapperOptions;
 use lance::dataset::optimize::{
@@ -69,6 +65,9 @@ use omnigraph_compiler::SystemColumns;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::{num::NonZero, sync::Arc};
 
+use crate::blob::value::{
+    BlobValue, BlobValueBuilder, BlobValues, LanceBlobWriter, lance_blob_input,
+};
 use crate::blob::{
     BlobDescriptor, BlobDescriptorDecoder, ExternalBlobPolicy, NormalizedExternalBlobUri,
     StorageRootConflict, nested_blob_field,
@@ -1952,53 +1951,6 @@ impl PreflightedExternalBlob {
         crate::instrumentation::record_external_blob_payload_read();
         Ok(Arc::<[u8]>::from(bytes.as_ref()))
     }
-
-    async fn read_range(&self, offset: u64, length: Option<u64>) -> Result<Arc<[u8]>> {
-        let payload_size = self.range_size(offset, length)?;
-        let end_u64 = offset.checked_add(payload_size).ok_or_else(|| {
-            OmniError::external_blob_source(
-                self.normalized_uri.as_str(),
-                "external Blob range overflows u64",
-            )
-        })?;
-        if end_u64 > self.object_size {
-            return Err(OmniError::external_blob_source(
-                self.normalized_uri.as_str(),
-                format!(
-                    "external Blob range {offset}..{end_u64} exceeds object size {}",
-                    self.object_size
-                ),
-            ));
-        }
-        if offset == 0 && end_u64 == self.object_size {
-            return self.read_full().await;
-        }
-        if payload_size == 0 {
-            return Ok(Arc::<[u8]>::from([]));
-        }
-        let start = usize::try_from(offset).map_err(|_| {
-            OmniError::external_blob_source(
-                self.normalized_uri.as_str(),
-                "external Blob range start does not fit usize",
-            )
-        })?;
-        let end = usize::try_from(end_u64).map_err(|_| {
-            OmniError::external_blob_source(
-                self.normalized_uri.as_str(),
-                "external Blob range end does not fit usize",
-            )
-        })?;
-        let bytes = self
-            .store
-            .read_one_range(&self.path, start..end)
-            .await
-            .map_err(|error| {
-                OmniError::external_blob_source(self.normalized_uri.as_str(), error.to_string())
-            })?;
-        crate::instrumentation::record_blob_payload_read();
-        crate::instrumentation::record_external_blob_payload_read();
-        Ok(Arc::<[u8]>::from(bytes.as_ref()))
-    }
 }
 
 /// Effect-free, operation-wide proof for every external Blob URI admitted by
@@ -2011,8 +1963,6 @@ pub(crate) struct ExternalBlobPreflight {
     // every planning/publish pass.
     by_input: Arc<HashMap<String, Arc<PreflightedExternalBlob>>>,
 }
-
-pub(crate) type ExternalBlobPayloadCache = HashMap<(String, u64, Option<u64>), Arc<[u8]>>;
 
 /// The managed payloads of one Blob column, in the order of the row ids given
 /// to [`TableStore::managed_blob_payloads`]. The reader takes one per managed
@@ -2070,64 +2020,18 @@ impl ManagedBlobPayloads<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ExternalBlobRangeRequest {
-    uri: String,
-    offset: u64,
-    length: Option<u64>,
-}
-
-/// Descriptor-only accounting for the exact persisted Blob cells a branch
-/// merge will carry. The first pass stores only bounded external requests and
-/// a scalar managed-byte total; it never retains source rows or payloads.
+/// Descriptor-only accounting for the persisted Blob cells a branch merge
+/// will carry: the managed bytes it reads and rewrites. A stored external
+/// reference is carried unread (`crate::blob::value`) and counts nothing. The
+/// first pass retains no source rows or payloads.
 #[derive(Debug, Default)]
 pub(crate) struct PersistedBlobSelection {
     managed_payload_bytes: u64,
-    external: Vec<ExternalBlobRangeRequest>,
-    retained_uri_metadata_bytes: u64,
 }
 
 impl PersistedBlobSelection {
     pub(crate) fn include_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         append_persisted_blob_selection(self, batch)
-    }
-
-    pub(crate) fn external_cell_count(&self) -> usize {
-        self.external.len()
-    }
-
-    fn push_external(&mut self, uri: String, offset: u64, length: Option<u64>) -> Result<()> {
-        let next_count = self.external.len().checked_add(1).ok_or_else(|| {
-            OmniError::manifest_internal("external Blob reference count overflow")
-        })?;
-        if next_count > KEYED_WRITE_MAX_ROWS {
-            return Err(OmniError::resource_limit(
-                EXTERNAL_BLOB_REFERENCE_RESOURCE,
-                KEYED_WRITE_MAX_ROWS as u64,
-                next_count as u64,
-            ));
-        }
-        let retained = retained_string_bytes(&uri)?;
-        let next_metadata = self
-            .retained_uri_metadata_bytes
-            .checked_add(retained)
-            .ok_or_else(|| {
-                OmniError::manifest_internal("external Blob URI metadata byte count overflow")
-            })?;
-        if next_metadata > KEYED_WRITE_MAX_BYTES {
-            return Err(OmniError::resource_limit(
-                EXTERNAL_BLOB_URI_METADATA_RESOURCE,
-                KEYED_WRITE_MAX_BYTES,
-                next_metadata,
-            ));
-        }
-        self.retained_uri_metadata_bytes = next_metadata;
-        self.external.push(ExternalBlobRangeRequest {
-            uri,
-            offset,
-            length,
-        });
-        Ok(())
     }
 
     fn add_managed_payload(&mut self, length: u64) -> Result<()> {
@@ -2140,25 +2044,8 @@ impl PersistedBlobSelection {
         Ok(())
     }
 
-    pub(crate) fn materialized_payload_bytes(
-        &self,
-        preflight: &ExternalBlobPreflight,
-    ) -> Result<u64> {
-        self.external
-            .iter()
-            .try_fold(self.managed_payload_bytes, |total, request| {
-                total
-                    .checked_add(
-                        preflight
-                            .entry(&request.uri)?
-                            .range_size(request.offset, request.length)?,
-                    )
-                    .ok_or_else(|| {
-                        OmniError::manifest_internal(
-                            "materialized Blob payload byte count overflow",
-                        )
-                    })
-            })
+    pub(crate) fn materialized_payload_bytes(&self) -> u64 {
+        self.managed_payload_bytes
     }
 }
 
@@ -2322,20 +2209,6 @@ impl TableStore {
     ) -> Result<ExternalBlobPreflight> {
         self.preflight_external_blob_uri_iter(uris.len(), uris.iter().map(String::as_str))
             .await
-    }
-
-    pub(crate) async fn preflight_persisted_blob_selection(
-        &self,
-        selection: &PersistedBlobSelection,
-    ) -> Result<ExternalBlobPreflight> {
-        self.preflight_external_blob_uri_iter(
-            selection.external_cell_count(),
-            selection
-                .external
-                .iter()
-                .map(|request| request.uri.as_str()),
-        )
-        .await
     }
 
     async fn preflight_external_blob_uri_iter<'a>(
@@ -2728,7 +2601,7 @@ impl TableStore {
         }
         let has_blob_columns = ds.schema().fields_pre_order().any(|field| field.is_blob());
         if has_blob_columns {
-            let arrow_schema: SchemaRef = Arc::new(ds.schema().into());
+            let arrow_schema = crate::blob::value::blob_value_schema(&ds.schema().into());
             let raw: SendableRecordBatchStream =
                 Self::scan_stream_with(ds, None, None, None, true, |scanner| {
                     // The byte cap sees compact blob descriptors, not payload.
@@ -2791,37 +2664,10 @@ impl TableStore {
         Box::pin(RecordBatchStreamAdapter::new(schema, materialized))
     }
 
-    /// Branch-merge sibling that reuses normalized external payloads only
-    /// within the caller's current bounded staging chunk.
-    pub(crate) async fn materialize_blob_batch_bounded_with_preflight_cache(
-        &self,
-        ds: &Dataset,
-        batch: RecordBatch,
-        max_blob_bytes: u64,
-        external_preflight: &ExternalBlobPreflight,
-        external_payloads: &mut ExternalBlobPayloadCache,
-    ) -> Result<RecordBatch> {
-        let row_ids = batch
-            .column_by_name("_rowid")
-            .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
-            .ok_or_else(|| {
-                OmniError::manifest_internal("expected _rowid column when materializing Blobs")
-            })?
-            .values()
-            .to_vec();
-        self.materialize_blob_batch_with_row_ids(
-            ds,
-            ds.schema(),
-            batch,
-            &row_ids,
-            Some(max_blob_bytes),
-            Some(external_preflight),
-            Some(external_payloads),
-        )
-        .await
-    }
-
-    async fn materialize_blob_batch_with_limit(
+    /// A one-row-at-a-time rewrite's Blob values, as
+    /// [`Self::materialize_blob_batch_with_row_ids`] builds them, refused
+    /// before any read when the managed payload exceeds `max_blob_bytes`.
+    pub(crate) async fn materialize_blob_batch_with_limit(
         &self,
         ds: &Dataset,
         batch: RecordBatch,
@@ -2844,15 +2690,15 @@ impl TableStore {
             batch,
             &row_ids,
             Some(max_blob_bytes),
-            None,
-            None,
         )
         .await
     }
 
     /// Rebuild the Blob columns of `batch`, the `carried` projection of `ds`'s
-    /// schema, from explicit stable `row_ids`: the sibling of
-    /// `materialize_blob_batch_with_limit` for a predicate scan that omits Blobs.
+    /// schema, from explicit stable `row_ids` as a write's Blob values
+    /// (`crate::blob::value`): a managed cell is read, a stored external
+    /// reference is carried unread. Returns `carried` with its Blob columns
+    /// typed as values.
     async fn materialize_blob_batch_with_row_ids(
         &self,
         ds: &Dataset,
@@ -2860,8 +2706,6 @@ impl TableStore {
         batch: RecordBatch,
         row_ids: &[u64],
         max_blob_bytes: Option<u64>,
-        supplied_external_preflight: Option<&ExternalBlobPreflight>,
-        supplied_external_payloads: Option<&mut ExternalBlobPayloadCache>,
     ) -> Result<RecordBatch> {
         if batch.num_rows() != row_ids.len() {
             return Err(OmniError::manifest_internal(format!(
@@ -2871,39 +2715,14 @@ impl TableStore {
             )));
         }
 
-        let schema: SchemaRef = Arc::new(carried.into());
-        let owned_external_preflight;
-        let external_preflight = match supplied_external_preflight {
-            Some(preflight) => {
-                self.validate_persisted_blob_batch_preflight(
-                    carried,
-                    &batch,
-                    max_blob_bytes,
-                    preflight,
-                )?;
-                preflight
-            }
-            None => {
-                owned_external_preflight = self
-                    .preflight_persisted_blob_batch(carried, &batch, max_blob_bytes)
-                    .await?;
-                &owned_external_preflight
-            }
-        };
-        // Payload reuse is scoped to this already-bounded materialized batch.
-        // Keeping it out of ExternalBlobPreflight prevents a long branch merge
-        // from retaining every distinct copied object for the operation's
-        // lifetime.
-        let mut owned_external_payloads = ExternalBlobPayloadCache::new();
-        let external_payloads = supplied_external_payloads.unwrap_or(&mut owned_external_payloads);
+        let schema = crate::blob::value::blob_value_schema(&carried.into());
+        self.check_persisted_blob_payload(carried, &batch, max_blob_bytes)?;
         let mut columns = Vec::with_capacity(schema.fields().len());
         for field in schema.fields() {
-            let lance_field = lance::datatypes::Field::try_from(field.as_ref())
-                .map_err(OmniError::lance_internal)?;
             let column = batch.column_by_name(field.name()).ok_or_else(|| {
                 OmniError::manifest_internal(format!("batch missing column '{}'", field.name()))
             })?;
-            if lance_field.is_blob() {
+            if crate::blob::value::is_blob_field(field) {
                 let descriptions =
                     column
                         .as_any()
@@ -2915,15 +2734,8 @@ impl TableStore {
                             ))
                         })?;
                 columns.push(
-                    self.rebuild_blob_column(
-                        ds,
-                        field.name(),
-                        descriptions,
-                        row_ids,
-                        external_preflight,
-                        external_payloads,
-                    )
-                    .await?,
+                    self.rebuild_blob_column(ds, field.name(), descriptions, row_ids)
+                        .await?,
                 );
             } else {
                 columns.push(column.clone());
@@ -2933,27 +2745,13 @@ impl TableStore {
         RecordBatch::try_new(schema, columns).map_err(OmniError::arrow_internal)
     }
 
-    async fn preflight_persisted_blob_batch(
+    fn check_persisted_blob_payload(
         &self,
         carried: &LanceSchema,
         batch: &RecordBatch,
         max_blob_bytes: Option<u64>,
-    ) -> Result<ExternalBlobPreflight> {
-        let mut selection = PersistedBlobSelection::default();
-        selection.include_batch(batch)?;
-        let external = self.preflight_persisted_blob_selection(&selection).await?;
-        self.validate_persisted_blob_batch_preflight(carried, batch, max_blob_bytes, &external)?;
-        Ok(external)
-    }
-
-    fn validate_persisted_blob_batch_preflight(
-        &self,
-        carried: &LanceSchema,
-        batch: &RecordBatch,
-        max_blob_bytes: Option<u64>,
-        external: &ExternalBlobPreflight,
     ) -> Result<()> {
-        let total = self.persisted_blob_payload_bytes(carried, batch, external)?;
+        let total = self.persisted_blob_payload_bytes(carried, batch)?;
         if let Some(limit) = max_blob_bytes
             && total > limit
         {
@@ -2966,11 +2764,12 @@ impl TableStore {
         Ok(())
     }
 
+    /// The managed payload bytes a rewrite of `batch`'s persisted Blob cells
+    /// reads. A stored external reference is carried unread and counts nothing.
     fn persisted_blob_payload_bytes(
         &self,
         carried: &LanceSchema,
         batch: &RecordBatch,
-        external: &ExternalBlobPreflight,
     ) -> Result<u64> {
         let mut total = 0_u64;
         for field in carried.fields_pre_order().filter(|field| field.is_blob()) {
@@ -2985,67 +2784,16 @@ impl TableStore {
                 })?;
             let decoder = BlobDescriptorDecoder::try_new(descriptions)?;
             for row in 0..descriptions.len() {
-                let bytes = match decoder.classify(row)? {
-                    BlobDescriptor::Null => 0,
-                    BlobDescriptor::Managed { length } => length,
-                    BlobDescriptor::External {
-                        uri,
-                        offset,
-                        length,
-                    } => external.entry(&uri)?.range_size(offset, length)?,
-                };
-                total = total.checked_add(bytes).ok_or_else(|| {
-                    OmniError::manifest_internal("materialized Blob payload byte count overflow")
-                })?;
-            }
-        }
-        Ok(total)
-    }
-
-    /// Name the carried cell behind an update scan's policy refusal: the first
-    /// refused stored reference in the preflight's order (columns, then rows).
-    /// `None` when none is refused, and the caller keeps its error.
-    fn stored_external_blob_denial(
-        &self,
-        carried: &LanceSchema,
-        batch: &RecordBatch,
-        key_column: Option<&str>,
-        table_key: &str,
-    ) -> Option<OmniError> {
-        let ids = batch
-            .column_by_name(key_column?)?
-            .as_any()
-            .downcast_ref::<StringArray>()?;
-        for field in carried.fields_pre_order().filter(|field| field.is_blob()) {
-            let descriptions = batch
-                .column_by_name(&field.name)?
-                .as_any()
-                .downcast_ref::<StructArray>()?;
-            let decoder = BlobDescriptorDecoder::try_new(descriptions).ok()?;
-            for row in 0..descriptions.len() {
-                let BlobDescriptor::External { uri, .. } = decoder.classify(row).ok()? else {
-                    continue;
-                };
-                if let Err(OmniError::ExternalBlobPolicy { uri, reason }) =
-                    self.external_blob_policy.authorize(&uri)
-                {
-                    let reason = match self.external_blob_policy.as_ref() {
-                        ExternalBlobPolicy::Deny => {
-                            "the graph's external Blob policy admits no source".to_string()
-                        }
-                        ExternalBlobPolicy::Allow { .. } => reason,
-                    };
-                    return Some(OmniError::StoredExternalBlobDenied {
-                        type_key: table_key.to_string(),
-                        entity_id: ids.is_valid(row).then(|| ids.value(row))?.to_string(),
-                        property: field.name.clone(),
-                        uri,
-                        reason,
-                    });
+                if let BlobDescriptor::Managed { length } = decoder.classify(row)? {
+                    total = total.checked_add(length).ok_or_else(|| {
+                        OmniError::manifest_internal(
+                            "materialized Blob payload byte count overflow",
+                        )
+                    })?;
                 }
             }
         }
-        None
+        Ok(total)
     }
 
     /// Conservative pre-read size for a persisted descriptor batch. The raw
@@ -3056,10 +2804,9 @@ impl TableStore {
         &self,
         ds: &Dataset,
         batch: &RecordBatch,
-        external: &ExternalBlobPreflight,
         max_blob_bytes: u64,
     ) -> Result<WriteBatchBytes> {
-        let payload = self.persisted_blob_payload_bytes(ds.schema(), batch, external)?;
+        let payload = self.persisted_blob_payload_bytes(ds.schema(), batch)?;
         if payload > max_blob_bytes {
             return Err(OmniError::resource_limit(
                 MATERIALIZED_BLOB_PAYLOAD_BYTES,
@@ -3076,16 +2823,19 @@ impl TableStore {
         })
     }
 
+    /// One persisted Blob column as a write's Blob values: a managed cell's
+    /// bytes, read in one batched call, and a stored external reference
+    /// carried as its descriptor, never authorized, probed or read.
     async fn rebuild_blob_column(
         &self,
         ds: &Dataset,
         column_name: &str,
         descriptions: &StructArray,
         row_ids: &[u64],
-        external_preflight: &ExternalBlobPreflight,
-        external_payloads: &mut ExternalBlobPayloadCache,
     ) -> Result<ArrayRef> {
-        let mut builder = BlobArrayBuilder::new(row_ids.len());
+        use crate::blob::value::{BlobValue, BlobValueBuilder};
+
+        let mut builder = BlobValueBuilder::new(row_ids.len());
         let decoder = BlobDescriptorDecoder::try_new(descriptions)?;
         let mut descriptors = Vec::with_capacity(row_ids.len());
         let mut managed_row_ids = Vec::new();
@@ -3102,37 +2852,25 @@ impl TableStore {
 
         for descriptor in descriptors {
             match descriptor {
-                BlobDescriptor::Null => builder.push_null().map_err(OmniError::lance_internal)?,
+                BlobDescriptor::Null => builder.push(BlobValue::Null),
                 BlobDescriptor::Managed { length } => {
-                    builder
-                        .push_bytes(managed_blobs.next(length).await?)
-                        .map_err(OmniError::lance_internal)?;
+                    builder.push(BlobValue::Data(managed_blobs.next(length).await?.as_ref()));
                 }
                 BlobDescriptor::External {
                     uri,
                     offset,
                     length,
-                } => {
-                    let entry = external_preflight.entry(&uri)?;
-                    let key = (entry.normalized_uri.as_str().to_string(), offset, length);
-                    let bytes = match external_payloads.get(&key) {
-                        Some(bytes) => Arc::clone(bytes),
-                        None => {
-                            let bytes = entry.read_range(offset, length).await?;
-                            external_payloads.insert(key, Arc::clone(&bytes));
-                            bytes
-                        }
-                    };
-                    builder
-                        .push_bytes(bytes.as_ref())
-                        .map_err(OmniError::lance_internal)?;
-                }
+                } => builder.push(BlobValue::Stored {
+                    uri: &uri,
+                    offset,
+                    length,
+                }),
             }
         }
 
         managed_blobs.finish().await?;
 
-        builder.finish().map_err(OmniError::lance_internal)
+        Ok(builder.finish())
     }
 
     /// The one batched managed Blob read (`Dataset::read_blobs`): ordered,
@@ -4202,15 +3940,21 @@ impl TableStore {
             }
         }
 
-        // MergeInsertBuilder does not expose WriteParams and therefore cannot
-        // opt into Lance's `allow_external_blob_outside_bases` reference
-        // policy. Materialize URI-bearing source cells under the same byte
-        // ceiling before handing the still-logical blob array to Lance. This
-        // retains keyed fencing without an Append side door; Overwrite keeps
-        // Lance's external-reference behavior because it accepts WriteParams.
+        // A URI the write supplies is ingested here under the same byte
+        // ceiling, as a keyed write stores managed bytes for it. A carried
+        // stored reference stays a reference: the job is built with
+        // `allow_external_blob_outside_bases`, so Lance writes it back with no
+        // I/O (`crate::blob::value`).
         let batch = self
             .prepare_keyed_write_batch(type_key, batch, system_columns, write_budget)
             .await?;
+        let batch = lance_blob_input(
+            batch,
+            LanceBlobWriter::MergeInsert {
+                table_key: type_key,
+                id_column: system_columns.id,
+            },
+        )?;
 
         let merged_rows = batch.num_rows() as u64;
         let schema = batch.schema();
@@ -4360,7 +4104,10 @@ impl TableStore {
         let batch = self
             .prepare_keyed_write_batch(table_key, batch, system_columns, write_budget)
             .await?;
-        ensure_proven_insert_blobs_are_materialized(&batch, table_key)?;
+        // A supplied URI is ingested above, so the only references left are
+        // carried ones; a prepared descriptor, which could name a source
+        // branch's file as managed data, is refused by its shape.
+        let batch = lance_blob_input(batch, LanceBlobWriter::Append)?;
 
         let mut filter_builder = KeyExistenceFilterBuilder::new(vec![id_field_id]);
         for id in &source_ids {
@@ -4394,7 +4141,9 @@ impl TableStore {
         let params = WriteParams {
             mode: WriteMode::Append,
             file_writer_options: Some(budgeted_file_writer_options(write_budget)),
-            allow_external_blob_outside_bases: false,
+            // A carried stored reference is written back as it is stored, with
+            // no I/O (`crate::blob::value`).
+            allow_external_blob_outside_bases: true,
             auto_cleanup: None,
             skip_auto_cleanup: true,
             ..Default::default()
@@ -4531,7 +4280,10 @@ impl TableStore {
         system_columns: SystemColumns,
     ) -> Result<RecordBatch> {
         self.validate_keyed_write_batch(table_key, &batch, system_columns)?;
-        canonicalize_external_blob_inputs(batch, preflight)
+        lance_blob_input(
+            canonicalize_external_blob_inputs(batch, preflight)?,
+            LanceBlobWriter::Overwrite,
+        )
     }
 
     /// Validate one physical v6 graph-table batch without staging files or
@@ -4694,6 +4446,12 @@ impl TableStore {
             // when the source covers every column or carries a Blob.
             builder.write_mode(MergeInsertWriteMode::RewriteColumns);
         }
+        // A carried stored reference is outside the table's bases; Lance stores
+        // it as the same external descriptor without opening it.
+        builder.with_params(&WriteParams {
+            allow_external_blob_outside_bases: true,
+            ..Default::default()
+        });
         builder.conflict_retries(0);
         builder.source_dedupe_behavior(SourceDedupeBehavior::Fail);
         let uncommitted = builder
@@ -4740,7 +4498,6 @@ impl TableStore {
         source: &Dataset,
         type_key: &str,
         interval: &ProvenInsertInterval,
-        external_preflight: &ExternalBlobPreflight,
         system_columns: SystemColumns,
         write_budget: WriteBudget,
     ) -> Result<SendableRecordBatchStream> {
@@ -4752,7 +4509,7 @@ impl TableStore {
             )
             .map_err(|error| error.with_context(format!("proven insert scan of {type_key}")))?;
 
-        let output_schema: SchemaRef = Arc::new(source.schema().into());
+        let output_schema = crate::blob::value::blob_value_schema(&source.schema().into());
         let has_blob_columns = source
             .schema()
             .fields_pre_order()
@@ -4795,9 +4552,8 @@ impl TableStore {
                 0_usize,
                 source.clone(),
                 self.clone(),
-                external_preflight.clone(),
             ),
-            move |(mut raw, mut current, mut offset, source, store, external_preflight)| async move {
+            move |(mut raw, mut current, mut offset, source, store)| async move {
                 loop {
                     if let Some(batch) = current.as_ref()
                         && offset < batch.num_rows()
@@ -4830,15 +4586,10 @@ impl TableStore {
                                 descriptors,
                                 &[row_id],
                                 Some(write_budget.bytes()),
-                                Some(&external_preflight),
-                                None,
                             )
                             .await
                             .map_err(OmniError::into_datafusion_external)?;
-                        return Ok(Some((
-                            materialized,
-                            (raw, current, offset, source, store, external_preflight),
-                        )));
+                        return Ok(Some((materialized, (raw, current, offset, source, store))));
                     }
 
                     match raw.try_next().await? {
@@ -6712,19 +6463,18 @@ impl TableStore {
     /// A first scan evaluates `filter` with blob columns excluded and retains
     /// stable row ids, so the matched rows' non-blob bytes are charged before
     /// any descriptor is read. Full descriptor rows are then taken by those
-    /// ids without a filter, and only their payloads are rebuilt as logical
-    /// [`BlobArrayBuilder`] columns. Pending rows already carry logical blob
-    /// arrays; both sides have the dataset's full logical schema before the
-    /// existing shadow union. The resulting batch is therefore valid for either
+    /// ids without a filter, and only their managed payloads are read: both
+    /// sides hold a write's Blob values (`crate::blob::value`), the committed
+    /// rows built from their descriptors, before the existing shadow union. The resulting batch is therefore valid for either
     /// of Lance's merge plans, making physical index presence a performance
     /// detail rather than a correctness precondition.
     ///
     /// `omit_blob_columns` names Blob columns the caller replaces wholesale
     /// (an update's assigned Blobs). Their old cells are never taken, probed,
     /// authorized or read, and both sides return the dataset's schema without
-    /// them, in schema order. Every other Blob column is carried: a stored
-    /// external reference there must pass the graph's external Blob policy,
-    /// and a refusal names the row as [`OmniError::StoredExternalBlobDenied`].
+    /// them, in schema order. Every other Blob column is carried: a managed
+    /// cell is read, and a stored external reference keeps its descriptor
+    /// without its object being authorized, probed or read.
     pub async fn scan_with_pending_materialized_blobs(
         &self,
         committed_ds: &Dataset,
@@ -6905,24 +6655,12 @@ impl TableStore {
                 .materialize_blob_batch_with_row_ids(
                     committed_ds,
                     &carried,
-                    descriptors.clone(),
+                    descriptors,
                     &row_ids,
                     Some(payload_budget),
-                    None,
-                    None,
                 )
                 .await
             {
-                Err(error @ OmniError::ExternalBlobPolicy { .. }) => {
-                    return Err(self
-                        .stored_external_blob_denial(
-                            &carried,
-                            &descriptors,
-                            key_column,
-                            account.table_key(),
-                        )
-                        .unwrap_or(error));
-                }
                 Err(OmniError::ResourceLimitExceeded {
                     ref resource,
                     actual,
@@ -6963,14 +6701,15 @@ impl TableStore {
     /// omitted column. Otherwise the matched rows' omitted columns are taken by
     /// `_rowid` (vectors and Blob descriptors, never a payload), which a row
     /// rewrite needs anyway: their managed Blob lengths complete the estimate,
-    /// and a stored external reference selects the patch whatever the
-    /// estimate, because only the patch keeps it without reading or refusing
-    /// it. (On a vector-only table the bound is the whole estimate.)
+    /// and a stored ranged external reference selects the patch whatever the
+    /// estimate, because Lance's merge-insert cannot store its range and a row
+    /// rewrite refuses it. (On a vector-only table the bound is the whole
+    /// estimate.)
     ///
     /// A patch returns the carried columns, schema order, for validation; the
     /// patch source is cut from them at staging. Rows rebuild the taken Blobs,
     /// as [`Self::scan_with_pending_materialized_blobs`] does, and return the
-    /// dataset's full logical schema. The caller holds no pending row of the
+    /// dataset's full schema with its Blob columns typed as a write's values. The caller holds no pending row of the
     /// table, so this scan has no merge-shadow side.
     pub async fn scan_update_matches(
         &self,
@@ -7103,7 +6842,7 @@ impl TableStore {
         } else {
             carried_names.clone()
         };
-        let full: SchemaRef = Arc::new(schema.into());
+        let full = crate::blob::value::blob_value_schema(&schema.into());
         let mut account = PendingScanAccount::new(budget)?;
         let scan_rows = account.next_scan_rows();
         let scan_bytes = account.next_scan_bytes();
@@ -7263,7 +7002,9 @@ impl TableStore {
                             cost.managed_blob_bytes =
                                 cost.managed_blob_bytes.saturating_add(length);
                         }
-                        BlobDescriptor::External { .. } => cost.external_blob = true,
+                        BlobDescriptor::External { length, .. } => {
+                            cost.ranged_external_blob |= length.is_some();
+                        }
                     }
                 }
             }
@@ -7345,8 +7086,6 @@ impl TableStore {
                 omitted,
                 row_ids,
                 Some(payload_budget),
-                None,
-                None,
             )
             .await?
         } else {
@@ -7764,8 +7503,10 @@ pub struct UpdateWriteCost {
     /// next reconciliation, so reads of the column scan those fragments: one
     /// read of the column over them is added to the patch's cost.
     pub indexed_assigned_row_bytes: u64,
-    /// An omitted Blob column of a matched row holds an external reference.
-    pub external_blob: bool,
+    /// An omitted Blob column of a matched row holds a ranged external
+    /// reference, which only the patch keeps: Lance's merge-insert would store
+    /// the whole object, so a row rewrite refuses to carry it.
+    pub ranged_external_blob: bool,
     /// The mutation writes another table, so the update patches.
     pub rows_disallowed: bool,
     /// The row rewrite would exceed the write budget, so the update patches.
@@ -7791,11 +7532,11 @@ impl UpdateWriteCost {
             + u128::from(self.managed_blob_bytes)
     }
 
-    /// A stored external reference takes the patch, which keeps it unread;
+    /// A stored ranged external reference takes the patch, which keeps it;
     /// so does a mutation that writes another table, or a row rewrite over
     /// the write budget. Otherwise the smaller cost wins.
     pub fn mode(&self) -> UpdateWriteMode {
-        if self.external_blob
+        if self.ranged_external_blob
             || self.rows_disallowed
             || self.rows_over_budget
             || self.patch_bytes() < self.rows_bytes()
@@ -7872,10 +7613,6 @@ impl PendingScanAccount {
             .check(MATERIALIZED_BLOB_PAYLOAD_BYTES, account.payload_bytes)?;
         account.add_usage(budget.initial.rows, budget.initial.bytes)?;
         Ok(account)
-    }
-
-    fn table_key(&self) -> &str {
-        &self.table_key
     }
 
     /// [`Self::retain`] each batch in order.
@@ -8192,7 +7929,7 @@ pub(crate) fn write_batch_bytes(batch: &RecordBatch) -> Result<WriteBatchBytes> 
         if descriptions.column_by_name("data").is_none() {
             continue;
         }
-        let input = logical_blob_input(descriptions, field.name())?;
+        let input = BlobValues::try_new(descriptions, field.name())?;
         let capacity = u64::try_from(input.data.values().capacity())
             .map_err(|_| OmniError::manifest_internal("Blob buffer capacity exceeds u64"))?;
         bytes.rows = bytes.rows.checked_sub(capacity).ok_or_else(|| {
@@ -8211,53 +7948,10 @@ pub(crate) fn write_batch_bytes(batch: &RecordBatch) -> Result<WriteBatchBytes> 
     Ok(bytes)
 }
 
-struct LogicalBlobInput<'a> {
-    data: &'a LargeBinaryArray,
-    uris: &'a StringArray,
-}
-
-fn logical_blob_input<'a>(
-    descriptions: &'a StructArray,
-    field_name: &str,
-) -> Result<LogicalBlobInput<'a>> {
-    let fields = descriptions.fields();
-    let exact_shape = fields.len() == 2
-        && fields[0].name() == "data"
-        && fields[0].data_type() == &arrow_schema::DataType::LargeBinary
-        && fields[0].is_nullable()
-        && fields[1].name() == "uri"
-        && fields[1].data_type() == &arrow_schema::DataType::Utf8
-        && fields[1].is_nullable();
-    if !exact_shape {
-        return Err(OmniError::manifest(format!(
-            "logical Blob input '{field_name}' must have exact nullable children data:LargeBinary and uri:Utf8; prepared storage descriptors are not accepted"
-        )));
-    }
-    let data = descriptions
-        .column(0)
-        .as_any()
-        .downcast_ref::<LargeBinaryArray>()
-        .ok_or_else(|| {
-            OmniError::manifest(format!(
-                "logical Blob input '{field_name}' has a non-LargeBinary data child"
-            ))
-        })?;
-    let uris = descriptions
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| {
-            OmniError::manifest(format!(
-                "logical Blob input '{field_name}' has a non-Utf8 uri child"
-            ))
-        })?;
-    Ok(LogicalBlobInput { data, uris })
-}
-
 /// Add persisted Blob-v2 descriptors to a bounded, descriptor-only operation
-/// selection without opening a target object. Managed lengths and exact
-/// external ranges survive this pass so branch merge neither undercounts
-/// carried bytes nor charges a small range as the whole external object.
+/// selection without opening a target object. Managed lengths survive this
+/// pass so a branch merge does not undercount the bytes it carries; a stored
+/// external reference is carried unread and adds nothing.
 fn append_persisted_blob_selection(
     selection: &mut PersistedBlobSelection,
     batch: &RecordBatch,
@@ -8279,27 +7973,18 @@ fn append_persisted_blob_selection(
             })?;
         let decoder = BlobDescriptorDecoder::try_new(descriptions)?;
         for row in 0..descriptions.len() {
-            match decoder.classify(row)? {
-                BlobDescriptor::Null => {}
-                BlobDescriptor::Managed { length } => {
-                    selection.add_managed_payload(length)?;
-                }
-                BlobDescriptor::External {
-                    uri,
-                    offset,
-                    length,
-                } => {
-                    selection.push_external(uri, offset, length)?;
-                }
+            if let BlobDescriptor::Managed { length } = decoder.classify(row)? {
+                selection.add_managed_payload(length)?;
             }
         }
     }
     Ok(())
 }
 
-/// Validate the exact logical Blob input shape and visit URI cells with
-/// multiplicity. Raw length is checked before the visitor can retain a copy.
-/// This function performs no object-store I/O.
+/// Validate the exact logical Blob input shape and visit the URI cells a write
+/// supplies, with multiplicity. A carried stored reference is not the write's
+/// input and is not visited. Raw length is checked before the visitor can
+/// retain a copy. This function performs no object-store I/O.
 fn visit_external_blob_uris<'a>(
     batch: &'a RecordBatch,
     mut visit: impl FnMut(&'a str) -> Result<()>,
@@ -8319,32 +8004,11 @@ fn visit_external_blob_uris<'a>(
                     field.name()
                 ))
             })?;
-        let input = logical_blob_input(descriptions, field.name())?;
-        for row in 0..descriptions.len() {
-            if descriptions.is_null(row) {
-                continue;
-            }
-            let has_data = input.data.is_valid(row);
-            let has_uri = input.uris.is_valid(row) && !input.uris.value(row).is_empty();
-            match (has_data, has_uri) {
-                (true, false) => {}
-                (false, true) => {
-                    let uri = input.uris.value(row);
-                    crate::blob::validate_external_blob_uri_raw_limit(uri)?;
-                    visit(uri)?;
-                }
-                (true, true) => {
-                    return Err(OmniError::manifest(format!(
-                        "Blob '{}' row {row} cannot contain both inline data and a URI",
-                        field.name()
-                    )));
-                }
-                (false, false) => {
-                    return Err(OmniError::manifest(format!(
-                        "non-null Blob '{}' row {row} contains neither data nor a URI",
-                        field.name()
-                    )));
-                }
+        let input = BlobValues::try_new(descriptions, field.name())?;
+        for row in 0..input.len() {
+            if let BlobValue::Uri(uri) = input.value(row, field.name())? {
+                crate::blob::validate_external_blob_uri_raw_limit(uri)?;
+                visit(uri)?;
             }
         }
     }
@@ -8359,25 +8023,17 @@ pub(crate) fn collect_external_blob_uris(batch: &RecordBatch) -> Result<Vec<Stri
     Ok(collector.into_vec())
 }
 
-/// Replace each logical URI cell with the canonical spelling admitted by the
-/// preflight while preserving parent validity and the original data child.
-/// This is descriptor-only: no external payload is read and inline values are
-/// not copied into a new binary buffer.
-fn canonicalize_external_blob_inputs(
-    batch: RecordBatch,
-    preflight: &ExternalBlobPreflight,
-) -> Result<RecordBatch> {
-    let external_uris = collect_external_blob_uris(&batch)?;
-    if external_uris.is_empty() {
-        return Ok(batch);
-    }
-
+/// Rebuild each Blob column of `batch` as a write's Blob values, `map`
+/// deciding every non-null cell. Inline values are copied once into the new
+/// data buffer.
+fn map_blob_values<F>(batch: RecordBatch, mut map: F) -> Result<RecordBatch>
+where
+    F: FnMut(BlobValue<'_>) -> Result<MappedBlobValue>,
+{
     let schema = batch.schema();
     let mut columns = Vec::with_capacity(batch.num_columns());
     for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        let lance_field =
-            lance::datatypes::Field::try_from(field.as_ref()).map_err(OmniError::lance_internal)?;
-        if !lance_field.is_blob() {
+        if !crate::blob::value::is_blob_field(field) {
             columns.push(column.clone());
             continue;
         }
@@ -8385,33 +8041,51 @@ fn canonicalize_external_blob_inputs(
             .as_any()
             .downcast_ref::<StructArray>()
             .ok_or_else(|| OmniError::manifest("logical Blob input is not a struct"))?;
-        let input = logical_blob_input(descriptions, field.name())?;
-        let mut uris = StringBuilder::with_capacity(descriptions.len(), 0);
-        for row in 0..descriptions.len() {
-            if input.uris.is_null(row) {
-                uris.append_null();
-            } else if descriptions.is_null(row) {
-                // Parent validity is the sole null signal. Preserve ignored
-                // child state exactly instead of consulting policy for it.
-                uris.append_value(input.uris.value(row));
-            } else {
-                let raw = input.uris.value(row);
-                let entry = preflight.entry(raw)?;
-                uris.append_value(entry.normalized_uri.as_str());
+        let input = BlobValues::try_new(descriptions, field.name())?;
+        let mut builder = BlobValueBuilder::new(input.len());
+        for row in 0..input.len() {
+            let value = input.value(row, field.name())?;
+            match map(value)? {
+                MappedBlobValue::Same => builder.push(value),
+                MappedBlobValue::Data(bytes) => builder.push(BlobValue::Data(bytes.as_ref())),
+                MappedBlobValue::Uri(uri) => builder.push(BlobValue::Uri(&uri)),
             }
         }
-        columns.push(Arc::new(StructArray::new(
-            descriptions.fields().clone(),
-            vec![Arc::new(input.data.clone()), Arc::new(uris.finish())],
-            descriptions.nulls().cloned(),
-        )) as ArrayRef);
+        columns.push(builder.finish());
     }
-    RecordBatch::try_new(schema, columns).map_err(OmniError::arrow_internal)
+    RecordBatch::try_new(crate::blob::value::blob_value_schema(&schema), columns)
+        .map_err(OmniError::arrow_internal)
 }
 
-/// Materialize logical external-URI Blob cells before keyed merge-insert.
+/// What [`map_blob_values`] makes of one cell.
+enum MappedBlobValue {
+    Same,
+    Data(Arc<[u8]>),
+    Uri(String),
+}
+
+/// Replace each URI cell the write supplies with the canonical spelling
+/// admitted by the preflight. This is descriptor-only: no external payload is
+/// read, and a carried stored reference is kept as it is.
+fn canonicalize_external_blob_inputs(
+    batch: RecordBatch,
+    preflight: &ExternalBlobPreflight,
+) -> Result<RecordBatch> {
+    if collect_external_blob_uris(&batch)?.is_empty() {
+        return Ok(batch);
+    }
+    map_blob_values(batch, |value| match value {
+        BlobValue::Uri(raw) => Ok(MappedBlobValue::Uri(
+            preflight.entry(raw)?.normalized_uri.as_str().to_string(),
+        )),
+        _ => Ok(MappedBlobValue::Same),
+    })
+}
+
+/// Materialize the URI cells a write supplies before keyed merge-insert.
 /// Preflight owns policy, normalization, shared-client setup, and HEAD. This
-/// pass charges every URI occurrence before its first payload read.
+/// pass charges every URI occurrence before its first payload read. A carried
+/// stored reference is not the write's input: it is kept, unread.
 async fn materialize_external_blob_inputs(
     batch: RecordBatch,
     max_payload_bytes: u64,
@@ -8430,116 +8104,28 @@ async fn materialize_external_blob_inputs(
         return Ok(batch);
     }
 
-    let schema = batch.schema();
-    let mut columns = Vec::with_capacity(batch.num_columns());
-    let mut external_payloads: HashMap<String, Arc<[u8]>> = HashMap::new();
-    for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        let lance_field =
-            lance::datatypes::Field::try_from(field.as_ref()).map_err(OmniError::lance_internal)?;
-        if !lance_field.is_blob() {
-            columns.push(column.clone());
-            continue;
-        }
-        let descriptions = column
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .ok_or_else(|| OmniError::manifest("logical Blob input is not a struct"))?;
-        let input = logical_blob_input(descriptions, field.name())?;
-        let mut builder = BlobArrayBuilder::new(descriptions.len());
-        for row in 0..descriptions.len() {
-            if descriptions.is_null(row) {
-                builder.push_null().map_err(OmniError::lance_internal)?;
-            } else if input.data.is_valid(row) {
-                builder
-                    .push_bytes(input.data.value(row))
-                    .map_err(OmniError::lance_internal)?;
-            } else {
-                let uri = input.uris.value(row);
-                let entry = preflight.entry(uri)?;
-                let normalized = entry.normalized_uri.as_str();
-                let bytes = match external_payloads.get(normalized) {
-                    Some(bytes) => Arc::clone(bytes),
-                    None => {
-                        let bytes = entry.read_full().await?;
-                        external_payloads.insert(normalized.to_string(), Arc::clone(&bytes));
-                        bytes
-                    }
-                };
-                builder
-                    .push_bytes(bytes.as_ref())
-                    .map_err(OmniError::lance_internal)?;
-            }
-        }
-        columns.push(builder.finish().map_err(OmniError::lance_internal)?);
-    }
-    RecordBatch::try_new(schema, columns).map_err(OmniError::arrow_internal)
-}
-
-/// The provenance scanner copies every source blob into a logical in-memory
-/// value before the proof-only adapter is selected. Refuse any prepared blob-v2
-/// descriptor or remaining URI here: Lance treats prepared descriptors as a
-/// passthrough, so `allow_external_blob_outside_bases = false` alone would not
-/// stop a future caller from smuggling a source-branch file reference into the
-/// target dataset.
-fn ensure_proven_insert_blobs_are_materialized(batch: &RecordBatch, table_key: &str) -> Result<()> {
-    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
-        let lance_field =
-            lance::datatypes::Field::try_from(field.as_ref()).map_err(OmniError::lance_internal)?;
-        if !lance_field.is_blob() {
-            continue;
-        }
-        let descriptions = column
-            .as_any()
-            .downcast_ref::<StructArray>()
-            .ok_or_else(|| {
-                OmniError::manifest_internal(format!(
-                    "proven insert blob '{}' on {table_key} is not a logical blob struct",
-                    field.name()
-                ))
-            })?;
-        if descriptions.column_by_name("kind").is_some() {
-            return Err(OmniError::manifest_internal(format!(
-                "proven insert blob '{}' on {table_key} retained a prepared descriptor",
-                field.name()
-            )));
-        }
-        let data = descriptions
-            .column_by_name("data")
-            .and_then(|array| array.as_any().downcast_ref::<LargeBinaryArray>())
-            .ok_or_else(|| {
-                OmniError::manifest_internal(format!(
-                    "proven insert blob '{}' on {table_key} is missing materialized data",
-                    field.name()
-                ))
-            })?;
-        let uris = descriptions
-            .column_by_name("uri")
-            .and_then(|array| array.as_any().downcast_ref::<StringArray>())
-            .ok_or_else(|| {
-                OmniError::manifest_internal(format!(
-                    "proven insert blob '{}' on {table_key} is missing its logical URI field",
-                    field.name()
-                ))
-            })?;
-        for row in 0..descriptions.len() {
-            if descriptions.is_null(row) {
-                continue;
-            }
-            if !data.is_valid(row) {
-                return Err(OmniError::manifest_internal(format!(
-                    "proven insert blob '{}' on {table_key} row {row} has no materialized bytes",
-                    field.name()
-                )));
-            }
-            if uris.is_valid(row) && !uris.value(row).is_empty() {
-                return Err(OmniError::manifest_internal(format!(
-                    "proven insert blob '{}' on {table_key} row {row} still references an external URI",
-                    field.name()
-                )));
-            }
+    // Each distinct object is read once, after every occurrence was charged.
+    let mut external_payloads: HashMap<&str, Arc<[u8]>> = HashMap::new();
+    for uri in &external_uris {
+        let entry = preflight.entry(uri)?;
+        let normalized = entry.normalized_uri.as_str();
+        if !external_payloads.contains_key(normalized) {
+            external_payloads.insert(normalized, entry.read_full().await?);
         }
     }
-    Ok(())
+    map_blob_values(batch, |value| match value {
+        BlobValue::Uri(uri) => {
+            let normalized = preflight.entry(uri)?.normalized_uri.as_str();
+            Ok(MappedBlobValue::Data(Arc::clone(
+                external_payloads.get(normalized).ok_or_else(|| {
+                    OmniError::manifest_internal(format!(
+                        "external Blob URI '{uri}' was not read before materialization"
+                    ))
+                })?,
+            )))
+        }
+        _ => Ok(MappedBlobValue::Same),
+    })
 }
 
 /// Managed Blob bytes one compaction scanner batch may materialize: Lance 13
@@ -9257,7 +8843,7 @@ fn largest_proven_insert_prefix(
                 && let Some(descriptions) = column.as_any().downcast_ref::<StructArray>()
                 && descriptions.column_by_name("data").is_some()
             {
-                let input = logical_blob_input(descriptions, field.name())?;
+                let input = BlobValues::try_new(descriptions, field.name())?;
                 let offsets = input.data.value_offsets();
                 let payload_buffer = u64::try_from(offsets[offsets.len() - 1] - offsets[0])
                     .map_err(|_| {
@@ -9600,13 +9186,13 @@ mod tests {
             ..point
         };
         assert_eq!(indexed_all.mode(), UpdateWriteMode::Rows);
-        // A stored external reference, a mutation writing another table, and
-        // a row rewrite over the write budget take the patch whatever the
-        // estimate.
+        // A stored ranged external reference, a mutation writing another
+        // table, and a row rewrite over the write budget take the patch
+        // whatever the estimate.
         for cost in [point, indexed_all] {
             for forced in [
                 UpdateWriteCost {
-                    external_blob: true,
+                    ranged_external_blob: true,
                     ..cost
                 },
                 UpdateWriteCost {
@@ -10334,108 +9920,21 @@ mod tests {
         ));
     }
 
+    /// A branch merge carries a stored external reference unread, so its
+    /// selection charges managed bytes only: external descriptors, however
+    /// many, add neither payload nor a reference count.
     #[test]
-    fn persisted_blob_selection_admits_exact_external_cells_and_refuses_one_over() {
+    fn persisted_blob_selection_counts_managed_bytes_and_no_external_reference() {
         let batch = persisted_external_blob_batch(
-            &(0..KEYED_WRITE_MAX_ROWS)
+            &(0..=KEYED_WRITE_MAX_ROWS)
                 .map(|_| "s3://bucket/base/object")
                 .collect::<Vec<_>>(),
         );
         let mut selection = PersistedBlobSelection::default();
         selection.include_batch(&batch).unwrap();
-        assert_eq!(selection.external_cell_count(), KEYED_WRITE_MAX_ROWS);
-
-        let one_more = persisted_external_blob_batch(&["s3://bucket/base/object"]);
-        let error = selection.include_batch(&one_more).unwrap_err();
-        assert!(matches!(
-            error,
-            OmniError::ResourceLimitExceeded {
-                ref resource,
-                limit,
-                actual,
-            } if resource == EXTERNAL_BLOB_REFERENCE_RESOURCE
-                && limit == KEYED_WRITE_MAX_ROWS as u64
-                && actual == KEYED_WRITE_MAX_ROWS as u64 + 1
-        ));
-    }
-
-    #[test]
-    fn persisted_blob_selection_uri_metadata_exact_and_plus_one_use_descriptor_batch() {
-        let uri = "s3://bucket/base/object";
-        let batch = persisted_external_blob_batch(&[uri]);
-        let charge = retained_string_bytes(uri).unwrap();
-
-        let mut exact = PersistedBlobSelection {
-            retained_uri_metadata_bytes: KEYED_WRITE_MAX_BYTES - charge,
-            ..PersistedBlobSelection::default()
-        };
-        exact.include_batch(&batch).unwrap();
-        assert_eq!(
-            exact.retained_uri_metadata_bytes, KEYED_WRITE_MAX_BYTES,
-            "the final descriptor at the exact metadata ceiling must be admitted"
-        );
-
-        let mut plus_one = PersistedBlobSelection {
-            retained_uri_metadata_bytes: KEYED_WRITE_MAX_BYTES - charge + 1,
-            ..PersistedBlobSelection::default()
-        };
-        let error = plus_one.include_batch(&batch).unwrap_err();
-        assert!(matches!(
-            error,
-            OmniError::ResourceLimitExceeded {
-                ref resource,
-                limit: KEYED_WRITE_MAX_BYTES,
-                actual,
-            } if resource == EXTERNAL_BLOB_URI_METADATA_RESOURCE
-                && actual == KEYED_WRITE_MAX_BYTES + 1
-        ));
-        assert_eq!(
-            plus_one.external_cell_count(),
-            0,
-            "metadata refusal must precede retaining the descriptor"
-        );
-    }
-
-    #[tokio::test]
-    async fn persisted_blob_selection_charges_exact_external_range_not_whole_object() {
-        let directory = tempfile::tempdir().unwrap();
-        let object = directory.path().join("large-sparse-object");
-        std::fs::File::create(&object)
-            .unwrap()
-            .set_len(KEYED_WRITE_MAX_BYTES + 1)
-            .unwrap();
-        let base_uri = url::Url::from_directory_path(directory.path()).unwrap();
-        let object_uri = url::Url::from_file_path(&object).unwrap().to_string();
-        let policy = ExternalBlobPolicy::allow(vec![
-            crate::blob::ExternalBlobBase::new(
-                base_uri.as_str(),
-                crate::blob::ExternalBlobExecutionScope::EmbeddedOnly,
-            )
-            .unwrap(),
-        ])
-        .unwrap();
-        // The graph root must lie outside every external base.
-        let graph_root = tempfile::tempdir().unwrap();
-        let store = TableStore::new(
-            graph_root.path().to_string_lossy().as_ref(),
-            crate::lance_access::LanceAccessContext::new().data_session(),
-        )
-        .with_external_blob_policy(policy)
-        .unwrap();
-        let mut selection = PersistedBlobSelection::default();
+        assert_eq!(selection.materialized_payload_bytes(), 0);
         selection.add_managed_payload(7).unwrap();
-        selection
-            .push_external(object_uri, 1024, Some(2048))
-            .unwrap();
-        let preflight = store
-            .preflight_persisted_blob_selection(&selection)
-            .await
-            .unwrap();
-        assert_eq!(
-            selection.materialized_payload_bytes(&preflight).unwrap(),
-            2055,
-            "a persisted range must not be charged as its whole backing object"
-        );
+        assert_eq!(selection.materialized_payload_bytes(), 7);
     }
 }
 

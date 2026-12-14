@@ -316,6 +316,10 @@ impl MutationStaging {
             // observable: it means "replace this table with zero rows".
             return Ok(());
         }
+        // Every pending Blob column holds a write's Blob values, so a row an
+        // earlier statement carried keeps its mark beside rows that supply
+        // their values (`crate::blob::value`).
+        let (schema, batch) = blob_values(&schema, batch)?;
         // If we've already accumulated a batch on this table, the new
         // batch's schema MUST match the existing accumulator's schema.
         // The mismatch case in practice is a blob-bearing table that
@@ -410,6 +414,7 @@ impl MutationStaging {
         if batch.num_rows() == 0 {
             return Ok(());
         }
+        let (schema, batch) = blob_values(&schema, batch)?;
         self.check_accumulable(table_key, mode, &batch)?;
         let existing = &self.pending[table_key];
 
@@ -1673,6 +1678,14 @@ fn dedupe_merge_batches_by_id(
         return Ok(sliced.into_iter().next().unwrap());
     }
     arrow_select::concat::concat_batches(schema, &sliced).map_err(OmniError::arrow_internal)
+}
+
+/// `schema` and `batch` with every Blob column typed as a write's Blob value.
+fn blob_values(schema: &SchemaRef, batch: RecordBatch) -> Result<(SchemaRef, RecordBatch)> {
+    Ok((
+        crate::blob::value::blob_value_schema(schema),
+        crate::blob::value::blob_value_batch(batch)?,
+    ))
 }
 
 #[cfg(test)]

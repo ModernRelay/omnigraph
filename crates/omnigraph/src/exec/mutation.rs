@@ -620,6 +620,10 @@ fn apply_assignments(
     write_budget: WriteBudget,
 ) -> Result<RecordBatch> {
     preflight_blob_assignments(assignments, blob_properties, batch.num_rows(), write_budget)?;
+    // The rows hold a write's Blob values (`crate::blob::value`): an assigned
+    // value supplies its cell, an unassigned one keeps the scan's cell, a
+    // carried stored reference included.
+    let full_schema = &crate::blob::value::blob_value_schema(full_schema);
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(full_schema.fields().len());
     for field in full_schema.fields().iter() {
         if blob_properties.contains(field.name()) {
@@ -652,7 +656,10 @@ fn apply_assignments(
                     })?
                     .clone(),
             };
-            columns.push(column);
+            columns.push(crate::blob::value::blob_value_column(
+                &column,
+                field.name(),
+            )?);
         } else if let Some(lit) = assignments.get(field.name()) {
             columns.push(literal_to_typed_array(
                 lit,
@@ -2041,9 +2048,10 @@ impl Omnigraph {
                     stage_patch(staging, matches.batches)?;
                 }
                 crate::table_store::UpdateWriteMode::Rows => {
+                    let rows_schema = crate::blob::value::blob_value_schema(&schema);
                     let matched = concat_match_batches_to_schema(
-                        &schema,
-                        rebind_by_name(&schema, matches.batches)?,
+                        &rows_schema,
+                        rebind_by_name(&rows_schema, matches.batches)?,
                     )?;
                     let updated = apply_assignments(
                         &schema,
@@ -2139,7 +2147,10 @@ impl Omnigraph {
             });
         }
 
-        let matched = concat_match_batches_to_schema(&scan_schema, batches)?;
+        let matched = concat_match_batches_to_schema(
+            &crate::blob::value::blob_value_schema(&scan_schema),
+            batches,
+        )?;
 
         let affected_count = matched.num_rows();
 

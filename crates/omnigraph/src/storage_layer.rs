@@ -858,7 +858,6 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         source: &SnapshotHandle,
         table_key: &str,
         interval: &crate::table_store::ProvenInsertInterval,
-        external_preflight: &ExternalBlobPreflight,
         system_columns: SystemColumns,
         write_budget: WriteBudget,
     ) -> Result<SendableRecordBatchStream>;
@@ -1511,7 +1510,6 @@ impl TableStorage for TableStore {
         source: &SnapshotHandle,
         table_key: &str,
         interval: &crate::table_store::ProvenInsertInterval,
-        external_preflight: &ExternalBlobPreflight,
         system_columns: SystemColumns,
         write_budget: WriteBudget,
     ) -> Result<SendableRecordBatchStream> {
@@ -1520,7 +1518,6 @@ impl TableStorage for TableStore {
             source.dataset(),
             table_key,
             interval,
-            external_preflight,
             system_columns,
             write_budget,
         )

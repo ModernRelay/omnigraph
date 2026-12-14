@@ -151,6 +151,10 @@ its test owners. The rules an unrelated change breaks most easily:
   version CAS ([catalog publication](lance-fences.md#catalog-publication)).
 - Strict insert and upsert go through the sealed filter-bearing adapter; raw
   keyed Append is forbidden ([graph keys](lance-fences.md#graph-keys)).
+- A stored external Blob reference a write carries goes back to Lance as its
+  URI, and every keyed job sets `allow_external_blob_outside_bases`; Lance's
+  merge-insert cannot keep a range, so a row rewrite carrying one is refused
+  ([carried external references](lance-fences.md#carried-external-references)).
 - Indexes are derived, so reads combine indexed and scan paths
   ([index coverage](lance-fences.md#index-coverage)), and a lagging index is
   rebuilt whole, never extended with a delta segment

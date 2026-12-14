@@ -43,10 +43,9 @@ impl Session {
     /// The entity must exist; the write never inserts a row. `bytes` is at
     /// most the smaller of `write_max_bytes` and 32 MiB, inclusive,
     /// and is refused before any table is opened when it is larger. The row's
-    /// other Blob cells are carried by value, so they share the operation's
-    /// payload allowance, and a stored external
-    /// reference among them must be admitted by the graph's external Blob
-    /// policy (`StoredExternalBlobDenied` otherwise). A failed `precondition`
+    /// other Blob cells are carried: a managed value is rewritten and shares
+    /// the operation's payload allowance, and a stored external reference is
+    /// kept unread (`crate::blob::value`). A failed `precondition`
     /// returns `BlobWritePreconditionFailed` without effect. The outcome's
     /// ETag equals what a read at its commit returns.
     pub async fn put_blob_at_as(
@@ -299,11 +298,14 @@ impl Omnigraph {
                 budget,
             )
             .await?;
-        let carried_indices = (0..schema.fields().len())
+        // The row holds a write's Blob values: the other cells as the scan
+        // carried them, a stored external reference unread among them.
+        let values_schema = crate::blob::value::blob_value_schema(&schema);
+        let carried_indices = (0..values_schema.fields().len())
             .filter(|index| *index != target)
             .collect::<Vec<_>>();
         let carried_schema = Arc::new(
-            schema
+            values_schema
                 .project(&carried_indices)
                 .map_err(OmniError::arrow_internal)?,
         );
@@ -324,15 +326,13 @@ impl Omnigraph {
             BlobCellValue::Null => build_null_blob_array(1)?,
         };
         let mut columns = carried.columns().to_vec();
-        columns.insert(target, target_column);
-        let row = RecordBatch::try_new(Arc::clone(&schema), columns)
+        columns.insert(
+            target,
+            crate::blob::value::blob_value_column(&target_column, &cell.property)?,
+        );
+        let row = RecordBatch::try_new(Arc::clone(&values_schema), columns)
             .map_err(OmniError::arrow_internal)?;
-        staging.append_batch(
-            &resolved.table_key,
-            Arc::clone(&schema),
-            PendingMode::Upsert,
-            row,
-        )?;
+        staging.append_batch(&resolved.table_key, values_schema, PendingMode::Upsert, row)?;
 
         let committed = self
             .commit_staged_mutation(

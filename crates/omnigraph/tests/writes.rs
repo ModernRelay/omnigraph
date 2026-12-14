@@ -2414,14 +2414,18 @@ query update_all() {
 }
 
 /// Blob descriptors do not represent their payload allocation. An update that
-/// carries a Blob (here, beside a second statement on the type, it rewrites
-/// whole rows) must consult `BlobFile::size()` against its remaining byte
-/// budget before calling `BlobFile::read`; the scoped payload-read probe makes
-/// this a structural assertion rather than inferring it from the eventual
-/// error. Alone, the same update patches `note` (issue #1264): it keeps the
-/// oversized external reference without sizing or reading it.
+/// carries a managed Blob (here, beside a second statement on the type, it
+/// rewrites whole rows) must size it from its descriptor against its remaining
+/// byte budget before reading it; the scoped payload-read probe makes this a
+/// structural assertion rather than inferring it from the eventual error. A
+/// stored external reference is carried unread (issue 1274), so the same
+/// update keeps one over the default budget without sizing or reading it, and
+/// so does the update alone, which patches `note` (issue #1264).
 #[tokio::test]
 async fn mutation_update_rejects_oversized_blob_before_payload_read_pre_effect() {
+    use base64::Engine;
+    use omnigraph::settings::{SettingId, SettingValue, Source};
+
     const LIMIT: u64 = 32 * 1024 * 1024;
     const SCHEMA: &str = r#"
 node Document {
@@ -2431,8 +2435,8 @@ node Document {
 }
 "#;
     const UPDATE: &str = r#"
-query update_note($note: String) {
-    update Document set { note: $note } where title = "wide"
+query update_note($title: String, $note: String) {
+    update Document set { note: $note } where title = $title
     update Document set { note: $note } where title = "nobody"
 }
 
@@ -2459,22 +2463,55 @@ query patch_note($note: String) {
     // The graph root must lie outside every external base.
     let graph_dir = tempfile::tempdir().unwrap();
     let graph_path = graph_dir.path().join("graph");
-    let db = helpers::session(
+    let mut db = helpers::session(
         Omnigraph::init(graph_path.to_str().unwrap(), SCHEMA)
             .await
             .unwrap()
             .with_external_blob_policy(external_policy)
             .unwrap(),
     );
-    let row = serde_json::json!({
-        "type": "Document",
-        "data": {
-            "title": "wide",
-            "content": external_uri,
-        }
-    })
-    .to_string();
-    db.load_jsonl(&row, LoadMode::Overwrite).await.unwrap();
+    let rows = format!(
+        "{}\n{}",
+        serde_json::json!({"type": "Document", "data": {
+            "title": "wide", "content": external_uri}}),
+        serde_json::json!({"type": "Document", "data": {
+        "title": "heavy",
+        "content": format!(
+            "base64:{}",
+            base64::engine::general_purpose::STANDARD.encode(vec![5_u8; 3000])
+        )}}),
+    );
+    db.load_jsonl(&rows, LoadMode::Overwrite).await.unwrap();
+
+    // The external reference over the default budget is carried unread.
+    let probes = omnigraph::instrumentation::MergeWriteProbes::default();
+    omnigraph::instrumentation::with_merge_write_probes(
+        probes.clone(),
+        db.mutate(
+            "main",
+            UPDATE,
+            "update_note",
+            &params(&[("$title", "wide"), ("$note", "carried")]),
+        ),
+    )
+    .await
+    .expect("a carried external reference is neither sized nor read");
+    assert_eq!(
+        (
+            probes.blob_payload_read_calls(),
+            probes.external_blob_probe_calls()
+        ),
+        (0, 0)
+    );
+
+    // A managed Blob over a lowered budget is refused before it is read.
+    const LOWERED_LIMIT: u64 = 2048;
+    db.set(
+        SettingId::WriteMaxBytes,
+        &SettingValue::Integer(LOWERED_LIMIT as i64),
+        Source::File,
+    )
+    .unwrap();
     let before = snapshot_main(&db).await.unwrap();
     let before_manifest = before.graph_manifest_version();
     let entry = before.dataset("node:Document").unwrap();
@@ -2493,7 +2530,7 @@ query patch_note($note: String) {
             "main",
             UPDATE,
             "update_note",
-            &params(&[("$note", "bounded")]),
+            &params(&[("$title", "heavy"), ("$note", "bounded")]),
         ),
     )
     .await
@@ -2503,16 +2540,16 @@ query patch_note($note: String) {
             error,
             OmniError::ResourceLimitExceeded {
                 ref resource,
-                limit: LIMIT,
+                limit: LOWERED_LIMIT,
                 actual,
-            } if resource == "materialized blob payload bytes" && actual > LIMIT
+            } if resource == "materialized blob payload bytes" && actual > LOWERED_LIMIT
         ),
         "oversized update blob must be rejected before payload read, got {error:?}"
     );
     assert_eq!(
         probes.blob_payload_read_calls(),
         0,
-        "BlobFile::size must reject the update before BlobFile::read"
+        "the descriptor's length must reject the update before its payload is read"
     );
     assert_eq!(probes.blob_managed_batch_read_calls(), 0);
     let after = snapshot_main(&db).await.unwrap();
@@ -2603,11 +2640,11 @@ query replace_content($c: Blob) {
 }
 
 /// A predicate update that rewrites whole rows (here beside a second
-/// statement on the type) carries many rows' Blob cells: it reads the managed
-/// ones in one batched read and the external one through its admitted object,
-/// and rewrites each exactly; the null stays null and the external becomes
-/// managed. The same update alone patches `note` (issue #1264) and reads no
-/// Blob payload at all.
+/// statement on the type) carries many rows' Blob cells in one column: it
+/// reads the managed ones in one batched read and rewrites each exactly, the
+/// null stays null, and the stored external reference is kept as it is,
+/// unread (issue 1274), beside managed values in the same column. The same
+/// update alone patches `note` (issue #1264) and reads no Blob payload at all.
 #[tokio::test]
 async fn mutation_update_carries_mixed_blob_rows_through_batched_managed_read() {
     use base64::Engine;
@@ -2708,9 +2745,16 @@ query patch_shelf($note: String) {
     .await
     .unwrap();
     assert_eq!(result.affected_nodes, 6);
-    assert_eq!(probes.external_blob_payload_read_calls(), 1);
     assert_eq!(
-        probes.blob_payload_read_calls() - probes.external_blob_payload_read_calls(),
+        (
+            probes.external_blob_probe_calls(),
+            probes.external_blob_payload_read_calls()
+        ),
+        (0, 0),
+        "the carried external reference is neither probed nor read"
+    );
+    assert_eq!(
+        probes.blob_payload_read_calls(),
         managed.len() as u64,
         "one payload read per carried managed value"
     );
@@ -2729,15 +2773,20 @@ query patch_shelf($note: String) {
         .await;
         assert!(actual == *bytes, "{title} changed through the update");
     }
-    assert_eq!(
-        read_managed_blob_bytes(
-            &db,
+    let external = db
+        .read_blob_at(
             ReadTarget::branch("main"),
             node_blob_cell("Document", "external", "content"),
         )
-        .await,
-        b"carried external bytes",
-        "the carried external reference is copied into a managed value"
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            external.content,
+            omnigraph::BlobContent::External(ref reference)
+                if reference.uri == external_uri && reference.length.is_none()
+        ),
+        "the carried external reference is kept as stored"
     );
     let null = db
         .read_blob_at(
@@ -2914,10 +2963,9 @@ async fn blob_put_payload_bound_is_inclusive_and_counts_carried_siblings() {
 }
 
 /// A put never reads the old value of the cell it replaces, so it succeeds
-/// when that value is an external reference whose object is gone. Under an
-/// admitting policy it carries the row's other cells by value: a managed
-/// sibling stays byte-identical, and an external sibling is read and stored as
-/// managed bytes, because Lance's merge-insert cannot carry the reference.
+/// when that value is an external reference whose object is gone. It carries
+/// the row's other cells: a managed sibling stays byte-identical, and an
+/// external sibling stays the same reference, unread (issue 1274).
 #[tokio::test]
 async fn blob_put_carries_siblings_by_value_and_never_reads_its_target() {
     const SCHEMA: &str = "node Document { title: String @key content: Blob? preview: Blob? }\n";
@@ -2984,35 +3032,51 @@ async fn blob_put_carries_siblings_by_value_and_never_reads_its_target() {
         );
     }
 
-    db.put_blob_at_as(
-        "main",
-        node_blob_cell("Document", "external-sibling", "content"),
-        bytes::Bytes::from_static(b"new"),
-        None,
-        None,
+    let probes = omnigraph::instrumentation::MergeWriteProbes::default();
+    omnigraph::instrumentation::with_merge_write_probes(
+        probes.clone(),
+        db.put_blob_at_as(
+            "main",
+            node_blob_cell("Document", "external-sibling", "content"),
+            bytes::Bytes::from_static(b"new"),
+            None,
+            None,
+        ),
     )
     .await
     .unwrap();
     assert_eq!(
-        read_managed_blob_bytes(
-            &db,
+        (
+            probes.external_blob_probe_calls(),
+            probes.external_blob_payload_read_calls()
+        ),
+        (0, 0)
+    );
+    let kept = db
+        .read_blob_at(
             ReadTarget::branch("main"),
             node_blob_cell("Document", "external-sibling", "preview"),
         )
-        .await,
-        b"external sibling",
-        "the carried external sibling is stored as managed bytes"
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            kept.content,
+            omnigraph::BlobContent::External(ref reference) if reference.uri == file_uri(&sibling)
+        ),
+        "the carried external sibling stays the same reference"
     );
 }
 
-/// Under a denying policy a put or clear that must carry a stored external
-/// reference fails with `StoredExternalBlobDenied` naming that sibling, on a
-/// node and on an edge, without effect. A row holding two such cells is
-/// recovered by a `merge` load of the whole row, which never reads the stored
-/// cells, for a node and an edge; a node can also be recovered by a `.gq`
-/// update assigning both cells. An edge has no `.gq` update.
+/// A whole-row write assigns every Blob cell of the rows it names, so it never
+/// reads a stored external reference it replaces, even under a policy that no
+/// longer admits the reference's source: a `merge` load of the whole row, for
+/// a node and an edge, and a `.gq` update assigning both cells of a node. An
+/// edge has no `.gq` update. (A put or clear of one cell keeps the other
+/// stored reference unread:
+/// `blob_put_and_clear_keep_an_unassigned_external_reference_unread_issue_1274`.)
 #[tokio::test]
-async fn blob_write_under_deny_names_the_carried_reference_and_whole_row_writes_recover() {
+async fn whole_row_writes_never_read_the_stored_external_references_they_replace() {
     const SCHEMA: &str = r#"
 node Document {
     title: String @key
@@ -3074,7 +3138,6 @@ query clear_both($content: Blob?, $preview: Blob?) {
     }
 
     let db = helpers::session(Omnigraph::open(&uri).await.unwrap());
-    let head = snapshot_main(&db).await.unwrap().graph_manifest_version();
     let node = |property: &str| node_blob_cell("Document", "by-load", property);
     let edge = |property: &str| BlobCell {
         entity: omnigraph::EntityKind::Edge,
@@ -3082,37 +3145,6 @@ query clear_both($content: Blob?, $preview: Blob?) {
         id: "attached".into(),
         property: property.into(),
     };
-    for (cell, carried, type_key) in [
-        (node("content"), "preview", "node:Document"),
-        (edge("payload"), "thumb", "edge:Attachment"),
-    ] {
-        let put = db
-            .put_blob_at_as(
-                "main",
-                cell.clone(),
-                bytes::Bytes::from_static(b"x"),
-                None,
-                None,
-            )
-            .await
-            .unwrap_err();
-        let clear = db
-            .clear_blob_at_as("main", cell.clone(), None, None)
-            .await
-            .unwrap_err();
-        for error in [put, clear] {
-            assert!(
-                matches!(&error, OmniError::StoredExternalBlobDenied { type_key: key, property, .. }
-                    if key == type_key && property == carried),
-                "{error:?}"
-            );
-        }
-    }
-    assert_eq!(
-        snapshot_main(&db).await.unwrap().graph_manifest_version(),
-        head,
-        "a denied carry has no effect"
-    );
 
     let whole_rows = format!(
         "{}\n{}",
@@ -3122,9 +3154,11 @@ query clear_both($content: Blob?, $preview: Blob?) {
             "from": "by-load", "to": "by-update",
             "data": {"payload": "base64:bmV3", "thumb": null}}),
     );
-    db.load_jsonl(&whole_rows, LoadMode::Merge)
-        .await
-        .expect("a merge load of the whole row never reads the stored cells");
+    without_external_requests(
+        "a merge load of the whole row",
+        db.load_jsonl(&whole_rows, LoadMode::Merge),
+    )
+    .await;
     for cell in [node("content"), edge("payload")] {
         assert_eq!(
             read_managed_blob_bytes(&db, ReadTarget::branch("main"), cell).await,
@@ -3138,17 +3172,19 @@ query clear_both($content: Blob?, $preview: Blob?) {
             omnigraph_compiler::query::ast::Literal::Null,
         );
     }
-    db.mutate("main", CLEAR_BOTH, "clear_both", &nulls)
-        .await
-        .expect("an update assigning both cells reads neither");
+    without_external_requests(
+        "an update assigning both cells",
+        db.mutate("main", CLEAR_BOTH, "clear_both", &nulls),
+    )
+    .await;
 }
 
-/// An update that rewrites whole rows carries an unassigned stored external
-/// reference, which needs the graph's policy to admit its source; under Deny
-/// the refusal names the row and property. An update that is the mutation's
-/// only write to the type patches its scalar columns instead (issue #1264):
-/// it keeps the reference without probing, reading or refusing it. Assigning
-/// the property (a new value or null) replaces it without reading it.
+/// Under a policy that admits no source, an update keeps an unassigned stored
+/// external reference without probing, reading or refusing it, whether it
+/// rewrites whole rows (beside another statement on the type, issue 1274) or
+/// is the mutation's only write to the type and patches its scalar columns
+/// (issue #1264). Assigning the property (a new value or null) replaces it
+/// without reading it.
 #[tokio::test]
 async fn mutation_update_keeps_or_replaces_stored_external_reference_under_deny_issue_1264() {
     const SCHEMA: &str = r#"
@@ -3218,52 +3254,35 @@ query set_content($c: Blob?) {
     };
     let before = snapshot_main(&db).await.unwrap();
     let before_manifest = before.graph_manifest_version();
-    let before_table = before
-        .dataset("node:Document")
-        .unwrap()
-        .published_dataset_version;
     let before_head = head_commit_id(&uri).await;
 
-    let probes = omnigraph::instrumentation::MergeWriteProbes::default();
-    let error = omnigraph::instrumentation::with_merge_write_probes(
-        probes.clone(),
+    let result = without_external_requests(
+        "beside another statement",
         db.mutate(
             "main",
             MUTATIONS,
             "update_note_beside_another",
-            &params(&[("$note", "after")]),
+            &params(&[("$note", "beside")]),
         ),
     )
-    .await
-    .unwrap_err();
-    match &error {
-        OmniError::StoredExternalBlobDenied {
-            type_key,
-            entity_id,
-            property,
-            uri,
-            ..
-        } => {
-            assert_eq!(type_key, "node:Document");
-            assert_eq!(entity_id, "doc");
-            assert_eq!(property, "content");
-            assert_eq!(uri, &stored.uri);
-        }
-        other => panic!("expected StoredExternalBlobDenied, got {other:?}"),
-    }
-    assert!(error.to_string().contains("assign 'content'"), "{error}");
-    assert_eq!(probes.external_blob_probe_calls(), 0);
-    assert_eq!(probes.external_blob_payload_read_calls(), 0);
-    let after = snapshot_main(&db).await.unwrap();
-    assert_eq!(after.graph_manifest_version(), before_manifest);
+    .await;
+    assert_eq!(result.affected_nodes, 1);
+    let carried = db
+        .read_blob_at(ReadTarget::branch("main"), cell())
+        .await
+        .unwrap();
+    let omnigraph::BlobContent::External(carried) = carried.content else {
+        panic!("the row rewrite must keep the external descriptor");
+    };
     assert_eq!(
-        after
-            .dataset("node:Document")
-            .unwrap()
-            .published_dataset_version,
-        before_table
+        carried, stored,
+        "the row rewrite keeps the reference as stored"
     );
-    assert_eq!(head_commit_id(&uri).await, before_head);
+    assert_ne!(
+        snapshot_main(&db).await.unwrap().graph_manifest_version(),
+        before_manifest
+    );
+    assert_ne!(head_commit_id(&uri).await, before_head);
 
     // Alone, the update patches `note` and never touches the stored reference.
     let probes = omnigraph::instrumentation::MergeWriteProbes::default();
@@ -6123,5 +6142,513 @@ query bump_all() {
         latest_update_mode(&db, "main", "node:Doc").await,
         Some(UpdateMode::RewriteColumns),
         "an update of every row patches the column"
+    );
+}
+
+const STORED_EXTERNAL_SCHEMA: &str = r#"
+node Document {
+    title: String @key
+    content: Blob?
+    preview: Blob?
+    note: String?
+}
+edge Attachment: Document -> Document {
+    payload: Blob?
+    thumb: Blob?
+}
+"#;
+
+/// Whether the graph's policy still admits the source a stored reference
+/// names when a later write carries it.
+#[derive(Debug, Clone, Copy)]
+enum StoredSource {
+    Admitted,
+    NoLongerAdmitted,
+}
+
+/// A graph whose node `Document "doc"` holds `content`, and whose edge
+/// `Attachment "attached"` holds `payload`, as a stored external reference
+/// beside a managed sibling (`preview`, `thumb`). The referenced object is
+/// deleted before any test write and the graph reopened under `source`: a
+/// write that opens, probes or reads the object fails, and one that consults
+/// the policy for it fails under `NoLongerAdmitted`.
+struct StoredExternalReferences {
+    _root: tempfile::TempDir,
+
+    db: omnigraph::Session,
+    content: omnigraph::ExternalBlobRef,
+    payload: omnigraph::ExternalBlobRef,
+    exported: (serde_json::Value, serde_json::Value),
+}
+
+impl StoredExternalReferences {
+    async fn new(source: StoredSource) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("sources");
+        std::fs::create_dir(&source_dir).unwrap();
+        let object = source_dir.join("stored.bin");
+        std::fs::write(&object, b"stored external bytes").unwrap();
+        let object_uri = url::Url::from_file_path(&object).unwrap().to_string();
+        let allow = || {
+            ExternalBlobPolicy::allow(vec![
+                ExternalBlobBase::new(
+                    url::Url::from_directory_path(&source_dir).unwrap(),
+                    ExternalBlobExecutionScope::EmbeddedOnly,
+                )
+                .unwrap(),
+            ])
+            .unwrap()
+        };
+        let uri = root.path().join("graph").to_str().unwrap().to_string();
+        {
+            let seeding = helpers::session(
+                Omnigraph::init(&uri, STORED_EXTERNAL_SCHEMA)
+                    .await
+                    .unwrap()
+                    .with_external_blob_policy(allow())
+                    .unwrap(),
+            );
+            let rows = [
+                serde_json::json!({"type": "Document", "data": {
+                    "title": "doc", "content": object_uri, "preview": "base64:a2VwdA==",
+                    "note": "before"}}),
+                serde_json::json!({"type": "Document", "data": {"title": "other", "note": "o"}}),
+                serde_json::json!({"edge": "Attachment", "id": "attached",
+                    "from": "doc", "to": "other",
+                    "data": {"payload": object_uri, "thumb": "base64:a2VwdA=="}}),
+            ]
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+            seeding
+                .load_jsonl(&rows, LoadMode::Overwrite)
+                .await
+                .unwrap();
+        }
+        std::fs::remove_file(&object).unwrap();
+        let opened = Omnigraph::open(&uri).await.unwrap();
+        let db = helpers::session(match source {
+            StoredSource::Admitted => opened.with_external_blob_policy(allow()).unwrap(),
+            StoredSource::NoLongerAdmitted => opened,
+        });
+        let mut fixture = Self {
+            _root: root,
+            db,
+            content: omnigraph::ExternalBlobRef {
+                uri: String::new(),
+                offset: 0,
+                length: None,
+            },
+            payload: omnigraph::ExternalBlobRef {
+                uri: String::new(),
+                offset: 0,
+                length: None,
+            },
+            exported: (serde_json::Value::Null, serde_json::Value::Null),
+        };
+        fixture.content = fixture.reference(Self::content_cell(), "main").await;
+        fixture.payload = fixture.reference(Self::payload_cell(), "main").await;
+        assert_eq!(fixture.content.uri, object_uri);
+        fixture.exported = fixture.exported_cells("main").await;
+        fixture
+    }
+
+    fn content_cell() -> BlobCell {
+        node_blob_cell("Document", "doc", "content")
+    }
+
+    fn payload_cell() -> BlobCell {
+        BlobCell {
+            entity: omnigraph::EntityKind::Edge,
+            type_name: "Attachment".into(),
+            id: "attached".into(),
+            property: "payload".into(),
+        }
+    }
+
+    /// The cell's stored external descriptor, as `blob stat` reports it.
+    async fn reference(&self, cell: BlobCell, branch: &str) -> omnigraph::ExternalBlobRef {
+        let read = self
+            .db
+            .read_blob_at(ReadTarget::branch(branch), cell.clone())
+            .await
+            .unwrap();
+        match read.content {
+            omnigraph::BlobContent::External(reference) => reference,
+            omnigraph::BlobContent::Managed { length, .. } => {
+                panic!("{cell:?} is a managed value of {length} bytes, not an external reference")
+            }
+        }
+    }
+
+    /// `content` of `doc` and `payload` of `attached` in the branch's export.
+    async fn exported_cells(&self, branch: &str) -> (serde_json::Value, serde_json::Value) {
+        let jsonl = self.db.export_jsonl(branch, &[]).await.unwrap();
+        let mut content = None;
+        let mut payload = None;
+        for line in jsonl.lines() {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            if row["type"] == "Document" && row["data"]["title"] == "doc" {
+                content = Some(row["data"]["content"].clone());
+            }
+            if row["edge"] == "Attachment" && row["id"] == "attached" {
+                payload = Some(row["data"]["payload"].clone());
+            }
+        }
+        (
+            content.expect("doc is exported"),
+            payload.expect("attached is exported"),
+        )
+    }
+
+    /// Both stored references are what they were: the same descriptor and the
+    /// same exported value.
+    async fn assert_kept(&self, branch: &str, case: &str) {
+        assert_eq!(
+            self.reference(Self::content_cell(), branch).await,
+            self.content,
+            "{case}: content"
+        );
+        assert_eq!(
+            self.reference(Self::payload_cell(), branch).await,
+            self.payload,
+            "{case}: payload"
+        );
+        assert_eq!(
+            self.exported_cells(branch).await,
+            self.exported,
+            "{case}: export"
+        );
+    }
+}
+
+/// Run `write` counting external Blob requests, and require that it made none:
+/// no policy-admitted probe and no payload read.
+async fn without_external_requests<T>(
+    case: &str,
+    write: impl std::future::Future<Output = omnigraph::error::Result<T>>,
+) -> T {
+    let probes = omnigraph::instrumentation::MergeWriteProbes::default();
+    let result = omnigraph::instrumentation::with_merge_write_probes(probes.clone(), write)
+        .await
+        .unwrap_or_else(|error| panic!("{case}: {error}"));
+    assert_eq!(probes.external_blob_probe_calls(), 0, "{case}: probes");
+    assert_eq!(
+        probes.external_blob_payload_read_calls(),
+        0,
+        "{case}: payload reads"
+    );
+    result
+}
+
+const UNASSIGNED_EXTERNAL_UPDATES: &str = r#"
+query scalar_alone($note: String) {
+    update Document set { note: $note } where title = "doc"
+}
+
+query other_blob_alone($preview: Blob?) {
+    update Document set { preview: $preview } where title = "doc"
+}
+
+query beside_another_statement($note: String) {
+    update Document set { note: $note } where title = "doc"
+    insert Document { title: "new", note: $note }
+}
+"#;
+
+/// The update shapes: alone assigning a scalar (a column patch), alone
+/// assigning the row's other Blob, and beside another statement that writes
+/// the type (both row rewrites).
+const UPDATE_SHAPES: [(&str, &str, &str); 3] = [
+    ("scalar_alone", "$note", "after"),
+    ("other_blob_alone", "$preview", "base64:bmV3"),
+    ("beside_another_statement", "$note", "after"),
+];
+
+async fn update_keeps_the_reference(source: StoredSource, shape: (&str, &str, &str)) {
+    let (name, param, value) = shape;
+    let case = format!("{name} ({source:?})");
+    let fixture = StoredExternalReferences::new(source).await;
+    let result = without_external_requests(
+        &case,
+        fixture.db.mutate(
+            "main",
+            UNASSIGNED_EXTERNAL_UPDATES,
+            name,
+            &params(&[(param, value)]),
+        ),
+    )
+    .await;
+    assert!(result.affected_nodes >= 1, "{case}");
+    fixture.assert_kept("main", &case).await;
+}
+
+async fn load_merge_keeps_the_reference(source: StoredSource) {
+    let case = format!("merge load ({source:?})");
+    let fixture = StoredExternalReferences::new(source).await;
+    let rows = [
+        serde_json::json!({"type": "Document", "data": {"title": "other", "note": "merged"}}),
+        serde_json::json!({"type": "Document", "data": {"title": "third"}}),
+        serde_json::json!({"edge": "Attachment", "id": "second",
+            "from": "other", "to": "doc", "data": {"thumb": "base64:bmV3"}}),
+    ]
+    .iter()
+    .map(serde_json::Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    without_external_requests(&case, fixture.db.load_jsonl(&rows, LoadMode::Merge)).await;
+    fixture.assert_kept("main", &case).await;
+}
+
+/// The row's other Blob cell: `preview` of the node, `thumb` of the edge.
+fn sibling_cell(edge: bool) -> BlobCell {
+    if edge {
+        BlobCell {
+            entity: omnigraph::EntityKind::Edge,
+            type_name: "Attachment".into(),
+            id: "attached".into(),
+            property: "thumb".into(),
+        }
+    } else {
+        node_blob_cell("Document", "doc", "preview")
+    }
+}
+
+async fn blob_write_keeps_the_reference(source: StoredSource, edge: bool, put: bool) {
+    let sibling = sibling_cell(edge);
+    let case = format!(
+        "{} {} ({source:?})",
+        if put { "put" } else { "clear" },
+        sibling.property
+    );
+    let fixture = StoredExternalReferences::new(source).await;
+    if put {
+        without_external_requests(
+            &case,
+            fixture.db.put_blob_at_as(
+                "main",
+                sibling.clone(),
+                bytes::Bytes::from_static(b"replacement"),
+                None,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            read_managed_blob_bytes(&fixture.db, ReadTarget::branch("main"), sibling).await,
+            b"replacement",
+            "{case}"
+        );
+    } else {
+        without_external_requests(
+            &case,
+            fixture.db.clear_blob_at_as("main", sibling, None, None),
+        )
+        .await;
+    }
+    fixture.assert_kept("main", &case).await;
+}
+
+async fn branch_merge_keeps_the_reference(source: StoredSource) {
+    const MUTATIONS: &str = r#"
+query note($title: String, $note: String) {
+    update Document set { note: $note } where title = $title
+}
+"#;
+    let fixture = StoredExternalReferences::new(source).await;
+    let note = async |branch: &str, title: &str, note: &str| {
+        fixture
+            .db
+            .mutate(
+                branch,
+                MUTATIONS,
+                "note",
+                &params(&[("$title", title), ("$note", note)]),
+            )
+            .await
+    };
+    fixture.db.branch_create("work").await.unwrap();
+
+    // The node: the source updates the row's scalar (a column patch there),
+    // the target another row, so the merge writes `doc` into the target.
+    let case = format!("branch merge of the node ({source:?})");
+    note("work", "doc", "doc on work").await.unwrap();
+    note("main", "other", "other on main").await.unwrap();
+    without_external_requests(&case, fixture.db.branch_merge("work", "main")).await;
+    fixture.assert_kept("main", &case).await;
+    let rows = fixture.db.export_jsonl("main", &[]).await.unwrap();
+    assert!(
+        rows.contains("doc on work") && rows.contains("other on main"),
+        "{case}: {rows}"
+    );
+
+    // The edge: the source replaces its other Blob, which carries `payload`
+    // there, and the merge writes the edge into the target.
+    let case = format!("branch merge of the edge ({source:?})");
+    fixture
+        .db
+        .put_blob_at_as(
+            "work",
+            sibling_cell(true),
+            bytes::Bytes::from_static(b"on work"),
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{case}: put on the source branch: {error}"));
+    note("main", "other", "other on main again").await.unwrap();
+    without_external_requests(&case, fixture.db.branch_merge("work", "main")).await;
+    fixture.assert_kept("main", &case).await;
+    assert_eq!(
+        read_managed_blob_bytes(&fixture.db, ReadTarget::branch("main"), sibling_cell(true)).await,
+        b"on work",
+        "{case}"
+    );
+}
+
+const STORED_SOURCES: [StoredSource; 2] = [StoredSource::Admitted, StoredSource::NoLongerAdmitted];
+
+/// An `update` keeps a stored external reference it does not assign, unread
+/// and unchecked, in every shape, whether or not the policy still admits its
+/// source; the object is gone, so any request to it fails.
+#[tokio::test]
+async fn update_keeps_an_unassigned_external_reference_unread_issue_1274() {
+    for source in STORED_SOURCES {
+        for shape in UPDATE_SHAPES {
+            update_keeps_the_reference(source, shape).await;
+        }
+    }
+}
+
+/// A `merge` load writes each record's row whole, so it never carries a cell;
+/// loading other rows of the same types leaves the stored references unread.
+#[tokio::test]
+async fn load_merge_keeps_an_unassigned_external_reference_unread_issue_1274() {
+    for source in STORED_SOURCES {
+        load_merge_keeps_the_reference(source).await;
+    }
+}
+
+/// `blob put` and `blob clear` of another Blob cell of the row keep the stored
+/// reference unread, on a node and on an edge.
+#[tokio::test]
+async fn blob_put_and_clear_keep_an_unassigned_external_reference_unread_issue_1274() {
+    for source in STORED_SOURCES {
+        for edge in [false, true] {
+            for put in [true, false] {
+                blob_write_keeps_the_reference(source, edge, put).await;
+            }
+        }
+    }
+}
+
+/// A branch merge whose row effects rewrite the row on the target keeps the
+/// stored references unread: the source branch changes the row's scalar and
+/// the edge's other Blob, the target changes another row, so the merge writes
+/// the source's rows into the target.
+#[tokio::test]
+async fn branch_merge_keeps_an_unassigned_external_reference_unread_issue_1274() {
+    for source in STORED_SOURCES {
+        branch_merge_keeps_the_reference(source).await;
+    }
+}
+
+/// Lance 15's merge-insert cannot store a ranged external reference in a
+/// graph's Blob column: it would store the whole object
+/// (`merge_insert_with_params_stores_a_carried_external_reference_unread`).
+/// An update alone assigning a scalar patches the row and keeps the range
+/// unread; a row rewrite that would carry it is refused before any effect,
+/// naming the cell and the fix, without reading the object or consulting the
+/// policy. Only a graph written outside Omnigraph holds a ranged reference.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn row_rewrite_refuses_to_widen_a_ranged_external_reference_issue_1274() {
+    const MUTATIONS: &str = r#"
+query scalar_alone($note: String) {
+    update Document set { note: $note } where title = "ranged"
+}
+
+query beside_another_statement($note: String) {
+    update Document set { note: $note } where title = "ranged"
+    insert Document { title: "new", note: $note }
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(
+            uri,
+            "node Document {\n    title: String @key\n    content: Blob?\n    note: String?\n}\n",
+        )
+        .await
+        .unwrap(),
+    );
+    helpers::seed_ranged_external_blob_row(&db, uri).await;
+    let cell = || node_blob_cell("Document", "ranged", "content");
+    let ranged = omnigraph::ExternalBlobRef {
+        uri: "s3://bucket/object".into(),
+        offset: 4,
+        length: Some(8),
+    };
+    let stored = |read: omnigraph::BlobRead| match read.content {
+        omnigraph::BlobContent::External(reference) => reference,
+        omnigraph::BlobContent::Managed { .. } => panic!("expected the ranged reference"),
+    };
+    assert_eq!(
+        stored(
+            db.read_blob_at(ReadTarget::branch("main"), cell())
+                .await
+                .unwrap()
+        ),
+        ranged
+    );
+
+    let head = snapshot_main(&db).await.unwrap().graph_manifest_version();
+    let probes = omnigraph::instrumentation::MergeWriteProbes::default();
+    let refused = omnigraph::instrumentation::with_merge_write_probes(
+        probes.clone(),
+        db.mutate(
+            "main",
+            MUTATIONS,
+            "beside_another_statement",
+            &params(&[("$note", "after")]),
+        ),
+    )
+    .await
+    .unwrap_err();
+    let message = refused.to_string();
+    assert!(
+        message.contains("ranged external Blob reference")
+            && message.contains("node type 'Document' id 'ranged'")
+            && message.contains("assign 'content'"),
+        "{refused:?}"
+    );
+    assert_eq!(probes.external_blob_probe_calls(), 0);
+    assert_eq!(probes.external_blob_payload_read_calls(), 0);
+    assert_eq!(
+        snapshot_main(&db).await.unwrap().graph_manifest_version(),
+        head,
+        "the refusal precedes any graph effect"
+    );
+
+    without_external_requests(
+        "scalar alone",
+        db.mutate(
+            "main",
+            MUTATIONS,
+            "scalar_alone",
+            &params(&[("$note", "after")]),
+        ),
+    )
+    .await;
+    assert_eq!(
+        stored(
+            db.read_blob_at(ReadTarget::branch("main"), cell())
+                .await
+                .unwrap()
+        ),
+        ranged,
+        "the column patch keeps the range"
     );
 }

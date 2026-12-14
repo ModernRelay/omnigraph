@@ -252,6 +252,33 @@ for this shape, so a red guard blocks the bump.
 (`filtered_scan_projects_blob_descriptors_on_indexed_multi_fragment_table`),
 `integration/maintenance.rs`
 
+### Carried external references
+
+A write keeps a stored external reference it does not assign
+([blob](blob.md), contract `write:9`): the keyed writer hands its stored URI
+to Lance as a logical URI cell, and every keyed `merge_insert` and the proven
+insert's append are built with `allow_external_blob_outside_bases`
+(`MergeInsertBuilder::with_params`, new in Lance 15), so Lance stores the same
+external descriptor without opening, probing or reading the object. Without
+the parameter, merge-insert refuses a source URI outside the dataset's bases.
+
+Lance 15's merge-insert cannot store a range in a column created with the
+minimal `blob_field`: a full logical source (`data`, `uri`, `position`, `size`)
+is projected onto the column's type, and the refill of an omitted column
+converts the stored descriptor through it, so both store the whole object. A
+writer-prepared source, which could carry the descriptor, is refused
+(lance-format/lance#9984, open), and the refill reads and rewrites a managed
+payload (`preserve_managed = false`). The engine therefore refuses a
+merge-insert row rewrite that would carry a ranged reference, and rewrites a
+carried managed value (contract `G17`). An append stores the range from a full
+logical source; the proven insert and the branch-merge staging table rely on
+it. When the negative half goes red, carry the range through merge-insert and
+drop the refusal.
+
+**Owners:** `lance_surface_guards.rs`
+(`merge_insert_with_params_stores_a_carried_external_reference_unread`),
+`writes.rs` (`*_issue_1274`), `blob/value.rs` unit tests
+
 ### Blob batch reads
 
 Every complete managed Blob read goes through

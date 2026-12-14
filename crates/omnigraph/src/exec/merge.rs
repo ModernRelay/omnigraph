@@ -750,7 +750,11 @@ impl OrderedTableCursor {
 }
 
 struct StagedTableWriter {
+    /// The table's storage schema, which the staging dataset is created with.
     schema: SchemaRef,
+    /// The buffered rows' schema: `schema` with its Blob columns typed as a
+    /// write's Blob values (`crate::blob::value`).
+    values_schema: SchemaRef,
     materialize_blobs: bool,
     dataset_uri: String,
     dir: TempDir,
@@ -762,7 +766,6 @@ struct StagedTableWriter {
     chunk_rows: Vec<usize>,
     write_budget: WriteBudget,
     batches: Vec<RecordBatch>,
-    external_payloads: crate::table_store::ExternalBlobPayloadCache,
 }
 
 impl StagedTableWriter {
@@ -771,6 +774,7 @@ impl StagedTableWriter {
         let dataset_uri = dir.path().join("table.lance").to_string_lossy().to_string();
         let materialize_blobs = schema_has_blob(&schema)?;
         Ok(Self {
+            values_schema: crate::blob::value::blob_value_schema(&schema),
             schema,
             materialize_blobs,
             dataset_uri,
@@ -783,7 +787,6 @@ impl StagedTableWriter {
             chunk_rows: Vec::new(),
             write_budget,
             batches: Vec::new(),
-            external_payloads: crate::table_store::ExternalBlobPayloadCache::new(),
         })
     }
 
@@ -791,7 +794,6 @@ impl StagedTableWriter {
         &mut self,
         row: &CursorRow,
         materializer: &crate::table_store::TableStore,
-        external_preflight: &crate::table_store::ExternalBlobPreflight,
     ) -> Result<()> {
         // `RecordBatch::slice` would retain the complete scanner buffers.
         // Copy exactly one row before sizing or buffering it.
@@ -802,7 +804,6 @@ impl StagedTableWriter {
             materializer.predicted_materialized_blob_batch_bytes(
                 &row.dataset,
                 &input,
-                external_preflight,
                 self.write_budget.bytes(),
             )?
         } else {
@@ -825,9 +826,7 @@ impl StagedTableWriter {
         {
             self.flush().await?;
         }
-        let batch = self
-            .row_batch(row, input, materializer, external_preflight)
-            .await?;
+        let batch = self.row_batch(row, input, materializer).await?;
         let usage = crate::table_store::write_batch_bytes(&batch)?;
         let row_bytes = usage.rows;
         self.write_budget
@@ -877,17 +876,10 @@ impl StagedTableWriter {
         row: &CursorRow,
         batch: RecordBatch,
         materializer: &crate::table_store::TableStore,
-        external_preflight: &crate::table_store::ExternalBlobPreflight,
     ) -> Result<RecordBatch> {
         if self.materialize_blobs {
             return materializer
-                .materialize_blob_batch_bounded_with_preflight_cache(
-                    &row.dataset,
-                    batch,
-                    self.write_budget.bytes(),
-                    external_preflight,
-                    &mut self.external_payloads,
-                )
+                .materialize_blob_batch_with_limit(&row.dataset, batch, self.write_budget.bytes())
                 .await;
         }
         let columns = self
@@ -905,15 +897,7 @@ impl StagedTableWriter {
 
     async fn finish(mut self) -> Result<StagedTable> {
         self.flush().await?;
-        if self.dataset.is_none() {
-            self.dataset = Some(
-                crate::table_store::TableStore::create_empty_dataset(
-                    &self.dataset_uri,
-                    &self.schema,
-                )
-                .await?,
-            );
-        }
+        self.create_empty_staging_dataset().await?;
         Ok(StagedTable {
             _dir: self.dir,
             dataset: self.dataset.unwrap(),
@@ -921,6 +905,22 @@ impl StagedTableWriter {
             chunk_rows: self.chunk_rows,
             write_budget: self.write_budget,
         })
+    }
+
+    /// Create the staging dataset from the table's storage schema, once.
+    async fn create_empty_staging_dataset(&mut self) -> Result<()> {
+        if self.dataset.is_none() {
+            // Erased: the dataset write's future would otherwise deepen every
+            // branch-merge future past the trait solver's recursion limit.
+            let create: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Dataset>> + Send + '_>,
+            > = Box::pin(crate::table_store::TableStore::create_empty_dataset(
+                &self.dataset_uri,
+                &self.schema,
+            ));
+            self.dataset = Some(create.await?);
+        }
+        Ok(())
     }
 
     async fn flush(&mut self) -> Result<()> {
@@ -932,9 +932,19 @@ impl StagedTableWriter {
             self.batches.pop().unwrap()
         } else {
             let batches = std::mem::take(&mut self.batches);
-            arrow_select::concat::concat_batches(&self.schema, &batches)
+            arrow_select::concat::concat_batches(&self.values_schema, &batches)
                 .map_err(OmniError::arrow_internal)?
         };
+        // A carried stored reference is appended as it is stored, its range
+        // included; the dataset is created from the storage schema first so
+        // its Blob type is the table's whatever the first batch holds.
+        let batch = crate::blob::value::lance_blob_input(
+            batch,
+            crate::blob::value::LanceBlobWriter::Append,
+        )?;
+        if self.materialize_blobs {
+            self.create_empty_staging_dataset().await?;
+        }
         self.buffered_rows = 0;
         self.buffered_bytes = 0;
         self.buffered_payload_bytes = 0;
@@ -956,7 +966,6 @@ impl StagedTableWriter {
         )
         .await?;
         self.dataset = Some(ds);
-        self.external_payloads.clear();
         Ok(())
     }
 }
@@ -1193,7 +1202,6 @@ async fn finalize_proven_pure_insert_adopt(
     db: &Omnigraph,
     table_key: &str,
     mut proven: ProvenPureInsertAdopt,
-    external_preflight: &crate::table_store::ExternalBlobPreflight,
     system_columns: SystemColumns,
     write_budget: WriteBudget,
 ) -> Result<Option<ProvenPureInsertAdopt>> {
@@ -1203,7 +1211,6 @@ async fn finalize_proven_pure_insert_adopt(
         &proven.source,
         &proven.interval,
         proven.inserted_rows,
-        external_preflight,
         system_columns,
         write_budget,
     )
@@ -1234,16 +1241,7 @@ async fn try_proven_pure_insert_adopt(
     else {
         return Ok(None);
     };
-    let empty_external_preflight = crate::table_store::ExternalBlobPreflight::default();
-    finalize_proven_pure_insert_adopt(
-        db,
-        table_key,
-        proven,
-        &empty_external_preflight,
-        system_columns,
-        write_budget,
-    )
-    .await
+    finalize_proven_pure_insert_adopt(db, table_key, proven, system_columns, write_budget).await
 }
 
 #[cfg(test)]
@@ -1490,7 +1488,6 @@ async fn plan_proven_pure_insert_chunks(
     source: &Dataset,
     interval: &crate::table_store::ProvenInsertInterval,
     expected_rows: u64,
-    external_preflight: &crate::table_store::ExternalBlobPreflight,
     system_columns: SystemColumns,
     write_budget: WriteBudget,
 ) -> Result<Option<Vec<usize>>> {
@@ -1504,7 +1501,6 @@ async fn plan_proven_pure_insert_chunks(
             &source,
             table_key,
             interval,
-            external_preflight,
             system_columns,
             write_budget,
         )
@@ -1631,7 +1627,6 @@ async fn compute_adopt_delta(
     base_snapshot: &Snapshot,
     source_snapshot: &Snapshot,
     materialize_blobs: bool,
-    external_preflight: &crate::table_store::ExternalBlobPreflight,
     write_budget: WriteBudget,
     lineage: MergeLineage,
 ) -> Result<Option<AdoptDelta>> {
@@ -1657,7 +1652,6 @@ async fn compute_adopt_delta(
             source_snapshot,
             None,
             materialize_blobs,
-            external_preflight,
             write_budget,
             None,
         ))
@@ -1672,7 +1666,6 @@ async fn compute_adopt_delta(
             source_snapshot,
             Some(&plan),
             materialize_blobs,
-            external_preflight,
             write_budget,
             None,
         ))
@@ -1687,7 +1680,6 @@ async fn compute_adopt_delta(
         source_snapshot,
         None,
         materialize_blobs,
-        external_preflight,
         write_budget,
         Some(&mut walk_log),
     ))
@@ -1701,7 +1693,6 @@ async fn compute_adopt_delta(
         source_snapshot,
         Some(&plan),
         materialize_blobs,
-        external_preflight,
         write_budget,
         Some(&mut lineage_log),
     ))
@@ -1752,7 +1743,6 @@ impl AdoptClassification<'_> {
         mut base: OrderedTableCursor,
         mut source: OrderedTableCursor,
         materializer: &crate::table_store::TableStore,
-        external_preflight: &crate::table_store::ExternalBlobPreflight,
     ) -> Result<()> {
         loop {
             let base_row = base.peek_cloned().await?;
@@ -1788,9 +1778,7 @@ impl AdoptClassification<'_> {
                 (None, Some(src)) => {
                     // New on source → strict fenced insert. No comparison unit is
                     // needed — a new id is absent from base by construction.
-                    self.append_writer
-                        .push_row(src, materializer, external_preflight)
-                        .await?;
+                    self.append_writer.push_row(src, materializer).await?;
                     Some(AdoptOutcome::Inserted)
                 }
                 (Some(base), Some(src)) => {
@@ -1799,9 +1787,7 @@ impl AdoptClassification<'_> {
                     // above skip building the typed unit entirely.
                     if !src.equals(base).await? {
                         // Changed on source → upsert.
-                        self.upsert_writer
-                            .push_row(src, materializer, external_preflight)
-                            .await?;
+                        self.upsert_writer.push_row(src, materializer).await?;
                         Some(AdoptOutcome::Updated)
                     } else {
                         // Unchanged — already on the target's base lineage; drop.
@@ -1834,7 +1820,6 @@ async fn compute_adopt_delta_with(
     source_snapshot: &Snapshot,
     plan: Option<&LineageMergePlan>,
     materialize_blobs: bool,
-    external_preflight: &crate::table_store::ExternalBlobPreflight,
     write_budget: WriteBudget,
     log: Option<&mut Vec<(String, AdoptOutcome)>>,
 ) -> Result<Option<AdoptDelta>> {
@@ -1874,7 +1859,7 @@ async fn compute_adopt_delta_with(
                 id_col,
             )
             .await?;
-            Box::pin(state.classify(base, source, &materializer, external_preflight)).await?;
+            Box::pin(state.classify(base, source, &materializer)).await?;
         }
         Some(plan) => {
             let base_fragments =
@@ -1901,7 +1886,7 @@ async fn compute_adopt_delta_with(
                     id_col,
                 )
                 .await?;
-                Box::pin(state.classify(base, source, &materializer, external_preflight)).await?;
+                Box::pin(state.classify(base, source, &materializer)).await?;
             }
         }
     }
@@ -2026,7 +2011,6 @@ async fn run_three_way_classification(
     needs_update: &mut bool,
     table_key: &str,
     materializer: &crate::table_store::TableStore,
-    external_preflight: &crate::table_store::ExternalBlobPreflight,
     mut outcome_log: Option<&mut Vec<(String, RowOutcomeKind)>>,
 ) -> Result<()> {
     loop {
@@ -2103,9 +2087,7 @@ async fn run_three_way_classification(
                 } else {
                     (&mut *insert_writer, RowOutcomeKind::Inserted)
                 };
-                writer
-                    .push_row(selection, materializer, external_preflight)
-                    .await?;
+                writer.push_row(selection, materializer).await?;
                 *needs_update = true;
                 if let Some(log) = outcome_log.as_deref_mut() {
                     log.push((next_id.clone(), outcome));
@@ -2125,7 +2107,6 @@ async fn stage_streaming_table_merge_walk(
     source_snapshot: &Snapshot,
     target_snapshot: &Snapshot,
     conflicts: &mut Vec<MergeConflict>,
-    external_preflight: &crate::table_store::ExternalBlobPreflight,
     outcome_log: Option<&mut Vec<(String, RowOutcomeKind)>>,
     write_budget: WriteBudget,
 ) -> Result<Option<StagedMergeResult>> {
@@ -2161,7 +2142,6 @@ async fn stage_streaming_table_merge_walk(
         &mut needs_update,
         table_key,
         &materializer,
-        external_preflight,
         outcome_log,
     )
     .await?;
@@ -2811,7 +2791,6 @@ async fn stage_lineage_table_merge(
     catalog: &Catalog,
     plan: &LineageMergePlan,
     conflicts: &mut Vec<MergeConflict>,
-    external_preflight: &crate::table_store::ExternalBlobPreflight,
     mut outcome_log: Option<&mut Vec<(String, RowOutcomeKind)>>,
     write_budget: WriteBudget,
 ) -> Result<Option<StagedMergeResult>> {
@@ -2871,7 +2850,6 @@ async fn stage_lineage_table_merge(
             &mut needs_update,
             table_key,
             &materializer,
-            external_preflight,
             outcome_log.as_deref_mut(),
         )
         .await?;
@@ -3008,7 +2986,6 @@ fn stage_streaming_table_merge<'a>(
     source_snapshot: &'a Snapshot,
     target_snapshot: &'a Snapshot,
     conflicts: &'a mut Vec<MergeConflict>,
-    external_preflight: &'a crate::table_store::ExternalBlobPreflight,
     lineage: MergeLineage,
     write_budget: WriteBudget,
 ) -> std::pin::Pin<
@@ -3025,7 +3002,6 @@ fn stage_streaming_table_merge<'a>(
                     source_snapshot,
                     target_snapshot,
                     conflicts,
-                    external_preflight,
                     None,
                     write_budget,
                 )
@@ -3050,7 +3026,6 @@ fn stage_streaming_table_merge<'a>(
                             catalog,
                             &plan,
                             conflicts,
-                            external_preflight,
                             None,
                             write_budget,
                         )
@@ -3067,7 +3042,6 @@ fn stage_streaming_table_merge<'a>(
                             source_snapshot,
                             target_snapshot,
                             conflicts,
-                            external_preflight,
                             None,
                             write_budget,
                         )
@@ -3087,7 +3061,6 @@ fn stage_streaming_table_merge<'a>(
                     source_snapshot,
                     target_snapshot,
                     conflicts,
-                    external_preflight,
                     Some(&mut walk_log),
                     write_budget,
                 )
@@ -3112,7 +3085,6 @@ fn stage_streaming_table_merge<'a>(
                     catalog,
                     &plan,
                     &mut lineage_conflicts,
-                    external_preflight,
                     Some(&mut lineage_log),
                     write_budget,
                 )
@@ -3779,7 +3751,6 @@ async fn classify_adopt(
     target_snapshot: &Snapshot,
     table_key: &str,
     target_active: Option<&str>,
-    external_preflight: &crate::table_store::ExternalBlobPreflight,
     write_budget: WriteBudget,
     lineage: MergeLineage,
 ) -> Result<Option<CandidateTableState>> {
@@ -3831,7 +3802,6 @@ async fn classify_adopt(
         source_snapshot,
         table_key,
         advances_head,
-        external_preflight,
         write_budget,
         lineage,
     )
@@ -3856,7 +3826,6 @@ async fn classify_general_adopt(
     source_snapshot: &Snapshot,
     table_key: &str,
     advances_head: bool,
-    external_preflight: &crate::table_store::ExternalBlobPreflight,
     write_budget: WriteBudget,
     lineage: MergeLineage,
 ) -> Result<CandidateTableState> {
@@ -3872,7 +3841,6 @@ async fn classify_general_adopt(
         base_snapshot,
         source_snapshot,
         advances_head,
-        external_preflight,
         delta_budget,
         lineage,
     )
@@ -4886,7 +4854,7 @@ async fn commit_staged_keyed_chunks(
         .storage()
         .scan_stream_for_rewrite_bounded(&source, KEYED_WRITE_MAX_ROWS, write_budget.bytes())
         .await?;
-    let schema: SchemaRef = Arc::new(table.dataset.schema().into());
+    let schema = crate::blob::value::blob_value_schema(&table.dataset.schema().into());
     commit_keyed_stream_chunks(
         target_db,
         table_key,
@@ -5026,7 +4994,6 @@ async fn publish_proven_pure_insert_adopt(
     table_key: &str,
     identity: crate::db::manifest::TableIdentity,
     proven: &ProvenPureInsertAdopt,
-    external_preflight: &crate::table_store::ExternalBlobPreflight,
     prepared_target: PreparedExistingMergeTarget,
     expected_version: u64,
     system_columns: SystemColumns,
@@ -5040,12 +5007,11 @@ async fn publish_proven_pure_insert_adopt(
             &source,
             table_key,
             &proven.interval,
-            external_preflight,
             system_columns,
             write_budget,
         )
         .await?;
-    let schema: SchemaRef = Arc::new(proven.source.schema().into());
+    let schema = crate::blob::value::blob_value_schema(&proven.source.schema().into());
     let mut chain = MergeChain::new(
         target_txn.authority.staging_witness()?,
         crate::db::omnigraph::table_ops::declared_full_text_columns(&target_txn.catalog, table_key),
@@ -5798,7 +5764,6 @@ impl Omnigraph {
         let target_active = captured_merge_target_ref(target_txn)?.map(str::to_string);
         let mut candidates: HashMap<String, CandidateTableState> = HashMap::new();
         let mut fenced_but_unpublished_table_keys: Vec<String> = Vec::new();
-        let empty_external_preflight = crate::table_store::ExternalBlobPreflight::default();
         let mut blob_table_keys = HashSet::new();
         let mut blob_selection = crate::table_store::PersistedBlobSelection::default();
         let mut blob_adopt_proof_attempted = HashSet::new();
@@ -5831,7 +5796,6 @@ impl Omnigraph {
                         target_snapshot,
                         table_key,
                         target_active.as_deref(),
-                        &empty_external_preflight,
                         write_budget,
                         lineage,
                     )
@@ -5854,7 +5818,6 @@ impl Omnigraph {
                         source_snapshot,
                         target_snapshot,
                         &mut conflicts,
-                        &empty_external_preflight,
                         lineage,
                         write_budget,
                     )
@@ -5887,7 +5850,6 @@ impl Omnigraph {
                 )
                 .await?
                 {
-                    let external_cells_before = blob_selection.external_cell_count();
                     materializer
                         .include_proven_insert_blob_selection(
                             &proven.source,
@@ -5898,21 +5860,9 @@ impl Omnigraph {
                             catalog.system_columns,
                         )
                         .await?;
-                    if blob_selection.external_cell_count() == external_cells_before {
-                        blob_pure_insert_histories.insert(table_key.clone(), proven);
-                    } else {
-                        // Supported insertion-capable writers materialize URI
-                        // inputs, so a retained external descriptor here is a
-                        // forged/legacy interval. Keep it on the general adopt
-                        // writer: its bounded chunk cache reads each normalized
-                        // range once. The certified planner intentionally scans
-                        // its source twice (pre-effect chunk sizing + publish),
-                        // which would duplicate external object GETs.
-                        tracing::debug!(
-                            table_key,
-                            "pure-insert history retained external Blob descriptors; using the general cached adopt path"
-                        );
-                    }
+                    // A stored external reference in the interval is carried
+                    // unread by the proven writer as by the general one.
+                    blob_pure_insert_histories.insert(table_key.clone(), proven);
                 } else {
                     collect_adopt_blob_selection(
                         table_key,
@@ -5940,10 +5890,7 @@ impl Omnigraph {
             return Err(OmniError::MergeConflicts(conflicts));
         }
 
-        let external_preflight = materializer
-            .preflight_persisted_blob_selection(&blob_selection)
-            .await?;
-        let carried_blob_bytes = blob_selection.materialized_payload_bytes(&external_preflight)?;
+        let carried_blob_bytes = blob_selection.materialized_payload_bytes();
         write_budget.check(MATERIALIZED_BLOB_PAYLOAD_BYTES, carried_blob_bytes)?;
 
         for table_key in &ordered_table_keys {
@@ -5985,7 +5932,6 @@ impl Omnigraph {
                             self,
                             table_key,
                             proven,
-                            &external_preflight,
                             catalog.system_columns,
                             write_budget,
                         )
@@ -6000,7 +5946,6 @@ impl Omnigraph {
                                     source_snapshot,
                                     table_key,
                                     true,
-                                    &external_preflight,
                                     write_budget,
                                     lineage,
                                 )
@@ -6015,7 +5960,6 @@ impl Omnigraph {
                                 source_snapshot,
                                 table_key,
                                 true,
-                                &external_preflight,
                                 write_budget,
                                 lineage,
                             )
@@ -6046,7 +5990,6 @@ impl Omnigraph {
                         target_snapshot,
                         table_key,
                         target_active.as_deref(),
-                        &external_preflight,
                         write_budget,
                         lineage,
                     )
@@ -6072,7 +6015,6 @@ impl Omnigraph {
                 source_snapshot,
                 target_snapshot,
                 &mut conflicts,
-                &external_preflight,
                 lineage,
                 write_budget,
             )
@@ -6395,7 +6337,6 @@ impl Omnigraph {
                             table_key,
                             identity,
                             proven,
-                            &external_preflight,
                             prepared_target,
                             expected_version,
                             catalog.system_columns,
