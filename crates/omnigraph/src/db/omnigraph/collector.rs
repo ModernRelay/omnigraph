@@ -6,9 +6,10 @@
 //! DST oracle.
 //!
 //! The roots are the pins of every `__manifest` version the run's `--keep`
-//! and `--older-than` policy retains on every live branch. A detached manifest
-//! is swept when a `__manifest` version once named it and no retained version
-//! still does, or when no `__manifest` version ever named it and the
+//! and `--older-than` policy retains on every live branch, with each table's
+//! native tags and its last linear version. A detached manifest is swept
+//! when a `__manifest` version once named it and no retained version still
+//! does, or when no `__manifest` version ever named it and the
 //! publication authority its transaction properties record is provably gone;
 //! age does not prove abandonment. Nothing defers a table's collection.
 //!

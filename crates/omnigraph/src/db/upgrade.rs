@@ -10,9 +10,12 @@
 //!
 //! A main at a served stamp takes the stamp-only route instead
 //! ([`stamp_live_refs`]). The report names the route it took
-//! ([`handler`], [`stamp_handler`]). A `--to-format` other than the current
-//! stamp is `unsupported_target`, checked before the stamp; a stamp above it
-//! is `newer_than_binary`, and any other stamp no route converts is
+//! ([`handler`], [`stamp_handler`]). Both routes end at
+//! `IN_PLACE_UPGRADE_TARGET`, which need not be the stamp a new graph is
+//! created at. A `--to-format` other than that target is
+//! `unsupported_target`, checked before the source stamp; a graph already at
+//! the binary's stamp accepts only that stamp. A stamp above the binary's is
+//! `newer_than_binary`, and any other stamp no route converts is
 //! `unsupported_source` with the open guard's refusal. A root carrying the
 //! pending intent stays refused by normal open: `--check` reports it
 //! `recovery_required`, and a run without `--check` resumes the attempt its

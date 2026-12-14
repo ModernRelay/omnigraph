@@ -7,11 +7,12 @@
 //! Query semantics stay in GQT.
 //!
 //! `studio` runs through stand-in platform openers on `PATH` and a stand-in
-//! desktop entry: the `--json` link and its digests equal
-//! `target inspect --json`, the registered handler's own program receives the
-//! link, no credential is read, `studio_unavailable` runs neither `xdg-open`
-//! nor a browser on `PATH`, and direct, managed and inline targets are refused
-//! before any I/O.
+//! desktop entry: the `--json` link names a server target's graph by its
+//! endpoint and a managed target's by its control plane, organization, cluster
+//! and incarnation, the registered handler's own program receives the link, no
+//! credential is read, `studio_unavailable` runs neither `xdg-open` nor a
+//! browser on `PATH`, and direct and inline targets, an over-long link and a
+//! target with no graph to name are refused before any I/O.
 
 use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;

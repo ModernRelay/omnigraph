@@ -39,8 +39,8 @@ struct GraphIndexTableState {
     table_version: u64,
     /// The detached pin the version resolves to: `table_version` is a
     /// per-lineage counter, so two branches share it with different pins.
-    /// Graph tables never carry a branch's own Lance ref (a branch write
-    /// stages detached on the inherited ref), so a recreated branch's tables
+    /// A branch write stages detached on the Lance ref its table inherited
+    /// and creates no ref of the branch's own, so a recreated branch's tables
     /// can repeat a deleted branch's version numbers; eviction only frees
     /// memory.
     staged_version: Option<u64>,

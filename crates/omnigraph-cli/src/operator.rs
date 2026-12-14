@@ -1,9 +1,10 @@
 //! One captured operator configuration per invocation.
 //!
-//! `InvocationConfig` captures the operator home once and reads the strict
-//! versioned configuration lazily, at its first consumer. Every consumer of
-//! the invocation shares that one result, a failed load included. Repository
-//! or folder state never selects the configuration.
+//! `InvocationConfig` captures the operator home once and reads the
+//! versioned configuration lazily, at its first consumer, ignoring fields it
+//! does not know (`operator_schema::parse`). Every consumer of the invocation
+//! shares that one result, a failed load included. Repository or folder state
+//! never selects the configuration.
 
 use std::collections::BTreeMap;
 use std::env;

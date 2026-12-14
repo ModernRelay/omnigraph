@@ -1,6 +1,6 @@
 # Server runtime and online deployment
 
-**Decides:** one exclusive owner per cluster root, the stopped-cluster CLI or the running server, executes one captured deployment at a time through ledger v2 under an exact identity that is never replayed, and the server activates the result in place while unaffected graphs keep serving.
+**Decides:** one exclusive owner per cluster root, the stopped-cluster CLI or the running server, executes one captured deployment at a time through the deployment ledger under an exact identity that is never replayed, and the server activates the result in place while unaffected graphs keep serving.
 **Contract:** keeps E2, E4, E5, E6, write:7, reclaim:3
 **Code:** `crates/omnigraph-cluster/src/deployment.rs`, `crates/omnigraph-cluster/src/deployment`, `crates/omnigraph-cluster/src/admission.rs`, `crates/omnigraph-cluster/src/lease.rs`, `crates/omnigraph-server/src/deployment.rs`, `crates/omnigraph-server/src/serving.rs`
 
@@ -10,7 +10,7 @@ A deployment changes schemas, stored queries, policies, bindings and the graph i
 
 ## Decision
 
-- `__cluster/state.json` version 2 is the only operational ledger. There is no import, refresh, approval or sweep executor. A version 1 ledger is read only by stopped-writer conversion (`cluster upgrade-ledger --writers-stopped`), which preserves graphs and resources and fabricates no receipts.
+- `__cluster/state.json` is the only operational ledger. There is no import, refresh, approval or sweep executor. A version 1 ledger is read only by stopped-writer conversion (`cluster upgrade-ledger --writers-stopped`), which preserves graphs and resources and fabricates no receipts.
 - One exclusive admission covers the whole canonical root: the server for its lifetime, or one direct operation. Every supported writer, writable opener, cleanup and native control acquires it before opening a graph. Lock age or a timeout never grants takeover; an operator unlocks an exact lock id after quiescence. The S3 serving lease is [a separate decision](2026-10-19-storage-outcomes-and-restartable-ownership.md).
 - One deployment is outstanding per cluster. A competing id refuses; there is no queue or supersession.
 - A deployment id is `<ledger_id>:<sequence>:<nonce>`. Acceptance consumes exactly the next sequence. Resubmitting a full id with the same input returns the original record; another input refuses. A consumed sequence never runs again; an evicted result is `result_expired`, outcome unknown.

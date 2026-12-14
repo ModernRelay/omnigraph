@@ -173,10 +173,10 @@ is exempt from the row cap and takes its size from the settings below.
 ### What chunking costs
 
 Every chunk is one graph commit and re-reads the tables it validates against.
-The bulk-load RFC records, from a benchmark on a workstation, that each
+The bulk-load design measured, in a benchmark on a workstation, that each
 additional fragment of a validated table costs about six more object reads per
 call, and that at sixteen fragments about half of a call's reads repeat bytes
-the same call already fetched. It also records that a chunked JSONL load of a
+the same call already fetched. It also measured that a chunked JSONL load of a
 34 GB dataset (one commit per 8,192 rows) ran for over 24 hours, where the
 `load csv` route was estimated near an hour
 ([decision](../../decisions/2026-10-15-bulk-load-as-a-query-plan.md)). Treat these as

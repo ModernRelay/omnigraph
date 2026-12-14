@@ -1,5 +1,5 @@
 //! Deployment execution: acceptance, per-graph invocation, settlement and
-//! recovery of the v2 ledger.
+//! recovery of the deployment ledger.
 //!
 //! A graph-birth claim binds the canonical root, the exact source and IR
 //! contract and the genesis identity, and reconciliation accepts only that

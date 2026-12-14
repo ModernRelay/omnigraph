@@ -550,12 +550,13 @@ pub enum OmniError {
     /// A managed Blob range used reversed or out-of-bounds coordinates.
     #[error("blob range [{start}, {end}) is not satisfiable for a value of length {length}")]
     BlobRangeNotSatisfiable { start: u64, end: u64, length: u64 },
-    /// The operation named by `operation_id` needs an operator before the
-    /// graph can be written: schema apply or the system-column upgrade failed
-    /// after its manifest publication (`operation_id` is that graph commit),
-    /// or the root still holds a recovery sidecar an older build left under
-    /// `__recovery/`. Treating this as ordinary OCC would retry a change that
-    /// is already committed.
+    /// The operation named by `operation_id` left a state a retry cannot
+    /// settle: schema apply or the system-column upgrade failed after its
+    /// manifest publication (`operation_id` is that graph commit, which is
+    /// durable; a refresh or reopen rebuilds the handle's view), or the root
+    /// still holds a recovery sidecar an older build left under
+    /// `__recovery/`, which that build must resolve. Treating this as
+    /// ordinary OCC would retry a change that is already committed.
     #[error("recovery required for operation {operation_id}: {reason}")]
     RecoveryRequired {
         operation_id: String,

@@ -601,9 +601,10 @@ impl OptimizeLimits {
 /// Each is measured from the table's compaction plan before its first write,
 /// fragments first: rows from fragment metadata; bytes from the recorded
 /// data-file sizes, or a HEAD of each file whose size is not recorded,
-/// resolved by the collector's base rule (`collector::data_file_location`,
-/// `collector::deletion_file_location`; Lance records no deletion-file
-/// size); managed Blob bytes from the descriptor scan compaction sizing
+/// resolved as the collector resolves it (Lance's
+/// `resolve_data_file_location`, `collector::deletion_file_location`; Lance
+/// records no deletion-file size, and an inline deletion vector counts its
+/// encoded bytes); managed Blob bytes from the descriptor scan compaction sizing
 /// uses; and the table's rows when an index would be rebuilt or built. A plan
 /// that records nothing to measure for a set ceiling (a fragment without a
 /// row count, a Blob field that cannot be sized) is deferred the same way; a

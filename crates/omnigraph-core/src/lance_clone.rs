@@ -7,8 +7,8 @@
 //! main-source `ManifestLocation`, only for the matching native V2 path and
 //! version, so Lance need not list for it, and every other location keeps
 //! Lance's own resolution. Manifest writing, transactions and the commit
-//! handler's capabilities go to the wrapped handler. Every commit's manifest request is resolved here
-//! too (`manifest_request`).
+//! handler's capabilities go to the wrapped handler. Every commit's manifest
+//! request is resolved here too (`manifest_request`).
 
 use std::sync::Arc;
 

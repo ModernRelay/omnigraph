@@ -182,7 +182,8 @@ pub struct GraphBranchDetail {
 /// the same read answers its start. No lineage is read, so the cost per
 /// branch is flat in history. The start survives because the collector keeps
 /// each live branch's oldest own `__manifest` version (`retained_versions`
-/// with `keep_base`), which is that clone.
+/// with `keep_base`, or the base version in `released_versions`), which is
+/// that clone.
 pub async fn list_graph_branches_detailed(
     root_uri: &str,
     control_session: &Arc<lance::session::Session>,

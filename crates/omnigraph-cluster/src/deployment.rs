@@ -4,7 +4,8 @@
 //! input and the engine's exact outcomes; it never reconstructs a receipt from
 //! schema-text equality or replays an interrupted schema invocation.
 //!
-//! Fresh apply bootstraps ledger v2 directly. The applied revision and every
+//! Fresh apply bootstraps the current ledger version
+//! (`STAMPED_LEDGER_VERSION`) directly. The applied revision and every
 //! achieved base keep each graph's exact source and IR digests and its schema
 //! identity domain and version, captured coherently during conversion and
 //! advanced only by successful schema outcomes. Serving and preparation of an
@@ -62,8 +63,9 @@ pub(crate) fn pristine_bootstrap_state(state: &ClusterState) -> bool {
 /// schema effects and their recovery also need `Read` and `SchemaApply` on
 /// each affected graph. Delegation excludes recovery and cluster policy
 /// changes. Deployment status needs current deployment authority, without
-/// data access to unrelated graphs. The original authority stays immutable: recovery records the
-/// current executor and keeps the authored engine receipt.
+/// data access to unrelated graphs. The original authority stays immutable:
+/// recovery records the current executor and keeps the authored engine
+/// receipt.
 #[derive(Debug, Clone)]
 pub enum DeploymentCaller {
     StorageOwner { actor: Option<String> },

@@ -1161,8 +1161,8 @@ fn scope_bindings(plan: &LogicalPlan, id: LogicalId) -> Vec<String> {
 /// The metadata columns a sort appends after `keys` so its order is total;
 /// none for group rows, when every returned expression is a key (equal rows
 /// are indistinguishable), or for an individual column already used as a key.
-/// Identity columns come in binding-name order, a selected bound edge's type
-/// before its id.
+/// Identity columns come in binding-name order, named bindings before fresh
+/// ones, a selected bound edge's type before its id.
 fn sort_tiebreak(
     candidates: &[(ColumnRef, &'static str)],
     keys: &[IROrdering],
@@ -2212,9 +2212,10 @@ fn metadata_count_schema(return_exprs: &[IRProjection]) -> Result<SchemaRef, Pla
 /// column is a demand like any other (`@id`, a whole entity, `identity_reads`).
 /// A diff or merge plan holds no `Projection` node and never reaches this pass.
 ///
-/// A bare `$var`, or a binding nothing references, demands the node object's
-/// members, never a `Blob` or `Vector` column; an expression or a pushed
-/// filter demands every property it names, a `Vector` included;
+/// A bare `$var`, or an independent scan's binding nothing references,
+/// demands the node object's members, never a `Blob` or `Vector` column; an
+/// expression or a pushed filter demands every property it names, a `Vector`
+/// included;
 /// `count($var)` demands the identity alone. A key column is always read,
 /// so an unused expansion destination keeps only its identity and key
 /// columns. Hydration passes the projection to Lance before destination rows
