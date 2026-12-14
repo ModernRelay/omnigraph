@@ -48,8 +48,7 @@ edge HasMember: Forum -> Person
 
 --- query
 query members_plain() {
-    match { $f: Forum, $f hasMember $p }
-    where contains($f.title, "graph")
+    match { $f: Forum, $f hasMember $p, contains($f.title, "graph") }
     return { $p.name }
 }
 
@@ -66,8 +65,7 @@ p.name: String
 
 --- query
 query members_distinct() {
-    match { $f: Forum, $f hasMember $p }
-    where contains($f.title, "graph")
+    match { $f: Forum, $f hasMember $p, contains($f.title, "graph") }
     return distinct { $p.name }
 }
 
@@ -94,8 +92,7 @@ p.city: String?
 
 --- query
 query first_two_names() {
-    match { $f: Forum, $f hasMember $p }
-    where contains($f.title, "graph")
+    match { $f: Forum, $f hasMember $p, contains($f.title, "graph") }
     return distinct { $p.name }
     order { $p.name asc }
     limit 2
@@ -111,7 +108,7 @@ p.name: String
 --- query
 query ages_then_names() {
     match { $p: Person }
-    return distinct { $p.age as age, $p.name as name }
+    return distinct { $p.age as $age, $p.name as $name }
     order { $p.age desc }
 }
 
@@ -127,8 +124,7 @@ name: String
 
 --- query
 query members_as_nodes() {
-    match { $f: Forum, $f hasMember $p }
-    where contains($f.title, "graph")
+    match { $f: Forum, $f hasMember $p, contains($f.title, "graph") }
     return distinct { $p }
     order { $p }
 }
@@ -145,7 +141,7 @@ p: Person
 --- query
 query seniority() {
     match { $p: Person }
-    return distinct { $p.age > 35 as senior }
+    return distinct { $p.age > 35 as $senior }
 }
 
 --- expect unordered
@@ -158,7 +154,7 @@ senior: Bool
 --- query
 query distinct_with_aggregate() {
     match { $p: Person }
-    return distinct { $p.name, count($p) as n }
+    return distinct { $p.name, count($p) as $n }
 }
 
 --- expect error: T56: `return distinct` does not apply to an aggregated return
@@ -175,7 +171,7 @@ query order_key_outside_projection() {
 --- query
 query projected_identity() {
     match { $p: Person }
-    return distinct { $p.@id, $p.@id as id }
+    return distinct { $p.@id, $p.@id as $id }
     order { $p.@id }
 }
 
@@ -192,7 +188,7 @@ id: String
 --- query
 query projected_endpoints() {
     match { $f: Forum, $f $e:hasMember $p }
-    return distinct { $e.@src, $e.@dst as member }
+    return distinct { $e.@src, $e.@dst as $member }
     order { $e.@src, $e.@dst }
 }
 

@@ -217,7 +217,7 @@ edge Links: Person -> Person
 
 --- query
 query one_start() {
-    match { $a: Person, $a links{1,2} $b } where $a.name = "p000"
+    match { $a: Person, $a links{1,2} $b, $a.name = "p000" }
     return { $b.name }
 }
 --- expect unordered
@@ -231,7 +231,7 @@ scan Person as $b: access id_lookup
 
 --- query
 query one_member() {
-    match { $a: Person, $a links{1,2} $b } where $a.name in ["p000"]
+    match { $a: Person, $a links{1,2} $b, $a.name in ["p000"] }
     return { $b.name }
 }
 --- expect unordered
@@ -245,7 +245,7 @@ scan Person as $b: access id_lookup
 
 --- query
 query two_members($names: [String]) {
-    match { $a: Person, $a links{1,2} $b } where $a.name in $names
+    match { $a: Person, $a links{1,2} $b, $a.name in $names }
     return { $b.name }
 }
 --- params

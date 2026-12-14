@@ -82,6 +82,7 @@ async fn lowered_tree(accepted: AcceptedPlan, source: &QuerySource<'_>) -> Resul
         catalog: source.catalog,
         graph_index: Arc::new(GraphIndexHandle::none()),
         load: None,
+        planned: Default::default(),
     };
     let lowering = Lowering::new(bound.bound(), &context);
     let lowered = lowering.lower_query(&Pass::default())?;

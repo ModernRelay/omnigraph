@@ -43,8 +43,8 @@ b.name: String
 --- query
 query aliased() {
     match { $p: Person }
-    return { $p.rank as r, $p.name as n }
-    order { r desc, n asc }
+    return { $p.rank as $r, $p.name as $n }
+    order { $r desc, $n asc }
 }
 
 --- expect ordered

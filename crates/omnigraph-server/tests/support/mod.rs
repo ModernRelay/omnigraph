@@ -33,7 +33,7 @@ query insert_person($name: String, $age: I32) {
 }
 
 query set_age($name: String, $age: I32) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     update $x set { age: $age }
 }
 "#;
@@ -237,7 +237,8 @@ rules:
       branch_scope: any
 "#;
 
-pub const FIND_PERSON_GQ: &str = "query find_person($name: String) { match { $p: Person } where $p.name = $name return { $p.age } }";
+pub const FIND_PERSON_GQ: &str =
+    "query find_person($name: String) { match { $p: Person, $p.name = $name } return { $p.age } }";
 
 /// RFC-011 cluster-only: the single-graph convenience apps built by the
 /// `app_for_loaded_graph*` helpers serve the graph under the reserved id
@@ -516,7 +517,7 @@ edge Knows: Person -> Person {
 pub fn renamed_person_schema() -> String {
     fs::read_to_string(fixture("test.pg"))
         .unwrap()
-        .replace("node Person {\n", "node Human @rename_from(\"Person\") {\n")
+        .replace("node Person {\n", "node Human @rename_from(Person) {\n")
         .replace("edge Knows: Person -> Person", "edge Knows: Human -> Human")
         .replace(
             "edge WorksAt: Person -> Company",
@@ -527,7 +528,7 @@ pub fn renamed_person_schema() -> String {
 pub fn renamed_age_schema() -> String {
     fs::read_to_string(fixture("test.pg"))
         .unwrap()
-        .replace("age: I32?", "years: I32? @rename_from(\"age\")")
+        .replace("age: I32?", "years: I32? @rename_from(age)")
 }
 
 pub fn unsupported_schema_change() -> String {
@@ -1245,7 +1246,7 @@ pub async fn converged_cluster_dir(policies_yaml: &str) -> tempfile::TempDir {
     .unwrap();
     fs::write(
         temp.path().join("people.gq"),
-        "\nquery find_person($name: String) {\n  match { $p: Person } where $p.name = $name\n  return { $p.name }\n}\n",
+        "\nquery find_person($name: String) {\n  match { $p: Person, $p.name = $name }\n  return { $p.name }\n}\n",
     )
     .unwrap();
     fs::write(

@@ -14,7 +14,7 @@ environments:
 --- schema
 node Doc {
     key: String @key
-    text: String @index(fulltext, analyzer = "standard_v1")
+    text: String @index(fulltext, analyzer: standard_v1)
     embedding: Vector(2)
 }
 
@@ -23,7 +23,7 @@ node Doc {
 
 --- query
 query omitted_nullable_fuzzy_option($edits: I64?) {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any, max_edits: $edits))
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any, max_edits: $edits)) }
     return { $d.key }
 }
 --- params
@@ -32,7 +32,7 @@ query omitted_nullable_fuzzy_option($edits: I64?) {
 
 --- query
 query negative_fuzzy_option($edits: I64) {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any, max_edits: $edits))
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any, max_edits: $edits)) }
     return { $d.key }
 }
 --- params
@@ -41,7 +41,7 @@ query negative_fuzzy_option($edits: I64) {
 
 --- query
 query oversized_fuzzy_option($edits: U64) {
-    match { $d: Doc } where match_terms($d.text, terms("needle", mode: any, max_edits: $edits))
+    match { $d: Doc, match_terms($d.text, terms("needle", mode: any, max_edits: $edits)) }
     return { $d.key }
 }
 --- params
@@ -50,7 +50,7 @@ query oversized_fuzzy_option($edits: U64) {
 
 --- query
 query null_rrf_option($k: I64?) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), k: $k) as $score }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), rank_constant: $k) as $score }
     return { $d.key }
     order { $score desc }
     limit 1
@@ -61,7 +61,7 @@ query null_rrf_option($k: I64?) {
 
 --- query
 query zero_rrf_option($k: I64) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), k: $k) as $score }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), rank_constant: $k) as $score }
     return { $d.key }
     order { $score desc }
     limit 1
@@ -72,7 +72,7 @@ query zero_rrf_option($k: I64) {
 
 --- query
 query oversized_rrf_option($k: U64) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), k: $k) as $score }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), rank_constant: $k) as $score }
     return { $d.key }
     order { $score desc }
     limit 1
@@ -83,7 +83,7 @@ query oversized_rrf_option($k: U64) {
 
 --- query
 query bound_rrf_option($k: I64) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), k: $k) as $score }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), rank_constant: $k) as $score }
     return { $d.key }
     order { $score desc }
     limit 1
@@ -94,7 +94,7 @@ query bound_rrf_option($k: I64) {
 
 --- query
 query largest_rrf_option($k: I64) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), k: $k) as $score }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), rank_constant: $k) as $score }
     return { $d.key }
     order { $score desc }
     limit 1
@@ -108,7 +108,7 @@ d.key: String
 
 --- query
 query typed_rrf_option($k: U32) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), k: $k) as $score }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, "needle"), bm25($all, $d.text, "needle needle"), rank_constant: $k) as $score }
     return { $d.key }
     order { $score desc }
     limit 1
@@ -122,7 +122,7 @@ d.key: String
 
 --- query
 query null_search_query($q: String?) {
-    match { $d: Doc } where match_terms($d.text, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.text, terms($q, mode: any)) }
     return { $d.key }
 }
 --- params

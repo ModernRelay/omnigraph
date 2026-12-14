@@ -36,12 +36,10 @@ edge ArtifactOwnedByActor: Artifact -> Actor {}
 
 --- query
 query exists_preserves_outer_duplicates() {
-    match { $n: Actor, $m: Artifact, $m artifactOwnedByActor $n }
-    where exists {
+    match { $n: Actor, $m: Artifact, $m artifactOwnedByActor $n, exists {
         $image: Artifact,
-        $image artifactOwnedByActor $n
-        where $image.kind = "image"
-    }
+        $image artifactOwnedByActor $n, $image.kind = "image"
+    } }
     return { $n.slug }
 }
 --- expect unordered
@@ -53,10 +51,9 @@ n.slug: String
 
 --- query
 query has_any_artifact() {
-    match { $n: Actor }
-    where exists {
+    match { $n: Actor, exists {
         $m: Artifact, $m artifactOwnedByActor $n
-    }
+    } }
     return { $n.slug }
 }
 --- expect unordered
@@ -67,11 +64,9 @@ n.slug: String
 
 --- query
 query has_any_image_filtered_after() {
-    match { $n: Actor }
-    where exists {
-        $m: Artifact, $m artifactOwnedByActor $n
-        where $m.kind = "image"
-    }
+    match { $n: Actor, exists {
+        $m: Artifact, $m artifactOwnedByActor $n, $m.kind = "image"
+    } }
     return { $n.slug }
 }
 --- expect unordered
@@ -81,12 +76,10 @@ n.slug: String
 
 --- query
 query outer_variable_read_after_the_inner_binding() {
-    match { $n: Actor }
-    where exists {
+    match { $n: Actor, exists {
         $m: Artifact,
-        $m artifactOwnedByActor $n
-        where $m.kind = "image"
-    }
+        $m artifactOwnedByActor $n, $m.kind = "image"
+    } }
     return { $n.slug }
 }
 --- expect unordered
@@ -99,12 +92,10 @@ pass projection_pushdown
 
 --- query
 query search_inside_the_block_runs_beside_an_outer_read() {
-    match { $n: Actor }
-    where exists {
+    match { $n: Actor, exists {
         $m: Artifact,
-        $m artifactOwnedByActor $n
-        where match_terms($m.text, terms("photo", mode: any))
-    }
+        $m artifactOwnedByActor $n, match_terms($m.text, terms("photo", mode: any))
+    } }
     return { $n.slug }
 }
 --- expect unordered
@@ -114,12 +105,10 @@ n.slug: String
 
 --- query
 query search_inside_the_block_runs() {
-    match { $n: Actor }
-    where exists {
+    match { $n: Actor, exists {
         $m: Artifact,
-        $m artifactOwnedByActor $n
-        where match_terms($m.text, terms("photo", mode: any))
-    }
+        $m artifactOwnedByActor $n, match_terms($m.text, terms("photo", mode: any))
+    } }
     return { $n.slug }
 }
 --- expect unordered
@@ -129,11 +118,9 @@ n.slug: String
 
 --- query
 query block_must_read_an_outer_variable() {
-    match { $n: Actor }
-    where exists {
-        $a: Artifact
-        where $a.kind = "image"
-    }
+    match { $n: Actor, exists {
+        $a: Artifact, $a.kind = "image"
+    } }
     return { $n.slug }
 }
 --- expect error: T39: an exists or aggregate block must reference an outer-bound variable

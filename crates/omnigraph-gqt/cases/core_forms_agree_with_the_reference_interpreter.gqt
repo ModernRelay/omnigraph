@@ -98,8 +98,8 @@ q.handle: String?
 query q() {
     match {
         from union(
-            { match { $p: Person } where $p.city = "London" return { $p } },
-            { match { $a: Person, $r: Person, $a knows $r } return { $r as p } }),
+            { match { $p: Person, $p.city = "London" } return { $p } },
+            { match { $a: Person, $r: Person, $a knows $r } return { $r as $p } }),
     }
     return { $p.handle }
 }
@@ -120,8 +120,8 @@ p.handle: String
 query q() {
     match {
         from union(
-            { match { $p: Person } return { $p.handle as h, $p.quota as a } order { $p.quota desc } limit 2 },
-            { match { $c: Company } return { $c.slug as h, 0 as a } }),
+            { match { $p: Person } return { $p.handle as $h, $p.quota as $a } order { $p.quota desc } limit 2 },
+            { match { $c: Company } return { $c.slug as $h, 0 as $a } }),
     }
     return { $h, $a }
     order { $h }
@@ -169,8 +169,7 @@ p.handle: String
 
 --- query
 query colleagues($h: String) {
-    match { $me: Person, $c: Company, $q: Person, $me worksAt $c, $q worksAt $c }
-    where $me.handle = $h and $q.handle != $h
+    match { $me: Person, $c: Company, $q: Person, $me worksAt $c, $q worksAt $c, $me.handle = $h and $q.handle != $h }
     return { $q }
 }
 query q() {
@@ -198,8 +197,8 @@ query q() {
         $p: Person,
         let $years = coalesce($p.age, 0),
         let $ratio = if($p.quota is null or $p.quota = 0, 0, 100 / $p.quota),
+        $years < 40,
     }
-    where $years < 40
     return { $p.handle, $years, $ratio }
 }
 
@@ -238,7 +237,7 @@ c.slug: String
 query q() {
     match {
         $p: Person,
-        from { match { $q: Person, $p knows $q } return { count($q) as n } },
+        from { match { $q: Person, $p knows $q } return { count($q) as $n } },
     }
     return { $p.handle, $n }
 }
@@ -258,7 +257,7 @@ n: I64
 query q() {
     match {
         $c: Company,
-        from { match { $p: Person, $p $w:worksAt $c } return { $p, $w.since as since } order { $w.since desc } limit 1 },
+        from { match { $p: Person, $p $w:worksAt $c } return { $p, $w.since as $since } order { $w.since desc } limit 1 },
     }
     return { $c.slug, $p.handle, $since }
 }
@@ -274,8 +273,7 @@ since: I64?
 
 --- query
 query q() {
-    match { $p: Person }
-    where count { $q: Person, $p knows $q } >= $p.quota
+    match { $p: Person, count { $q: Person, $p knows $q } >= $p.quota }
     return { $p.handle }
 }
 

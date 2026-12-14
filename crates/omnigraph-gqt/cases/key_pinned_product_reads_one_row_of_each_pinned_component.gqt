@@ -28,8 +28,7 @@ edge WorksAt: Person -> Company @card(0..1)
 
 --- query
 query beside_acme() {
-    match { $p: Person, $c: Company }
-    where $c.slug = "acme"
+    match { $p: Person, $c: Company, $c.slug = "acme" }
     return { $p.name, $c.name }
 }
 
@@ -43,8 +42,7 @@ c.name: String
 
 --- query
 query beside($slug: String) {
-    match { $p: Person, $c: Company }
-    where $c.slug = $slug
+    match { $p: Person, $c: Company, $c.slug = $slug }
     return { $p.name, $c.name }
 }
 
@@ -59,8 +57,7 @@ c.name: String
 
 --- query
 query beside_by_id($id: String) {
-    match { $p: Person, $c: Company }
-    where $c.@id = $id and $p.@id = "ada"
+    match { $p: Person, $c: Company, $c.@id = $id and $p.@id = "ada" }
     return { $p.name, $c.name }
 }
 
@@ -76,8 +73,7 @@ c.name: String
 
 --- query
 query everyone_beside_acme() {
-    match { $p: Person, $c: Company }
-    where $c.@id = "acme"
+    match { $p: Person, $c: Company, $c.@id = "acme" }
     return { $p.name, $c.name }
 }
 
@@ -91,8 +87,7 @@ c.name: String
 
 --- mutate
 query hire($h: String, $s: String) {
-    match { $p: Person, $c: Company }
-    where $p.handle = $h and $c.slug = $s
+    match { $p: Person, $c: Company, $p.handle = $h and $c.slug = $s }
     insert WorksAt { @src: $p, @dst: $c }
 }
 

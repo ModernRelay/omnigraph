@@ -25,7 +25,7 @@ edge Knows: Person -> Person
 --- query
 query by_parameter($x: I64) {
     match { $p: Person }
-    return { $p.name, $x as x }
+    return { $p.name, $x as $x }
     order { $x }
 }
 
@@ -43,8 +43,8 @@ x: I64
 --- query
 query by_parameter_alias($x: I64) {
     match { $p: Person }
-    return { $p.name, $x as x }
-    order { x desc }
+    return { $p.name, $x as $x }
+    order { $x desc }
 }
 
 --- params
@@ -61,7 +61,7 @@ x: I64
 --- query
 query by_single_edge_type() {
     match { $from: Person, $from $edge: knows $to }
-    return { $edge.@type as edge_type, count($to) as n }
+    return { $edge.@type as $edge_type, count($to) as $n }
     order { $edge.@type }
 }
 

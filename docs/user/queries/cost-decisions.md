@@ -3,6 +3,10 @@
 A cost rule chooses between two ways to run one part of a query, from row
 estimates. The explain document records each decision with the numbers it
 was made from, and names the plan node whose rows its estimate stands for.
+The run's profile makes each again from the rows it counted for that node, so
+one run shows which decisions rest on a wrong estimate.
+
+## In the explain document
 
 The document's `decisions` holds one record per decision a cost rule of a
 query made. The row form of [explain](explain.md) carries the same list as
@@ -31,3 +35,30 @@ access path whose input or table has no row estimate (the scan keeps
 `id_lookup`); a block with no `key_set` form, or with no estimate for one of
 its trees. The records cover a query's four cost rules. The cost rules of a
 branch diff, a merge and a load record nothing.
+
+## In the profile
+
+The run's [profile](explain.md#profile) ends with one `node` `decision` row
+per recorded decision whose `rows_of` node the last pass polled. Its `detail`
+is the record's own keys, then:
+
+| `detail` key | Meaning |
+|---|---|
+| `actual_rows` | the rows the last pass counted for node `rows_of`, that node's own `actual_rows` |
+| `drained` | whether that count is complete, as on the node's row |
+| `chosen_from_actual_rows` | what the pass's rule chooses with `actual_rows` in place of its row estimate, every other input as recorded |
+
+```json
+{"pass":"expand_mode","rows_of":0,"src":"a","dst":"b","edge_type":"Cites","direction":"out","chosen":"csr","frontier_rows":20,"edge_count":3,"src_node_count":20,"effective_max_hops":2,"max_hops_cap":6,"max_frontier_cap":1024,"coverage":"Indexed","coverage_provenance":"pinned_index_facts","csr_cached":false,"probe_factor":1.0,"csr_build_factor":1.5,"actual_rows":1,"drained":true,"chosen_from_actual_rows":"indexed_scan"}
+```
+
+Here the planner chose `csr` from an estimate of 20 input rows, one row
+flowed, and from one row the same rule chooses `indexed_scan`.
+
+A row whose `chosen_from_actual_rows` differs from `chosen` names a decision
+that rests on a wrong estimate. It does not say the other choice would have
+cost less, and each decision is made again alone: a different choice upstream
+does not reach the rows after it. When `drained` is not `true` the count is a
+lower bound, and so is what the rule chooses from it. An `anti_join_strategy`
+decision has no row, since a run executes one of the block's two inner trees.
+A decision under an `rrf` fusion is made again from its first arm's rows.

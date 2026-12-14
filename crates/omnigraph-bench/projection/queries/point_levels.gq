@@ -2,11 +2,11 @@ query point_levels($point: String) {
     match {
         $p: BenchmarkPoint,
         $p has $l,
+        $p.point_id = $point,
     }
-    where $p.point_id = $point
     return {
-        $l.factor as factor,
-        $l.value as value
+        $l.factor as $factor,
+        $l.value as $value
     }
-    order { factor }
+    order { $factor }
 }

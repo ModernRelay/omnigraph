@@ -918,7 +918,7 @@ fn openapi_raw_graph_batch_has_ndjson_body_and_logical_result() {
     assert!(operation["requestBody"]["content"]["application/x-ndjson"].is_object());
     assert_eq!(
         operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/GraphBatchLoadOutput"
+        "#/components/schemas/LoadReportOutput"
     );
     let parameters = operation["parameters"].as_array().unwrap();
     for name in ["branch", "from", "mode"] {
@@ -928,13 +928,13 @@ fn openapi_raw_graph_batch_has_ndjson_body_and_logical_result() {
         );
     }
 
-    let props = doc["components"]["schemas"]["GraphBatchLoadOutput"]["properties"]
+    let props = doc["components"]["schemas"]["LoadReportOutput"]["properties"]
         .as_object()
         .unwrap();
     for field in ["branch", "nodes", "edges", "total_entities"] {
         assert!(props.contains_key(field));
     }
-    assert_commit_field(&doc, "GraphBatchLoadOutput", false);
+    assert_commit_field(&doc, "LoadReportOutput", false);
     assert!(!props.contains_key("tables"));
     assert!(!props.contains_key("table_key"));
 
@@ -1095,8 +1095,7 @@ const EXPECTED_SCHEMAS: &[&str] = &[
     "ExportRequest",
     "HealthOutput",
     "GraphBatchDeclarationOutput",
-    "GraphBatchLoadOutput",
-    "IngestOutput",
+    "LoadReportOutput",
     "IngestRequest",
     "KeyConflictOutput",
     "LoadMode",
@@ -1368,9 +1367,19 @@ fn ingest_request_schema_has_expected_fields() {
 }
 
 #[test]
-fn ingest_output_schema_has_expected_fields() {
+fn load_report_schema_has_expected_fields_and_is_the_answer_of_both_load_routes() {
     let doc = openapi_json();
-    let schema = &doc["components"]["schemas"]["IngestOutput"];
+    // One type answers both JSONL doors (and the MCP `load` tool), so their
+    // fields agree by construction.
+    for route in ["/graphs/{graph_id}/load", "/graphs/{graph_id}/load/ndjson"] {
+        assert_eq!(
+            doc["paths"][route]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+                ["$ref"],
+            "#/components/schemas/LoadReportOutput",
+            "{route}"
+        );
+    }
+    let schema = &doc["components"]["schemas"]["LoadReportOutput"];
     let props = schema["properties"].as_object().unwrap();
     assert!(props.contains_key("uri"));
     assert!(props.contains_key("branch"));
@@ -1380,7 +1389,17 @@ fn ingest_output_schema_has_expected_fields() {
     assert!(props.contains_key("nodes"));
     assert!(props.contains_key("edges"));
     assert!(props.contains_key("total_entities"));
-    assert_commit_field(&doc, "IngestOutput", false);
+    assert_commit_field(&doc, "LoadReportOutput", false);
+    for field in [
+        "status",
+        "rejected_count",
+        "rejected",
+        "timings",
+        "indexes_not_current",
+    ] {
+        assert!(props.contains_key(field), "{field}");
+    }
+    assert!(!props.contains_key("check"));
     assert!(!props.contains_key("tables"));
 }
 

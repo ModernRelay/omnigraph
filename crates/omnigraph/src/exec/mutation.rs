@@ -620,7 +620,7 @@ fn build_insert_batch(
     RecordBatch::try_new(schema.clone(), columns).map_err(OmniError::arrow_internal)
 }
 
-/// The mutation `where` as the typed DataFusion expression Lance evaluates,
+/// A write's selection test as the typed DataFusion expression Lance evaluates,
 /// through the lowering a read scan uses; the compiler already put every
 /// property leaf on its physical column, and `schema` types the literals.
 fn mutation_predicate_expr(predicate: &IRExpr, params: &ParamMap, schema: &Schema) -> Result<Expr> {
@@ -632,7 +632,7 @@ fn mutation_predicate_expr(predicate: &IRExpr, params: &ParamMap, schema: &Schem
     ir_expr_to_df_expr(predicate, params, Some(schema)).ok_or_else(|| {
         if exceeds_null_split_columns(predicate, params) {
             return OmniError::manifest(format!(
-                "unsupported expression in mutation predicate: {predicate}: a mutation `where` \
+                "unsupported expression in mutation predicate: {predicate}: a write's selection \
                  may compare at most {MAX_NULL_SPLIT_COLUMNS} properties more than once each \
                  with `=`, `!=` or `in`"
             ));

@@ -16,11 +16,11 @@ environments:
 --- schema
 node Doc {
     slug: String @key
-    embedding: Vector(2, distance = "cosine")? @index
-    raw: Vector(2, distance = "dot")?
+    embedding: Vector(2, distance: cosine)? @index
+    raw: Vector(2, distance: dot)?
 }
 edge Cites: Doc -> Doc {
-    signal: Vector(2, distance = "cosine")?
+    signal: Vector(2, distance: cosine)?
 }
 
 --- seed
@@ -55,7 +55,7 @@ query add($s: String, $e: Vector(2)) { replace Doc { slug: $s, embedding: $e } }
 
 --- mutate
 query zero($s: String, $e: Vector(2)) {
-    match { $x: Doc } where $x.slug = $s
+    match { $x: Doc, $x.slug = $s }
     update $x set { embedding: $e }
 }
 

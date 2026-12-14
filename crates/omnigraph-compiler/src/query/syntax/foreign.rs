@@ -1,5 +1,5 @@
 //! The foreign-habit table of the query front end
-//! (the GQ 3 RFC, section 5).
+//! (the query language RFC, section 5).
 //!
 //! Some habits an agent brings from other languages are lexical: a grammar
 //! rule cannot hold them without admitting them (`==`, `&&`, `!`, `?x`, an
@@ -445,14 +445,14 @@ fn later_word(input: &str, start: usize, end: usize, prev: u8, depth: i32) -> Op
             h.note = format!("close:{}", close - 1);
             Some(h)
         }
-        "is" if after.starts_with(|c: char| c.is_ascii_uppercase()) => Some(note(
+        "is" if names_a_type(after) => Some(note(
             "this release does not support a type test `$x is T` yet; a binding `$x: T` selects one type",
             None,
         )),
         "is" if after
             .strip_prefix("not")
             .is_some_and(|rest| rest.starts_with(char::is_whitespace)
-                && rest.trim_start().starts_with(|c: char| c.is_ascii_uppercase())) =>
+                && names_a_type(rest.trim_start())) =>
         {
             Some(note(
                 "this release does not support a type test `$x is not T` yet; a binding `$x: T` selects one type",
@@ -612,7 +612,7 @@ impl Tracked {
     }
 }
 
-/// The innermost element, `where`, item, key, statement or assignment of `text` that
+/// The innermost element, refused `where`, item, key, statement or assignment of `text` that
 /// holds byte `pos`.
 fn construct_at(text: &str, pos: usize) -> Option<(usize, usize)> {
     let room = crate::query::depth::nesting(text)
@@ -624,7 +624,7 @@ fn construct_at(text: &str, pos: usize) -> Option<(usize, usize)> {
         if !matches!(
             p.as_rule(),
             Rule::element
-                | Rule::where_clause
+                | Rule::where_rec
                 | Rule::projection
                 | Rule::ordering
                 | Rule::mutation_stmt
@@ -644,6 +644,18 @@ fn construct_at(text: &str, pos: usize) -> Option<(usize, usize)> {
         }
     }
     best
+}
+
+/// Whether `text` starts with a type name: a capitalized word that is not
+/// a reserved word in another letter case (`IS NOT NULL` is a null test,
+/// refused for its case, not a type test).
+fn names_a_type(text: &str) -> bool {
+    let word: String = text
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    word.starts_with(|c: char| c.is_ascii_uppercase())
+        && !crate::schema::parser::RESERVED_WORDS.contains(&word.to_ascii_lowercase().as_str())
 }
 
 /// The refusal of a source whose structural refusal is `first`, with the

@@ -21,6 +21,16 @@ and `suggestion`, the same fix as byte-range edits of the source.
 |---|---|---|
 | `L201` | warning | a nullable property that no update query in the file sets |
 
+## Findings about queries
+
+| Code | Severity | Finding |
+|---|---|---|
+| `L219` | warning | a read named like a registry row added after Omnigraph 0.19.0: in its file every call of the name reads the read, and the row is unreachable there; rename the read to call the row |
+| `L220` | warning | two single-hop triples over one edge type that meet at one node with no `!=` between their other ends or their edges, so both may match one edge (`$a knows $b, $a knows $c` binds `$b` and `$c` to one node too); write `$b != $c` if two edges are meant |
+
+Neither has a fix: whether to rename the read, and which inequality is
+meant, are the author's choice.
+
 ## Canonical forms
 
 GQ has one spelling for each meaning, with a short list of exceptions: forms
@@ -35,14 +45,16 @@ them.
 | `L206` | `union(union(a, b), c)` | `union(a, b, c)` |
 | `L207` | `$q <knows> $p`, `$p (likes \| knows) $q` | the ends of `<e>` smaller name first, `$p <knows> $q`; the members of an alternation in name order, `$p (knows \| likes) $q` |
 | `L208` | `order { $p.age asc }` | `order { $p.age }` |
-| `L209` | `return { $p as p }` | `return { $p }`: no alias equal to its column's name |
-| `L210` | `rrf(…, k: 60)`, `terms($q, max_edits: 0, mode: any)` | a call's options in the registry's order, those equal to their default dropped: `rrf(…)`, `terms($q, mode: any)` |
+| `L209` | `return { $p as $p }` | `return { $p }`: no alias equal to its column's name |
+| `L210` | `rrf(…, rank_constant: 60)`, `terms($q, max_edits: 0, mode: any)` | a call's options in the registry's order, those equal to their default dropped: `rrf(…)`, `terms($q, mode: any)` |
 | `L211` | `bm25($pop, $d.body, terms($q, mode: any))` | `bm25($pop, $d.body, $q)` |
 | `L212` | `case when c then a else b end`, `case x when v then a end` | `if(c, a, b)`, `if(x = v, a, null)`: nested `if`, a missing `else` meaning `null` |
-| `L213` | `a \|\| b \|\| c` | `concat(a, b, c)` |
-| `L214` | `$p.age <> 3` | `$p.age != 3` |
-| `L215` | `'Ada'` | `"Ada"` |
-| `L216` | `WHERE`, `IS NULL`, `LOWER($p.name)` | `where`, `is null`, `lower($p.name)`: keywords and function names in lower case |
+| `L217` | `order { $p.age is null desc, $p.age }`, `order { $p.age is null, $p.age desc }` | `order { $p.age nulls first }`, `order { $p.age desc nulls last }`: an `is null` key followed by the same key, folded into its placement |
+| `L218` | `$a knows{1,1} $b` | `$a knows $b`: a one-hop range is the edge |
+
+`||`, `<>`, single quotes and keywords or function names in another letter
+case are not admitted: each is refused (`Q014`) with the GQ form as its
+fix, which `lint --fix` applies ([Diagnostics](diagnostics.md)).
 
 Two findings have the rows of a canonical form but not its meaning, since a
 count compared with a number is not a test of existence; replacing them is
@@ -76,7 +88,8 @@ suggestion; once the text compiles, a pass applies the canonical forms above.
 Of two suggestions whose edits overlap, the first in the text applies and the
 other waits for the next pass. `L204` and `L205` are never applied. A file
 stops, unchanged, at a refusal with no fix, and lint lists that refusal; its
-position counts into the text the earlier passes wrote (`stopped_at_pass`). A
+position counts into the text the earlier passes wrote (`stopped_at_pass`),
+and a fix it prints with no edit is marked `no edit; write it by hand`. A
 fix printed for review (`needs_review`) can change what a query means, such as
 dropping an `offset`, so it stops a file too unless `--review-fixes` is given.
 `T81`'s suggestion is for review too: it writes a product of two patterns as
@@ -105,4 +118,6 @@ An older keyed `insert T { … }` still compiles, as a strict insert that fails
 with `key_conflict` on an existing key where the older release replaced the
 row. No refusal prints that respelling, so `--fix` leaves it: write
 `replace T { … }` where the whole row is meant
-([Upgrading to GQ 3](upgrading-to-gq3.md)).
+([Upgrading queries](upgrading-queries.md)). A binding's property braces,
+`$p: Person { name: $n }`, are current too, so `--fix` leaves them as written;
+a fix of a test written in them writes the binding and its tests out.

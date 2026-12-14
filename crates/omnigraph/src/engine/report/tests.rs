@@ -139,18 +139,15 @@ const PEOPLE_SEED: &[&str] = &[
 
 const PEOPLE_QUERIES: &str = r#"
 query older_pairs() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where $p.age > $q.age
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.age > $q.age }
     return { $p.name, $q.name }
 }
 query older_likers() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p likes $d }
-    where $p.age > $q.age
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p likes $d, $p.age > $q.age }
     return { $p.name, $q.name, $d.title }
 }
 query older_than_likers_of_d0_or_bob() {
-    match { $p: Person, let $qs = { match { $q: Person, $d: Doc, $q likes $d } return { $q, $d } }, from $qs }
-    where $p.age > $q.age and ($d.title = "d0" or $p.name = "bob")
+    match { $p: Person, let $qs = { match { $q: Person, $d: Doc, $q likes $d } return { $q, $d } }, from $qs, $p.age > $q.age and ($d.title = "d0" or $p.name = "bob") }
     return { $p.name, $q.name, $d.title }
 }
 query liked() {
@@ -158,24 +155,20 @@ query liked() {
     return { $p.name, $d.title }
 }
 query likes_nothing() {
-    match { $p: Person } where not exists { $d: Doc, $p likes $d }
+    match { $p: Person, not exists { $d: Doc, $p likes $d } }
     return { $p.name }
 }
 query nobody_older() {
-    match { $p: Person }
-    where not exists {
-        $q: Person
-        where $q.age > $p.age
-    }
+    match { $p: Person, not exists {
+        $q: Person, $q.age > $p.age
+    } }
     return { $p.name }
 }
 query skips_d1() {
-    match { $p: Person }
-    where not exists {
+    match { $p: Person, not exists {
         $p likes $d,
-        $d: Doc
-        where $d.title = "d1"
-    }
+        $d: Doc, $d.title = "d1"
+    } }
     return { $p.name }
 }
 query none_ordered() {
@@ -186,7 +179,7 @@ query none_ordered() {
 }
 query count_by_age() {
     match { $p: Person }
-    return { count($p) as n, $p.age }
+    return { count($p) as $n, $p.age }
     order { $p.age }
 }
 "#;
@@ -357,20 +350,17 @@ const CITATION_SEED: &[&str] = &[
 ];
 
 const CITED: &str = r#"query cited() {
-    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps }
-    where contains($p.text, $m.number)
+    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps, contains($p.text, $m.number) }
     return { $m.mid, $p.pid }
 }"#;
 
 const CITED_PASSAGE_FIRST: &str = r#"query cited() {
-    match { $p: Passage, let $ms = { match { $m: Matter } return { $m } }, from $ms }
-    where contains($p.text, $m.number)
+    match { $p: Passage, let $ms = { match { $m: Matter } return { $m } }, from $ms, contains($p.text, $m.number) }
     return { $m.mid, $p.pid }
 }"#;
 
 const OLDER_PAIRS: &str = r#"query older_pairs() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where $p.age > $q.age
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.age > $q.age }
     return { $p.name, $q.name }
 }"#;
 
@@ -591,8 +581,7 @@ async fn a_text_contains_join_filters_its_right_scan_and_pairs_only_the_found_pa
 
 /// `m2`'s pair fails the second filter, which only `m1` and `p9` can pass.
 const CITED_BY_M1: &str = r#"query cited() {
-    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps }
-    where contains($p.text, $m.number) and ($m.mid = "m1" or $p.pid = "p9")
+    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps, contains($p.text, $m.number) and ($m.mid = "m1" or $p.pid = "p9") }
     return { $m.mid, $p.pid }
 }"#;
 
@@ -785,6 +774,7 @@ async fn a_hash_join_without_a_declared_fallback_lowers_to_the_same_one_operator
         catalog: &catalog,
         graph_index: Arc::new(crate::engine::GraphIndexHandle::none()),
         load: None,
+        planned: Default::default(),
     };
     let lowering = crate::engine::lower::Lowering::new(&bound, &context);
     let lowered = lowering
@@ -962,13 +952,13 @@ query by_text($t: String) {
     limit 3
 }
 query fused($q: Vector(4)) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 3), k: 60) as $score, $d: Doc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 3), rank_constant: 60) as $score, $d: Doc }
     return { $d.slug }
     order { $score desc }
     limit 3
 }
 query fused_then_slug($q: Vector(4)) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 3), k: 60) as $score, $d: Doc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 3), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 3), rank_constant: 60) as $score, $d: Doc }
     return { $d.slug }
     order { $score desc, $d.slug }
     limit 3
@@ -1198,9 +1188,8 @@ edge Knows: Person -> Person {
     .await;
     let source = r#"
 query pairs() {
-    match { $p: Person, $p $e:knows $q }
-    where $p.name = "a"
-    return { max($e.payload) as last }
+    match { $p: Person, $p $e:knows $q, $p.name = "a" }
+    return { max($e.payload) as $last }
 }
 "#;
     // At 4 and 5 MiB this fixture runs at the edge of a `query_memory_bytes`
@@ -1280,7 +1269,7 @@ async fn the_exact_lexical_scan_runs_in_its_operator_and_reports_rows_and_tokens
     let db = graph(&dir, LEXICAL_SCHEMA, LEXICAL_SEED).await;
     let source = r#"
 query filtered($q: String) {
-    match { $d: Doc } where match_terms($d.body, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any)) }
     return { $d.slug }
 }
 query ranked($q: String) {
@@ -1289,7 +1278,7 @@ query ranked($q: String) {
     order { $score desc }
 }
 query nothing($q: String) {
-    match { $d: Doc } where match_terms($d.body, terms($q, mode: any))
+    match { $d: Doc, match_terms($d.body, terms($q, mode: any)) }
     return { $d.slug }
     limit 0
 }

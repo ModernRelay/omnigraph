@@ -98,14 +98,14 @@ query unknown_member() { match { $p: Person, $p (knows | missing) $q } return { 
 
 --- query
 set traversal_work_limit = 1;
-query tiny_work_budget() { match { $p: Person, $p (knows | likes) $q } where $p.name = "a" return { $q.name } }
+query tiny_work_budget() { match { $p: Person, $p (knows | likes) $q, $p.name = "a" } return { $q.name } }
 
 --- expect error: traversal_work_limit
 
 --- query
 query empty_wildcard_identity() {
     match { $a: Doc, $b: Doc, $a $e:* $b }
-    return { $e.@type as edge_type, $e.@id as edge_id, $e.@src as source, $e.@dst as destination }
+    return { $e.@type as $edge_type, $e.@id as $edge_id, $e.@src as $source, $e.@dst as $destination }
 }
 
 --- expect unordered
@@ -121,8 +121,8 @@ expand $a $b: selection wildcard []
 
 --- query
 query after_budget_error() {
-    match { $p: Person, $p (knows | likes) $q } where $p.name = "a"
-    return { $q.name as destination }
+    match { $p: Person, $p (knows | likes) $q, $p.name = "a" }
+    return { $q.name as $destination }
 }
 
 --- expect unordered

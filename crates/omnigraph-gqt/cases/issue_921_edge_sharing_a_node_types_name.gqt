@@ -64,7 +64,7 @@ x.name: String
 
 --- mutate
 query unlink() {
-    match { $x: Link, $y: Link, $x $e:link $y } where $x.name = "a"
+    match { $x: Link, $y: Link, $x $e:link $y, $x.name = "a" }
     delete $e
 }
 --- expect affected: nodes=0 edges=1

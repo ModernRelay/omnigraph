@@ -88,7 +88,7 @@ query insert_person($name: String, $age: I32) {
 }
 
 query delete_person($name: String) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     delete $x
 }
 
@@ -97,18 +97,17 @@ query insert_knows($from: String, $to: String) {
 }
 
 query delete_knows_from($from: String) {
-    match { $x: Knows } where $x.@src = $from
+    match { $x: Knows, $x.@src = $from }
     delete $x
 }
 
 query set_person_age($name: String, $age: I32) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     update $x set { age: $age }
 }
 
 query get_person($name: String) {
-    match { $p: Person }
-    where $p.name = $name
+    match { $p: Person, $p.name = $name }
     return { $p.name, $p.age }
 }
 
@@ -118,8 +117,7 @@ query all_knows() {
 }
 
 query knows_of($name: String) {
-    match { $p: Person, $p knows $f }
-    where $p.name = $name
+    match { $p: Person, $p knows $f, $p.name = $name }
     return { $f.name }
 }
 "#;
@@ -574,7 +572,7 @@ fn build_case(left: OpVariant, right: OpVariant) -> MergeCase {
             DeleteAlice,
             InsertAliceCarol,
             conflict(MergeConflictKind::OrphanEdge, "edge:Knows", None),
-            "delete Alice on left races edge that needs Alice as src",
+            "delete Alice on left races edge that needs Alice as $src",
         ),
         (RemoveNode, RemoveEdge) => mk(
             DeleteAlice,

@@ -95,7 +95,7 @@ async fn selected_traversal_owned_state_refuses_a_realistic_pool_and_releases_is
     let dir = tempfile::tempdir().unwrap();
     let db = graph_fixture(&dir, 16_384, 0).await;
     let query = r#"query friends() {
-        match { $a: Person, $a (knows | knows){1,3} $b } where $a.name = "hub"
+        match { $a: Person, $a (knows | knows){1,3} $b, $a.name = "hub" }
         return { $b.@id }
     }"#;
     let limit = MIB;
@@ -182,13 +182,13 @@ node Item {
     }
     db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
     let averages = (0..8)
-        .map(|i| format!("avg($i.value) as mean_{i}"))
+        .map(|i| format!("avg($i.value) as $mean_{i}"))
         .collect::<Vec<_>>()
         .join(", ");
     let query = format!(
         r#"query totals() {{
         match {{ $i: Item }}
-        return {{ $i.bucket, count($i.value) as n, sum($i.value) as total, {averages} }}
+        return {{ $i.bucket, count($i.value) as $n, sum($i.value) as $total, {averages} }}
         order {{ $i.bucket }}
         limit 32
     }}"#
@@ -311,7 +311,7 @@ node Person {
 edge Knows: Person -> Person
 "#;
 const EXPAND: &str = r#"query friends() {
-    match { $a: Person, $a knows $b } where $a.name = "hub"
+    match { $a: Person, $a knows $b, $a.name = "hub" }
     return { $b.name, $b.payload }
 }"#;
 
@@ -353,7 +353,7 @@ async fn cancellation_during_charged_expand_releases_pool_and_worker() {
     for source in [
         EXPAND.to_string(),
         EXPAND.replace("knows", "(knows | knows){1,3}"),
-        r#"query friends() { match { $a: Person, $b: Person, $a $e:* $b } where $a.name = "hub" return { $e.@id } }"#.to_string(),
+        r#"query friends() { match { $a: Person, $b: Person, $a $e:* $b, $a.name = "hub" } return { $e.@id } }"#.to_string(),
     ] {
         let v2 = v2.clone();
     let probes = QueryMemoryProbes::default();
@@ -468,7 +468,7 @@ async fn result_collection_refuses_its_own_concatenation_and_releases() {
     let v2 = graph_fixture(&dir, 9_000, 0).await;
     let literal = "x".repeat(1024);
     let source = format!(
-        r#"query payloads() {{ match {{ $p: Person }} return {{ "{literal}" as payload }} }}"#
+        r#"query payloads() {{ match {{ $p: Person }} return {{ "{literal}" as $payload }} }}"#
     );
     let limit = 16 * MIB;
     let probes = QueryMemoryProbes::default();
@@ -523,7 +523,7 @@ node Doc {
     db.ensure_indices_as(None).await.unwrap();
     let v2 = db.clone();
     let source = r#"query fused($q: Vector(2)) {
-        match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 5000), nearest($all, $d.embedding, [5000.0, 1.0], k: 5000), k: 60) as $score, $d: Doc }
+        match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 5000), nearest($all, $d.embedding, [5000.0, 1.0], k: 5000), rank_constant: 60) as $score, $d: Doc }
         return { $d.slug }
         order { $score desc }
         limit 5000
@@ -725,14 +725,13 @@ edge Knows: Person -> Person
         let v2 = db.clone();
         let queries = r#"
 query fused($q: Vector(2)) {
-    match { let $all = { match { $p: Person } return { $p } }, from rrf(nearest($all, $p.embedding, $q, k: 3), nearest($all, $p.embedding, [2.0, 1.0], k: 3), k: 60) as $score, $p: Person, $p knows $friend }
+    match { let $all = { match { $p: Person } return { $p } }, from rrf(nearest($all, $p.embedding, $q, k: 3), nearest($all, $p.embedding, [2.0, 1.0], k: 3), rank_constant: 60) as $score, $p: Person, $p knows $friend }
     return { $p.name }
     order { $score desc }
     limit 2
 }
 query without_matching_friend() {
-    match { $p: Person }
-    where not exists { $friend: Person, $p knows $friend where $friend.text = "needle" }
+    match { $p: Person, not exists { $friend: Person, $p knows $friend, $friend.text = "needle" } }
     return { $p.name }
 }
 "#;
@@ -1016,10 +1015,16 @@ async fn underestimated_hash_build_retries_id_lookup() {
         .downcast_ref::<StringArray>()
         .unwrap();
     assert!(trees.iter().all(|tree| tree == Some("profile")));
+    let made_again = run
+        .explain
+        .decisions
+        .iter()
+        .filter(|decision| decision.rows_of().is_some())
+        .count();
     assert_eq!(
         profile.num_rows(),
-        report["rows"].as_array().unwrap().len(),
-        "one profile row per report row"
+        report["rows"].as_array().unwrap().len() + made_again,
+        "one profile row per report row, then one per cost decision made again from its rows"
     );
 }
 
@@ -1038,8 +1043,8 @@ async fn wide_source_fanout_stays_within_the_query_pool() {
     .await
     .unwrap();
     let query = r#"query count_payloads() {
-        match { $a: Person, $a knows $b } where $a.name = "hub"
-        return { count($a.payload) as n }
+        match { $a: Person, $a knows $b, $a.name = "hub" }
+        return { count($a.payload) as $n }
     }"#;
     let probes = QueryMemoryProbes::default();
     let result = with_query_memory_probes(
@@ -1094,11 +1099,11 @@ async fn csr_single_hop_materializes_only_emitted_destination_ids() {
     let v2 = with_traversal(&db, Traversal::Csr);
     let queries = r#"
 query two_hops() {
-    match { $a: Person, $a knows{1,2} $b } where $a.name = "hub"
+    match { $a: Person, $a knows{1,2} $b, $a.name = "hub" }
     return { $b.name }
 }
 query one_hop() {
-    match { $a: Person, $a knows $b } where $a.name = "hub"
+    match { $a: Person, $a knows $b, $a.name = "hub" }
     return { $b.name }
 }"#;
     let expected: Vec<_> = (0..3).map(name).collect();
@@ -1124,7 +1129,7 @@ async fn wide_literal_projection_refuses_at_its_output_reservation() {
     let v2 = graph_fixture(&dir, 128, 0).await;
     let payload = "x".repeat(64 * 1024);
     let source = format!(
-        r#"query wide_literal() {{ match {{ $p: Person }} return {{ "{payload}" as payload }} }}"#,
+        r#"query wide_literal() {{ match {{ $p: Person }} return {{ "{payload}" as $payload }} }}"#,
     );
     let probes = QueryMemoryProbes::default();
     let error = with_query_memory_probes(
@@ -1157,15 +1162,13 @@ node Passage {
 "#;
 
 const CITED: &str = r#"query cited() {
-    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps }
-    where contains($p.text, $m.number)
+    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps, contains($p.text, $m.number) }
     return { $m.mid, $p.pid }
 }"#;
 
 /// The same pairs through a conjunct the join derives no needles from.
 const CITED_WITHOUT_NEEDLES: &str = r#"query cited() {
-    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps }
-    where (contains($p.text, $m.number) or $p.text = $m.number)
+    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps, (contains($p.text, $m.number) or $p.text = $m.number) }
     return { $m.mid, $p.pid }
 }"#;
 
@@ -1853,7 +1856,7 @@ fn cited_by(conjunct: &str, extra: &str) -> String {
         format!("({conjunct}) and {extra}")
     };
     format!(
-        "query cited() {{\n    match {{ $m: Matter, let $ps = {{ match {{ $p: Passage }} return {{ $p }} }}, from $ps }}\n    where {filter}\n    return {{ $m.mid, $p.pid }}\n}}"
+        "query cited() {{\n    match {{ $m: Matter, let $ps = {{ match {{ $p: Passage }} return {{ $p }} }}, from $ps, {filter} }}\n    return {{ $m.mid, $p.pid }}\n}}"
     )
 }
 
@@ -2063,7 +2066,7 @@ query first() {
 }
 query all() {
     match { $p: Person, $p knows{1,2} $f }
-    return { count($f) as n }
+    return { count($f) as $n }
 }"#;
     let pairs = width * (width + 1) + width;
     let emitted = |probes: &QueryMemoryProbes| -> usize {
@@ -2136,7 +2139,7 @@ async fn bound_expand_returns_list_edge_properties_under_a_fixed_pool_issue_1251
         .unwrap();
     let v2 = db.clone();
     let query = r#"query tagged() {
-        match { $a: Person, $a $t:knows $b } where $a.name = "hub"
+        match { $a: Person, $a $t:knows $b, $a.name = "hub" }
         return { $b.name, $t.labels }
     }"#;
     let limit = 8 * MIB;
@@ -2192,9 +2195,8 @@ async fn correlated_block_folds_inner_batches_as_they_stream_issue_1338() {
     let dir = tempfile::tempdir().unwrap();
     let v2 = graph_fixture(&dir, 16_384, 1024).await;
     let query = r#"query hubs() {
-        match { $a: Person }
-        where $a.name = "hub"
-            and max($b.payload) { $b: Person, $a knows $b where $a.name = $a.name } > ""
+        match { $a: Person, $a.name = "hub"
+            and max($b.payload) { $b: Person, $a knows $b, $a.name = $a.name } > "" }
         return { $a.name }
     }"#;
     let limit = 12 * MIB;
@@ -2275,9 +2277,8 @@ async fn a_query_that_fits_a_budget_fits_every_larger_budget_issue_1361() {
     let db = db.clone();
     let source = r#"
 query pairs() {
-    match { $p: Person, $p $e:knows $q }
-    where $p.name = "a"
-    return { max($e.payload) as last }
+    match { $p: Person, $p $e:knows $q, $p.name = "a" }
+    return { max($e.payload) as $last }
 }
 "#;
     let mut outcomes = Vec::new();
@@ -2367,7 +2368,7 @@ async fn bm25_run(
 /// with `filler` 200 the corpus holds several times a 4 MiB pool.
 async fn bm25_corpus(dir: &tempfile::TempDir, documents: usize) -> (omnigraph::Session, usize) {
     const SCHEMA: &str = r#"
-node Doc { slug: String @key  text: String @index(fulltext, analyzer = "standard_v1") }
+node Doc { slug: String @key  text: String @index(fulltext, analyzer: standard_v1) }
 "#;
     let db = session(
         Omnigraph::init(dir.path().to_str().unwrap(), SCHEMA)
@@ -2490,15 +2491,15 @@ async fn write_selection_maps_are_charged_to_the_read_pool_and_work() {
     .await
     .unwrap();
     let read = r#"query picked() {
-        match { $a: Person, $a knows $b } where $a.name = "hub"
+        match { $a: Person, $a knows $b, $a.name = "hub" }
         return { $b.@id, $b.name }
     }"#;
     let writes = r#"query badge($note: String) {
-        match { $a: Person, $a knows $b } where $a.name = "hub"
+        match { $a: Person, $a knows $b, $a.name = "hub" }
         replace Badge { owner: $b.name, note: $note }
     }
     query stamp() {
-        match { $a: Person, $a knows $b } where $a.name = "hub"
+        match { $a: Person, $a knows $b, $a.name = "hub" }
         update $b set { payload: $b.name }
     }"#;
     let note = "n".repeat(1024);
@@ -2584,8 +2585,7 @@ async fn hub_traversal_fits_one_pool_before_and_after_indexing_issue_1459() {
         .unwrap();
     let query = r#"set traversal_work_limit = 1000000000000;
 query impact() {
-    match { $t: Person, $c (knows | knows){1,16} $t }
-    where $t.name = "n0"
+    match { $t: Person, $c (knows | knows){1,16} $t, $t.name = "n0" }
     return distinct { $c.name }
     order { $c.name }
     limit 5000

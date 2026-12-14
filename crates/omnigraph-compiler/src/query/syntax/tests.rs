@@ -4,7 +4,7 @@
 
 use super::parse::parse_source;
 use super::*;
-use crate::query::diagnostic::QueryDiagnostic;
+use crate::query::diagnostic::{Applicability, QueryDiagnostic};
 use crate::query::file::{FileBody, MutationWriteMode};
 use crate::query::parser::parse_query_diagnostic;
 use crate::query::syntax::EdgeSelector;
@@ -60,7 +60,7 @@ fn write(src: &str) -> WriteBody {
 #[track_caller]
 fn match_elements(elements: &str) -> Vec<Element> {
     read(&format!(
-        "query q() {{ match {{ {elements} }} return {{ 1 as one }} }}"
+        "query q() {{ match {{ {elements} }} return {{ 1 as $one }} }}"
     ))
     .pattern
     .elements
@@ -73,23 +73,26 @@ fn one_element(text: &str) -> Element {
     c.remove(0)
 }
 
-/// The `where` of `query q() { match { $x: X } where <text> return { 1 as
-/// one } }`.
+/// The test of `query q() { match { $x: X, <text> } return { 1 as one } }`.
 #[track_caller]
 fn where_expr(text: &str) -> Expr {
-    read(&format!(
-        "query q() {{ match {{ $x: X }} where {text} return {{ 1 as one }} }}"
+    match read(&format!(
+        "query q() {{ match {{ $x: X, {text} }} return {{ 1 as $one }} }}"
     ))
     .pattern
-    .predicate
-    .unwrap_or_else(|| panic!("{text}: no where"))
+    .elements
+    .pop()
+    {
+        Some(Element::Test(t)) => t,
+        other => panic!("{text}: no test, {other:?}"),
+    }
 }
 
 /// The refusal of `text` written as one element of a read's `match`.
 #[track_caller]
 fn element_refusal(text: &str) -> QueryDiagnostic {
     refusal_of(&format!(
-        "query q() {{ match {{ {text} }} return {{ 1 as one }} }}"
+        "query q() {{ match {{ {text} }} return {{ 1 as $one }} }}"
     ))
 }
 
@@ -116,53 +119,99 @@ fn cmp(op: CompOp, l: Expr, r: Expr) -> Expr {
 }
 
 // ---------------------------------------------------------------------------
-// `match` holds the elements, `where` the predicate (section 3).
+// `match` holds every element, tests included (section 3).
 
 #[test]
-fn match_holds_the_elements_and_where_the_predicate() {
+fn match_holds_the_elements_and_the_tests() {
     let r = read(
-        "query colleagues($h: String) { match { $p: Person, $p worksAt $c, $q worksAt $c } where $p.handle = $h and $q != $p and not exists { $q blocked $p } return { $q.name } }",
+        "query colleagues($h: String) { match { $p: Person, $p worksAt $c, $q worksAt $c, $p.handle = $h and $q != $p and not exists { $q blocked $p } } return { $q.name } }",
     );
-    assert_eq!(r.pattern.elements.len(), 3);
-    assert!(matches!(r.pattern.predicate, Some(Expr::And(..))));
+    assert_eq!(r.pattern.elements.len(), 4);
+    assert!(matches!(
+        r.pattern.elements[3],
+        Element::Test(Expr::And(..))
+    ));
+    // Tests are elements wherever they stand, in written order.
+    let r = read(
+        "query q($h: String) { match { $p: Person, $p.handle = $h, $p knows $q, not exists { $q blocked $p } } return { $q.name } }",
+    );
+    assert!(matches!(
+        r.pattern.elements.as_slice(),
+        [
+            Element::Binding { .. },
+            Element::Test(Expr::Compare { .. }),
+            Element::Traversal(_),
+            Element::Test(Expr::Not(_)),
+        ]
+    ));
     // A trailing comma, and elements one per line.
     assert_eq!(match_elements("$p: Person,").len(), 1);
     assert_eq!(match_elements("\n  $p: Person,\n  $p knows $q,\n").len(), 2);
-    // A block holds elements and its own `where` inside its braces, and so
+    // A block holds the same list inside its braces, tests included, and so
     // does `optional`.
-    let compared = where_expr("count { $x knows $q where $q.age > 30 } > 2");
+    let compared = where_expr("count { $x knows $q, $q.age > 30 } > 2");
     let Expr::Compare { left, .. } = &compared else {
         panic!()
     };
     let Expr::Block(b) = left.as_ref() else {
         panic!()
     };
-    assert_eq!(b.pattern.elements.len(), 1);
-    assert!(b.pattern.predicate.is_some());
-    let Element::Optional(o) = one_element("optional { $p worksAt $c where $c.name = \"x\" }")
-    else {
+    assert_eq!(b.pattern.elements.len(), 2);
+    assert!(matches!(b.pattern.elements[1], Element::Test(_)));
+    let Element::Optional(o) = one_element("optional { $p worksAt $c, $c.name = \"x\" }") else {
         panic!()
     };
-    assert!(o.predicate.is_some());
-    // A write group selects with the same `match` and `where`.
+    assert!(matches!(o.elements[1], Element::Test(_)));
+    // A write group selects with the same `match`.
     let w = write(
-        "query relocate($slug: String) { match { $c: Company, $p worksAt $c } where $c.slug = $slug update $p set { city: null } }",
+        "query relocate($slug: String) { match { $c: Company, $p worksAt $c, $c.slug = $slug } update $p set { city: null } }",
     );
-    assert_eq!(w.groups[0].pattern.elements.len(), 2);
-    assert!(w.groups[0].pattern.predicate.is_some());
+    assert_eq!(w.groups[0].pattern.elements.len(), 3);
+    assert!(matches!(w.groups[0].pattern.elements[2], Element::Test(_)));
 }
 
-/// A second `where` joins the first with `and`, each side parenthesized, and
-/// a starred bounded range drops its star; both fixes reparse to the
-/// intended tree. A `with` after the pattern and an unbounded star print a
-/// note, since no rewrite keeps their meaning.
+/// A `where`, in any scope, is `Q025`: its expression moves into the list
+/// it follows or stands in as the last element, the same term, and the rest
+/// of the text keeps its layout. A starred bounded range drops its star.
+/// Each fix reparses to the intended tree. A `with` after the pattern and an
+/// unbounded star print a note, since no rewrite keeps their meaning.
 #[test]
-fn a_second_where_a_with_and_a_starred_range_print_their_fixes() {
+fn a_where_a_with_and_a_starred_range_print_their_fixes() {
     for (src, code, intended) in [
         (
+            "query q() { match { $p: Person } where $p.age > 1 return { $p.handle } }",
+            "Q025",
+            "query q() { match { $p: Person, $p.age > 1 } return { $p.handle } }",
+        ),
+        (
             "query q() { match { $p: Person } where $p.age > 1 or $p.age < 0 where $p.age < 5 return { $p.handle } }",
-            "Q012",
-            "query q() { match { $p: Person } where ($p.age > 1 or $p.age < 0) and ($p.age < 5) return { $p.handle } }",
+            "Q025",
+            "query q() { match { $p: Person, $p.age > 1 or $p.age < 0, $p.age < 5 } return { $p.handle } }",
+        ),
+        (
+            "query q() { match { $p: Person where $p.age > 1 } return { $p.handle } }",
+            "Q025",
+            "query q() { match { $p: Person, $p.age > 1 } return { $p.handle } }",
+        ),
+        (
+            "query q() { match { $p: Person,\n  $p knows $q,\n}\nwhere $q.age > 1\nreturn { $p.handle } }",
+            "Q025",
+            "query q() { match { $p: Person, $p knows $q, $q.age > 1 } return { $p.handle } }",
+        ),
+        (
+            "query q() { match { $p: Person, count { $p knows $q where $q.age > 3 } > 1 } return { $p } }",
+            "Q025",
+            "query q() { match { $p: Person, count { $p knows $q, $q.age > 3 } > 1 } return { $p } }",
+        ),
+        (
+            "query q() { match { $p: Person, optional { $p worksAt $c where $c.slug = \"a\" } } return { $p } }",
+            "Q025",
+            "query q() { match { $p: Person, optional { $p worksAt $c, $c.slug = \"a\" } } return { $p } }",
+        ),
+        (
+            "query w() { match { $p: Person } where $p.age > 1 delete $p }",
+            "Q025",
+            "query w() { match { $p: Person, $p.age > 1 } delete $p }",
         ),
         (
             "query q() { match { $p: Person, $p knows*{1,3} $q } return { $q.handle } }",
@@ -176,11 +225,11 @@ fn a_second_where_a_with_and_a_starred_range_print_their_fixes() {
         assert_eq!(
             parse_source(&fixed).unwrap_or_else(|e| panic!("{src}\n{fixed}\n{e:?}")),
             parsed(intended),
-            "{src}"
+            "{src}\n{fixed}"
         );
     }
     for src in [
-        "query q() { match { $p: Person, $p knows* $q } where $p.handle = \"p1\" return { count($q) as n } }",
+        "query q() { match { $p: Person, $p knows* $q, $p.handle = \"p1\" } return { count($q) as $n } }",
         "query q() { match { $p: Person } with $p return { $p.handle } }",
     ] {
         let e = refusal_of(src);
@@ -189,138 +238,67 @@ fn a_second_where_a_with_and_a_starred_range_print_their_fixes() {
     }
 }
 
-/// Each repair of a predicate written among the elements is one suggestion
-/// over the whole `match` and its `where`, which reparses to the intended
-/// tree (section 3's table).
+/// A test is an element wherever it stands, a block of tests alone
+/// included, and a binding's property braces are the binding and its tests.
+/// The recognizers among the elements (braces holding a comparison, `not {
+/// }`) are repaired in place, the list keeping its written order, and each
+/// repair reparses to the intended tree (section 3's table).
 #[test]
-fn a_predicate_inside_match_prints_the_where_after_the_braces() {
+fn a_test_is_an_element_and_a_recognizer_is_repaired_in_place() {
+    for src in [
+        "query q() { match { $p: Person, $p.age > 30 } return { $p } }",
+        "query q() { match { $p: Person, $p.age > 30, $p knows $q, $q.age < 60 } return { $p } }",
+        "query q() { match { $p: Person, exists { $p.age > 20 } } return { $p } }",
+        "query q() { match { $p: Person, count { $p.age > 2, $p.age < 9 } > 0 } return { $p } }",
+        "query q() { match { $p: Person, optional { $p.age > 3 } } return { $p } }",
+        "query q() { match { 1 = 1 } return { 1 as $one } }",
+    ] {
+        read(src);
+    }
+    assert_eq!(
+        parsed(
+            "query q($h: String) { match { $p: Person { handle: $h }, $p knows $q } return { $q } }"
+        ),
+        parsed(
+            "query q($h: String) { match { $p: Person, $p.handle = $h, $p knows $q } return { $q } }"
+        ),
+    );
     for (src, code, intended) in [
         (
-            "query q() { match { $p: Person, $p.age > 30 } return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where $p.age > 30 return { $p } }",
-        ),
-        (
-            "query q() { match { $p: Person where $p.age > 30 } return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where $p.age > 30 return { $p } }",
-        ),
-        (
-            "query q() { match { $p: Person, $p.age > 30 } where $p.age < 60 return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where $p.age > 30 and $p.age < 60 return { $p } }",
-        ),
-        (
-            "query q() { match { $p: Person, $p.a = 1 or $p.b = 2 } return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where ($p.a = 1 or $p.b = 2) return { $p } }",
-        ),
-        (
-            "query q($h: String) { match { $p: Person { handle: $h }, $p knows $q } return { $q } }",
-            "Q010",
-            "query q($h: String) { match { $p: Person, $p knows $q } where $p.handle = $h return { $q } }",
-        ),
-        (
             "query q() { match { $d: Doc { year >= 2025 } } return { $d } }",
-            "Q010",
-            "query q() { match { $d: Doc } where $d.year >= 2025 return { $d } }",
+            "Q027",
+            "query q() { match { $d: Doc, $d.year >= 2025 } return { $d } }",
         ),
         (
             "query q() { match { $p: Person, not { $p knows $q } } return { $p } }",
             "Q012",
-            "query q() { match { $p: Person } where not exists { $p knows $q } return { $p } }",
+            "query q() { match { $p: Person, not exists { $p knows $q } } return { $p } }",
         ),
-        (
-            "query q() { match { $p: Person } where not { $p knows $q } return { $p } }",
-            "Q012",
-            "query q() { match { $p: Person } where not exists { $p knows $q } return { $p } }",
-        ),
-        // A block holding only a filter of an outer name kept the rows its
-        // filter did not hold on, a null one included.
         // A nested block is rewritten in the same suggestion as its
         // enclosing one, so a block per pass never chains the fixes.
         (
             "query q() { match { $p: Person, not { $p knows $q  $q.age > 3  not { $q worksAt $c } } } return { $p } }",
             "Q012",
-            "query q() { match { $p: Person } where not exists { $p knows $q where $q.age > 3 and not exists { $q worksAt $c } } return { $p } }",
+            "query q() { match { $p: Person, not exists { $p knows $q, $q.age > 3, not exists { $q worksAt $c } } } return { $p } }",
         ),
+        // A block holding only a test of an outer name kept the rows its
+        // test did not hold on, a null one included.
         (
             "query q() { match { $p: Person, not { $p.age > 20 } } return { $p } }",
             "Q012",
-            "query q() { match { $p: Person } where not coalesce($p.age > 20, false) return { $p } }",
+            "query q() { match { $p: Person, not coalesce($p.age > 20, false) } return { $p } }",
         ),
         (
             "query q() { match { $p: Person, not { $p.age > 20 $p.name = \"a\" } } return { $p } }",
             "Q012",
-            "query q() { match { $p: Person } where not coalesce($p.age > 20 and $p.name = \"a\", false) return { $p } }",
+            "query q() { match { $p: Person, not coalesce($p.age > 20 and $p.name = \"a\", false) } return { $p } }",
         ),
-        // An `exists` block holding only filters binds nothing to test:
-        // its filter held, a null one excluded, nested blocks kept.
-        (
-            "query q() { match { $p: Person } where exists { $p.age > 20  exists { $p knows $q } } return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where coalesce($p.age > 20 and exists { $p knows $q }, false) return { $p } }",
-        ),
-        (
-            "query q() { match { $p: Person } where exists { $p.age > 20 } return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where coalesce($p.age > 20, false) return { $p } }",
-        ),
-        // Every block function folds the same way over the one row a block
-        // of filters tests, its own `where` included: `count` to
-        // `if(…, 1, 0)`, `count(e)` to the rows where `e` is not null, `min`
-        // and `max` to the value, `sum` and `avg` to it as `F64`. Moving the
-        // filter to the block's `where` would leave no element, which does
-        // not parse.
-        (
-            "query q() { match { $p: Person } where count { $p.age > 2 } != 0 return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where if(coalesce($p.age > 2, false), 1, 0) != 0 return { $p } }",
-        ),
-        (
-            "query q() { match { $p: Person } where count { $p.age > 2 where $p.age < 9 } > 0 return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where if(coalesce($p.age > 2 and $p.age < 9, false), 1, 0) > 0 return { $p } }",
-        ),
-        (
-            "query q() { match { $p: Person } where count($p.age) { $p.age > 2 } > 0 return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where if(coalesce($p.age > 2, false) and $p.age is not null, 1, 0) > 0 return { $p } }",
-        ),
-        (
-            "query q() { match { $p: Person } where max($p.age) { $p.age > 2 } > 1 return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where if(coalesce($p.age > 2, false), $p.age, null) > 1 return { $p } }",
-        ),
-        (
-            "query q() { match { $p: Person } where sum($p.age) { $p.age > 2 } > 1 return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where if(coalesce($p.age > 2, false), cast($p.age, F64), null) > 1 return { $p } }",
-        ),
-        // Written among the elements, one edit moves the comparison and
-        // folds the block in it.
-        (
-            "query q() { match { $p: Person, count { $p.age > 2 } != 0 } return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where if(coalesce($p.age > 2, false), 1, 0) != 0 return { $p } }",
-        ),
-        // A block among the elements correlated only on the names bound
-        // before it; in the `where` it would read a later binding of the
-        // same name. It stays where it was written, as a `let`.
-        (
-            "query q() { match { $p: Person, exists { $p knows $x }, $x: Company } return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person, let $block = exists { $p knows $x }, $x: Company } where $block return { $p } }",
-        ),
+        // In place, a negated block correlates on the names bound before it
+        // alone, as it did among the elements.
         (
             "query q() { match { $p: Person, not { $p knows $x }, $x: Company } return { $p } }",
             "Q012",
-            "query q() { match { $p: Person, let $block = not exists { $p knows $x }, $x: Company } where $block return { $p } }",
-        ),
-        (
-            "query q() { match { $p: Person, $x: Company, exists { $p knows $x } } return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person, $x: Company } where exists { $p knows $x } return { $p } }",
+            "query q() { match { $p: Person, not exists { $p knows $x }, $x: Company } return { $p } }",
         ),
         (
             "query q() { match { $p: Person $p knows $q } return { $q } }",
@@ -328,9 +306,9 @@ fn a_predicate_inside_match_prints_the_where_after_the_braces() {
             "query q() { match { $p: Person, $p knows $q } return { $q } }",
         ),
         (
-            "query q() { match { $p: Person } where count { $p knows $q $q.age > 3 } > 1 return { $p } }",
-            "Q017",
-            "query q() { match { $p: Person } where count { $p knows $q where $q.age > 3 } > 1 return { $p } }",
+            "query q() { match { $p: Person, count { $p knows $q $q.age > 3 } > 1 } return { $p } }",
+            "Q016",
+            "query q() { match { $p: Person, count { $p knows $q, $q.age > 3 } > 1 } return { $p } }",
         ),
     ] {
         let e = refusal_of(src);
@@ -344,21 +322,160 @@ fn a_predicate_inside_match_prints_the_where_after_the_braces() {
     }
 }
 
-/// A pattern holds at least one element. A list whose every element is a
-/// predicate keeps none once they move to the `where`, so its refusal prints
-/// no edit rather than a text that does not parse, which another rule's fix
-/// would undo: `optional { $p.age > 3 }` keeps every row either way.
+/// A binding's property braces are defined by their desugaring alone:
+/// `$x: T { p1: e1, p2: e2 }` parses to the tree of `$x: T, $x.p1 = e1,
+/// $x.p2 = e2`, in every element list (a `match`, a block, `not exists`, an
+/// `optional`, a write group's `match`), for every value (a literal, a
+/// parameter, `now()`, a property of another binding, any expression), a
+/// trailing comma included. The binding's element span is `$x: T` and each
+/// test's its item, the comparison's operand ranges the key and the value;
+/// the braces' spans record the element for the fixes written in it.
 #[test]
-fn a_pattern_left_with_no_element_prints_no_edit() {
-    for src in [
-        "query q() { match { $p: Person, optional { $p.age > 3 } } return { $p } }",
-        "query q() { match { $p: Person, optional { $p.age > 3  $p.name = \"a\" } } return { $p } }",
-        "query q() { match { 1 = 1 } return { 1 as one } }",
+fn property_braces_are_the_binding_and_its_tests() {
+    for (braces, written_out) in [
+        (
+            r#"$p: Person { handle: "a" }"#,
+            r#"$p: Person, $p.handle = "a""#,
+        ),
+        (
+            "$p: Person { handle: $h, age: 30 }",
+            "$p: Person, $p.handle = $h, $p.age = 30",
+        ),
+        ("$p: Person { age: 30, }", "$p: Person, $p.age = 30"),
+        ("$p: Person { born: now() }", "$p: Person, $p.born = now()"),
+        (
+            "$q: Person, $p: Person { name: $q.name }",
+            "$q: Person, $p: Person, $p.name = $q.name",
+        ),
+        (
+            "$p: Person { age: 25 + 5, name: lower($h) }",
+            "$p: Person, $p.age = 25 + 5, $p.name = lower($h)",
+        ),
+        (
+            "$p: Person, exists { $q: Person { age: 3 }, $p knows $q }",
+            "$p: Person, exists { $q: Person, $q.age = 3, $p knows $q }",
+        ),
+        (
+            "$p: Person, not exists { $p knows $q, $q: Person { age: 3 } }",
+            "$p: Person, not exists { $p knows $q, $q: Person, $q.age = 3 }",
+        ),
+        (
+            "$p: Person, count { $p knows $q, $q: Person { age: 3 } } > 1",
+            "$p: Person, count { $p knows $q, $q: Person, $q.age = 3 } > 1",
+        ),
+        (
+            "$p: Person, optional { $p worksAt $c, $c: Company { slug: $h } }",
+            "$p: Person, optional { $p worksAt $c, $c: Company, $c.slug = $h }",
+        ),
     ] {
-        let e = refusal_of(src);
-        assert_eq!(e.code.as_str(), "Q017", "{src}: {e:?}");
-        assert!(e.suggestion.is_none(), "{src}: {e:?}");
+        let read = |list: &str| {
+            parsed(&format!(
+                "query q($h: String) {{ match {{ {list} }} return {{ $p }} }}"
+            ))
+        };
+        assert_eq!(read(braces), read(written_out), "{braces}");
     }
+    assert_eq!(
+        parsed(
+            r#"query w($h: String) { match { $p: Person { handle: $h } }  update $p set { city: "x" } }"#
+        ),
+        parsed(
+            r#"query w($h: String) { match { $p: Person, $p.handle = $h }  update $p set { city: "x" } }"#
+        ),
+    );
+
+    // The spans: `$p: Person`, then each item.
+    let src = r#"query q($h: String) { match { $p: Person { handle: $h,  age: 30 }, $p knows $q } return { $q } }"#;
+    let body = read(src);
+    let at = |s: &SourceSpan| &src[s.start..s.end];
+    let spans = &body.pattern.spans.elements;
+    assert_eq!(spans.len(), body.pattern.elements.len());
+    let written: Vec<&str> = spans.iter().map(at).collect();
+    assert_eq!(
+        written,
+        ["$p: Person", "handle: $h", "age: 30", "$p knows $q"]
+    );
+    let Element::Test(Expr::Compare { at: cmp, .. }) = &body.pattern.elements[2] else {
+        panic!("{:?}", body.pattern.elements[2])
+    };
+    let ranges: Vec<&str> = cmp.ranges.iter().map(|&(s, e)| &src[s..e]).collect();
+    assert_eq!((at(cmp), ranges), ("age: 30", vec!["age", "30"]));
+    let [braces] = body.pattern.spans.braces.as_slice() else {
+        panic!("{:?}", body.pattern.spans.braces)
+    };
+    assert_eq!(
+        &src[braces.region.0..braces.region.1],
+        "$p: Person { handle: $h,  age: 30 }"
+    );
+}
+
+/// A fix of an element written in braces is written against the element's
+/// desugaring: an edit inside a value or inside `$x: T` stays as written,
+/// and any other rewrites the element out, `$x: T, $x.p = e, …`, edited. An
+/// edit across the element's edge keeps its replacement outside it.
+#[test]
+fn a_fix_in_property_braces_writes_the_element_out() {
+    let src = r#"match { $p: Person { name: "a", age: null }, $q: Person }"#;
+    let start = src.find("$p").unwrap();
+    let end = src.find("},").unwrap() + 1;
+    let find = |s: &str| {
+        let at = src.find(s).unwrap();
+        (at, at + s.len())
+    };
+    let braces = BraceSpans {
+        region: (start, end),
+        head: find("$p: Person"),
+        head_text: "$p: Person".into(),
+        variable: "$p".into(),
+        items: vec![
+            BraceItem {
+                key: find("name"),
+                key_text: "name".into(),
+                value: find(r#""a""#),
+                value_text: r#""a""#.into(),
+            },
+            BraceItem {
+                key: find("age"),
+                key_text: "age".into(),
+                value: find("null"),
+                value_text: "null".into(),
+            },
+        ],
+    };
+    let apply = |edits: Vec<TextEdit>| super::parse::apply_edits(src, &braces.lift(edits));
+    let edit = |(start, end): (usize, usize), replacement: &str| TextEdit {
+        start,
+        end,
+        replacement: replacement.into(),
+    };
+    // Inside a value, or the type name: as written.
+    assert_eq!(
+        apply(vec![edit(find(r#""a""#), r#""b""#)]),
+        r#"match { $p: Person { name: "b", age: null }, $q: Person }"#
+    );
+    assert_eq!(
+        apply(vec![edit(find("Person"), "Company")]),
+        r#"match { $p: Company { name: "a", age: null }, $q: Person }"#
+    );
+    // The whole test `$p.age = null`: written out.
+    assert_eq!(
+        apply(vec![edit(find("age: null"), "$p.age is null")]),
+        r#"match { $p: Person, $p.name = "a", $p.age is null, $q: Person }"#
+    );
+    // The binding dropped, up to the next element's start.
+    let (b, _) = find("$p: Person");
+    let (n, _) = find("name");
+    assert_eq!(
+        apply(vec![edit((b, n), "")]),
+        r#"match { $p.name = "a", $p.age = null, $q: Person }"#
+    );
+    // From the last item's end to the next element's end: the deletion
+    // reaches outside the braces.
+    let (_, null_end) = find("null");
+    assert_eq!(
+        apply(vec![edit((null_end, src.len() - 2), "")]),
+        r#"match { $p: Person, $p.name = "a", $p.age = null }"#
+    );
 }
 
 #[test]
@@ -373,8 +490,8 @@ fn every_list_takes_commas_and_a_missing_one_prints_it() {
             "query q() { match { $p: Person } return { $p.name } order { $p.age desc, $p.name } }",
         ),
         (
-            "query q() { match { $p: Person } where contains($p.name \"a\") return { $p.name } }",
-            "query q() { match { $p: Person } where contains($p.name, \"a\") return { $p.name } }",
+            "query q() { match { $p: Person, contains($p.name \"a\") } return { $p.name } }",
+            "query q() { match { $p: Person, contains($p.name, \"a\") } return { $p.name } }",
         ),
         (
             "query w() { insert Person { handle: \"h\" name: \"n\" } }",
@@ -404,7 +521,7 @@ fn every_list_takes_commas_and_a_missing_one_prints_it() {
 #[test]
 fn an_infix_string_predicate_is_a_node_the_checker_refuses() {
     let f = parse_query_diagnostic(
-        "query q() { match { $d: Doc } where $d.t contains \"x\" return { $d.t } }",
+        "query q() { match { $d: Doc, $d.t contains \"x\" } return { $d.t } }",
     )
     .unwrap();
     let FileBody::Queries(decls) = f.body else {
@@ -414,12 +531,12 @@ fn an_infix_string_predicate_is_a_node_the_checker_refuses() {
         panic!("a read")
     };
     assert!(matches!(
-        body.pattern.predicate,
-        Some(Expr::InfixString { .. })
+        body.pattern.elements.last(),
+        Some(Element::Test(Expr::InfixString { .. }))
     ));
     // `gq` is an ordinary identifier.
     assert!(
-        parse_query_diagnostic("query gq() { match { $p: P } where $p.gq = 3 return { $p.gq } }")
+        parse_query_diagnostic("query gq() { match { $p: P, $p.gq = 3 } return { $p.gq } }")
             .is_ok()
     );
 }
@@ -543,32 +660,65 @@ fn from_takes_an_inline_read_a_variable_and_a_call() {
     // is a bare name anywhere in a `match`.
     for text in ["from = 1", "from", "from (1) = 1"] {
         let e = element_refusal(text);
-        assert!(["Q018", "Q019"].contains(&e.code.as_str()), "{text}: {e:?}");
+        assert!(["Q024", "Q019"].contains(&e.code.as_str()), "{text}: {e:?}");
         assert_eq!(e.position.unwrap().column, 21, "{text}: at the word");
     }
 }
 
-/// Inside `match` any word is an edge name, keywords included, and a quoted
-/// name is still accepted (section 7).
+/// Inside `match` any word but a reserved word is an edge name, other
+/// keywords included, and a quoted name is refused with the bare one as its
+/// fix (`Q012`, section 7). A
+/// reserved word names no edge, so the tokens tell a triple from a test:
+/// `$a in $b` is membership and `$a and $b` a conjunction.
 #[test]
-fn any_word_is_an_edge_name_inside_match() {
+fn any_word_but_a_reserved_one_is_an_edge_name_inside_match() {
     for word in [
-        "true", "false", "let", "from", "in", "and", "or", "not", "is", "null", "insert", "update",
-        "delete", "where", "match", "return",
+        "true", "false", "let", "from", "insert", "update", "delete", "where", "match", "return",
     ] {
         let Element::Traversal(t) = one_element(&format!("$a {word} $b")) else {
             panic!("{word} as an edge")
         };
         assert_eq!(t.selector, EdgeSelector::Named(word.into()), "{word}");
-        let Element::Traversal(q) = one_element(&format!("$a \"{word}\" $b")) else {
-            panic!("{word} quoted")
-        };
-        assert_eq!(q, t, "{word}: the quoted name is the same triple");
+        // Quoted, it is a second spelling of the same name: refused, the fix
+        // the bare name.
+        let quoted = element_refusal(&format!("$a \"{word}\" $b"));
+        assert_eq!(quoted.code.as_str(), "Q012", "{word} quoted: {quoted:?}");
+        assert_eq!(quoted.fix.as_deref(), Some(word), "{word} quoted");
         // A bound edge of that name, with bounds, undirected, alternated.
         one_element(&format!("$a $k:{word} $b"));
         one_element(&format!("$a {word}{{1,2}} $b"));
         one_element(&format!("$a <{word}> $b"));
         one_element(&format!("$a ({word} | knows) $b"));
+    }
+    assert!(matches!(
+        one_element("$a in $b"),
+        Element::Test(Expr::In { .. })
+    ));
+    assert!(matches!(
+        one_element("$a and $b"),
+        Element::Test(Expr::And(..))
+    ));
+    assert!(matches!(
+        one_element("$a or $b"),
+        Element::Test(Expr::Or(..))
+    ));
+    for word in ["not", "is", "null"] {
+        assert!(
+            parse_text(&format!(
+                "query q() {{ match {{ $a {word} $b }} return {{ 1 as $one }} }}"
+            ))
+            .is_err(),
+            "{word}"
+        );
+    }
+    for word in ["in", "and", "or"] {
+        assert!(
+            parse_text(&format!(
+                "query q() {{ match {{ $a $k:{word} $b }} return {{ 1 as $one }} }}"
+            ))
+            .is_err(),
+            "{word} bound"
+        );
     }
     // In a write group, a statement word between two variables in `match`
     // is a triple, and the statement after the braces is a statement.
@@ -577,7 +727,7 @@ fn any_word_is_an_edge_name_inside_match() {
     for word in ["let", "from"] {
         // A property after a dot, in `where` and in return.
         let r = read(&format!(
-            "query q() {{ match {{ $p: Person }} where $p.{word} > 0 return {{ $p.{word} as {word} }} order {{ {word} }} }}"
+            "query q() {{ match {{ $p: Person, $p.{word} > 0 }} return {{ $p.{word} as ${word} }} order {{ ${word} }} }}"
         ));
         assert_eq!(r.projections[0].alias.as_deref(), Some(word));
         // A bare mutation property.
@@ -590,7 +740,7 @@ fn any_word_is_an_edge_name_inside_match() {
         // A registry row is never named an element keyword (section 5), so
         // `from(1)` and `let(1)` are refused, not calls.
         let e = refusal_of(&format!(
-            "query q() {{ match {{ $x: X }} where $x.a = {word}(1) return {{ 1 as one }} }}"
+            "query q() {{ match {{ $x: X, $x.a = {word}(1) }} return {{ 1 as $one }} }}"
         ));
         assert_eq!(e.code.as_str(), "Q019", "{word}");
     }
@@ -625,7 +775,7 @@ fn upsert_and_replace_are_statement_words_only_at_statement_start() {
     }
     // A call named `replace` in an expression is a call, not a statement.
     let r =
-        read(r#"query q() { match { $p: Person } return { replace($p.name, "a", "b") as r } }"#);
+        read(r#"query q() { match { $p: Person } return { replace($p.name, "a", "b") as $r } }"#);
     assert!(
         matches!(&r.projections[0].expr, Expr::Call(c) if c.name == "replace"),
         "{:?}",
@@ -661,7 +811,7 @@ fn minus_is_arithmetic_and_the_arrow_is_refused() {
     );
     assert_eq!(where_expr("$n-$m > 0"), where_expr("$n - $m > 0"));
     // In `return`, items are separated by commas, so `$a -$b` is one item.
-    let r = read("query q() { match { $p: Person } return { $p.age -1 as a, -$p.age as b } }");
+    let r = read("query q() { match { $p: Person } return { $p.age -1 as $a, -$p.age as $b } }");
     assert_eq!(r.projections.len(), 2);
     // `$a -knows- $b` is the arrow, refused with the triple as the fix.
     let e = element_refusal("$a -knows- $b");
@@ -673,8 +823,6 @@ fn minus_is_arithmetic_and_the_arrow_is_refused() {
     assert_eq!(e.fix.as_deref(), Some("$b knows $a"));
     let e = element_refusal("$a -$k:knows{1,2}-> $b");
     assert_eq!(e.fix.as_deref(), Some("$a $k:knows{1,2} $b"));
-    let e = element_refusal("$a -in-> $b");
-    assert_eq!(e.fix.as_deref(), Some("$a in $b"));
     let e = element_refusal("$a -(knows | likes)-> $b");
     assert_eq!(e.fix.as_deref(), Some("$a (knows | likes) $b"));
 }
@@ -758,14 +906,14 @@ fn the_ladder_has_the_usual_precedence_and_associativity() {
         Expr::And(l, _) if matches!(**l, Expr::Not(_))
     ));
     // Comparison stays non-associative.
-    assert!(parse_text("query q() { match { $x: X } where $a < $b < $c return { $a } }").is_err());
+    assert!(parse_text("query q() { match { $x: X, $a < $b < $c } return { $a } }").is_err());
     // Arithmetic in `return`, `order`, `let`, `where` and an assignment.
     let r = read(
-        "query doubled($min: I32) { match { $p: Person, let $born = 2026 - $p.age } where $p.age = $min + 1 and $p.age * 2 >= $min return { $p.name, $p.age * 2 as twice, (2026 - $p.age) as born_about } order { -$p.age, $born % 10 desc } }",
+        "query doubled($min: I32) { match { $p: Person, let $born = 2026 - $p.age, $p.age = $min + 1 and $p.age * 2 >= $min } return { $p.name, $p.age * 2 as $twice, (2026 - $p.age) as $born_about } order { -$p.age, $born % 10 desc } }",
     );
     assert_eq!(r.projections.len(), 3);
     let w = write(
-        "query birthday($h: String) { match { $p: Person } where $p.handle = $h update $p set { age: $p.age + 1 } }",
+        "query birthday($h: String) { match { $p: Person, $p.handle = $h } update $p set { age: $p.age + 1 } }",
     );
     assert!(
         matches!(&w.all_statements()[0], Stmt::Update { assignments, .. } if matches!(assignments[0].value, Expr::Arith { .. }))
@@ -897,7 +1045,7 @@ fn the_reserved_set_is_the_six_words() {
         // A property after a dot, an edge, an alias and a bare mutation
         // property.
         let src = format!(
-            "query q() {{ match {{ $p: Person, $p {word} $q }} where $p.{word} = 1 return {{ $p.{word} as {word} }} }}"
+            "query q() {{ match {{ $p: Person, $p {word} $q, $p.{word} = 1 }} return {{ $p.{word} as ${word} }} }}"
         );
         let r = read(&src);
         assert!(
@@ -924,25 +1072,32 @@ fn the_reserved_set_is_the_six_words() {
             "{word} as an alias"
         );
         read(&format!(
-            "query q() {{ match {{ $p: P }} where $p.{word} = 1 return {{ $p.{word} }} }}"
+            "query q() {{ match {{ $p: P, $p.{word} = 1 }} return {{ $p.{word} }} }}"
         ));
+        // A reserved word names no edge: between two variables it is the
+        // expression it spells, or no element at all.
         assert!(
-            matches!(one_element(&format!("$a {word} $b")), Element::Traversal(_)),
+            !matches!(
+                parse_text(&format!(
+                    "query q() {{ match {{ $a {word} $b }} return {{ 1 as $one }} }}"
+                )),
+                Ok(f) if matches!(&f.body, Body::Decls(d)
+                    if matches!(&d[0].body, DeclBody::Read(r)
+                        if matches!(r.pattern.elements[..], [Element::Traversal(_)])))
+            ),
             "{word} as an edge"
         );
     }
 }
 
-/// `$d in $x` inside `match` is a triple over the edge named `in`; in
-/// `where` it is the membership test, which the type checker refuses with
-/// the triple's place as the fix when `$x` is a node, and inside `match`
-/// with a list on the right it is `T7` with the `where` as the fix.
+/// `$d in $x` is the membership test in every scope: a reserved word names
+/// no edge, so the parser needs no schema to tell it from a triple.
 #[test]
-fn in_is_an_edge_in_match_and_membership_in_where() {
-    let Element::Traversal(t) = one_element("$d in $x") else {
-        panic!()
-    };
-    assert_eq!(t.selector, EdgeSelector::Named("in".into()));
+fn in_is_membership_in_every_scope() {
+    assert!(matches!(
+        one_element("$d in $x"),
+        Element::Test(Expr::In { .. })
+    ));
     assert_eq!(
         where_expr("$d in $x"),
         Expr::In {
@@ -962,7 +1117,7 @@ fn delete_and_update_with_where_print_the_group() {
     assert_eq!(e.code.as_str(), "Q008");
     assert_eq!(
         e.fix.as_deref(),
-        Some("match { $x: WorksAt } where $x.@src = $h  delete $x")
+        Some("match { $x: WorksAt, $x.@src = $h }  delete $x")
     );
     let e = refusal_of(
         "query retire($h: String) { update Person set { city: \"x\" } where handle = $h and age > 3 }",
@@ -970,19 +1125,17 @@ fn delete_and_update_with_where_print_the_group() {
     assert_eq!(e.code.as_str(), "Q008");
     assert_eq!(
         e.fix.as_deref(),
-        Some(
-            "match { $x: Person } where $x.handle = $h and $x.age > 3  update $x set { city: \"x\" }"
-        )
+        Some("match { $x: Person, $x.handle = $h and $x.age > 3 }  update $x set { city: \"x\" }")
     );
-    // Over a bound variable the predicate joins the group's `where`.
+    // Over a bound variable the predicate is the group's last test.
     for (src, intended) in [
         (
             "query q() { match { $x: Person } delete $x where $x.age > 3 }",
-            "query q() { match { $x: Person } where $x.age > 3 delete $x }",
+            "query q() { match { $x: Person, $x.age > 3 } delete $x }",
         ),
         (
-            "query q() { match { $x: Person } where $x.age < 90 update $x set { a: 1 } where $x.age > 3 }",
-            "query q() { match { $x: Person } where $x.age < 90 and $x.age > 3 update $x set { a: 1 } }",
+            "query q() { match { $x: Person, $x.age < 90 } update $x set { a: 1 } where $x.age > 3 }",
+            "query q() { match { $x: Person, $x.age < 90, $x.age > 3 } update $x set { a: 1 } }",
         ),
     ] {
         let e = refusal_of(src);
@@ -1002,20 +1155,20 @@ fn a_where_statements_group_keeps_each_later_statements_own_rows() {
     for (src, intended) in [
         (
             "query m() { update Doc set { n: 5 } where n = 1  insert Note { text: \"once\" } }",
-            "query m() { insert Note { text: \"once\" }  match { $x: Doc } where $x.n = 1  update $x set { n: 5 } }",
+            "query m() { insert Note { text: \"once\" }  match { $x: Doc, $x.n = 1 }  update $x set { n: 5 } }",
         ),
         (
             "query m() { insert Note { text: \"a\" }  delete Doc where n = 1  insert Note { text: \"b\" } }",
-            "query m() { insert Note { text: \"a\" }  insert Note { text: \"b\" }  match { $x: Doc } where $x.n = 1  delete $x }",
+            "query m() { insert Note { text: \"a\" }  insert Note { text: \"b\" }  match { $x: Doc, $x.n = 1 }  delete $x }",
         ),
         (
             "query m() { update Doc set { n: 5 } where n = 1  insert Note { text: \"once\" }  update Note set { text: \"b\" } where text = \"a\" }",
-            "query m() { insert Note { text: \"once\" }  match { $x: Doc } where $x.n = 1  update $x set { n: 5 }  match { $n: Note } where $n.text = \"a\"  update $n set { text: \"b\" } }",
+            "query m() { insert Note { text: \"once\" }  match { $x: Doc, $x.n = 1 }  update $x set { n: 5 }  match { $n: Note, $n.text = \"a\" }  update $n set { text: \"b\" } }",
         ),
         // A statement written in a group with a `match` stays in it.
         (
             "query m() { match { $p: Person } update $p set { a: 1 }  update Doc set { n: 5 } where n = 1  insert Note { text: \"each\" } }",
-            "query m() { match { $p: Person } update $p set { a: 1 }  insert Note { text: \"each\" }  match { $x: Doc } where $x.n = 1  update $x set { n: 5 } }",
+            "query m() { match { $p: Person } update $p set { a: 1 }  insert Note { text: \"each\" }  match { $x: Doc, $x.n = 1 }  update $x set { n: 5 } }",
         ),
     ] {
         let e = refusal_of(src);
@@ -1045,14 +1198,14 @@ fn the_mutation_keyword_is_refused_with_query_as_the_fix() {
     );
     // `mutation` stays an identifier everywhere else.
     read(
-        "query mutation() { match { $p: P } where $p.mutation = 1 return { $p.mutation as mutation } }",
+        "query mutation() { match { $p: P, $p.mutation = 1 } return { $p.mutation as $mutation } }",
     );
 }
 
 #[test]
 fn as_commit_is_a_write_body_clause() {
     let d = decl(
-        "query retire($h: String) as commit { match { $p: Person } where $p.handle = $h delete $p }",
+        "query retire($h: String) as commit { match { $p: Person, $p.handle = $h } delete $p }",
     );
     assert_eq!(d.write_mode, MutationWriteMode::AsCommit);
     let d = decl(
@@ -1071,11 +1224,11 @@ fn a_write_groups_elements_are_in_its_match() {
     for (src, intended) in [
         (
             "query w($h: String) { $p: Person, $p.handle = $h delete $p }",
-            "query w($h: String) { match { $p: Person } where $p.handle = $h delete $p }",
+            "query w($h: String) { match { $p: Person, $p.handle = $h } delete $p }",
         ),
         (
             "query w($h: String) { $p: Person { handle: $h } delete $p }",
-            "query w($h: String) { match { $p: Person } where $p.handle = $h delete $p }",
+            "query w($h: String) { match { $p: Person, $p.handle = $h } delete $p }",
         ),
         (
             "query w() { delete $p  $p: Person }",
@@ -1083,7 +1236,7 @@ fn a_write_groups_elements_are_in_its_match() {
         ),
         (
             "query w() { match { $p: Person } delete $p  $p.age > 3 }",
-            "query w() { match { $p: Person } where $p.age > 3 delete $p }",
+            "query w() { match { $p: Person, $p.age > 3 } delete $p }",
         ),
     ] {
         let e = refusal_of(src);
@@ -1098,11 +1251,11 @@ fn a_write_groups_elements_are_in_its_match() {
     // Several statements after one selection, and later groups opening with
     // their own `match`.
     let w = write(
-        "query close_company($slug: String) { match { $c: Company, $p $k:worksAt $c } where $c.slug = $slug delete $k  update $p set { city: null } }",
+        "query close_company($slug: String) { match { $c: Company, $p $k:worksAt $c, $c.slug = $slug } delete $k  update $p set { city: null } }",
     );
-    assert_eq!((w.all_elements().len(), w.all_statements().len()), (2, 2));
+    assert_eq!((w.all_elements().len(), w.all_statements().len()), (3, 2));
     let w = write(
-        "query two() { insert Person { handle: \"a\" } match { $p: Person } where $p.handle = \"a\" update $p set { age: 1 } match { $q: Person } update $q set { age: 2 } }",
+        "query two() { insert Person { handle: \"a\" } match { $p: Person, $p.handle = \"a\" } update $p set { age: 1 } match { $q: Person } update $q set { age: 2 } }",
     );
     assert_eq!(w.groups.len(), 3);
     assert!(w.groups[0].pattern.elements.is_empty());
@@ -1121,76 +1274,80 @@ fn a_write_groups_elements_are_in_its_match() {
     // `null` is a literal operand; the type checker refuses it where its
     // context fixes no type, and a comparison with it.
     assert!(parse_text("query w() { insert P { a: null + 1 } }").is_ok());
-    assert!(parse_text("query q() { match { $p: P } where $p.a = null return { $p } }").is_ok());
+    assert!(parse_text("query q() { match { $p: P, $p.a = null } return { $p } }").is_ok());
 }
 
-/// The non-canonical spellings section 3 admits parse to their canonical
-/// form's tree, and each records its lint code and canonical text
-/// (section 6): `||`, `case` in both forms with and without `else`, `<>`,
-/// a single-quoted string and a keyword or registry name in another case.
+/// The non-canonical spellings section 3 admits, `case` in both forms with
+/// and without `else`, parse to their canonical form's tree and record
+/// their lint code and canonical text (section 6). The other second
+/// spellings, `||`, `<>`, a single-quoted string and a keyword or registry
+/// name in another case, are refused (`Q014`), and applying their
+/// machine-applicable fixes gives the canonical text.
 #[test]
 fn non_canonical_spellings_parse_to_the_canonical_tree_and_name_their_fix() {
-    for (written, canonical, codes) in [
+    let full = |w: &str| format!("query q() {{ match {{ $d: Doc, {w} }} return {{ $d }} }}");
+    for (written, canonical) in [
         (
-            "where $a || $b || $c = \"x\"",
-            "where concat($a, $b, $c) = \"x\"",
-            &["L213"][..],
+            "case when $d.year > 1 then 1 else 2 end = 1",
+            "if($d.year > 1, 1, 2) = 1",
         ),
         (
-            "where ($a || $b) || $c = \"x\"",
-            "where concat(concat($a, $b), $c) = \"x\"",
-            &["L213", "L213"][..],
+            "case when $d.year > 1 then 1 when $d.year < 0 then 3 end = 1",
+            "if($d.year > 1, 1, if($d.year < 0, 3, null)) = 1",
         ),
         (
-            "where case when $d.year > 1 then 1 else 2 end = 1",
-            "where if($d.year > 1, 1, 2) = 1",
-            &["L212"][..],
-        ),
-        (
-            "where case when $d.year > 1 then 1 when $d.year < 0 then 3 end = 1",
-            "where if($d.year > 1, 1, if($d.year < 0, 3, null)) = 1",
-            &["L212"][..],
-        ),
-        (
-            "where case $d.year when 1 then \"a\" when 2 then \"b\" else \"c\" end = \"a\"",
-            "where if($d.year = 1, \"a\", if($d.year = 2, \"b\", \"c\")) = \"a\"",
-            &["L212"][..],
-        ),
-        ("where $d.year <> 1", "where $d.year != 1", &["L214"][..]),
-        (
-            "where $d.title = 'it\\'s \"x\"'",
-            "where $d.title = \"it's \\\"x\\\"\"",
-            &["L215"][..],
-        ),
-        (
-            "WHERE $d.year IS NOT NULL AND LOWER($d.title) = \"x\" OR $d.ok = TRUE",
-            "where $d.year is not null and lower($d.title) = \"x\" or $d.ok = true",
-            &["L216"; 8][..],
+            "case $d.year when 1 then \"a\" when 2 then \"b\" else \"c\" end = \"a\"",
+            "if($d.year = 1, \"a\", if($d.year = 2, \"b\", \"c\")) = \"a\"",
         ),
     ] {
-        let full = |w: &str| format!("query q() {{ match {{ $d: Doc }} {w} return {{ $d }} }}");
         let got = parse_source(&full(written)).unwrap_or_else(|e| panic!("{written}: {e:?}"));
         assert_eq!(got, parsed(&full(canonical)), "{written}");
         let Body::Decls(decls) = &got.body else {
             panic!("a declaration")
         };
         let found: Vec<&str> = decls[0].respellings.0.iter().map(|r| r.code).collect();
-        assert_eq!(found, codes, "{written}");
-        // Applying every fix gives the canonical text, which records none.
+        assert_eq!(found, ["L212"], "{written}");
         let src = full(written);
         let mut fixed = src.clone();
-        let mut fixes: Vec<_> = decls[0].respellings.0.clone();
-        fixes.retain(|r| {
-            !decls[0]
-                .respellings
-                .0
-                .iter()
-                .any(|o| o != r && o.start <= r.start && r.end <= o.end)
-        });
-        for r in fixes.iter().rev() {
+        for r in decls[0].respellings.0.iter().rev() {
             fixed.replace_range(r.start..r.end, &r.fix);
         }
         assert_eq!(parsed(&fixed), parsed(&full(canonical)), "{fixed}");
+    }
+    for (written, canonical) in [
+        ("$a || $b || $c = \"x\"", "concat($a, $b, $c) = \"x\""),
+        (
+            "($a || $b) || $c = \"x\"",
+            "concat(concat($a, $b), $c) = \"x\"",
+        ),
+        ("$d.year <> 1", "$d.year != 1"),
+        ("$d.title = 'it\\'s \"x\"'", "$d.title = \"it's \\\"x\\\"\""),
+        (
+            "$d.year IS NOT NULL AND LOWER($d.title) = \"x\" OR $d.ok = TRUE",
+            "$d.year is not null and lower($d.title) = \"x\" or $d.ok = true",
+        ),
+    ] {
+        let mut fixed = full(written);
+        for _ in 0..16 {
+            let Err(e) = parse_source(&fixed) else { break };
+            assert_eq!(e.code.as_str(), "Q014", "{written}: {e:?}");
+            let suggestion = e.suggestion.unwrap_or_else(|| panic!("{written}: an edit"));
+            assert_eq!(
+                suggestion.applicability,
+                Applicability::MachineApplicable,
+                "{written}"
+            );
+            let mut edits = suggestion.edits;
+            edits.sort_by_key(|e| std::cmp::Reverse(e.start));
+            for edit in edits {
+                fixed.replace_range(edit.start..edit.end, &edit.replacement);
+            }
+        }
+        assert_eq!(
+            parsed(&fixed),
+            parsed(&full(canonical)),
+            "{written}: {fixed}"
+        );
     }
     for (src, fix) in [
         ("let $x in $r", "from $r"),
@@ -1219,7 +1376,7 @@ fn non_canonical_spellings_parse_to_the_canonical_tree_and_name_their_fix() {
     // Every annotation parses; the type checker decides which names it reads
     // (`T80`), so a later typed annotation is additive.
     parse_text("query q() @if_commit($c) { match { $p: P } delete $p }").unwrap();
-    parse_text("query q() @valid(from = 1) { match { $p: P } return { $p } }").unwrap();
+    parse_text("query q() @valid(from: 1) { match { $p: P } return { $p } }").unwrap();
     // `retrieve`, `having` and `view` are refused at the word, each naming
     // the GQ form (section 3's refused respellings).
     for (src, code) in [
@@ -1256,10 +1413,10 @@ fn one_keyword_and_the_body_shape_is_the_kind() {
     );
     assert_eq!((w.all_elements().len(), w.all_statements().len()), (2, 1));
     // A statement keyword stays a property name, after a dot and as a key.
-    write("query w() { match { $p: P } where $p.insert = 1 and $p.update = 2 delete $p }");
+    write("query w() { match { $p: P, $p.insert = 1 and $p.update = 2 } delete $p }");
     // Parameters with defaults, `limit $k`, generic annotations.
     let d = decl(
-        "query top_people($k: I64 = 10, $neg: I32 = -1, $s: String? = \"x\") @description(\"d\") @budget(plan = 1000) @example(\"e\") { match { $p: Person } return { $p.name } order { $p.age desc } limit $k }",
+        "query top_people($k: I64 = 10, $neg: I32 = -1, $s: String? = \"x\") @description(\"d\") @budget(plan: 1000) @example(\"e\") { match { $p: Person } return { $p.name } order { $p.age desc } limit $k }",
     );
     assert!(d.params[1].default.as_ref().unwrap().negative);
     assert_eq!(d.annotations.len(), 3);
@@ -1292,14 +1449,14 @@ fn calls_take_positionals_then_options_and_one_distinct_form() {
     let Expr::Call(c) = &called else { panic!() };
     assert_eq!((c.args.len(), c.options.len()), (3, 1));
     // An option before a positional is refused with the reordered arguments.
-    let e = refusal_of("query q() { match { $x: X } where f(k: 1, $x) return { 1 } }");
+    let e = refusal_of("query q() { match { $x: X, f(k: 1, $x) } return { 1 } }");
     assert_eq!(e.code.as_str(), "Q005");
     assert_eq!(e.fix.as_deref(), Some("$x, k: 1"));
     // Options only.
     where_expr("f(k: 1, mode: any)");
     // `distinct` under any aggregate name (the type checker keeps T57).
     let r = read(
-        "query q() { match { $p: P } return { count(distinct $p.city) as c, sum(distinct $p.age) as s } }",
+        "query q() { match { $p: P } return { count(distinct $p.city) as $c, sum(distinct $p.age) as $s } }",
     );
     assert!(matches!(r.projections[1].expr, Expr::AggDistinct { .. }));
     // `date("…")` is a literal everywhere, including inside a list.
@@ -1309,7 +1466,7 @@ fn calls_take_positionals_then_options_and_one_distinct_form() {
     ));
     // Nested relation functions.
     one_element(
-        "from rrf(nearest($docs, $d.embedding, $v, k: 50), bm25($docs, $d.body, $q), k: 60, weights: [0.7, 0.3]) as $score",
+        "from rrf(nearest($docs, $d.embedding, $v, k: 50), bm25($docs, $d.body, $q), rank_constant: 60, weights: [0.7, 0.3]) as $score",
     );
     // A block value as an operand, compared with another binding's value.
     let e = where_expr("count { $d in $x } + 1 >= $x.min_docs");
@@ -1326,17 +1483,18 @@ fn a_block_is_an_operand() {
         Expr::Or(..)
     ));
     assert!(matches!(where_expr("exists { $a: P }"), Expr::Block(_)));
-    // A block written among the elements is a predicate, moved to `where`.
-    assert_eq!(
-        element_refusal("$x: X, exists { $a: P }").code.as_str(),
-        "Q017"
-    );
+    // A block written among the elements is a test.
+    assert!(matches!(
+        match_elements("$x: X, exists { $a: P }")[1],
+        Element::Test(Expr::Block(_))
+    ));
 }
 
 #[test]
 fn a_product_of_two_variables_is_not_the_wildcard_triple() {
-    // `$a * $b` is the wildcard triple in `match` and a product in an
-    // expression; with predicates out of `match`, the two never meet.
+    // `$a * $b` standing alone is the wildcard triple, since a product
+    // alone could never type as `Bool`; an element that is anything more is
+    // a test.
     assert_eq!(
         where_expr("$n * $m > 10"),
         cmp(CompOp::Gt, arith(ArithOp::Mul, var("n"), var("m")), int(10))
@@ -1348,8 +1506,11 @@ fn a_product_of_two_variables_is_not_the_wildcard_triple() {
     let c = match_elements("$a * $b, $b: Person");
     assert!(matches!(c[0], Element::Traversal(_)), "{c:#?}");
     assert_eq!(c.len(), 2);
-    // Followed by an operator, it is a filter written among the elements.
-    assert_eq!(element_refusal("$a * $b > 3").code.as_str(), "Q017");
+    // Followed by an operator, it is a test.
+    assert!(matches!(
+        one_element("$a * $b > 3"),
+        Element::Test(Expr::Compare { .. })
+    ));
 }
 
 #[test]
@@ -1454,10 +1615,10 @@ fn a_list_literal_holds_literals_and_parameters_only() {
         }
     );
     for refused in [
-        "query q() { match { $x: X } where $x.a in [-$a] return { 1 as one } }",
-        "query q() { match { $x: X } where $x.a in [$a + 1] return { 1 as one } }",
-        "query q() { match { $x: X } where $x.a in [$x.b, $a] return { 1 as one } }",
-        "query q($l: [I64] = [$a]) { match { $x: X } return { 1 as one } }",
+        "query q() { match { $x: X, $x.a in [-$a] } return { 1 as $one } }",
+        "query q() { match { $x: X, $x.a in [$a + 1] } return { 1 as $one } }",
+        "query q() { match { $x: X, $x.a in [$x.b, $a] } return { 1 as $one } }",
+        "query q($l: [I64] = [$a]) { match { $x: X } return { 1 as $one } }",
     ] {
         assert!(parse_text(refused).is_err(), "{refused}");
     }
@@ -1473,7 +1634,7 @@ fn reserved_words_in_where() {
     for word in ["is", "null"] {
         assert!(
             parse_text(&format!(
-                "query q() {{ match {{ $a: Person }} where $a {word} $b return {{ 1 }} }}"
+                "query q() {{ match {{ $a: Person, $a {word} $b }} return {{ 1 }} }}"
             ))
             .is_err(),
             "{word}"
@@ -1497,7 +1658,7 @@ const SYNTAX_RULES: &[&str] = &[
     "and_expr",
     "annotation",
     "annotation_arg",
-    "annotation_colon_rec",
+    "annotation_eq_rec",
     "annotation_kwarg",
     "annotation_name",
     "annotation_value",
@@ -1508,13 +1669,13 @@ const SYNTAX_RULES: &[&str] = &[
     "as_unattached_clause",
     "assignment",
     "assignments",
+    "bare_alias_rec",
     "bare_elements_rec",
     "bare_name_rec",
     "base_type",
     "between_rec",
     "binding",
     "binding_brace_filter",
-    "binding_braces_rec",
     "binding_lower_rec",
     "binding_paren_head",
     "binding_paren_rec",
@@ -1595,7 +1756,6 @@ const SYNTAX_RULES: &[&str] = &[
     "explain_stmt",
     "expr",
     "expr_ident",
-    "filter_rec",
     "float_lit",
     "from_clause",
     "from_paren_rec",
@@ -1623,7 +1783,6 @@ const SYNTAX_RULES: &[&str] = &[
     "in_paren_rec",
     "infix_string_op",
     "inline_read",
-    "inner_where_rec",
     "insert_paren_rec",
     "insert_stmt",
     "insert_word",
@@ -1754,6 +1913,7 @@ const SYNTAX_RULES: &[&str] = &[
     "projection",
     "prop_access",
     "prop_chain_rec",
+    "prop_map",
     "prop_match",
     "prop_match_list",
     "prop_method_head",
@@ -1762,6 +1922,7 @@ const SYNTAX_RULES: &[&str] = &[
     "qualified_assign_rec",
     "query_decl",
     "query_file",
+    "quoted_edge_rec",
     "read_body",
     "read_tail",
     "regex_rec",
@@ -1773,7 +1934,6 @@ const SYNTAX_RULES: &[&str] = &[
     "retrieve_rec",
     "return_clause",
     "return_nobrace_rec",
-    "second_where_rec",
     "set_item",
     "set_rec",
     "set_stmt",
@@ -1796,6 +1956,7 @@ const SYNTAX_RULES: &[&str] = &[
     "sum",
     "sum_op",
     "swapped_read_rec",
+    "test",
     "trailing_elements_rec",
     "trailing_match_rec",
     "traversal",
@@ -1813,7 +1974,7 @@ const SYNTAX_RULES: &[&str] = &[
     "variable",
     "vector_type",
     "view_decl",
-    "where_clause",
+    "where_rec",
     "where_stmt",
     "with_after_rec",
     "with_item",
@@ -1943,7 +2104,7 @@ fn an_integer_literal_reads_the_whole_integer_range_issue_1279() {
     );
     // A number beyond what any integer carrier reads stays a parse refusal.
     let src =
-        "query q() { match { $a: A } return { 9999999999999999999999999999999999999999 as n } }";
+        "query q() { match { $a: A } return { 9999999999999999999999999999999999999999 as $n } }";
     assert_eq!(refusal_of(src).code.as_str(), "Q005");
 }
 

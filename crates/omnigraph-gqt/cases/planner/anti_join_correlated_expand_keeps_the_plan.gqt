@@ -25,8 +25,7 @@ edge Knows: Person -> Person
 
 --- query
 query people_without_outgoing_edges() {
-    match { $p: Person }
-    where not exists { $q: Person, $p knows $q }
+    match { $p: Person, not exists { $q: Person, $p knows $q } }
     return { $p.name }
 }
 

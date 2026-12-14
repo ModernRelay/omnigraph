@@ -139,7 +139,7 @@ pub enum PropTy {
     Enum,
     /// `[String]`.
     ListStr,
-    /// `Vector(3, distance = …)`.
+    /// `Vector(3, distance: …)`.
     Vector(&'static str),
     /// A `String @index(fulltext)` field.
     FullText,
@@ -339,9 +339,9 @@ fn prop_decl(p: &Prop, enum_ty: &str) -> String {
         PropTy::Scalar(s) => format!("{}{q}", s.spelling()),
         PropTy::Enum => format!("enum({enum_ty}){q}"),
         PropTy::ListStr => format!("[String]{q}"),
-        PropTy::Vector(d) => format!("Vector(3, distance = \"{d}\"){q}"),
+        PropTy::Vector(d) => format!("Vector(3, distance: {d}){q}"),
         PropTy::FullText => {
-            return format!("String{q} @index(fulltext, analyzer = \"english_v1\")");
+            return format!("String{q} @index(fulltext, analyzer: english_v1)");
         }
         PropTy::Blob => format!("Blob{q}"),
     };
@@ -638,9 +638,9 @@ pub struct ReadOptions {
     pub nesting: bool,
     pub aggregates: bool,
     pub order_limit: bool,
-    /// The placement law's reads: a `where` of two to five conjuncts mixing
+    /// The placement law's reads: a test of two to five conjuncts mixing
     /// pure ones with ones that can fail (arithmetic over a zero or an
-    /// extreme, a block read as a value whose own `where` can fail, a guard
+    /// extreme, a block read as a value whose own test can fail, a guard
     /// over them) in every written position, after elements that can fail
     /// (a `let`, a correlated `from` and an `optional` over a division).
     pub placement: bool,
@@ -694,7 +694,7 @@ struct ReadGen<'s, 'c, 'd> {
     /// `substring`): the shaper's fixed element order runs a later triple
     /// before an uncorrelated grouped `from` and a block a `let` binds, so
     /// where the triple matches nothing they never run, and the engine
-    /// computes a block in `return` on rows the `where` removes, defects
+    /// computes a block in `return` on rows the tests remove, defects
     /// pinned as hunts (law_engine_reference.rs).
     pure: bool,
     /// A block drawn now is pure: the expression is a `let`'s value or a
@@ -780,11 +780,11 @@ impl GenBlobWrite {
         for _ in 0..g.c.below(3) {
             g.element(&mut scope, &mut elements, 1);
         }
-        let mut text = format!("  match {{ {} }}", elements.join(", "));
         if g.c.flag(30) {
             let w = g.expr(Class::Bool, &scope, 1);
-            let _ = write!(text, "\n  where {w}");
+            elements.push(w);
         }
+        let mut text = format!("  match {{ {} }}", elements.join(", "));
         let value = g.blob_value(&scope, 2);
         let targets: Vec<(String, usize)> = ReadGen::node_vars(&scope)
             .into_iter()
@@ -846,7 +846,7 @@ impl ReadGen<'_, '_, '_> {
         format!("${prefix}{}", self.fresh)
     }
 
-    /// The top-level read: elements, `where`, `return`, `order`, `limit`.
+    /// The top-level read: elements and a test, `return`, `order`, `limit`.
     fn read_body(&mut self) -> (String, bool) {
         let mut scope = Vec::new();
         let mut elements = Vec::new();
@@ -858,14 +858,19 @@ impl ReadGen<'_, '_, '_> {
         if self.options.placement {
             self.failing_elements(&mut scope, &mut elements);
         }
-        let mut text = format!("  match {{ {} }}", elements.join(", "));
-        if self.options.placement {
-            let w = self.placement_where(&scope);
-            let _ = write!(text, "\n  where {w}");
+        // A test after the elements, the last element of the list, written
+        // on a line of its own so a law can rewrite it.
+        let test = if self.options.placement {
+            Some(self.placement_where(&scope))
         } else if self.c.flag(45) {
-            let w = self.expr(Class::Bool, &scope, self.options.max_depth);
-            let _ = write!(text, "\n  where {w}");
-        }
+            Some(self.expr(Class::Bool, &scope, self.options.max_depth))
+        } else {
+            None
+        };
+        let mut text = match test {
+            Some(w) => format!("  match {{ {},\n    {w} }}", elements.join(", ")),
+            None => format!("  match {{ {} }}", elements.join(", ")),
+        };
         let (ret, aliases) = self.return_clause(&scope);
         let _ = write!(text, "\n  {ret}");
         let mut ordered = false;
@@ -876,7 +881,7 @@ impl ReadGen<'_, '_, '_> {
                     let a = self.c.pick(&aliases).clone();
                     let dir = *self.c.pick(&["", " asc", " desc"]);
                     let nulls = *self.c.pick(&["", "", " nulls first", " nulls last"]);
-                    format!("{a}{dir}{nulls}")
+                    format!("${a}{dir}{nulls}")
                 })
                 .collect();
             let _ = write!(text, "\n  order {{ {} }}", keys.join(", "));
@@ -988,7 +993,7 @@ impl ReadGen<'_, '_, '_> {
         }
     }
 
-    /// A block read as a value, its own `where` a conjunct that can fail
+    /// A block read as a value, its own test a conjunct that can fail
     /// or not.
     fn block_conjunct(&mut self, scope: &[Var]) -> Option<String> {
         let (t, new) = self.traversal(scope, false, true, true)?;
@@ -999,7 +1004,7 @@ impl ReadGen<'_, '_, '_> {
         } else {
             self.pure_conjunct(&inner)
         };
-        let body = format!("{{ {t} where {w} }}");
+        let body = format!("{{ {t}, {w} }}");
         Some(match self.c.below(4) {
             0 => format!("(exists {body})"),
             1 => format!("(not exists {body})"),
@@ -1035,7 +1040,7 @@ impl ReadGen<'_, '_, '_> {
         }
     }
 
-    /// The placement law's `where`: two to five conjuncts in written order.
+    /// The placement law's test: two to five conjuncts in written order.
     fn placement_where(&mut self, scope: &[Var]) -> String {
         let n = 2 + self.c.below(4);
         let conjuncts: Vec<String> = (0..n).map(|_| self.placement_conjunct(scope)).collect();
@@ -1044,8 +1049,8 @@ impl ReadGen<'_, '_, '_> {
 
     /// Elements that can fail, each with some chance, after the read's
     /// others: a `let` over a division, a correlated `from` summing one, and
-    /// an `optional` whose own `where` holds one. The `where` after them
-    /// may move below none of them.
+    /// an `optional` whose own test holds one. The test after them may move
+    /// below none of them.
     fn failing_elements(&mut self, scope: &mut Vec<Var>, elements: &mut Vec<String>) {
         let ints = self.int_leaves(scope);
         if !ints.is_empty() && self.c.flag(30) {
@@ -1087,7 +1092,7 @@ impl ReadGen<'_, '_, '_> {
                     let s = self.var("s");
                     elements.push(format!(
                         "from {{ match {{ {t} }} return {{ sum({arg}) as {} }} }}",
-                        &s[1..]
+                        s
                     ));
                     scope.push(Var {
                         name: s,
@@ -1101,7 +1106,7 @@ impl ReadGen<'_, '_, '_> {
                 let mut inner = scope.clone();
                 inner.extend(new.clone());
                 let w = self.failing_conjunct(&inner);
-                elements.push(format!("optional {{ {t} where {w} }}"));
+                elements.push(format!("optional {{ {t}, {w} }}"));
                 self.nullable_nodes
                     .extend(new.iter().map(|v| v.name.clone()));
                 scope.extend(new);
@@ -1142,7 +1147,7 @@ impl ReadGen<'_, '_, '_> {
         });
     }
 
-    /// `from { match { $x: T } return { $x.p as g, count($x) as n } }`.
+    /// `from { match { $x: T } return { $x.p as $g, count($x) as $n } }`.
     fn grouped_from(&mut self, scope: &mut Vec<Var>, elements: &mut Vec<String>) {
         let t = self.c.below(self.schema.nodes.len());
         let x = self.var("g");
@@ -1160,25 +1165,25 @@ impl ReadGen<'_, '_, '_> {
         let gname = self.var("k");
         let kname = self.var("m");
         let key_sc = if props.is_empty() || self.c.flag(30) {
-            items.push(format!("{x}.k as {}", &gname[1..]));
+            items.push(format!("{x}.k as {gname}"));
             Sc::Str
         } else {
             let p = self.c.pick(&props).clone();
-            items.push(format!("{x}.{} as {}", p.name, &gname[1..]));
+            items.push(format!("{x}.{} as {gname}", p.name));
             p.scalar().unwrap()
         };
-        items.push(format!("count({x}) as {}", &kname[1..]));
+        items.push(format!("count({x}) as {kname}"));
         let w = if self.c.flag(40) {
             self.pure = true;
             let w = self.expr(Class::Bool, &inner, 1);
             self.pure = false;
-            format!(" where {w}")
+            format!(", {w}")
         } else {
             String::new()
         };
         inner.clear();
         elements.push(format!(
-            "from {{ match {{ {x}: {} }}{w} return {{ {} }} }}",
+            "from {{ match {{ {x}: {}{w} }} return {{ {} }} }}",
             self.schema.nodes[t].name,
             items.join(", ")
         ));
@@ -1204,12 +1209,12 @@ impl ReadGen<'_, '_, '_> {
             kind: VarKind::Node(t),
         }];
         let w = if self.c.flag(40) {
-            format!(" where {}", self.expr(Class::Bool, &inner, 1))
+            format!(", {}", self.expr(Class::Bool, &inner, 1))
         } else {
             String::new()
         };
         elements.push(format!(
-            "let {pop} = {{ match {{ {d}: {ty} }}{w} return {{ {d} }} }}"
+            "let {pop} = {{ match {{ {d}: {ty}{w} }} return {{ {d} }} }}"
         ));
         let qv = self.vector_param();
         let k = 1 + self.c.below(4);
@@ -1224,11 +1229,11 @@ impl ReadGen<'_, '_, '_> {
             2 => bm25,
             3 => {
                 let k2 = 1 + self.c.below(60);
-                format!("rrf({nearest}, {bm25}, k: {k2})")
+                format!("rrf({nearest}, {bm25}, rank_constant: {k2})")
             }
             _ => {
                 let (a, b) = (1 + self.c.below(3), 1 + self.c.below(3));
-                format!("rrf({nearest}, {bm25}, k: 60, weights: [{a}.0, {b}.0])")
+                format!("rrf({nearest}, {bm25}, rank_constant: 60, weights: [{a}.0, {b}.0])")
             }
         };
         elements.push(format!("from {call} as {s}"));
@@ -1245,7 +1250,7 @@ impl ReadGen<'_, '_, '_> {
     /// A ranking after the read's first element, a read of its own: over
     /// the first type's population as written, one with its own `order`
     /// and `limit` or `distinct`, or one correlated on an outer node through
-    /// its `where`; `nearest`, `distance`, `bm25`, or an `rrf`, fused per
+    /// a test; `nearest`, `distance`, `bm25`, or an `rrf`, fused per
     /// outer row when its population is correlated.
     fn later_ranking(&mut self, scope: &mut Vec<Var>, elements: &mut Vec<String>) {
         let t = 0;
@@ -1275,7 +1280,7 @@ impl ReadGen<'_, '_, '_> {
                 correlated = true;
                 let o = self.c.pick(&outer).clone();
                 let p = self.c.pick(&ints).clone();
-                format!("{{ match {{ {d}: {ty} }} where {d}.{p} = {o}.{p} return {{ {d} }} }}")
+                format!("{{ match {{ {d}: {ty}, {d}.{p} = {o}.{p} }} return {{ {d} }} }}")
             }
             1 => format!(
                 "{{ match {{ {d}: {ty} }} return {{ {d} }} order {{ {d}.k desc }} limit {} }}",
@@ -1293,7 +1298,7 @@ impl ReadGen<'_, '_, '_> {
             1 => format!("distance({pop}, {d}.v, {qv})"),
             2 => format!("bm25({pop}, {d}.t, {text})"),
             _ => format!(
-                "rrf(nearest({pop}, {d}.v, {qv}, k: {k}), bm25({pop}, {d}.t, {text}), k: {})",
+                "rrf(nearest({pop}, {d}.v, {qv}, k: {k}), bm25({pop}, {d}.t, {text}), rank_constant: {})",
                 1 + self.c.below(60)
             ),
         };
@@ -1518,7 +1523,7 @@ impl ReadGen<'_, '_, '_> {
         let mut inner = scope.clone();
         inner.extend(new.clone());
         let w = if depth > 0 && self.c.flag(40) {
-            format!(" where {}", self.expr(Class::Bool, &inner, depth - 1))
+            format!(", {}", self.expr(Class::Bool, &inner, depth - 1))
         } else {
             String::new()
         };
@@ -1576,7 +1581,7 @@ impl ReadGen<'_, '_, '_> {
         let mut inner = scope.clone();
         inner.extend(new1.clone());
         let w1 = if depth > 0 && self.c.flag(50) {
-            format!(" where {}", self.expr(Class::Bool, &inner, depth - 1))
+            format!(", {}", self.expr(Class::Bool, &inner, depth - 1))
         } else {
             String::new()
         };
@@ -1587,16 +1592,15 @@ impl ReadGen<'_, '_, '_> {
             kind: VarKind::Node(ty),
         }];
         let w2 = if depth > 0 && self.c.flag(60) {
-            format!(" where {}", self.expr(Class::Bool, &inner2, depth - 1))
+            format!(", {}", self.expr(Class::Bool, &inner2, depth - 1))
         } else {
             String::new()
         };
-        let un = &u[1..];
         // Each arm may return a value beside its node, and the correlated
         // first arm may keep its own cut.
         let value = self.c.flag(30).then(|| self.var("v"));
         let (v1, v2) = match &value {
-            Some(v) => (format!(", 1 as {}", &v[1..]), format!(", 2 as {}", &v[1..])),
+            Some(v) => (format!(", 1 as {v}"), format!(", 2 as {v}")),
             None => (String::new(), String::new()),
         };
         let cut = if self.c.flag(20) {
@@ -1605,7 +1609,7 @@ impl ReadGen<'_, '_, '_> {
             String::new()
         };
         elements.push(format!(
-            "from union({{ match {{ {t1} }}{w1} return {{ {x1} as {un}{v1} }}{cut} }}, {{ match {{ {x2}: {} }}{w2} return {{ {x2} as {un}{v2} }} }})",
+            "from union({{ match {{ {t1}{w1} }} return {{ {x1} as {u}{v1} }}{cut} }}, {{ match {{ {x2}: {}{w2} }} return {{ {x2} as {u}{v2} }} }})",
             self.schema.nodes[ty].name
         ));
         scope.push(Var {
@@ -1646,9 +1650,8 @@ impl ReadGen<'_, '_, '_> {
                 format!("{a1}: {from_ty}, {b1}: {to_ty}, {a1} {k1}:{name} {b1}")
             }
         };
-        let un = &u[1..];
         elements.push(format!(
-            "from union({{ match {{ {first} }} return {{ {k1} as {un} }} }}, {{ match {{ {a2}: {from_ty}, {b2}: {to_ty}, {a2} {k2}:{name} {b2} }} return {{ {k2} as {un} }} }})"
+            "from union({{ match {{ {first} }} return {{ {k1} as {u} }} }}, {{ match {{ {a2}: {from_ty}, {b2}: {to_ty}, {a2} {k2}:{name} {b2} }} return {{ {k2} as {u} }} }})"
         ));
         scope.push(Var {
             name: u,
@@ -1676,12 +1679,12 @@ impl ReadGen<'_, '_, '_> {
             _ => None,
         };
         let extra = match &count {
-            Some((n, c)) => format!(", count({n}) as {}", &c[1..]),
+            Some((n, c)) => format!(", count({n}) as {c}"),
             None => String::new(),
         };
         elements.push(format!(
             "from {{ match {{ {t} }} return {{ {o} as {}{extra} }} }}",
-            &a[1..]
+            a
         ));
         // The alias is the outer node, null where an `optional` left it so.
         if self.nullable_nodes.contains(&o) {
@@ -1717,7 +1720,7 @@ impl ReadGen<'_, '_, '_> {
         let mut inner = scope.to_vec();
         inner.extend(new.clone());
         let w = if self.c.flag(40) {
-            format!(" where {}", self.expr(Class::Bool, &inner, depth - 1))
+            format!(", {}", self.expr(Class::Bool, &inner, depth - 1))
         } else {
             String::new()
         };
@@ -1784,7 +1787,7 @@ impl ReadGen<'_, '_, '_> {
             let item = if aggregate && (i > 0 || self.c.flag(30)) {
                 let item = self.aggregate(scope);
                 if item.starts_with("collect(") {
-                    items.push(format!("{item} as {alias}"));
+                    items.push(format!("{item} as ${alias}"));
                     continue;
                 }
                 item
@@ -1796,7 +1799,7 @@ impl ReadGen<'_, '_, '_> {
             {
                 // A list per row is no group key and no `distinct` item, so
                 // the read stays a plain projection.
-                items.push(format!("{block} as {alias}"));
+                items.push(format!("{block} as ${alias}"));
                 continue;
             } else if self.options.search
                 && self.c.flag(5)
@@ -1819,7 +1822,7 @@ impl ReadGen<'_, '_, '_> {
             } else {
                 self.any_expr(scope, self.options.max_depth)
             };
-            items.push(format!("{item} as {alias}"));
+            items.push(format!("{item} as ${alias}"));
             aliases.push(alias);
         }
         self.pure_blocks = false;
@@ -1853,7 +1856,7 @@ impl ReadGen<'_, '_, '_> {
         let mut inner = scope.to_vec();
         inner.extend(new);
         let w = if self.c.flag(40) {
-            format!(" where {}", self.expr(Class::Bool, &inner, 0))
+            format!(", {}", self.expr(Class::Bool, &inner, 0))
         } else {
             String::new()
         };
@@ -2551,49 +2554,56 @@ pub fn typed_exprs(
 
 // ---------------------------------------------------------------- spellings
 
-/// A non-canonical spelling the GQ 3 RFC admits (section 3, "Added:
-/// arithmetic"), each of which lowers to its canonical form's tree and is
-/// on lint's canonical-forms list (section 6).
+/// A second spelling of a canonical form (the GQ 3 RFC, section 3, and its
+/// 2026-12-05 entry). `case` is admitted as sugar: it lowers to its
+/// canonical form's tree and is on lint's canonical-forms list (section
+/// 6). The others are spellings from other languages, refused (`Q014`)
+/// with the canonical form as a machine-applicable fix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Spelling {
     /// `case when c then a else b end` for `if(c, a, b)`, the simple
     /// `case x when v then a else b end` for `if(x = v, a, b)`, and no
     /// `else` for `if(c, a, null)` (`L212`).
     Case,
-    /// `(a) || (b) || …` for `concat(a, b, …)` (`L213`).
+    /// `(a) || (b) || …` for `concat(a, b, …)`.
     Bars,
-    /// `<>` for `!=` (`L214`).
+    /// `<>` for `!=`.
     NotEqual,
-    /// A single-quoted string for a double-quoted one (`L215`).
+    /// A single-quoted string for a double-quoted one.
     SingleQuote,
-    /// A keyword or registry name in upper or mixed case (`L216`).
+    /// A keyword or registry name in upper or mixed case.
     LetterCase,
 }
 
 impl Spelling {
-    pub const ALL: [Spelling; 5] = [
-        Spelling::Case,
+    /// The second spellings the language admits, each lowering to its
+    /// canonical form's tree.
+    pub const ADMITTED: [Spelling; 1] = [Spelling::Case];
+
+    /// The second spellings the language refuses (`Q014`), each with its
+    /// canonical form as the fix.
+    pub const REFUSED: [Spelling; 4] = [
         Spelling::Bars,
         Spelling::NotEqual,
         Spelling::SingleQuote,
         Spelling::LetterCase,
     ];
 
-    /// Lint's code for the spelling.
+    /// The spelling's label: lint's code for the admitted one, the code
+    /// of the refusal and the form for the others.
     pub fn code(self) -> &'static str {
         match self {
             Spelling::Case => "L212",
-            Spelling::Bars => "L213",
-            Spelling::NotEqual => "L214",
-            Spelling::SingleQuote => "L215",
-            Spelling::LetterCase => "L216",
+            Spelling::Bars => "Q014 ||",
+            Spelling::NotEqual => "Q014 <>",
+            Spelling::SingleQuote => "Q014 single quote",
+            Spelling::LetterCase => "Q014 letter case",
         }
     }
 }
 
-/// `text` written with the non-canonical spellings of `forms` at places a
-/// seeded stream picks, each of which parses to the tree its canonical
-/// form does: some keywords and registry names in upper or mixed case,
+/// `text` written with the second spellings of `forms` at places a seeded
+/// stream picks: some keywords and registry names in upper or mixed case,
 /// `<>` for `!=`, single-quoted strings, `||` for a `concat` of two or more
 /// arguments, and `case` for a three-argument `if` (the simple form for an
 /// equality condition, no `else` for a `null` one). Driven by the parse

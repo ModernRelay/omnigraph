@@ -1,4 +1,4 @@
-//! A checked declaration as the planner lowers it (the GQ 3 RFC,
+//! A checked declaration as the planner lowers it (the query language RFC,
 //! section 5: "A read the type checker accepts, the planner lowers").
 //!
 //! [`read::ReadShape::of`] decomposes a core read into the steps the logical
@@ -15,7 +15,7 @@
 pub mod read;
 pub mod write;
 
-/// The stage of the programme (the GQ 3 RFC, section 11,
+/// The stage of the programme (the query language RFC, section 11,
 /// "Sequence") that adds the lowering of a term this release's planner
 /// refuses. A relation parameter (stage RP) and a path (stage Path) start at
 /// tokens this release's parser refuses, so no type-checked term names them.
@@ -30,7 +30,7 @@ pub mod write;
 /// construct with its stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgrammeStage {
-    /// The break: GQ 3 as sections 1 to 7 state it. A construct of the
+    /// The break: the language as the query language RFC's sections 1 to 7 state it. A construct of the
     /// break the planner does not lower would be a defect that blocks B,
     /// reached by lowering the core term directly; the lowering tests hold
     /// that none is.
@@ -74,7 +74,7 @@ pub enum Construct {
     /// The first element of one of these kinds, in written order, and the
     /// name it binds when the term names one.
     Element(&'static [ElementKind], Option<String>),
-    /// A block in a `where`.
+    /// A block in a test.
     Block,
     /// A write group's `match`, by its position.
     Group(usize),

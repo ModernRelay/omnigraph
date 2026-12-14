@@ -22,7 +22,7 @@ node Person {
 
 --- query
 query inline_match_with_twenty($age: I64) {
-    match { $p: Person } where $p.adult = ($age > 30)
+    match { $p: Person, $p.adult = ($age > 30) }
     return { $p.slug }
 }
 
@@ -37,7 +37,7 @@ p.slug: String
 
 --- query
 query inline_match_with_forty($age: I64) {
-    match { $p: Person } where $p.adult = ($age > 30)
+    match { $p: Person, $p.adult = ($age > 30) }
     return { $p.slug }
 }
 
@@ -52,7 +52,7 @@ p.slug: String
 
 --- mutate
 query assign_with_forty($slug: String, $age: I64) {
-    match { $x: Person } where $x.slug = $slug
+    match { $x: Person, $x.slug = $slug }
     update $x set { adult: $age > 30 }
 }
 
@@ -63,7 +63,7 @@ query assign_with_forty($slug: String, $age: I64) {
 
 --- mutate
 query assign_with_twenty($slug: String, $age: I64) {
-    match { $x: Person } where $x.slug = $slug
+    match { $x: Person, $x.slug = $slug }
     update $x set { adult: $age > 30 }
 }
 
@@ -88,7 +88,7 @@ p.adult: Bool
 
 --- mutate
 query or_absorbs_null($slug: String, $flag: Bool?) {
-    match { $x: Person } where $x.slug = $slug
+    match { $x: Person, $x.slug = $slug }
     update $x set { adult: true or $flag }
 }
 
@@ -99,7 +99,7 @@ query or_absorbs_null($slug: String, $flag: Bool?) {
 
 --- mutate
 query and_absorbs_null($slug: String, $flag: Bool?) {
-    match { $x: Person } where $x.slug = $slug
+    match { $x: Person, $x.slug = $slug }
     update $x set { adult: false and $flag }
 }
 
@@ -124,7 +124,7 @@ p.adult: Bool
 
 --- query
 query inline_match_or_absorbs_null($flag: Bool?) {
-    match { $p: Person } where $p.adult = (true or $flag)
+    match { $p: Person, $p.adult = (true or $flag) }
     return { $p.slug }
 }
 
@@ -139,7 +139,7 @@ p.slug: String
 
 --- query
 query inline_match_and_absorbs_null($flag: Bool?) {
-    match { $p: Person } where $p.adult = (false and $flag)
+    match { $p: Person, $p.adult = (false and $flag) }
     return { $p.slug }
 }
 

@@ -1,25 +1,29 @@
 # Upgrading Omnigraph
 
-Normal open accepts storage formats v14 to v20 and never migrates a graph: a v14 or v15 branch
-is stamped v16 at its first publish, and only the offline [storage upgrade](#storage-upgrade)
-stamps an existing graph v17, v18 or v19, or converts a standalone graph at v8 or v9 (release
-0.11.x) or at v13 in place. A graph at any other format, and every cluster-managed graph below
-v14, is refused and takes the [export/import rebuild](#rebuild) with the binary that wrote the graph.
+**Clusters with a v1–v4 ledger need a fresh root for 0.18.0.** Stop writers, verify a backup, and export the schema and each branch you need with the old binary.
+Load into a separate 0.18 cluster and verify before switching clients. Each imported branch starts fresh history. [Cluster cutover](#cluster-cutover) · [All 0.18.0 upgrade steps](../../releases/v0.18.0-overview.md#breaking-changes-and-how-to-upgrade)
 
-Lance 15 needs a native ref to open a named tree. Use the originating binary to [export](#rebuild) branches created or adopted without refs by 0.17.x. An older source with a retired tree that has only an archive also refuses offline upgrade before writing. Run cleanup with the source binary and check again, or export if a branch, merge base or tag still needs the tree.
+**Existing graphs.** Normal open accepts formats v14–v20. A v14 or v15 branch moves to v16 on its first publish.
+Only the offline [storage upgrade](#storage-upgrade) stamps an existing standalone graph v17, v18 or v19.
+The offline command also converts standalone v8, v9 (release 0.11.x) and v13 graphs in place. For other unsupported formats and all cluster graphs below v14,
+[export and rebuild](#rebuild) using the binary that wrote the graph.
 
-When upgrading to 0.17.1, upgrade the CLI and server together. Check your [S3 root](#s3-roots-that-name-two-keys).
-Replace 0.17.0’s `graphs list --catalog` with `graphs list`. An admitted identity can use [`graphs list --discovery`](../cli/managed-data.md#discover-graphs) for names only.
+**Named branches.** Lance 15 needs a native branch reference. Use the original binary to [export](#rebuild) any branch 0.17.x created or adopted without one.
+If a retired branch tree survives only in an archive, the offline upgrade refuses before writing. Run cleanup with the original binary and check again,
+or export the data if a branch, merge base or tag still needs the tree.
 
+**English full-text search.** No query reads a full-text index, so an older one changes no rows; rebuild on each branch that needs a new index. [Full-text index upgrade](#full-text-index-upgrade)
+
+- For 0.17.1, upgrade the CLI and server together and check the [S3 root](#s3-roots-that-name-two-keys). Replace 0.17.0’s `graphs list --catalog` with `graphs list`. An admitted identity can use [`graphs list --discovery`](../cli/managed-data.md#discover-graphs) for names only.
 - From 0.16.x, also check your graph format and MCP integrations against the [0.17.0 upgrade actions](../../releases/v0.17.0.md#upgrade-actions).
 - From 0.15.0, also check access policies and maintenance scripts against the [0.16.0 upgrade actions](../../releases/v0.16.0-overview.md#upgrade-actions).
 - From 0.13, start with the [0.13 → 0.14 checklist](upgrade-0.14.md) for fleet, CLI configuration, HTTP/MCP, and client compatibility changes.
 
-## Query language (GQ 3)
+## Query language
 
-This release parses GQ 3 only: a stored query or `.gq` file written for an earlier release fails to compile, and [Upgrading queries to GQ 3](../queries/upgrading-to-gq3.md) maps each older form to its GQ 3 form. Validate stored queries with the new binary first (`omnigraph queries validate`), rewrite the failing ones from their printed fixes (`omnigraph lint --fix` applies them), and apply the rewritten registry in the same step as the binary switch, since an older server cannot load the new syntax ([procedure](../queries/upgrading-to-gq3.md#stored-queries-at-upgrade)). Each declaration of a stored file is available on its own: one that fails is unavailable with its own diagnostic, one that calls it is unavailable naming it, and the rest of the file serves. `omnigraph version` and `/healthz` report the GQ language version (`gq_language`, `3.0`); a binary that reports none is a GQ language 2 build.
+Omnigraph 0.19.0 removes query forms that earlier releases accepted, with no deprecation release: a stored query or `.gq` file that uses one fails to compile, and [Upgrading queries](../queries/upgrading-queries.md) maps each removed form to its current form. Validate stored queries with the new binary first (`omnigraph queries validate`), rewrite the failing ones from their printed fixes (`omnigraph lint --fix` applies them), and apply the rewritten registry in the same step as the binary switch, since an older server cannot load the new syntax ([procedure](../queries/upgrading-queries.md#stored-queries-at-upgrade)). Each declaration of a stored file is available on its own: one that fails is unavailable with its own diagnostic, one that calls it is unavailable naming it, and the rest of the file serves. `omnigraph version` and `/healthz` report the GQ language version (`gq_language`, `3.0`); a binary that reports none is a release before 0.19.0.
 
-A schema apply that stores a [one-way construct](../queries/upgrading-to-gq3.md#schemas), which `schema plan` and `cluster plan` name first with the first release that reads it, makes every binary before that release refuse the whole graph until a later apply stores none of those constructs, where the schema allows the change, or the backup is restored. After `index rebuild --kind full-text` it refuses full-text reads, and its own `index rebuild --kind full-text` restores them; `index build` and `optimize` never recommend it.
+A schema apply that stores a [one-way construct](../queries/upgrading-queries.md#schemas), which `schema plan` and `cluster plan` name first with the first release that reads it, makes every binary before that release refuse the whole graph until a later apply stores none of those constructs, where the schema allows the change, or the backup is restored. After `index rebuild --kind full-text` it refuses full-text reads, and its own `index rebuild --kind full-text` restores them; `index build` and `optimize` never recommend it.
 
 ## Storage upgrade
 
@@ -151,7 +155,7 @@ schema apply, or a write declaring a column's first full-text index), rollback i
 supported. An earlier binary refuses full-text search on that index, whose certificate records
 the field's [analyzer profile](../search/analyzers.md), and returns no rows. It reads the BITMAP,
 LABEL_LIST and NGRAM indexes [`@index` builds](../schema/index.md#what-index-builds), but rebuilds a lagging one as a BTREE under its name or fails; back on this release, `index build` replaces such a BTREE with the declared index.
-To roll back, restore the backup taken before the upgrade, or rebuild the indexes with the earlier binary on each live branch. A stored one-way construct is repaired only by a later apply of this release that stores none, which the [list of constructs](../queries/upgrading-to-gq3.md#schemas) says when the schema allows, or by the backup.
+To roll back, restore the backup taken before the upgrade, or rebuild the indexes with the earlier binary on each live branch. A stored one-way construct is repaired only by a later apply of this release that stores none, which the [list of constructs](../queries/upgrading-queries.md#schemas) says when the schema allows, or by the backup.
 
 ## Full-text index upgrade
 

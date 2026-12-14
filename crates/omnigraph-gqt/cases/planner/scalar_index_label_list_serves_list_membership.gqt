@@ -35,8 +35,7 @@ node PlainDoc {
 
 --- query
 query holds_rust_indexed() {
-    match { $d: Doc }
-    where "rust" in $d.tags
+    match { $d: Doc, "rust" in $d.tags }
     return { $d.slug }
 }
 
@@ -51,8 +50,7 @@ scan Doc as $d: access index_probe tags label_list
 
 --- query
 query holds_rust_unindexed() {
-    match { $d: PlainDoc }
-    where "rust" in $d.tags
+    match { $d: PlainDoc, "rust" in $d.tags }
     return { $d.slug }
 }
 
@@ -67,8 +65,7 @@ scan PlainDoc as $d: access sequential
 
 --- query
 query holds_db_indexed() {
-    match { $d: Doc }
-    where "db" in $d.tags
+    match { $d: Doc, "db" in $d.tags }
     return { $d.slug }
 }
 
@@ -84,8 +81,7 @@ scan Doc as $d: access index_probe tags label_list
 
 --- query
 query holds_db_unindexed() {
-    match { $d: PlainDoc }
-    where "db" in $d.tags
+    match { $d: PlainDoc, "db" in $d.tags }
     return { $d.slug }
 }
 
@@ -101,8 +97,7 @@ scan PlainDoc as $d: access sequential
 
 --- query
 query holds_nothing_stored_indexed() {
-    match { $d: Doc }
-    where "none" in $d.tags
+    match { $d: Doc, "none" in $d.tags }
     return { $d.slug }
 }
 
@@ -116,8 +111,7 @@ scan Doc as $d: access index_probe tags label_list
 
 --- query
 query holds_nothing_stored_unindexed() {
-    match { $d: PlainDoc }
-    where "none" in $d.tags
+    match { $d: PlainDoc, "none" in $d.tags }
     return { $d.slug }
 }
 
@@ -131,8 +125,7 @@ scan PlainDoc as $d: access sequential
 
 --- query
 query lacks_db_indexed() {
-    match { $d: Doc }
-    where not ("db" in $d.tags)
+    match { $d: Doc, not ("db" in $d.tags) }
     return { $d.slug }
 }
 
@@ -148,8 +141,7 @@ scan Doc as $d: access index_probe tags label_list
 
 --- query
 query lacks_db_unindexed() {
-    match { $d: PlainDoc }
-    where not ("db" in $d.tags)
+    match { $d: PlainDoc, not ("db" in $d.tags) }
     return { $d.slug }
 }
 
@@ -173,8 +165,7 @@ query append_docs() {
 
 --- query
 query appended_holds_rust_indexed() {
-    match { $d: Doc }
-    where "rust" in $d.tags
+    match { $d: Doc, "rust" in $d.tags }
     return { $d.slug }
 }
 
@@ -190,8 +181,7 @@ scan Doc as $d: access index_probe tags label_list
 
 --- query
 query appended_holds_rust_unindexed() {
-    match { $d: PlainDoc }
-    where "rust" in $d.tags
+    match { $d: PlainDoc, "rust" in $d.tags }
     return { $d.slug }
 }
 

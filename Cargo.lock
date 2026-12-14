@@ -2754,9 +2754,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.2",
  "digest 0.11.3",
@@ -2787,9 +2787,9 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct",
  "crypto-bigint",
@@ -5420,7 +5420,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-api-types"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "arrow-schema",
  "omnigraph-compiler",
@@ -5433,7 +5433,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-azure-admission"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -5453,7 +5453,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-bench"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5483,7 +5483,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-catalog"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5516,7 +5516,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-cli"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -5536,6 +5536,7 @@ dependencies = [
  "omnigraph-api-types",
  "omnigraph-cluster",
  "omnigraph-compiler",
+ "omnigraph-config",
  "omnigraph-engine",
  "omnigraph-policy",
  "omnigraph-server",
@@ -5561,11 +5562,12 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-cluster"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "async-trait",
  "ctor",
  "omnigraph-compiler",
+ "omnigraph-config",
  "omnigraph-engine",
  "omnigraph-policy",
  "omnigraph-seams",
@@ -5586,7 +5588,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-compiler"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -5607,8 +5609,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnigraph-config"
+version = "0.18.2"
+dependencies = [
+ "libyaml-rs",
+ "serde",
+ "serde_json",
+ "url",
+ "yaml_serde",
+]
+
+[[package]]
 name = "omnigraph-core"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5647,7 +5660,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-dst"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "arrow-array",
  "async-trait",
@@ -5672,7 +5685,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-engine"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -5735,7 +5748,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-gqt"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "async-trait",
  "datatest-stable",
@@ -5760,7 +5773,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-gqt-core"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5784,7 +5797,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-gqt-served"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "axum",
  "datatest-stable",
@@ -5801,7 +5814,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-mcp"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "axum",
  "color-eyre",
@@ -5815,7 +5828,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-planner"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "arrow-schema",
  "futures",
@@ -5829,7 +5842,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-policy"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "cedar-policy",
  "clap",
@@ -5842,7 +5855,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-reference"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "frostem",
  "libm",
@@ -5854,7 +5867,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-seams"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "syn 2.0.118",
  "tempfile",
@@ -5864,7 +5877,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-server"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5917,11 +5930,11 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-skill"
-version = "0.17.2"
+version = "0.18.2"
 
 [[package]]
 name = "omnigraph-storage"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5937,7 +5950,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-vocabulary-guard"
-version = "0.17.2"
+version = "0.18.2"
 dependencies = [
  "clap",
  "proc-macro2",
@@ -7902,10 +7915,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap 2.14.0",
  "itoa",
  "memchr",
@@ -8426,7 +8440,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

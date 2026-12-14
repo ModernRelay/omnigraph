@@ -4,8 +4,8 @@ query suite_members() {
         $u groups $s,
     }
     return {
-        $u.name as suite,
-        $s.name as scenario
+        $u.name as $suite,
+        $s.name as $scenario
     }
-    order { suite, scenario }
+    order { $suite, $scenario }
 }

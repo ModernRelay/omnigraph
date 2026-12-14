@@ -7,8 +7,8 @@ name: Bench Binaries
 # `omnigraph-cli`, of `omnigraph-bench` and of `omnigraph-server`, one package
 # per call so no binary's features depend on another's manifest, RUSTFLAGS
 # empty as the lab and the release archives build. The server is the one
-# `omnigraph-bench run --server-product` starts beside the `omnigraph` of the
-# same commit. The artifact `bench-binaries-<sha>` is what the lab shelves
+# `omnigraph-bench run --store … --server` starts beside the `omnigraph` of
+# the same commit. The artifact `bench-binaries-<sha>` is what the lab shelves
 # under `binaries/<sha>/`: the three binaries, their
 # `sha256sum` lines, the public catalog `benchmarks/` and `build.json`. The
 # sha is the commit built: a pull request's head, never GitHub's merge commit.
@@ -191,7 +191,7 @@ jobs:
   # machine holds no checkout, no `git` and no toolchain: it installs
   # `awscli-2`, `tar`, `gzip` and `python3`, takes the artifact's files and
   # runs `omnigraph-bench run <suite> --catalog <dir> --store <store> --at
-  # <sha>=<path>`, with `--server-product` for a served suite, then `report`.
+  # <sha>=<path>`, with `--server` for a served suite, then `report`.
   # This job holds the same and no more (the AWS CLI left out: nothing here
   # talks to AWS), so a step of the harness that needs a developer's machine
   # fails here first, not on a launched machine.
@@ -296,7 +296,7 @@ jobs:
           }
           measure run tiny-read
           report tiny-read
-          measure served concurrency --server-product
+          measure served concurrency --server
           report concurrency
           for file in results/*; do
             echo "::group::$file"

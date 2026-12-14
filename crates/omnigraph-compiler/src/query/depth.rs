@@ -340,10 +340,10 @@ mod tests {
         measure(source, usize::MAX, usize::MAX).expect("no limit")
     }
 
-    /// `expr` as a `where`, in parentheses so that it, not the `match`
+    /// `expr` as a test, in parentheses so that it, not the `match`
     /// braces, is the deepest point of the base source.
     fn filter(expr: &str) -> String {
-        format!("query q() {{ match {{ $p: Person }} where ({expr}) return {{ $p.name }} }}")
+        format!("query q() {{ match {{ $p: Person, ({expr}) }} return {{ $p.name }} }}")
     }
 
     type Shape = (&'static str, fn(usize) -> String);
@@ -364,7 +364,7 @@ mod tests {
             ("negation blocks", |n| {
                 format!(
                     "{}$p.age > 1{}",
-                    "not exists { $p: Person where ".repeat(n),
+                    "not exists { $p: Person, ".repeat(n),
                     " }".repeat(n)
                 )
             }),
@@ -412,7 +412,7 @@ mod tests {
     fn siblings_are_measured_by_the_deepest_not_their_sum() {
         let group = |i: usize| {
             format!(
-                "match {{ $p: Person }} where $p.handle = \"h{i}\" and $p.age > 1 or $p.age < 0 update $p set {{ age: $p.age + 1, city: \"c\" }}"
+                "match {{ $p: Person, $p.handle = \"h{i}\" and $p.age > 1 or $p.age < 0 }} update $p set {{ age: $p.age + 1, city: \"c\" }}"
             )
         };
         let write = |n: usize| {

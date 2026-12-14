@@ -1,4 +1,4 @@
-//! Apply the fixes the compiler prints (the GQ 3 RFC, section 6, "The
+//! Apply the fixes the compiler prints (the query language RFC, section 6, "The
 //! respelling map" and "Canonical forms"): `omnigraph lint --fix`, and every
 //! test or instrument that respells a source, share this one loop.
 //!

@@ -45,7 +45,7 @@ params:
 
 --- query
 query by_slug($slug: String) {
-    match { $d: Doc } where $d.slug = $slug
+    match { $d: Doc, $d.slug = $slug }
     return { $d.slug }
 }
 

@@ -40,10 +40,10 @@ edge RelC: C -> A
 query q() {
   match {
     $d1: A,
-    from union({ match { $n7: A, $n7 rel0 $d1 } return { $n7 as u8 } }, { match { $n10: A } return { $n10 as u8 } }),
+    from union({ match { $n7: A, $n7 rel0 $d1 } return { $n7 as $u8 } }, { match { $n10: A } return { $n10 as $u8 } }),
     $n11: A, $n11 rel1 $d1
   }
-  return { $u8.k as c0, $d1.k as c1, $n11.k as c2 }
+  return { $u8.k as $c0, $d1.k as $c1, $n11.k as $c2 }
   limit 4
 }
 
@@ -61,8 +61,8 @@ c2: String
 --- query
 query q() {
   match { $d1: A, optional { $o: C, $o relC $d1 }, $n11: A, $n11 rel1 $d1 }
-  return { $o.k as c0, $n11.k as c1, true as c2 }
-  order { c2 }
+  return { $o.k as $c0, $n11.k as $c1, true as $c2 }
+  order { $c2 }
 }
 
 --- expect ordered

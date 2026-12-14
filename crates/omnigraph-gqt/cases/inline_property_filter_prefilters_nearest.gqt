@@ -30,7 +30,7 @@ node Doc {
 --- query
 query nearest_inline_filter($q: Vector(4)) {
     match {
-      let $pop = { match { $d: Doc } where $d.n = 7 return { $d } },
+      let $pop = { match { $d: Doc, $d.n = 7 } return { $d } },
       from nearest($pop, $d.embedding, $q, k: 3) as $distance,
     }
     return { $d.slug }

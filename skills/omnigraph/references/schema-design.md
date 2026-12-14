@@ -5,6 +5,43 @@ them: the classic criteria, a design flow, and the principles that matter once
 many agents read and write the same graph. For syntax, decorators and
 evolution mechanics, see [`schema.md`](schema.md).
 
+## In short
+
+Omnigraph schemas are ontologies, and when many agents share one graph the
+schema is their coordinate system: it decides where a fact goes, what a stored
+value means, and which paths agents reason along. Design for **convergence**:
+two agents given the same input should write the same graph and read the same
+meaning back. Decide conservatively what to model; once modeled, constrain
+precisely, because changing a commitment later is a rebuild (adding
+`@key`/`@range`/`@check`, an edge `@unique` or a required edge to an existing
+type, raising an edge's `@card` minimum or lowering its maximum, removing a
+constraint from a property that stays, and `T` → `T?` are refused; `@index`
+additions, full-text analyzer changes, nullable additions, enum widening,
+widening a `@card` range, renames, drops, `T?` → `T` and a node `@unique` apply
+in place, the last two only when the stored rows already satisfy them).
+
+In short: Gruber's five criteria (clarity · coherence · extendibility · minimal
+encoding bias · minimal commitment) · neither too loose (one meaning, many
+encodings) nor too tight (a meaning with no encoding): tight where agents must
+converge, open at declared extension points · write the questions as `.gq`
+first ·
+design identity first (`@key`, keyed edges, find before create) · kinds are
+types, roles are edges · put a fact on what determines it · keep attribution,
+justification, confidence and time on separate axes · provenance is structural
+(`Claim` → fact, `Actor`, `Source`), never a free-text `source` field · layer
+extracted and synthesized knowledge over raw spans, with lineage back to them,
+keyed per fact (span + extractor + statement digest) · store decisions, compute
+derived facts · narrow types and closed vocabularies · constraints in the
+schema; rules it cannot express as `GraphPolicy` nodes agents lint the graph
+against, including an orphan check per required link (`@card` counts a node
+only when a write touches it) · compose around shared identities (modules add
+facets, never modify the core) from general primitives that combine · optimize
+retrieval: links for recall, specific edges, filters and answer-sized units for
+precision · write names, `@description` and `@instruction` for a reader without
+context · never repurpose a field · measure convergence with two independent
+encoders. Full text with Omnigraph
+mappings: [`references/schema-design.md`](schema-design.md).
+
 ## Contents
 
 - [Foundations: Gruber's five criteria](#foundations-grubers-five-criteria)
@@ -169,7 +206,7 @@ keeps identity and history.
 node Customer {
     slug: String @key            // derived from the legal entity: "acme-gmbh", never a writer's UUID
     name: String
-    name_embedding: Vector(3072)? @embed("name")   // writers run nearest() on it before inserting
+    name_embedding: Vector(3072)? @embed(name)   // writers run nearest() on it before inserting
 }
 edge Attended: Person -> Meeting { @key(@src, @dst) }   // a `replace` of the same attendance twice writes one edge
 ```
@@ -345,7 +382,7 @@ node Assertion {                            // extracted
     slug: String @key                       // span + extractor + statement digest: one key per fact
     statement: String
     extracted_by: String                    // model and prompt version
-    embedding: Vector(3072)? @embed("statement")
+    embedding: Vector(3072)? @embed(statement)
 }
 edge ExtractedFrom: Assertion -> TranscriptSegment @card(1..)   // plus the orphan check below
 node Conclusion {                           // synthesized
@@ -364,8 +401,7 @@ needs the same query for conclusions:
 ```gq
 // GraphPolicy pol-assertion-has-span, check_query: assertions_without_span
 query assertions_without_span() {
-    match { $a: Assertion }
-    where not exists { $s: TranscriptSegment, $a extractedFrom $s }
+    match { $a: Assertion, not exists { $s: TranscriptSegment, $a extractedFrom $s } }
     return { $a.slug }
 }
 ```
@@ -387,9 +423,8 @@ well supported an assertion is instead of storing a `support_count`.
 
 ```gq
 query support_count($slug: String) {
-    match { $a: Assertion, $s supports $a }
-    where $a.slug = $slug
-    return { count($s) as supporting }
+    match { $a: Assertion, $s supports $a, $a.slug = $slug }
+    return { count($s) as $supporting }
 }
 ```
 
@@ -422,7 +457,7 @@ node Deal {
 ```gq
 query stage_mix() {
     match { $d: Deal }
-    return { $d.stage, count($d) as deals }   // a growing `other` means a stage is missing
+    return { $d.stage, count($d) as $deals }   // a growing `other` means a stage is missing
 }
 ```
 
@@ -491,8 +526,7 @@ query:
 ```gq
 // GraphPolicy pol-strategic-has-owner, check_query: strategic_without_owner
 query strategic_without_owner() {
-    match { $c: Customer }
-    where $c.tier = "strategic" and not exists { $p: Person, $c accountOwner $p }
+    match { $c: Customer, $c.tier = "strategic" and not exists { $p: Person, $c accountOwner $p } }
     return { $c.slug }
 }
 ```
@@ -584,7 +618,7 @@ unit you want back, not on a whole document.
 ```gq
 query customer_evidence($slug: String, $q: String) {
     match {
-      let $pop = { match { $c: Customer, $a: Assertion, $a about $c } where $c.slug = $slug return { $c, $a } },
+      let $pop = { match { $c: Customer, $a: Assertion, $a about $c, $c.slug = $slug } return { $c, $a } },
       from nearest($pop, $a.embedding, $q, k: 10) as $distance,
     }
     return { $a.statement }
@@ -651,7 +685,7 @@ the meaning instead of repurposing the field.
 ```pg
 node Deal {
     slug: String @key
-    forecast_value: F64? @rename_from("value")
+    forecast_value: F64? @rename_from(value)
     booked_value: F64?
 }
 ```

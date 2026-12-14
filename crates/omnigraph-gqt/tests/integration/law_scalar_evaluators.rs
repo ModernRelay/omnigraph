@@ -173,7 +173,7 @@ async fn check(expr: &ScalarExpr, row: &Row) -> Result<(), String> {
         .map_err(|e| fail(format!("load failed: {e}")))?;
     // Per row, against the reference.
     let props = format!(
-        "query q() {{ match {{ $x: X }} return {{ {} as v }} }}",
+        "query q() {{ match {{ $x: X }} return {{ {} as $v }} }}",
         expr.text(Inputs::Props)
     );
     let judgment =
@@ -225,7 +225,7 @@ async fn check(expr: &ScalarExpr, row: &Row) -> Result<(), String> {
         }
     }
     let over_params = format!(
-        "query q({}) {{ match {{ $x: X }} return {{ {} as v }} }}",
+        "query q({}) {{ match {{ $x: X }} return {{ {} as $v }} }}",
         decls.join(", "),
         expr.text(Inputs::Params)
     );
@@ -239,7 +239,7 @@ async fn check(expr: &ScalarExpr, row: &Row) -> Result<(), String> {
     // literal of a numeric result has another type than its input).
     if !has_arithmetic(expr) && expr.rfc_type().0 == Some(Sc::Bool) {
         let folded = format!(
-            "query q() {{ match {{ $x: X }} return {{ {} as v }} }}",
+            "query q() {{ match {{ $x: X }} return {{ {} as $v }} }}",
             substitute_literals(expr, row)
         );
         let value = engine_rows(&session, &folded, &ParamMap::new()).await;

@@ -3,7 +3,7 @@
 //! as the `value` column of the binding the shaper made up for the `let`,
 //! which every later read of the name reads; every row passes through, in
 //! input order. A value that can fail (`E1`, `E2`, `E3`) refuses the read on
-//! the rows the elements before the `let` produce, whatever `where` later
+//! the rows the elements and tests before the `let` keep, whatever test later
 //! removes (A3).
 
 use std::fmt;

@@ -120,7 +120,7 @@ load csv "everyone_null_unique.csv" into node:Person mode overwrite header
 --- query
 query unchanged() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered

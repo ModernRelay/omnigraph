@@ -67,7 +67,7 @@ p.name: String
 q.name: String
 
 --- mutate branch: main
-query delete_alice_edges() { match { $x: Knows } where $x.@src = "Alice"  delete $x }
+query delete_alice_edges() { match { $x: Knows, $x.@src = "Alice" }  delete $x }
 
 --- expect affected: nodes=0 edges=3
 
@@ -90,7 +90,7 @@ q.name: String
 --- query branch: main
 query edge_count() {
     match { $p: Person, $p $e:knows $q }
-    return { count($q.name) as n }
+    return { count($q.name) as $n }
 }
 
 --- expect unordered

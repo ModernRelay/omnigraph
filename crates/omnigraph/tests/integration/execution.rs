@@ -40,7 +40,7 @@ async fn count_over_a_bare_binding_reads_metadata_issue_704() {
     let queries = r#"
 query count_docs() {
     match { $d: Doc }
-    return { count($d) as n }
+    return { count($d) as $n }
 }
 
 query whole_docs() {
@@ -173,8 +173,7 @@ edge Knows: Person -> Person
 
 const FAN_OUT_QUERIES: &str = r#"
 query friends_of_hub() {
-    match { $a: Person, $a knows $b }
-    where $a.name = "hub"
+    match { $a: Person, $a knows $b, $a.name = "hub" }
     return { $b.name }
 }
 "#;
@@ -466,7 +465,7 @@ async fn explain_resolves_omitted_nullable_parameters_before_planning() {
         .unwrap(),
     );
     let source =
-        "query adults($min: I64?) { match { $p: Person } where $p.age > $min return { $p.name } }";
+        "query adults($min: I64?) { match { $p: Person, $p.age > $min } return { $p.name } }";
     let omitted = omnigraph_compiler::ir::ParamMap::new();
     let explicit = [(
         "min".to_string(),
@@ -507,7 +506,7 @@ async fn explain_follows_the_declarations_its_read_calls() {
         .unwrap(),
     );
     let params = omnigraph_compiler::ir::ParamMap::new();
-    let composed = "query adults($min: I64) { match { $p: Person } where $p.age > $min return { $p } }\n\
+    let composed = "query adults($min: I64) { match { $p: Person, $p.age > $min } return { $p } }\n\
                     explain query names() { match { from adults(30) } return { $p.name } }";
     let rows = db.query("main", composed, "names", &params).await.unwrap();
     assert!(rows.num_rows() > 0, "an explain answers its plan rows");
@@ -720,7 +719,7 @@ async fn now_is_one_instant_across_rows_and_batches() {
     let v2 = fan_out_graph(&dir, 8_200).await;
     let rows = query_main(
         &v2,
-        "query instants() { match { $p: Person } return { now() as instant } }",
+        "query instants() { match { $p: Person } return { now() as $instant } }",
         "instants",
         &params(&[]),
     )
@@ -763,7 +762,7 @@ async fn explain_search_uses_vector_params_without_initializing_embeddings() {
             true,
         ),
         (
-            "let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 1), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 1), k: 60) as $score",
+            "let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 1), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 1), rank_constant: 60) as $score",
             "$score desc",
             "Vector(4)",
             vector_param("q", &[0.0; 4]),
@@ -777,7 +776,7 @@ async fn explain_search_uses_vector_params_without_initializing_embeddings() {
             false,
         ),
         (
-            "let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 1), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 1), k: 60) as $score",
+            "let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $q, k: 1), nearest($all, $d.embedding, [1.0, 0.0, 0.0, 0.0], k: 1), rank_constant: 60) as $score",
             "$score desc",
             "String",
             params(&[("q", "a")]),
@@ -853,7 +852,7 @@ async fn rrf_order_runs_a_cross_join_over_multiple_probe_batches() {
     );
     db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
     let db = db.clone();
-    let source = "query fused($t: Vector(2)) {\n    match {\n      let $all = { match { $d: Doc } return { $d } },\n      from rrf(nearest($all, $d.embedding, $t, k: 2), nearest($all, $d.embedding, [0.5, 0.5], k: 2), k: 60) as $score,\n      $d: Doc,\n      $p: Probe,\n    }\n    where $d.n = $p.n\n    return { $d.slug }\n    order { $score desc }\n    limit 1\n}";
+    let source = "query fused($t: Vector(2)) {\n    match {\n      let $all = { match { $d: Doc } return { $d } },\n      from rrf(nearest($all, $d.embedding, $t, k: 2), nearest($all, $d.embedding, [0.5, 0.5], k: 2), rank_constant: 60) as $score,\n      $d: Doc,\n      $p: Probe, $d.n = $p.n,\n    }\n    return { $d.slug }\n    order { $score desc }\n    limit 1\n}";
     let result = query_main(
         &db,
         &format!("explain {source}"),
@@ -947,7 +946,7 @@ query rows($q: Vector(4)) {
 }
 query total($q: Vector(4)) {
     match { let $pop = { match { $s: Source, $d: Doc, $s links $d, $t: Doc, $s tags $t } return { $s, $d, $t } }, from nearest($pop, $s.embedding, $q, k: 10) as $distance }
-    return { count($d.slug) as n }
+    return { count($d.slug) as $n }
     limit 10
 }
 "#;
@@ -1037,17 +1036,16 @@ query lookalikes($channel: String, $exclude: String) {
         $t touchpointOnSource $s,
         $x: ExternalID,
         $t touchpointByIdentity $x,
-    }
-    where $c.slug = $channel
+        $c.slug = $channel
       and $t.action = "star"
       and not exists {
         $s0: Source,
         $t0: Touchpoint,
         $t0 touchpointOnSource $s0,
-        $t0 touchpointByIdentity $x
-        where $s0.slug = $exclude
+        $t0 touchpointByIdentity $x, $s0.slug = $exclude
+    },
     }
-    return { $x.slug, count($t) as repos }
+    return { $x.slug, count($t) as $repos }
 }
 "#;
 
@@ -1217,20 +1215,20 @@ node Doc {
 edge Likes: Person -> Doc
 "#;
     const ADULTS: &str = "query adults($min: I64) {
-    match { $p: Person } where $p.age >= $min
+    match { $p: Person, $p.age >= $min }
     return { $p.name }
     order { $p.age desc }
     limit 2
 }";
     const RANKED: &str = "query ranked($q: String) {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.title, $q) as $score }
-    return { $d.slug, $score as score }
+    return { $d.slug, $score as $score }
     order { $score desc }
     limit 2
 }";
     const LIKED: &str = "query liked() {
     match { $p: Person, $p likes $d }
-    return { $p.name, count($d) as n }
+    return { $p.name, count($d) as $n }
     order { $p.name }
 }";
     const RANKED_DESTINATION: &str = "query ranked_destination($q: String) {
@@ -1368,8 +1366,8 @@ fn deep_expressions_compile_and_run_on_default_thread_stacks() {
     // ceiling. Its stack, not its budget, is what this test holds.
     let queries = format!(
         "set plan_budget_limit = 1000000;\n\
-         query chain() @budget(plan = 1000000) {{ match {{ $p: Person }} where {chain} or $p.name = \"Alice\" return {{ $p.name }} }}\n\
-         query nested() {{ match {{ $p: Person }} where {nested} > 29 return {{ $p.name }} order {{ $p.name }} }}"
+         query chain() @budget(plan: 1000000) {{ match {{ $p: Person, {chain} or $p.name = \"Alice\" }} return {{ $p.name }} }}\n\
+         query nested() {{ match {{ $p: Person, {nested} > 29 }} return {{ $p.name }} order {{ $p.name }} }}"
     );
     let run = std::thread::Builder::new()
         .stack_size(DEFAULT_STACK)

@@ -1548,7 +1548,7 @@ edge Knows: Person -> Person {
             r#"
 node Ticket {
     slug: String @key
-    state: enum(todo, doing, done, blocked) @rename_from("status")
+    state: enum(todo, doing, done, blocked) @rename_from(status)
 }
 "#,
         );
@@ -1679,8 +1679,8 @@ node User {
         let desired = evolve(
             &accepted,
             r#"
-node Account @rename_from("User") {
-    full_name: String @key @rename_from("name")
+node Account @rename_from(User) {
+    full_name: String @key @rename_from(name)
 }
 "#,
         );
@@ -2054,7 +2054,7 @@ node Person @description("new") {
 
         let declared = evolve(
             &accepted,
-            &source(r#"@index(fulltext, analyzer = "english_v1")"#),
+            &source(r#"@index(fulltext, analyzer: english_v1)"#),
         );
         let plan = plan_schema_migration(&accepted, &declared).unwrap();
         assert!(plan.supported, "{plan:?}");
@@ -2062,7 +2062,7 @@ node Person @description("new") {
 
         let changed = evolve(
             &declared,
-            &source(r#"@index(fulltext, analyzer = "standard_v1", scorer = "none")"#),
+            &source(r#"@index(fulltext, analyzer: standard_v1, scorer: none)"#),
         );
         let plan = plan_schema_migration(&declared, &changed).unwrap();
         assert!(plan.supported, "{plan:?}");
@@ -2088,7 +2088,7 @@ node Person @description("new") {
 
         let renamed = evolve(
             &declared,
-            "node Doc {\n    slug: String @key\n    text: String @rename_from(\"body\") @index(fulltext, analyzer = \"english_v1\")\n}\n",
+            "node Doc {\n    slug: String @key\n    text: String @rename_from(body) @index(fulltext, analyzer: english_v1)\n}\n",
         );
         let plan = plan_schema_migration(&declared, &renamed).unwrap();
         assert!(plan.supported, "{plan:?}");
@@ -2136,7 +2136,7 @@ node Person @description("new") {
             to,
         };
         let accepted = ir(&source("Vector(3)"));
-        let cosine = evolve(&accepted, &source(r#"Vector(3, distance = "cosine")"#));
+        let cosine = evolve(&accepted, &source(r#"Vector(3, distance: cosine)"#));
         let plan = plan_schema_migration(&accepted, &cosine).unwrap();
         assert!(plan.supported, "{plan:?}");
         assert_eq!(
@@ -2144,7 +2144,7 @@ node Person @description("new") {
             vec![step(VectorDistance::L2, VectorDistance::Cosine)]
         );
 
-        let dot = evolve(&cosine, &source(r#"Vector(3, distance = "dot")"#));
+        let dot = evolve(&cosine, &source(r#"Vector(3, distance: dot)"#));
         let plan = plan_schema_migration(&cosine, &dot).unwrap();
         assert!(plan.supported, "{plan:?}");
         assert_eq!(
@@ -2152,14 +2152,14 @@ node Person @description("new") {
             vec![step(VectorDistance::Cosine, VectorDistance::Dot)]
         );
 
-        let back = evolve(&dot, &source(r#"Vector(3, distance = "l2")"#));
+        let back = evolve(&dot, &source(r#"Vector(3, distance: l2)"#));
         let plan = plan_schema_migration(&dot, &back).unwrap();
         assert_eq!(
             plan.steps,
             vec![step(VectorDistance::Dot, VectorDistance::L2)]
         );
 
-        let written = evolve(&accepted, &source(r#"Vector(3, distance = "l2")"#));
+        let written = evolve(&accepted, &source(r#"Vector(3, distance: l2)"#));
         assert!(
             plan_schema_migration(&accepted, &written)
                 .unwrap()
@@ -2169,7 +2169,7 @@ node Person @description("new") {
 
         let renamed = evolve(
             &cosine,
-            "node Doc {\n    slug: String @key\n    f: Vector(3, distance = \"cosine\") @rename_from(\"e\") @index\n}\n",
+            "node Doc {\n    slug: String @key\n    f: Vector(3, distance: cosine) @rename_from(e) @index\n}\n",
         );
         let plan = plan_schema_migration(&cosine, &renamed).unwrap();
         assert!(plan.supported, "{plan:?}");
@@ -2182,7 +2182,7 @@ node Person @description("new") {
         );
 
         // A dimension change stays an unsupported type change, distance or not.
-        let wider = evolve(&accepted, &source(r#"Vector(4, distance = "cosine")"#));
+        let wider = evolve(&accepted, &source(r#"Vector(4, distance: cosine)"#));
         let plan = plan_schema_migration(&accepted, &wider).unwrap();
         assert!(!plan.supported, "{plan:?}");
         assert!(
@@ -2201,7 +2201,7 @@ node Doc {
     slug: String @key
     title: String
     body: String
-    embedding: Vector(3) @embed("body", model="model-a")
+    embedding: Vector(3) @embed(body, model:"model-a")
 }
 "#);
 
@@ -2211,7 +2211,7 @@ node Doc {
     slug: String @key
     title: String
     body: String
-    embedding: Vector(3) @embed("title", model="model-a")
+    embedding: Vector(3) @embed(title, model:"model-a")
 }
 "#,
             r#"
@@ -2219,7 +2219,7 @@ node Doc {
     slug: String @key
     title: String
     body: String
-    embedding: Vector(3) @embed("body", model="model-b")
+    embedding: Vector(3) @embed(body, model:"model-b")
 }
 "#,
         ] {
@@ -2239,15 +2239,15 @@ node Doc {
         let accepted = ir(r#"
 node Doc {
     body: String
-    embedding: Vector(3) @embed("body", model="model-a")
+    embedding: Vector(3) @embed(body, model:"model-a")
 }
 "#);
         let desired = evolve(
             &accepted,
             r#"
-node Article @rename_from("Doc") {
-    text: String @rename_from("body")
-    embedding: Vector(3) @embed("text", model="model-a")
+node Article @rename_from(Doc) {
+    text: String @rename_from(body)
+    embedding: Vector(3) @embed(text, model:"model-a")
 }
 "#,
         );
@@ -2284,7 +2284,7 @@ node Pair {
             &accepted,
             r#"
 node Pair {
-    zeta: String @rename_from("alpha")
+    zeta: String @rename_from(alpha)
     beta: String
     @unique(zeta, beta)
 }

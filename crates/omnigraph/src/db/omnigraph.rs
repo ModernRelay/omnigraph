@@ -7009,10 +7009,8 @@ edge WorksAt: Person -> Company
         let mut db = Omnigraph::init(uri, TEST_SCHEMA).await.unwrap();
         seed_person_row(&mut db, "Alice", Some(30)).await;
 
-        let desired = TEST_SCHEMA.replace(
-            "    age: I32?\n}",
-            "    years: I32? @rename_from(\"age\")\n}",
-        );
+        let desired =
+            TEST_SCHEMA.replace("    age: I32?\n}", "    years: I32? @rename_from(age)\n}");
         db.apply_schema(&desired).await.unwrap();
 
         let reopened = Omnigraph::open(uri).await.unwrap();
@@ -7081,7 +7079,7 @@ edge WorksAt: Person -> Company
         let old = reader.snapshot().await;
         owner.branch_delete("dev").await.unwrap();
         let desired = TEST_SCHEMA
-            .replace("node Person {\n", "node Human @rename_from(\"Person\") {\n")
+            .replace("node Person {\n", "node Human @rename_from(Person) {\n")
             .replace("edge Knows: Person -> Person", "edge Knows: Human -> Human")
             .replace(
                 "edge WorksAt: Person -> Company",
@@ -7182,7 +7180,7 @@ edge WorksAt: Person -> Company
         let before_version = db.snapshot().await.graph_manifest_version();
 
         let desired = TEST_SCHEMA
-            .replace("node Person {\n", "node Human @rename_from(\"Person\") {\n")
+            .replace("node Person {\n", "node Human @rename_from(Person) {\n")
             .replace("edge Knows: Person -> Person", "edge Knows: Human -> Human")
             .replace(
                 "edge WorksAt: Person -> Company",

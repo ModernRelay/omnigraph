@@ -43,17 +43,15 @@ edge Holds: Root -> Item
 
 --- query
 query membership_of_a_node() {
-    match { $r: Root, $i: Item }
-    where $r in $i
+    match { $r: Root, $i: Item, $r in $i }
     return { $r.rid }
 }
 
---- expect error: T7: `$i` is a node, so `$r in $i` is a triple over the edge named `in`
+--- expect error: T7: `in` needs a list on the right, not a node
 
 --- query
 query indexed_identity($ids: [String]) {
-    match { $i: Item }
-    where $i.@id in $ids
+    match { $i: Item, $i.@id in $ids }
     return { $i.slug }
 }
 
@@ -75,8 +73,7 @@ pass predicate_pushdown
 
 --- query
 query indexed_integer() {
-    match { $i: Item }
-    where $i.code in [1, 3, 7, 9]
+    match { $i: Item, $i.code in [1, 3, 7, 9] }
     return { $i.slug }
 }
 
@@ -95,8 +92,7 @@ pass predicate_pushdown
 
 --- query
 query indexed_date($days: [Date]) {
-    match { $i: Item }
-    where $i.day in $days
+    match { $i: Item, $i.day in $days }
     return { $i.slug }
 }
 
@@ -118,8 +114,7 @@ pass predicate_pushdown
 
 --- query
 query string_without_an_index() {
-    match { $i: Item }
-    where $i.word in ["alpha", "gamma", "theta", "omega"]
+    match { $i: Item, $i.word in ["alpha", "gamma", "theta", "omega"] }
     return { $i.slug }
 }
 
@@ -138,8 +133,7 @@ pass predicate_pushdown
 
 --- query
 query indexed_negated() {
-    match { $i: Item }
-    where not ($i.code in [1, 3, 7, 9])
+    match { $i: Item, not ($i.code in [1, 3, 7, 9]) }
     return { $i.slug }
 }
 
@@ -167,8 +161,7 @@ query append_tail() {
 
 --- query
 query tail_identity($ids: [String]) {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.@id in $ids
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.@id in $ids }
     return { $i.slug }
 }
 
@@ -192,8 +185,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query tail_integer() {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.code in [1, 3, 7, 9]
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.code in [1, 3, 7, 9] }
     return { $i.slug }
 }
 
@@ -214,8 +206,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query tail_date($days: [Date]) {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.day in $days
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.day in $days }
     return { $i.slug }
 }
 
@@ -239,8 +230,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query tail_string() {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.word in ["alpha", "gamma", "theta", "omega"]
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.word in ["alpha", "gamma", "theta", "omega"] }
     return { $i.slug }
 }
 
@@ -261,7 +251,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- mutate
 query change_covered_row_a() {
-    match { $x: Item } where $x.slug = "a"
+    match { $x: Item, $x.slug = "a" }
     update $x set { code: 10, day: date("2024-10-10"), word: "outside" }
 }
 
@@ -269,7 +259,7 @@ query change_covered_row_a() {
 
 --- mutate
 query change_covered_row_b() {
-    match { $x: Item } where $x.slug = "b"
+    match { $x: Item, $x.slug = "b" }
     update $x set { code: 7, day: date("2024-07-07"), word: "theta" }
 }
 
@@ -277,8 +267,7 @@ query change_covered_row_b() {
 
 --- query
 query updated_integer() {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.code in [1, 3, 7, 9]
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.code in [1, 3, 7, 9] }
     return { $i.slug }
 }
 
@@ -299,8 +288,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query updated_date($days: [Date]) {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.day in $days
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.day in $days }
     return { $i.slug }
 }
 
@@ -324,8 +312,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query updated_string() {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.word in ["alpha", "gamma", "theta", "omega"]
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.word in ["alpha", "gamma", "theta", "omega"] }
     return { $i.slug }
 }
 
@@ -346,7 +333,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- mutate
 query delete_covered_member() {
-    match { $x: Item } where $x.slug = "c"
+    match { $x: Item, $x.slug = "c" }
     delete $x
 }
 
@@ -354,8 +341,7 @@ query delete_covered_member() {
 
 --- query
 query deleted_identity($ids: [String]) {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.@id in $ids
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.@id in $ids }
     return { $i.slug }
 }
 
@@ -378,8 +364,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query deleted_integer() {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.code in [1, 3, 7, 9]
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.code in [1, 3, 7, 9] }
     return { $i.slug }
 }
 
@@ -399,8 +384,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query deleted_negated() {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and not ($i.code in [1, 3, 7, 9])
+    match { $r: Root, $r holds $i, $r.rid = "root" and not ($i.code in [1, 3, 7, 9]) }
     return { $i.slug }
 }
 
@@ -422,8 +406,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query reopened_identity($ids: [String]) {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.@id in $ids
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.@id in $ids }
     return { $i.slug }
 }
 
@@ -446,8 +429,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query reopened_integer() {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.code in [1, 3, 7, 9]
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.code in [1, 3, 7, 9] }
     return { $i.slug }
 }
 
@@ -467,8 +449,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query reopened_date($days: [Date]) {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.day in $days
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.day in $days }
     return { $i.slug }
 }
 
@@ -491,8 +472,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query reopened_string() {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and $i.word in ["alpha", "gamma", "theta", "omega"]
+    match { $r: Root, $r holds $i, $r.rid = "root" and $i.word in ["alpha", "gamma", "theta", "omega"] }
     return { $i.slug }
 }
 
@@ -512,8 +492,7 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 --- query
 query reopened_negated() {
-    match { $r: Root, $r holds $i }
-    where $r.rid = "root" and not ($i.code in [1, 3, 7, 9])
+    match { $r: Root, $r holds $i, $r.rid = "root" and not ($i.code in [1, 3, 7, 9]) }
     return { $i.slug }
 }
 

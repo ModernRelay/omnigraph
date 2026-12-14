@@ -170,7 +170,7 @@ A mutation assignment may read a Blob from its group's row, in `update`,
 
 ```gq
 query copy_cover($from: String, $to: String) {
-  match { $f: Document, $t: Document } where $f.slug = $from and $t.slug = $to
+  match { $f: Document, $t: Document, $f.slug = $from and $t.slug = $to }
   update $t set { content: $f.content }
 }
 ```

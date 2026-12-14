@@ -69,7 +69,7 @@ edge Cites: Passage -> Passage
 
 --- query
 query two_hops($q: String) {
-    match { let $pop = { match { $p: Passage, $p cites{2,2} $c, $c: Passage } where $c.mat = 3 return { $p, $c } }, from bm25($pop, $p.text, $q) as $score }
+    match { let $pop = { match { $p: Passage, $p cites{2,2} $c, $c: Passage, $c.mat = 3 } return { $p, $c } }, from bm25($pop, $p.text, $q) as $score }
     return { $p.slug, $c.slug }
     order { $score desc }
     limit 10
@@ -84,7 +84,7 @@ c.slug: String
 
 --- query
 query one_or_two_hops($q: String) {
-    match { let $pop = { match { $p: Passage, $p cites{1,2} $c, $c: Passage } where $c.mat = 3 return { $p, $c } }, from bm25($pop, $p.text, $q) as $score }
+    match { let $pop = { match { $p: Passage, $p cites{1,2} $c, $c: Passage, $c.mat = 3 } return { $p, $c } }, from bm25($pop, $p.text, $q) as $score }
     return { $p.slug, $c.slug }
     order { $score desc }
     limit 10
@@ -101,7 +101,7 @@ c.slug: String
 
 --- query
 query one_hop($q: String) {
-    match { let $pop = { match { $p: Passage, $p cites $c, $c: Passage } where $c.mat = 3 return { $p, $c } }, from bm25($pop, $p.text, $q) as $score }
+    match { let $pop = { match { $p: Passage, $p cites $c, $c: Passage, $c.mat = 3 } return { $p, $c } }, from bm25($pop, $p.text, $q) as $score }
     return { $p.slug, $c.slug }
     order { $score desc }
     limit 10

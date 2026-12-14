@@ -19,7 +19,7 @@ node Chunk { slug: String @key n: I64 }
 
 --- concurrent
 w1: query add_first() { replace Chunk { slug: "first", n: 1 } }
-r1: query seed_row() { match { $c: Chunk } where $c.slug = "seed" return { $c.n } }
+r1: query seed_row() { match { $c: Chunk, $c.slug = "seed" } return { $c.n } }
 --- expect
 w1: ok
 r1: ok

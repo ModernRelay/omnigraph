@@ -90,8 +90,8 @@ retire_when = "Graphs a Lance 11 writer stored are no longer read and written wi
 
 [predecessors."gq-2"]
 about = "The merge base of GQ 3 with main (the commit `GQ_2_SOURCE_COMMIT` names), on the same Lance as the current tree: the GQ 2 binary that reads a graph back until a one-way schema construct or full-text rebuild is applied to it"
-commit = "0cc957b64dbf6338f19fdc609e1d925233b5c280"
+commit = "1bf364f7d57d0f2c9c263476904947a144e8151c"
 toolchain = "1.97.1"
 binaries = ["omnigraph"]
-reports = "omnigraph 0.17.2"
+reports = "omnigraph 0.18.0"
 retire_when = "Schema apply and index rebuild no longer name the steps a GQ 2 binary cannot read back"

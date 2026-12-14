@@ -73,8 +73,8 @@ sort no tiebreak
 --- query
 query counted() {
     match { $p: Person }
-    return { $p.name, count($p) as n }
-    order { n desc }
+    return { $p.name, count($p) as $n }
+    order { $n desc }
 }
 --- expect unordered
 {"p.name":"alice","n":2}

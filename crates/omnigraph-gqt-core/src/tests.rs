@@ -185,7 +185,7 @@ async fn generated_params_supply_a_step_and_are_refused_outside_their_contract()
         "--- params generate: v1 seed: 7\nparams:\n  n: {kind: key, prefix: gen-, width: 3}\n";
     let text = format!(
         "{HDR}{SCHEMA}{SEED}{MUTATE}{GENERATED}--- expect affected: nodes=1 edges=0\n\
-         --- query\nquery named() {{\n    match {{ $p: Person }}\n    where $p.name = \"gen-000\"\n    return {{ $p.name }}\n}}\n\
+         --- query\nquery named() {{\n    match {{ $p: Person, $p.name = \"gen-000\" }}\n    return {{ $p.name }}\n}}\n\
          --- expect unordered\n{{\"p.name\": \"gen-000\"}}\n{SHAPE}"
     );
     let case = parse_case("generated_params", &text).unwrap();
@@ -1611,6 +1611,36 @@ fn the_reference_comparison_judges_rows_and_refusals() {
         missing.contains("reference: [") && missing.contains("engine: [{\"p.name\":\"alice\"}]"),
         "{missing}"
     );
+    // Rows compare bit for bit: a float's sign of zero and every digit
+    // count, as a NaN's bits do, and an integer is not a float.
+    for (reference, engine) in [
+        (
+            serde_json::json!({"n": -0.0}),
+            serde_json::json!({"n": 0.0}),
+        ),
+        (
+            serde_json::json!({"n": 0.1}),
+            serde_json::json!({"n": 0.1 + 1e-13}),
+        ),
+        (serde_json::json!({"n": 2}), serde_json::json!({"n": 2.0})),
+        (
+            serde_json::json!({"l": [1.0, -0.0]}),
+            serde_json::json!({"l": [1.0, 0.0]}),
+        ),
+    ] {
+        let differ =
+            judge_reference(&Ok(vec![reference.clone()]), &rows(&[engine], false)).unwrap_err();
+        assert!(differ.contains("compared bit for bit"), "{differ}");
+        judge_reference(
+            &Ok(vec![reference.clone()]),
+            &rows(std::slice::from_ref(&reference), false),
+        )
+        .unwrap();
+    }
+    assert_ne!(
+        exact_row(&serde_json::json!({"n": -0.0})),
+        exact_row(&serde_json::json!({"n": 0.0}))
+    );
     // An `E` refusal needs the same code; an input refusal an input
     // refusal; a resource bound the reference's rows.
     let coded = Err(EngineRefusal::Coded("E2"));
@@ -1825,7 +1855,7 @@ fn refuses_ordered_expect_without_an_order_clause() {
 /// resolves one and stays refused.
 #[test]
 fn accepts_embed_schema() {
-    let schema = "--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n--- schema\nnode Doc {\n    slug: String @key\n    text: String\n    vec: Vector(4) @embed(\"text\")\n}\n";
+    let schema = "--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n--- schema\nnode Doc {\n    slug: String @key\n    text: String\n    vec: Vector(4) @embed(text)\n}\n";
     let seed = "--- seed\n";
     let text = format!("{HDR}{schema}{seed}{QUERY}{EXPECT}")
         .replace("$p: Person", "$p: Doc")
@@ -1858,7 +1888,7 @@ fn accepts_empty_expect_body_as_empty_result_assertion() {
 #[test]
 fn search_construct_sets_the_index_decision() {
     let schema = "--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n--- schema\nnode Doc {\n    slug: String @key\n    text: String @index\n}\n";
-    let query = "--- query\nquery q($q: String) {\n    match { $d: Doc }\n    where match_terms($d.text, terms($q, mode: any))\n    return { $d.slug }\n}\n";
+    let query = "--- query\nquery q($q: String) {\n    match { $d: Doc, match_terms($d.text, terms($q, mode: any)) }\n    return { $d.slug }\n}\n";
     let text = format!(
         "{HDR}{schema}--- seed\n{query}--- params\n{{\"q\": \"needle\"}}\n--- expect unordered\n--- expect shape\nd.slug: String\n"
     );
@@ -2085,7 +2115,7 @@ mod result_contract {
 
     fn decl() -> QueryDecl {
         parse_query(
-            "query q() { match { $p: Person } return { sum($p.age) as total, $p as person } }",
+            "query q() { match { $p: Person } return { sum($p.age) as $total, $p as $person } }",
         )
         .unwrap()
         .single_decl()
@@ -2354,6 +2384,7 @@ mod result_contract {
                     right,
                 },
                 strategy: omnigraph_planner::AntiJoinStrategy::Correlated,
+                fallback: None,
             });
             bound.plan.set_root(id);
             assert_eq!(check_bound_plan_round_trip(&bound), Ok(()));
@@ -3120,12 +3151,13 @@ fn expects_expand_ignores_bound_edges_and_plain_bindings() {
     let unbound = parse_query(TRAVERSAL_QUERY.trim_start_matches("--- query\n")).unwrap();
     assert!(expects_expand(unbound.single_decl()));
     let bound = "query f($n: String) {\n    match {\n        $a: Person,\n        \
-                 $a $k:knows $b,\n    }\n    where $a.name = $n\n    return { $b.name }\n}\n";
+                 $a $k:knows $b,
+                 $a.name = $n,\n    }\n    return { $b.name }\n}\n";
     let bound = parse_query(bound).unwrap();
     assert!(!expects_expand(bound.single_decl()));
     let plain = parse_query(QUERY.trim_start_matches("--- query\n")).unwrap();
     assert!(!expects_expand(plain.single_decl()));
-    let negated = "query f() {\n    match { $a: Person }\n    where not exists { $x: Person, $a knows $x }\n    \
+    let negated = "query f() {\n    match { $a: Person, not exists { $x: Person, $a knows $x } }\n    \
                    return { $a.name }\n}\n";
     let negated = parse_query(negated).unwrap();
     assert!(!expects_expand(negated.single_decl()));
@@ -3137,8 +3169,10 @@ const TRAVERSAL_SCHEMA: &str = "--- runner\ntimeout_ms: 10000\nenvironments:\n  
 const TRAVERSAL_SEED: &str = "--- seed\n{\"type\":\"Person\",\"data\":{\"name\":\"alice\"}}\n\
                               {\"type\":\"Person\",\"data\":{\"name\":\"bob\"}}\n\
                               {\"edge\":\"Knows\",\"id\":\"k-1\",\"from\":\"alice\",\"to\":\"bob\",\"data\":{\"since\":2020}}\n";
-const TRAVERSAL_QUERY: &str = "--- query\nquery friends($n: String) {\n    match {\n        $a: Person,\n        \
-                               $a knows $b,\n    }\n    where $a.name = $n\n    return { $b.name }\n}\n";
+const TRAVERSAL_QUERY: &str =
+    "--- query\nquery friends($n: String) {\n    match {\n        $a: Person,\n        \
+                               $a knows $b,
+                               $a.name = $n,\n    }\n    return { $b.name }\n}\n";
 const TRAVERSAL_PARAMS: &str = "--- params\n{\"n\": \"alice\"}\n";
 const TRAVERSAL_EXPECT: &str =
     "--- expect unordered\n{\"b.name\": \"bob\"}\n--- expect shape\nb.name: String\n";
@@ -3286,19 +3320,19 @@ async fn assert_csr_pin_runs(session: &Session, step: &QueryStep, stage: &str) {
 
 #[test]
 fn refuses_ordered_expect_with_an_aggregate_in_return() {
-    let query = "--- query\nquery q($t: String) {\n    match { let $pop = { match { $p: Person }\n        where match_terms($p.name, terms($t, mode: any)) return { $p } }, from bm25($pop, $p.name, $t) as $score }\n    \
-                 return { count($p) as total }\n}\n";
+    let query = "--- query\nquery q($t: String) {\n    match { let $pop = { match { $p: Person, match_terms($p.name, terms($t, mode: any)) } return { $p } }, from bm25($pop, $p.name, $t) as $score }\n    \
+                 return { count($p) as $total }\n}\n";
     let text = format!("{HDR}{SCHEMA}{SEED}{query}--- expect ordered\n");
     assert!(refusal("x", &text).contains("order` clause"));
     let unranked = "--- query\nquery q() {\n    match { $p: Person }\n    \
-                    return { $p.name, count($p) as total }\n    order { total desc }\n}\n";
+                    return { $p.name, count($p) as $total }\n    order { $total desc }\n}\n";
     let text = format!("{HDR}{SCHEMA}{SEED}{unranked}--- expect ordered\n");
     assert!(refusal("x", &text).contains("aggregate in its `return` list"));
     let text =
         format!("{HDR}{SCHEMA}{SEED}{query}--- expect unordered\n--- expect shape\ntotal: I64?\n");
     parse_case("x", &text).unwrap();
     let query = "--- query\nquery q($t: String) {\n    match { let $pop = { match { $p: Person } return { $p } }, from bm25($pop, $p.name, $t) as $score }\n    \
-                 return { $p.name, count($p) as total }\n    order { total desc }\n    limit 3\n}\n";
+                 return { $p.name, count($p) as $total }\n    order { $total desc }\n    limit 3\n}\n";
     let text = format!(
         "{HDR}{SCHEMA}{SEED}{query}--- expect ordered\n--- expect shape\np.name: String\ntotal: I64?\n"
     );
@@ -3317,7 +3351,7 @@ fn refuses_ordered_expect_with_rank_only_distinct_issue_953() {
             "$score desc",
         ),
         (
-            "let $all = { match { $p: Person } return { $p } }, from rrf(nearest($all, $p.vec, $v, k: 3), bm25($all, $p.name, $t), k: 60) as $score",
+            "let $all = { match { $p: Person } return { $p } }, from rrf(nearest($all, $p.vec, $v, k: 3), bm25($all, $p.name, $t), rank_constant: 60) as $score",
             "$score desc",
         ),
     ] {
@@ -3380,29 +3414,6 @@ fn refuses_a_process_setting_anywhere_in_a_case_body() {
         panic!("`reset all` names no setting, so the scope rule has nothing to refuse: {e}")
     });
     assert_eq!(case.items.len(), 2);
-}
-
-/// A setting read only when the process starts cannot be set by a case body
-/// either: its `set` is refused at parse time with the definition's message,
-/// before the process-scope rule, and `show` of it still parses. A case file
-/// cannot carry the refusal as an expectation, since the runner refuses the
-/// whole case. Issue 1608.
-#[test]
-fn refuses_a_start_only_setting_in_a_case_body_issue_1608() {
-    for name in ["cpu_threads", "compute_inflight_max", "bulk_compute_max"] {
-        let text = format!("{HDR}{SCHEMA}{SEED}--- mutate\nset {name} = 2;\n--- expect ok\n");
-        let reason = refusal("x", &text);
-        assert!(
-            reason.contains(&format!(
-                "setting `{name}` is read once when the process starts"
-            )),
-            "{reason}"
-        );
-        let show = format!(
-            "{HDR}{SCHEMA}{SEED}--- query\nshow {name};\n--- expect unordered\n{{\"name\": \"{name}\", \"value\": \"0\", \"default\": \"0\", \"source\": \"default\", \"scope\": \"process\"}}\n--- expect shape\nname: String\nvalue: String\ndefault: String\nsource: String\nscope: String\n"
-        );
-        parse_case("x", &show).unwrap();
-    }
 }
 
 #[test]
@@ -3524,7 +3535,7 @@ async fn bless_never_rewrites_on_a_kind_mismatch() {
 
 #[tokio::test]
 async fn params_refusal_satisfies_an_error_expect() {
-    let query = "--- query\nquery q($q: String) {\n    match { $p: Person }\n    where $p.name = $q\n    return { $p.name }\n}\n";
+    let query = "--- query\nquery q($q: String) {\n    match { $p: Person, $p.name = $q }\n    return { $p.name }\n}\n";
     let text = format!("{HDR}{SCHEMA}{SEED}{query}--- expect error: q\n");
     let case = parse_case("x", &text).unwrap();
     execute_case(&case, Path::new("unused.gqt"), false)
@@ -4317,7 +4328,7 @@ async fn every_read_step_is_compared_with_the_reference() {
     let skipped = format!("{rows_step}--- reference skipped: the host answers bob\n");
     with_reference(&skipped, bob()).await.unwrap();
 
-    let divide = "--- query\nquery q($d: I64) {\n    match { $p: Person }\n    return { 1 / $d as x }\n}\n--- params\n{\"d\": 0}\n--- expect error: E2\n";
+    let divide = "--- query\nquery q($d: I64) {\n    match { $p: Person }\n    return { 1 / $d as $x }\n}\n--- params\n{\"d\": 0}\n--- expect error: E2\n";
     let error_step = format!("{HDR}{SCHEMA}{SEED}{divide}");
     with_reference(&error_step, e2()).await.unwrap();
     for (reference, needle) in [
@@ -4372,7 +4383,248 @@ fn apply_schema_is_a_step_with_a_schema_body() {
     }
     parse_case(
         "apply_schema",
-        &text.replace("age: I32?", "e: Vector(2) @embed(\"name\")"),
+        &text.replace("age: I32?", "e: Vector(2) @embed(name)"),
     )
     .unwrap();
+}
+
+/// `--- expect requests` bounds the step before it: parsed by ordinal, each
+/// line `<=` or `=` on `total`, a class or a prefix as `broken` reads them,
+/// refused wherever it bounds no single step.
+#[test]
+fn expect_requests_bounds_the_step_before_it() {
+    let bounded = format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- expect requests\n");
+    let text = format!("{bounded}total <= 7\nmanifest_meta.put = 1\ntable_* <= 0\n{QUERY}{EXPECT}");
+    let case = parse_case("requests", &text).unwrap();
+    let expect = case.requests.get(&1).expect("the mutate step is bounded");
+    let line = |pattern, bound, number| RequestLine {
+        pattern,
+        bound,
+        number,
+    };
+    assert_eq!(
+        expect.lines,
+        [
+            line(RequestPattern::Total, RequestBound::AtMost, 7),
+            line(
+                RequestPattern::Class("manifest_meta.put".into()),
+                RequestBound::Exactly,
+                1
+            ),
+            line(
+                RequestPattern::Prefix("table_".into()),
+                RequestBound::AtMost,
+                0
+            )
+        ]
+    );
+    assert!(!case.requests.contains_key(&2));
+    let served = admit_served(&case).unwrap_err();
+    assert!(
+        served.contains("step 1 (expect requests: request ledger)"),
+        "{served}"
+    );
+    let counts = |pairs: &[(&str, u64)]| -> BTreeMap<String, u64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    };
+    assert_eq!(
+        expect.broken(&counts(&[
+            ("total", 8),
+            ("manifest_meta.put", 1),
+            ("table_meta.put", 2),
+            ("table_data.put", 1)
+        ])),
+        ["total: 8 above 7", "table_*: 3 above 0"]
+    );
+    assert!(
+        expect
+            .broken(&counts(&[("total", 5), ("manifest_meta.put", 1)]))
+            .is_empty()
+    );
+    assert_eq!(
+        expect.broken(&counts(&[("total", 5)])),
+        ["manifest_meta.put: 0, not 1"]
+    );
+    assert_eq!(
+        expect.broken(&counts(&[("total", 7), ("manifest_meta.put", 2)])),
+        ["manifest_meta.put: 2, not 1"]
+    );
+    for (name, line) in [
+        ("bare", "total"),
+        ("colon", "total: 7"),
+        ("doubled", "total == 7"),
+        ("at_least", "total >= 7"),
+        ("below", "total < 7"),
+    ] {
+        assert_eq!(
+            refusal_at(name, &format!("{bounded}{line}\n")),
+            format!(
+                "line 22: `--- expect requests` lines are `<class> <= <N>` or `<class> = <N>`, got `{line}`"
+            )
+        );
+    }
+    let in_loop = format!("{HDR}{SCHEMA}{SEED}--- loop $i 0 1\n{QUERY}{EXPECT}");
+    for (name, text, needle) in [
+        (
+            "first",
+            format!("{HDR}{SCHEMA}{SEED}--- expect requests\ntotal <= 1\n"),
+            "bounds the step before it",
+        ),
+        (
+            "twice",
+            format!("{bounded}total <= 1\ntotal = 2\n"),
+            "`total` appears twice",
+        ),
+        ("empty", bounded.clone(), "expects nothing"),
+        (
+            "second",
+            format!("{bounded}total <= 1\n--- expect requests\ntotal <= 2\n"),
+            "one `--- expect requests` per step",
+        ),
+        (
+            "second_malformed",
+            format!("{bounded}total <= 1\n--- expect requests\ntotal\n"),
+            "one `--- expect requests` per step",
+        ),
+        (
+            "in_loop",
+            format!("{in_loop}--- expect requests\ntotal <= 1\n--- endloop\n"),
+            "outside any loop",
+        ),
+        (
+            "after_loop",
+            format!("{in_loop}--- endloop\n--- expect requests\ntotal <= 1\n"),
+            "outside any loop",
+        ),
+        (
+            "block",
+            format!(
+                "{HDR}{DST_RUNNER}{SEED}{BLOCK}{BLOCK_EXPECT}--- expect requests\ntotal <= 1\n"
+            ),
+            "a concurrent block takes no `--- expect requests`",
+        ),
+    ] {
+        let message = refusal(name, &text);
+        assert!(message.contains(needle), "{name}: {message}");
+    }
+}
+
+/// A request ledger of fixed counts, whatever the step did.
+struct FixedLedger(BTreeMap<String, u64>);
+
+impl Observer for FixedLedger {
+    fn step_requests(&self, _ordinal: u64) -> Option<BTreeMap<String, u64>> {
+        Some(self.0.clone())
+    }
+}
+
+/// The executor holds a step to its section: within it the case passes,
+/// outside it the step fails naming each broken line and what it made, and
+/// with no ledger the section is refused.
+#[tokio::test]
+async fn a_step_outside_its_request_expectation_fails() {
+    async fn run(case: &Case, observer: &impl Observer) -> Result<(), String> {
+        let (session, uri, _dir) = open_case_store(case).await?;
+        let path = Path::new("unused.gqt");
+        execute_steps(case, path, false, session, &uri, None, &PlainHost, observer)
+            .await
+            .map(|_| ())
+    }
+    let ledger = |pairs: &[(&str, u64)]| {
+        FixedLedger(pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect())
+    };
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- expect requests\ntotal <= 7\nmanifest_* <= 1\ntable_data.put = 1\n"
+    );
+    let case = parse_case("request_expectation", &text).unwrap();
+    let within = [
+        ("total", 6),
+        ("manifest_meta.put", 1),
+        ("table_data.put", 1),
+    ];
+    run(&case, &ledger(&within)).await.unwrap();
+    let counts = [
+        ("total", 9),
+        ("manifest_meta.put", 2),
+        ("table_data.put", 1),
+    ];
+    let above = run(&case, &ledger(&counts)).await.unwrap_err();
+    assert!(
+        above.contains(
+            "requests outside the expectation: total: 9 above 7, manifest_*: 2 above 1; \
+             the step made manifest_meta.put 2, table_data.put 1, total 9"
+        ),
+        "{above}"
+    );
+    let fewer = run(&case, &ledger(&[("total", 1), ("manifest_meta.put", 1)]))
+        .await
+        .unwrap_err();
+    assert!(
+        fewer.contains("requests outside the expectation: table_data.put: 0, not 1;"),
+        "{fewer}"
+    );
+    let unmeasured = run(&case, &()).await.unwrap_err();
+    assert!(
+        unmeasured.contains("unsupported_environment"),
+        "{unmeasured}"
+    );
+}
+
+/// A case's needs are read from its pins, fixtures, seams and steps, and a
+/// route admits the case exactly when it offers every one of them; the
+/// refusal names each missing need with its step and what the route offers.
+#[test]
+fn a_route_admits_the_needs_it_offers() {
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- expect requests\ntotal <= 7\n--- restart\n{QUERY}{EXPECT}"
+    );
+    let case = parse_case("needs", &text).unwrap();
+    let needs = case.needs();
+    assert_eq!(
+        needs
+            .iter()
+            .map(|need| (need.step, need.capability))
+            .collect::<Vec<_>>(),
+        [
+            (Some(1), Capability::RequestLedger),
+            (Some(2), Capability::Reopen)
+        ]
+    );
+    let dst = runner_config::Environment {
+        execution: Execution::Dst {
+            storage: runner_config::Storage::InMemoryObjectStore,
+            seeds: vec![0],
+        },
+    };
+    dst.admit_needs(&needs).unwrap();
+    let engine = runner_config::Environment {
+        execution: Execution::Engine {
+            storage: runner_config::Storage::LocalFilesystem,
+        },
+    };
+    let refused = engine.admit_needs(&needs).unwrap_err();
+    assert!(
+        refused.contains(
+            "has no door for step 1 (expect requests: request ledger); it offers reopen,"
+        ),
+        "{refused}"
+    );
+    let served = admit_served(&case).unwrap_err();
+    assert!(
+        served.contains(
+            "omnigraph-server has no door for step 1 (expect requests: request ledger), step 2 (restart: reopen); it offers nothing"
+        ),
+        "{served}"
+    );
+    let flags = [Need::flag("--measure", Capability::RequestLedger)];
+    assert!(
+        engine
+            .admit_needs(&flags)
+            .unwrap_err()
+            .contains("--measure (request ledger)")
+    );
+    dst.admit_needs(&flags).unwrap();
+    for capability in Capability::ALL {
+        assert!(!capability.name().is_empty());
+    }
 }

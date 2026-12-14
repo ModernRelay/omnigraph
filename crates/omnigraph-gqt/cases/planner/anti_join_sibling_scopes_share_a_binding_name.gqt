@@ -32,15 +32,12 @@ node B {
 
 --- query
 query independent_negations() {
-    match { $p: P }
-    where not exists {
-        $x: A
-        where $x.foo = $p.foo
+    match { $p: P, not exists {
+        $x: A, $x.foo = $p.foo
     }
       and not exists {
-        $x: B
-        where $x.bar = $p.bar
-    }
+        $x: B, $x.bar = $p.bar
+    } }
     return { $p.name }
 }
 

@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use super::planned_scans::PlannedScans;
+
 use arrow_array::{Array, StringArray};
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::datasource::sink::DataSinkExec;
@@ -31,8 +33,9 @@ use omnigraph_planner::{
     Accumulator, AggregateFields, AntiJoinStrategy, BoundPlan, ColumnRef, ContainsJoinFields,
     CorrelateFields, CsvSourceFields, DeltaSourceFields, ExpandFields, FragmentWriteFields,
     FuseFields, HashJoinFields, HydratedBinding, Lower, NodeId, PhysicalNode, PhysicalPlan,
-    PlanError, Predicate, ROW_ADDRESS_PREFIX, RankedAccess, RuntimeFilterKind, RuntimeFilterSpec,
-    ScanInput, ScanSpec, SideId, SortMergeJoinFields, ValidateFields, ValueTable,
+    PipelineShape, PlanError, Predicate, ROW_ADDRESS_PREFIX, RankedAccess, RuntimeFilterKind,
+    RuntimeFilterSpec, ScanInput, ScanSpec, SideId, SortMergeJoinFields, ValidateFields,
+    ValueTable, outer_scan_of,
 };
 
 use super::adapters::{FloatIdentityKey, GqProjectionExpr, LoweringId, Projected};
@@ -43,7 +46,7 @@ use super::exact_aggregate::{
 use super::operators::{
     AntiJoinMaskExec, CatalogueExec, ContainsJoinExec, CorrelateExec, CorrelateGroup,
     CorrelateOuter, CorrelateRead, CrossJoinExec, CsvSourceExec, ExpandExec, ExpandExecution,
-    ExpandStep, FilterExec, FuseExec, FuseMethod, GraphEnv, HashJoinExec, HydrateExec,
+    ExpandStep, FilterExec, FuseExec, FuseMethod, GraphEnv, HashJoinExec, HydrateExec, KeptByKeys,
     LanceFragmentSink, LetExec, LimitExec, LookupSpec, MetadataCountExec, OptionalJoinExec,
     OuterReferenceExec, OuterSlot, ProjectionExec, RuntimeFilterSlot, ScanExec, ScanSource,
     ScoreExec, SortExec, SortKey, TargetCutExec, TypeOrder, UnionExec, ValidateExec,
@@ -72,6 +75,8 @@ pub(super) struct Lowering<'a> {
     pub(super) graph_index: &'a Arc<GraphIndexHandle>,
     pub(super) catalog: &'a Arc<Catalog>,
     pub(super) load: Option<&'a LoadFacts>,
+    /// The Lance plans planning built, for the lowered scans to take.
+    pub(super) planned: &'a PlannedScans,
 }
 
 pub(super) struct Lowered {
@@ -121,6 +126,7 @@ impl<'a> Lowering<'a> {
             graph_index: &context.graph_index,
             catalog: context.catalog,
             load: context.load,
+            planned: &context.planned,
         }
     }
 
@@ -332,6 +338,7 @@ impl<'a> Lowering<'a> {
             lookup.snapshot,
             lookup.catalog,
         )
+        .map(|scan| scan.with_planned_scans(self.planned.clone()))
     }
 
     /// The edge the bulk CSR degree answers for a row-count block: one
@@ -463,6 +470,36 @@ impl From<PlanError> for LowerError {
 
 type Lowers<T> = std::result::Result<T, LowerError>;
 
+/// The cut the plan declares over `node`'s input; none for a source, which
+/// has no input to hold, or a `FragmentWrite`, whose `DataSinkExec` inherits
+/// its input's emission.
+fn declared_shape(node: &PhysicalNode) -> Option<PipelineShape> {
+    let sink = matches!(node, PhysicalNode::FragmentWrite { .. });
+    (!sink && !node.inputs().is_empty()).then(|| node.shape())
+}
+
+/// `Breaker` is `EmissionType::Final` and `Streaming` is `Incremental`; any
+/// other pairing is refused, naming the node, the operator and both words.
+fn shape_agrees(
+    id: NodeId,
+    node: &str,
+    declared: PipelineShape,
+    operator: &str,
+    emission: EmissionType,
+) -> Lowers<()> {
+    let (agrees, claim) = match declared {
+        PipelineShape::Breaker => (emission == EmissionType::Final, "is a pipeline breaker"),
+        PipelineShape::Streaming => (emission == EmissionType::Incremental, "streams"),
+    };
+    if agrees {
+        return Ok(());
+    }
+    Err(OmniError::manifest_internal(format!(
+        "node {id} `{node}` {claim} in the plan's cut but `{operator}` emits {emission:?}"
+    ))
+    .into())
+}
+
 /// What an `AntiJoin` inner tree reads while the walk is inside it.
 struct OuterScope {
     slot: Arc<OuterSlot>,
@@ -539,14 +576,22 @@ impl<'l, 'a> Walk<'l, 'a> {
 
     /// One declared aggregate over `input_schema` as `AggregateExec` runs
     /// it, under `name`: the stored implementation the planner selected,
-    /// its argument and result checked against the signature.
+    /// its argument and result checked against the signature. A `min` or
+    /// `max` whose argument holds a float runs over the argument's
+    /// [`FloatIdentityKey`], so it takes the least or greatest value in the
+    /// fixed value order (`-0.0` before `0.0`) as grouping and `Order` do;
+    /// the second value is then the type its column maps back to above the
+    /// aggregate (`restore_identity_groups`).
     fn aggregate_expr(
         &self,
         expr: &IRExpr,
         spec: omnigraph_planner::AggregateSpec,
         input_schema: &SchemaRef,
         name: String,
-    ) -> Lowers<Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>> {
+    ) -> Lowers<(
+        Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
+        Option<DataType>,
+    )> {
         let IRExpr::Aggregate {
             func,
             distinct,
@@ -573,10 +618,18 @@ impl<'l, 'a> Walk<'l, 'a> {
                 .into());
             }
         }
-        let result = signature
+        let mut result = signature
             .result
             .to_arrow()
             .ok_or_else(|| OmniError::manifest_internal("aggregate result must be scalar"))?;
+        let mut restored = None;
+        if matches!(func, AggFunc::Min | AggFunc::Max)
+            && FloatIdentityKey::key_type(&data_type) != data_type
+        {
+            argument = Arc::new(FloatIdentityKey::new(argument, data_type.clone()));
+            let key = FloatIdentityKey::key_type(&result);
+            restored = Some(std::mem::replace(&mut result, key));
+        }
         let udaf = match (func, spec.accumulator) {
             (AggFunc::Count, Accumulator::Count) => count_udaf(),
             (AggFunc::Sum, Accumulator::ExactInteger) => {
@@ -656,7 +709,7 @@ impl<'l, 'a> Walk<'l, 'a> {
             ))
             .into());
         }
-        Ok(aggregate)
+        Ok((aggregate, restored))
     }
 
     /// `percentile`'s fraction `p`, a literal or a bound parameter, read
@@ -704,9 +757,9 @@ impl<'l, 'a> Walk<'l, 'a> {
             .into()
     }
 
-    /// The one operator of node `id`; `AggregateExec` (not built through a
-    /// shape; `Final` while its input order mode is linear) and `ValidateExec`
-    /// (its shape chosen by the plan's checks) have their emission checked.
+    /// The one operator of node `id`, its emission checked against the cut
+    /// the plan declares over its streamed input: one fact, refused here when
+    /// the two disagree (`declared_shape`, `shape_agrees`).
     fn built(&mut self, id: NodeId, operator: impl ExecutionPlan) -> Lowers<Plan> {
         self.built_plan(id, Arc::new(operator))
     }
@@ -714,30 +767,14 @@ impl<'l, 'a> Walk<'l, 'a> {
     /// `built` for an operator already behind its `Arc`.
     fn built_plan(&mut self, id: NodeId, plan: Plan) -> Lowers<Plan> {
         let node = self.lowering.node(id)?;
-        if matches!(node, PhysicalNode::Aggregate { .. })
-            && plan.properties().emission_type != EmissionType::Final
-        {
-            return Err(OmniError::manifest_internal(format!(
-                "node {id} `Aggregate` is a pipeline breaker in the plan but `{}` emits {:?}",
+        if let Some(declared) = declared_shape(node) {
+            shape_agrees(
+                id,
+                node.name(),
+                declared,
                 plan.name(),
                 plan.properties().emission_type,
-            ))
-            .into());
-        }
-        if matches!(node, PhysicalNode::Validate { .. }) {
-            let declared = match node.shape() {
-                omnigraph_planner::PipelineShape::Breaker => EmissionType::Final,
-                omnigraph_planner::PipelineShape::Streaming => EmissionType::Incremental,
-            };
-            if plan.properties().emission_type != declared {
-                return Err(OmniError::manifest_internal(format!(
-                    "node {id} `Validate` is {:?} in the plan's cut but `{}` emits {:?}",
-                    node.shape(),
-                    plan.name(),
-                    plan.properties().emission_type,
-                ))
-                .into());
-            }
+            )?;
         }
         if matches!(
             node,
@@ -1173,10 +1210,12 @@ impl Lower for Walk<'_, '_> {
             OmniError::manifest_internal("AntiJoin closed with no outer scope open".to_string())
         })?;
         let PhysicalNode::AntiJoin {
+            input: outer_id,
             inner: inner_id,
             predicate,
             aggregate,
             strategy,
+            fallback,
             ..
         } = self.lowering.node(id)?
         else {
@@ -1197,6 +1236,24 @@ impl Lower for Walk<'_, '_> {
                 .bulk_row_count(*inner_id, outer_var, predicate)?,
             AntiJoinStrategy::KeySet => None,
         };
+        let kept_by_keys = match fallback {
+            None => None,
+            Some(_) => {
+                let outer_scan = outer_scan_of(self.lowering.plan, *outer_id, outer_var);
+                let spec = outer_scan
+                    .map(|spec| self.lowering.lookup(spec))
+                    .transpose()?;
+                let table_rows = outer_scan.and_then(|spec| {
+                    self.lowering
+                        .snapshot
+                        .and_then(|snapshot| snapshot.dataset(&spec.table.type_key))
+                        .map(|dataset| dataset.entity_count)
+                });
+                KeptByKeys::declared(
+                    *fallback, *strategy, predicate, &outer, outer_var, spec, table_rows,
+                )?
+            }
+        };
         let mask = AntiJoinMaskExec::new(
             outer,
             inner,
@@ -1208,6 +1265,7 @@ impl Lower for Walk<'_, '_> {
             scope.slot,
             *strategy,
             bulk,
+            kept_by_keys,
             Arc::clone(self.lowering.catalog),
             Arc::clone(self.lowering.graph_index),
         );
@@ -1310,6 +1368,7 @@ impl Lower for Walk<'_, '_> {
                 .map(Arc::new)
                 .map_err(OmniError::datafusion)?;
                 let mut aggregates = vec![first];
+                let mut restored_aggregates: Vec<Option<DataType>> = vec![None];
                 let mut carried = Vec::new();
                 let mut outputs = Vec::new();
                 let mut counts = Vec::new();
@@ -1323,12 +1382,10 @@ impl Lower for Walk<'_, '_> {
                             let spec = omnigraph_planner::plan_aggregate(*func, signature)
                                 .map_err(|e| OmniError::manifest_internal(e.to_string()))?;
                             let name = format!("~correlate_{}", item.column);
-                            aggregates.push(self.aggregate_expr(
-                                &item.expr,
-                                spec,
-                                &rows_schema,
-                                name.clone(),
-                            )?);
+                            let (aggregate, restored) =
+                                self.aggregate_expr(&item.expr, spec, &rows_schema, name.clone())?;
+                            aggregates.push(aggregate);
+                            restored_aggregates.push(restored);
                             if func.defined_on_empty() {
                                 counts.push(column.clone());
                             }
@@ -1361,7 +1418,8 @@ impl Lower for Walk<'_, '_> {
                     }
                 }
                 let filters = vec![None; aggregates.len()];
-                let (groups, restored) = identity_groups(groups, &rows_schema)?;
+                let (groups, mut restored) = identity_groups(groups, &rows_schema)?;
+                restored.extend(restored_aggregates);
                 let plan = AggregateExec::try_new(
                     AggregateMode::Single,
                     PhysicalGroupBy::new_single(groups),
@@ -1620,6 +1678,7 @@ impl Lower for Walk<'_, '_> {
         let input_schema = input.schema();
         let mut groups: NamedExprs = Vec::new();
         let mut aggregates = Vec::new();
+        let mut restored_aggregates: Vec<Option<DataType>> = Vec::new();
         if fields.return_exprs.len() != fields.aggregates.len() {
             return Err(OmniError::manifest_internal(
                 "aggregate specification count differs from return expressions",
@@ -1630,8 +1689,10 @@ impl Lower for Walk<'_, '_> {
             let name = return_name(proj);
             match (&proj.expr, spec) {
                 (IRExpr::Aggregate { .. }, Some(spec)) => {
-                    let aggregate = self.aggregate_expr(&proj.expr, *spec, &input_schema, name)?;
+                    let (aggregate, restored) =
+                        self.aggregate_expr(&proj.expr, *spec, &input_schema, name)?;
                     aggregates.push(aggregate);
+                    restored_aggregates.push(restored);
                 }
                 (IRExpr::Aggregate { .. }, None) => {
                     return Err(
@@ -1679,7 +1740,8 @@ impl Lower for Walk<'_, '_> {
             }
         }
         let filters = vec![None; aggregates.len()];
-        let (groups, restored) = identity_groups(groups, &input_schema)?;
+        let (groups, mut restored) = identity_groups(groups, &input_schema)?;
+        restored.extend(restored_aggregates);
         let aggregate = AggregateExec::try_new(
             AggregateMode::Single,
             PhysicalGroupBy::new_single(groups),
@@ -2160,8 +2222,10 @@ fn identity_groups(
     Ok((keyed, restored))
 }
 
-/// The aggregate `plan`, or with any identity key `identity_groups` made,
-/// the operator that maps those keys back to their values.
+/// The aggregate `plan`, or with any key `identity_groups` or a float
+/// extremum (`aggregate_expr`) made, the operator that maps those columns
+/// back to their values; `restored` holds one entry per output column, the
+/// group keys first and then the aggregates.
 fn restore_identity_groups(
     plan: Arc<dyn ExecutionPlan>,
     restored: &[Option<arrow_schema::DataType>],
@@ -2173,4 +2237,78 @@ fn restore_identity_groups(
         plan,
         restored.to_vec(),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pairings `built` admits and refuses. No `.gqt` case reaches a
+    /// refusal, since every planned node agrees with its operator.
+    #[test]
+    fn a_declared_cut_must_match_the_operator_emission() {
+        let refusal = |declared, emission| {
+            shape_agrees(7, "Sort", declared, "SortExec", emission)
+                .err()
+                .map(|LowerError(error)| error.to_string())
+        };
+        assert_eq!(refusal(PipelineShape::Breaker, EmissionType::Final), None);
+        assert_eq!(
+            refusal(PipelineShape::Streaming, EmissionType::Incremental),
+            None
+        );
+        let held = refusal(PipelineShape::Streaming, EmissionType::Final).unwrap();
+        assert!(
+            held.contains("node 7 `Sort` streams in the plan's cut but `SortExec` emits Final"),
+            "{held}"
+        );
+        let leaked = refusal(PipelineShape::Breaker, EmissionType::Incremental).unwrap();
+        assert!(
+            leaked.contains(
+                "`Sort` is a pipeline breaker in the plan's cut but `SortExec` emits Incremental"
+            ),
+            "{leaked}"
+        );
+        assert!(refusal(PipelineShape::Streaming, EmissionType::Both).is_some());
+    }
+
+    /// Which nodes carry a cut: every node with an input but the sink. A
+    /// `declared_shape` that answered `None` would switch the check off.
+    #[test]
+    fn every_node_with_an_input_but_the_sink_declares_its_cut() {
+        let source = PhysicalNode::OuterReference {
+            outer_var: String::new(),
+        };
+        assert_eq!(declared_shape(&source), None);
+        let filter = PhysicalNode::Filter {
+            input: 0,
+            filters: Vec::new(),
+        };
+        assert_eq!(declared_shape(&filter), Some(PipelineShape::Streaming));
+        let sort = PhysicalNode::Sort {
+            input: 0,
+            order_by: Vec::new(),
+            fetch: None,
+            tiebreak: Vec::new(),
+        };
+        assert_eq!(declared_shape(&sort), Some(PipelineShape::Breaker));
+        let join = PhysicalNode::HashJoin {
+            probe: 0,
+            build: 1,
+            binding: String::new(),
+            fallback: None,
+        };
+        assert_eq!(declared_shape(&join), Some(PipelineShape::Streaming));
+        let sink = PhysicalNode::FragmentWrite {
+            input: 0,
+            spec: Box::new(omnigraph_planner::logical::FragmentWriteSpec {
+                table: String::new(),
+                version: None,
+                mode: LoadStmtMode::Insert,
+            }),
+            max_input_bytes: 0,
+            max_workers: 1,
+        };
+        assert_eq!(declared_shape(&sink), None);
+    }
 }

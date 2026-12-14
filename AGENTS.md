@@ -73,7 +73,8 @@ Workspace members live under `crates/`, plus `skills/` and
 - **Policy and serving:** `omnigraph-policy`, `omnigraph-api-types`,
   `omnigraph-cluster`, `omnigraph-server`, `omnigraph-mcp` (MCP protocol and
   catalog), `omnigraph-azure-admission` (Azure admission wrapper).
-- **Clients:** `omnigraph-cli` and `omnigraph-skill` (rooted at `skills/`;
+- **Clients:** `omnigraph-cli`, `omnigraph-config` (the operator file's one
+  reader, shared with Studio) and `omnigraph-skill` (rooted at `skills/`;
   embeds the `skills/omnigraph` agent skill in the CLI and MCP).
 - **GQT:** `omnigraph-gqt` (the `.gqt` logic-test corpus and its runner; one
   libtest test per case), `omnigraph-gqt-core` (the GQT format and its

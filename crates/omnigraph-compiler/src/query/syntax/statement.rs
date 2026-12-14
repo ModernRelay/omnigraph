@@ -123,8 +123,6 @@ fn parse_setting_form(
                 .next()
                 .expect("grammar: set_stmt holds a setting_value");
             let value = parse_setting_value(id, &value_pair)?;
-            id.refuse_per_command()
-                .map_err(|error| setting_diagnostic(error, &value_pair))?;
             SessionSettings::default()
                 .set(id, &value)
                 .map_err(|error| setting_diagnostic(error, &value_pair))?;

@@ -2,7 +2,8 @@
 //!
 //! [`graph_id_violation`] is the server's rule, the one predicate the server's
 //! `GraphId` applies: 1–64 ASCII letters, digits or hyphens
-//! (`^[a-zA-Z0-9-]{1,64}$`), and not a reserved name.
+//! (`^[a-zA-Z0-9-]{1,64}$`), and not a reserved name. `omnigraph-config` owns
+//! it, so the operator file and Studio admit the graph ids the server does.
 //!
 //! [`declared_graph_id_violation`] is the rule for a graph `cluster.yaml`
 //! declares: the server's rule and a letter first, so an id that validates is
@@ -15,39 +16,7 @@
 //! (`openapi.json`) are unrepresentable. The reserved names are the route
 //! prefixes and top-level endpoint names the character rule alone would admit.
 
-/// Maximum length of a graph id.
-pub const GRAPH_ID_MAX_LEN: usize = 64;
-
-const RESERVED_GRAPH_IDS: [&str; 4] = ["policies", "healthz", "openapi", "graphs"];
-
-/// Why `value` is not a graph id the server serves, or `None` when it is one.
-pub fn graph_id_violation(value: &str) -> Option<String> {
-    if value.is_empty() {
-        return Some("graph_id must not be empty".to_string());
-    }
-    if value.len() > GRAPH_ID_MAX_LEN {
-        return Some(format!(
-            "graph_id '{value}' is {} chars; max {GRAPH_ID_MAX_LEN}",
-            value.len()
-        ));
-    }
-    if !value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    {
-        return Some(format!(
-            "graph_id '{value}' must match ^[a-zA-Z0-9-]{{1,64}}$ — \
-             no underscores (engine reserves them), no path separators, no unicode"
-        ));
-    }
-    if RESERVED_GRAPH_IDS.contains(&value) {
-        return Some(format!(
-            "graph_id '{value}' is reserved (would collide with engine-managed names or \
-             future cluster routes)"
-        ));
-    }
-    None
-}
+pub use omnigraph_config::{GRAPH_ID_MAX_LEN, graph_id_violation};
 
 /// Why `value` cannot be declared as a graph in `cluster.yaml`, or `None` when
 /// it can: the server's rule ([`graph_id_violation`]) and a letter first.

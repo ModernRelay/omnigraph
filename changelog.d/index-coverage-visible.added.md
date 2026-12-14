@@ -1,1 +1,1 @@
-- `omnigraph index status`, `GET /graphs/{id}/index-status`, load receipts and `/readyz` report each declared index as current, missing, lagging, unbuildable or unsupported.
+- Use `omnigraph index status` or `GET /graphs/{id}/index-status` to see each declared index’s coverage and the action to take when it needs work.

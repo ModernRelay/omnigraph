@@ -29,7 +29,7 @@ branch list
 name: String
 
 --- query branch: main
-query chunk_rows() { match { $c: Chunk } return { $c.slug as slug, $c.embedding as embedding } }
+query chunk_rows() { match { $c: Chunk } return { $c.slug as $slug, $c.embedding as $embedding } }
 
 --- expect unordered
 {"slug":"base000","embedding":[0.0,1.0,0.0,0.0]}
@@ -127,7 +127,7 @@ branch list
 name: String
 
 --- query branch: main
-query chunk_rows() { match { $c: Chunk } return { $c.slug as slug, $c.embedding as embedding } }
+query chunk_rows() { match { $c: Chunk } return { $c.slug as $slug, $c.embedding as $embedding } }
 
 --- expect unordered
 {"slug":"base000","embedding":[0.0,1.0,0.0,0.0]}

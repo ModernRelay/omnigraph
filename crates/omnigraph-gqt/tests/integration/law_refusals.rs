@@ -15,7 +15,8 @@
 //!   one compile pass at once reparses, strictly shrinks the refusals, never
 //!   undoes an earlier pass's edit and reaches a fixed point within three
 //!   passes, over every row and every corpus step that expects a compile
-//!   refusal;
+//!   refusal; where those passes reach a compiling text, the fix driver
+//!   (`lint --fix`) reports the source fixed;
 //! - a refusal raised while the query runs (an `E` code) or by the planner
 //!   (a `P` code) is raised by the engine, and the reference interpreter
 //!   refuses a read where the engine does, with the same code
@@ -154,7 +155,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "T89",
         shape: "a declared plan budget above the session's ceiling",
-        source: "query q() @budget(plan = 5000) { match { $p: Person } return { $p.name } }",
+        source: "query q() @budget(plan: 5000) { match { $p: Person } return { $p.name } }",
         settings: &[("plan_budget_limit", "1000")],
         csr: false,
         kind: RunKind::Plan,
@@ -162,7 +163,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "E1",
         shape: "an integer sum past its type",
-        source: "query q() { match { $p: Person } return { $p.age + $p.age as x } }",
+        source: "query q() { match { $p: Person } return { $p.age + $p.age as $x } }",
         settings: &[],
         csr: false,
         kind: RunKind::Read,
@@ -170,7 +171,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "E2",
         shape: "a stored value divided by zero",
-        source: "query q() { match { $p: Person } return { $p.age / ($p.age - $p.age) as x } }",
+        source: "query q() { match { $p: Person } return { $p.age / ($p.age - $p.age) as $x } }",
         settings: &[],
         csr: false,
         kind: RunKind::Read,
@@ -178,7 +179,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "E3",
         shape: "a float product past the finite range",
-        source: "query q() { match { $p: Person } return { cast($p.age, F64) * 1.0e308 as x } }",
+        source: "query q() { match { $p: Person } return { cast($p.age, F64) * 1.0e308 as $x } }",
         settings: &[],
         csr: false,
         kind: RunKind::Read,
@@ -194,7 +195,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "E5",
         shape: "a square root of a negative value",
-        source: "query q() { match { $p: Person } return { sqrt(0.0 - cast($p.age, F64)) as x } }",
+        source: "query q() { match { $p: Person } return { sqrt(0.0 - cast($p.age, F64)) as $x } }",
         settings: &[],
         csr: false,
         kind: RunKind::Read,
@@ -202,7 +203,7 @@ const RUN_ROWS: &[RunRow] = &[
     RunRow {
         code: "E6",
         shape: "a cast of a name to an integer",
-        source: "query q() { match { $p: Person } return { cast($p.name, I64) as x } }",
+        source: "query q() { match { $p: Person } return { cast($p.name, I64) as $x } }",
         settings: &[],
         csr: false,
         kind: RunKind::Read,
@@ -539,24 +540,121 @@ fn error_steps() -> Vec<ErrorStep> {
 /// fails the test. The table's rows state their own.
 const INTENDED: &[(&str, &str)] = &[
     (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 53",
+        r#"query rename() {
+    match { $p: P, $p.slug = "zed" and $p.age != 99 }
+    update $p set { name: concat(upper($p.name), "!"), age: case when $p.age > 20 then $p.age + 1 else 0 end }
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 21",
+        r#"query bars_run() {
+    match { $p: P }
+    return { $p.slug, concat($p.slug, ":", $p.name, "!") as $label }
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 26",
+        r#"query angle_not_equal() {
+    match { $p: P, $p.age != 30 }
+    return { $p.slug }
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 31",
+        r#"query single_quotes() {
+    match { $p: P, $p.name = "it's \"Eve\"" or $p.name = "Ada" }
+    return { $p.slug, "say \"hi\"" as $said }
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 36",
+        r#"query shouted_keywords() {
+    match { $p: P, $p.age is not null and not $p.age < 18 or $p.name = "Cy" }
+    return distinct { lower($p.slug) as $s, coalesce($p.name, "none") as $n, upper($p.case) as $c }
+    order { $s desc }
+    limit 3
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 41",
+        r#"query shouted_count() {
+    match { $p: P, $p.name is null or $p.age = 70 or true = false }
+    return { count($p) as $n, max(if($p.age > 60, null, $p.age)) as $m }
+}"#,
+    ),
+    (
+        "admitted_spellings_return_their_canonical_forms_rows.gqt step 49",
+        r#"query add() {
+    insert P { slug: "zed", name: "Zed", age: 21, case: "new" }
+}"#,
+    ),
+    (
+        "aliases_are_written_as_the_names_they_bind.gqt step 12",
+        r#"query a_bare_alias() {
+    match { $p: Person }
+    return { $p.name as $n }
+}"#,
+    ),
+    (
+        "aliases_are_written_as_the_names_they_bind.gqt step 14",
+        r#"query a_bare_order_key() {
+    match { $p: Person }
+    return { $p.name as $n }
+    order { $n }
+}"#,
+    ),
+    (
+        "names_and_options_have_one_spelling.gqt step 3",
+        r#"query a_quoted_edge_name() {
+    match { $p: Person, $p knows $f }
+    return { $f.handle }
+}"#,
+    ),
+    (
+        "names_and_options_have_one_spelling.gqt step 5",
+        r#"query an_edge_in_another_letter_case() {
+    match { $p: Person, $p knows $f }
+    return { $f.handle }
+}"#,
+    ),
+    (
+        "names_and_options_have_one_spelling.gqt step 7",
+        r#"query a_named_argument_with_equals() @budget(plan: 100) {
+    match { $p: Person }
+    return { $p.handle }
+}"#,
+    ),
+    (
+        "rrf_refuses_arms_and_options_outside_its_contract.gqt step 7",
+        r#"query constant_named_k() {
+    match {
+      let $all = { match { $d: Doc } return { $d } },
+      from rrf(nearest($all, $d.embedding, [0.0, 0.0], k: 2), nearest($all, $d.embedding, [1.0, 0.0], k: 2), rank_constant: 30) as $s,
+    }
+    return { $d.slug }
+    order { $s desc, $d.slug }
+}"#,
+    ),
+    (
         "boolean_literal_refused_where_a_property_is_named_false.gqt step 3",
         r#"query shadowed_property() {
-    match { $x: Flag } where false = false  delete $x
+    match { $x: Flag, false = false }  delete $x
 }"#,
     ),
     (
         "null_literal_takes_its_contexts_type.gqt step 18",
-        r#"query equals_null() { match { $p: Person } where $p.city is null return { $p.handle } }"#,
+        r#"query equals_null() { match { $p: Person, $p.city is null } return { $p.handle } }"#,
     ),
     (
         "null_literal_takes_its_contexts_type.gqt step 20",
-        r#"query differs_from_null() { match { $p: Person } where $p.city is not null return { $p.handle } }"#,
+        r#"query differs_from_null() { match { $p: Person, $p.city is not null } return { $p.handle } }"#,
     ),
     (
         "issue_640_search_score_projection.gqt step 23",
         r#"query nearest_projected_without_retrieval($v: Vector(2)) {
     match { let $pop = { match { $p: Person } return { $p } }, from nearest($pop, $p.embedding, $v, k: 2) as $distance }
-    return { $p.name, $distance as score }
+    return { $p.name, $distance as $score }
     order { $p.name }
     limit 2
 }"#,
@@ -584,7 +682,7 @@ const INTENDED: &[(&str, &str)] = &[
     (
         "rank_key_asc_direction_refused.gqt step 8",
         r#"query rrf_asc($v: Vector(2), $w: Vector(2)) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 2), nearest($all, $d.embedding, $w, k: 2), k: 60) as $score,  $d: Doc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 2), nearest($all, $d.embedding, $w, k: 2)) as $score,  $d: Doc }
     return { $d.slug }
     order { $score desc }
     limit 2
@@ -593,22 +691,22 @@ const INTENDED: &[(&str, &str)] = &[
     (
         "traversal_from_an_optional_node.gqt step 3",
         r#"query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n5: A, $n2 $k4:rel0 $n5 where $n2.p0 is null } }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null, $n5: A, $n2 $k4:rel0 $n5 } }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }"#,
     ),
     (
         "traversal_from_an_optional_node.gqt step 5",
         r#"query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n5: A, $n2 rel0{1,2} $n5 where $n2.p0 is null } }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null, $n5: A, $n2 rel0{1,2} $n5 } }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }"#,
     ),
     (
         "traversal_from_an_optional_node.gqt step 7",
         r#"query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n5: A, $n5 rel0 $n2 where $n2.p0 is null } }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null, $n5: A, $n5 rel0 $n2 } }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }"#,
     ),
     (
@@ -620,11 +718,32 @@ const INTENDED: &[(&str, &str)] = &[
     ),
 ];
 
+/// Where the passes of [`converge`] repair `source` to a compiling text,
+/// the fix driver, which applies the same printed edits, fixes it too. The
+/// driver stops at a refusal that prints no edit, so every refusal prints
+/// its edit in the pass that finds it, never only once a fix beside it lands
+/// (an `order` key naming an alias whose spelling the same pass fixes).
+fn driver_fixes(cat: &Catalog, source: &str, repaired: &str) -> Result<(), String> {
+    use omnigraph_compiler::{FixOptions, FixStatus, fix_source};
+    if !check_source_all(cat, repaired).is_empty() {
+        return Ok(());
+    }
+    let out = fix_source(cat, source, FixOptions::default());
+    if out.report.status == FixStatus::Fixed {
+        return Ok(());
+    }
+    Err(format!(
+        "the printed fixes repair it to\n{repaired}\nbut `lint --fix` stops: {:?}",
+        out.report
+    ))
+}
+
 /// Every row and every corpus step the compiler refuses reaches a fixed
 /// point within three passes; a corpus step whose fixes move it is listed in
 /// [`INTENDED`] with the text they write, and the codes whose fixes are part
 /// of the break's contract (the GQ 3 RFC, section 6, "Stored sources at
-/// upgrade") each converge somewhere.
+/// upgrade") each converge somewhere. The fix driver fixes every source the
+/// passes repair to a compiling text ([`driver_fixes`]).
 #[test]
 fn every_refusal_reaches_a_fixed_point_within_three_passes() {
     let catalogs = catalogs();
@@ -648,7 +767,12 @@ fn every_refusal_reaches_a_fixed_point_within_three_passes() {
         let cat = &catalogs[&row.schema.as_ptr()];
         let source = row.text();
         match converge(cat, &source) {
-            Ok((passes, _)) if passes > 0 => mark(&check_source_all(cat, &source)),
+            Ok((passes, repaired)) if passes > 0 => {
+                mark(&check_source_all(cat, &source));
+                if let Err(violation) = driver_fixes(cat, &source, &repaired) {
+                    violations.push(format!("{} {}: {violation}", row.code, row.shape));
+                }
+            }
             Ok(_) => {}
             Err(violation) => violations.push(format!("{} {}: {violation}", row.code, row.shape)),
         }
@@ -675,6 +799,9 @@ fn every_refusal_reaches_a_fixed_point_within_three_passes() {
             (Ok((passes, repaired)), Some(intended)) if passes > 0 => {
                 fixed.push(step.origin.clone());
                 mark(&first);
+                if let Err(violation) = driver_fixes(&cat, &step.source, &repaired) {
+                    violations.push(format!("{}: {violation}", step.origin));
+                }
                 if repaired.trim_end() != intended {
                     violations.push(format!(
                         "{}: the fixes repair the source to\n{repaired}\nnot the intended\n{intended}",
@@ -729,16 +856,16 @@ fn every_refusal_reaches_a_fixed_point_within_three_passes() {
 /// written the way GQ 2 wrote one (a block compared among the elements,
 /// `not { }`, `optional { }`).
 const BLOCK_CONTEXTS: &[&str] = &[
-    "match { $p: Person } where exists { ⟨⟩ }",
-    "match { $p: Person } where not exists { ⟨⟩ }",
-    "match { $p: Person } where count { ⟨⟩ } != 0",
-    "match { $p: Person } where count { ⟨⟩ } > 0",
-    "match { $p: Person } where count($p.age) { ⟨⟩ } > 0",
-    "match { $p: Person } where sum($p.age) { ⟨⟩ } > 1",
-    "match { $p: Person } where avg($p.age) { ⟨⟩ } > 1",
-    "match { $p: Person } where min($p.age) { ⟨⟩ } > 1",
-    "match { $p: Person } where max($p.age) { ⟨⟩ } > 1",
-    "match { $p: Person } where collect($p.age) { ⟨⟩ } = [1]",
+    "match { $p: Person, exists { ⟨⟩ } }",
+    "match { $p: Person, not exists { ⟨⟩ } }",
+    "match { $p: Person, count { ⟨⟩ } != 0 }",
+    "match { $p: Person, count { ⟨⟩ } > 0 }",
+    "match { $p: Person, count($p.age) { ⟨⟩ } > 0 }",
+    "match { $p: Person, sum($p.age) { ⟨⟩ } > 1 }",
+    "match { $p: Person, avg($p.age) { ⟨⟩ } > 1 }",
+    "match { $p: Person, min($p.age) { ⟨⟩ } > 1 }",
+    "match { $p: Person, max($p.age) { ⟨⟩ } > 1 }",
+    "match { $p: Person, collect($p.age) { ⟨⟩ } = [1] }",
     "match { $p: Person, exists { ⟨⟩ } }",
     "match { $p: Person  count { ⟨⟩ } != 0 }",
     "match { $p: Person, not { ⟨⟩ } }",
@@ -774,14 +901,14 @@ const STATEMENT_BODIES: &[&str] = &[
     "update Person set { age: 1 } where age > 3  update Company set { name: \"m\" } where slug = \"s\"",
     "delete Person where age > 3",
     "insert Company { slug: \"s\", name: \"n\" }  update Person set { age: 1 } where age > 3  insert Company { slug: \"t\", name: \"n\" }",
-    "match { $p: Person } where $p.age > 3  update $p set { age: 1 }  update Company set { name: \"m\" } where slug = \"s\"",
+    "match { $p: Person, $p.age > 3 }  update $p set { age: 1 }  update Company set { name: \"m\" } where slug = \"s\"",
     "match { $p: Person  $p.age > 3 }  update $p set { city: \"x\" }",
 ];
 
 /// Reads whose ranking `T65` draws with `from`, under [`rows::CHECKED`].
 const RANKED_READS: &[&str] = &[
     "query q($v: Vector(3)) { match { $d: Doc  $d.year > 2000 } return { $d.title, nearest($d.embedding, $v) } order { nearest($d.embedding, $v) } limit 3 }",
-    "query q($s: String) { match { $p: Person, $p authored $d } where $d.year > 1 return { $d.title } order { bm25($d.body, $s) } limit 3 }",
+    "query q($s: String) { match { $p: Person, $p authored $d, $d.year > 1 } return { $d.title } order { bm25($d.body, $s) } limit 3 }",
     "query q($s: String, $v: Vector(3)) { match { $p: Person  $p authored $d } return { $d.title } order { rrf(nearest($d.embedding, $v), bm25($d.body, $s), 60) } limit 3 }",
 ];
 
@@ -1048,10 +1175,10 @@ fn a_read_with_a_refused_return_item_is_refused_with_its_code() {
             items.insert(at, ("$unbound", None));
             let written: Vec<String> = items
                 .iter()
-                .map(|(e, a)| a.map_or(e.to_string(), |a| format!("{e} as {a}")))
+                .map(|(e, a)| a.map_or(e.to_string(), |a| format!("{e} as ${a}")))
                 .collect();
             let mut keys: Vec<String> = typed.iter().map(|(e, _)| e.to_string()).collect();
-            keys.extend(typed.iter().filter_map(|(_, a)| a.map(str::to_string)));
+            keys.extend(typed.iter().filter_map(|(_, a)| a.map(|a| format!("${a}"))));
             for key in keys {
                 let source = format!(
                     "query q() {{ match {{ $p: Person }} return {{ {} }} order {{ {key} desc }} }}",

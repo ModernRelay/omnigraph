@@ -13,8 +13,7 @@ or invoke the embedding client.
 
 ```gq
 explain query adults() {
-  match { $p: Person }
-  where $p.age > 30
+  match { $p: Person, $p.age > 30 }
   return { $p.name }
 }
 ```
@@ -116,7 +115,13 @@ each outer row. The planner chooses `key_set` only for a block that reads
 nothing of the outer rows but that identity, and only when its row estimate is
 lower; it then records the pass `anti_join_strategy` and the statistic
 `anti_join_rows($x)` with both estimates. Either strategy returns the same
-rows. A
+rows. The row also carries `fallback`, the path the run may take to the kept
+rows instead of its first input: `id_lookup` on an `exists` block (`count {…}
+> 0` and its equivalents included) under `key_set` whose first input is the
+unranked table scan of the block's binding with no full-text filter (every
+key the block's pattern reaches names a row that scan keeps), over a table
+whose id index covers all of it (`index build` or `optimize` builds it; a
+load alone does not), `null` on every other block. Which side ran is in the [`profile`](#profile) rows. A
 physical `CrossJoin` row carries `filters`, the conjuncts over both bindings
 it keeps pairs by, when it has any. A physical `ContainsJoin` row is the
 planner's join for one `contains($r.x, $l.y)` conjunct: it carries `haystack`
@@ -167,10 +172,8 @@ table the plan read. Selector statements also capture
 retained through rewrites so historical replay can enforce the target rule. Every
 planned document carries `pipelines`, the physical plan cut at each node whose
 operator emits nothing before it has seen its whole input (`Sort`, `Aggregate`,
-`AntiJoin`, `OptionalJoin`, `Correlate`, `Union`, `Fuse`, a load's `Validate`,
-a costed multi-hop `Expand`) and at each side input a node drains first (a
-hash join's build, the collected left side of a cross join or a contains join,
-an anti-join's, an `optional`'s or a correlated read's inner tree, a union's
+`AntiJoin`, `OptionalJoin`, `Correlate`, `Union`, `Fuse`, a load's `Validate` while a check reads the whole delta, a costed multi-hop `Expand`) and at each side input a node drains first (a
+hash join's build, the collected left side of a cross join or a contains join, an anti-join's, an `optional`'s or a correlated read's inner tree, a union's
 right arm, every fusion arm after the first): each entry names its `source`, its
 `partitions` (the streams its source runs: a `load csv` source's
 `max_partitions`, 1 for every other source), its streaming `operators` in run
@@ -236,8 +239,11 @@ and its operator's JSON report in `detail`:
 `ran` is `true` or `false` on an operator without a choice, and on the
 operator of a declared switch it is the side that ran: `hash_join` or
 `id_lookup` on the `HashJoinExec` of a `HashJoin`, `csr` or `indexed_scan`
-on the `ExpandExec` of an `Expand`, the mode the traversal ended on, and
-`one_pass` or `two_pass` on the `ScoreExec` of a `bm25` `Score`. After
+on the `ExpandExec` of an `Expand`, the mode the traversal ended on,
+`one_pass` or `two_pass` on the `ScoreExec` of a `bm25` `Score`, and
+`sequential` or `id_lookup` on the `AntiJoinMaskExec` of an `AntiJoin` whose
+`fallback` is `id_lookup`: whether the block read its outer scan whole or
+fetched the rows of its pattern's distinct keys by id. After
 the node rows, one row per search decision the run took within its plan's
 declared policy: `node` `gate` (a pre-pass gate's `plan`, `prefilter`,
 `postfilter` or `proven_empty`, with its `fallback`, `forced`, `eligible` and
@@ -291,6 +297,10 @@ pass that spilled:
 
 A pass with no spill has no row. Whether an operator spills depends on the
 query's memory budget, so these rows can differ between runs of one plan.
+
+The profile ends with one `node` `decision` row per
+[cost decision](cost-decisions.md#in-the-profile) the run made again from
+the rows it counted.
 
 An `Aggregate` node's `aggregates` array aligns with `exprs`, with `null` for
 group keys. Each aggregate records its result `column`, `func`, declared `input`

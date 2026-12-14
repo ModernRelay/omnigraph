@@ -68,7 +68,7 @@ impl StoredQuery {
 /// under this release (a parse or a type refusal, or a declaration the
 /// registry key does not name). The graph stays served; this query alone is
 /// unavailable, listed with its refusal, and invoking it answers that
-/// refusal (the GQ 3 RFC, Compatibility).
+/// refusal (the query language RFC, Compatibility).
 #[derive(Debug, Clone)]
 pub struct UnavailableQuery {
     pub name: String,
@@ -867,7 +867,7 @@ mod tests {
 
     /// A file of four declarations: `fine` compiles, `old_form` is refused
     /// by the parser, `caller` calls it, and `helper_user` calls `fine`.
-    const MIXED_FILE: &str = "query fine() {\n  match { $u: User }\n  return { $u }\n}\n\nquery old_form() {\n  match { $u: User { name: \"a\" } }\n  return { $u.name }\n}\n\nquery caller() {\n  match { from old_form() }\n  return { $u.name }\n}\n\nquery helper_user() {\n  match { from fine() }\n  return { $u.name }\n}\n";
+    const MIXED_FILE: &str = "query fine() {\n  match { $u: User }\n  return { $u }\n}\n\nquery old_form() {\n  match { $u: User  $u.name = \"a\" }\n  return { $u.name }\n}\n\nquery caller() {\n  match { from old_form() }\n  return { $u.name }\n}\n\nquery helper_user() {\n  match { from fine() }\n  return { $u.name }\n}\n";
 
     #[test]
     fn each_declaration_of_a_file_is_available_on_its_own() {
@@ -882,7 +882,7 @@ mod tests {
         // line of the file.
         let old_form = registry.lookup_unavailable("old_form").unwrap();
         let diagnostic = old_form.diagnostic.as_ref().unwrap();
-        assert_eq!(diagnostic.code.as_str(), "Q010");
+        assert_eq!(diagnostic.code.as_str(), "Q016");
         assert_eq!(diagnostic.position.as_ref().unwrap().line, 7);
         assert_eq!(&*old_form.source, MIXED_FILE);
         // Its caller is unavailable naming it, with no diagnostic of its own.
@@ -973,7 +973,7 @@ embedding: Vector(4)
     fn check_passes_for_valid_query() {
         let reg = QueryRegistry::from_specs(vec![spec(
             "find_user",
-            "query find_user($name: String) { match { $u: User } where $u.name = $name return { $u.age } }",
+            "query find_user($name: String) { match { $u: User, $u.name = $name } return { $u.age } }",
             false,
         )])
         .unwrap();
@@ -1076,7 +1076,7 @@ embedding: Vector(4)
         // only `Vector(_)` triggers the warning).
         let reg = QueryRegistry::from_specs(vec![spec(
             "find_user",
-            "query find_user($name: String) { match { $u: User } where $u.name = $name return { $u.name } }",
+            "query find_user($name: String) { match { $u: User, $u.name = $name } return { $u.name } }",
             true,
         )])
         .unwrap();

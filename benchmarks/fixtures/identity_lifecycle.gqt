@@ -38,7 +38,7 @@ branch create "feature" from main
 --- expect ok
 
 --- query branch: main
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"alice","value":0}
 {"key":"new_main","value":20}
@@ -47,7 +47,7 @@ key: String
 value: I64
 
 --- query branch: feature
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"alice","value":0}
 {"key":"new_main","value":20}
@@ -56,7 +56,7 @@ key: String
 value: I64
 
 --- query branch: old_child
-query current_rows() { match { $r: Item } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Item } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"alice","value":0}
 {"key":"old_only","value":10}

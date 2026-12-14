@@ -65,7 +65,7 @@ pub struct InterfaceType {
 }
 
 /// The `@embed` binding for a vector property: its source text property and,
-/// optionally, the embedding model recorded by `@embed("source", model="…")`.
+/// optionally, the embedding model recorded by `@embed(source, model: "…")`.
 /// The model is what the query-time same-space check validates against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbedSource {

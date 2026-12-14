@@ -24,7 +24,7 @@
 //! of `optional`s (F3), nested blocks (F4), nested guarded blocks that can
 //! fail (F5), nested inline reads holding an `optional` (F6), nested `if`s
 //! (F7), nested `union`s (F9), nested parentheses (F10), an `or` chain of
-//! blocks that can fail (F11) and a run of `where` conjuncts reading `let`s
+//! blocks that can fail (F11) and a run of tests reading `let`s
 //! (F12). A chain of declared reads each calling the next twice (F8) is
 //! exponential by the RFC's own rule, the expanded tree of every `Call`
 //! charged to the plan budget, and is refused rather than measured.
@@ -43,7 +43,7 @@ const SIZES: [usize; 5] = [1, 2, 3, 4, 5];
 pub(super) enum Family {
     /// `let $a{i} = $a{i-1} + $a{i-1}`, the last returned.
     LetDoubling,
-    /// `let $s{i} = concat($s{i-1}, $s{i-1})`, the last read by `where`
+    /// `let $s{i} = concat($s{i-1}, $s{i-1})`, the last read by a test
     /// and `order`.
     LetFiltered,
     /// `optional { …, optional { … } }`, each binding the next person.
@@ -102,7 +102,7 @@ pub(super) fn source(family: Family, n: usize) -> String {
                 elements.push(format!("let $s{i} = concat($s{}, $s{})", i - 1, i - 1));
             }
             format!(
-                "query q() {{ match {{ {} }} where $s{n} != \"x\" return {{ $p.handle }} order {{ $s{n} }} }}",
+                "query q() {{ match {{ {}, $s{n} != \"x\" }} return {{ $p.handle }} order {{ $s{n} }} }}",
                 elements.join(", ")
             )
         }
@@ -140,27 +140,25 @@ pub(super) fn source(family: Family, n: usize) -> String {
             let mut block = format!("count {{ $b{n}: Person, $b{} knows $b{n} }}", n - 1);
             for i in (1..n).rev() {
                 block = format!(
-                    "count {{ $b{i}: Person, $b{} knows $b{i} where {block} > 0 }}",
+                    "count {{ $b{i}: Person, $b{} knows $b{i}, {block} > 0 }}",
                     i - 1
                 );
             }
-            format!(
-                "query q() {{ match {{ $b0: Person }} where {block} > 0 return {{ $b0.handle }} }}"
-            )
+            format!("query q() {{ match {{ $b0: Person, {block} > 0 }} return {{ $b0.handle }} }}")
         }
         Family::NestedGuardedBlocks => {
             let mut block = format!(
-                "count {{ $g{n}: Person, $g{} knows $g{n} where 10 / $g{n}.age > 1 }}",
+                "count {{ $g{n}: Person, $g{} knows $g{n}, 10 / $g{n}.age > 1 }}",
                 n - 1
             );
             for i in (1..n).rev() {
                 block = format!(
-                    "count {{ $g{i}: Person, $g{} knows $g{i} where $g{i}.age = 0 or {block} > 0 }}",
+                    "count {{ $g{i}: Person, $g{} knows $g{i}, $g{i}.age = 0 or {block} > 0 }}",
                     i - 1
                 );
             }
             format!(
-                "query q() {{ match {{ $g0: Person }} where $g0.age = 0 or {block} > 0 return {{ $g0.handle }} }}"
+                "query q() {{ match {{ $g0: Person, $g0.age = 0 or {block} > 0 }} return {{ $g0.handle }} }}"
             )
         }
         Family::NestedInlineOptionals => {
@@ -189,10 +187,10 @@ pub(super) fn source(family: Family, n: usize) -> String {
             )
         }
         Family::NestedUnions => {
-            let mut rel = "{ match { $u: Person } where $u.age = 0 return { $u } }".to_string();
+            let mut rel = "{ match { $u: Person, $u.age = 0 } return { $u } }".to_string();
             for i in 1..=n {
                 rel = format!(
-                    "{{ match {{ from union({rel}, {{ match {{ $u: Person }} where $u.age = {i} return {{ $u }} }}) }} return {{ $u }} }}"
+                    "{{ match {{ from union({rel}, {{ match {{ $u: Person, $u.age = {i} }} return {{ $u }} }}) }} return {{ $u }} }}"
                 );
             }
             format!("query q() {{ match {{ from {rel} }} return {{ $u.handle }} }}")
@@ -202,16 +200,16 @@ pub(super) fn source(family: Family, n: usize) -> String {
             for _ in 1..=n {
                 e = format!("({e} + 1)");
             }
-            format!("query q() {{ match {{ $p: Person }} where {e} > 0 return {{ $p.handle }} }}")
+            format!("query q() {{ match {{ $p: Person, {e} > 0 }} return {{ $p.handle }} }}")
         }
         Family::OrChainOfFailingBlocks => {
             let mut chain = "$p.age = 0".to_string();
             for i in 1..=n {
                 chain.push_str(&format!(
-                    " or count {{ $x{i}: Person, $p knows $x{i} where 10 / $x{i}.age > {i} }} > 0"
+                    " or count {{ $x{i}: Person, $p knows $x{i}, 10 / $x{i}.age > {i} }} > 0"
                 ));
             }
-            format!("query q() {{ match {{ $p: Person }} where {chain} return {{ $p.handle }} }}")
+            format!("query q() {{ match {{ $p: Person, {chain} }} return {{ $p.handle }} }}")
         }
         Family::FilteredLetRun => {
             let lets: Vec<String> = (1..=n)
@@ -219,7 +217,7 @@ pub(super) fn source(family: Family, n: usize) -> String {
                 .collect();
             let conjuncts: Vec<String> = (1..=n).map(|i| format!("$v{i} > {i}")).collect();
             format!(
-                "query q() {{ match {{ $p: Person, {} }} where {} return {{ $p.handle }} }}",
+                "query q() {{ match {{ $p: Person, {}, {} }} return {{ $p.handle }} }}",
                 lets.join(", "),
                 conjuncts.join(" and ")
             )
@@ -511,7 +509,7 @@ const REFUSAL_BUDGETS: [usize; 3] = [256, 1024, 4096];
 /// `returned`, then `decls`.
 fn declared(budget: usize, elements: &str, returned: &str, decls: &[String]) -> String {
     let mut source = format!(
-        "query q() @budget(plan = {budget}) {{ match {{ {elements} }} return {{ {returned} }} }}"
+        "query q() @budget(plan: {budget}) {{ match {{ {elements} }} return {{ {returned} }} }}"
     );
     for d in decls {
         source.push('\n');

@@ -36,7 +36,7 @@ branch merge child into main
 
 --- query
 query fast_forwarded($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params
@@ -51,7 +51,7 @@ pass key_to_id
 
 --- mutate branch: child
 query bump_alpha() {
-    match { $x: Person } where $x.slug = "alpha"
+    match { $x: Person, $x.slug = "alpha" }
     update $x set { age: 44 }
 }
 --- expect affected: nodes=1 edges=0
@@ -69,7 +69,7 @@ branch merge child into main
 
 --- query
 query merged_update($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params
@@ -84,7 +84,7 @@ pass key_to_id
 
 --- query
 query merged_main_insert($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params
@@ -98,7 +98,7 @@ scan Person as $p: access index_probe __id
 
 --- query
 query merged_child_insert($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params

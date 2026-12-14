@@ -1,5 +1,5 @@
 # issue: none
-# notes: camelCase properties are the columns of a compound `delete`/`update … where`: the predicate lowers through the shared
+# notes: camelCase properties are the columns of a compound test in a `delete` or `update` group's selection: the predicate lowers through the shared
 # notes: expression lowering onto the exact column names. Retires the `predicate_to_sql` quoting unit test: its `repoName` row lives here, its `interval` row in `reserved_word_property_in_mutation_predicate.gqt`.
 
 --- runner
@@ -24,7 +24,7 @@ node Deal {
 
 --- mutate
 query delete_open_large_deals() {
-    match { $x: Deal } where $x.dealStage = "open" and $x.amountUsd > 10
+    match { $x: Deal, $x.dealStage = "open" and $x.amountUsd > 10 }
     delete $x
 }
 
@@ -32,7 +32,7 @@ query delete_open_large_deals() {
 
 --- mutate
 query close_large_deals($floor: I32) {
-    match { $x: Deal } where $x.amountUsd > $floor
+    match { $x: Deal, $x.amountUsd > $floor }
     update $x set { dealStage: "closed" }
 }
 

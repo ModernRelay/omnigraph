@@ -723,8 +723,8 @@ writer x2: load generate: v1 seed: 42 mode: insert
       columns:
         slug: {kind: key, prefix: cw-, width: 5}
         n: {kind: ordinal, start: 1000, step: 1}
-reader: query seeded_row() { match { $c: Chunk } where $c.slug = "seed-07" return { $c.n } }
-toucher: query touch() { match { $c: Chunk } where $c.slug = "seed-07" update $c set { n: 7 } }
+reader: query seeded_row() { match { $c: Chunk, $c.slug = "seed-07" } return { $c.n } }
+toucher: query touch() { match { $c: Chunk, $c.slug = "seed-07" } update $c set { n: 7 } }
 folder: branch merge side into main
 --- expect
 writer: ok

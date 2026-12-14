@@ -119,7 +119,7 @@ branch delete b0
 --- query branch: main
 query edge_count() {
     match { $p: Person, $p $e:knows $q }
-    return { count($q.name) as n }
+    return { count($q.name) as $n }
 }
 
 --- expect unordered

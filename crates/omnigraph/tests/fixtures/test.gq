@@ -1,43 +1,37 @@
 // Basic: find person by name
 query get_person($name: String) {
-    match { $p: Person }
-    where $p.name = $name
+    match { $p: Person, $p.name = $name }
     return { $p.name, $p.age }
 }
 
 // Filter by age
 query adults() {
-    match { $p: Person }
-    where $p.age > 30
+    match { $p: Person, $p.age > 30 }
     return { $p.name, $p.age }
     order { $p.age desc }
 }
 
 // One hop traversal
 query friends_of($name: String) {
-    match { $p: Person, $p knows $f }
-    where $p.name = $name
+    match { $p: Person, $p knows $f, $p.name = $name }
     return { $f.name, $f.age }
 }
 
 // Reverse traversal: who works at a company
 query employees_of($company: String) {
-    match { $c: Company, $p worksAt $c }
-    where $c.name = $company
+    match { $c: Company, $p worksAt $c, $c.name = $company }
     return { $p.name }
 }
 
 // Two hop: friends of friends
 query friends_of_friends($name: String) {
-    match { $p: Person, $p knows $mid, $mid knows $fof }
-    where $p.name = $name
+    match { $p: Person, $p knows $mid, $mid knows $fof, $p.name = $name }
     return { $fof.name }
 }
 
 // Negation: people who don't work anywhere
 query unemployed() {
-    match { $p: Person }
-    where not exists { $p worksAt $_ }
+    match { $p: Person, not exists { $p worksAt $_ } }
     return { $p.name }
 }
 
@@ -46,9 +40,9 @@ query friend_counts() {
     match { $p: Person, $p knows $f }
     return {
         $p.name,
-        count($f) as friends
+        count($f) as $friends
     }
-    order { friends desc }
+    order { $friends desc }
     limit 20
 }
 
@@ -63,7 +57,7 @@ query top_by_age() {
 // Aggregation: global count (no group key)
 query total_people() {
     match { $p: Person }
-    return { count($p) as total }
+    return { count($p) as $total }
 }
 
 // Aggregation: sum/avg/min/max of age per company
@@ -71,18 +65,18 @@ query age_stats() {
     match { $p: Person, $p worksAt $c }
     return {
         $c.name,
-        sum($p.age) as total_age,
-        avg($p.age) as avg_age,
-        min($p.age) as youngest,
-        max($p.age) as oldest,
-        count($p) as headcount
+        sum($p.age) as $total_age,
+        avg($p.age) as $avg_age,
+        min($p.age) as $youngest,
+        max($p.age) as $oldest,
+        count($p) as $headcount
     }
 }
 
 // Aggregation: most connected person
 query top_connected() {
     match { $p: Person, $p knows $f }
-    return { $p.name, count($f) as friends }
-    order { friends desc }
+    return { $p.name, count($f) as $friends }
+    order { $friends desc }
     limit 1
 }

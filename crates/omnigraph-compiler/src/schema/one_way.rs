@@ -108,7 +108,7 @@ pub const ONE_WAY_CONSTRUCTS: &[OneWayRow] = &[
         description: "an explicit `distance` on a Vector, `l2` included",
         matches: OneWayMatch::Property(|p| p.vector_options.iter().any(|o| o == "distance")),
         before: "node Doc { slug: String @key }\n",
-        after: "node Doc { slug: String @key emb: Vector(2, distance = \"l2\")? }\n",
+        after: "node Doc { slug: String @key emb: Vector(2, distance: l2)? }\n",
     },
     OneWayRow {
         id: "list_index",
@@ -136,7 +136,7 @@ pub const ONE_WAY_CONSTRUCTS: &[OneWayRow] = &[
                 .is_some_and(|o| o.iter().any(|o| o == "analyzer"))
         }),
         before: "node Doc { slug: String @key title: String }\n",
-        after: "node Doc { slug: String @key title: String @index(fulltext, analyzer = \"standard_v1\") }\n",
+        after: "node Doc { slug: String @key title: String @index(fulltext, analyzer: standard_v1) }\n",
     },
     OneWayRow {
         id: "full_text_scorer",
@@ -148,7 +148,7 @@ pub const ONE_WAY_CONSTRUCTS: &[OneWayRow] = &[
                 .is_some_and(|o| o.iter().any(|o| o == "scorer"))
         }),
         before: "node Doc { slug: String @key title: String }\n",
-        after: "node Doc { slug: String @key title: String @index(fulltext, scorer = \"none\") }\n",
+        after: "node Doc { slug: String @key title: String @index(fulltext, scorer: none) }\n",
     },
 ];
 
@@ -379,7 +379,7 @@ mod tests {
             },
             ONE_WAY_CONSTRUCTS[0],
         ];
-        let source = "interface Named { name: String }\nnode Doc implements Named {\n  name: String @key\n  emb: Vector(2, distance = \"l2\")?\n}\nedge Cites: Doc -> Doc\n";
+        let source = "interface Named { name: String }\nnode Doc implements Named {\n  name: String @key\n  emb: Vector(2, distance: l2)?\n}\nedge Cites: Doc -> Doc\n";
         crate::schema::parser::parse_schema(source).unwrap();
         let found = constructs_of(source, &rows).unwrap();
         let named: Vec<_> = found
@@ -433,7 +433,7 @@ node Doc implements Named {
     title: String @index
     flag: Bool @index
     n: I64? @index
-    emb: Vector(4) @index @embed("title")
+    emb: Vector(4) @index @embed(title)
     tags: [String]
     @index(tags)
 }
@@ -445,7 +445,7 @@ edge Cites: Doc -> Doc { note: String? @index }
 
     #[test]
     fn a_property_reports_every_row_it_writes_with_its_position() {
-        let source = "node Doc {\n  slug: String @key\n  body: String @index(fulltext, analyzer = \"english_v1\", scorer = \"bm25_v1\")\n  emb: Vector(2, distance = \"cosine\")\n}\n";
+        let source = "node Doc {\n  slug: String @key\n  body: String @index(fulltext, analyzer: english_v1, scorer: bm25_v1)\n  emb: Vector(2, distance: cosine)\n}\n";
         let found = one_way_constructs(source).unwrap();
         let rows: Vec<_> = found
             .iter()

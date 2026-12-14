@@ -1,6 +1,7 @@
 # CLI reference
 
 Use `omnigraph --help` or `omnigraph <command> --help` for exact installed flags.
+Top-level help opens with how to answer a question: `schema show`, `query`, `skill show`.
 
 ## Addressing a graph
 
@@ -69,16 +70,16 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `commit list/show/changes/publish/drop` | Inspect history (`list --limit`/`--page-token` for one page of it, `list --unpublished` for a branch's unpublished commits, `list --unattached` for its live unattached snapshots; the two flags exclude each other and paging) or one commit's entity changes; publish an unpublished commit onto its recorded target branch (an unattached snapshot refuses with `unattached_cannot_publish`), or drop it (an unattached snapshot takes every descendant with it); `publish` and `drop` take `--as`, the reads refuse it | direct or served |
 | `diff` | Net entity changes between two points: branches or commit ids (`--from`, `--to`) | direct or served |
 | `changes poll/baseline` | Consume a branch change feed or establish a new baseline | direct or served |
-| `export` | Stream a branch as JSONL | direct or served |
+| `export` | Stream a branch as JSONL, for backup or moving a graph; query to answer a question | direct or served |
 | `schema show` | Read the accepted schema | direct or served |
-| `schema apply` | Apply a schema to a standalone graph; a plan with no step publishes nothing, and `one_way_constructs` names each stored construct an earlier binary cannot read back, with the first release that reads it ([Schemas](../queries/upgrading-to-gq3.md#schemas)) | direct |
+| `schema apply` | Apply a schema to a standalone graph; a plan with no step publishes nothing, and `one_way_constructs` names each stored construct an earlier binary cannot read back, with the first release that reads it ([Schemas](../queries/upgrading-queries.md#schemas)) | direct |
 | `schema plan` | Preview a schema migration, with its `one_way_constructs` | direct |
 | `schema upgrade-system-columns` | Respell a graph's system columns in place; needs a graph that normal open accepts and keeps its storage format | direct |
 | `lint` | Validate `.gq` source; `--json` gives each refusal and canonical form its `fix` and byte-range `suggestion.edits`, the edits `--fix` applies to a file, a directory or a configuration's stored-query files ([Lint](../queries/lint.md#fix)) | local schema, direct graph or configuration directory |
 | `upgrade` | Convert a v8, v9 or v13 graph's storage to the format this binary serves, offline; `--check` writes nothing | direct standalone |
 | `optimize` | Compact data and reconcile declared indexes on `main`; a server target runs it as a [recorded operation](../operations/recorded-operations.md), waiting for its record unless `--no-wait` | direct or served |
 | `index build` | Build a branch's missing declared indexes and refresh lagging scalar and vector coverage ([Maintenance](../operations/maintenance.md#build-indexes)) | direct |
-| `index rebuild --kind full-text` | Replace full-text indexes on one branch, after which a binary before GQ 3 refuses full-text reads until its own rebuild; `rebuild-full-text-indexes` is its deprecated spelling | direct |
+| `index rebuild --kind full-text` | Replace full-text indexes on one branch, after which a binary before Omnigraph 0.19.0 refuses full-text reads until its own rebuild; `rebuild-full-text-indexes` is its deprecated spelling | direct |
 | `cleanup` | Delete table versions that no retained graph commit pins, under an explicit retention policy ([Maintenance](../operations/maintenance.md#cleanup)) | direct |
 | `graphs list` | List graph metadata or minimal identity discovery | served |
 | `queries list` | List stored queries: a cluster root's registry (`--graph` narrows it to one graph), or one served graph's catalog, whose `--json` is the body of `GET /graphs/{id}/queries` | cluster or served |
@@ -95,13 +96,13 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `config recover-operations --source DIR` | Preserve legacy folder lifecycle evidence; no operation submission | profile, local evidence |
 | `access` | Say who you are at a target and which actions its policy grants, graph-wide and on a branch ([access](targets.md#what-you-may-do-at-a-target)) | direct, server or managed |
 | `mcp` | Relay an agent's stdio MCP to the target's `/mcp` with its resource credential, bound to one graph; write tools need `--write` ([stdio agents](../operations/mcp.md#connect-a-stdio-agent)) | server or managed |
-| `studio` | Open Omnigraph Studio on a server target through an `omnigraph-studio://open` link and print it; no request or credential; `--json` adds the `binding` and `home` digests ([Open Studio](studio.md)) | server |
+| `studio` | Open Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link that names the graph by its address, and print it; no request or credential; `--json` adds the target and graph ([Open Studio](studio.md)) | server or managed |
 | `alias` | Invoke a personal stored-query alias bound to one target | served |
 | `organization list` | List the organizations you are an active member of, marking the profile's ([your organizations](managed-team.md#find-your-organizations)) | profile |
 | `organization members/invitations` | List members, set service roles, offboard and manage invitations; see [team access](managed-team.md) | profile |
 | `organization m2m-applications list/create/secret rotate/delete` | List, create and delete M2M applications; deliver and rotate their client secrets only to a file ([M2M applications](managed-m2m-applications.md)) | profile |
 | `skill export/show` | Export the agent skill built into this binary, or print one of its files ([matching skill](index.md#give-an-agent-the-matching-skill)) | local |
-| `version` | Print the package version, HTTP contract, GQ language version and storage formats; `--json` includes `version`, `http_contract`, `gq_language` (`major.minor`, `3.0`), `protocols` (`studio: 1`, `target: 2`, `credential: 2`, `access: 2`) and `internal_schema` (`writes`, `serves`) ([Verify](../install.md#verify)) | local |
+| `version` | Print the package version, HTTP contract, GQ language version and storage formats; `--json` includes `version`, `http_contract`, `gq_language` (`major.minor`, `3.0`), `protocols` (`studio: 2`, `target: 2`, `credential: 2`, `access: 2`) and `internal_schema` (`writes`, `serves`) ([Verify](../install.md#verify)) | local |
 
 ## Query inputs and output
 
@@ -234,7 +235,7 @@ address. See [storage upgrade](../operations/upgrade.md#storage-upgrade).
 | `replace` | Replaced whole by ID; a property a record omits becomes null | Idempotent synchronization of complete records |
 | `overwrite` | Each node or edge type represented in the batch is replaced; other types remain | Initial load or import of a complete export |
 
-GQ 2's `append` and `merge` are refused before anything is read with `Q004`
+The earlier modes `append` and `merge` are refused before anything is read with `Q004`
 and the fix `--mode insert` or `--mode replace`, as [`load csv`](../mutations/index.md#csv-loading)
 and HTTP refuse them. A load retried after an uncertain outcome uses `upsert` or `replace`.
 

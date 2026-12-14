@@ -29,7 +29,7 @@ edge WorksAt: Person -> Company
 
 --- query
 query untyped() {
-    match { $x: Person } where $x is not Person
+    match { $x: Person, $x is not Person }
     return { $x.name }
 }
 

@@ -67,7 +67,7 @@ const BLOB_WRITE_SEED: &str = r#"{"type":"Document","data":{"title":"readme","co
 
 const BLOB_WRITE_MUTATIONS: &str = r#"
 query set_note($title: String, $note: String) {
-    match { $x: Document } where $x.title = $title
+    match { $x: Document, $x.title = $title }
     update $x set { note: $note }
 }
 "#;
@@ -128,7 +128,7 @@ query insert_user($name: String, $email: String) {
 
 const OCC_DISJOINT_MUTATIONS: &str = r#"
 query set_age($name: String, $age: I32) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     update $x set { age: $age }
 }
 
@@ -4019,7 +4019,7 @@ async fn source_write_proceeds_during_merge_issue_643() {
     assert_eq!(
         helpers::count_rows_branch(&db, "t", "node:Person").await,
         6,
-        "t holds the seed rows, its own insert and the source as captured"
+        "t holds the seed rows, its own insert and the source as $captured"
     );
     assert_eq!(
         db.branch_merge("s", "t").await.unwrap().outcome,
@@ -5401,8 +5401,8 @@ async fn schema_apply_rename_rewrite_partial_effect_leaves_no_residue() {
     let db = helpers::init_and_load(&dir).await;
     let people_before = helpers::count_rows(&db, "node:Person").await;
     let desired = r#"
-node Human @rename_from("Person") {
-    full_name: String @key @rename_from("name")
+node Human @rename_from(Person) {
+    full_name: String @key @rename_from(name)
     age: I32?
 }
 
@@ -5471,7 +5471,7 @@ async fn schema_apply_analyzer_redeclaration_partial_effect_leaves_no_residue() 
     let uri = dir.path().to_str().unwrap().to_string();
     let schema = |analyzer: &str| {
         format!(
-            "node Doc {{\n    slug: String @key\n    body: String @index(fulltext, analyzer = \"{analyzer}\")\n}}\n"
+            "node Doc {{\n    slug: String @key\n    body: String @index(fulltext, analyzer: {analyzer})\n}}\n"
         )
     };
     let db = helpers::session(Omnigraph::init(&uri, &schema("standard_v1")).await.unwrap());
@@ -7526,7 +7526,7 @@ async fn setup_branch_merge_multichunk_delete(dir: &tempfile::TempDir) -> (Strin
     const CHUNK_ROWS: usize = 8192;
     const DELETE_QUERY: &str = r#"
 query remove_scored() {
-    match { $x: Person } where $x.score = 1
+    match { $x: Person, $x.score = 1 }
     delete $x
 }
 "#;
@@ -8816,7 +8816,7 @@ node Document {
             "feature",
             r#"
 query remove_victim() {
-    match { $x: Document } where $x.title = "victim"
+    match { $x: Document, $x.title = "victim" }
     delete $x
 }
 "#,

@@ -10,7 +10,7 @@ environments:
 --- schema
 node Doc {
     slug: String @key
-    text: String @index(fulltext, analyzer = "standard_v1")
+    text: String @index(fulltext, analyzer: standard_v1)
     embedding: Vector(4) @index
 }
 
@@ -31,7 +31,7 @@ edge Knows: Doc -> Doc {
 query fused_v2($q: Vector(4), $t: String) {
     match {
       let $all = { match { $d: Doc } return { $d } },
-      from rrf(nearest($all, $d.embedding, $q, k: 1), bm25($all, $d.text, $t), k: 60) as $score,
+      from rrf(nearest($all, $d.embedding, $q, k: 1), bm25($all, $d.text, $t), rank_constant: 60) as $score,
       $d: Doc,
       $d knows $t,
     }

@@ -39,8 +39,7 @@ edge WorksAt: Person -> Company
 
 --- query
 query reachable($name: String) {
-    match { $p: Person, $p knows{1,3} $f }
-    where $p.name = $name
+    match { $p: Person, $p knows{1,3} $f, $p.name = $name }
     return { $f.name }
 }
 
@@ -57,8 +56,7 @@ f.name: String
 
 --- query
 query far_reachable($name: String) {
-    match { $p: Person, $p knows{2,3} $f }
-    where $p.name = $name
+    match { $p: Person, $p knows{2,3} $f, $p.name = $name }
     return { $f.name }
 }
 
@@ -74,8 +72,7 @@ f.name: String
 
 --- query
 query exactly_2($name: String) {
-    match { $p: Person, $p knows{2,2} $f }
-    where $p.name = $name
+    match { $p: Person, $p knows{2,2} $f, $p.name = $name }
     return { $f.name }
 }
 
@@ -90,8 +87,7 @@ f.name: String
 
 --- query
 query employer($name: String) {
-    match { $p: Person, $p worksAt $c }
-    where $p.name = $name
+    match { $p: Person, $p worksAt $c, $p.name = $name }
     return { $c.name }
 }
 
@@ -106,8 +102,7 @@ c.name: String
 
 --- query
 query employer_one_hop($name: String) {
-    match { $p: Person, $p worksAt{1,1} $c }
-    where $p.name = $name
+    match { $p: Person, $p worksAt{1,1} $c, $p.name = $name }
     return { $c.name }
 }
 
@@ -122,8 +117,7 @@ c.name: String
 
 --- query
 query employer_within_two($name: String) {
-    match { $p: Person, $p worksAt{1,2} $c }
-    where $p.name = $name
+    match { $p: Person, $p worksAt{1,2} $c, $p.name = $name }
     return { $c.name }
 }
 
@@ -134,8 +128,7 @@ query employer_within_two($name: String) {
 
 --- query
 query employer_at_two($name: String) {
-    match { $p: Person, $p worksAt{2,2} $c }
-    where $p.name = $name
+    match { $p: Person, $p worksAt{2,2} $c, $p.name = $name }
     return { $c.name }
 }
 

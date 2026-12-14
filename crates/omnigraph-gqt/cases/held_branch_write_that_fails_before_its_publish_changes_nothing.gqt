@@ -37,7 +37,7 @@ p.name: String
 
 --- mutate
 query remove_nobody() {
-    match { $x: Person } where $x.name = "nobody"
+    match { $x: Person, $x.name = "nobody" }
     delete $x
 }
 --- expect affected: nodes=0 edges=0

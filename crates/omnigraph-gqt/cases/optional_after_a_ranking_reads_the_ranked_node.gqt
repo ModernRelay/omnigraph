@@ -29,20 +29,20 @@ query q($qv: Vector(3)) {
     from distance($pop, $d.v, $qv) as $s,
     optional { $n: A, $n rel0 $d }
   }
-  return { $d as d, $n.k as n }
+  return { $d as $d, $n.k as $nk }
 }
 
 --- params
 {"qv": [1.0, 0.0, 0.0]}
 
 --- expect unordered
-{"d":{"@id":"a","k":"a"},"n":"b"}
+{"d":{"@id":"a","k":"a"},"nk":"b"}
 {"d":{"@id":"b","k":"b"}}
 {"d":{"@id":"c","k":"c"}}
 
 --- expect shape
 d: A
-n: String?
+nk: String?
 
 --- query
 query q($qv: Vector(3)) {
@@ -51,16 +51,16 @@ query q($qv: Vector(3)) {
     from nearest($pop, $d.v, $qv, k: 2) as $s,
     optional { $n: A, $n rel0 $d }
   }
-  return { $d.k as d, $n.k as n }
+  return { $d.k as $d, $n.k as $nk }
 }
 
 --- params
 {"qv": [1.0, 0.0, 0.0]}
 
 --- expect unordered
-{"d":"a","n":"b"}
+{"d":"a","nk":"b"}
 {"d":"b"}
 
 --- expect shape
 d: String
-n: String?
+nk: String?

@@ -51,7 +51,7 @@ d.note: String
 --- mutate
 set write_max_bytes = 15998;
 query carry_one_byte_short() {
-    match { $d: Doc } where $d.slug = "same"
+    match { $d: Doc, $d.slug = "same" }
     update $d set { note: "carried" }
     upsert Doc { slug: "spare", note: "none" }
 }
@@ -61,7 +61,7 @@ query carry_one_byte_short() {
 --- mutate
 set write_max_bytes = 15999;
 query carry_exact() {
-    match { $d: Doc } where $d.slug = "same"
+    match { $d: Doc, $d.slug = "same" }
     update $d set { note: "carried" }
     upsert Doc { slug: "spare", note: "none" }
 }

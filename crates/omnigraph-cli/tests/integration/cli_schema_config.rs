@@ -60,10 +60,7 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
     // Equality with the whole object pins the field set: a field added or
     // renamed changes this test.
     let output = output_success(cli().args(["version", "--json"]));
-    let mut json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    // The pool sizes depend on the host and its environment; the CPU budget
-    // test below owns them.
-    assert!(json.as_object_mut().unwrap().remove("cpu_budget").is_some());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         json,
         serde_json::json!({
@@ -72,103 +69,10 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
             "commit": commit,
             "http_contract": HTTP_API_CONTRACT,
             "gq_language": gq_language,
-            "protocols": {"studio": 1, "target": 2, "credential": 2, "access": 2},
+            "protocols": {"studio": 2, "target": 2, "credential": 2, "access": 2},
             "internal_schema": { "writes": WRITES, "serves": [LOWEST, WRITES] },
         }),
     );
-}
-
-const POOL_VARIABLES: [&str; 8] = [
-    "OMNIGRAPH_CPU_THREADS",
-    "TOKIO_WORKER_THREADS",
-    "LANCE_CPU_THREADS",
-    "LANCE_IO_THREADS",
-    "LANCE_IO_CORE_RESERVATION",
-    "RAYON_NUM_THREADS",
-    "OMNIGRAPH_MAINTENANCE_CONCURRENCY",
-    "OMNIGRAPH_LOAD_CONCURRENCY",
-];
-
-fn pool_free_cli() -> assert_cmd::Command {
-    let mut command = cli();
-    for variable in POOL_VARIABLES {
-        command.env_remove(variable);
-    }
-    command
-}
-
-// The CLI builds its runtime from `cpu_threads`, the same derivation table the
-// server uses (`omnigraph::cpu_budget::POOLS`), and reports every pool.
-// Issue 1608.
-#[test]
-fn cpu_budget_sizes_the_cli_runtime_and_is_reported_issue_1608() {
-    let output = output_success(
-        pool_free_cli()
-            .env("OMNIGRAPH_CPU_THREADS", "3")
-            .env("LANCE_IO_CORE_RESERVATION", "2")
-            .args(["version", "--json"]),
-    );
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        json["cpu_budget"],
-        serde_json::json!({
-            "cpu_threads": 3,
-            "allowance": {"threads": 3, "source": "configured"},
-            "pools": [
-                {"pool": "tokio_workers", "threads": 3, "source": "budget"},
-                {"pool": "lance_cpu", "threads": 1, "source": "budget"},
-                // Lance's I/O width is concurrency against storage, not cores:
-                // the budget leaves it to Lance's store-aware default.
-                {"pool": "lance_io", "source": "default"},
-                {"pool": "rayon", "threads": 3, "source": "budget"},
-                {"pool": "scan_partitions", "threads": 1, "source": "budget"},
-                {"pool": "maintenance_concurrency", "threads": 3, "source": "budget"},
-                {"pool": "load_concurrency", "threads": 3, "source": "budget"},
-            ],
-        }),
-    );
-
-    // No budget: no `cpu_threads`, and a pool keeps the library's default.
-    let output = output_success(pool_free_cli().args(["version", "--json"]));
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(json["cpu_budget"].get("cpu_threads").is_none());
-    // The allowance is the host's or the container's, never `configured`.
-    let source = json["cpu_budget"]["allowance"]["source"].as_str().unwrap();
-    assert!(["host", "container"].contains(&source), "{source}");
-    assert!(json["cpu_budget"]["allowance"]["threads"].as_u64().unwrap() >= 1);
-    let pools = json["cpu_budget"]["pools"].as_array().unwrap();
-    let rayon = pools.iter().find(|pool| pool["pool"] == "rayon").unwrap();
-    assert_eq!(rayon["source"], "default");
-}
-
-// A bad value is refused with its name before any pool starts; it never panics
-// inside Lance or Tokio. Issue 1608.
-#[test]
-fn cpu_budget_refuses_bad_values_without_panicking_issue_1608() {
-    for (variable, value) in [
-        ("OMNIGRAPH_CPU_THREADS", "many"),
-        ("OMNIGRAPH_CPU_THREADS", "2000"),
-        ("LANCE_IO_THREADS", "eight"),
-        ("LANCE_CPU_THREADS", "0"),
-        ("TOKIO_WORKER_THREADS", "0"),
-    ] {
-        let output = output_failure(
-            pool_free_cli()
-                .env(variable, value)
-                .args(["version", "--json"]),
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(variable), "{variable}={value}: {stderr}");
-        assert!(!stderr.contains("panicked"), "{variable}={value}: {stderr}");
-    }
-    // A pool variable above the budget is ambiguous, so it is refused.
-    let output = output_failure(
-        pool_free_cli()
-            .env("OMNIGRAPH_CPU_THREADS", "2")
-            .env("RAYON_NUM_THREADS", "16")
-            .args(["version", "--json"]),
-    );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("RAYON_NUM_THREADS"));
 }
 
 #[cfg(unix)]
@@ -350,6 +254,44 @@ fn skill_export_writes_the_built_in_skill_byte_for_byte() {
     );
 }
 
+/// Every failed invocation ends stderr with one line naming `omnigraph skill
+/// show`, after its own report in whichever format it chose; a refused command
+/// line carries it too. `skill`'s own refusal lists the skill's files instead,
+/// and a success carries none.
+#[test]
+fn a_failure_ends_with_the_skill_hint() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let graph = graph.to_str().unwrap();
+    let unknown_type = "query q() { match { $x: Nope } return { $x.name } }";
+    for (args, hinted) in [
+        (vec!["query", "--target", graph, "-e", unknown_type], true),
+        (
+            vec!["query", "--target", graph, "-e", unknown_type, "--json"],
+            true,
+        ),
+        (vec!["--unknown-option"], true),
+        (vec!["skill", "list"], true),
+        (vec!["skill", "show", "references/absent.md"], false),
+        (vec!["snapshot", "--target", graph], false),
+    ] {
+        let output = cli().args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if hinted {
+            assert!(!output.status.success(), "{args:?}: {output:?}");
+            assert_eq!(
+                stderr.lines().last(),
+                Some(SKILL_HINT),
+                "{args:?}: {stderr}"
+            );
+            assert_eq!(stderr.matches(SKILL_HINT).count(), 1, "{args:?}: {stderr}");
+        } else {
+            assert!(!stderr.contains(SKILL_HINT), "{args:?}: {stderr}");
+        }
+    }
+}
+
 #[test]
 fn skill_export_refuses_existing_files_and_force_removes_only_unchanged_recorded_files() {
     let temp = tempdir().unwrap();
@@ -436,6 +378,35 @@ fn skill_export_refuses_existing_files_and_force_removes_only_unchanged_recorded
         String::from_utf8_lossy(&refused.stderr)
     );
     assert_eq!(fs::read_to_string(&skill_md).unwrap(), "edited again\n");
+}
+
+/// Top-level help opens with the commands that answer a question from a graph,
+/// and `export` presents itself as a copy. Agents read top-level help before
+/// their first data command, and without this they printed whole graphs to
+/// read them (ModernRelay/omnigraph-evals, results/cli-opus).
+#[test]
+fn help_opens_with_how_to_answer_a_question() {
+    let stdout = stdout_string(&output_success(cli().arg("--help")));
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines[0], "Answer a question from a graph:", "{stdout}");
+    for (line, command) in [
+        (1, "omnigraph schema show"),
+        (2, "omnigraph query"),
+        (3, "omnigraph skill show"),
+    ] {
+        assert!(lines[line].trim_start().starts_with(command), "{stdout}");
+    }
+
+    let export = "Write every node and edge as JSONL, for backup or moving a graph; to answer a question, query it";
+    assert!(
+        lines.iter().any(|line| line
+            .trim_start()
+            .strip_prefix("export")
+            .is_some_and(|rest| rest.trim() == export)),
+        "{stdout}"
+    );
+    let help = stdout_string(&output_success(cli().args(["export", "--help"])));
+    assert_eq!(help.lines().next(), Some(export), "{help}");
 }
 
 #[test]
@@ -750,7 +721,7 @@ fn schema_apply_json_applies_supported_migration() {
     // This preserves the old HTTP mirror's AddProperty row-preservation
     // assertion at the supported standalone CLI boundary.
     let after = read(
-        "query people() { match { $p: Person } return { $p.name, $p.age, $p.nickname is null as nickname_is_null } order { $p.name } }",
+        "query people() { match { $p: Person } return { $p.name, $p.age, $p.nickname is null as $nickname_is_null } order { $p.name } }",
     );
     assert_eq!(after["row_count"], before["row_count"]);
     let mut rows = after["rows"].as_array().unwrap().clone();
@@ -887,7 +858,7 @@ fn schema_plan_and_apply_name_each_one_way_construct() {
     fs::write(&omitted, "node Doc { slug: String @key emb: Vector(2) }\n").unwrap();
     fs::write(
         &explicit,
-        "node Doc { slug: String @key emb: Vector(2, distance = \"l2\") }\n",
+        "node Doc { slug: String @key emb: Vector(2, distance: l2) }\n",
     )
     .unwrap();
     output_success(cli().arg("init").arg("--schema").arg(&omitted).arg(&graph));
@@ -922,7 +893,7 @@ fn schema_apply_json_renames_type_and_updates_snapshot() {
 
     let renamed_schema = fs::read_to_string(fixture("test.pg"))
         .unwrap()
-        .replace("node Person {\n", "node Human @rename_from(\"Person\") {\n")
+        .replace("node Person {\n", "node Human @rename_from(Person) {\n")
         .replace("edge Knows: Person -> Person", "edge Knows: Human -> Human")
         .replace(
             "edge WorksAt: Person -> Company",
@@ -964,7 +935,7 @@ fn schema_apply_json_renames_property_and_updates_catalog() {
 
     let renamed_schema = fs::read_to_string(fixture("test.pg"))
         .unwrap()
-        .replace("age: I32?", "years: I32? @rename_from(\"age\")");
+        .replace("age: I32?", "years: I32? @rename_from(age)");
     fs::write(&schema_path, renamed_schema).unwrap();
 
     let output = output_success(
@@ -1596,6 +1567,92 @@ fn operator_config_clean_slate_refuses_legacy_and_ambiguous_documents() {
             .arg("--operator-config")
             .arg(home.path().join("missing.yaml"))
             .args(["config", "validate"]),
+    );
+}
+
+/// `version` is the operator file's contract. Commands read a file with
+/// fields this CLI does not know and ignore them; `config validate` refuses
+/// them, and so does every edit, which would otherwise drop them, leaving the
+/// file as it was. A file of another version refuses, naming the one read.
+#[test]
+fn operator_file_fields_this_cli_does_not_know_are_read_but_never_validated_or_edited() {
+    let home = tempdir().unwrap();
+    let config = home.path().join("config.yaml");
+    let source = "version: 1\nstudio: {theme: dark}\ntargets:\n  s:\n    kind: server\n    \
+                  endpoint: https://graph.example\n    auth: {provider: anonymous}\n    \
+                  colour: blue\n    default_graph: kb\n";
+    fs::write(&config, source).unwrap();
+    let invoke = |args: &[&str]| {
+        let mut command = cli();
+        command.env("OMNIGRAPH_HOME", home.path()).args(args);
+        command
+    };
+    let listed = parse_stdout_json(&output_success(&mut invoke(&["target", "list", "--json"])));
+    assert_eq!(
+        listed,
+        serde_json::json!({"s": {"kind": "server", "endpoint": "https://graph.example/",
+            "auth": {"provider": "anonymous"}, "default_graph": "kb"}})
+    );
+    let target =
+        r#"{"kind":"server","endpoint":"https://other.example","auth":{"provider":"anonymous"}}"#;
+    for (args, stdin) in [
+        (vec!["config", "validate"], None),
+        (vec!["config", "rename-target", "s", "t"], None),
+        (vec!["target", "add", "t"], Some(target)),
+    ] {
+        let output = invoke(&args)
+            .write_stdin(stdin.unwrap_or_default())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("studio, targets.s.colour"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("Update omnigraph"), "{args:?}: {stderr}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), source, "{args:?}");
+    }
+
+    // A target piped to `target add` is written as read, so one with a field
+    // this CLI does not know refuses too.
+    fs::write(&config, "version: 1\n").unwrap();
+    let output = invoke(&["target", "add", "t"])
+        .write_stdin(target.replace(r#""kind""#, r#""colour":"blue","kind""#))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("colour"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "version: 1\n");
+
+    // A key given twice is refused, at any depth, rather than read as its
+    // last value.
+    for duplicated in [
+        target.replace(
+            r#""endpoint""#,
+            r#""endpoint":"https://first.example","endpoint""#,
+        ),
+        target.replace(
+            r#""provider":"anonymous""#,
+            r#""provider":"anonymous","provider":"anonymous""#,
+        ),
+    ] {
+        let output = invoke(&["target", "add", "t"])
+            .write_stdin(duplicated.clone())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{duplicated}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("duplicate field"), "{duplicated}: {stderr}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "version: 1\n");
+    }
+
+    fs::write(&config, "version: 2\ntargets: {s: {kind: satellite}}\n").unwrap();
+    let output = output_failure(&mut invoke(&["target", "list"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the operator file is version 2, and this omnigraph reads version 1"),
+        "{stderr}"
     );
 }
 

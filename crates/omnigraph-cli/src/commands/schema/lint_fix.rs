@@ -16,8 +16,8 @@ use std::sync::Arc;
 use color_eyre::eyre::{Result, bail, eyre};
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::{
-    FixOptions, FixReport, FixStatus, QueryLintOutput, QueryLintSchemaSource, QueryLintStatus,
-    fix_source, lint_query_file,
+    Applicability, FixOptions, FixReport, FixStatus, QueryLintOutput, QueryLintSchemaSource,
+    QueryLintStatus, fix_source, lint_query_file,
 };
 use serde::Serialize;
 
@@ -354,13 +354,15 @@ fn write_human(run: &FixRun, bundle: bool, out: &mut dyn Write) -> Result<()> {
                         None => writeln!(out, "  error[{}]: {}", d.code, d.message)?,
                     }
                     if let Some(fix) = &d.fix {
-                        let review = d.suggestion.as_ref().is_some_and(|s| {
-                            s.applicability == omnigraph_compiler::Applicability::NeedsReview
-                        });
-                        let note = if review {
-                            " (printed for review; --review-fixes applies it)"
-                        } else {
-                            ""
+                        // A fix with no edit is guidance `--fix` cannot
+                        // apply; the listing never presents it as one it can.
+                        let note = match d.suggestion.as_deref() {
+                            Some(s) if s.edits.is_empty() => " (no edit; write it by hand)",
+                            None => " (no edit; write it by hand)",
+                            Some(s) if s.applicability == Applicability::NeedsReview => {
+                                " (printed for review; --review-fixes applies it)"
+                            }
+                            Some(_) => "",
                         };
                         writeln!(out, "  fix: {fix}{note}")?;
                     }

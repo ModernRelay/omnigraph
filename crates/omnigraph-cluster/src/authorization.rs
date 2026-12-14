@@ -540,15 +540,18 @@ pub(crate) async fn authorize_candidate(
                 // absent graph; it must never be recreated to inspect recovery.
                 continue;
             }
-            Omnigraph::ensure_no_pending_recovery_with_storage(root, backend.graph_storage(root)?)
-                .await
-                .map_err(|error| {
-                    refusal(
-                        "policy_recovery_required",
-                        graph_address(&graph),
-                        error.to_string(),
-                    )
-                })?;
+            Omnigraph::ensure_no_pending_recovery_with_storage(
+                root,
+                backend.graph_storage(root).await?,
+            )
+            .await
+            .map_err(|error| {
+                refusal(
+                    "policy_recovery_required",
+                    graph_address(&graph),
+                    error.to_string(),
+                )
+            })?;
         }
         Some(policies)
     };

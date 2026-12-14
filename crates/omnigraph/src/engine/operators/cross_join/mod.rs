@@ -169,17 +169,8 @@ impl Streamed for Pairs {
         })
     }
 
-    fn finish<'a>(
-        &'a mut self,
-        _memory: &'a Arc<WorkMemory>,
-        sender: &'a BatchSender,
-    ) -> BoxFuture<'a, DfResult<()>> {
-        Box::pin(async move {
-            match self.buffer.as_mut() {
-                Some((buffer, _)) => buffer.finish(sender).await,
-                None => Ok(()),
-            }
-        })
+    fn pairs(&mut self) -> Option<&mut PairBuffer> {
+        self.buffer.as_mut().map(|(buffer, _)| buffer)
     }
 }
 

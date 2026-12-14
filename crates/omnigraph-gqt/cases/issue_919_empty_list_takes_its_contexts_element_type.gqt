@@ -42,7 +42,7 @@ query insert_empty() {
 
 --- mutate
 query update_empty() {
-    match { $t: T } where $t.k = "b"
+    match { $t: T, $t.k = "b" }
     update $t set { ints: [], bools: [] }
 }
 --- expect affected: nodes=1 edges=0
@@ -85,7 +85,7 @@ e.ints: [I64]?
 
 --- query
 query in_empty() {
-    match { $t: T } where $t.n in []
+    match { $t: T, $t.n in [] }
     return { $t.k }
 }
 --- expect unordered
@@ -94,7 +94,7 @@ t.k: String
 
 --- query
 query not_in_empty() {
-    match { $t: T } where not ($t.n in [])
+    match { $t: T, not ($t.n in []) }
     return { $t.k }
 }
 --- expect unordered
@@ -105,8 +105,8 @@ t.k: String
 
 --- query
 query coalesce_empty() {
-    match { $t: T } where $t.k = "b"
-    return { $t.k, coalesce($t.floats, []) as floats }
+    match { $t: T, $t.k = "b" }
+    return { $t.k, coalesce($t.floats, []) as $floats }
 }
 --- expect unordered
 {"t.k":"b","floats":[]}
@@ -116,7 +116,7 @@ floats: [F64]
 
 --- query
 query default_empty($xs: [I64] = []) {
-    match { $t: T } where $t.n in $xs
+    match { $t: T, $t.n in $xs }
     return { $t.k }
 }
 --- expect unordered
@@ -126,6 +126,6 @@ t.k: String
 --- query
 query nothing_fixes_it() {
     match { $t: T }
-    return { [] as xs }
+    return { [] as $xs }
 }
 --- expect error: T7: nothing fixes the element type of this empty list

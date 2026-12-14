@@ -4,6 +4,7 @@
 use super::*;
 
 use super::operators::memory::WorkMemory;
+use super::planned_scans::{PlannedScans, ScanPlanKey};
 use crate::instrumentation::record_node_scan_projection;
 use crate::table_store::{PlannedScan, ScanTuning, TableStore};
 use arrow_schema::SchemaRef;
@@ -221,18 +222,77 @@ impl<'n> NodeRead<'n> {
         self.filter_expr.is_none()
     }
 
-    pub(super) fn plan_with_filter(
+    /// What fixes the Lance plan of this read as an unranked pipeline reads it
+    /// with `batch` and `limit`, or `None` where the plan is not one a key can
+    /// stand for (a read proven empty, which builds no plan). Every setting
+    /// `configure` applies to such a read, and the recheck the plan applies
+    /// above it, is a member of the key.
+    fn plan_key(&self, batch: (usize, usize), limit: Option<i64>) -> Option<ScanPlanKey> {
+        if self.proven_empty {
+            return None;
+        }
+        Some(ScanPlanKey {
+            dataset_uri: self.ds.uri().to_string(),
+            dataset_version: self.ds.version().version,
+            filter: self.filter_expr.clone(),
+            recheck: self.recheck.clone(),
+            projection: self
+                .columns
+                .read_projection()
+                .map(|columns| columns.into_iter().map(str::to_string).collect()),
+            scalar_index: self.scalar_index,
+            batch,
+            limit,
+        })
+    }
+
+    /// The plan an unranked pipeline executes: the one planning built under
+    /// the same key if `planned` still holds it, else a fresh one.
+    pub(super) fn unranked_plan(
         &self,
+        batch: (usize, usize),
+        limit: Option<i64>,
+        planned: &PlannedScans,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+    > {
+        if let Some(plan) = self
+            .plan_key(batch, limit)
+            .and_then(|key| planned.take(&key))
+        {
+            return Box::pin(futures::future::ready(Ok(plan)));
+        }
+        self.plan(Some(batch), move |scanner| {
+            if let Some(rows) = limit {
+                scanner.limit(rows)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The Lance plan of this read, planned as an unranked pipeline will run
+    /// it with `batch`, and the filter Lance holds: the access planning
+    /// inspects. The plan is left in `planned` for the run to take.
+    pub(super) fn plan_inspected(
+        &self,
+        batch: (usize, usize),
+        planned: &PlannedScans,
     ) -> futures::future::BoxFuture<'static, Result<PlannedScan>> {
         let (projection, added) = self.lance_projection();
-        let planned =
-            TableStore::scan_plan_with_filter(&self.ds, projection.as_deref(), |scanner| {
-                self.configure(scanner, None)
-            });
+        let key = self.plan_key(batch, None);
+        let planned = planned.clone();
+        let built = TableStore::scan_plan_with_filter(&self.ds, projection.as_deref(), |scanner| {
+            self.configure(scanner, Some(batch))
+        });
         let recheck = self.recheck.clone();
         Box::pin(async move {
-            let (plan, filter) = planned.await?;
-            Ok((with_recheck(plan, recheck.as_ref(), &added)?, filter))
+            let (plan, filter) = built.await?;
+            let plan = with_recheck(plan, recheck.as_ref(), &added)?;
+            if let Some(key) = key {
+                planned.keep(key, Arc::clone(&plan));
+            }
+            Ok((plan, filter))
         })
     }
 

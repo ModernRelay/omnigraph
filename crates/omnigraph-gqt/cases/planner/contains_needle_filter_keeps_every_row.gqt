@@ -35,8 +35,7 @@ node Passage {
 
 --- query
 query literal_needles_with_passage_written_first() {
-    match { $p: Passage, let $ms = { match { $m: Matter } return { $m } }, from $ms }
-    where contains($p.text, $m.number) and $m.mid != "m-empty"
+    match { $p: Passage, let $ms = { match { $m: Matter } return { $m } }, from $ms, contains($p.text, $m.number) and $m.mid != "m-empty" }
     return { $m.mid, $p.pid }
 }
 
@@ -57,8 +56,7 @@ pass join_algorithm
 
 --- query
 query empty_needle() {
-    match { $m: Matter, $p: Passage }
-    where contains($p.text, $m.number) and $m.mid = "m-empty"
+    match { $m: Matter, $p: Passage, contains($p.text, $m.number) and $m.mid = "m-empty" }
     return { $m.mid, $p.pid }
 }
 
@@ -76,8 +74,7 @@ p.pid: String
 
 --- query
 query null_needles_only() {
-    match { $m: Matter, $p: Passage }
-    where contains($p.text, $m.number) and $m.mid = "m-null"
+    match { $m: Matter, $p: Passage, contains($p.text, $m.number) and $m.mid = "m-null" }
     return { $m.mid, $p.pid }
 }
 
@@ -89,10 +86,9 @@ p.pid: String
 
 --- query
 query contains_inside_an_or() {
-    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps }
-    where (contains($p.text, $m.number) or $p.pid = "p-digit")
+    match { $m: Matter, let $ps = { match { $p: Passage } return { $p } }, from $ps, (contains($p.text, $m.number) or $p.pid = "p-digit")
       and $m.mid != "m-empty"
-      and $m.mid != "m-null"
+      and $m.mid != "m-null" }
     return { $m.mid, $p.pid }
 }
 

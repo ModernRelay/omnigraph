@@ -6,23 +6,14 @@ use color_eyre::eyre::Result;
 use tokio::runtime::Runtime;
 
 fn main() -> Result<std::process::ExitCode> {
+    let runtime = Runtime::new()?;
     // A refusal explains its fix without environment or source-location footers.
     color_eyre::config::HookBuilder::default()
         .display_env_section(false)
         .display_location_section(false)
         .install()?;
-    // The process CPU budget sizes every pool, the runtime included, before
-    // any thread exists (`omnigraph::cpu_budget`). A query compiles and runs on
-    // the runtime's threads, with their default stacks: every walk over a deep
-    // query grows its own.
-    let runtime = match omnigraph_server::process_runtime::init() {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            let _ = writeln!(std::io::stderr(), "Error: {error}");
-            return Ok(std::process::ExitCode::from(1));
-        }
-    };
-    let code = match runtime.block_on(omnigraph_cli::app::run_from(std::env::args_os())) {
+    let args: Vec<_> = std::env::args_os().collect();
+    let code = match runtime.block_on(omnigraph_cli::app::run_from(args.clone())) {
         Ok(completion) => completion.code(),
         Err(error) => {
             // Reported as returning it from `main` would, but with the exit
@@ -31,6 +22,11 @@ fn main() -> Result<std::process::ExitCode> {
             omnigraph_cli::app::exit_code(&error)
         }
     };
+    // After every report of the failure, whichever path wrote it. A closed
+    // stderr loses the hint, never the exit.
+    if code != 0 && omnigraph_cli::app::hints_skill(&args) {
+        let _ = writeln!(std::io::stderr(), "{}", omnigraph_cli::app::SKILL_HINT);
+    }
     finish_runtime(runtime, code);
     Ok(std::process::ExitCode::from(code as u8))
 }

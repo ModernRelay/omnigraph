@@ -12,7 +12,7 @@ environments:
 --- schema
 node Note {
     slug: String @key
-    body: String @index(fulltext, analyzer = "standard_folded_v1")
+    body: String @index(fulltext, analyzer: standard_folded_v1)
 }
 
 --- seed
@@ -42,7 +42,7 @@ n.slug: String
 --- query
 query distinct_literal_order($q: String) {
     match { let $pop = { match { $n: Note } return { $n } }, from bm25($pop, $n.body, $q) as $score }
-    return distinct { $n.slug, 1 as one }
+    return distinct { $n.slug, 1 as $one }
     order { 1 }
     limit 3
 }

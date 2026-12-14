@@ -51,8 +51,7 @@ edge Cites: Doc -> Doc
 
 --- query
 query cited_by_the_top_ranked() {
-    match { $a: Doc, $a cites $b, $b: Doc }
-    where $a.rank > 19
+    match { $a: Doc, $a cites $b, $b: Doc, $a.rank > 19 }
     return { $a.slug, $b.slug }
 }
 
@@ -71,8 +70,7 @@ decision expand_mode $a $b: indexed_scan
 
 --- query
 query cited_by_one_doc() {
-    match { $a: Doc, $a cites $b, $b: Doc }
-    where $a.slug = "d20"
+    match { $a: Doc, $a cites $b, $b: Doc, $a.slug = "d20" }
     return { $a.slug, $b.slug }
 }
 
@@ -89,8 +87,7 @@ decision access_path $b: id_lookup
 
 --- query
 query within_two_citations() {
-    match { $a: Doc, $a cites{1,2} $b, $b: Doc }
-    where $a.rank > 19
+    match { $a: Doc, $a cites{1,2} $b, $b: Doc, $a.rank > 19 }
     return { $b.slug }
 }
 
@@ -107,8 +104,7 @@ decision expand_mode $a $b: csr
 
 --- query
 query top_two_titles() {
-    match { $d: Doc }
-    where $d.rank > 18
+    match { $d: Doc, $d.rank > 18 }
     return { $d.slug, $d.title }
     order { $d.rank desc }
     limit 2
@@ -128,8 +124,7 @@ decision late_materialization $d: late
 
 --- query
 query top_five_titles() {
-    match { $d: Doc }
-    where $d.rank > 18
+    match { $d: Doc, $d.rank > 18 }
     return { $d.slug, $d.title }
     order { $d.rank desc }
     limit 5
@@ -149,12 +144,10 @@ decision late_materialization $d: early
 
 --- query
 query low_docs_the_top_doc_does_not_cite() {
-    match { $d: Doc }
-    where $d.rank < 3
+    match { $d: Doc, $d.rank < 3
       and not exists {
-        $c: Doc, $c cites $d
-        where $c.slug = "d20"
-      }
+        $c: Doc, $c cites $d, $c.slug = "d20"
+      } }
     return { $d.slug }
 }
 
@@ -170,12 +163,10 @@ decision anti_join_strategy $d: key_set
 
 --- query
 query one_doc_two_docs_do_not_cite() {
-    match { $d: Doc }
-    where $d.slug = "d03"
+    match { $d: Doc, $d.slug = "d03"
       and not exists {
-        $c: Doc, $c cites $d
-        where $c.slug in ["d20", "d19"]
-      }
+        $c: Doc, $c cites $d, $c.slug in ["d20", "d19"]
+      } }
     return { $d.slug }
 }
 

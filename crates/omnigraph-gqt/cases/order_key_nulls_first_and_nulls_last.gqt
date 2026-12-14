@@ -266,7 +266,7 @@ p.city: String?
 --- query
 query groups_nulls_last_limit() {
     match { $p: Person }
-    return { $p.city, count($p) as n }
+    return { $p.city, count($p) as $n }
     order { $p.city nulls last }
     limit 2
 }
@@ -282,7 +282,7 @@ n: I64
 --- query
 query groups_desc_nulls_first_limit() {
     match { $p: Person }
-    return { $p.city, count($p) as n }
+    return { $p.city, count($p) as $n }
     order { $p.city desc nulls first }
     limit 2
 }
@@ -298,8 +298,8 @@ n: I64
 --- query
 query alias_key_nulls_last() {
     match { $p: Person }
-    return { $p.name, $p.age as age }
-    order { age desc nulls last, $p.name }
+    return { $p.name, $p.age as $age }
+    order { $age desc nulls last, $p.name }
     limit 4
 }
 
@@ -317,9 +317,9 @@ age: I32?
 query correlated_youngest_friend_nulls_last() {
     match {
         $p: Person,
-        from { match { $f: Person, $p knows $f } return { $f, $f.age as age } order { $f.age nulls last } limit 1 },
+        from { match { $f: Person, $p knows $f } return { $f, $f.age as $age } order { $f.age nulls last } limit 1 },
     }
-    return { $p.name, $f.name as friend, $age }
+    return { $p.name, $f.name as $friend, $age }
 }
 
 --- expect unordered
@@ -336,9 +336,9 @@ age: I32?
 query correlated_oldest_friend_nulls_first() {
     match {
         $p: Person,
-        from { match { $f: Person, $p knows $f } return { $f, $f.age as age } order { $f.age desc nulls first } limit 1 },
+        from { match { $f: Person, $p knows $f } return { $f, $f.age as $age } order { $f.age desc nulls first } limit 1 },
     }
-    return { $p.name, $f.name as friend, $age }
+    return { $p.name, $f.name as $friend, $age }
 }
 
 --- expect unordered

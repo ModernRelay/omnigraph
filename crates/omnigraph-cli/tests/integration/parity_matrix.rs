@@ -323,7 +323,7 @@ fn parity_ranked_query_ranking() {
     let queries = p._temp.path().join("ranked.gq");
     std::fs::write(
         &queries,
-        "query ranked($q: String) {\n    match { let $pop = { match { $p: Person } return { $p } }, from bm25($pop, $p.name, $q) as $score }\n    return { $p.name, $score as relevance }\n    order { $score desc }\n    limit 2\n}\n",
+        "query ranked($q: String) {\n    match { let $pop = { match { $p: Person } return { $p } }, from bm25($pop, $p.name, $q) as $score }\n    return { $p.name, $score as $relevance }\n    order { $score desc }\n    limit 2\n}\n",
     )
     .unwrap();
     let (l, r) = p.run(&[
@@ -522,7 +522,7 @@ fn parity_mutate() {
     let (l, r) = p.run(&[
         "mutate",
         "-e",
-        "query no_match() { match { $x: Person } where $x.name = \"Nobody\"  update $x set { age: 99 } }",
+        "query no_match() { match { $x: Person, $x.name = \"Nobody\" }  update $x set { age: 99 } }",
         "--json",
     ]);
     assert_parity("no-op mutate", &l, &r);
@@ -913,7 +913,7 @@ fn parity_load() {
             Some(&serde_json::Value::Null),
             "{arm}"
         );
-        let body: omnigraph_api_types::GraphBatchLoadOutput =
+        let body: omnigraph_api_types::LoadReportOutput =
             serde_json::from_value(payload.clone()).unwrap();
         assert_eq!(serde_json::to_value(&body).unwrap(), payload, "{arm}");
     }

@@ -1,6 +1,6 @@
 # issue: none
-# notes: Membership in a `[String]` property is `<value> in $p.tags` in
-# notes: `where`, with a literal and with a parameter; a list compared with
+# notes: Membership in a `[String]` property is the test `<value> in $p.tags`,
+# notes: with a literal and with a parameter; a list compared with
 # notes: the property for equality is refused with T7, and a list parameter
 # notes: as the needle of `in` is refused with T7.
 
@@ -25,7 +25,7 @@ node Person {
 
 --- query
 query literal_membership() {
-    match { $p: Person } where "rust" in $p.tags
+    match { $p: Person, "rust" in $p.tags }
     return { $p.slug }
 }
 
@@ -37,7 +37,7 @@ p.slug: String
 
 --- query
 query parameter_membership($tag: String) {
-    match { $p: Person } where $tag in $p.tags
+    match { $p: Person, $tag in $p.tags }
     return { $p.slug }
 }
 
@@ -53,7 +53,7 @@ p.slug: String
 
 --- query
 query list_literal_refused() {
-    match { $p: Person } where $p.tags = ["rust"]
+    match { $p: Person, $p.tags = ["rust"] }
     return { $p.slug }
 }
 
@@ -61,7 +61,7 @@ query list_literal_refused() {
 
 --- query
 query list_parameter_refused($tags: [String]) {
-    match { $p: Person } where $tags in $p.tags
+    match { $p: Person, $tags in $p.tags }
     return { $p.slug }
 }
 

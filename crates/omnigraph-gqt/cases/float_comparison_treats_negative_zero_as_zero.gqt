@@ -1,11 +1,14 @@
 # issue: none
 # notes: A comparison treats `-0.0` and `0.0` as equal, as IEEE 754 does, whether
 # notes: the filter runs in the scan or in memory behind a `let` that can fail, so a
-# notes: `let` never changes which rows a `where` keeps. The zero-divisor test
+# notes: `let` never changes which rows a test keeps. The zero-divisor test
 # notes: follows comparison (`E2`). The fixed value order keeps the two apart: a
 # notes: sort puts `-0.0` before `0.0`, and `distinct`, a group key (`F64` and `F32`,
 # notes: alone and beside another key) and a correlated read's grouping keep both, where
-# notes: DataFusion 55's grouping folds `-0.0` into `0.0`.
+# notes: DataFusion 55's grouping folds `-0.0` into `0.0`. `min` and `max` take the
+# notes: least and greatest value in that order (`-0.0` before `0.0`) over a group, the
+# notes: whole read and a correlated block, where DataFusion's grouped extremum kept
+# notes: the zero it met first.
 
 --- runner
 timeout_ms: 10000
@@ -33,8 +36,7 @@ edge Knows: Person -> Person { weight: F64? }
 
 --- query
 query not_zero_in_the_scan() {
-    match { $p: Person }
-    where $p.score != 0.0
+    match { $p: Person, $p.score != 0.0 }
     return { $p.handle }
 }
 
@@ -47,8 +49,7 @@ p.handle: String
 
 --- query
 query not_zero_behind_a_let_that_can_fail() {
-    match { $p: Person, let $x = $p.score - 2.0 }
-    where $p.score != 0.0
+    match { $p: Person, let $x = $p.score - 2.0, $p.score != 0.0 }
     return { $p.handle }
 }
 
@@ -61,8 +62,7 @@ p.handle: String
 
 --- query
 query below_zero_behind_a_let_that_can_fail() {
-    match { $p: Person, let $x = $p.score - 2.0 }
-    where $p.score < 0.0
+    match { $p: Person, let $x = $p.score - 2.0, $p.score < 0.0 }
     return { $p.handle }
 }
 
@@ -73,8 +73,7 @@ p.handle: String
 
 --- query
 query equal_to_negative_zero() {
-    match { $p: Person }
-    where $p.score = -0.0
+    match { $p: Person, $p.score = -0.0 }
     return { $p.handle }
 }
 
@@ -87,8 +86,7 @@ p.handle: String
 
 --- query
 query in_a_list_behind_a_let_that_can_fail() {
-    match { $p: Person, let $x = $p.rating * 2.0 }
-    where $p.rating in [0.0]
+    match { $p: Person, let $x = $p.rating * 2.0, $p.rating in [0.0] }
     return { $p.handle }
 }
 
@@ -101,8 +99,7 @@ p.handle: String
 
 --- query
 query an_edge_weight_of_negative_zero_equals_zero() {
-    match { $a: Person, $a $k:knows $b, let $w = $k.weight + 1.0 }
-    where $k.weight = 0.0
+    match { $a: Person, $a $k:knows $b, let $w = $k.weight + 1.0, $k.weight = 0.0 }
     return { $b.handle }
 }
 
@@ -130,8 +127,7 @@ p.handle: String
 
 --- query
 query distinct_keeps_both_zeros() {
-    match { $p: Person }
-    where $p.score <= 0.0
+    match { $p: Person, $p.score <= 0.0 }
     return distinct { $p.score }
 }
 
@@ -144,8 +140,7 @@ p.score: F64?
 
 --- query
 query distinct_keeps_both_f32_zeros() {
-    match { $p: Person }
-    where $p.rating <= 0.0
+    match { $p: Person, $p.rating <= 0.0 }
     return distinct { $p.rating }
 }
 
@@ -158,9 +153,8 @@ p.rating: F32?
 
 --- query
 query a_group_key_keeps_both_zeros() {
-    match { $p: Person }
-    where $p.score <= 0.0
-    return { $p.score, $p.rating, count($p) as n }
+    match { $p: Person, $p.score <= 0.0 }
+    return { $p.score, $p.rating, count($p) as $n }
 }
 
 --- expect unordered
@@ -176,9 +170,9 @@ n: I64
 query a_correlated_read_groups_both_zeros() {
     match {
         $a: Person,
-        from { match { $b: Person } where $b.score <= 0.0 return { $b.score as s, count($b) as n } }
+        from { match { $b: Person, $b.score <= 0.0 } return { $b.score as $s, count($b) as $n } },
+        $a.handle = "p1"
     }
-    where $a.handle = "p1"
     return { $s, $n }
 }
 
@@ -191,10 +185,56 @@ s: F64?
 n: I64
 
 --- query
-query a_negative_zero_divisor_is_a_zero_divisor() {
+query min_and_max_of_a_group_take_the_fixed_value_order() {
     match { $p: Person }
-    where $p.handle = "p5"
-    return { 1.0 / $p.score as r }
+    return { $p.score <= 0.0 as $nonpositive, min($p.score) as $smallest, max($p.score) as $largest, min($p.rating) as $least_rating, max($p.rating) as $greatest_rating }
+}
+
+--- expect unordered
+{"nonpositive":true,"smallest":-0.0,"largest":0.0,"least_rating":-0.0,"greatest_rating":0.0}
+{"nonpositive":false,"smallest":1.5,"largest":2.0,"least_rating":1.5,"greatest_rating":2.0}
+
+--- expect shape
+nonpositive: Bool?
+smallest: F64?
+largest: F64?
+least_rating: F32?
+greatest_rating: F32?
+
+--- query
+query min_and_max_of_the_read_take_the_fixed_value_order() {
+    match { $p: Person, $p.score <= 0.0 }
+    return { min($p.score) as $smallest, max($p.score) as $largest, min($p.rating) as $least_rating, max($p.rating) as $greatest_rating }
+}
+
+--- expect unordered
+{"smallest":-0.0,"largest":0.0,"least_rating":-0.0,"greatest_rating":0.0}
+
+--- expect shape
+smallest: F64?
+largest: F64?
+least_rating: F32?
+greatest_rating: F32?
+
+--- query
+query min_and_max_of_a_block_take_the_fixed_value_order() {
+    match { $a: Person, $a.handle = "p1" }
+    return { min($o.score) { $o: Person, $o.score <= $a.score - 1.5 } as $smallest, max($o.score) { $o: Person, $o.score <= $a.score - 1.5 } as $largest, min($o.rating) { $o: Person, $o.rating <= $a.rating - 1.5 } as $least_rating, max($o.rating) { $o: Person, $o.rating <= $a.rating - 1.5 } as $greatest_rating }
+}
+
+--- expect unordered
+{"smallest":-0.0,"largest":0.0,"least_rating":-0.0,"greatest_rating":0.0}
+
+--- expect shape
+smallest: F64?
+largest: F64?
+least_rating: F32?
+greatest_rating: F32?
+
+--- query
+query a_negative_zero_divisor_is_a_zero_divisor() {
+    match { $p: Person, $p.handle = "p5" }
+    return { 1.0 / $p.score as $r }
 }
 
 --- expect error: E2

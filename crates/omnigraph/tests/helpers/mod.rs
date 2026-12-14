@@ -54,17 +54,17 @@ query add_friend($from: String, $to: String) {
 }
 
 query set_age($name: String, $age: I32) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     update $x set { age: $age }
 }
 
 query remove_person($name: String) {
-    match { $x: Person } where $x.name = $name
+    match { $x: Person, $x.name = $name }
     delete $x
 }
 
 query remove_friendship($from: String) {
-    match { $x: Knows } where $x.@src = $from
+    match { $x: Knows, $x.@src = $from }
     delete $x
 }
 

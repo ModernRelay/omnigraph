@@ -303,10 +303,19 @@ pub fn stdout_string(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).unwrap()
 }
 
-/// Machine output may still carry the mandatory resolved-target line on stderr.
+/// The line every failed command ends stderr with, `omnigraph skill` aside.
+pub const SKILL_HINT: &str = "hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors";
+
+/// Machine output may still carry the mandatory resolved-target line on
+/// stderr, and a failed command ends it with the skill hint.
 pub fn only_target_report(output: &Output) -> bool {
-    String::from_utf8_lossy(&output.stderr)
-        .lines()
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut lines = stderr.lines().collect::<Vec<_>>();
+    if !output.status.success() && lines.pop() != Some(SKILL_HINT) {
+        return false;
+    }
+    lines
+        .iter()
         .all(|line| line.starts_with("target ") || line.starts_with("profile "))
 }
 
@@ -489,6 +498,16 @@ impl TestServer {
         read_stderr(&self.stderr_log)
     }
 
+    /// Stop on SIGTERM and wait for the exit: the graceful shutdown releases
+    /// the cluster's lock, which the kill of [`Self::stop`] never does.
+    #[cfg(unix)]
+    pub fn stop_cleanly(mut self) -> String {
+        let signalled = unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(signalled, 0, "SIGTERM reaches the test server");
+        self.child.wait().expect("reap test server");
+        read_stderr(&self.stderr_log)
+    }
+
     /// Everything the server wrote to stderr so far; the diagnostic of a
     /// request that died mid-stream lives here, not in the client's error.
     pub fn stderr(&self) -> String {
@@ -633,6 +652,92 @@ pub fn spawn_server_with_cluster_default_stack(
         command.env(name, value);
     }
     spawn_server_process(command)
+}
+
+/// Cluster boot on the storage root `root`, read through the applied cluster
+/// root `base` (`--base`): `root` holds only what this server writes.
+pub fn spawn_server_with_cluster_base(root: &Path, base: &Path) -> TestServer {
+    let uri = |path: &Path| format!("file://{}", fs::canonicalize(path).unwrap().display());
+    let mut command = server_process();
+    command
+        .arg("--cluster")
+        .arg(uri(root))
+        .arg("--base")
+        .arg(uri(base))
+        .arg("--unauthenticated");
+    spawn_server_process(command)
+}
+
+/// [`spawn_server_with_cluster_base`] under credentials: no
+/// `--unauthenticated`, and `envs` in the server's environment.
+pub fn spawn_server_with_cluster_base_env(
+    root: &Path,
+    base: &Path,
+    envs: &[(&str, &str)],
+) -> TestServer {
+    let uri = |path: &Path| format!("file://{}", fs::canonicalize(path).unwrap().display());
+    let mut command = server_process();
+    command
+        .arg("--cluster")
+        .arg(uri(root))
+        .arg("--base")
+        .arg(uri(base));
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    spawn_server_process(command)
+}
+
+/// What the server prints when `args` make it refuse to start. Panics when
+/// it starts, or when it has not exited within the deadline.
+pub fn server_start_refusal(args: &[&str]) -> String {
+    let stderr_log = NamedTempFile::new().unwrap();
+    let mut child = server_process()
+        .args(args)
+        .args(["--bind", "127.0.0.1:0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_log.reopen().unwrap()))
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the server did not refuse {args:?} within the deadline; stderr:\n{}",
+                read_stderr(&stderr_log)
+            );
+        }
+        sleep(Duration::from_millis(5));
+    };
+    let stderr = read_stderr(&stderr_log);
+    assert!(
+        !status.success(),
+        "the server refuses {args:?}; it exited {status} with stderr:\n{stderr}"
+    );
+    stderr
+}
+
+/// Every file under `root` with its bytes, keyed by its path under `root`.
+pub fn tree_bytes(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                files.insert(relative, fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
 }
 
 /// Cluster boot with the server process's cwd set explicitly — used to prove
@@ -1018,7 +1123,7 @@ node Person {
         root.join("people.gq"),
         r#"
 query find_person($name: String) {
-  match { $p: Person } where $p.name = $name
+  match { $p: Person, $p.name = $name }
   return { $p.name, $p.age }
 }
 "#,
@@ -1147,7 +1252,7 @@ node Service {
         root.join("services.gq"),
         r#"
 query find_service($name: String) {
-  match { $s: Service } where $s.name = $name
+  match { $s: Service, $s.name = $name }
   return { $s.name }
 }
 "#,
@@ -1524,6 +1629,8 @@ pub fn scrub_volatile(value: &mut serde_json::Value) {
         "committed_at",
         "created_at",
         "timestamp",
+        // load report phase durations
+        "timings",
         // transport / location
         "uri",
         "path",

@@ -33,8 +33,7 @@ edge Knows: Person -> Person {
 
 --- query
 query connected_directional($name: String) {
-    match { $p: Person, $p knows $f }
-    where $p.name = $name
+    match { $p: Person, $p knows $f, $p.name = $name }
     return { $f.name }
 }
 
@@ -49,8 +48,7 @@ f.name: String
 
 --- query
 query connected($name: String) {
-    match { $p: Person, $p <knows> $f }
-    where $p.name = $name
+    match { $p: Person, $p <knows> $f, $p.name = $name }
     return { $f.name }
 }
 
@@ -66,8 +64,7 @@ f.name: String
 
 --- query
 query reach_both($name: String) {
-    match { $p: Person, $p <knows>{1,2} $f }
-    where $p.name = $name
+    match { $p: Person, $p <knows>{1,2} $f, $p.name = $name }
     return { $f.name }
 }
 
@@ -83,8 +80,7 @@ f.name: String
 
 --- query
 query no_outgoing() {
-    match { $p: Person }
-    where not exists { $x: Person, $p knows $x }
+    match { $p: Person, not exists { $x: Person, $p knows $x } }
     return { $p.name }
 }
 
@@ -97,8 +93,7 @@ p.name: String
 
 --- query
 query isolated() {
-    match { $p: Person }
-    where not exists { $x: Person, $p <knows> $x }
+    match { $p: Person, not exists { $x: Person, $p <knows> $x } }
     return { $p.name }
 }
 
@@ -116,8 +111,7 @@ query add_reverse() {
 
 --- query
 query connected_after_reverse($name: String) {
-    match { $p: Person, $p <knows> $f }
-    where $p.name = $name
+    match { $p: Person, $p <knows> $f, $p.name = $name }
     return { $f.name }
 }
 

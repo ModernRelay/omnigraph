@@ -48,9 +48,9 @@ query cross_binding_filter_stays_below_traversal() {
     match {
         $m: Matter,
         let $ps = { match { $p: Passage, $p passageOfRevision $r, $r: SourceRevision } return { $p, $r } }, from $ps,
+        contains($p.text, $m.number) and $r.matter_number != $m.number,
     }
-    where contains($p.text, $m.number) and $r.matter_number != $m.number
-    return { $r.matter_number, $m.number as cited, count($p) as n }
+    return { $r.matter_number, $m.number as $cited, count($p) as $n }
     order { $r.matter_number asc }
     limit 30
 }
@@ -76,9 +76,8 @@ pass join_algorithm
 
 --- query
 query passage_reached_by_the_traversal() {
-    match { $m: Matter, let $rs = { match { $r: SourceRevision, $p: Passage, $p passageOfRevision $r } return { $r, $p } }, from $rs }
-    where contains($p.text, $m.number) and $r.matter_number != $m.number
-    return { $r.matter_number, $m.number as cited, count($p) as n }
+    match { $m: Matter, let $rs = { match { $r: SourceRevision, $p: Passage, $p passageOfRevision $r } return { $r, $p } }, from $rs, contains($p.text, $m.number) and $r.matter_number != $m.number }
+    return { $r.matter_number, $m.number as $cited, count($p) as $n }
     order { $r.matter_number asc }
     limit 30
 }

@@ -41,9 +41,8 @@ tables:
 --- query
 set query_memory_bytes = 12582912;
 query hubs() {
-    match { $a: Person }
-    where $a.name = "p00000"
-        and max($b.payload) { $b: Person, $a knows $b where $a.name = $a.name } > ""
+    match { $a: Person, $a.name = "p00000"
+        and max($b.payload) { $b: Person, $a knows $b, $a.name = $a.name } > "" }
     return { $a.name }
 }
 

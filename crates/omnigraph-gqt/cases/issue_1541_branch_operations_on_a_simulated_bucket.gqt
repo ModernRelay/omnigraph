@@ -87,7 +87,7 @@ branch create second
 
 --- mutate branch: second
 query age_alice() {
-    match { $x: Person } where $x.name = "alice"
+    match { $x: Person, $x.name = "alice" }
     update $x set { age: 31 }
 }
 

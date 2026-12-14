@@ -30,7 +30,7 @@ edge B: P -> P
 --- query
 query tied() {
     match { $p: P, $p $e:(a | b) $q }
-    return { $e.@type as t, $e.@id as i }
+    return { $e.@type as $t, $e.@id as $i }
     order { $p.name }
 }
 
@@ -46,13 +46,13 @@ i: String
 node P {
     name: String @key
 }
-edge C: P -> P @rename_from("A")
+edge C: P -> P @rename_from(A)
 edge B: P -> P
 
 --- query
 query tied() {
     match { $p: P, $p $e:(c | b) $q }
-    return { $e.@type as t, $e.@id as i }
+    return { $e.@type as $t, $e.@id as $i }
     order { $p.name }
 }
 
@@ -67,7 +67,7 @@ i: String
 --- query
 query by_edge() {
     match { $p: P, $p $e:(c | b) $q }
-    return { $e.@type as t, $e.@id as i }
+    return { $e.@type as $t, $e.@id as $i }
     order { $e }
 }
 
@@ -82,7 +82,7 @@ i: String
 --- query
 query by_type_name() {
     match { $p: P, $p $e:(c | b) $q }
-    return { $e.@type as t, $e.@id as i }
+    return { $e.@type as $t, $e.@id as $i }
     order { $e.@type }
 }
 
@@ -97,7 +97,7 @@ i: String
 --- query
 query edges() {
     match { $p: P, $p $e:(c | b) $q }
-    return { count($e) as n, count(distinct $e.@id) as ids }
+    return { count($e) as $n, count(distinct $e.@id) as $ids }
 }
 
 --- expect unordered

@@ -1,7 +1,7 @@
 # issue: none
 # notes: `stddev($x.p) { … }` and `percentile($x.p, p) { … }` are block values: per outer row, the
 # notes: aggregate over the block's rows, null where the block has too few values (no row, only
-# notes: nulls, or one value for `stddev`). A block compared in `where` keeps the outer rows whose
+# notes: nulls, or one value for `stddev`). A block compared in a test keeps the outer rows whose
 # notes: value passes; a null value passes no comparison. p may be a parameter.
 
 --- runner
@@ -48,12 +48,12 @@ edge Sells: Shop -> Sale
 query spread_per_shop($p: F64) {
     match { $h: Shop }
     return {
-        $h.name as name,
-        stddev($s.amount) { $s: Sale, $h sells $s } as sd,
-        percentile($s.amount, 0.5) { $s: Sale, $h sells $s } as median,
-        percentile($s.qty, $p) { $s: Sale, $h sells $s } as qty_at
+        $h.name as $name,
+        stddev($s.amount) { $s: Sale, $h sells $s } as $sd,
+        percentile($s.amount, 0.5) { $s: Sale, $h sells $s } as $median,
+        percentile($s.qty, $p) { $s: Sale, $h sells $s } as $qty_at
     }
-    order { name }
+    order { $name }
 }
 
 --- params
@@ -74,9 +74,8 @@ qty_at: F64?
 
 --- query
 query spread_shops() {
-    match { $h: Shop }
-    where stddev($s.amount) { $s: Sale, $h sells $s } > 1.5
-    return { $h.name as name }
+    match { $h: Shop, stddev($s.amount) { $s: Sale, $h sells $s } > 1.5 }
+    return { $h.name as $name }
 }
 
 --- expect unordered
@@ -87,9 +86,8 @@ name: String
 
 --- query
 query median_above($m: F64) {
-    match { $h: Shop }
-    where percentile($s.amount, 0.5) { $s: Sale, $h sells $s } >= $m
-    return { $h.name as name }
+    match { $h: Shop, percentile($s.amount, 0.5) { $s: Sale, $h sells $s } >= $m }
+    return { $h.name as $name }
 }
 
 --- params
@@ -105,9 +103,8 @@ name: String
 
 --- query
 query median_above($m: F64) {
-    match { $h: Shop }
-    where not (percentile($s.amount, 0.5) { $s: Sale, $h sells $s } >= $m)
-    return { $h.name as name }
+    match { $h: Shop, not (percentile($s.amount, 0.5) { $s: Sale, $h sells $s } >= $m) }
+    return { $h.name as $name }
 }
 
 --- params

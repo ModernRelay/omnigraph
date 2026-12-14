@@ -103,7 +103,7 @@ const TOOLS: &[ToolSpec] = &[
             Text("Run a read: source you write in `query` in GQ, the Omnigraph query language"),
             Guide("docs/user/queries/index.md"),
             Text(
-                ", or a stored read by `name` (see `queries`), with `params` keyed by the declared parameter names. Call `schema` before writing source. Declare every value as a typed parameter (`query people($min: I32) { match { $p: Person } where $p.age >= $min return { $p.name } }`) and pass the values in `params`; with source, `name` picks one declared query when it declares several. Reads `branch` (default `main`) or a `snapshot`, never both. A ranking (`nearest`, `bm25`, `distance`, `rrf`) is drawn with `from` over a population and named with `as` (`from nearest($pop, $d.embedding, $q, k: 10) as $distance`); `nearest` requires its window `k`, and `limit` is a separate cut. Source may also be `branch list`, `branch diff <source> [into <target>]`, `branch merge-base …`, `branch merge … dry run` or `explain query …`, sent without `branch`, `snapshot`, `name` or `params`; or `explain load csv …`, which requires `change` permission before probing source metadata and answers the accepted load plan without reading payload bytes or publishing (`branch` allowed, never `snapshot`). Mutations, stored mutations and branch writes are refused here; `mutate` runs them. Returns `rows`, `row_count` and `graph_commit_id`, plus `ranking` for a search order: `exhaustive: false` means the vector search left index partitions unsearched, so a nearer row may exist.",
+                ", or a stored read by `name` (see `queries`), with `params` keyed by the declared parameter names. Call `schema` before writing source. Declare every value as a typed parameter (`query people($min: I32) { match { $p: Person, $p.age >= $min } return { $p.name } }`) and pass the values in `params`; with source, `name` picks one declared query when it declares several. Reads `branch` (default `main`) or a `snapshot`, never both. A ranking (`nearest`, `bm25`, `distance`, `rrf`) is drawn with `from` over a population and named with `as` (`from nearest($pop, $d.embedding, $q, k: 10) as $distance`); `nearest` requires its window `k`, and `limit` is a separate cut. Source may also be `branch list`, `branch diff <source> [into <target>]`, `branch merge-base …`, `branch merge … dry run` or `explain query …`, sent without `branch`, `snapshot`, `name` or `params`; or `explain load csv …`, which requires `change` permission before probing source metadata and answers the accepted load plan without reading payload bytes or publishing (`branch` allowed, never `snapshot`). Mutations, stored mutations and branch writes are refused here; `mutate` runs them. Returns `rows`, `row_count` and `graph_commit_id`, plus `ranking` for a search order: `exhaustive: false` means the vector search left index partitions unsearched, so a nearer row may exist.",
             ),
         ],
         input: query_schema,
@@ -236,7 +236,7 @@ const TOOLS: &[ToolSpec] = &[
         name: "load",
         title: "Load NDJSON",
         description: &[Text(
-            "Load NDJSON records (`{\"type\": \"<Type>\", \"data\": {...}}` per line) into `branch` (default `main`) as one commit. `mode`: `insert` refuses an existing key, `upsert` sets the properties a record names and keeps the others, `replace` writes the whole row, `overwrite` replaces the supplied types; a retried load uses `upsert` or `replace`. Without `from` the branch must exist; with `from` a missing branch is created from it. The whole call must fit in 64 KiB; split larger loads into separate commits.",
+            "Load NDJSON records (`{\"type\": \"<Type>\", \"data\": {...}}` per line) into `branch` (default `main`) as one commit. `mode`: `insert` refuses an existing key, `upsert` sets the properties a record names and keeps the others, `replace` writes the whole row, `overwrite` replaces the supplied types; a retried load uses `upsert` or `replace`. Without `from` the branch must exist; with `from` a missing branch is created from it. The whole call must fit in 64 KiB; split larger loads into separate commits. Pass `check: true` to validate without writing.",
         )],
         input: load_schema,
         output: None,
@@ -286,7 +286,7 @@ const TOOLS: &[ToolSpec] = &[
         name: "commits_publish",
         title: "Publish a proposal",
         description: &[Text(
-            "Publish an unpublished commit, one written `as commit` (list them with `commits_list` and `listing: unpublished`), onto the branch it recorded, and return it as published. A commit already published is returned as it stands. If that branch moved past the commit's parent, the call fails with 412 and the commit can only be dropped. An unattached snapshot never publishes (409).",
+            "Publish an unpublished commit, one written `as commit` (list them with `commits_list` and `listing: unpublished`), onto the branch it recorded, and return it as $published. A commit already published is returned as it stands. If that branch moved past the commit's parent, the call fails with 412 and the commit can only be dropped. An unattached snapshot never publishes (409).",
         )],
         input: commit_schema,
         output: None,
@@ -599,6 +599,7 @@ pub(super) fn load_schema() -> Value {
             "from": text_schema("Create `branch` from this branch when it does not exist."),
             "mode": {"type": "string", "enum": ["insert", "upsert", "replace", "overwrite"], "description": "What a record does to an existing key: `insert` fails on one, `upsert` sets the properties the record names, `replace` writes the whole row, `overwrite` makes each type exactly the batch's rows."},
             "data": text_schema("NDJSON: one `{\"type\": \"<Type>\", \"data\": {...}}` record per line."),
+            "check": {"type": "boolean", "description": "Run every validation the load would, write nothing, and report what it would load (`check: true`, `commit: null`). Defaults to false."},
         }),
         &["mode", "data"],
     )

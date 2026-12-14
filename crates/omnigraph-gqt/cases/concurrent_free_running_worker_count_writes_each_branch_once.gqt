@@ -40,7 +40,7 @@ writer x4 on w${worker}: query put() { replace Chunk { slug: "cw", n: 100 } }
 writer: ok
 
 --- query
-query on_main() { match { $c: Chunk } return { count($c) as n } }
+query on_main() { match { $c: Chunk } return { count($c) as $n } }
 --- expect unordered
 {"n": 2}
 --- expect shape

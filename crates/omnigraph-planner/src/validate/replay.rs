@@ -25,14 +25,14 @@ use crate::bound::BoundPlan;
 pub const REPLAY_VERSION: u32 = 1;
 
 /// The catalogue of checks and rewrite rules acceptance applies. A rule id
-/// keeps its meaning within one version. Version 3: GQ 3's node kinds
+/// keeps its meaning within one version. Version 3: Omnigraph 0.19.0's node kinds
 /// (`TargetCut`, `Score`, `Let`, `Union`, `OptionalJoin`, `Correlate`,
 /// `Fuse`) and their checks, each conjunct held to its region among them;
 /// the `rank_bm25_scan` rule left with the native ranked `bm25` scan.
 pub const RULES_VERSION: u32 = 3;
 
 /// The compiler and operator semantics a plan was built under. Version 3:
-/// GQ 3, the language of `match` and `where`, its core operators and A3's
+/// the language of `match` and its element list, its core operators and A3's
 /// evaluation order.
 pub const SEMANTICS_VERSION: u32 = 3;
 

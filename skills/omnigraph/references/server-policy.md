@@ -30,6 +30,16 @@ owner's writes have settled,
 clear it with `cluster force-unlock <LOCK_ID>` before the next start (see
 [cluster mode](cluster.md)).
 
+`--base <URI>` beside a URI `--cluster` starts the server on an empty root as
+a graph shallow clone of the cluster at the base: it serves the base's graphs,
+policies and stored queries, writes only under `--cluster`, and never writes
+the base. Keep the base at rest (no server on it, no `cluster apply` to it)
+while a clone exists, run no other process on the clone root, and pass the same
+`--base` on every restart; a root that was served this way is refused without
+it. Such a server refuses `cluster plan` and `cluster apply` through it, and
+`--base` excludes `--bootstrap-handoff`, `--data-token-trust` and
+`--oidc-identity-trust`. It has no test on S3 yet.
+
 Shutdown is bounded by `--shutdown-grace-seconds` (else
 `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, default 25; `0` cuts off immediately). At
 SIGTERM readiness turns off and in-flight requests drain; a clean drain exits

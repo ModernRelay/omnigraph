@@ -23,8 +23,7 @@ node Person {
 
 --- query
 query joined_with_and() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where $p.age > 30 and $p.age > $q.age
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.age > 30 and $p.age > $q.age }
     return { $p.slug, $q.slug }
 }
 
@@ -44,8 +43,7 @@ filter reads [p.age, q.age]
 
 --- query
 query two_clauses() {
-    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs }
-    where $p.age > 30 and $p.age > $q.age
+    match { $p: Person, let $qs = { match { $q: Person } return { $q } }, from $qs, $p.age > 30 and $p.age > $q.age }
     return { $p.slug, $q.slug }
 }
 

@@ -32,11 +32,11 @@ edge Knows: Person -> Person
 query friend_ages() {
     match { $p: Person }
     return {
-        $p.handle as handle,
-        collect($f.age) { $f: Person, $p knows $f } as ages,
-        collect($f.handle) { $f: Person, $p knows $f } as friends
+        $p.handle as $handle,
+        collect($f.age) { $f: Person, $p knows $f } as $ages,
+        collect($f.handle) { $f: Person, $p knows $f } as $friends
     }
-    order { handle }
+    order { $handle }
 }
 
 --- expect ordered

@@ -14,7 +14,7 @@ use super::*;
 
 const SCHEMA: &str = r#"
 node Person { name: String @key  age: I32?  city: String? }
-node Doc { slug: String @key  text: String @index(fulltext, analyzer = "standard_folded_v1")  title: String? @index(fulltext, analyzer = "standard_v1")  year: I32  embedding: Vector(2)? @index }
+node Doc { slug: String @key  text: String @index(fulltext, analyzer: standard_folded_v1)  title: String? @index(fulltext, analyzer: standard_v1)  year: I32  embedding: Vector(2)? @index }
 node Note { slug: String @key  body: String @index(fulltext) }
 node Reading { slug: String @key  x: F64  y: F32 }
 edge Knows: Person -> Person { since: I64? }
@@ -115,12 +115,12 @@ fn filter_keeps_rows_whose_predicate_is_true() {
     // A null `city` is not true: bob drops.
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person } where $p.city != \"Rome\" return { $p.name } }"
+            "query q() { match { $p: Person, $p.city != \"Rome\" } return { $p.name } }"
         )),
         vec![json!({"p.name": "ann"})]
     );
     assert_eq!(
-        rows("query q() { match { $p: Person } where $p.age > 35 return { $p.name } }"),
+        rows("query q() { match { $p: Person, $p.age > 35 } return { $p.name } }"),
         vec![json!({"p.name": "bob"})]
     );
 }
@@ -138,21 +138,21 @@ fn expand_follows_edges_and_binds_an_edge_variable() {
     );
     assert_eq!(
         rows(
-            "query q() { match { $a: Person, $a $k:knows $b } where $a.name = \"ann\" return { $k.since } }"
+            "query q() { match { $a: Person, $a $k:knows $b, $a.name = \"ann\" } return { $k.since } }"
         ),
         vec![json!({"k.since": 2001})]
     );
     // Two hops, set semantics over endpoint pairs.
     assert_eq!(
         rows(
-            "query q() { match { $a: Person, $a knows{2,2} $c } where $a.name = \"ann\" return { $c.name } }"
+            "query q() { match { $a: Person, $a knows{2,2} $c, $a.name = \"ann\" } return { $c.name } }"
         ),
         vec![json!({"c.name": "cyd"})]
     );
     // Against the edge: who knows bob.
     assert_eq!(
         rows(
-            "query q() { match { $b: Person, $a knows $b } where $b.name = \"bob\" return { $a.name } }"
+            "query q() { match { $b: Person, $a knows $b, $b.name = \"bob\" } return { $a.name } }"
         ),
         vec![json!({"a.name": "ann"})]
     );
@@ -162,7 +162,7 @@ fn expand_follows_edges_and_binds_an_edge_variable() {
 fn project_computes_return_items() {
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person } where $p.name = \"ann\" return { $p.name, $p.age + 1 as next } }"
+            "query q() { match { $p: Person, $p.name = \"ann\" } return { $p.name, $p.age + 1 as $next } }"
         )),
         vec![json!({"p.name": "ann", "next": 31})]
     );
@@ -172,12 +172,12 @@ fn project_computes_return_items() {
 fn group_counts_per_key_and_once_over_no_keys() {
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person } return { $p.age, count($p) as n } }"
+            "query q() { match { $p: Person } return { $p.age, count($p) as $n } }"
         )),
         vec![json!({"n": 1, "p.age": 40}), json!({"n": 2, "p.age": 30})]
     );
     assert_eq!(
-        rows("query q() { match { $p: Person } where $p.age > 99 return { count($p) as n } }"),
+        rows("query q() { match { $p: Person, $p.age > 99 } return { count($p) as $n } }"),
         vec![json!({"n": 0})]
     );
 }
@@ -189,7 +189,7 @@ fn group_counts_per_key_and_once_over_no_keys() {
 fn group_collects_non_null_values_in_the_fixed_order() {
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person } return { $p.age, collect($p.city) as cities } }"
+            "query q() { match { $p: Person } return { $p.age, collect($p.city) as $cities } }"
         )),
         vec![
             json!({"cities": ["Oslo", "Rome"], "p.age": 30}),
@@ -197,18 +197,18 @@ fn group_collects_non_null_values_in_the_fixed_order() {
         ]
     );
     assert_eq!(
-        rows("query q() { match { $p: Person } return { collect(distinct $p.age) as ages } }"),
+        rows("query q() { match { $p: Person } return { collect(distinct $p.age) as $ages } }"),
         vec![json!({"ages": [30, 40]})]
     );
     assert_eq!(
         rows(
-            "query q() { match { $p: Person } where $p.age > 99 return { collect($p.name) as names } }"
+            "query q() { match { $p: Person, $p.age > 99 } return { collect($p.name) as $names } }"
         ),
         vec![json!({"names": []})]
     );
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person } return { $p.name, collect($d.year) { $d: Doc, $p wrote $d } as years } }"
+            "query q() { match { $p: Person } return { $p.name, collect($d.year) { $d: Doc, $p wrote $d } as $years } }"
         )),
         vec![
             json!({"p.name": "ann", "years": [2020, 2021]}),
@@ -217,7 +217,7 @@ fn group_collects_non_null_values_in_the_fixed_order() {
         ]
     );
     // The total order on floats puts -0.0 before 0.0, and keeps both.
-    let xs = rows("query q() { match { $r: Reading } return { collect(distinct $r.x) as xs } }");
+    let xs = rows("query q() { match { $r: Reading } return { collect(distinct $r.x) as $xs } }");
     let xs = xs[0]["xs"].as_array().unwrap();
     let signs: Vec<bool> = xs
         .iter()
@@ -231,13 +231,13 @@ fn group_collects_non_null_values_in_the_fixed_order() {
 fn correlate_evaluates_a_block_per_outer_row() {
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person } where count { $d: Doc, $p wrote $d } > 0 return { $p.name } }"
+            "query q() { match { $p: Person, count { $d: Doc, $p wrote $d } > 0 } return { $p.name } }"
         )),
         vec![json!({"p.name": "ann"}), json!({"p.name": "cyd"})]
     );
     assert_eq!(
         rows(
-            "query q() { match { $p: Person } where not exists { $d: Doc, $p wrote $d } return { $p.name } }"
+            "query q() { match { $p: Person, not exists { $d: Doc, $p wrote $d } } return { $p.name } }"
         ),
         vec![json!({"p.name": "bob"})]
     );
@@ -249,7 +249,7 @@ fn union_concatenates_its_arms() {
     // twice; cyd is a row of both arms.
     assert_eq!(
         sorted(rows(
-            "query q() { match { from union({ match { $p: Person, $d: Doc, $p wrote $d } return { $p } }, { match { $a: Person, $q: Person, $a knows $q } return { $q as p } }) } return { $p.name } }"
+            "query q() { match { from union({ match { $p: Person, $d: Doc, $p wrote $d } return { $p } }, { match { $a: Person, $q: Person, $a knows $q } return { $q as $p } }) } return { $p.name } }"
         )),
         vec![
             json!({"p.name": "ann"}),
@@ -334,7 +334,7 @@ fn order_places_a_keys_nulls_as_written() {
 #[test]
 fn approx_top_k_keeps_the_k_nearest_targets() {
     let out = rows(
-        "query q() { match { let $docs = { match { $d: Doc } return { $d } }, from nearest($docs, $d.embedding, [0.0, 1.0], k: 2) as $distance } return { $d.slug, $distance as dist } order { $distance } limit 2 }",
+        "query q() { match { let $docs = { match { $d: Doc } return { $d } }, from nearest($docs, $d.embedding, [0.0, 1.0], k: 2) as $distance } return { $d.slug, $distance as $dist } order { $distance } limit 2 }",
     );
     assert_eq!(
         out,
@@ -356,7 +356,7 @@ fn score_keeps_matching_rows_with_their_bm25() {
 #[test]
 fn fuse_sums_reciprocal_ranks_over_the_arms() {
     let out = rows(
-        "query q() { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, [0.0, 1.0], k: 3), nearest($all, $d.embedding, [0.0, 0.9], k: 3), k: 60) as $score } return { $d.slug } order { $score desc } limit 3 }",
+        "query q() { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, [0.0, 1.0], k: 3), nearest($all, $d.embedding, [0.0, 0.9], k: 3), rank_constant: 60) as $score } return { $d.slug } order { $score desc } limit 3 }",
     );
     // d1 is first in both arms, d3 second, d2 third.
     assert_eq!(
@@ -372,7 +372,7 @@ fn fuse_sums_reciprocal_ranks_over_the_arms() {
 #[test]
 fn a_parameter_reaches_its_leaves() {
     let (out, _) = run(
-        "query q($n: String) { match { $p: Person } where $p.name = $n return { $p.age } }",
+        "query q($n: String) { match { $p: Person, $p.name = $n } return { $p.age } }",
         &[("n", Literal::String("cyd".into()))],
     );
     assert_eq!(out, vec![json!({"p.age": 30})]);
@@ -384,7 +384,7 @@ fn a_parameter_reaches_its_leaves() {
 #[test]
 fn a_list_holding_a_parameter_is_its_elements_values() {
     let (out, _) = run(
-        "query q($a: I32, $c: String) { match { $p: Person } where $p.age in [$a, -1] return { $p.name, [$c, \"x\", $c] as l } }",
+        "query q($a: I32, $c: String) { match { $p: Person, $p.age in [$a, -1] } return { $p.name, [$c, \"x\", $c] as $l } }",
         &[
             ("a", Literal::Integer(40)),
             ("c", Literal::String("k".into())),
@@ -399,7 +399,7 @@ fn integer_overflow_is_the_e1_refusal() {
     let graph = Graph::from_export(&catalog, DATA).unwrap();
     let decls = check_source(
         &catalog,
-        "query q() { match { $p: Person } where $p.name = \"ann\" return { $p.age * 2147483647 as big } }",
+        "query q() { match { $p: Person, $p.name = \"ann\" } return { $p.age * 2147483647 as $big } }",
     )
     .unwrap();
     let CoreDecl::Read(read) = decls.into_iter().next().unwrap().1.unwrap().core else {
@@ -419,19 +419,19 @@ fn and_and_or_evaluate_their_right_side_only_where_the_left_does_not_decide() {
     let big = "($p.age * 2147483647) > 0";
     assert_eq!(
         rows(&format!(
-            "query q() {{ match {{ $p: Person }} where $p.name = \"ann\" return {{ $p.name, $p.name = \"ann\" or {big} as x }} }}"
+            "query q() {{ match {{ $p: Person, $p.name = \"ann\" }} return {{ $p.name, $p.name = \"ann\" or {big} as $x }} }}"
         )),
         vec![json!({"p.name": "ann", "x": true})]
     );
     assert_eq!(
         rows(&format!(
-            "query q() {{ match {{ $p: Person }} where $p.name = \"ann\" return {{ $p.name, $p.name != \"ann\" and {big} as x }} }}"
+            "query q() {{ match {{ $p: Person, $p.name = \"ann\" }} return {{ $p.name, $p.name != \"ann\" and {big} as $x }} }}"
         )),
         vec![json!({"p.name": "ann", "x": false})]
     );
     for guard in ["$p.name = \"bob\" or", "$p.name = \"ann\" and"] {
         let refused = run_refused(&format!(
-            "query q() {{ match {{ $p: Person }} where $p.name = \"ann\" return {{ {guard} {big} as x }} }}"
+            "query q() {{ match {{ $p: Person, $p.name = \"ann\" }} return {{ {guard} {big} as $x }} }}"
         ));
         assert!(matches!(refused, Refusal::Runtime("E1", _)), "{refused:?}");
     }
@@ -439,7 +439,7 @@ fn and_and_or_evaluate_their_right_side_only_where_the_left_does_not_decide() {
 
 #[test]
 fn a_bare_node_renders_as_its_object() {
-    let out = rows("query q() { match { $p: Person } where $p.name = \"bob\" return { $p } }");
+    let out = rows("query q() { match { $p: Person, $p.name = \"bob\" } return { $p } }");
     assert_eq!(
         out,
         vec![json!({"p": {"@id": "bob", "name": "bob", "age": 40}})]
@@ -501,8 +501,8 @@ fn scan_to_rec_ref(term: &mut Term, var: &str, name: &str) {
 fn reachable(rounds: Option<u64>, lattice: Vec<String>) -> (Catalog, Graph, CoreRead) {
     let catalog = catalog();
     let graph = Graph::from_export(&catalog, DATA).unwrap();
-    let src = "query base($from: String) { match { $p: Person, $p knows $q } where $p.name = $from return { $q } }
-query step() { match { $q: Person, $q knows $r } return { $r as q } }";
+    let src = "query base($from: String) { match { $p: Person, $p knows $q, $p.name = $from } return { $q } }
+query step() { match { $q: Person, $q knows $r } return { $r as $next } }";
     let mut terms = check_source(&catalog, src)
         .unwrap()
         .into_iter()
@@ -514,6 +514,9 @@ query step() { match { $q: Person, $q knows $r } return { $r as q } }";
         });
     let base = terms.next().unwrap();
     let mut step = terms.next().unwrap().term;
+    // The step names its column `next`, a return alias never naming a bound
+    // variable (`T68`); the recursion reads it as `q`.
+    assert!(crate::laws::renamed_output(&mut step, "next", "q"));
     scan_to_rec_ref(&mut step, "q", "reachable");
     let mut read = (*base).clone();
     read.term = Term::Fix {
@@ -574,7 +577,7 @@ fn a_lattice_fix_is_unsupported() {
 #[test]
 fn call_evaluates_a_declared_read_with_its_arguments() {
     let src =
-        "query friends($n: String) { match { $p: Person, $p knows $q } where $p.name = $n return { $q } }
+        "query friends($n: String) { match { $p: Person, $p knows $q, $p.name = $n } return { $q } }
 query q() { match { from friends(\"ann\") } return { $q.name } }";
     assert_eq!(rows_of(src, "q", &[]), vec![json!({"q.name": "bob"})]);
 }
@@ -623,7 +626,7 @@ fn expand_returns_its_source_only_through_a_self_loop_of_the_single_hop() {
     let (out, _) = rows_over(
         LOOPS,
         LOOP_DATA,
-        "query q() { match { $p: P, $p knows $q } where $p.name = \"b\" return { $q.name } }",
+        "query q() { match { $p: P, $p knows $q, $p.name = \"b\" } return { $q.name } }",
     );
     assert_eq!(
         sorted(out),
@@ -633,7 +636,7 @@ fn expand_returns_its_source_only_through_a_self_loop_of_the_single_hop() {
     let (out, _) = rows_over(
         LOOPS,
         LOOP_DATA,
-        "query q() { match { $p: P, $p knows{2,2} $q } where $p.name = \"a\" return { $q.name } }",
+        "query q() { match { $p: P, $p knows{2,2} $q, $p.name = \"a\" } return { $q.name } }",
     );
     assert_eq!(out, Vec::<Json>::new());
 }
@@ -646,7 +649,7 @@ fn a_comparison_treats_the_two_zeros_as_equal_and_the_value_order_does_not() {
     let (out, _) = rows_over(
         schema,
         data,
-        "query q() { match { $p: P } where $p.score = 0.0 return { $p.name } }",
+        "query q() { match { $p: P, $p.score = 0.0 } return { $p.name } }",
     );
     assert_eq!(
         sorted(out),
@@ -666,7 +669,7 @@ fn an_integer_mean_divides_the_exact_total_once() {
     let (out, _) = rows_over(
         LOOPS,
         LOOP_DATA,
-        "query q() { match { $p: P, $p $e:knows $q } return { avg($e.w) as mean } }",
+        "query q() { match { $p: P, $p $e:knows $q } return { avg($e.w) as $mean } }",
     );
     assert_eq!(out, vec![json!({"mean": 0.5})]);
 }
@@ -677,7 +680,7 @@ fn an_integer_sum_is_exact_and_rounds_once() {
     let (out, _) = rows_over(
         LOOPS,
         LOOP_DATA,
-        "query q() { match { $p: P, $p $e:knows $q } return { sum($e.w) as total } }",
+        "query q() { match { $p: P, $p $e:knows $q } return { sum($e.w) as $total } }",
     );
     assert_eq!(out, vec![json!({"total": 1.0})]);
 }
@@ -693,7 +696,7 @@ fn the_tie_rule_reads_an_expand_target_before_its_edge() {
     let (out, ordered) = rows_over(
         LOOPS,
         data,
-        "query q() { match { $p: P, $p $e:knows $q } where $p.name = \"b\" return { $q.name, $e.@id as id } order { $e.@type } limit 1 }",
+        "query q() { match { $p: P, $p $e:knows $q, $p.name = \"b\" } return { $q.name, $e.@id as $id } order { $e.@type } limit 1 }",
     );
     assert!(ordered);
     assert_eq!(out, vec![json!({"q.name": "a", "id": "z"})]);
@@ -705,7 +708,7 @@ fn the_tie_rule_reads_an_expand_target_before_its_edge() {
 fn union_matches_its_arms_by_column_name() {
     assert_eq!(
         sorted(rows(
-            "query q() { match { from union({ match { $p: Person } where $p.name = \"ann\" return { $p.name as who, $p.city as at } }, { match { $d: Doc } where $d.slug = \"d1\" return { $d.slug as at, concat($d.slug, \"!\") as who } }) } return { $who, $at } }"
+            "query q() { match { from union({ match { $p: Person, $p.name = \"ann\" } return { $p.name as $who, $p.city as $at } }, { match { $d: Doc, $d.slug = \"d1\" } return { $d.slug as $at, concat($d.slug, \"!\") as $who } }) } return { $who, $at } }"
         )),
         vec![
             json!({"at": "Oslo", "who": "ann"}),
@@ -716,7 +719,7 @@ fn union_matches_its_arms_by_column_name() {
 
 #[test]
 fn a_call_binds_its_argument_from_the_callers_row() {
-    let src = "query friends($n: String) { match { $p: Person, $p knows $q } where $p.name = $n return { $q } }
+    let src = "query friends($n: String) { match { $p: Person, $p knows $q, $p.name = $n } return { $q } }
 query q() { match { $a: Person, from friends($a.name) } return { $a.name, $q.name } }";
     assert_eq!(
         sorted(rows_of(src, "q", &[])),
@@ -784,7 +787,7 @@ fn stddev_and_percentile_over_a_group() {
         rows[0].clone()
     };
     let row = one(
-        "query q() { match { $p: Person } return { stddev($p.age) as sd, percentile($p.age, 0.5) as median, percentile($p.age, 0.75) as upper } }",
+        "query q() { match { $p: Person } return { stddev($p.age) as $sd, percentile($p.age, 0.5) as $median, percentile($p.age, 0.75) as $upper } }",
         &[],
     );
     // [30, 30, 40]: the squared differences from 100 / 3 sum to 200 / 3.
@@ -795,7 +798,7 @@ fn stddev_and_percentile_over_a_group() {
     // One value per city: no deviation, the value itself at any fraction.
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person } return { $p.city, stddev($p.age) as sd, percentile($p.age, 0.3) as at } }"
+            "query q() { match { $p: Person } return { $p.city, stddev($p.age) as $sd, percentile($p.age, 0.3) as $at } }"
         )),
         vec![
             json!({"at": 30.0, "p.city": "Oslo"}),
@@ -805,7 +808,7 @@ fn stddev_and_percentile_over_a_group() {
     );
     // The fixed value order puts -0.0 before 0.0.
     let row = one(
-        "query q() { match { $r: Reading } return { percentile($r.x, 0) as low, percentile($r.x, 1) as high } }",
+        "query q() { match { $r: Reading } return { percentile($r.x, 0) as $low, percentile($r.x, 1) as $high } }",
         &[],
     );
     assert_eq!(row["low"].as_f64().unwrap().to_bits(), (-0.0f64).to_bits());
@@ -813,11 +816,11 @@ fn stddev_and_percentile_over_a_group() {
     // Over no row: one row with no value, or no row under keys.
     assert_eq!(
         rows(
-            "query q() { match { $p: Person } where $p.age > 99 return { stddev($p.age) as sd, percentile($p.age, 0.5) as m } }"
+            "query q() { match { $p: Person, $p.age > 99 } return { stddev($p.age) as $sd, percentile($p.age, 0.5) as $m } }"
         ),
         vec![json!({})]
     );
-    let at = "query q($f: F64?) { match { $p: Person } where $p.age > 99 return { $p.city, percentile($p.age, $f) as m } }";
+    let at = "query q($f: F64?) { match { $p: Person, $p.age > 99 } return { $p.city, percentile($p.age, $f) as $m } }";
     assert_eq!(
         outcome(at, &[("f", Literal::Float(0.5))]).unwrap(),
         Vec::<Json>::new()
@@ -861,7 +864,7 @@ fn a_parameter_binds_at_its_declaration() {
     let count = |decl: &str, params: &[(&str, Literal)]| {
         outcome(
             &format!(
-                "query q({decl}) {{ match {{ $p: Person }} where $p.age > $x return {{ count($p) as n }} }}"
+                "query q({decl}) {{ match {{ $p: Person, $p.age > $x }} return {{ count($p) as $n }} }}"
             ),
             params,
         )
@@ -883,7 +886,7 @@ fn a_parameter_binds_at_its_declaration() {
         );
     }
     let f32_param = outcome(
-        "query q($y: F32) { match { $r: Reading } where $r.y > $y return { $r.slug } }",
+        "query q($y: F32) { match { $r: Reading, $r.y > $y } return { $r.slug } }",
         &[("y", Literal::Float(1e39))],
     );
     assert!(matches!(f32_param, Err(Refusal::Input(_))), "{f32_param:?}");
@@ -909,13 +912,13 @@ fn a_count_parameter_outside_its_range_is_refused() {
         ),
         (
             format!(
-                "query q($k: I64) {{ match {{ {docs}, from rrf(nearest($docs, $d.embedding, [0.0, 1.0], k: 2), bm25($docs, $d.text, \"needle\"), k: $k) as $s }} return {{ $d.slug }} }}"
+                "query q($k: I64) {{ match {{ {docs}, from rrf(nearest($docs, $d.embedding, [0.0, 1.0], k: 2), bm25($docs, $d.text, \"needle\"), rank_constant: $k) as $s }} return {{ $d.slug }} }}"
             ),
             0,
         ),
         (
             format!(
-                "query q($k: I64) {{ match {{ {docs}, from rrf(nearest($docs, $d.embedding, [0.0, 1.0], k: 2), bm25($docs, $d.text, \"needle\"), k: $k) as $s }} return {{ $d.slug }} }}"
+                "query q($k: I64) {{ match {{ {docs}, from rrf(nearest($docs, $d.embedding, [0.0, 1.0], k: 2), bm25($docs, $d.text, \"needle\"), rank_constant: $k) as $s }} return {{ $d.slug }} }}"
             ),
             i128::from(RRF_MAX_K) + 1,
         ),
@@ -935,7 +938,7 @@ fn a_count_parameter_outside_its_range_is_refused() {
     );
     assert!(matches!(now, Err(Refusal::Input(_))), "{now:?}");
     let null_query = outcome(
-        "query q($q: String?) { match { $d: Doc } where match_terms($d.text, terms($q, mode: any)) return { $d.slug } }",
+        "query q($q: String?) { match { $d: Doc, match_terms($d.text, terms($q, mode: any)) } return { $d.slug } }",
         &[("q", Literal::Null)],
     );
     assert!(
@@ -968,7 +971,7 @@ fn arguments_are_the_binders_and_nothing_more() {
         ("Date", Literal::String("2024-01-01".into())),
     ] {
         let src = format!(
-            "query q($n: {ty}) {{ match {{ $p: Person }} where $p.name = \"ann\" return {{ $n as n }} }}"
+            "query q($n: {ty}) {{ match {{ $p: Person, $p.name = \"ann\" }} return {{ $n as $n }} }}"
         );
         let prop = omnigraph_compiler::types::PropType::scalar(
             ScalarType::from_str_name(ty).unwrap(),
@@ -1015,7 +1018,7 @@ fn a_datetime_is_its_instant() {
     );
     let at = |spelling: &str| {
         outcome(
-            "query q($t: DateTime) { match { $p: Person } where $p.name = \"ann\" return { $t as t } }",
+            "query q($t: DateTime) { match { $p: Person, $p.name = \"ann\" } return { $t as $t } }",
             &[("t", Literal::DateTime(spelling.into()))],
         )
     };
@@ -1034,7 +1037,7 @@ fn if_and_coalesce_evaluate_only_what_they_select() {
     // bob's age is 40: the division is the branch not taken.
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person, let $r = if($p.age = 40, 0, 100 / ($p.age - 40)) } return { $p.name, $r, coalesce($p.city, \"none\") as c } }"
+            "query q() { match { $p: Person, let $r = if($p.age = 40, 0, 100 / ($p.age - 40)) } return { $p.name, $r, coalesce($p.city, \"none\") as $c } }"
         )),
         vec![
             json!({"c": "Oslo", "p.name": "ann", "r": -10}),
@@ -1051,7 +1054,7 @@ fn if_and_coalesce_evaluate_only_what_they_select() {
 fn a_typed_null_is_null_where_it_is_selected() {
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person, let $r = if($p.age > 35, 80 / $p.age, null) } return { $p.name, $r, coalesce(null, $p.city) as c } }"
+            "query q() { match { $p: Person, let $r = if($p.age > 35, 80 / $p.age, null) } return { $p.name, $r, coalesce(null, $p.city) as $c } }"
         )),
         vec![
             json!({"c": "Oslo", "p.name": "ann"}),
@@ -1065,7 +1068,7 @@ fn a_typed_null_is_null_where_it_is_selected() {
 fn an_inline_read_groups_once_per_outer_row() {
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person, from { match { $d: Doc, $p wrote $d } return { count($d) as n } } } return { $p.name, $n } }"
+            "query q() { match { $p: Person, from { match { $d: Doc, $p wrote $d } return { count($d) as $n } } } return { $p.name, $n } }"
         )),
         vec![
             json!({"n": 0, "p.name": "bob"}),
@@ -1079,7 +1082,7 @@ fn an_inline_read_groups_once_per_outer_row() {
 fn a_block_compares_with_a_scalar_of_the_outer_row() {
     assert_eq!(
         sorted(rows(
-            "query q() { match { $p: Person } where count { $d: Doc, $p wrote $d } >= $p.age - 29 return { $p.name } }"
+            "query q() { match { $p: Person, count { $d: Doc, $p wrote $d } >= $p.age - 29 } return { $p.name } }"
         )),
         vec![json!({"p.name": "ann"}), json!({"p.name": "cyd"})]
     );
@@ -1088,7 +1091,7 @@ fn a_block_compares_with_a_scalar_of_the_outer_row() {
 #[test]
 fn fuse_yields_one_row_per_target_under_its_name() {
     let out = rows(
-        "query q() { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, [0.0, 1.0], k: 3), nearest($all, $d.embedding, [1.0, 0.0], k: 3), k: 60) as $fused } return { $d.slug } }",
+        "query q() { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, [0.0, 1.0], k: 3), nearest($all, $d.embedding, [1.0, 0.0], k: 3), rank_constant: 60) as $fused } return { $d.slug } }",
     );
     assert_eq!(
         sorted(out),
@@ -1105,7 +1108,7 @@ fn lexical_predicates_match_any_term_and_a_null_document_never() {
     // `search` is any-term: d1 holds `graph`, d2 and d3 `hay`.
     assert_eq!(
         sorted(rows(
-            "query q() { match { $d: Doc } where match_terms($d.text, terms(\"graph hay\", mode: any)) return { $d.slug } }"
+            "query q() { match { $d: Doc, match_terms($d.text, terms(\"graph hay\", mode: any)) } return { $d.slug } }"
         )),
         vec![
             json!({"d.slug": "d1"}),
@@ -1117,20 +1120,20 @@ fn lexical_predicates_match_any_term_and_a_null_document_never() {
     // d2 and d3.
     assert_eq!(
         sorted(rows(
-            "query q() { match { $d: Doc } where not match_terms($d.title, terms(\"graphs\", mode: any)) return { $d.slug } }"
+            "query q() { match { $d: Doc, not match_terms($d.title, terms(\"graphs\", mode: any)) } return { $d.slug } }"
         )),
         vec![json!({"d.slug": "d2"}), json!({"d.slug": "d3"})]
     );
     // One edit reaches `needle`; none does not.
     assert_eq!(
         sorted(rows(
-            "query q() { match { $d: Doc } where match_terms($d.text, terms(\"neadle\", mode: any, max_edits: 1)) return { $d.slug } }"
+            "query q() { match { $d: Doc, match_terms($d.text, terms(\"neadle\", mode: any, max_edits: 1)) } return { $d.slug } }"
         )),
         vec![json!({"d.slug": "d1"}), json!({"d.slug": "d2"})]
     );
     assert_eq!(
         rows(
-            "query q() { match { $d: Doc } where match_terms($d.text, terms(\"neadle\", mode: any)) return { $d.slug } }"
+            "query q() { match { $d: Doc, match_terms($d.text, terms(\"neadle\", mode: any)) } return { $d.slug } }"
         ),
         Vec::<Json>::new()
     );
@@ -1176,7 +1179,7 @@ fn a_profile_fixes_its_whole_pipeline() {
     );
     assert_eq!(
         rows(
-            "query q() { match { $n: Note } where match_terms($n.body, terms(\"graphs\", mode: any)) return { $n.slug } }"
+            "query q() { match { $n: Note, match_terms($n.body, terms(\"graphs\", mode: any)) } return { $n.slug } }"
         ),
         vec![json!({"n.slug": "n1"})]
     );
@@ -1251,7 +1254,7 @@ fn a_scan_of_a_type_the_export_does_not_carry_is_refused() {
 fn negative_zero_compares_equal_and_groups_apart() {
     assert_eq!(
         sorted(rows(
-            "query q() { match { $r: Reading } where $r.x = 0.0 return { $r.slug } }"
+            "query q() { match { $r: Reading, $r.x = 0.0 } return { $r.slug } }"
         )),
         vec![json!({"r.slug": "r1"}), json!({"r.slug": "r2"})]
     );
@@ -1260,11 +1263,11 @@ fn negative_zero_compares_equal_and_groups_apart() {
         3
     );
     assert_eq!(
-        rows("query q() { match { $r: Reading } return { $r.x, count($r) as n } }").len(),
+        rows("query q() { match { $r: Reading } return { $r.x, count($r) as $n } }").len(),
         3
     );
     assert_eq!(
-        rows("query q() { match { $r: Reading } return { count(distinct $r.x) as n } }"),
+        rows("query q() { match { $r: Reading } return { count(distinct $r.x) as $n } }"),
         vec![json!({"n": 3})]
     );
 }
@@ -1274,7 +1277,7 @@ fn negative_zero_compares_equal_and_groups_apart() {
 fn a_float_zero_divisor_is_e2() {
     for slug in ["r1", "r2"] {
         let refused = run_refused(&format!(
-            "query q() {{ match {{ $r: Reading }} where $r.slug = \"{slug}\" return {{ 1.0 / $r.x as v }} }}"
+            "query q() {{ match {{ $r: Reading, $r.slug = \"{slug}\" }} return {{ 1.0 / $r.x as $v }} }}"
         ));
         assert!(
             matches!(refused, Refusal::Runtime("E2", _)),
@@ -1288,13 +1291,11 @@ fn a_float_zero_divisor_is_e2() {
 #[test]
 fn f32_arithmetic_overflows_in_f32() {
     let refused = run_refused(
-        "query q() { match { $r: Reading } where $r.slug = \"r2\" return { $r.y * $r.y as v } }",
+        "query q() { match { $r: Reading, $r.slug = \"r2\" } return { $r.y * $r.y as $v } }",
     );
     assert!(matches!(refused, Refusal::Runtime("E3", _)), "{refused:?}");
     assert_eq!(
-        rows(
-            "query q() { match { $r: Reading } where $r.slug = \"r1\" return { $r.y * $r.y as v } }"
-        ),
+        rows("query q() { match { $r: Reading, $r.slug = \"r1\" } return { $r.y * $r.y as $v } }"),
         vec![json!({"v": 2.25})]
     );
 }
@@ -1382,7 +1383,7 @@ fn an_f64_column_holds_floats_only() {
     let (rows, _) = rows_over(
         schema,
         data,
-        "query q() { match { $a: A } return { $a.k as k } order { $a.f } }",
+        "query q() { match { $a: A } return { $a.k as $k } order { $a.f } }",
     );
     assert_eq!(
         rows,

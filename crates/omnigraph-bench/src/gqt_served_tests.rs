@@ -189,7 +189,7 @@ fn served_identity_axes_and_read_only_suffix_are_enforced() {
     assert!(
         omnigraph_gqt_core::admit_served(&parsed)
             .unwrap_err()
-            .contains("no door for step 3 (restart), step 5 (restart)"),
+            .contains("no door for step 3 (restart: reopen), step 5 (restart: reopen)"),
         "a conformance case has no measured step to place a restart after"
     );
     let early = p
@@ -207,12 +207,12 @@ fn served_identity_axes_and_read_only_suffix_are_enforced() {
     )
     .unwrap_err();
     assert!(
-        error.contains("no door for step 1 (restart)"),
+        error.contains("no door for step 1 (restart: reopen)"),
         "a restart before the measured step claims a reopened engine: {error}"
     );
     for (suffix, refusal) in [
         (
-            "\n--- mutate\nquery write() { match { $x: Person } where $x.name = \"added\"  delete $x }\n--- expect affected: nodes=0 edges=0\n".to_string(),
+            "\n--- mutate\nquery write() { match { $x: Person, $x.name = \"added\" }  delete $x }\n--- expect affected: nodes=0 edges=0\n".to_string(),
             "step 5 (mutate) advances a branch head; reset:none admits a served write only as an unpublished commit",
         ),
         (
@@ -618,8 +618,18 @@ async fn a_deployment_receipt_does_not_validate_under_reset_rebuild() {
     rehash_record(&mut r);
     let refusal = crate::gqt_record::validate(&r).unwrap_err().message;
     assert!(
-        refusal.contains("a deployment receipt") && refusal.contains("reset: rebuild"),
+        refusal.contains("a deployment receipt") && refusal.contains("a server the run starts"),
         "{refusal}"
+    );
+    let mut r = served_record().await;
+    r.run.run_spec.protocol.reset = ResetMode::Clone;
+    r.run.run_spec.cache_condition.process = ProcessLifecycle::FreshPerRepetition;
+    r.run.run_spec.cache_condition.engine = EnginePreparation::PreparationOnly;
+    rehash_record(&mut r);
+    let refusal = crate::gqt_record::validate(&r).unwrap_err().message;
+    assert!(
+        refusal.contains("a deployment receipt") && refusal.contains("a server the run starts"),
+        "a clone-level server point names a server the run starts: {refusal}"
     );
 }
 
@@ -1077,7 +1087,7 @@ node Item { key: String @key val: I64 }
 --- query branch: main
 query {name}() {{
     match {{ $i: Item }}
-    return {{ $i.key as key, $i.val as val }}
+    return {{ $i.key as $key, $i.val as $val }}
 }}
 --- expect unordered
 {{"key":"a","val":1}}
@@ -1497,7 +1507,7 @@ val: I64
 #[test]
 fn served_admission_rejects_loop_writes_and_wrong_environment() {
     let p = served_plan("e2e-query-count");
-    let suffix = "\n--- loop $i 0 2\n--- mutate\nquery write() { match { $x: Person } where $x.name = \"added\"  delete $x }\n--- expect affected: nodes=0 edges=0\n--- endloop\n";
+    let suffix = "\n--- loop $i 0 2\n--- mutate\nquery write() { match { $x: Person, $x.name = \"added\" }  delete $x }\n--- expect affected: nodes=0 edges=0\n--- endloop\n";
     let text = format!("{}{suffix}", p.queries.text);
     let parsed = omnigraph_gqt_core::parse_case("served_loop_write", &text).unwrap();
     let error = admit_target_queries(

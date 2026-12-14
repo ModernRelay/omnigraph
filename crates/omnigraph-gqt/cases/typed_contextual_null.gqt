@@ -23,7 +23,7 @@ node Sample {
 --- query
 query declared_numeric_null($bound: F64?) {
     match { $x: Sample }
-    return { $x.key, $x.n = $bound as eq_null }
+    return { $x.key, $x.n = $bound as $eq_null }
 }
 --- params
 {"bound":null}
@@ -40,7 +40,7 @@ type $bound: F64?
 --- query
 query omitted_boolean_null($flag: Bool?) {
     match { $x: Sample }
-    return { $x.key, $flag and true as both, not $flag as negated, $flag and false as neither }
+    return { $x.key, $flag and true as $both, not $flag as $negated, $flag and false as $neither }
 }
 --- expect unordered
 {"x.key":"a","neither":false}
@@ -54,7 +54,7 @@ neither: Bool?
 --- query
 query declared_membership_null($needle: I64?, $values: [F64]?) {
     match { $x: Sample }
-    return { $x.key, $needle in $x.ns as null_member, $x.n in $values as null_set }
+    return { $x.key, $needle in $x.ns as $null_member, $x.n in $values as $null_set }
 }
 --- params
 {"needle":null,"values":null}
@@ -73,7 +73,7 @@ type $needle: I64?
 --- query
 query contextual_empty_list() {
     match { $x: Sample }
-    return { $x.key, $x.n in [] as member, not ($x.n in []) as nonmember }
+    return { $x.key, $x.n in [] as $member, not ($x.n in []) as $nonmember }
 }
 --- expect unordered
 {"x.key":"a","member":false,"nonmember":true}

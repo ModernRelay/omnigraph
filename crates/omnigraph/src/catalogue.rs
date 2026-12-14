@@ -71,7 +71,6 @@ impl CatalogueScope {
         id: SettingId,
         value: &SettingValue,
     ) -> std::result::Result<(), SessionSettingsError> {
-        id.refuse_per_command()?;
         self.settings.set(id, value)
     }
 

@@ -182,7 +182,7 @@ adopts foreign schema identity as an implicit correction.
 
 Desired and achieved schemas compare by accepted identity, not text. A
 configured schema whose accepted identity equals the achieved one (a comment,
-layout, an explicit default such as `distance = "l2"`) plans no step: `cluster
+layout, an explicit default such as `distance: l2`) plans no step: `cluster
 plan` marks the update `text_only`, its engine intent is a no-op that settles
 as `NoOp`, and the graph keeps its accepted source and head, which a binary
 before GQ 3 re-parses on open. The ledger records the configured text's digest
@@ -508,6 +508,8 @@ I/O settlement. Azure writers also acquire the external admission lease through
 ```
 
 A directory lets the server resolve the storage root from `cluster.yaml`; a URI reads the applied deployment artifact directly. There is no single-graph positional boot, `--target`, or independent graph add/remove API; inventory additions and destructive removals use deployment.
+
+`--base <URI>` beside a URI `--cluster` reads that root through a base cluster root (the [graph shallow clone RFC](../rfcs/2026-11-10-graph-shallow-clone.md)). The cluster store's storage is then read-through storage: the lock, both stamps and every graph write land under `--cluster`, the base's objects are never written, and each graph opens through a mount of its own under `graphs/`. The lease keeps the root's own unscoped adapter. Such a server refuses deployment planning and apply and reads deployment status through its admitted store, since the catalog payloads are the base's. An ordinary start refuses a root that holds `__clone/created`, before it takes the lock.
 
 Serving captures ledger/resource digests, graph identity, expected contracts and validated policies before binding the listener. The captured registry initially contains loading or preflight-blocked entries, with the same captured policy later installed on the engine. One process-owned startup batch opens at most four graphs concurrently, checks accepted contracts, projects external-Blob policy, and validates stored queries. Each completed graph becomes ready or blocked through the process/registry admission boundary; shutdown prevents late activation and drains entered opens. Default startup admits healthy graphs individually. `--require-all-graphs` installs successful handles atomically only when every graph succeeds; any failure stops startup. A nonempty inventory with zero healthy graphs fails after the batch finishes. There is no attempt timeout, startup retry, reopen or native-settlement proof.
 

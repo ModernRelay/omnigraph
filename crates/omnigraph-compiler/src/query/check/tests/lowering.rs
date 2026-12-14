@@ -53,7 +53,7 @@ const CLOSURE: &[Row] = &[
                 Lowers,
             ),
             (
-                "query q($h: String) { match { $p: Person } where $p.handle = $h delete $p }",
+                "query q($h: String) { match { $p: Person, $p.handle = $h } delete $p }",
                 Lowers,
             ),
         ],
@@ -61,23 +61,23 @@ const CLOSURE: &[Row] = &[
     Row {
         surface: "Read body",
         texts: &[(
-            "query q() { match { $p: Person } where $p.age > 30 return { $p.name, $p.age } order { $p.age desc, $p.name } limit 3 }",
+            "query q() { match { $p: Person, $p.age > 30 } return { $p.name, $p.age } order { $p.age desc, $p.name } limit 3 }",
             Lowers,
         )],
     },
     Row {
-        surface: "Elements of `match`, and `where`",
+        surface: "Elements of `match`",
         texts: &[
             (
                 "query q() { match { $p: Person, $p knows $q } return { $q.name } }",
                 Lowers,
             ),
             (
-                "query q() { match { $p: Person, let $n = $p.name } where $n = \"Ada\" return { $p.handle } }",
+                "query q() { match { $p: Person, let $n = $p.name, $n = \"Ada\" } return { $p.handle } }",
                 Lowers,
             ),
             (
-                "query q() { match { $p: Person, let $next = $p.age + 1, $p knows $q } where $next > 30 and $q.age > 3 return { $q.handle, $next } }",
+                "query q() { match { $p: Person, let $next = $p.age + 1, $p knows $q, $next > 30 and $q.age > 3 } return { $q.handle, $next } }",
                 Lowers,
             ),
             (
@@ -85,29 +85,29 @@ const CLOSURE: &[Row] = &[
                 Lowers,
             ),
             (
-                "query q() { match { $p: Person } where count { $q: Person, $p knows $q where $q.age > 30 } > 0 return { $p.name } }",
+                "query q() { match { $p: Person, count { $q: Person, $p knows $q, $q.age > 30 } > 0 } return { $p.name } }",
                 Lowers,
             ),
             (
-                "query q() { match { $p: Person } where not exists { $c: Company, $p worksAt $c } return { $p.name } }",
+                "query q() { match { $p: Person, not exists { $c: Company, $p worksAt $c } } return { $p.name } }",
                 Lowers,
             ),
             (
-                "query q() { match { $p: Person } where count { $f: Person, $p knows $f } >= $p.age return { $p.name } }",
+                "query q() { match { $p: Person, count { $f: Person, $p knows $f } >= $p.age } return { $p.name } }",
                 Lowers,
             ),
             (
-                "query q() { match { $p: Person } where count { $f: Person, $p knows $f } > count { $c: Company, $p worksAt $c } return { $p.name } }",
+                "query q() { match { $p: Person, count { $f: Person, $p knows $f } > count { $c: Company, $p worksAt $c } } return { $p.name } }",
                 Lowers,
             ),
             // A block's value in a `let`, as a return item, and under `or`
             // and `not`.
             (
-                "query q() { match { $c: Company, let $n = count { $p: Person, $p worksAt $c } } where $n < 2 return { $c.name, $n, sum($p.age) { $p: Person, $p worksAt $c } as ages } }",
+                "query q() { match { $c: Company, let $n = count { $p: Person, $p worksAt $c }, $n < 2 } return { $c.name, $n, sum($p.age) { $p: Person, $p worksAt $c } as $ages } }",
                 Lowers,
             ),
             (
-                "query q() { match { $p: Person } where exists { $f: Person, $p knows $f } or not (count { $c: Company, $p worksAt $c } > 0 and $p.age > 30) return { $p.name } }",
+                "query q() { match { $p: Person, exists { $f: Person, $p knows $f } or not (count { $c: Company, $p worksAt $c } > 0 and $p.age > 30) } return { $p.name } }",
                 Lowers,
             ),
             (
@@ -134,11 +134,11 @@ const CLOSURE: &[Row] = &[
                 Lowers,
             ),
             (
-                "query q() { match { $p: Person, optional { $f: Person, $p knows $f, $c: Company, $f worksAt $c } } where $c.name = \"Acme\" return { $p.name, $f.name } }",
+                "query q() { match { $p: Person, optional { $f: Person, $p knows $f, $c: Company, $f worksAt $c }, $c.name = \"Acme\" } return { $p.name, $f.name } }",
                 Lowers,
             ),
             (
-                "query q() { match { $p: Person, optional { $c: Company, $p worksAt $c, let $n = $c.name, let $one = 1 } } where coalesce($n, \"none\") != \"x\" return { $p.name, $n, $one } }",
+                "query q() { match { $p: Person, optional { $c: Company, $p worksAt $c, let $n = $c.name, let $one = 1 }, coalesce($n, \"none\") != \"x\" } return { $p.name, $n, $one } }",
                 Lowers,
             ),
         ],
@@ -147,25 +147,25 @@ const CLOSURE: &[Row] = &[
         surface: "Relation expressions",
         texts: &[
             (
-                "query q() { match { from { match { $p: Person } where $p.age > 30 return { $p } } } return { $p.name } }",
+                "query q() { match { from { match { $p: Person, $p.age > 30 } return { $p } } } return { $p.name } }",
                 Lowers,
             ),
             (
-                "query adults() { match { $p: Person } where $p.age > 30 return { $p } }
+                "query adults() { match { $p: Person, $p.age > 30 } return { $p } }
                  query q() { match { from adults() } return { $p.name } }",
                 Lowers,
             ),
             (
-                "query colleagues($h: String) { match { $p: Person, $p worksAt $c, $q worksAt $c } where $p.handle = $h return { $q } }
+                "query colleagues($h: String) { match { $p: Person, $p worksAt $c, $q worksAt $c, $p.handle = $h } return { $q } }
                  query q() { match { $p: Person, from colleagues($p.handle) } return { $p.name, $q.name } }",
                 Lowers,
             ),
             (
-                "query q() { match { from union({ match { $p: Person } return { $p } }, { match { $q: Person } return { $q as p } }) } return { $p.name } }",
+                "query q() { match { from union({ match { $p: Person } return { $p } }, { match { $q: Person } return { $q as $p } }) } return { $p.name } }",
                 Lowers,
             ),
             (
-                "query q() { match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as n } } } return { $c.name, $n } }",
+                "query q() { match { from { match { $p: Person, $c: Company, $p worksAt $c } return { $c, count($p) as $n } } } return { $c.name, $n } }",
                 Lowers,
             ),
             (
@@ -173,7 +173,7 @@ const CLOSURE: &[Row] = &[
                 Lowers,
             ),
             (
-                "query q() { match { $c: Company, from { match { $p: Person, $p worksAt $c } return { count($p) as n } } } return { $c.name, $n } }",
+                "query q() { match { $c: Company, from { match { $p: Person, $p worksAt $c } return { count($p) as $n } } } return { $c.name, $n } }",
                 Lowers,
             ),
             (
@@ -181,7 +181,7 @@ const CLOSURE: &[Row] = &[
                 Lowers,
             ),
             (
-                "query q() { match { from { match { $p: Person } return distinct { $p.city as town } } } return { $town } }",
+                "query q() { match { from { match { $p: Person } return distinct { $p.city as $town } } } return { $town } }",
                 Lowers,
             ),
             // A ranking inside an inline read with its own order and limit.
@@ -206,7 +206,7 @@ const CLOSURE: &[Row] = &[
             ),
             // A ranking beside another pattern component.
             (
-                "query q($s: String) { match { $p: Person, let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, $s) as $score } where $p.handle = \"p1\" return { $p.name, $d.title, $score } }",
+                "query q($s: String) { match { $p: Person, let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, $s) as $score, $p.handle = \"p1\" } return { $p.name, $d.title, $score } }",
                 Lowers,
             ),
             // A ranking correlated on an outer variable.
@@ -232,7 +232,7 @@ const CLOSURE: &[Row] = &[
             ),
             // A ranking inside an `optional`.
             (
-                "query q($v: Vector(3)) { match { $p: Person, optional { let $all = { match { $d: Doc } return { $d } }, from nearest($all, $d.embedding, $v, k: 3) as $s } } where $p.handle = \"a\" return { $p.name } }",
+                "query q($v: Vector(3)) { match { $p: Person, optional { let $all = { match { $d: Doc } return { $d } }, from nearest($all, $d.embedding, $v, k: 3) as $s }, $p.handle = \"a\" } return { $p.name } }",
                 Lowers,
             ),
             // A ranking as a `union` arm.
@@ -241,35 +241,35 @@ const CLOSURE: &[Row] = &[
                 Lowers,
             ),
             (
-                "query q() { match { from union({ match { $p: Person } return { $p, 1 as d } }, { match { $q: Person } return { $q as p, 2 as d } }) } return { $p.name, $d } }",
+                "query q() { match { from union({ match { $p: Person } return { $p, 1 as $d } }, { match { $q: Person } return { $q as $p, 2 as $d } }) } return { $p.name, $d } }",
                 Lowers,
             ),
             (
-                "query q() { match { from union({ match { $p: Person } return { $p } order { $p.age } limit 1 }, { match { $q: Person } return { $q as p } }) } return { $p.name } }",
+                "query q() { match { from union({ match { $p: Person } return { $p } order { $p.age } limit 1 }, { match { $q: Person } return { $q as $p } }) } return { $p.name } }",
                 Lowers,
             ),
             // A union arm returning an edge.
             (
-                "query q() { match { from union({ match { $p: Person, $q: Person, $p $k:knows $q } return { $k } }, { match { $a: Person, $b: Person, $a $e:knows $b } return { $e as k } }) } return { $k.@src } }",
+                "query q() { match { from union({ match { $p: Person, $q: Person, $p $k:knows $q } return { $k } }, { match { $a: Person, $b: Person, $a $e:knows $b } return { $e as $k } }) } return { $k.@src } }",
                 Lowers,
             ),
             (
-                "query q() { match { $c: Company, from union({ match { $p: Person, $p worksAt $c } return { $p } }, { match { $q: Person } return { $q as p } }) } return { $p.name } }",
+                "query q() { match { $c: Company, from union({ match { $p: Person, $p worksAt $c } return { $p } }, { match { $q: Person } return { $q as $p } }) } return { $p.name } }",
                 Lowers,
             ),
             // A union arm returning a value that reads the enclosing scope.
             (
-                "query q() { match { $c: Company, from union({ match { $p: Person, $p worksAt $c } return { $p, 1 as d } }, { match { $q: Person } return { $q as p, 2 as d } }) } return { $p.name, $d } }",
+                "query q() { match { $c: Company, from union({ match { $p: Person, $p worksAt $c } return { $p, 1 as $d } }, { match { $q: Person } return { $q as $p, 2 as $d } }) } return { $p.name, $d } }",
                 Lowers,
             ),
             // An inline read returning an outer variable under another name.
             (
-                "query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as r } } } return { $r.name } }",
+                "query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as $r } } } return { $r.name } }",
                 Lowers,
             ),
             // An inline read with an aggregate returning an outer variable under another name.
             (
-                "query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as r, count($q) as n } } } return { $r.name, $n } }",
+                "query q() { match { $p: Person, from { match { $q: Person, $p knows $q } return { $p as $r, count($q) as $n } } } return { $r.name, $n } }",
                 Lowers,
             ),
             // A called read's `limit $k` bound to a computed argument.
@@ -300,11 +300,11 @@ const CLOSURE: &[Row] = &[
             // `bm25` over every term of a `terms(…)` value, scored by the
             // exact lexical scan.
             (
-                "query q($s: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, terms($s)) as $score } return { $d.title } order { $score desc } limit 3 }",
+                "query q($s: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, terms($s, mode: all)) as $score } return { $d.title } order { $score desc } limit 3 }",
                 Lowers,
             ),
             (
-                "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s), k: 60) as $score } return { $d.title } order { $score desc } limit 3 }",
+                "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s), rank_constant: 60) as $score } return { $d.title } order { $score desc } limit 3 }",
                 Lowers,
             ),
             (
@@ -312,15 +312,15 @@ const CLOSURE: &[Row] = &[
                 Lowers,
             ),
             (
-                "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d } }, from distance($pop, $d.embedding, $v) as $dist } where $dist < 1.5 return { $d.title, $dist } order { $dist } limit 2 }",
+                "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d } }, from distance($pop, $d.embedding, $v) as $dist, $dist < 1.5 } return { $d.title, $dist } order { $dist } limit 2 }",
                 Lowers,
             ),
             (
-                "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d } }, from distance($pop, $d.embedding, $v) as $dist } return { min($dist) as closest } }",
+                "query q($v: Vector(3)) { match { let $pop = { match { $d: Doc } return { $d } }, from distance($pop, $d.embedding, $v) as $dist } return { min($dist) as $closest } }",
                 Lowers,
             ),
             (
-                "query q($s: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, $s) as $score } return { max($score) as best, count($d) as n } }",
+                "query q($s: String) { match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.body, $s) as $score } return { max($score) as $best, count($d) as $n } }",
                 Lowers,
             ),
             // Two `nearest` arms with windows of their own.
@@ -336,17 +336,17 @@ const CLOSURE: &[Row] = &[
             // An `rrf` over a population whose pattern fans out or filters:
             // one row per target.
             (
-                "query q($s: String, $v: Vector(3)) { match { let $pop = { match { $d: Doc, $p: Person, $p authored $d } where $p.age > 30 return { $d } }, from rrf(nearest($pop, $d.embedding, $v, k: 3), bm25($pop, $d.body, $s)) as $score, $p: Person, $p authored $d } return { $d.title, $p.name } order { $score desc } }",
+                "query q($s: String, $v: Vector(3)) { match { let $pop = { match { $d: Doc, $p: Person, $p authored $d, $p.age > 30 } return { $d } }, from rrf(nearest($pop, $d.embedding, $v, k: 3), bm25($pop, $d.body, $s)) as $score, $p: Person, $p authored $d } return { $d.title, $p.name } order { $score desc } }",
                 Lowers,
             ),
             // Arms over different populations.
             (
-                "query q($s: String, $v: Vector(3)) { match { let $old = { match { $d: Doc, $p: Person, $p authored $d } where $p.age > 30 return { $d } }, let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($old, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score } return { $d.title } order { $score desc } limit 3 }",
+                "query q($s: String, $v: Vector(3)) { match { let $old = { match { $d: Doc, $p: Person, $p authored $d, $p.age > 30 } return { $d } }, let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($old, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score } return { $d.title } order { $score desc } limit 3 }",
                 Lowers,
             ),
             // An exact `distance` arm.
             (
-                "query q($v: Vector(3), $s: String) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(distance($all, $d.embedding, $v), bm25($all, $d.body, $s), k: 60) as $score } return { $d.title } order { $score desc } limit 3 }",
+                "query q($v: Vector(3), $s: String) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(distance($all, $d.embedding, $v), bm25($all, $d.body, $s), rank_constant: 60) as $score } return { $d.title } order { $score desc } limit 3 }",
                 Lowers,
             ),
             // An inline read whose own `order` ranks its targets, and an
@@ -356,38 +356,38 @@ const CLOSURE: &[Row] = &[
                 Lowers,
             ),
             (
-                "query q($v: Vector(3), $s: String) { match { let $all = { match { $m: Memo } return { $m } }, from rrf(nearest($all, $m.embedding, $v, k: 3), bm25($all, $m.text, $s), k: 60) as $score } return { $m.slug } order { $score desc } limit 3 }",
+                "query q($v: Vector(3), $s: String) { match { let $all = { match { $m: Memo } return { $m } }, from rrf(nearest($all, $m.embedding, $v, k: 3), bm25($all, $m.text, $s), rank_constant: 60) as $score } return { $m.slug } order { $score desc } limit 3 }",
                 Lowers,
             ),
             // A lexical predicate is a Boolean operand like any other: under
             // `not` and `or`, compared with a value, inside `coalesce`, in a
-            // filter over two bindings and in a block's `where`.
+            // filter over two bindings and in a block's test.
             (
-                "query q($s: String) { match { $d: Doc, $p: Person, $p authored $d } where not match_terms($d.body, terms($s, mode: any)) or $p.age > 30 or match_terms($d.body, terms($s, mode: any, max_edits: 1)) = false or not coalesce(match_terms($d.body, terms($s, mode: any)), false) return { $d.title } }",
+                "query q($s: String) { match { $d: Doc, $p: Person, $p authored $d, not match_terms($d.body, terms($s, mode: any)) or $p.age > 30 or match_terms($d.body, terms($s, mode: any, max_edits: 1)) = false or not coalesce(match_terms($d.body, terms($s, mode: any)), false) } return { $d.title } }",
                 Lowers,
             ),
             (
-                "query q($s: String) { match { $p: Person } where not exists { $d: Doc, $p authored $d where not match_terms($d.body, terms($s, mode: any)) } return { $p.name } }",
+                "query q($s: String) { match { $p: Person, not exists { $d: Doc, $p authored $d, not match_terms($d.body, terms($s, mode: any)) } } return { $p.name } }",
                 Lowers,
             ),
             // `match_terms` is the same operand, with every term required or
             // any one.
             (
-                "query q($s: String) { match { $d: Doc, $p: Person, $p authored $d } where match_terms($d.body, terms($s)) or not match_terms($d.body, terms($s, mode: any, max_edits: 0)) or $p.age > 30 return { $d.title } }",
+                "query q($s: String) { match { $d: Doc, $p: Person, $p authored $d, match_terms($d.body, terms($s, mode: all)) or not match_terms($d.body, terms($s, mode: any, max_edits: 0)) or $p.age > 30 } return { $d.title } }",
                 Lowers,
             ),
             (
-                "query q($s: String) { match { $p: Person } where count { $d: Doc, $p authored $d where match_terms($d.body, terms($s, mode: all)) } > 0 return { $p.name } }",
+                "query q($s: String) { match { $p: Person, count { $d: Doc, $p authored $d, match_terms($d.body, terms($s, mode: all)) } > 0 } return { $p.name } }",
                 Lowers,
             ),
             // An edit budget holds on every full-text field.
             (
-                "query q($s: String) { match { $d: Doc } where match_terms($d.body, terms($s, mode: any, max_edits: 1)) return { $d.title } }",
+                "query q($s: String) { match { $d: Doc, match_terms($d.body, terms($s, mode: any, max_edits: 1)) } return { $d.title } }",
                 Lowers,
             ),
             // A full-text call read as a value.
             (
-                "query q($s: String) { match { $d: Doc } return { $d.title, match_terms($d.body, terms($s, mode: any)) as hit } }",
+                "query q($s: String) { match { $d: Doc } return { $d.title, match_terms($d.body, terms($s, mode: any)) as $hit } }",
                 Lowers,
             ),
             // A full-text call as an order key.
@@ -397,12 +397,12 @@ const CLOSURE: &[Row] = &[
             ),
             // A `let` inside an `optional` that binds no node.
             (
-                "query q() { match { $p: Person, $q: Person, optional { $p knows $q, let $x = 1 } } where $p.handle = \"a\" and $q.handle = \"b\" return { $p.name, $x } }",
+                "query q() { match { $p: Person, $q: Person, optional { $p knows $q, let $x = 1 }, $p.handle = \"a\" and $q.handle = \"b\" } return { $p.name, $x } }",
                 Lowers,
             ),
             // A full-text call in a block's aggregate.
             (
-                "query q($s: String) { match { $p: Person } where sum(if(match_terms($d.body, terms($s, mode: any)), 1, 0)) { $d: Doc, $p authored $d } > 0 return { $p.name } }",
+                "query q($s: String) { match { $p: Person, sum(if(match_terms($d.body, terms($s, mode: any)), 1, 0)) { $d: Doc, $p authored $d } > 0 } return { $p.name } }",
                 Lowers,
             ),
         ],
@@ -415,11 +415,11 @@ const CLOSURE: &[Row] = &[
                 Lowers,
             ),
             (
-                "query q($h: String) { match { $p: Person } where $p.handle = $h update $p set { city: null } }",
+                "query q($h: String) { match { $p: Person, $p.handle = $h } update $p set { city: null } }",
                 Lowers,
             ),
             (
-                "query q($h: String) { match { $p: Person, $p worksAt $c } where $c.slug = $h update $p set { city: $c.name } }",
+                "query q($h: String) { match { $p: Person, $p worksAt $c, $c.slug = $h } update $p set { city: $c.name } }",
                 Lowers,
             ),
         ],
@@ -433,7 +433,7 @@ const CLOSURE: &[Row] = &[
         surface: "Mutation body: a Blob read from a row",
         texts: &[
             (
-                "query q() { match { $f: File, $g: File } where $f.name = \"a\" and $g.name = \"b\" update $g set { data: $f.data } }",
+                "query q() { match { $f: File, $g: File, $f.name = \"a\" and $g.name = \"b\" } update $g set { data: $f.data } }",
                 Lowers,
             ),
             (
@@ -491,11 +491,11 @@ const CLOSURE: &[Row] = &[
         surface: "Calls",
         texts: &[
             (
-                "query q() { match { $p: Person } where starts_with($p.name, \"A\") return { $p.name } }",
+                "query q() { match { $p: Person, starts_with($p.name, \"A\") } return { $p.name } }",
                 Lowers,
             ),
             (
-                "query q() { match { $p: Person } return { count(distinct $p.city) as cities } }",
+                "query q() { match { $p: Person } return { count(distinct $p.city) as $cities } }",
                 Lowers,
             ),
         ],
@@ -509,7 +509,7 @@ const CLOSURE: &[Row] = &[
             ),
 
             (
-            "query q() { match { $p: Person } where $p.age + 1 > 30 and ($p.city is null or $p.city in [\"Berlin\"]) return { $p.name, -$p.age as neg, coalesce($p.city, \"none\") as city, if($p.age > 30, \"old\", \"young\") as band, concat($p.name, \"!\") as shout } }",
+            "query q() { match { $p: Person, $p.age + 1 > 30 and ($p.city is null or $p.city in [\"Berlin\"]) } return { $p.name, -$p.age as $neg, coalesce($p.city, \"none\") as $city, if($p.age > 30, \"old\", \"young\") as $band, concat($p.name, \"!\") as $shout } }",
             Lowers,
         ),
         ],
@@ -518,7 +518,7 @@ const CLOSURE: &[Row] = &[
         surface: "Parameters",
         texts: &[
             (
-                "query q($n: I32? = 30) { match { $p: Person } where $p.age > $n return { $p.name } }",
+                "query q($n: I32? = 30) { match { $p: Person, $p.age > $n } return { $p.name } }",
                 Lowers,
             ),
             (
@@ -538,7 +538,7 @@ const CLOSURE: &[Row] = &[
     Row {
         surface: "Annotations",
         texts: &[(
-            "query q() @description(\"names\") @budget(plan = 100) { match { $p: Person } return { $p.name } }",
+            "query q() @description(\"names\") @budget(plan: 100) { match { $p: Person } return { $p.name } }",
             Lowers,
         )],
     },
@@ -564,7 +564,7 @@ const CLOSURE: &[Row] = &[
 /// assignment may read from a row.
 fn catalog() -> Catalog {
     let schema = format!(
-        "{SCHEMA}\nnode File {{ name: String @key  data: Blob?  note: String? }}\nedge Holds: File -> File {{ data: Blob? }}\nedge Keeps: File -> File {{ data: Blob? }}\nnode Memo {{ slug: String @key  text: String @index(fulltext, analyzer = \"standard_v1\")  embedding: Vector(3) @index }}\n"
+        "{SCHEMA}\nnode File {{ name: String @key  data: Blob?  note: String? }}\nedge Holds: File -> File {{ data: Blob? }}\nedge Keeps: File -> File {{ data: Blob? }}\nnode Memo {{ slug: String @key  text: String @index(fulltext, analyzer: standard_v1)  embedding: Vector(3) @index }}\n"
     );
     build_catalog(&parse_schema(&schema).expect("the schema parses")).unwrap()
 }
@@ -823,7 +823,7 @@ fn t86_is_at_the_construct() {
     // A list of references, a later stage's, is refused at its return
     // item.
     let text =
-        "query q() { match { $p: Person, $p knows $f } return { $p.name, collect($f) as fs } }";
+        "query q() { match { $p: Person, $p knows $f } return { $p.name, collect($f) as $fs } }";
     let d = refused(text);
     let item = u32::try_from(text.rfind("collect").unwrap() + 1).unwrap();
     assert_eq!(d.position.map(|p| p.column), Some(item), "{d}");
@@ -839,9 +839,9 @@ fn a_group_selecting_on_a_type_an_earlier_group_changes_is_t91() {
     let code = |text: &str| outcome(text).map(|_| ()).map_err(|d| d.code.as_str());
     for text in [
         // A selection read after an update of the type it reads.
-        "query q() {\n  match { $p: Person } where $p.name = \"ada\"\n  update $p set { city: \"x\" }\n  match { $q: Person, $q worksAt $c }\n  update $c set { name: $q.name }\n}",
+        "query q() {\n  match { $p: Person, $p.name = \"ada\" }\n  update $p set { city: \"x\" }\n  match { $q: Person, $q worksAt $c }\n  update $c set { name: $q.name }\n}",
         // A staged scan after an update of its own target.
-        "query q() {\n  match { $p: Person } where $p.name = \"ada\"\n  update $p set { city: \"x\" }\n  match { $q: Person } where $q.name = \"ada\"\n  update $q set { city: \"y\" }\n}",
+        "query q() {\n  match { $p: Person, $p.name = \"ada\" }\n  update $p set { city: \"x\" }\n  match { $q: Person, $q.name = \"ada\" }\n  update $q set { city: \"y\" }\n}",
     ] {
         let d = outcome(text).expect_err("refused");
         assert_eq!(d.code.as_str(), "T91", "{d}");
@@ -852,14 +852,14 @@ fn a_group_selecting_on_a_type_an_earlier_group_changes_is_t91() {
     // A node delete changes its edges' tables too.
     assert_eq!(
         code(
-            "query q() {\n  match { $p: Person } where $p.name = \"ada\"\n  delete $p\n  match { $q: Person, $q worksAt $c }\n  delete $c\n}"
+            "query q() {\n  match { $p: Person, $p.name = \"ada\" }\n  delete $p\n  match { $q: Person, $q worksAt $c }\n  delete $c\n}"
         ),
         Err("T91")
     );
     // A later group reading a type no earlier group changes is accepted.
     assert_eq!(
         code(
-            "query q() {\n  match { $p: Person } where $p.name = \"ada\"\n  update $p set { city: \"x\" }\n  match { $c: Company } where $c.name = \"acme\"\n  update $c set { name: \"acme2\" }\n}"
+            "query q() {\n  match { $p: Person, $p.name = \"ada\" }\n  update $p set { city: \"x\" }\n  match { $c: Company, $c.name = \"acme\" }\n  update $c set { name: \"acme2\" }\n}"
         ),
         Ok(())
     );
@@ -867,13 +867,13 @@ fn a_group_selecting_on_a_type_an_earlier_group_changes_is_t91() {
 
 /// A `let` whose value can fail is evaluated where it was written: after the
 /// steps of the elements before it and before those after it, and no
-/// conjunct of `where` is placed below it, a conjunct over a binding written
+/// test written after it is placed below it, a conjunct over a binding written
 /// before it included.
 #[test]
 fn a_let_that_can_fail_runs_before_where_and_the_elements_after_it() {
     use crate::shape::read::PatternStep;
     let catalog = catalog();
-    let text = "query q() { match { $p: Person, let $next = $p.age + 1, $p knows $q } where $p.age > 3 and $next > 30 return { $q.handle } }";
+    let text = "query q() { match { $p: Person, let $next = $p.age + 1, $p knows $q, $p.age > 3 and $next > 30 } return { $q.handle } }";
     let decls = check_source(&catalog, text).expect("parse");
     let CoreDecl::Read(read) = decls.into_iter().next().unwrap().1.expect("accepted").core else {
         panic!("a read");

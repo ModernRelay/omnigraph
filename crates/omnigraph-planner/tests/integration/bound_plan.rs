@@ -863,6 +863,7 @@ fn block_bound(left: omnigraph_compiler::ir::BlockAggregateExpr, right: IRExpr) 
             right,
         },
         strategy: omnigraph_planner::AntiJoinStrategy::KeySet,
+        fallback: None,
     });
     plan.set_root(root);
     BoundPlan {

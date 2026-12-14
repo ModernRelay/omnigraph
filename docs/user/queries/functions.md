@@ -4,15 +4,14 @@ A query computes values with operators and registry functions, written
 `name(arguments, option: value)`. Each function below is pure: it reads only
 its arguments. Every scalar function here except `if` and `coalesce` returns
 null when any argument is null. A function may appear wherever an expression
-is written: `where`, `let`, `return`, `order` and a write's assignments.
+is written: a test, `let`, `return`, `order` and a write's assignments.
 
 ```gq
 query deal_spread($region: String) {
-  match { $d: Deal }
-  where lower($d.region) = lower($region)
-  return { $d.stage, count($d) as deals, stddev($d.amount) as spread,
-           percentile($d.amount, 0.5) as median }
-  order { spread nulls last }
+  match { $d: Deal, lower($d.region) = lower($region) }
+  return { $d.stage, count($d) as $deals, stddev($d.amount) as $spread,
+           percentile($d.amount, 0.5) as $median }
+  order { $spread nulls last }
 }
 ```
 
@@ -103,9 +102,9 @@ execution code: `E1` integer overflow, `E3` a float result that is not
 finite, `E5` an argument outside the function's domain, `E6` a value that
 `cast` does not convert ([execution codes](diagnostics.md#execution-codes)).
 It never returns `NaN`, an infinity or a silent null. In `return` the
-function runs only on the rows `where` keeps. In a `let` it runs on every row
-before `where`, so guard it with `if`:
-`let $r = if($x.n >= 0, sqrt($x.n), null)`
+function runs only on the rows the tests keep. In a test or a `let` it runs
+on the rows the tests written before it keep, so write the guarding test
+first or guard it with `if`: `let $r = if($x.n >= 0, sqrt($x.n), null)`
 ([values](traversal.md#values-and-inline-reads)).
 
 ## Indexes
@@ -114,7 +113,7 @@ An index covers a column, never a function of it, and no function call is
 sent to the storage scan. So a filter over a function of a column, such as
 `lower($p.email) = $q`, `abs($x.n) < 3` or `contains(lower($d.title), $q)`,
 is tested on each row the scan reads; no index narrows it. A conjunct over a
-bare column in the same `where` can still use its index, and the rows are the
+bare column in the same `match` can still use its index, and the rows are the
 same with or without one. To use an index, compare the bare column:
 `$p.email = $q`, `$x.n < 3` or `contains($d.title, $q)`. For a
 case-insensitive lookup that needs an index,
@@ -123,19 +122,21 @@ that property ([what `@index` builds](../schema/index.md#what-index-builds)).
 
 ## Other accepted spellings
 
-GQ has one canonical spelling for each meaning. The parser also accepts the
-spellings below, which SQL, GQL and Cypher share. Each one means exactly its
-canonical form, and [`lint`](lint.md#canonical-forms) names it with that form
-as its fix. `omnigraph lint --fix` rewrites them ([fix](lint.md#fix)).
+GQ has one canonical spelling for each meaning. The parser also accepts a
+few forms as sugar, each meaning exactly its canonical form, and
+[`lint`](lint.md#canonical-forms) names it with that form as its fix.
+`omnigraph lint --fix` rewrites them ([fix](lint.md#fix)).
 
 | Accepted | Canonical form |
 |---|---|
 | `case when c then a when d then b else e end` | `if(c, a, if(d, b, e))`; a missing `else` is `null` |
 | `case x when v then a … end` | `if(x = v, a, …)`, so a null `x` takes the `else` |
-| `a \|\| b \|\| c` | `concat(a, b, c)`; `\|\|` binds like `+` |
-| `<>` | `!=` |
-| `'text'`, with a double-quoted string's escapes (`\'`, `\"`, `\\`, `\n`, `\r`, `\t`) | `"text"` |
-| `WHERE`, `Count`, `LOWER(…)`: a keyword or function name in another letter case | the lower-case word |
+| `order { $x is null desc, $x }`, `order { $x is null, $x desc }` | `order { $x nulls first }`, `order { $x desc nulls last }` |
+
+The spellings other languages use for these GQ forms are refused (`Q014`),
+each with the GQ form as its fix: `a || b` for `concat(a, b)`, `<>` for
+`!=`, `'text'` for `"text"`, and a keyword or function name in another
+letter case (`WHERE`, `Count`, `LOWER(…)`) for the lower-case word.
 
 `case`, `when`, `then`, `else` and `end` are keywords only where a value
 starts. Elsewhere they are names, so a property called `case` still works.

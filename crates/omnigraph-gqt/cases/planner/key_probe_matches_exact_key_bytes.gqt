@@ -23,7 +23,7 @@ node Person {
 
 --- query
 query trailing($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params
@@ -38,7 +38,7 @@ pass key_to_id
 
 --- query
 query slashed($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params
@@ -53,7 +53,7 @@ pass key_to_id
 
 --- query
 query long_key($s: String) {
-    match { $p: Person } where $p.slug = $s
+    match { $p: Person, $p.slug = $s }
     return { $p.age }
 }
 --- params

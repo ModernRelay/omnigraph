@@ -37,14 +37,14 @@ edge WorksAt: Person -> Company @card(0..1)
 edge Knows: Person -> Person
 edge Authored: Person -> Doc
 edge Cites: Doc -> Doc
-edge In: Doc -> Collection
+edge InCollection: Doc -> Collection
 
 --- seed
 {"type":"Person","data":{"handle":"ada","name":"Ada","age":36}}
 {"type":"Company","data":{"slug":"acme","name":"Acme"}}
 
 --- query
-query q($h: String) { match { $p: Person, optional { $q: Person, $p knows $q } } where $p.handle = $h return { $p.name } }
+query q($h: String) { match { $p: Person, optional { $q: Person, $p knows $q }, $p.handle = $h } return { $p.name } }
 
 --- params
 {"h": "ada"}

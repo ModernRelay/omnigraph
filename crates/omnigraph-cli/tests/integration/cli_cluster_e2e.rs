@@ -283,7 +283,7 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
         "node Person { name: String @key age: I32? bio: String? }\n",
     )
     .unwrap();
-    fs::write(temp.path().join("people.gq"), "query find_person($name: String) { match { $p: Person } where $p.name = $name return { $p.name, $p.bio } }\n").unwrap();
+    fs::write(temp.path().join("people.gq"), "query find_person($name: String) { match { $p: Person, $p.name = $name } return { $p.name, $p.bio } }\n").unwrap();
     fs::write(
         temp.path().join("tools.pg"),
         "node Tool { name: String @key }\n",
@@ -597,7 +597,7 @@ fn cluster_e2e_offline_deployment_has_root_only_receipts_and_explicit_unlock() {
             "node Person { name: String @key age: I32? bio: String? }\n",
         )
         .unwrap();
-        fs::write(temp.path().join("people.gq"), "query find_person($name: String) { match { $p: Person } where $p.name = $name return { $p.name, $p.bio } }\n").unwrap();
+        fs::write(temp.path().join("people.gq"), "query find_person($name: String) { match { $p: Person, $p.name = $name } return { $p.name, $p.bio } }\n").unwrap();
         let output = output_success(
             cli()
                 .args([
@@ -755,7 +755,7 @@ fn cluster_e2e_apply_schema_query_and_noop_each_have_exact_receipts() {
     )
     .unwrap();
     fs::write(temp.path().join("people.gq"),
-        "query find_person($name: String) { match { $p: Person } where $p.name = $name return { $p.name, $p.bio } }\n").unwrap();
+        "query find_person($name: String) { match { $p: Person, $p.name = $name } return { $p.name, $p.bio } }\n").unwrap();
     let evolved = apply_cluster_fixture(temp.path());
     assert_ne!(first["result"]["id"], evolved["result"]["id"]);
     let schema = output_success(
@@ -879,7 +879,7 @@ fn cluster_e2e_lint_fix_respells_a_stored_query_that_apply_then_serves() {
     fs::create_dir(temp.path().join("reports")).unwrap();
     fs::write(
         temp.path().join("reports/adults.gq"),
-        "query adults() { match { $p: Person } where $p.age >= 18 return { $p.name } }\n",
+        "query adults() { match { $p: Person, $p.age >= 18 } return { $p.name } }\n",
     )
     .unwrap();
     let root = format!("file://{}", temp.path().display());
@@ -949,12 +949,13 @@ fn cluster_e2e_lint_fix_respells_a_stored_query_that_apply_then_serves() {
     assert_eq!(people["fix"]["written"], true);
     assert_eq!(
         people["fix"]["applied"],
-        serde_json::json!({"Q010": 1, "Q016": 1}),
+        serde_json::json!({"Q016": 1}),
         "{people}"
     );
+    // The property braces are GQ 3's too: the fix leaves them as written.
     assert_eq!(
         fs::read_to_string(temp.path().join("people.gq")).unwrap(),
-        "query find_person($name: String) {\n  match { $p: Person } where $p.name = $name\n  return { $p.name, $p.age }\n}\n"
+        "query find_person($name: String) {\n  match { $p: Person { name: $name } }\n  return { $p.name, $p.age }\n}\n"
     );
 
     live_apply(temp.path(), &server, "live-deployment-token");
@@ -1070,7 +1071,7 @@ fn cluster_e2e_destroyed_graph_is_not_silently_recreated() {
     fs::write(
         temp.path().join("people.gq"),
         "query find_person($name: String) {
-  match { $p: Person } where $p.name = $name
+  match { $p: Person, $p.name = $name }
   return { $p.name }
 }
 ",
@@ -1276,6 +1277,188 @@ fn cluster_e2e_payload_drift_requires_authoritative_restore() {
                 .unwrap()
                 .starts_with("catalog_payload")),
         "{clean}"
+    );
+}
+
+/// A server on a clone root (`--base`) serves its base's cluster under the
+/// base's policies and stored queries, keeps its writes across a clean restart,
+/// takes no deployment and never writes the base; a bad start takes no lock.
+#[cfg(unix)]
+#[test]
+fn cluster_e2e_server_on_a_clone_root_serves_its_base_and_takes_no_deployment() {
+    let base = tempdir().unwrap();
+    write_cluster_config_fixture(base.path());
+    fs::write(
+        base.path().join("live.policy.yaml"),
+        "version: 1\ngroups:\n  operators: [act-live]\nrules:\n  - id: operator\n    allow:\n      actors: { group: operators }\n      actions: [config_manage]\n",
+    )
+    .unwrap();
+    fs::write(
+        base.path().join("graph.policy.yaml"),
+        "version: 1\ngroups:\n  operators: [act-live]\nrules:\n  - id: operator\n    allow:\n      actors: { group: operators }\n      actions: [read, change, invoke_query]\n",
+    )
+    .unwrap();
+    fs::write(
+        base.path().join("cluster.yaml"),
+        "version: 1\nmetadata:\n  name: clone-base\nstate:\n  backend: cluster\n  lock: true\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries:\n      find_person:\n        file: ./people.gq\npolicies:\n  operators:\n    file: ./live.policy.yaml\n    applies_to: [cluster]\n  graph_operators:\n    file: ./graph.policy.yaml\n    applies_to: [knowledge]\n",
+    )
+    .unwrap();
+    bootstrap_cluster_fixture(base.path(), &format!("file://{}", base.path().display()));
+    seed_as_storage_owner(
+        &applied_graph_path(base.path(), "knowledge"),
+        "{\"type\":\"Person\",\"data\":{\"name\":\"Alice\",\"age\":31}}\n",
+    );
+    let before = tree_bytes(base.path());
+
+    let clone = tempdir().unwrap();
+    let tokens = [(
+        "OMNIGRAPH_SERVER_BEARER_TOKENS_JSON",
+        r#"{"act-live":"live-token","act-reader":"reader-token"}"#,
+    )];
+    let find = |server: &TestServer, token: &str, name: &str| {
+        let mut command = live_policy_cli(server, token);
+        command.args([
+            "query",
+            "find_person",
+            "--target",
+            KEYED_SERVER_NAME,
+            "--graph",
+            "knowledge",
+            "--params",
+            &serde_json::json!({ "name": name }).to_string(),
+            "--json",
+        ]);
+        command
+    };
+    let found = |server: &TestServer, name: &str| {
+        parse_stdout_json(&output_success(&mut find(server, "live-token", name)))["row_count"]
+            .as_u64()
+            .unwrap()
+    };
+
+    let server = spawn_server_with_cluster_base_env(clone.path(), base.path(), &tokens);
+    assert_eq!(
+        found(&server, "Alice"),
+        1,
+        "the base's stored query answers from the base's rows"
+    );
+    live_policy_expect_forbidden(&mut live_policy_mutation(&server, "Mallory"));
+    output_success(live_policy_cli(&server, "live-token").args([
+        "mutate",
+        "add_person",
+        "--target",
+        KEYED_SERVER_NAME,
+        "--graph",
+        "knowledge",
+        "-e",
+        "query add_person($name: String) { insert Person { name: $name } }",
+        "--params",
+        r#"{"name":"Bob"}"#,
+        "--json",
+    ]));
+    assert_eq!(found(&server, "Bob"), 1);
+
+    let status = live_policy_status(&server, "live-token");
+    assert!(
+        status.is_object(),
+        "the cluster's status reads its policies through the base: {status}"
+    );
+    for verb in ["plan", "apply"] {
+        let mut command = live_policy_cli(&server, "live-token");
+        command
+            .args(["cluster", verb, "--target", KEYED_SERVER_NAME, "--config"])
+            .arg(base.path())
+            .arg("--json");
+        let refused = output_failure(&mut command);
+        let text = format!(
+            "{}{}",
+            stdout_string(&refused),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            text.contains("takes no deployment"),
+            "cluster {verb} through a server on a clone root: {text}"
+        );
+    }
+
+    server.stop_cleanly();
+    assert!(
+        tree_bytes(base.path()) == before,
+        "the base is never written: a file under it was added, removed or changed"
+    );
+    assert!(clone.path().join("__clone/created").exists());
+    assert!(
+        !clone.path().join("__cluster/lock.json").exists(),
+        "a clean stop releases the clone root's lock"
+    );
+
+    let server = spawn_server_with_cluster_base_env(clone.path(), base.path(), &tokens);
+    assert_eq!(
+        found(&server, "Bob"),
+        1,
+        "a second start finds the clone's own write"
+    );
+    assert_eq!(found(&server, "Alice"), 1);
+    server.stop_cleanly();
+
+    let uri =
+        |path: &std::path::Path| format!("file://{}", fs::canonicalize(path).unwrap().display());
+    let (clone_uri, base_uri) = (uri(clone.path()), uri(base.path()));
+    let other = tempdir().unwrap();
+    let other_uri = uri(other.path());
+    let clone_dir = clone.path().to_str().unwrap();
+    let refusals: [(&[&str], &str); 5] = [
+        (
+            &["--cluster", &clone_uri, "--unauthenticated"],
+            "start the server with --base",
+        ),
+        (
+            &[
+                "--cluster",
+                clone_dir,
+                "--base",
+                &base_uri,
+                "--unauthenticated",
+            ],
+            "not by a config directory",
+        ),
+        (
+            &[
+                "--cluster",
+                &other_uri,
+                "--base",
+                &clone_uri,
+                "--unauthenticated",
+            ],
+            "it is a clone root",
+        ),
+        (&["--base", &base_uri, "--unauthenticated"], "--cluster"),
+        (
+            &[
+                "--cluster",
+                &clone_uri,
+                "--base",
+                &base_uri,
+                "--bootstrap-handoff",
+                "handoff.json",
+            ],
+            "--bootstrap-handoff",
+        ),
+    ];
+    for (args, needle) in refusals {
+        let refusal = server_start_refusal(args);
+        assert!(refusal.contains(needle), "{args:?}: {refusal}");
+    }
+    assert!(
+        !clone.path().join("__cluster/lock.json").exists(),
+        "a refused start takes no lock on the clone root"
+    );
+
+    let server = spawn_server_with_cluster_base_env(clone.path(), base.path(), &tokens);
+    assert_eq!(
+        found(&server, "Bob"),
+        1,
+        "the refused starts left the clone root startable with its base"
     );
 }
 
@@ -1866,7 +2049,7 @@ fn live_policy_assert_granted_row(server: &TestServer) {
         "--graph",
         "knowledge",
         "-e",
-        "query policy_read($name: String) { match { $p: Person } where $p.name = $name return { $p.name } }",
+        "query policy_read($name: String) { match { $p: Person, $p.name = $name } return { $p.name } }",
         "--params",
         r#"{"name":"PolicyGranted"}"#,
         "--json",
@@ -1959,7 +2142,7 @@ impl LiveBindingsFixture {
             "kind: openai-compatible\nbase_url: {}/v1\nmodel: space-a\napi_key: ${{OMNIGRAPH_LIFECYCLE_EMBED_KEY}}\n",
             self.first.http_origin
         )).unwrap();
-        fs::write(config_dir.join("bindings.pg"), "node SearchDoc { name: String @key text: String embedding: Vector(3) @embed(\"text\") }\nnode Asset { name: String @key content: Blob? }\n").unwrap();
+        fs::write(config_dir.join("bindings.pg"), "node SearchDoc { name: String @key text: String embedding: Vector(3) @embed(text) }\nnode Asset { name: String @key content: Blob? }\n").unwrap();
         bindings_edit_config(config_dir, |config| {
             config["graphs"]["bindings"] = yaml_serde::from_str("schema: ./bindings.pg\nembedding_provider: first\nexternal_blobs:\n  allow:\n    - base: s3://lifecycle-assets/first\n      scope: server_safe\n").unwrap();
             config["providers"] = yaml_serde::from_str("embedding: {}\n").unwrap();

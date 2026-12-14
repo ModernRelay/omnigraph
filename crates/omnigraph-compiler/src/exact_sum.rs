@@ -1,4 +1,4 @@
-//! The exact total of `sum` and `avg` (the GQ 3 RFC, section 2): a float
+//! The exact total of `sum` and `avg` (the query language RFC, section 2): a float
 //! sum is the exact sum of its values, rounded once to `F64`, and a float
 //! mean that exact sum divided by the count, rounded once. Either is a
 //! function of the bag of values alone: the order rows arrive in, the

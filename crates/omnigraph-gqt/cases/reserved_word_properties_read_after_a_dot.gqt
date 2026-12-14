@@ -1,6 +1,6 @@
 # issue: none
 # notes: `and`, `or`, `not`, `is` and `null` are reserved in operand position and as a return alias, but a `.pg` schema may still name a property so: after a dot
-# notes: it reads as any other (`$p.and = 1`, `$p.is is not null`), an assignment or inline match names it bare (`and: 1`). `where and = 1` and `as and` are parse errors, pinned in `parser_tests.rs::test_parse_reserved_words`; the harness refuses a step that does not parse.
+# notes: it reads as any other (`$p.and = 1`, `$p.is is not null`), an assignment or inline match names it bare (`and: 1`). A test `and = 1` and `as and` are parse errors, pinned in `parser_tests.rs::test_parse_reserved_words`; the harness refuses a step that does not parse.
 
 --- runner
 timeout_ms: 10000
@@ -23,7 +23,7 @@ node Person {
 
 --- query
 query read_and_after_a_dot() {
-    match { $p: Person } where $p.and = 1
+    match { $p: Person, $p.and = 1 }
     return { $p.slug, $p.and }
 }
 
@@ -36,7 +36,7 @@ p.and: I64
 
 --- query
 query read_is_after_a_dot() {
-    match { $p: Person } where $p.is = 1
+    match { $p: Person, $p.is = 1 }
     return { $p.slug, $p.is }
 }
 
@@ -49,7 +49,7 @@ p.is: I64
 
 --- query
 query both_in_one_expression() {
-    match { $p: Person } where ($p.and = 1 or $p.is = 1)
+    match { $p: Person, ($p.and = 1 or $p.is = 1) }
     return { $p.slug }
 }
 
@@ -69,7 +69,7 @@ query assign_bare() {
 
 --- query
 query inline_match_bare() {
-    match { $p: Person } where $p.and = 1
+    match { $p: Person, $p.and = 1 }
     return { $p.slug }
 }
 
@@ -82,7 +82,7 @@ p.slug: String
 
 --- query
 query is_property_before_is_null() {
-    match { $p: Person } where $p.is is not null
+    match { $p: Person, $p.is is not null }
     return { $p.slug }
 }
 

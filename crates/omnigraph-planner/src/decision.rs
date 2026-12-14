@@ -1,14 +1,26 @@
 //! The cost decisions of one physical plan, typed for the explain document:
 //! one [`CostDecision`] per decision a cost rule made, with every input the
 //! rule read and the plan node whose output rows its row estimate stands for.
+//! A rule is a function of those inputs, so it is asked again with the rows a
+//! run counted for that node in place of the estimate.
 
 use serde::Serialize;
 
 use crate::cost::{
     AccessCostInputs, AccessPath, AntiJoinStrategy, ExpandCostInputs, ExpandMode, Materialization,
+    choose_access_path, choose_expand_mode, choose_materialization,
 };
 use crate::mirror::DirectionMirror;
 use crate::physical::NodeId;
+
+/// What a cost rule chose, in its own enum's spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum CostChoice {
+    AccessPath(AccessPath),
+    ExpandMode(ExpandMode),
+    Materialization(Materialization),
+}
 
 /// One decision of a cost rule. `pass` is the pass whose rule decided, and
 /// `rows_of` the plan node whose output rows the row estimate stands for:
@@ -59,4 +71,41 @@ pub enum CostDecision {
         limit: usize,
         hydrate_row_ratio: u64,
     },
+}
+
+impl CostDecision {
+    /// The plan node whose output rows this decision's row estimate stands
+    /// for; `None` for a decision made from the rows of more than one node.
+    pub fn rows_of(&self) -> Option<NodeId> {
+        match self {
+            Self::AccessPath { rows_of, .. }
+            | Self::ExpandMode { rows_of, .. }
+            | Self::LateMaterialization { rows_of, .. } => Some(*rows_of),
+            Self::AntiJoinStrategy { .. } => None,
+        }
+    }
+
+    /// What this decision's rule chooses with `rows` in place of its row
+    /// estimate, every other input as recorded; `None` where `rows_of` is.
+    pub fn chosen_from(&self, rows: u64) -> Option<CostChoice> {
+        match self {
+            Self::AccessPath { inputs, .. } => choose_access_path(
+                Some(rows),
+                Some(inputs.table_rows),
+                inputs.build_bytes,
+                inputs.build_bytes_budget,
+            )
+            .map(CostChoice::AccessPath),
+            Self::ExpandMode { inputs, .. } => Some(CostChoice::ExpandMode(choose_expand_mode(
+                &ExpandCostInputs {
+                    frontier_rows: rows,
+                    ..inputs.clone()
+                },
+            ))),
+            Self::LateMaterialization { limit, .. } => Some(CostChoice::Materialization(
+                choose_materialization(Some(rows), *limit),
+            )),
+            Self::AntiJoinStrategy { .. } => None,
+        }
+    }
 }

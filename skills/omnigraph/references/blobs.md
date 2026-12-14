@@ -53,7 +53,7 @@ reload with `load`.
 
 An assignment may copy a Blob read from its group's row, in `update`,
 `insert`, `upsert` and `replace`:
-`match { $f: Document, $t: Document } where $f.slug = $a and $t.slug = $b
+`match { $f: Document, $t: Document, $f.slug = $a, $t.slug = $b }
 update $t set { content: $f.content }`, also as a branch of `if` or an
 argument of `coalesce` beside a Blob parameter or `null`. Each row writes the
 cell it names at the write's snapshot: managed bytes are copied, a null cell

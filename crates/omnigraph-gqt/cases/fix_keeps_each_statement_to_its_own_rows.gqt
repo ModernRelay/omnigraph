@@ -30,7 +30,7 @@ node Note {
 --- mutate
 query two_selected() {
   insert Note { text: "once" }
-  match { $x: Doc } where $x.n = 1  update $x set { n: 5 }
+  match { $x: Doc, $x.n = 1 }  update $x set { n: 5 }
 }
 
 --- expect affected: nodes=3 edges=0
@@ -38,7 +38,7 @@ query two_selected() {
 --- mutate
 query none_selected() {
   insert Note { text: "still once" }
-  match { $x: Doc } where $x.n = 9  update $x set { n: 7 }
+  match { $x: Doc, $x.n = 9 }  update $x set { n: 7 }
 }
 
 --- expect affected: nodes=1 edges=0

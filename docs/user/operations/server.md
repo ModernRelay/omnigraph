@@ -18,13 +18,13 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
   omnigraph-server --cluster ./company-brain --bind 0.0.0.0:8080
 ```
 
-For object storage, replace `./company-brain` with the cluster root, for example
-`s3://company-data/omnigraph/company-brain`.
+For object storage, replace `./company-brain` with the cluster root, for example `s3://company-data/omnigraph/company-brain`.
+`--base URI` serves an empty root over another cluster root: [serve a graph shallow clone](shallow-clone-server.md).
 
 The default bind address is `127.0.0.1:8080`. `--require-all-graphs` makes any
 graph startup failure fatal. Otherwise failed graphs remain in the authorized
 inventory as blocked while healthy graphs serve; see [readiness](../deployment.md). A stored query that
-fails to compile makes only itself unavailable unless `OMNIGRAPH_STRICT_STORED_QUERIES=1` ([upgrade](../queries/upgrading-to-gq3.md#stored-queries-at-upgrade)). `cpu_threads` sizes its thread pools; see [CPU budget](cpu-budget.md).
+fails to compile makes only itself unavailable unless `OMNIGRAPH_STRICT_STORED_QUERIES=1` ([upgrade](../queries/upgrading-queries.md#stored-queries-at-upgrade)).
 
 An applied empty cluster creates no default graph and serves an empty inventory.
 `/readyz` reports its applied digest, ledger revision/CAS and zero graph counts.
@@ -253,7 +253,7 @@ curl -sS http://localhost:8080/graphs/knowledge/query \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{
-    "query":"query find($name: String) { match { $p: Person } where $p.name = $name return { $p.name } }",
+    "query":"query find($name: String) { match { $p: Person, $p.name = $name } return { $p.name } }",
     "name":"find",
     "params":{"name":"Ada"}
   }'
@@ -289,7 +289,7 @@ curl -sS http://localhost:8080/graphs/knowledge/mutate/if-graph-commit \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -H 'Omnigraph-If-Graph-Commit: <graph_commit_id>' \
-  -d '{"query":"query rename($name: String) { match { $x: Person } where $x.email = \"ada@example.com\" update $x set { name: $name } }","name":"rename","params":{"name":"Ada"}}'
+  -d '{"query":"query rename($name: String) { match { $x: Person, $x.email = \"ada@example.com\" } update $x set { name: $name } }","name":"rename","params":{"name":"Ada"}}'
 ```
 
 Stored mutations use `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit` with

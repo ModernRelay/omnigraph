@@ -12,7 +12,7 @@ environments:
 --- query
 query grouped_fanout() {
     match { $p: Person, $p knows $q }
-    return { $p.team, count($q) as n }
+    return { $p.team, count($q) as $n }
 }
 --- expect unordered
 {"p.team":"g0","n":10}
@@ -24,7 +24,7 @@ n: I64
 --- query
 query grouped_fanout() {
     match { $p: Person, $p knows $q }
-    return { $p.team, count($q) as n }
+    return { $p.team, count($q) as $n }
 }
 --- expect unordered
 {"p.team":"g0","n":10}
@@ -38,7 +38,7 @@ n: I64
 --- query
 query grouped_fanout() {
     match { $p: Person, $p knows $q }
-    return { $p.team, count($q) as n }
+    return { $p.team, count($q) as $n }
 }
 --- expect unordered
 {"p.team":"g0","n":10}

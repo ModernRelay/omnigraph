@@ -51,6 +51,7 @@ mod lexical_scan;
 mod lower;
 mod operators;
 pub(crate) mod plan_source;
+mod planned_scans;
 /// The push-based pipeline for change-feed and merge plans; the planner's
 /// registry routes neither operation to it.
 #[expect(
@@ -80,6 +81,7 @@ pub(crate) use graph::{EmbeddingResolver, GraphIndexHandle};
 use lower::Lowering;
 use plan_source::{ExplainedQuery, QuerySource, accept_query, explain_query};
 pub(crate) use plan_source::{accept_replay, engine_bounds, replay_refused};
+pub(crate) use planned_scans::PlannedScans;
 pub(crate) use report::{Executed, PlanRun};
 use report::{ExecutionReport, ReportRow};
 use run::{pass_rows, run_plan};
@@ -103,6 +105,9 @@ pub(crate) struct EngineContext<'a> {
     /// A load plan's facts; `None` under a read plan, whose lowering never
     /// reaches a load node.
     pub(crate) load: Option<&'a LoadFacts>,
+    /// The Lance scan plans this query's planning built, for its scans to take;
+    /// empty where nothing was planned first (a replay, a load).
+    pub(crate) planned: PlannedScans,
 }
 
 /// What a load plan's operators need beside the snapshot: the statement as
@@ -397,6 +402,7 @@ pub(crate) async fn execute_query(
         catalog,
         graph_index: Arc::new(graph_index),
         load: None,
+        planned: source.planned(),
     };
     let run = Box::pin(execute(bound, &context)).await?;
     #[cfg(test)]
@@ -428,6 +434,7 @@ pub(crate) async fn execute_selection(
         catalog,
         graph_index: Arc::new(graph_index),
         load: None,
+        planned: source.planned(),
     };
     let (run, ctx) = Box::pin(execute_held(bound, &context)).await?;
     SelectionRead::hold(run.result, ctx)
@@ -452,6 +459,7 @@ pub(crate) async fn execute_query_inspected(
         catalog,
         graph_index: Arc::new(graph_index),
         load: None,
+        planned: source.planned(),
     };
     let PlanRun {
         result,

@@ -40,7 +40,7 @@ scope: next_step
 
 --- mutate branch: main
 query w() {
-    match { $x: Person } where $x.name = "eve"
+    match { $x: Person, $x.name = "eve" }
     delete $x
 }
 --- expect error: injected failpoint triggered: mutation.post_table_commit
@@ -101,7 +101,7 @@ c.name: String
 
 --- mutate branch: main
 query w() {
-    match { $x: Person } where $x.name = "eve"
+    match { $x: Person, $x.name = "eve" }
     delete $x
 }
 --- expect affected: nodes=1 edges=2

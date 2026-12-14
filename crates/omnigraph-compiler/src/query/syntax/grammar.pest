@@ -143,7 +143,7 @@ expr_ident        = @{ !reserved ~ ident }
 meta_field = @{ "@" ~ ident }
 
 
-// `<>` is `!=`, a non-canonical spelling lint names (section 6).
+// `<>` is recognised to print `!=` (`Q014`).
 comp_op = { ">=" | "<=" | "!=" | "<>" | ">" | "<" | "=" }
 
 // Terminals
@@ -154,12 +154,12 @@ ident_chars = @{ (ASCII_ALPHA_LOWER | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 // engine-owned like the `@` meta-fields; a user schema cannot declare one.
 type_name = @{ "@"? ~ ASCII_ALPHA_UPPER ~ (ASCII_ALPHANUMERIC | "_")* }
 ident = @{ (ASCII_ALPHA_LOWER | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
-// A registry row in any letter case (`LOWER(…)`, section 7); the builder
-// reads it in lower case and lint names the spelling.
+// A registry row in any letter case (`LOWER(…)`), recognised to print the
+// lower-case name (`Q014`).
 call_word = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 
-// Single or double quotes, with the same escapes (section 7); a
-// single-quoted string is a non-canonical spelling lint names.
+// A string is double-quoted; a single-quoted one is recognised to print the
+// double-quoted string (`Q014`).
 string_lit = @{ "\"" ~ string_char* ~ "\"" | "'" ~ sq_string_char* ~ "'" }
 string_char = @{ !("\"" | "\\") ~ ANY | "\\" ~ ANY }
 sq_string_char = @{ !("'" | "\\") ~ ANY | "\\" ~ ANY }
@@ -186,8 +186,8 @@ declaration = { query_decl | mutation_decl | view_decl }
 mutation_decl = { kw_mutation ~ ident ~ param_list ~ annotation* ~ (as_commit_clause | as_unattached_clause)? ~ "{" ~ (read_body ~ &"}" | mutation_body ~ &"}" | swapped_read_rec) ~ "}" }
 view_decl     = { kw_view ~ ident ~ param_list ~ annotation* ~ "{" ~ (read_body ~ &"}" | mutation_body ~ &"}" | swapped_read_rec) ~ "}" }
 
-// The kind is decided at the token after the first `match { … }` and its
-// `where`: `return` makes a read, a statement makes a write.
+// The kind is decided at the token after the first `match { … }`: `return`
+// makes a read, a statement makes a write.
 query_decl = { kw_query ~ ident ~ param_list ~ annotation* ~ (as_commit_clause | as_unattached_clause)? ~ "{" ~ (read_body ~ &"}" | mutation_body ~ &"}" | swapped_read_rec) ~ "}" }
 param_list = { "(" ~ (param_item ~ ("," ~ param_item)*)? ~ ")" }
 param_item = _{ param | param_untyped_rec }
@@ -202,9 +202,11 @@ param_untyped_rec = { variable ~ &("," | ")") }
 annotation = { annotation_name ~ (empty_args_rec | "(" ~ annotation_arg ~ ("," ~ annotation_arg)* ~ ")")? }
 empty_args_rec = { "(" ~ ")" }
 annotation_name = @{ "@" ~ ident }
-annotation_arg = { annotation_kwarg | annotation_colon_rec | annotation_value }
-annotation_kwarg = { ident ~ "=" ~ annotation_value }
-annotation_colon_rec = { ident ~ ":" ~ annotation_value }
+// A named argument is `name: value`, as in calls and schemas; `name = value`
+// is recognised to print that fix (`Q023`).
+annotation_arg = { annotation_kwarg | annotation_eq_rec | annotation_value }
+annotation_kwarg = { ident ~ ":" ~ annotation_value }
+annotation_eq_rec = { ident ~ !"==" ~ "=" ~ annotation_value }
 annotation_value = { literal | variable | meta_field | ident }
 
 // A missing comma between two items of a list: the separator matches no
@@ -213,34 +215,35 @@ annotation_value = { literal | variable | meta_field | ident }
 // arguments and assignments all take commas; a newline is not a separator.
 missing_comma_rec = { !("," | "}" | ")" | kw_where) }
 
-// Read body: section 7's `match ~ where? ~ return ~ order? ~ limit?`,
-// written as a sequence the builder checks, so a missing `return`, an
-// `order` after `limit`, `order by`, `offset`, `group by`, `having` and
-// `retrieve` are refused at the construct with a fix. The accepted texts are
-// section 7's.
-read_body = { (match_clause | match_nobrace_rec) ~ where_clause? ~ (second_where_rec | with_after_rec)* ~ retrieve_rec? ~ (return_clause | return_nobrace_rec)? ~ read_tail* }
-// A second `where` after the first, refused with `and` as the fix.
-second_where_rec = { kw_where ~ expr }
+// Read body: section 7's `match ~ return ~ order? ~ limit?`, written as a
+// sequence the builder checks, so a missing `return`, an `order` after
+// `limit`, `order by`, `offset`, `group by`, `having` and `retrieve` are
+// refused at the construct with a fix. The accepted texts are section 7's.
+read_body = { (match_clause | match_nobrace_rec) ~ (where_rec | with_after_rec)* ~ retrieve_rec? ~ (return_clause | return_nobrace_rec)? ~ read_tail* }
+// A `where`, in any scope (`Q025`): its expression is a test, the last
+// element of the list it follows or is written in.
+where_rec = { kw_where ~ expr }
 // Cypher's `WITH` between the pattern and `return`.
 with_after_rec = { fw_with ~ with_item ~ ("," ~ with_item)* }
 read_tail = _{ order_clause | order_by_rec | limit_clause | limit_neg_rec | offset_rec | group_by_rec | having_rec }
 limit_neg_rec = { kw_limit ~ "-" ~ integer }
 // `return { … }` written before `match { … }`.
-swapped_read_rec = { return_clause ~ match_clause ~ where_clause? ~ read_tail* }
-// The elements, then a `where` written inside the braces, recognised to
-// print the fix that moves it after them.
-match_clause = { kw_match ~ "{" ~ elements ~ inner_where_rec? ~ "}" }
+swapped_read_rec = { return_clause ~ match_clause ~ where_rec* ~ read_tail* }
+// The elements, joined by AND and evaluated in written order; a `where`
+// written inside the braces is recognised to print its fix.
+match_clause = { kw_match ~ "{" ~ elements ~ where_rec* ~ "}" }
 elements = { element ~ (("," | missing_comma_rec) ~ !kw_where ~ element)* ~ ","? }
-where_clause = { kw_where ~ expr }
-inner_where_rec = { kw_where ~ expr }
-// A block's or an `optional`'s braces: its elements and its own `where`.
-block_body = { elements ~ where_clause? }
+// A block's or an `optional`'s braces: the same element list.
+block_body = { elements ~ where_rec* }
 match_nobrace_rec = { kw_match ~ !"{" ~ (!(kw_return | kw_where | stmt_keyword) ~ element ~ ","?)+ }
 retrieve_rec = { fw_retrieve ~ "{" ~ brace_body ~ "}" }
 return_clause = { kw_return ~ kw_distinct? ~ "{" ~ projection ~ (("," | missing_comma_rec) ~ projection)* ~ ","? ~ "}" }
 return_nobrace_rec = { kw_return ~ kw_distinct? ~ !"{" ~ projection ~ ("," ~ projection)* }
 projection = { sql_alias_rec | distinct_item_rec | star_item_rec | expr ~ alias? }
-alias = { kw_as ~ (reserved_alias | expr_ident | alias_string_rec) }
+// An alias is written `$name`, the result column the name without `$`; a
+// bare name is recognised to print `as $name` (`Q026`).
+alias = { kw_as ~ (variable | reserved_alias | bare_alias_rec | alias_string_rec) }
+bare_alias_rec = { expr_ident }
 alias_string_rec = { string_lit }
 sql_alias_rec = { !bool_lit ~ expr_ident ~ (!"==" ~ "=" | ":") ~ expr }
 distinct_item_rec = { kw_distinct ~ !"(" ~ expr }
@@ -262,48 +265,56 @@ offset_rec = { fw_offset ~ (integer | variable) }
 group_by_rec = { fw_group ~ fw_by ~ expr ~ ("," ~ expr)* }
 having_rec = { fw_having ~ ("{" ~ brace_body ~ "}" | expr) }
 
-// Elements: the forms that produce rows, then the recognizers. A predicate
-// is never an element: a filter, `not { }`, a binding's braces and the
-// foreign forms are recognised here only to be refused with a fix.
-element = { arrow_traversal | cypher_pattern | list_to_rows | prefix_rec | with_rec | call_block_rec | match_prefix_rec | let_clause | from_clause | from_paren_rec | negation_rec | optional_block | optional_rec | blockless_rec | binding_brace_filter | binding_braces_rec | binding_paren_rec | binding | binding_lower_rec | traversal | star_range_rec | filter_rec | stray_braces_rec }
+// Elements: the forms that produce rows, the test, and the recognizers.
+// `not { }`, braces holding a comparison and the foreign forms are
+// recognised here only to be refused with a fix. An element that is exactly a triple is a
+// triple; anything else that is no other element is a test.
+element = { arrow_traversal | cypher_pattern | list_to_rows | prefix_rec | with_rec | call_block_rec | match_prefix_rec | let_clause | from_clause | from_paren_rec | negation_rec | optional_block | optional_rec | blockless_rec | binding_brace_filter | binding_paren_rec | binding | binding_lower_rec | traversal | star_range_rec | test | stray_braces_rec }
 let_clause     = { kw_let ~ variable ~ "=" ~ (inline_read | expr) }
 // `from` is the element when the next token is `{`, `$` or a call; `as`
 // names a ranking's score.
-from_clause    = { kw_from ~ &("{" | "$" | call_name ~ "(") ~ relation_expr ~ (kw_as ~ variable)? }
+from_clause    = { kw_from ~ &("{" | "$" | call_name ~ "(") ~ relation_expr ~ (kw_as ~ (variable | bare_alias_rec))? }
 relation_expr  = { inline_read | call | variable }
 from_paren_rec = { kw_from ~ "(" ~ relation_expr ~ ")" }
 inline_read    = { "{" ~ (read_body ~ &"}" | matchless_read_rec) ~ "}" }
 matchless_read_rec = { !kw_match ~ (!kw_return ~ element ~ ","?)+ ~ return_clause ~ read_tail* }
 optional_block = { kw_optional ~ "{" ~ block_body ~ "}" }
-binding = { variable ~ ":" ~ type_name ~ !"{" }                                   // a node or an edge type
+binding = { variable ~ ":" ~ type_name ~ (prop_map | !"{") }                      // a node or an edge type
+// `$p: Person { handle: $h, age: 30 }`: property braces, defined by their
+// desugaring alone: the binding, then the test `$p.handle = $h` for each
+// item, in written order.
+prop_map = { "{" ~ prop_match_list ~ "}" }
 // `$a knows* $b` or `$a knows*{1,3} $b`: Cypher's star on a hop range.
 star_range_rec = { variable ~ edge_binding? ~ edge_ident ~ star_mark ~ traversal_bounds? ~ variable }
 star_mark = { "*" }
 // A triple ends at its second variable: one that an operator continues is a
-// filter written among the elements, refused with the `where` fix.
+// test.
 traversal = { !(variable ~ edge_binding? ~ (undirected_edge | edge_sel) ~ traversal_bounds? ~ variable ~ continuation) ~ variable ~ edge_binding? ~ (undirected_edge | edge_sel) ~ traversal_bounds? ~ variable }
 continuation = { "." | concat_bars | sum_op | product_op | comp_op | infix_string_op | kw_in | kw_is | kw_and | kw_or }
 undirected_edge = { "<" ~ (edge_alternatives | edge_sel) ~ ">" }
-edge_sel = { edge_alternation | edge_group_rec | edge_wildcard | catalogue_edge | edge_ident | string_lit }
+edge_sel = { edge_alternation | edge_group_rec | edge_wildcard | catalogue_edge | edge_ident | quoted_edge_rec }
 // `(knows)`: a group of one edge name, which is that name.
 edge_group_rec = { "(" ~ edge_name ~ ")" }
-// Inside `match` any word is an edge name, keywords included: no expression
-// is written there and a lone variable is not an element, so `$d in $x` and
-// `$a from $b` are triples. A quoted name is accepted too.
-edge_ident = @{ ident }
+// Inside `match` any word but a reserved word is an edge name, other
+// keywords included, so `$a from $b` is a triple while `$d in $x` is the
+// membership test and `$a and $b` a conjunction: a schema may not declare
+// an edge whose triple spelling is reserved (section 3). A word in another
+// letter case than the edge's triple spelling (`Knows`) is read here so the
+// type checker refuses it with that spelling (`T4`); a quoted name is
+// recognised to print the bare one (`Q012`).
+edge_ident = @{ !reserved ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+quoted_edge_rec = { string_lit }
 edge_alternation = { "(" ~ edge_alternatives ~ ")" }
 edge_alternatives = { edge_name ~ ("|" ~ edge_name)+ }
-edge_name = _{ catalogue_edge | edge_ident | string_lit }
+edge_name = _{ catalogue_edge | edge_ident | quoted_edge_rec }
 catalogue_edge = @{ "@" ~ ident }
 
+// A test: any Boolean expression; another type is the type checker's
+// refusal.
+test = { expr }
 // Recognizers in element position.
-// A predicate among the elements.
-filter_rec = { expr }
-// `not { … }`: the negated block is `not exists { … }`, a `where` operand.
+// `not { … }`: the negated block is the test `not exists { … }`.
 negation_rec = { kw_not ~ "{" ~ block_body ~ "}" }
-// `$p: Person { handle: $h }`: a property map, a second spelling of the
-// equality in `where`.
-binding_braces_rec = { variable ~ ":" ~ type_name ~ "{" ~ prop_match_list ~ "}" }
 prop_match_list = { prop_match ~ ("," ~ prop_match)* ~ ","? }
 prop_match = { ident ~ ":" ~ expr }
 // Braces where an element starts.
@@ -326,7 +337,7 @@ list_to_rows = { (kw_for ~ variable ~ kw_in ~ (inline_read | expr)) | (kw_unwind
 // Words from other languages at element start (section 5's table).
 prefix_rec = { fw_filter ~ element }
 with_rec = { fw_with ~ with_item ~ ("," ~ with_item)* }
-with_item = { expr ~ (kw_as ~ expr_ident)? }
+with_item = { expr ~ (kw_as ~ (variable | expr_ident))? }
 call_block_rec = { fw_call ~ &"{" ~ (inline_read | "{" ~ elements ~ "}") }
 match_prefix_rec = { fw_match ~ !"{" ~ element }
 optional_rec = { fw_optional ~ fw_match? ~ ("{" ~ elements ~ "}" | !"{" ~ element) }
@@ -344,18 +355,18 @@ binding_paren_rec = { variable ~ ":" ~ binding_paren_head ~ (prop_match_list | c
 binding_paren_head = ${ type_name ~ "(" }
 binding_lower_rec = { variable ~ ":" ~ ident }
 
-// Write body: groups, each an optional `match { … }` and its `where`, then
-// its statements. A later group opens with its own `match`; consecutive
-// statements are one group.
+// Write body: groups, each an optional `match { … }`, then its statements.
+// A later group opens with its own `match`; consecutive statements are one
+// group.
 mutation_body = { write_group+ ~ (trailing_match_rec | trailing_elements_rec)? }
-write_group    = { ((match_clause | match_nobrace_rec) ~ where_clause?)? ~ (bare_elements_rec ~ where_clause?)? ~ mutation_stmt+ }
+write_group    = { ((match_clause | match_nobrace_rec) ~ where_rec*)? ~ (bare_elements_rec ~ where_rec*)? ~ mutation_stmt+ }
 // Elements written before the statements without `match { }`, and elements
 // after the last statement: refused with the group form as the fix. A
-// `where` after the bare elements is their group's, not an element.
+// `where` after the bare elements is recognised as their group's.
 bare_elements_rec = { (!(stmt_keyword | kw_match | kw_where) ~ write_element ~ ","?)+ }
 trailing_elements_rec = { (!("}" | kw_match) ~ write_element ~ ","?)+ }
 // A `match { … }` after the last statement, with no statement of its own.
-trailing_match_rec = { match_clause ~ where_clause? ~ &"}" }
+trailing_match_rec = { match_clause ~ where_rec* ~ &"}" }
 write_element = _{ detach_rec | element }
 // Section 7's `stmt_keyword` is the five statement words; `upsert` and
 // `replace` are contextual, words only here, where no expression begins, so
@@ -379,7 +390,8 @@ assignments   = { assignment ~ (("," | missing_comma_rec) ~ assignment)* ~ ","? 
 assignment    = { (ident | endpoint_field) ~ ":" ~ (null_value | expr) | eq_assign_rec | qualified_assign_rec | meta_assign_rec }
 endpoint_field = @{ ("@src" | "@dst") ~ !(ASCII_ALPHANUMERIC | "_") }
 null_value     = { kw_null ~ &("," | "}" | ident ~ ":") }
-// GQ 2's statement `where`, recognised to print the group form. The
+// GQ 2's statement `where`, recognised to print the group form, its
+// predicate the last element of the group's `match`. The
 // predicate admits bare names (section 7: "where_expr admits bare names"),
 // which the fix qualifies; `operand` carries them as a recognizer.
 where_stmt     = { (kw_update ~ (variable | type_name) ~ kw_set ~ "{" ~ assignments ~ "}" | kw_delete ~ (variable | type_name)) ~ kw_where ~ expr }
@@ -416,7 +428,7 @@ infix_string_op = @{ (^"contains" | ^"starts_with") ~ !(ASCII_ALPHANUMERIC | "_"
 // are one subtraction.
 sum        = { product ~ (sum_op ~ product)* }
 sum_op     = { "+" | "-" | concat_bars }
-// `a || b` is `concat(a, b)`, a non-canonical spelling lint names.
+// `a || b` is recognised to print `concat(a, b)` (`Q014`).
 concat_bars = { "||" }
 product    = { unary ~ (product_op ~ unary)* }
 product_op  = { "*" | "/" | "%" }
@@ -428,8 +440,8 @@ unary_minus = { "-" }
 // admitted only as a whole `order` key and inside the `where_stmt` predicate,
 // so the accepted texts are section 7's.
 operand    = { "(" ~ expr ~ ")" | block_value | agg_distinct | count_star_rec | case_expr | keyword_call_rec | literal | value_list | type_prop_rec | call | prop_method_rec | prop_chain_rec | prop_star_rec | prop_access | meta_field | variable | reserved_property | bare_name_rec }
-// A block is an operand and nothing else: its elements and its own `where`
-// inside its braces.
+// A block is an operand and nothing else: its element list inside its
+// braces.
 block_value = { (agg_name ~ ("(" ~ expr ~ ("," ~ expr)? ~ ")")? | kw_exists) ~ "{" ~ block_body ~ "}" }
 agg_name    = @{ (^"count" | ^"sum" | ^"avg" | ^"min" | ^"max" | ^"collect" | ^"stddev" | ^"percentile") ~ !(ASCII_ALPHANUMERIC | "_") }
 agg_distinct = { agg_name ~ "(" ~ kw_distinct ~ expr ~ ("," ~ expr)? ~ ")" }

@@ -173,8 +173,7 @@ edge Links: Source -> Doc
 
 --- query
 query open_needles() {
-    match { $s: Source, $s links $d, $d: Doc }
-    where $d.state = "open" and match_terms($d.body, terms("needle", mode: any))
+    match { $s: Source, $s links $d, $d: Doc, $d.state = "open" and match_terms($d.body, terms("needle", mode: any)) }
     return { $s.slug, $d.slug }
 }
 --- expect unordered
@@ -194,8 +193,7 @@ pass access_path
 
 --- query
 query member_needles($states: [String]) {
-    match { $s: Source, $s links $d }
-    where $d.state in $states and match_terms($d.body, terms("needle", mode: any))
+    match { $s: Source, $s links $d, $d.state in $states and match_terms($d.body, terms("needle", mode: any)) }
     return { $s.slug, $d.slug }
 }
 --- params
@@ -240,10 +238,9 @@ pass access_path
 
 --- query
 query open_needle_beacons() {
-    match { $s: Source, $s links $d, $d: Doc }
-    where $d.state = "open"
+    match { $s: Source, $s links $d, $d: Doc, $d.state = "open"
       and match_terms($d.body, terms("needle", mode: any))
-      and match_terms($d.summary, terms("beacon", mode: any))
+      and match_terms($d.summary, terms("beacon", mode: any)) }
     return { $s.slug, $d.slug }
 }
 --- expect unordered

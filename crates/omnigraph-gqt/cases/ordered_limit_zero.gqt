@@ -45,8 +45,8 @@ p.age: I64
 --- query
 query aggregate_ordered_limit_zero_v2() {
     match { $p: Person }
-    return { $p.name, count($p) as n }
-    order { n desc }
+    return { $p.name, count($p) as $n }
+    order { $n desc }
     limit 0
 }
 

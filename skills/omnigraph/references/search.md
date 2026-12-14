@@ -15,16 +15,16 @@ Vector embeddings and text search in Omnigraph.
 node Chunk {
     text: String
     chunk_index: I32
-    embedding: Vector(1536) @embed("text", model="openai/text-embedding-3-large") @index
+    embedding: Vector(1536) @embed(text, model:"openai/text-embedding-3-large") @index
     createdAt: DateTime
 }
 ```
 
-- `Vector(N)` — fixed-size float vector; `Vector(N, distance = "cosine")`
+- `Vector(N)` — fixed-size float vector; `Vector(N, distance: cosine)`
   declares its distance (`l2`, the default, `cosine` or `dot`), which
   `distance` and `nearest` read. A `cosine` field refuses a zero vector:
   writing one fails validation and a zero query vector is refused
-- `@embed("source_prop", model="model-id")` — associates the vector with its
+- `@embed(source_prop, model: "model-id")` — associates the vector with its
   String source and, optionally, the exact model space
 - `@index` — declares derived index intent and can accelerate vector search
   (on a String it builds an NGRAM for `contains` and a BTREE, and
@@ -78,10 +78,11 @@ replacement vectors; no load mode does that automatically.
 A ranking is a relation drawn into `match` with `from`, which names its score
 with `as`: `from nearest(rel, $c.embedding, $q, k: n) as $distance` (add
 `recall: 1` for an exhaustive search with no probe cap),
-`from bm25(rel, $d.title, $q) as $score` (any term of the String `$q`; `terms($q)`
-asks for every term, `terms($q, max_edits: n)` an edit budget),
-`from rrf(arm, arm, …, k: 60, weights: [1.0, 1.0, …]) as $score`. `rel` is the population, a relation
-named with `let` before the ranking, `let $pop = { match { … } where … return { $c } }`,
+`from bm25(rel, $d.title, $q) as $score` (any term of the String `$q`;
+`terms($q, mode: all)` asks for every term, `terms($q, mode: any, max_edits: n)`
+an edit budget; `terms` always names its `mode`, which has no default),
+`from rrf(arm, arm, …, rank_constant: 60, weights: [1.0, 1.0, …]) as $score` (`rank_constant` is the fusion constant, 60 by default; `k:` is a `nearest` arm's window and `T71` on `rrf`). `rel` is the population, a relation
+named with `let` before the ranking, `let $pop = { match { …, φ } return { $c } }`,
 whose `return` lists every binding the rest of the query reads (an inline read
 in its place also works). `from` adds the population's columns and the score
 under the name `as` writes; a `from` over a ranking (or a `let` name bound to
@@ -95,8 +96,8 @@ Order by the score: `order { $distance }` (ascending distance) or
 `order { $score desc }` (descending relevance), or put another key first;
 entity IDs break the remaining ties. This order also holds through
 traversals. `nearest` requires its window `k` (`T17`): the `k` nearest
-targets, every row of each; `limit` is a separate cut, and elements or a
-`where` after the `from` remove rows without a refill. BM25 alone needs neither, though a limit keeps output
+targets, every row of each; `limit` is a separate cut, and elements or
+tests after the `from` remove rows without a refill. BM25 alone needs neither, though a limit keeps output
 bounded. A `bm25` ranking reads every text match before the final sort, so
 equal-score rows at a `limit` cutoff are chosen by the secondary keys and then
 entity ID, not by scan order.
@@ -113,7 +114,7 @@ query nearest_chunks($q: Vector(1536)) {
 ```
 
 The query value may also be a `String` (`$q: String`): the configured embedding
-provider embeds it at query time. When `@embed(..., model=...)` records a
+provider embeds it at query time. When `@embed(..., model: ...)` records a
 model, the resolved provider model must match it exactly.
 
 ### Exact distance
@@ -126,12 +127,11 @@ and it scans the population: every row of `rel` with its exact distance to
 covers; a row whose vector is null (or a zero vector on a `cosine` field) is
 dropped, and a non-finite component or distance is refused (`E3`).
 `order { $distance }` with `limit n` is the exact window, ties to the smaller
-ID; `where $distance < $r` is a radius.
+ID; a test `$distance < $r` after it is a radius.
 
 ```gq
 query within($q: Vector(1536), $r: F64) {
-    match { let $pop = { match { $c: Chunk } return { $c } }, from distance($pop, $c.embedding, $q) as $distance }
-    where $distance < $r
+    match { let $pop = { match { $c: Chunk } return { $c } }, from distance($pop, $c.embedding, $q) as $distance, $distance < $r }
     return { $c.text, $distance }
     order { $distance }
 }
@@ -199,7 +199,7 @@ returns the column `relevance`), and an alias in `return` renames it like any
 column. A `let` name bound to a ranking carries an unnamed score too, so its
 `from` takes `as`; an inline read that returns a named score takes none
 (`T85`). A full-text predicate read as a return item is the row's
-Boolean (`match_terms(...) as hit`).
+Boolean (`match_terms(...) as $hit`).
 
 A ranking may feed aggregates, but it only selects the rows that are
 aggregated: the `k` window under `nearest`, every text match under
@@ -230,10 +230,9 @@ draws from no ranking has no `ranking`.
 ### Text filter (not ranking — no `limit` required)
 
 ```gq fragment
-match { $d: Doc }
-where match_terms($d.title, terms($q, mode: any))                 // any analyzed term of $q
+match { $d: Doc, match_terms($d.title, terms($q, mode: any))                 // any analyzed term of $q
   and match_terms($d.title, terms($q, mode: any, max_edits: 2))   // within 2 edits
-  and match_terms($d.body, terms($q))                             // every analyzed term (mode: all)
+  and match_terms($d.body, terms($q, mode: all)) }                  // every analyzed term
 ```
 
 `match_terms` is the one lexical predicate. `search`, `match_text` and `fuzzy`
@@ -244,7 +243,7 @@ are refused (`T6`) with their fix: `match_terms(f, terms(q, mode: any))`, and
 no call needs one built. A call on any other property, an enum included, is
 refused at type checking (`T27`); compare enums with `=`.
 The field's analyzer decides what matches (next section). `match_terms` is a
-Boolean operand like any other in a `where`: true where the row is among the
+Boolean operand like any other in a test: true where the row is among the
 call's matches, false elsewhere, never null. Write `not match_terms(...)`,
 `match_terms(...) or ...` or `match_terms(...) = false`; the rows are the same
 whether or not the index covers them yet. Read as a value in `return`,
@@ -253,7 +252,7 @@ whether or not the index covers them yet. Read as a value in `return`,
 ### Analyzers
 
 The schema, never the query, chooses a field's analysis:
-`body: String @index(fulltext, analyzer = "english_v1")`. The profiles:
+`body: String @index(fulltext, analyzer: english_v1)`. The profiles:
 
 | Profile | Lowercase | Stemming and stop words | ASCII folding |
 |---|---|---|---|
@@ -269,9 +268,9 @@ under `standard_folded_v1` and `english_v1`. `english_v1`'s stop list holds
 NLTK's 198 English stop words and each one's stem, so `only` and `very` match
 nothing and `"human beings"` analyzes to `human`; a query of only stop words
 matches nothing (`match_terms` false, `bm25` no row), never an error. Only an
-empty or punctuation-only literal is `T20`. `scorer = "none"` keeps the field matchable and
+empty or punctuation-only literal is `T20`. `scorer: none` keeps the field matchable and
 makes `bm25` over it `T87`, also as an `rrf` arm;
-use a `where` filter there. No call takes an analyzer (`terms(…)` with one is
+use a `match_terms` test there. No call takes an analyzer (`terms(…)` with one is
 `T71`).
 
 Every full-text call is exact and reads no index: the exact lexical scan
@@ -306,7 +305,7 @@ Filter with graph traversal inside the ranking's population. Constrain the ranke
 ```gq
 query related_chunks($artifact_slug: String, $q: Vector(1536)) {
     match {
-      let $pop = { match { $c: Chunk, $a: InformationArtifact, $c partOfArtifact $a } where $a.slug = $artifact_slug return { $c, $a } },
+      let $pop = { match { $c: Chunk, $a: InformationArtifact, $c partOfArtifact $a, $a.slug = $artifact_slug } return { $c, $a } },
       from nearest($pop, $c.embedding, $q, k: 10) as $distance,
     }
     return { $c.text }
@@ -364,7 +363,7 @@ the declaration, `--set ann_nprobes=40`, or the `settings` field of
 
 The offline command and a served graph have separate configuration surfaces,
 but must resolve to the same provider/model space. Stored and query vectors
-must match the schema's `Vector(N)` dimension; recording `model=` on `@embed`
+must match the schema's `Vector(N)` dimension; recording `model:` on `@embed`
 makes that contract explicit.
 
 | Provider | Default model | Credential |

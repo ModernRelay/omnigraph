@@ -21,55 +21,55 @@ environments:
 --- schema
 node RareVariant {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node ZeroEdits {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node ZeroEditsMultiTerm {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node AlternativesDoNotAdd {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node OneTermSatisfiesTwoGroups {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node AllCountsEachFamilyBeforeQueryFilter {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node AnyUsesTheSameStatistics {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node NullAndTokenEmptyAreOutsideCorpus {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node TwoEditsAndTransposition {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node UnicodeScalarEdit {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node EmptyCorpus {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node OnlyMissingAndTokenEmpty {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 node NoMatchingFamily {
     slug: String @key
-    text: String? @index(fulltext, analyzer = "standard_v1")
+    text: String? @index(fulltext, analyzer: standard_v1)
 }
 
 --- seed

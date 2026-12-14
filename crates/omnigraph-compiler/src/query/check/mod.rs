@@ -1,13 +1,13 @@
-//! The type checker (the GQ 3 RFC, sections 2, 3 and 5).
+//! The type checker (the query language RFC, sections 2, 3 and 5).
 //!
 //! It reads the parse tree ([`crate::query::syntax`]) of one source unit and
 //! types every declaration into the core IR ([`crate::ir::core`]), or
 //! refuses it with a typed code. The derived-forms table of section 2 is the
-//! lowering: each element of `match` becomes a step in written order, `let`
-//! and `from` seeing only the elements before them, and each top-level
-//! conjunct of `where` a filter after the last binder of a variable it names;
-//! a block in `where` correlates on every element's names, a block in a
-//! `let` on the elements before it. The steps fold into one term.
+//! lowering: each element of `match` becomes a step in written order, a
+//! `let`, a `from` and a test seeing only the elements before them, each
+//! top-level conjunct of a test a filter where the test is written; a block
+//! in a test or a `let` correlates on the elements before it. The steps fold
+//! into one term.
 //!
 //! Traversal resolution (`traversal`), literal typing and type
 //! compatibility (`literal`) are the one implementation of those rules. Each
@@ -139,7 +139,7 @@ pub fn check_query_decl(
     check_syntax_decl(catalog, &decl.syntax).map_err(CompilerError::query)
 }
 
-/// The plan budget `decl` declares with `@budget(plan = n)` and the
+/// The plan budget `decl` declares with `@budget(plan: n)` and the
 /// annotation declaring it; `None` when it declares none, or declares one
 /// the type checker refuses as malformed.
 fn declared_plan_budget(decl: &Decl) -> Option<(u64, &Annotation)> {
@@ -158,12 +158,12 @@ fn declared_plan_budget(decl: &Decl) -> Option<(u64, &Annotation)> {
     })
 }
 
-/// The plan budget a query declaration declares, `@budget(plan = n)`.
+/// The plan budget a query declaration declares, `@budget(plan: n)`.
 pub fn declared_plan(decl: &crate::query::file::QueryDecl) -> Option<u64> {
     declared_plan_budget(decl.syntax.decl()).map(|(n, _)| n)
 }
 
-/// Refuse (`T89`) a declaration whose `@budget(plan = n)` is above
+/// Refuse (`T89`) a declaration whose `@budget(plan: n)` is above
 /// `ceiling`, the session's `plan_budget_limit`, before it is typed: a
 /// client never sets the server's resource bounds (invariant 11), so the
 /// budget is refused rather than clamped, and the refused declaration costs
@@ -178,12 +178,12 @@ pub fn admit_plan_budget(
             let mut d = QueryDiagnostic::typecheck(
                 T89,
                 format!(
-                    "`{}` declares `@budget(plan = {declared})`, above this session's ceiling `plan_budget_limit` = {ceiling}; a declared budget is refused, never clamped",
+                    "`{}` declares `@budget(plan: {declared})`, above this session's ceiling `plan_budget_limit` = {ceiling}; a declared budget is refused, never clamped",
                     decl.name
                 ),
             )
             .with_fix(format!(
-                "declare `@budget(plan = {ceiling})` or less, or have the operator raise `plan_budget_limit` (`OMNIGRAPH_PLAN_BUDGET_LIMIT`)"
+                "declare `@budget(plan: {ceiling})` or less, or have the operator raise `plan_budget_limit` (`OMNIGRAPH_PLAN_BUDGET_LIMIT`)"
             ));
             if a.at.end > a.at.start {
                 d.position = Some(a.at.position);
@@ -279,7 +279,8 @@ pub fn check_decl(
 ) -> Result<CheckedDecl, QueryDiagnostic> {
     match typed_decl(catalog, unit, decl) {
         Typed::Checked(checked) => {
-            lowering::admit(catalog, decl, &checked.core)?;
+            lowering::admit(catalog, decl, &checked.core)
+                .map_err(|refused| written_in_braces(decl, refused))?;
             Ok(checked)
         }
         Typed::Refused {
@@ -299,9 +300,34 @@ pub fn check_decl(
             {
                 refusals.push(unlowered);
             }
+            let refusals = refusals
+                .into_iter()
+                .map(|d| written_in_braces(decl, d))
+                .collect();
             Err(in_source_order(refusals, &decl.at).expect("a refused declaration holds a refusal"))
         }
     }
+}
+
+/// `d` with each edit of its suggestion that rewrites a test or a binding
+/// written as a binding's property braces written against the element's
+/// written-out form ([`crate::query::syntax::BraceSpans::lift`]): the
+/// checker's fixes are of the desugared elements.
+fn written_in_braces(decl: &Decl, mut d: QueryDiagnostic) -> QueryDiagnostic {
+    let mut braces = Vec::new();
+    crate::query::syntax::each_pattern(decl, &mut |p| braces.extend(p.spans.braces.iter()));
+    if let Some(s) = d.suggestion.as_deref_mut() {
+        for b in &braces {
+            s.edits = b.lift(std::mem::take(&mut s.edits));
+        }
+    }
+    if let Some(extra) = d.extra.as_deref_mut() {
+        extra.further = std::mem::take(&mut extra.further)
+            .into_iter()
+            .map(|f| written_in_braces(decl, f))
+            .collect();
+    }
+    d
 }
 
 /// Type-check one declaration into its core term, lowered by this release
@@ -857,7 +883,7 @@ fn ranking_as_scalar(name: &str) -> QueryDiagnostic {
             "from nearest(<population>, $x.field, $q, k: <limit>) as $distance  and  order { $distance }"
         }
         "bm25" => "from bm25(<population>, $x.field, $q) as $score  and  order { $score desc }",
-        "rrf" => "from rrf(<arm>, <arm>, k: 60) as $score  and  order { $score desc }",
+        "rrf" => "from rrf(<arm>, <arm>, rank_constant: 60) as $score  and  order { $score desc }",
         _ => "from distance(<population>, $x.field, $q) as $distance  and  order { $distance }",
     };
     QueryDiagnostic::typecheck(
@@ -932,11 +958,6 @@ fn ranking_edits(
     if body.projections.iter().any(|p| contains_agg(&p.expr)) || body.distinct {
         return None;
     }
-    let predicate_end = match (&body.pattern.predicate, &body.pattern.spans.predicate) {
-        (None, _) => None,
-        (Some(_), Some(p)) => Some(p.end),
-        (Some(_), None) => return None,
-    };
     // Every ranking in `order` and `return` is this call.
     let ranking = |e: &Expr| matches!(e, Expr::Call(c) if matches!(c.name.as_str(), "nearest" | "bm25" | "rrf" | "distance"));
     if body
@@ -1026,20 +1047,15 @@ fn ranking_edits(
                     (s.clone(), s)
                 }
             };
-            // The population is the whole `match` and its `where`, named
-            // before the ranking; with a `where` the population closes after
-            // it, and the outer `match` closes there too.
+            // The population is the whole `match`, its tests included,
+            // named before the ranking.
             let pop = fresh("pop");
-            let tail = format!(
-                " return {{ {returned} }} }}, from {}({pop}, {field}, {query}{window}) as {score}",
-                call.name
-            );
             (
                 format!(" let {pop} = {{ match {{"),
-                match predicate_end {
-                    Some(_) => format!("{tail} }}"),
-                    None => format!("}}{tail} "),
-                },
+                format!(
+                    "}} return {{ {returned} }} }}, from {}({pop}, {field}, {query}{window}) as {score} ",
+                    call.name
+                ),
                 score,
                 ordered,
             )
@@ -1051,7 +1067,7 @@ fn ranking_edits(
             let mut arms = Vec::new();
             let mut ranked: Option<String> = None;
             // GQ 2 wrote the fusion constant as a third positional
-            // argument, `rrf(a, b, 60)`; it is the `k` option.
+            // argument, `rrf(a, b, 60)`; it is the `rank_constant` option.
             let mut positional_k = None;
             for (i, a) in call.args.iter().enumerate() {
                 let arm = match a {
@@ -1108,18 +1124,28 @@ fn ranking_edits(
                         .flat_map(|(_, binds)| binds)
                         .find_map(|(n, t)| (n == ranked).then_some(t))
                 })?;
-            let named_k = call.options.iter().find(|(o, _)| o == "k");
+            let named_k = call
+                .options
+                .iter()
+                .find(|(o, _)| o == "k" || o == "rank_constant");
             if positional_k.is_some() && named_k.is_some() {
                 return None;
             }
             let k = named_k
                 .map(|(_, v)| print::expr(v))
                 .or(positional_k)
-                .unwrap_or_else(|| "60".into());
+                .unwrap_or_else(|| RRF_DEFAULT_K.to_string());
+            // The constant is written where it is not the default (lint's
+            // canonical form drops the default, `L210`).
+            let constant = if k == RRF_DEFAULT_K.to_string() {
+                String::new()
+            } else {
+                format!(", rank_constant: {k}")
+            };
             let score = fresh("score");
             (
                 format!(
-                    " let {all} = {{ match {{ ${ranked}: {type_name} }} return {{ ${ranked} }} }}, from rrf({}, k: {k}) as {score}, ",
+                    " let {all} = {{ match {{ ${ranked}: {type_name} }} return {{ ${ranked} }} }}, from rrf({}{constant}) as {score}, ",
                     arms.join(", ")
                 ),
                 String::new(),
@@ -1135,10 +1161,9 @@ fn ranking_edits(
         replacement: prefix,
     }];
     if !suffix.is_empty() {
-        let at = predicate_end.unwrap_or(inner.end);
         edits.push(TextEdit {
-            start: at,
-            end: at,
+            start: inner.end,
+            end: inner.end,
             replacement: suffix.clone(),
         });
     }
@@ -1158,8 +1183,8 @@ fn ranking_edits(
     for (p, span) in body.projections.iter().zip(&spans.items) {
         if p.expr == this {
             let alias = match (p.alias.is_none(), call.name.as_str()) {
-                (true, "nearest" | "distance") => " as _distance",
-                (true, _) => " as _score",
+                (true, "nearest" | "distance") => " as $_distance",
+                (true, _) => " as $_score",
                 _ => "",
             };
             edits.push(TextEdit {
@@ -1202,19 +1227,11 @@ fn ranking_edits(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let filter = body
-        .pattern
-        .predicate
-        .as_ref()
-        .map(|p| format!(" where {}", print::expr(p)))
-        .unwrap_or_default();
     let prefix = &edits[0].replacement;
-    let fix = match (suffix.is_empty(), predicate_end) {
-        (true, _) => format!("match {{{prefix}{elements} }}{filter}  order {{ {ordered} }}"),
-        (false, None) => format!("match {{{prefix} {elements} {suffix}}}  order {{ {ordered} }}"),
-        (false, Some(_)) => {
-            format!("match {{{prefix} {elements} }}{filter}{suffix}  order {{ {ordered} }}")
-        }
+    let fix = if suffix.is_empty() {
+        format!("match {{{prefix}{elements} }}  order {{ {ordered} }}")
+    } else {
+        format!("match {{{prefix} {elements} {suffix}}}  order {{ {ordered} }}")
     };
     edits.sort_by_key(|e| (e.start, e.end));
     Some((edits, fix))
@@ -1268,9 +1285,71 @@ const AGGREGATES: &[&str] = &[
 ];
 
 /// Whether `name` (in lower case) names a registry row: a relation, scalar
-/// or aggregate row, which the parser reads in any letter case.
+/// or aggregate row.
 pub(crate) fn is_registry_name(name: &str) -> bool {
     RELATION_ROWS.contains(&name) || SCALAR_ROWS.contains(&name) || AGGREGATES.contains(&name)
+}
+
+/// The names a declared read may not take (`T74`): release B's registry
+/// rows and the element keywords (the GQ 3 RFC, section 5). A list of its
+/// own, not a reading of the registry: it is fixed at B and never grows, so
+/// a row added later refuses no stored read; a read named like one shadows
+/// it in its source unit, and lint warns (`L219`, rule 7).
+pub(crate) const T74_NAMES: &[&str] = &[
+    "distance",
+    "nearest",
+    "bm25",
+    "rrf",
+    "union",
+    "contains",
+    "starts_with",
+    "match_terms",
+    "terms",
+    "now",
+    "if",
+    "coalesce",
+    "concat",
+    "lower",
+    "upper",
+    "trim",
+    "ltrim",
+    "rtrim",
+    "length",
+    "left",
+    "right",
+    "substring",
+    "abs",
+    "floor",
+    "ceil",
+    "round",
+    "sqrt",
+    "power",
+    "exp",
+    "ln",
+    "log10",
+    "size",
+    "cast",
+    "count",
+    "sum",
+    "avg",
+    "min",
+    "max",
+    "collect",
+    "stddev",
+    "percentile",
+    "let",
+    "from",
+    "optional",
+    "exists",
+    "not",
+];
+
+/// Whether a declared read named `name` shadows a registry row in its
+/// source unit: `is_row` names a row and `T74` does not refuse the name, so
+/// the row was added after B (`L219`, rule 7). Today's registry is B's, so
+/// nothing does yet.
+pub(crate) fn shadows_a_registry_row(name: &str, is_row: impl Fn(&str) -> bool) -> bool {
+    is_row(name) && !T74_NAMES.contains(&name)
 }
 /// The default an omitted option of a registry row takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1279,8 +1358,6 @@ pub(crate) enum OptionDefault {
     /// no written value does.
     None,
     Integer(i128),
-    /// An enumerated word, written bare.
-    Word(&'static str),
     /// A list of one `1` per positional argument (`rrf`'s `weights`).
     OnePerArgument,
 }
@@ -1297,20 +1374,24 @@ pub(crate) const REGISTRY_OPTIONS: &[(&str, &[(&str, OptionDefault)])] = &[
     (
         "rrf",
         &[
-            ("k", OptionDefault::Integer(RRF_DEFAULT_K as i128)),
+            (
+                "rank_constant",
+                OptionDefault::Integer(RRF_DEFAULT_K as i128),
+            ),
             ("weights", OptionDefault::OnePerArgument),
         ],
     ),
     (
         "terms",
         &[
-            ("mode", OptionDefault::Word("all")),
+            ("mode", OptionDefault::None),
             ("max_edits", OptionDefault::Integer(0)),
         ],
     ),
 ];
 
 /// Words a registry row may never be named (section 5).
+#[cfg(test)]
 const CLAUSE_KEYWORDS: &[&str] = &["let", "from", "optional", "exists", "not"];
 /// Annotations retained as pure metadata.
 const METADATA_ANNOTATIONS: &[&str] = &["description", "instruction", "example", "rename_from"];
@@ -1332,7 +1413,7 @@ struct Ctx<'a> {
     /// Checking a write body: a declared read is not callable there until
     /// stage W2.
     in_write: bool,
-    /// Where the element, `where`, return item, order key or statement being checked
+    /// Where the element, test, return item, order key or statement being checked
     /// was written, start and end: the span of a refusal that names none of
     /// its own.
     at: Option<(Position, Position)>,
@@ -1527,17 +1608,20 @@ struct Scope {
     /// A construct of this scope was refused or is of the error type: an
     /// inner scope is then of the error type as a whole.
     refused: bool,
-    /// The variables a refused or error-typed conjunct of the `where` names:
+    /// The variables a refused or error-typed conjunct of a test names:
     /// it passes the key-pin check of the product rule, so `T81` does not
     /// follow from it.
     loose_pins: HashSet<String>,
+    /// The columns a `from` drew into this scope: a return alias may name
+    /// one, re-emitting the relation's column under its own name, as a
+    /// `union` arm and a recursion's step do.
+    drawn: HashSet<String>,
 }
 
 #[derive(Clone)]
 enum Pending {
-    /// A conjunct of `where` and the names bound before it: a block inside it
-    /// correlates on those alone.
-    /// And where the `where` was written, start and end.
+    /// A test and the names bound before it: a block inside it correlates on
+    /// those alone. And where the test was written, start and end.
     Filter(
         Expr,
         std::rc::Rc<HashSet<String>>,
@@ -1581,6 +1665,7 @@ impl Scope {
             opaque: false,
             refused: false,
             loose_pins: HashSet::new(),
+            drawn: HashSet::new(),
         }
     }
 
@@ -1732,6 +1817,38 @@ impl Scope {
     }
 }
 
+/// The order keys with each `is null` key followed by the key it tests
+/// read as that key with its nulls placed (the query language RFC, section 6):
+/// `$x is null desc, $x` is `$x nulls first` and `$x is null, $x desc` is
+/// `$x desc nulls last`, so the sugar and its desugaring are one typed term.
+fn null_keys_folded(order: Vec<(SExpr, bool, Option<bool>)>) -> Vec<(SExpr, bool, Option<bool>)> {
+    let mut out: Vec<(SExpr, bool, Option<bool>)> = Vec::with_capacity(order.len());
+    for key in order {
+        if let Some((
+            SExpr {
+                kind:
+                    SKind::IsNull {
+                        expr,
+                        negated: false,
+                    },
+                ..
+            },
+            null_desc,
+            None,
+        )) = out.last()
+            && key.2.is_none()
+            && **expr == key.0
+        {
+            let nulls_first = *null_desc;
+            out.pop();
+            out.push((key.0, key.1, Some(nulls_first)));
+            continue;
+        }
+        out.push(key);
+    }
+    out
+}
+
 /// An identifier for a return item as written: its words joined by `_`
 /// (`count($p)` is `count_p`, `$p.name` is `p_name`).
 fn alias_for(written: &str) -> String {
@@ -1881,7 +1998,7 @@ struct Budget {
 }
 
 /// The annotations of a declaration (section 5): the metadata allow-list is
-/// retained unread, `@budget(plan = n, rounds = n)` is typed, and every other
+/// retained unread, `@budget(plan: n, rounds: n)` is typed, and every other
 /// name is refused; a name a later stage types is refused as not supported
 /// yet, never naming the stage.
 fn annotations(decl: &Decl) -> R<Budget> {
@@ -1937,7 +2054,7 @@ fn annotation(a: &Annotation, budget: &mut Budget) -> R<()> {
                 return Err(err(
                     T80,
                     format!(
-                        "`@{other}` is not an annotation the language reads; the metadata annotations are @{}, and `@budget(plan = n, rounds = n)` is typed",
+                        "`@{other}` is not an annotation the language reads; the metadata annotations are @{}, and `@budget(plan: n, rounds: n)` is typed",
                         METADATA_ANNOTATIONS.join(", @")
                     ),
                 ));
@@ -1946,14 +2063,14 @@ fn annotation(a: &Annotation, budget: &mut Budget) -> R<()> {
         let Some(args) = a.args.as_deref().filter(|args| !args.is_empty()) else {
             return Err(err(
                 T80,
-                "`@budget` takes `plan = n` and `rounds = n`, each a positive integer",
+                "`@budget` takes `plan: n` and `rounds: n`, each a positive integer",
             ));
         };
         for arg in args {
             let AnnotationArg::Named(key, value) = arg else {
                 return Err(err(
                     T80,
-                    "`@budget` takes `plan = n` and `rounds = n`, each a positive integer",
+                    "`@budget` takes `plan: n` and `rounds: n`, each a positive integer",
                 ));
             };
             match key.as_str() {
@@ -2231,7 +2348,7 @@ impl Ctx<'_> {
         // of the body. A called read's body stops at its first refusal.
         let top = self.frames.len() == 1;
         let mark = self.refusals.len();
-        if is_registry_name(&decl.name) || CLAUSE_KEYWORDS.contains(&decl.name.as_str()) {
+        if T74_NAMES.contains(&decl.name.as_str()) {
             let refused = E::D(renamed_declaration(
                 QueryDiagnostic::typecheck(
                     T74,
@@ -2458,6 +2575,28 @@ impl Ctx<'_> {
                 self.set_at(span);
             }
             let name = item_name(&p.expr, p.alias.as_deref());
+            // A return alias is read as `$n` in `order`, so it names one
+            // thing: never a variable in scope other than its own item. A
+            // column a `from` drew is the relation's, and an item may emit
+            // the column under that name again (a `union` arm, a
+            // recursion's step); `order` then reads the alias.
+            if let Some(alias) = &p.alias
+                && sc.in_scope(alias)
+                && !sc.drawn.contains(alias)
+                && p.expr != Expr::Variable(alias.clone())
+            {
+                let refused = Err(err_fix(
+                    T68,
+                    format!(
+                        "the return alias `${alias}` names `${alias}`, which is already in scope; `${alias}` in `order` would name two things"
+                    ),
+                    format!("another alias: `as ${alias}_2`"),
+                ));
+                self.guard::<()>(top, refused)?;
+                sc.refused = true;
+                refused_columns.push(name);
+                continue;
+            }
             if seen.contains(&name) {
                 let refused = Err(err(
                     T25,
@@ -2615,7 +2754,7 @@ impl Ctx<'_> {
             if !order.is_empty() {
                 term = Term::Order {
                     input: term.boxed(),
-                    keys: order
+                    keys: null_keys_folded(order)
                         .into_iter()
                         .map(|(k, descending, nulls_first)| IROrdering {
                             expr: k.to_ir(),
@@ -2659,6 +2798,27 @@ impl Ctx<'_> {
                             ),
                         )),
                     },
+                    // A whole key `$v` naming nothing: the return aliases are
+                    // the nearest names too, since `$n` reads one.
+                    Expr::Variable(v)
+                        if sc.col(v).is_none()
+                            && !sc.params.contains_key(v)
+                            && !sc.rels.contains_key(v)
+                            && !sc.is_error(v) =>
+                    {
+                        let mut names: Vec<(String, String)> = ext
+                            .iter()
+                            .map(|(n, e)| (format!("${}", &n[1..]), e.ty.display()))
+                            .collect();
+                        names.extend(sc.names_in_scope(&self.made_up));
+                        Err(err(
+                            T42,
+                            format!(
+                                "`${v}` in `order` names no return alias and no variable in scope{}",
+                                nearest::listing(&format!("${v}"), names)
+                            ),
+                        ))
+                    }
                     e => self.order_key(&mut sc, e),
                 };
                 let Some(k) = self.guard(top, key)? else {
@@ -2677,7 +2837,7 @@ impl Ctx<'_> {
             if !order.is_empty() {
                 term = Term::Order {
                     input: term.boxed(),
-                    keys: order
+                    keys: null_keys_folded(order)
                         .into_iter()
                         .map(|(k, descending, nulls_first)| IROrdering {
                             expr: k.to_ir(),
@@ -2812,7 +2972,7 @@ impl Ctx<'_> {
             {
                 return Err(err(
                     T43,
-                    "a comparison in return needs an alias; write `… as <name>`",
+                    "a comparison in return needs an alias; write `… as $name`",
                 ));
             }
             items.push(Some((self.item(name), e)));
@@ -3144,9 +3304,9 @@ impl Ctx<'_> {
         Ok(term)
     }
 
-    /// The elements of one scope in written order, then its `where`, one
-    /// pending filter per top-level conjunct, each placed after the last
-    /// binder it reads. A block in the `where` correlates on every element's
+    /// The elements of one scope in written order, its tests among them,
+    /// each test's conjuncts placed where the test is written. A block in a
+    /// test correlates on the names of the elements written before it
     /// names (section 3).
     fn pattern(&mut self, sc: &mut Scope, pattern: &Pattern) -> R<()> {
         // A scope reads its whole pattern, the patterns nested in it
@@ -3159,9 +3319,6 @@ impl Ctx<'_> {
         if let Some(fix) = aggregate_filter_fix(self.catalog, pattern, self.in_write) {
             return Err(fix);
         }
-        if let Some(refusal) = membership_triple(pattern, sc) {
-            return Err(E::D(refusal));
-        }
         lookahead(&pattern.elements, sc);
         let mut parts = components::Parts::default();
         let mut moves = OptionalMoves::default();
@@ -3170,6 +3327,10 @@ impl Ctx<'_> {
         for (i, c) in pattern.elements.iter().enumerate() {
             if let Some(span) = pattern.spans.elements.get(i) {
                 self.set_at(span);
+            }
+            if let Element::Test(test) = c {
+                self.test(sc, test, pattern.spans.elements.get(i))?;
+                continue;
             }
             if sc.recover && sc.depends_on_refused(&element_names(c)) {
                 // It names what a refused element would have bound: it is
@@ -3245,31 +3406,6 @@ impl Ctx<'_> {
                 self.typed_refusals += 1;
             }
         }
-        if let Some(predicate) = &pattern.predicate {
-            let written = pattern
-                .spans
-                .predicate
-                .as_ref()
-                .map(|s| (s.position, s.end_position));
-            if written.is_some() {
-                self.at = written;
-            }
-            // One set of the names bound before the `where`, shared by its
-            // conjuncts.
-            let before: std::rc::Rc<HashSet<String>> =
-                std::rc::Rc::new(sc.visible().into_iter().map(|c| c.name).collect());
-            for conj in conjuncts(predicate) {
-                sc.pending.push(Pending::Filter(
-                    conj.clone(),
-                    std::rc::Rc::clone(&before),
-                    written,
-                ));
-            }
-            let entered = self.enter("the `where`", pattern.spans.predicate.as_ref());
-            let flushed = self.flush(sc, false);
-            self.work.leave(entered);
-            flushed?;
-        }
         // The product rule is a typing rule: a refused element is of the
         // error type and passes it, joining the components it names, and a
         // refused conjunct passes the key-pin check.
@@ -3279,10 +3415,27 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Place every pending filter whose variables are bound (all of them at
-    /// the end of a scope).
+    /// A test, placed where it is written: the terms after it see only the
+    /// rows it keeps (section 3, order of evaluation), and a block in it
+    /// correlates on the names bound before it alone. Its own frame, so a
+    /// pattern's stays small for reads nested through calls.
+    #[inline(never)]
+    fn test(&mut self, sc: &mut Scope, test: &Expr, span: Option<&SourceSpan>) -> R<()> {
+        let written = span.map(|s| (s.position, s.end_position));
+        let before: std::rc::Rc<HashSet<String>> =
+            std::rc::Rc::new(sc.visible().into_iter().map(|c| c.name).collect());
+        sc.pending
+            .push(Pending::Filter(test.clone(), before, written));
+        let entered = self.enter("the test", span);
+        let flushed = self.flush(sc, true);
+        self.work.leave(entered);
+        flushed
+    }
+
+    /// Place every pending test whose variables are bound (all of them
+    /// where the test is written).
     fn flush(&mut self, sc: &mut Scope, all: bool) -> R<()> {
-        // A filter's reads belong to no element: `where` connects no
+        // A test's reads belong to no producing element: a test connects no
         // component.
         let reads = std::mem::take(&mut sc.reads);
         let pending = std::mem::take(&mut sc.pending);
@@ -3295,9 +3448,9 @@ impl Ctx<'_> {
                 sc.pending.push(p);
                 continue;
             }
-            // A conjunct is written after every element of its scope, and
-            // there it stays: the planner's placement law moves the ones
-            // that may move (A3).
+            // A test's conjuncts are placed where the test is written, and
+            // there they stay: the planner's placement law moves the ones
+            // that cannot fail (A3).
             let at = sc.binders;
             match p {
                 Pending::Filter(e, before, written) => {
@@ -3306,7 +3459,7 @@ impl Ctx<'_> {
                     sc.block_visible = Some(before);
                     for conj in conjuncts(&e) {
                         // A conjunct is placed at its own first span, the
-                        // `where` when it has none.
+                        // test when it has none.
                         match first_span(conj) {
                             Some(span) => self.set_at(&span),
                             None if written.is_some() => self.at = written,
@@ -3314,7 +3467,7 @@ impl Ctx<'_> {
                         }
                         let typed = self
                             .expr(sc, conj, At::Filter)
-                            .and_then(|pred| require_bool(&pred, "a filter").map(|()| pred));
+                            .and_then(|pred| require_bool(&pred, "a test").map(|()| pred));
                         let Some(pred) = self.guard(sc.recover, typed)? else {
                             sc.block_buf.clear();
                             sc.refused = true;
@@ -3364,7 +3517,30 @@ impl Ctx<'_> {
                 let r = self.drawn_rel(sc, rel, score.as_deref())?;
                 self.draw(sc, r)
             }
+            Element::Test(_) => unreachable!("a test is placed by the pattern"),
         }
+    }
+
+    /// A triple's edge written in another letter case than its triple
+    /// spelling (`T4`, whose fix is that spelling): the edit that writes it
+    /// over the name, where the parse recorded the name's place.
+    fn spelled_edge(&self, error: CompilerError, written: &Traversal) -> E {
+        let mut e = E::from(error);
+        if let E::D(d) = &mut e
+            && d.code == T4
+            && let (Some(fix), EdgeSelector::Named(_)) = (d.fix.clone(), &written.selector)
+            && let Some(&(start, end)) = self.element_span.as_ref().and_then(|s| s.ranges.get(2))
+        {
+            *d = d.clone().with_suggestion(Suggestion {
+                applicability: Applicability::MachineApplicable,
+                edits: vec![TextEdit {
+                    start,
+                    end,
+                    replacement: fix,
+                }],
+            });
+        }
+        e
     }
 
     fn binding(&mut self, sc: &mut Scope, var: &str, type_name: &str) -> R<()> {
@@ -3547,7 +3723,8 @@ impl Ctx<'_> {
                 "wildcard traversal requires explicitly declared source and destination node bindings",
             ));
         }
-        let resolved = resolve_traversal(self.catalog, &t, &bindings, &sc.declared)?;
+        let resolved = resolve_traversal(self.catalog, &t, &bindings, &sc.declared)
+            .map_err(|e| self.spelled_edge(e, written))?;
         let mut resolved = resolved;
         if let Some(d) =
             reversed_triple(self.catalog, written, &resolved, self.element_span.as_ref())
@@ -3823,7 +4000,7 @@ impl Ctx<'_> {
                         c.name
                     ),
                     format!(
-                        "alias it on the inner `return`: `{written} as {}`",
+                        "alias it on the inner `return`: `{written} as ${}`",
                         alias_for(written)
                     ),
                 ));
@@ -3835,7 +4012,7 @@ impl Ctx<'_> {
                         "`from` draws the column `{0}` into a scope that already holds `${0}`",
                         c.name
                     ),
-                    format!("alias it on the inner `return`: `${0} as {0}2`", c.name),
+                    format!("alias it on the inner `return`: `${0} as ${0}2`", c.name),
                 ));
             }
         }
@@ -3843,6 +4020,7 @@ impl Ctx<'_> {
             sc.col(f);
         }
         let cols = r.ty.cols.clone();
+        sc.drawn.extend(cols.iter().map(|c| c.name.clone()));
         sc.push_binder(Step::Leaf(r.term), &cols);
         Ok(())
     }
@@ -3850,10 +4028,10 @@ impl Ctx<'_> {
     /// `T68` for a block whose only element binds a name the scope where the
     /// block is written holds, with the same type: a re-mention, which once
     /// correlated the block on the outer row and so filtered it. Such a block
-    /// reads that one row where its `where` is true, so the fix writes the
+    /// reads that one row where its tests are true, so the fix writes the
     /// scalar its function folds to in the block's place
     /// ([`crate::query::syntax::print::outer_row_block`]): an `exists` block
-    /// is the predicate, a `count` block `if(…, 1, 0)` (`not exists { $p: Person where $p.name = "bob" }` is
+    /// is the predicate, a `count` block `if(…, 1, 0)` (`not exists { $p: Person, $p.name = "bob" }` is
     /// `not ($p.name = "bob")`). Where the predicate can be null the block's
     /// test was false and the conjunct would be null, so `not exists` kept a
     /// row that `not ( … )` drops; the fix writes `coalesce(…, false)` there,
@@ -3869,10 +4047,22 @@ impl Ctx<'_> {
                 variable,
                 type_name,
             },
+            rest @ ..,
         ] = pattern.elements.as_slice()
         else {
             return Ok(());
         };
+        let tests: Vec<&Expr> = rest
+            .iter()
+            .map(|e| match e {
+                Element::Test(t) => Some(t),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .unwrap_or_default();
+        if tests.len() != rest.len() {
+            return Ok(());
+        }
         let Some(outer_ty) = outer.iter().find(|c| c.name == *variable).map(|c| &c.ty) else {
             return Ok(());
         };
@@ -3894,7 +4084,7 @@ impl Ctx<'_> {
         d.end = at_end;
         let unfoldable = || {
             format!(
-                "read the outer `${variable}` without binding it inside the block, or write the filter as a conjunct of the `where`"
+                "read the outer `${variable}` without binding it inside the block, or write its tests in the block's place"
             )
         };
         // The block reads the one outer row where its predicate holds, so
@@ -3906,7 +4096,7 @@ impl Ctx<'_> {
         let Some(fold) = crate::query::syntax::print::outer_row_block(
             block.func,
             arg.as_deref(),
-            pattern.predicate.as_ref().map(|_| MARK),
+            (!tests.is_empty()).then_some(MARK),
         ) else {
             return Err(E::D(d.with_fix(unfoldable())));
         };
@@ -3927,8 +4117,10 @@ impl Ctx<'_> {
         } else {
             ("(", ")")
         };
-        let (fix, edits) = match (&pattern.predicate, &pattern.spans.predicate) {
-            (Some(p), Some(pspan)) if span.end > span.start => {
+        let test_spans: Vec<&SourceSpan> = pattern.spans.elements.iter().skip(1).collect();
+        let (fix, edits) = match (tests.as_slice(), test_spans.as_slice()) {
+            // One test keeps its text as written.
+            ([p], [pspan]) if span.end > span.start => {
                 let (before, after) = fold.split_once(MARK).expect("the fold holds the predicate");
                 let (before, after) = (format!("{before}{open}"), format!("{close}{after}"));
                 (
@@ -3947,7 +4139,27 @@ impl Ctx<'_> {
                     ],
                 )
             }
-            (None, _) if span.end > span.start => (
+            // Several are joined by `and`, as the list joins them.
+            ([_, _, ..], _) if span.end > span.start => {
+                let joined = tests
+                    .iter()
+                    .map(|t| match t {
+                        Expr::Or(..) => format!("({})", crate::query::syntax::print::expr(t)),
+                        _ => crate::query::syntax::print::expr(t),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                let text = fold.replacen(MARK, &format!("{open}{joined}{close}"), 1);
+                (
+                    format!("`{text}`"),
+                    vec![TextEdit {
+                        start: span.start,
+                        end: span.end,
+                        replacement: text.clone(),
+                    }],
+                )
+            }
+            ([], _) if span.end > span.start => (
                 format!("`{fold}`, since the outer row always exists"),
                 vec![TextEdit {
                     start: span.start,
@@ -3955,7 +4167,7 @@ impl Ctx<'_> {
                     replacement: fold.clone(),
                 }],
             ),
-            _ => return Err(E::D(d.with_fix("write the block's `where` in its place"))),
+            _ => return Err(E::D(d.with_fix("write the block's tests in its place"))),
         };
         let note = if nullable {
             ", which keeps the block's answer where the predicate is null"
@@ -4252,7 +4464,7 @@ impl Ctx<'_> {
                     missing
                         .iter()
                         .zip(&extra)
-                        .map(|(want, have)| format!("return `{have}` as `{want}`: `… as {want}`"))
+                        .map(|(want, have)| format!("return `{have}` as `{want}`: `… as ${want}`"))
                         .collect::<Vec<_>>()
                         .join("; ")
                 } else {
@@ -4524,10 +4736,10 @@ impl Ctx<'_> {
                 return Err(err_fix(
                     T87,
                     format!(
-                        "`bm25` ranks `{type_name}.{property}`, whose full-text index declares `scorer = \"none\"`: the field matches but does not rank"
+                        "`bm25` ranks `{type_name}.{property}`, whose full-text index declares `scorer: none`: the field matches but does not rank"
                     ),
                     format!(
-                        "match without a score, `match_terms(${}.{property}, terms(…))` in `where`, or declare `scorer = \"bm25_v1\"` on the index",
+                        "match without a score, `match_terms(${}.{property}, terms(…, mode: all))` as a test, or declare `scorer: bm25_v1` on the index",
                         column
                     ),
                 ));
@@ -4729,12 +4941,12 @@ impl Ctx<'_> {
         }
         let text = self.expr(sc, t, At::Value)?;
         lexical_text(&text)?;
-        let mut mode_all = true;
+        let mut mode_all = None;
         let mut max_edits = int_lit(0);
         for (o, v) in &c.options {
             match (o.as_str(), v) {
-                ("mode", Expr::Ident(m)) if m == "all" => mode_all = true,
-                ("mode", Expr::Ident(m)) if m == "any" => mode_all = false,
+                ("mode", Expr::Ident(m)) if m == "all" => mode_all = Some(true),
+                ("mode", Expr::Ident(m)) if m == "any" => mode_all = Some(false),
                 ("max_edits", Expr::Literal(Literal::Integer(n))) if (0..=2).contains(n) => {
                     max_edits = int_lit(*n)
                 }
@@ -4757,6 +4969,15 @@ impl Ctx<'_> {
                 }
             }
         }
+        // `mode` has no default: a `terms` value states its membership, so
+        // wrapping a String in `terms` never narrows it silently.
+        let Some(mode_all) = mode_all else {
+            return Err(err_fix(
+                T71,
+                "`terms` needs `mode:`: `all` keeps a document holding every analyzed term, `any` one holding any of them; there is no default",
+                "terms(<text>, mode: all) or terms(<text>, mode: any)",
+            ));
+        };
         Ok(Terms {
             text,
             mode_all,
@@ -4816,14 +5037,16 @@ impl Ctx<'_> {
         }
         let mut k = Count::Literal(RRF_DEFAULT_K);
         let mut weights = vec![1.0; n];
-        for (o, v) in &c.options {
+        for (i, (o, v)) in c.options.iter().enumerate() {
             match (o.as_str(), v) {
-                ("k", Expr::Literal(Literal::Integer(x))) if *x >= 1 && *x <= RRF_MAX_K as i128 => {
+                ("rank_constant", Expr::Literal(Literal::Integer(x)))
+                    if *x >= 1 && *x <= RRF_MAX_K as i128 =>
+                {
                     k = Count::Literal(*x as u64)
                 }
                 // An integer parameter: the engine refuses a value outside
                 // the range as it runs.
-                ("k", Expr::Variable(p))
+                ("rank_constant", Expr::Variable(p))
                     if sc
                         .params
                         .get(p)
@@ -4831,11 +5054,31 @@ impl Ctx<'_> {
                 {
                     k = Count::Param(p.clone())
                 }
-                ("k", _) => {
+                ("rank_constant", _) => {
                     return Err(err(
                         T71,
-                        "`rrf`'s `k:` is an integer literal in 1..=1000000 or an integer parameter",
+                        "`rrf`'s `rank_constant:` is an integer literal in 1..=1000000 or an integer parameter",
                     ));
+                }
+                // `k` names `nearest`'s window; `rrf`'s constant is
+                // `rank_constant` (one name, one meaning).
+                ("k", _) => {
+                    let mut d = QueryDiagnostic::typecheck(
+                        T71,
+                        "`rrf` has no option `k`: its fusion constant is `rank_constant:`, and `k:` is a `nearest` arm's window",
+                    )
+                    .with_fix("rank_constant");
+                    if let Some(&(start, end)) = c.at.ranges.get(i) {
+                        d = d.with_suggestion(Suggestion {
+                            applicability: Applicability::MachineApplicable,
+                            edits: vec![TextEdit {
+                                start,
+                                end,
+                                replacement: "rank_constant".into(),
+                            }],
+                        });
+                    }
+                    return Err(E::D(d));
                 }
                 ("weights", Expr::Literal(Literal::List(ws))) => {
                     if ws.len() != n {
@@ -4862,7 +5105,7 @@ impl Ctx<'_> {
                     return Err(err(
                         T71,
                         format!(
-                            "`rrf` has no option `{other}`; it admits k (integer), weights (a list of numbers)"
+                            "`rrf` has no option `{other}`; it admits rank_constant (integer), weights (a list of numbers)"
                         ),
                     ));
                 }
@@ -5590,7 +5833,7 @@ impl Ctx<'_> {
             None => Err(err_fix(
                 T77,
                 format!("`{what} ${var}`: `${var}` is not bound by the group's `match`"),
-                format!("bind it in the group's `match`: `match {{ ${var}: <Type> }} where …`"),
+                format!("bind it in the group's `match`: `match {{ ${var}: <Type>, … }}`"),
             )),
         }
     }
@@ -6310,33 +6553,22 @@ impl Ctx<'_> {
                     list,
                     at: written,
                 } => {
-                    // `$d in $x` over a node is a triple over the edge named
-                    // `in`, which is written in `match`; refused before the
-                    // needle is typed, since only a triple would bind it.
+                    // `$d in $x` is membership: a reserved word names no
+                    // edge (section 3). Over a node, where the schema was
+                    // accepted declaring the edge `In` before that rule, it
+                    // is the triple its author meant, refused with the
+                    // schema's rename; refused before the needle is typed,
+                    // since only a triple would bind it.
                     if let (Expr::Variable(a), Expr::Variable(b)) = (needle.as_ref(), list.as_ref())
                         && !sc.is_error(a)
                         && !sc.is_error(b)
+                        && let Some(edge) = self.catalog.lookup_edge_by_name("in")
                     {
-                        // A node on the right, or an unbound name beside a node
-                        // when the schema has an edge named `in`.
                         let node = matches!(sc.col(b), Some(Ty::Node { .. }));
-                        let unbound_edge = sc.col(b).is_none()
-                            && matches!(sc.col(a), Some(Ty::Node { .. }))
-                            && self.catalog.lookup_edge_by_name("in").is_some();
-                        if node || unbound_edge {
-                            let mut d = QueryDiagnostic::typecheck(
-                            T7,
-                            if node {
-                                format!(
-                                    "`${b}` is a node, so `${a} in ${b}` is a triple over the edge named `in`, an element of `match {{ … }}`, not a predicate"
-                                )
-                            } else {
-                                format!(
-                                    "`${b}` is bound by nothing but the edge named `in`, so `${a} in ${b}` is a triple over it, an element of `match {{ … }}`, not a predicate"
-                                )
-                            },
-                        )
-                        .with_fix(format!("match {{ …, ${a} in ${b} }}"));
+                        let unbound =
+                            sc.col(b).is_none() && matches!(sc.col(a), Some(Ty::Node { .. }));
+                        if node || unbound {
+                            let mut d = reserved_edge_refusal("in", &edge.name);
                             d.position = Some(written.position);
                             d.end = Some(written.end_position);
                             return Err(E::D(d));
@@ -6467,6 +6699,19 @@ impl Ctx<'_> {
                         }
                     }
                     operands.reverse();
+                    // `$a and $b` over two nodes spells a triple over an
+                    // edge `And` (`Or`) of a schema accepted before the
+                    // reserved-word rule: refused with its rename.
+                    let word = if and { "and" } else { "or" };
+                    if let [Expr::Variable(x), Expr::Variable(y)] = operands.as_slice()
+                        && !sc.is_error(x)
+                        && !sc.is_error(y)
+                        && matches!(sc.col(x), Some(Ty::Node { .. }))
+                        && matches!(sc.col(y), Some(Ty::Node { .. }) | None)
+                        && let Some(edge) = self.catalog.lookup_edge_by_name(word)
+                    {
+                        return Err(E::D(reserved_edge_refusal(word, &edge.name)));
+                    }
                     // Each node of the chain is an expression typed.
                     self.typed_exprs += operands.len().saturating_sub(2);
                     self.spend(WorkKind::Typing, operands.len().saturating_sub(2))?;
@@ -6865,7 +7110,7 @@ impl Ctx<'_> {
                 "terms" => {
                     return Err(err(
                         T19,
-                        "`terms(…)` is a lexical query; it is read by `match_terms` and `bm25` only",
+                        "`terms(…, mode: all)` is a lexical query; it is read by `match_terms` and `bm25` only",
                     ));
                 }
                 "now" => {
@@ -7914,7 +8159,7 @@ fn monotone(name: &str, body: &Term, rounds: Option<u64>) -> R<Vec<String>> {
                             a.func
                         ),
                     )
-                    .with_fix(format!("declare `@budget(rounds = n)` on `{name}`")),
+                    .with_fix(format!("declare `@budget(rounds: n)` on `{name}`")),
                 ));
             }
         }
@@ -8141,7 +8386,7 @@ fn class_word(c: WriteClass) -> &'static str {
 }
 
 /// GQ 2's `from:` or `to:` in an edge write: an edge's endpoints are
-/// assigned as `@src` and `@dst`, the names a read and a `where` use, so
+/// assigned as `@src` and `@dst`, the names a read and a test use, so
 /// `from` has one meaning in GQ 3. A node type may declare a property
 /// named `from`, so only the type checker, which knows the target is an
 /// edge, can refuse the spelling.
@@ -8149,7 +8394,7 @@ fn endpoint_respelling(end: &str, at: &SourceSpan) -> E {
     let fixed = if end == "from" { "@src" } else { "@dst" };
     let mut d = QueryDiagnostic::typecheck(
         T11,
-        format!("an edge's endpoints are assigned as `@src` and `@dst`; `{end}:` is GQ 2's spelling of `{fixed}:`"),
+        format!("an edge's endpoints are assigned as `@src` and `@dst`; `{end}:` is the earlier spelling of `{fixed}:`"),
     )
     .with_fix(format!("{fixed}: <endpoint>"));
     if at.end > at.start {
@@ -8691,8 +8936,8 @@ fn compare(op: CompOp, l: SExpr, r: SExpr) -> R<SExpr> {
 }
 
 /// A literal compared with a property is checked against the property's
-/// type wherever it is written (a read's `where`, a block's or an
-/// `optional`'s `where`, a write group's `where`, a `let`), since every one
+/// type wherever it is written (a test in any scope, a block's, an
+/// `optional`'s or a write group's included, or a `let`), since every one
 /// types its comparisons here: `lit` set against `prop`, its byte range the
 /// `index`th of the comparison's operands. A parameter keeps its declared
 /// type, and an operand that is not a property read is left as it is.
@@ -8950,7 +9195,7 @@ fn untyped_list_refusal() -> E {
     )
 }
 
-/// A `null` whose type nothing fixes (the GQ 3 RFC, section 5).
+/// A `null` whose type nothing fixes (the query language RFC, section 5).
 fn untyped_null_refusal() -> E {
     err_fix(
         T7,
@@ -9095,7 +9340,7 @@ fn lexical_text(text: &SExpr) -> R<()> {
         (_, other) => Err(err(
             T20,
             format!(
-                "a lexical query is a String or `terms(…)`, got {}",
+                "a lexical query is a String or `terms(…, mode: all)`, got {}",
                 other.display()
             ),
         )),
@@ -9126,13 +9371,15 @@ fn contains_agg(e: &Expr) -> bool {
     })
 }
 
-/// `T8` for an aggregate call in a `where`, with the block form as the fix:
+/// `T8` for an aggregate call in a test, with the block form as the fix:
 /// the elements that bind the aggregate's argument move into the block, and
-/// the call becomes the block's value (`match { $p knows $f } where
-/// count($f) > 3` is `where count($f) { $p knows $f } > 3`).
+/// the call becomes the block's value (`match { $p knows $f, count($f) > 3 }`
+/// is `match { count($f) { $p knows $f } > 3 }`).
 fn aggregate_filter_fix(catalog: &Catalog, pattern: &Pattern, in_write: bool) -> Option<E> {
     use crate::query::syntax::print;
-    let filter = pattern.predicate.as_ref()?;
+    let filter = pattern
+        .tests()
+        .find(|t| first_aggregate_call(t).is_some())?;
     let call = first_aggregate_call(filter)?;
     let Some(Arg::Expr(arg)) = call.args.first() else {
         return None;
@@ -9177,7 +9424,7 @@ fn aggregate_filter_fix(catalog: &Catalog, pattern: &Pattern, in_write: bool) ->
         return Some(err_fix(
             T8,
             format!("`{written}` is an aggregate over the read's own rows; it belongs in `return`"),
-            format!("return {{ {written} as {} }}", alias_for(&written)),
+            format!("return {{ {written} as ${} }}", alias_for(&written)),
         ));
     }
     // The block binds every name its triples introduce (`T84`).
@@ -9242,18 +9489,15 @@ fn aggregate_filter_fix(catalog: &Catalog, pattern: &Pattern, in_write: bool) ->
         .elements
         .iter()
         .filter(|c| !binds(c))
-        .map(print::element)
+        .map(|c| match c {
+            Element::Test(t) if std::ptr::eq(t, filter) => print::expr(&rewritten),
+            c => print::element(c),
+        })
         .collect();
     Some(err_fix(
         T8,
-        format!(
-            "`{written}` is an aggregate; in a filter it is a block over the elements it counts"
-        ),
-        format!(
-            "match {{ {} }} where {}",
-            kept.join(", "),
-            print::expr(&rewritten)
-        ),
+        format!("`{written}` is an aggregate; in a test it is a block over the elements it counts"),
+        format!("match {{ {} }}", kept.join(", ")),
     ))
 }
 
@@ -9290,9 +9534,15 @@ fn block_rebinding(
             "bind another name inside {scope}: `$x: {type_name}`"
         ));
     }
-    if optional && pattern.elements.len() == 1 {
-        // An `optional` whose one element re-mentions an outer name keeps
-        // every outer row once, matched or not, and introduces no name.
+    let producers = pattern
+        .elements
+        .iter()
+        .filter(|e| !matches!(e, Element::Test(_)))
+        .count();
+    if optional && producers == 1 {
+        // An `optional` whose one producing element re-mentions an outer
+        // name keeps every outer row once, matched or not, whatever its
+        // tests, and introduces no name.
         return d.with_fix(format!(
             "read the outer `${var}` without binding it; an `optional` whose only element is `${var}: {type_name}` keeps every row and introduces no name"
         ));
@@ -9438,7 +9688,7 @@ fn reversed_triple(
     if let Some(span) = span {
         d.position = Some(span.position);
         d.end = Some(span.end_position);
-        if let [(ss, se), (ds, de)] = span.ranges.as_slice() {
+        if let [(ss, se), (ds, de), ..] = span.ranges.as_slice() {
             d = d.with_suggestion(Suggestion {
                 applicability: Applicability::MachineApplicable,
                 edits: vec![
@@ -9633,7 +9883,8 @@ fn optional_move(
                 }
                 moved.push((k, bindings));
             }
-            Element::Optional(_) => {}
+            // A test reads the moved names where it stands.
+            Element::Optional(_) | Element::Test(_) => {}
             Element::Binding { variable, .. } => {
                 if introduced.contains_key(variable) {
                     return None;
@@ -9761,6 +10012,7 @@ fn unbound_triple_names(
         if seen.len() == 1 { "it" } else { "them" }
     ));
     d.position = spans.get(*first).map(|s| s.position);
+    d.end = spans.get(*first).map(|s| s.end_position);
     let edits: Option<Vec<TextEdit>> = found
         .iter()
         .map(|(i, b)| {
@@ -9783,74 +10035,20 @@ fn unbound_triple_names(
     Err(E::D(d))
 }
 
-/// `T7` for `$d in $list` in `match`: a triple over the edge named `in` whose
-/// right end is a list parameter, which is the membership test written in
-/// the wrong place; the fix moves it to the `where`.
-fn membership_triple(pattern: &Pattern, sc: &Scope) -> Option<QueryDiagnostic> {
-    let (i, t) = pattern
-        .elements
-        .iter()
-        .enumerate()
-        .find_map(|(i, c)| match c {
-            Element::Traversal(t)
-                if t.selector == EdgeSelector::Named("in".into())
-                    && t.edge_binding.is_none()
-                    && !t.undirected
-                    && !sc.is_bound(&t.dst)
-                    && sc.params.get(&t.dst).is_some_and(|p| p.list) =>
-            {
-                Some((i, t))
-            }
-            _ => None,
-        })?;
-    let test = format!("${} in ${}", t.src, t.dst);
-    let mut d = QueryDiagnostic::typecheck(
+/// `T7` for a test that spells a triple over an edge whose triple spelling
+/// is the reserved word `word`, which a schema accepted before the rule
+/// declares (section 3): no triple reaches such an edge, so the fix renames
+/// it in the schema, and an edge binding reaches it meanwhile.
+fn reserved_edge_refusal(word: &str, edge: &str) -> QueryDiagnostic {
+    QueryDiagnostic::typecheck(
         T7,
         format!(
-            "`${}` is a list, so `{test}` is a membership test, which belongs in `where`; inside `match`, `in` is an edge name",
-            t.dst
+            "`{word}` is a reserved word, so this is the test it spells, not a triple: the schema's edge `{edge}` is named with a reserved word, which no triple can name"
         ),
     )
-    .with_fix(format!("where {test}"));
-    let spans = &pattern.spans.elements;
-    if let Some(span) = spans.get(i) {
-        d.position = Some(span.position);
-        d.end = Some(span.end_position);
-    }
-    // Remove the element with one separator, then add the test to the
-    // `where` (or open one after the braces).
-    let removal = match (
-        spans.get(i),
-        spans.get(i + 1),
-        i.checked_sub(1).and_then(|p| spans.get(p)),
-    ) {
-        (Some(this), Some(next), _) => Some((this.start, next.start)),
-        (Some(this), None, Some(prev)) => Some((prev.end, this.end)),
-        _ => None,
-    };
-    let insertion = match (&pattern.spans.predicate, pattern.spans.close) {
-        (Some(p), _) => Some((p.end, format!(" and {test}"))),
-        (None, Some(close)) => Some((close, format!(" where {test}"))),
-        _ => None,
-    };
-    if let (Some((start, end)), Some((at, text))) = (removal, insertion) {
-        d = d.with_suggestion(Suggestion {
-            applicability: Applicability::MachineApplicable,
-            edits: vec![
-                TextEdit {
-                    start,
-                    end,
-                    replacement: String::new(),
-                },
-                TextEdit {
-                    start: at,
-                    end: at,
-                    replacement: text,
-                },
-            ],
-        });
-    }
-    Some(d)
+    .with_fix(format!(
+        "rename the edge in the schema, keeping its identity and data: `edge <NewName>: … @rename_from({edge})`, and write the triple with the new name; until then bind its edges with `$k: {edge}`"
+    ))
 }
 
 fn first_aggregate_call(e: &Expr) -> Option<&Call> {
@@ -9992,7 +10190,7 @@ fn lookahead(elements: &[Element], sc: &mut Scope) {
                     lookahead(&inner.elements, &mut tmp);
                     sc.future.extend(tmp.future);
                 }
-                Element::From { .. } => {}
+                Element::From { .. } | Element::Test(_) => {}
             }
         }
     })
@@ -10097,6 +10295,7 @@ impl SyntaxSize {
                             rel: RelExpr::Call(c),
                             ..
                         } => self.call(c),
+                        Element::Test(x) => self.expr(x),
                         Element::From { .. } | Element::Binding { .. } | Element::Traversal(_) => {
                             true
                         }
@@ -10105,7 +10304,7 @@ impl SyntaxSize {
                     return false;
                 }
             }
-            p.predicate.as_ref().is_none_or(|w| self.expr(w))
+            true
         })
     }
 
@@ -10211,6 +10410,7 @@ fn element_word(c: &Element) -> &'static str {
         Element::Optional(_) => "the `optional`",
         Element::Binding { .. } => "the binding",
         Element::Traversal(_) => "the traversal",
+        Element::Test(_) => "the test",
     }
 }
 
@@ -10274,6 +10474,7 @@ fn element_binds(c: &Element) -> Vec<String> {
             }
             out
         }
+        Element::Test(_) => Vec::new(),
     }
 }
 
@@ -10293,16 +10494,14 @@ fn pattern_vars(pattern: &Pattern, out: &mut Vec<String>) {
                     }
                 }
                 Element::From { score, .. } => out.extend(score.iter().cloned()),
+                Element::Test(e) => expr_vars(e, out),
             }
-        }
-        if let Some(p) = &pattern.predicate {
-            expr_vars(p, out);
         }
     })
 }
 
 /// The first span written inside `e`, in source order: where a conjunct of
-/// a `where` is placed.
+/// a test is placed.
 fn first_span(e: &Expr) -> Option<SourceSpan> {
     crate::stack::deep(|| {
         let own = match e {

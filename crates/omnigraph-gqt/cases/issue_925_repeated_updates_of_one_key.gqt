@@ -33,7 +33,7 @@ node Item {
 
 --- mutate
 query score_three_times() {
-    match { $p: Person } where $p.name = "a"
+    match { $p: Person, $p.name = "a" }
     update $p set { score: 1.0 }
     update $p set { score: 2.0 }
     update $p set { score: 3.0 }
@@ -41,7 +41,7 @@ query score_three_times() {
 --- expect affected: nodes=3 edges=0
 
 --- query
-query person_a() { match { $p: Person } where $p.name = "a" return { $p.name, $p.score } }
+query person_a() { match { $p: Person, $p.name = "a" } return { $p.name, $p.score } }
 --- expect unordered
 {"p.name":"a","p.score":3.0}
 --- expect shape
@@ -57,7 +57,7 @@ query insert_then_upsert_twice() {
 --- expect affected: nodes=3 edges=0
 
 --- query
-query person_b() { match { $p: Person } where $p.name = "b" return { $p.name, $p.age } }
+query person_b() { match { $p: Person, $p.name = "b" } return { $p.name, $p.age } }
 --- expect unordered
 {"p.name":"b","p.age":3}
 --- expect shape
@@ -66,25 +66,25 @@ p.age: I32?
 
 --- mutate
 query no_lost_update() {
-    match { $p: Person } where $p.name = "a"
+    match { $p: Person, $p.name = "a" }
     update $p set { age: 35 }
-    match { $p: Person } where $p.name = "a"
+    match { $p: Person, $p.name = "a" }
     update $p set { age: 20 }
-    match { $p: Person } where $p.age > 30
+    match { $p: Person, $p.age > 30 }
     update $p set { flag: true }
 }
 --- expect error: T91: `no_lost_update`: group 2 selects on type `Person`, which an earlier group of the write changes
 
 --- mutate
 query age_twice() {
-    match { $p: Person } where $p.name = "a"
+    match { $p: Person, $p.name = "a" }
     update $p set { age: 35 }
     update $p set { age: 20 }
 }
 --- expect affected: nodes=2 edges=0
 
 --- query
-query person_a_after() { match { $p: Person } where $p.name = "a" return { $p.name, $p.age, $p.flag, $p.score } }
+query person_a_after() { match { $p: Person, $p.name = "a" } return { $p.name, $p.age, $p.flag, $p.score } }
 --- expect unordered
 {"p.name":"a","p.age":20,"p.score":3.0}
 --- expect shape
@@ -95,7 +95,7 @@ p.score: F64?
 
 --- mutate
 query bump_keyless_four_times() {
-    match { $i: Item } where $i.label = "x"
+    match { $i: Item, $i.label = "x" }
     update $i set { n: 1 }
     update $i set { n: 2 }
     update $i set { n: 3 }

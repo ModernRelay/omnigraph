@@ -643,7 +643,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         with_row_id: bool,
     ) -> Result<Vec<RecordBatch>>;
 
-    /// Stream under the typed filter built from a GQ `where`; no SQL text is
+    /// Stream under the typed filter built from a GQ test; no SQL text is
     /// rendered. Scanner sizing is a soft hint; consumers admit retained data.
     async fn scan_filtered(
         &self,

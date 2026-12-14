@@ -1,7 +1,7 @@
 gqt format 2
 header keys: issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer, layout
 sections: runner, bench, schema, seed, branches, csv, load, query, mutate, concurrent, params, expect, bind, restart, apply, optimize, loop, foreach, endloop, seam, reference
-expect modes: ok, unordered, ordered, error:, affected:, outcome:, shape, plan
+expect modes: ok, unordered, ordered, error:, affected:, outcome:, shape, plan, requests
 corpus timeout_ms: at most 10000
 rules:
   line_endings: a case file is UTF-8 with `\n` line endings
@@ -34,3 +34,22 @@ rules:
   corpus_timeout: a case under the required corpus (the runner's `cases/`, not `cases_slow/`) declares `timeout_ms` of at most 10000
   reference_skip: `--- reference skipped: <reason>` directly follows a query declaration step's last expect section, with a nonempty reason and no body
   invalid_case: a rule the parser states in its message
+capabilities:
+  omnigraph-engine: reopen, free-running blocks, settings, plan, schema apply, indices, csv fixtures, engine knobs, local files
+  omnigraph-engine-dst: seeds, request ledger, reopen, seams, gates, free-running blocks, settings, plan, schema apply, indices, csv fixtures, engine knobs, local files
+  omnigraph-server: nothing beyond the statements it serves
+  omnigraph-server-dst: nothing beyond the statements it serves
+needs:
+  --- restart: reopen
+  --- seam: seams
+  --- concurrent (scripted): gates
+  --- concurrent (free-running): free-running blocks
+  settings statements and prefixes: settings
+  --- expect plan: plan
+  --- apply schema: schema apply
+  --- expect requests: request ledger
+  search, fuzzy, nearest, rrf: indices
+  --- csv: csv fixtures
+  the # traversal:, # csv_slice_bytes:, # overwrite_chunk_rows: and # writer: pins: engine knobs
+  load csv from a path without a URI: local files
+  --measure, --trace: request ledger

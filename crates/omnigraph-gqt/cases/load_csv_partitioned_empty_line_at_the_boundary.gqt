@@ -159,8 +159,7 @@ load executed: partitions 1 rows 120
 
 --- query
 query after_the_empty_line() {
-    match { $i: Item }
-    where $i.id = "s60"
+    match { $i: Item, $i.id = "s60" }
     return { $i.id, $i.n }
 }
 
@@ -174,7 +173,7 @@ i.n: I64
 --- query
 query agg() {
     match { $i: Item }
-    return { count($i) as c, sum($i.n) as s }
+    return { count($i) as $c, sum($i.n) as $s }
 }
 
 --- expect unordered

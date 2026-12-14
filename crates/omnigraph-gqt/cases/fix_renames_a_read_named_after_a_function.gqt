@@ -41,7 +41,7 @@ d.title: String
 
 --- query
 query search_2() {
-  match { $d: Doc } where match_terms($d.title, terms("dog", mode: any))
+  match { $d: Doc, match_terms($d.title, terms("dog", mode: any)) }
   return { $d.slug }
 }
 

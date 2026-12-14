@@ -12,7 +12,7 @@ query hire($person_id: String, $company_id: String, $role: String) {
 }
 ```
 
-An edge write assigns its endpoints as `@src` and `@dst`, the logical ids of existing nodes or bound references; GQ 2's `from:` and `to:` are refused (`T11`) with that fix. Where a node type and an edge type share a name, a statement assigning `@src` or `@dst` writes the edge type and one assigning neither the node type.
+An edge write assigns its endpoints as `@src` and `@dst`, the logical ids of existing nodes or bound references; the earlier `from:` and `to:` are refused (`T11`) with that fix. Where a node type and an edge type share a name, a statement assigning `@src` or `@dst` writes the edge type and one assigning neither the node type.
 
 ## Statements
 
@@ -31,15 +31,15 @@ insert Person { email: $email, display_name: $name }
 upsert Person { email: $email, display_name: $name }
 replace Person { email: $email, display_name: $name }
 
-match { $x: Person } where $x.email = $email
+match { $x: Person, $x.email = $email }
 update $x set { display_name: $name }
 
-match { $x: Person } where $x.email = $email
+match { $x: Person, $x.email = $email }
 delete $x
 ```
 
 A write body is one or more groups. A group selects its rows with a read's
-`match { ... }` and `where`, and its statements run once per row: `update $x
+`match { ... }`, tests included, and its statements run once per row: `update $x
 set { ... }` and `delete $x` name a bound node or edge variable (another is
 `T77`), and `insert`, `upsert` and `replace` write one entity per row, once with no `match`.
 A later group opens with its own `match`, and every group selects on the graph

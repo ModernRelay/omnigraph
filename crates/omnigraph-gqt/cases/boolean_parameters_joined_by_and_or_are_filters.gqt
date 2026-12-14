@@ -20,7 +20,7 @@ node Person {
 
 --- query
 query conjunction($a: Bool, $b: Bool) {
-    match { $p: Person } where $a and $b
+    match { $p: Person, $a and $b }
     return { $p.slug }
 }
 
@@ -35,7 +35,7 @@ p.slug: String
 
 --- query
 query conjunction_with_a_false_side($a: Bool, $b: Bool) {
-    match { $p: Person } where $a and $b
+    match { $p: Person, $a and $b }
     return { $p.slug }
 }
 
@@ -49,7 +49,7 @@ p.slug: String
 
 --- query
 query disjunction($a: Bool, $b: Bool) {
-    match { $p: Person } where ($a or $b)
+    match { $p: Person, ($a or $b) }
     return { $p.slug }
 }
 

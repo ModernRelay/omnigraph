@@ -49,7 +49,13 @@ async fn windowed(partitions: &[usize], cap: u64, stop_after_first: bool) -> (Ve
         .collect();
     let ctx = QueryContext::with_traversal_limit(64 * 1024 * 1024, NonZeroU64::new(cap)).unwrap();
     let memory = Arc::new(WorkMemory::new(ctx.task_ctx(), "window test").unwrap());
-    let mut windows = SourceWindows::new(schema, Arc::clone(&memory)).unwrap();
+    let mut windows = SourceWindows::new(
+        schema,
+        Arc::clone(&memory),
+        WindowSize::Traversal,
+        EXPAND_WINDOW_LABELS,
+    )
+    .unwrap();
     let mut output = Vec::new();
     let values = |window: SourceWindow| {
         window

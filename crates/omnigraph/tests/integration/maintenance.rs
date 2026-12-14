@@ -2084,7 +2084,7 @@ async fn optimize_compacts_blob_fragments_with_deleted_rows() {
     for slug in ["a2", "b1"] {
         mutate_main(
             &db,
-            "query drop($slug: String) {\n    match { $x: Doc } where $x.slug = $slug\n    delete $x\n}",
+            "query drop($slug: String) {\n    match { $x: Doc, $x.slug = $slug }\n    delete $x\n}",
             "drop",
             &mixed_params(&[("$slug", slug)], &[]),
         )
@@ -3248,7 +3248,7 @@ async fn index_build_and_optimize_rebuild_a_vector_index_a_column_patch_left_emp
     const SCHEMA: &str = "node D {\n    slug: String @key\n    n: I64?\n    s: String?\n    b: Blob?\n    v: Vector(4)? @index\n}\n";
     const UPDATE: &str = r#"
 query patch($v: Vector(4)?) {
-    match { $x: D } where $x.slug in ["k5", "k2"]
+    match { $x: D, $x.slug in ["k5", "k2"] }
     update $x set { v: $v }
 }
 "#;
@@ -5349,7 +5349,7 @@ async fn optimize_materializes_index_after_type_rename() {
     .unwrap();
 
     // Rename Doc -> Item; rows are preserved on the new table key.
-    let v2 = "node Item @rename_from(\"Doc\") {\n    slug: String @key\n    rank: I32 @index\n}\n";
+    let v2 = "node Item @rename_from(Doc) {\n    slug: String @key\n    rank: I32 @index\n}\n";
     let result = db.apply_schema(v2).await.expect("rename apply");
     assert!(result.applied);
     assert_eq!(

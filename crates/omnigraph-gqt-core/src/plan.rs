@@ -13,6 +13,7 @@
 //! hash join $d ran id_lookup
 //! score $d: bm25 fallback two_pass ran two_pass
 //! anti join $x: key_set
+//! anti join $p: key_set ran id_lookup
 //! scan Doc as $d: ranked nearest fetch 10
 //! scan Doc as $d: ranked nearest fetch 10 nprobes 20
 //! scan Doc as $d: ranked nearest diagnostics present
@@ -25,7 +26,7 @@
 //! filter reads [a.state, b.state]
 //! hydrate $d: columns [body, title]
 //! decision access_path $d: hash_join
-//! decision expand_mode $s $d: csr
+//! decision expand_mode $s $d: csr, from 4 rows indexed_scan
 //! pass projection_pushdown
 //! not pass aggregate_pushdown
 //! validation scope exact_subset
@@ -33,7 +34,10 @@
 //!
 //! A `ran` claim names the side of the node's declared switch that ran,
 //! read from the execution report of the same run (the last attempt of the
-//! node's row), joined to the explain row by the node's `id`.
+//! node's row), joined to the explain row by the node's `id`. A `decision`
+//! line's `from <n> rows <choice>` reads the same run's profile: the rows it
+//! counted for the node the decision's row estimate stands for, and what the
+//! pass's rule chooses from them.
 
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_planner::ValidationScope;
@@ -43,7 +47,7 @@ use serde_json::Value;
 use crate::load_plan::PipelineClaim;
 use crate::report::{Attempt, Report};
 
-const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>[ <btree|bitmap|label_list|ngram>]`, `hash join $var[ ran <hash_join|id_lookup>]`, `score $var: <bm25|distance>[ fallback <two_pass|none>][ ran <one_pass|two_pass>]`, `anti join $var: <correlated|key_set>`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `fuse $var: arms [nearest, bm25, distance, ordered, rrf][ per outer row]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `no scan <Type> as $var`, `hydrate $var: columns [a, b]`, `decision <pass> $var[ $var]: <choice>`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
+const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>[ <btree|bitmap|label_list|ngram>]`, `hash join $var[ ran <hash_join|id_lookup>]`, `score $var: <bm25|distance>[ fallback <two_pass|none>][ ran <one_pass|two_pass>]`, `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `fuse $var: arms [nearest, bm25, distance, ordered, rrf][ per outer row]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `no scan <Type> as $var`, `hydrate $var: columns [a, b]`, `decision <pass> $var[ $var]: <choice>[, from <n> rows <choice>]`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
 
 const ID_LOOKUP: &str = "id_lookup";
 const JOIN_SIDES: [&str; 2] = ["hash_join", "id_lookup"];
@@ -51,6 +55,9 @@ const SCORE_KINDS: [&str; 2] = ["bm25", "distance"];
 const SCORE_SIDES: [&str; 2] = ["one_pass", "two_pass"];
 const EXPAND_MODES: [&str; 2] = ["csr", "indexed_scan"];
 const ANTI_JOIN_STRATEGIES: [&str; 2] = ["correlated", "key_set"];
+/// The sides of a block's declared switch: its outer scan read whole, or
+/// the inner tree's keys fetched by id.
+const ANTI_JOIN_SIDES: [&str; 2] = ["sequential", "id_lookup"];
 
 /// The passes whose cost rule records its decision: the record's keys that
 /// hold the bindings a `decision` line names, and the rule's choices.
@@ -60,6 +67,17 @@ const DECISIONS: [(&str, &[&str], &[&str]); 4] = [
     ("anti_join_strategy", &["outer_var"], &ANTI_JOIN_STRATEGIES),
     ("late_materialization", &["binding"], &["early", "late"]),
 ];
+const DECISION_FORM: &str =
+    "claims `decision <pass> $var[ $var]: <choice>[, from <n> rows <choice>]`";
+
+/// What a `decision` line claims of the run: the rows it counted for the
+/// node the decision's row estimate stands for, and the choice of the pass's
+/// rule from them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct FromActualRows {
+    rows: u64,
+    chosen: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AggregateClaim {
@@ -153,10 +171,12 @@ pub(crate) enum PlanLine {
         ran: Option<String>,
     },
     /// Every physical `AntiJoin` correlated on `$outer_var` reaches its
-    /// block's matches by `strategy` (`correlated` or `key_set`).
+    /// block's matches by `strategy` (`correlated` or `key_set`); `ran`
+    /// claims the side of its declared switch (`sequential` or `id_lookup`).
     AntiJoin {
         outer_var: String,
         strategy: String,
+        ran: Option<String>,
     },
     /// One of the selected physical scans is ranked by the named index,
     /// asking it for `fetch` candidates and under the probe cap `nprobes`
@@ -239,11 +259,13 @@ pub(crate) enum PlanLine {
         columns: Vec<String>,
     },
     /// Every record of the cost decision `pass` that holds each `keyed`
-    /// binding under its record key chose `chosen`.
+    /// binding under its record key chose `chosen`; with `again`, the run's
+    /// profile made each again from that many drained rows, with that choice.
     Decision {
         pass: String,
         keyed: Vec<(String, String)>,
         chosen: String,
+        again: Option<FromActualRows>,
     },
     /// The optimizer pass `name` fired, or did not when `negated`.
     Pass {
@@ -523,9 +545,7 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
             continue;
         }
         if let Some(rest) = line.strip_prefix("decision ") {
-            let (selector, chosen) = rest
-                .split_once(':')
-                .ok_or_else(|| refused("claims `decision <pass> $var[ $var]: <choice>`"))?;
+            let (selector, claim) = rest.split_once(':').ok_or_else(|| refused(DECISION_FORM))?;
             let mut words = selector.split_whitespace();
             let pass = words.next().unwrap_or_default();
             let Some((_, keys, choices)) = DECISIONS.iter().find(|(name, ..)| *name == pass) else {
@@ -544,14 +564,33 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                 .zip(keys.iter())
                 .map(|(binding, key)| (key.to_string(), binding.to_string()))
                 .collect();
-            let chosen = chosen.trim();
-            if !choices.contains(&chosen) {
+            let (chosen, again) = match claim.split_once(',') {
+                None => (claim.trim(), None),
+                Some((chosen, again)) => {
+                    let again = match again.split_whitespace().collect::<Vec<_>>()[..] {
+                        ["from", rows, "rows", choice] => {
+                            rows.parse().ok().map(|rows| (rows, choice))
+                        }
+                        _ => None,
+                    };
+                    (
+                        chosen.trim(),
+                        Some(again.ok_or_else(|| refused(DECISION_FORM))?),
+                    )
+                }
+            };
+            let known = |choice: &str| choices.contains(&choice);
+            if !known(chosen) || again.is_some_and(|(_, choice)| !known(choice)) {
                 return Err(refused(&format!("names a choice of `{pass}`: {choices:?}")));
             }
             lines.push(PlanLine::Decision {
                 pass: pass.to_string(),
                 keyed,
                 chosen: chosen.to_string(),
+                again: again.map(|(rows, choice)| FromActualRows {
+                    rows,
+                    chosen: choice.to_string(),
+                }),
             });
             continue;
         }
@@ -627,17 +666,28 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                     .trim()
                     .strip_prefix('$')
                     .filter(|v| identifier(v))?;
-                let strategy = strategy.trim();
-                ANTI_JOIN_STRATEGIES
-                    .contains(&strategy)
-                    .then(|| (outer_var.to_string(), strategy.to_string()))
+                let mut words = strategy.split_whitespace();
+                let strategy = words
+                    .next()
+                    .filter(|word| ANTI_JOIN_STRATEGIES.contains(word))?;
+                let ran = match (words.next(), words.next(), words.next()) {
+                    (None, _, _) => None,
+                    (Some("ran"), Some(side), None) if ANTI_JOIN_SIDES.contains(&side) => {
+                        Some(side.to_string())
+                    }
+                    _ => return None,
+                };
+                Some((outer_var.to_string(), strategy.to_string(), ran))
             });
-            let Some((outer_var, strategy)) = claim else {
-                return Err(refused("claims `anti join $var: <correlated|key_set>`"));
+            let Some((outer_var, strategy, ran)) = claim else {
+                return Err(refused(
+                    "claims `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]`",
+                ));
             };
             lines.push(PlanLine::AntiJoin {
                 outer_var,
                 strategy,
+                ran,
             });
             continue;
         }
@@ -1124,6 +1174,16 @@ struct PlannedScore {
     fallback: Option<String>,
 }
 
+/// One `AntiJoin` of the explain document's physical plan: the binding it
+/// correlates on and the strategy it declares, with the node's `id` for a
+/// `ran` claim.
+#[derive(Debug)]
+struct PlannedAntiJoin {
+    id: Option<u64>,
+    outer_var: String,
+    strategy: String,
+}
+
 /// One `ContainsJoin` of the explain document's physical plan: the two
 /// columns it pairs by, each `binding.property`.
 #[derive(Debug)]
@@ -1193,8 +1253,8 @@ struct PlannedNodes {
     accesses: Vec<PlannedAccess>,
     joins: Vec<PlannedJoin>,
     scores: Vec<PlannedScore>,
-    /// `(outer_var, strategy)` of every physical `AntiJoin`.
-    anti_joins: Vec<(String, String)>,
+    /// Every physical `AntiJoin`.
+    anti_joins: Vec<PlannedAntiJoin>,
     contains_joins: Vec<PlannedContainsJoin>,
     cross_joins: Vec<Vec<String>>,
     sorts: Vec<Result<Vec<String>, String>>,
@@ -1483,7 +1543,11 @@ fn planned_physical(node: &Value, out: &mut PlannedNodes) {
             )),
         },
         Some("AntiJoin") => {
-            out.anti_joins.push((text("outer_var"), text("strategy")));
+            out.anti_joins.push(PlannedAntiJoin {
+                id,
+                outer_var: text("outer_var"),
+                strategy: text("strategy"),
+            });
             match node.get("aggregate") {
                 Some(Value::Null) => {}
                 Some(entry) => {
@@ -1837,9 +1901,27 @@ pub(crate) fn validate_decisions(explain: &Value, report: &Report) -> Result<(),
     Ok(())
 }
 
+/// The records among `records` (an explain document's `decisions`, or the
+/// `decision` rows of a run's profile) that `pass` made for `keyed`.
+fn decisions_of<'r>(
+    records: &'r [Value],
+    pass: &str,
+    keyed: &[(String, String)],
+) -> Vec<&'r Value> {
+    records
+        .iter()
+        .filter(|record| record["pass"] == *pass)
+        .filter(|record| {
+            keyed
+                .iter()
+                .all(|(key, binding)| record[key.as_str()] == *binding)
+        })
+        .collect()
+}
+
 /// The first line the explain document contradicts, spelled with what the
-/// document holds instead; a `ran` claim reads `report`, the execution
-/// report of the run the document belongs to.
+/// document holds instead; a `ran` claim reads `report`, the same run's
+/// execution report, and a `from` its profile's `decision` rows, held there.
 pub(crate) fn plan_mismatch(
     lines: &[PlanLine],
     explain: &Value,
@@ -2038,21 +2120,13 @@ pub(crate) fn plan_mismatch(
                 pass,
                 keyed,
                 chosen,
+                again,
             } => {
                 let bindings: Vec<&str> =
                     keyed.iter().map(|(_, binding)| binding.as_str()).collect();
                 let what = format!("`{pass}` decision for `${}`", bindings.join(" $"));
-                let planned: Vec<&Value> = explain["decisions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|record| record["pass"] == *pass)
-                    .filter(|record| {
-                        keyed
-                            .iter()
-                            .all(|(key, binding)| record[key.as_str()] == *binding)
-                    })
-                    .collect();
+                let planned = explain["decisions"].as_array();
+                let planned = decisions_of(planned.map_or(&[][..], Vec::as_slice), pass, keyed);
                 if planned.is_empty() {
                     return Some(format!("expect plan: the document records no {what}"));
                 }
@@ -2061,6 +2135,34 @@ pub(crate) fn plan_mismatch(
                         "expect plan: the {what} chose {}, expected `{chosen}`",
                         other["chosen"]
                     ));
+                }
+                let Some(again) = again else {
+                    continue;
+                };
+                let Some(report) = report else {
+                    return Some(format!(
+                        "expect plan: `from` on the {what} needs the profile of the run"
+                    ));
+                };
+                let made_again = decisions_of(&report.decisions, pass, keyed);
+                if made_again.is_empty() {
+                    return Some(format!(
+                        "expect plan: the run's profile holds no {what}: no one node's rows made it, or the run did not poll that node"
+                    ));
+                }
+                for row in made_again {
+                    let (rows, choice) = (&row["actual_rows"], &row["chosen_from_actual_rows"]);
+                    if row["drained"] != true {
+                        return Some(format!(
+                            "expect plan: the run did not read the node of the {what} to its end: its {rows} rows are a lower bound, which no line claims"
+                        ));
+                    }
+                    if *rows != again.rows || *choice != again.chosen {
+                        return Some(format!(
+                            "expect plan: from {rows} rows the {what} is {choice}, expected `from {} rows {}`",
+                            again.rows, again.chosen
+                        ));
+                    }
                 }
             }
             PlanLine::Sort { tiebreak } => {
@@ -2488,27 +2590,43 @@ pub(crate) fn plan_mismatch(
             PlanLine::AntiJoin {
                 outer_var,
                 strategy,
+                ran,
             } => {
-                let selected: Vec<&str> = nodes
+                let selected: Vec<&PlannedAntiJoin> = nodes
                     .anti_joins
                     .iter()
-                    .filter(|(var, _)| var == outer_var)
-                    .map(|(_, planned)| planned.as_str())
+                    .filter(|block| block.outer_var == *outer_var)
                     .collect();
                 if selected.is_empty() {
                     let known: Vec<String> = nodes
                         .anti_joins
                         .iter()
-                        .map(|(var, _)| format!("${var}"))
+                        .map(|block| format!("${}", block.outer_var))
                         .collect();
                     return Some(format!(
                         "expect plan: no anti join correlated on `${outer_var}` in the physical plan; it correlates {known:?}"
                     ));
                 }
-                if let Some(planned) = selected.iter().find(|planned| **planned != strategy) {
+                if let Some(block) = selected.iter().find(|block| block.strategy != *strategy) {
                     return Some(format!(
-                        "expect plan: the anti join on `${outer_var}` is `{planned}`, expected `{strategy}`"
+                        "expect plan: the anti join on `${outer_var}` is `{}`, expected `{strategy}`",
+                        block.strategy
                     ));
+                }
+                for block in selected {
+                    let Some(ran) = ran else {
+                        continue;
+                    };
+                    let what = format!("the anti join on `${outer_var}`");
+                    match ran_side(report, block.id, &what) {
+                        Err(mismatch) => return Some(mismatch),
+                        Ok(side) if side != *ran => {
+                            return Some(format!(
+                                "expect plan: {what} ran `{side}`, expected `ran {ran}`"
+                            ));
+                        }
+                        Ok(_) => {}
+                    }
                 }
             }
             PlanLine::NoScan { type_name, binding } => {
@@ -3623,6 +3741,7 @@ mod tests {
                 pass: "access_path".to_string(),
                 keyed: vec![("binding".to_string(), "d".to_string())],
                 chosen: "hash_join".to_string(),
+                again: None,
             }
         );
         assert_eq!(check(&lines, &explain), None);
@@ -3656,9 +3775,84 @@ mod tests {
             "decision expand_mode $s: csr",
             "decision access_path $d: csr",
             "decision access_path $d: hash_join csr",
+            "decision access_path $d: hash_join, from one rows id_lookup",
+            "decision access_path $d: hash_join, from 1 id_lookup",
+            "decision access_path $d: hash_join, from 1 rows csr",
         ] {
             assert!(parse_plan_body(&[(0, refused)]).is_err(), "{refused}");
         }
+    }
+
+    /// A `from` clause's failing directions are a step's failure, which no
+    /// `expect` form pins.
+    #[test]
+    fn decision_from_clauses_read_the_profile_rows() {
+        let record = json!({"pass": "access_path", "rows_of": 1, "binding": "d",
+            "table": "node:Doc", "chosen": "hash_join", "input_rows": 4, "table_rows": 40});
+        let explain = json!({"decisions": [
+            record.clone(),
+            {"pass": "expand_mode", "rows_of": 0, "src": "s", "dst": "d", "chosen": "indexed_scan"},
+        ]});
+        let mut made_again = record;
+        made_again["actual_rows"] = json!(1);
+        made_again["drained"] = json!(true);
+        made_again["chosen_from_actual_rows"] = json!("id_lookup");
+        let mut report = Report::default();
+        report.decisions = vec![made_again.clone()];
+        let claim = "decision access_path $d: hash_join, from 1 rows id_lookup";
+        let lines = parse_plan_body(&[(0, claim)]).unwrap();
+        assert_eq!(
+            lines[0],
+            PlanLine::Decision {
+                pass: "access_path".to_string(),
+                keyed: vec![("binding".to_string(), "d".to_string())],
+                chosen: "hash_join".to_string(),
+                again: Some(FromActualRows {
+                    rows: 1,
+                    chosen: "id_lookup".to_string(),
+                }),
+            }
+        );
+        assert_eq!(
+            parse_plan_body(&[(
+                0,
+                "decision access_path $d: hash_join,  from  1  rows  id_lookup"
+            )])
+            .unwrap(),
+            lines,
+            "the words of the clause are separated by any whitespace"
+        );
+        assert_eq!(plan_mismatch(&lines, &explain, Some(&report)), None);
+        assert!(
+            check(&lines, &explain)
+                .unwrap()
+                .contains("needs the profile of the run")
+        );
+        for (claim, message) in [
+            (
+                "decision access_path $d: hash_join, from 2 rows id_lookup",
+                "from 1 rows the `access_path` decision for `$d` is \"id_lookup\"",
+            ),
+            (
+                "decision access_path $d: hash_join, from 1 rows hash_join",
+                "expected `from 1 rows hash_join`",
+            ),
+            (
+                "decision expand_mode $s $d: indexed_scan, from 4 rows csr",
+                "profile holds no `expand_mode` decision for `$s $d`",
+            ),
+        ] {
+            let lines = parse_plan_body(&[(0, claim)]).unwrap();
+            let mismatch = plan_mismatch(&lines, &explain, Some(&report)).unwrap();
+            assert!(mismatch.contains(message), "{claim}: {mismatch}");
+        }
+        made_again["drained"] = json!(false);
+        report.decisions = vec![made_again];
+        assert!(
+            plan_mismatch(&lines, &explain, Some(&report))
+                .unwrap()
+                .contains("its 1 rows are a lower bound")
+        );
     }
 
     #[test]
@@ -3774,6 +3968,7 @@ mod tests {
             PlanLine::AntiJoin {
                 outer_var: "x".to_string(),
                 strategy: "key_set".to_string(),
+                ran: None,
             }
         );
         assert_eq!(check(&lines, &explain), None);
@@ -3793,9 +3988,56 @@ mod tests {
             "anti join $x key_set",
             "anti join $x: hash_join",
             "anti join $x:",
+            "anti join $x: key_set ran",
+            "anti join $x: key_set ran csr",
+            "anti join $x: key_set took id_lookup",
         ] {
             assert!(parse_plan_body(&[(0, refused)]).is_err(), "{refused}");
         }
+    }
+
+    /// A block's `ran` claim reads the side of its declared switch from the
+    /// report row of the same node, as the hash join's does.
+    #[test]
+    fn anti_join_ran_claims_read_the_report_by_node_id() {
+        let explain = json!({
+            "physical_plan": {"node": "Projection", "id": 3, "inputs": [
+                {"node": "AntiJoin", "id": 2, "outer_var": "p", "strategy": "key_set", "fallback": "id_lookup", "aggregate": null, "inputs": [
+                    {"node": "Scan", "id": 0, "table": "node:Person", "binding": "p"},
+                    {"node": "Scan", "id": 1, "table": "node:Tag", "binding": "t"}
+                ]}
+            ]},
+        });
+        let report: Report = serde_json::from_value(json!({"rows": [
+            {"id": 2, "operator": "AntiJoinMaskExec", "status": "executed",
+             "attempts": [{"rung": 0, "ran": "id_lookup", "actual_rows": 2}]},
+            {"id": 0, "operator": "ScanExec", "status": "skipped",
+             "attempts": [{"rung": 0, "ran": false, "actual_rows": 0}]},
+            {"id": 1, "operator": "ScanExec", "status": "executed",
+             "attempts": [{"rung": 0, "ran": true, "actual_rows": 1}]}
+        ]}))
+        .unwrap();
+        let lines = parse_plan_body(&[(0, "anti join $p: key_set ran id_lookup")]).unwrap();
+        assert_eq!(
+            lines[0],
+            PlanLine::AntiJoin {
+                outer_var: "p".to_string(),
+                strategy: "key_set".to_string(),
+                ran: Some("id_lookup".to_string()),
+            }
+        );
+        assert_eq!(plan_mismatch(&lines, &explain, Some(&report)), None);
+        let lines = parse_plan_body(&[(0, "anti join $p: key_set ran sequential")]).unwrap();
+        let mismatch = plan_mismatch(&lines, &explain, Some(&report)).unwrap();
+        assert!(
+            mismatch.contains("ran `id_lookup`, expected `ran sequential`"),
+            "{mismatch}"
+        );
+        assert!(
+            plan_mismatch(&lines, &explain, None)
+                .unwrap()
+                .contains("needs the execution report")
+        );
     }
 
     #[test]

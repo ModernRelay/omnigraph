@@ -456,6 +456,117 @@ fn load_refuses_a_file_over_load_source_max_bytes_before_reading_it_issue_1612()
     );
 }
 
+/// `load --check` validates and writes nothing (the head does not move, the report says `check`),
+/// and refuses what the load would; `--on-error skip` loads the valid records as one commit and
+/// lists the rejected ones by line; it is refused with `--mode overwrite`. `--json` carries the one
+/// report: counts, commit (null for a check), rejected records and timings.
+// contract: write:5, E2
+#[test]
+fn load_check_and_on_error_skip_report_what_they_did() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let head = resolved_snapshot_id(&graph, "main");
+    let data = temp.path().join("batch.jsonl");
+    write_jsonl(
+        &data,
+        &[
+            r#"{"type":"Person","data":{"name":"Zed","age":30}}"#,
+            "not json",
+            r#"{"type":"Nope","data":{"name":"x"}}"#,
+            r#"{"type":"Person","data":{"name":"Yan","age":31}}"#,
+        ]
+        .join("\n"),
+    );
+    let load = |extra: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["load", "--mode", "replace", "--json", "--data"])
+            .arg(&data)
+            .args(extra)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+
+    // Without skip the first fault refuses the whole load; with --check nothing moves either way.
+    output_failure(&mut load(&[]));
+    output_failure(&mut load(&["--check"]));
+    assert_eq!(resolved_snapshot_id(&graph, "main"), head);
+
+    // A check under skip reports the rejected records and writes nothing.
+    let report = parse_stdout_json(&output_success(&mut load(&[
+        "--check",
+        "--on-error",
+        "skip",
+    ])));
+    assert_eq!(report["status"], "checked", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["total_entities"], 2, "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    assert_eq!(report["rejected"][0]["line"], 2);
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a check writes nothing"
+    );
+
+    // The load itself: one commit of the accepted records.
+    let report = parse_stdout_json(&output_success(&mut load(&["--on-error", "skip"])));
+    assert_eq!(report["status"], "published", "{report}");
+    assert!(report["commit"].is_object(), "{report}");
+    assert_eq!(report["rejected_count"], 2);
+    assert!(report["timings"]["total_ms"].is_u64());
+    assert_ne!(resolved_snapshot_id(&graph, "main"), head);
+
+    // Human output: the checked line, the rejected records, the timings.
+    let human = stdout_string(&output_success(
+        cli()
+            .args([
+                "load",
+                "--mode",
+                "replace",
+                "--check",
+                "--on-error",
+                "skip",
+                "--data",
+            ])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    ));
+    assert!(human.contains("would load; nothing was written"), "{human}");
+    assert!(human.contains("2 records rejected:"), "{human}");
+    assert!(
+        human.contains("line 2:") && human.contains("timings:"),
+        "{human}"
+    );
+
+    // skip with overwrite is refused (by the engine's own rule, the one text) and changes nothing.
+    let refused = output_failure(
+        cli()
+            .args([
+                "load",
+                "--mode",
+                "overwrite",
+                "--on-error",
+                "skip",
+                "--yes",
+                "--data",
+            ])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(text.contains("refused with mode overwrite"), "{text}");
+}
+
 #[test]
 fn blob_get_honors_branch_and_immutable_snapshot_targets() {
     let temp = tempdir().unwrap();
@@ -1535,7 +1646,7 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     let by_rank = temp.path().join("by_rank.gq");
     fs::write(
         &by_rank,
-        "explain query by_rank() {\n  match { $t: Tag }\n  where $t.rank > 1\n  return { $t.slug }\n}\n",
+        "explain query by_rank() {\n  match { $t: Tag, $t.rank > 1 }\n  return { $t.slug }\n}\n",
     )
     .unwrap();
     assert_eq!(scan_access(&graph, &by_rank, "feature").0, "sequential");
@@ -1905,7 +2016,7 @@ node Policy {
         &query_path,
         r#"
 query update_policy($slug: String, $name: String) {
-    match { $x: Policy } where $x.slug = $slug
+    match { $x: Policy, $x.slug = $slug }
     update $x set { name: $name }
 }
 
@@ -1985,7 +2096,7 @@ node Person {
         &query_path,
         r#"
 query broken($slug: String) {
-    match { $x: Person } where $x.slug = $slug
+    match { $x: Person, $x.slug = $slug }
     update $x set { missing: "nope" }
 }
 "#,
@@ -2221,7 +2332,7 @@ node Policy {
         &query_path,
         r#"
 query update_policy($slug: String, $name: String) {
-    match { $x: Policy } where $x.slug = $slug
+    match { $x: Policy, $x.slug = $slug }
     update $x set { name: $name }
 }
 "#,
@@ -2264,7 +2375,7 @@ node Policy {
         &query_path,
         r#"
 query bad_update($slug: String) {
-    match { $x: Policy } where $x.slug = $slug
+    match { $x: Policy, $x.slug = $slug }
     update $x set { priority_level: "high" }
 }
 "#,
@@ -2310,7 +2421,9 @@ query bad_update($slug: String) {
 /// `lint --fix` over a directory applies the printed fixes to every `.gq`
 /// file below it and writes each changed file in place; a file holding a
 /// refusal with no fix, or one printed for review, is left as it was and
-/// listed, and the exit status says so. `--dry-run` writes nothing.
+/// listed, a fix with no edit marked as one to write by hand, and the exit
+/// status says so. `--dry-run` writes nothing. An alias and the `order` key
+/// naming it, both in GQ 2's spelling, are fixed together.
 #[test]
 fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
     let temp = tempdir().unwrap();
@@ -2360,6 +2473,13 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
     let paged = dir.join("paged.gq");
     let review = "query page() { match { $p: Person } return { $p.name } offset 2 }\n";
     write_query_file(&paged, review);
+    let aliased = dir.join("aliased.gq");
+    let gq_2_alias =
+        "query sorted() { match { $p: Person } return { $p.name as n } order { n } }\n";
+    write_query_file(&aliased, gq_2_alias);
+    let unbound = dir.join("unbound.gq");
+    let unbound_key = "query sorted() { match { $p: Person } return { $p.name } order { m } }\n";
+    write_query_file(&unbound, unbound_key);
     write_file(&dir.join("notes.txt"), "not a query");
 
     let lint_fix = |extra: &[&str]| {
@@ -2379,12 +2499,20 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
     assert_eq!(dry.status.code(), Some(1));
     let stdout = stdout_string(&dry);
     assert!(
-        stdout.contains(
-            "respelled.gq: 2 passes; L208 ×1, Q009 ×1, Q016 ×1, Q017 ×1 [dry run, not written]"
-        ),
+        stdout.contains("respelled.gq: 2 passes; L208 ×1, Q009 ×1, Q016 ×2 [dry run, not written]"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("aliased.gq: 1 pass; Q024 ×1, Q026 ×1 [dry run, not written]"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("unbound.gq: a refusal prints no fix it can apply; nothing written")
+            && stdout.contains("  fix: $m (no edit; write it by hand)\n"),
         "{stdout}"
     );
     assert_eq!(fs::read_to_string(&respelled).unwrap(), gq_2);
+    assert_eq!(fs::read_to_string(&aliased).unwrap(), gq_2_alias);
 
     let output = output_failure(&mut lint_fix(&["--json"]));
     assert_eq!(output.status.code(), Some(1));
@@ -2399,11 +2527,11 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
             &run["written"]
         ),
         (
-            &Value::from(4),
-            &Value::from(1),
-            &Value::from(1),
+            &Value::from(6),
             &Value::from(2),
-            &Value::from(1)
+            &Value::from(1),
+            &Value::from(3),
+            &Value::from(2)
         ),
         "{run}"
     );
@@ -2422,7 +2550,7 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
     assert_eq!(fixed["fix"]["passes"], 2);
     assert_eq!(
         fixed["fix"]["applied"],
-        serde_json::json!({"L208": 1, "Q009": 1, "Q016": 1, "Q017": 1})
+        serde_json::json!({"L208": 1, "Q009": 1, "Q016": 2})
     );
     // The lint report is of the text written: it compiles.
     assert_eq!(fixed["status"], "ok");
@@ -2430,8 +2558,13 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
     assert_eq!(
         fs::read_to_string(&respelled).unwrap(),
         "query add($n: String) { insert Person { name: $n } }\n\
-         query older() { match { $p: Person } where $p.age > 30 return { $p.name,  $p.age } order { $p.age } }\n"
+         query older() { match { $p: Person, $p.age > 30 } return { $p.name,  $p.age } order { $p.age } }\n"
     );
+    assert_eq!(
+        fs::read_to_string(&aliased).unwrap(),
+        "query sorted() { match { $p: Person } return { $p.name as $n } order { $n } }\n"
+    );
+    assert_eq!(file("unbound.gq")["fix"]["unfixed"][0]["code"], "Q024");
     assert_eq!(file("current.gq")["fix"]["status"], "unchanged");
     let stuck = file("unknown.gq");
     assert_eq!(stuck["fix"]["status"], "unfixed");
@@ -2445,12 +2578,17 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
         for_review["fix"]["unfixed"][0]["suggestion"]["applicability"],
         "needs_review"
     );
-    for (path, text) in [(&current, compiles), (&unknown, refused), (&paged, review)] {
+    for (path, text) in [
+        (&current, compiles),
+        (&unknown, refused),
+        (&paged, review),
+        (&unbound, unbound_key),
+    ] {
         assert_eq!(fs::read_to_string(path).unwrap(), text);
     }
     assert_eq!(
         fs::read_dir(&dir).unwrap().count(),
-        4,
+        6,
         "no temporary file is left beside the written one"
     );
 
@@ -2469,7 +2607,7 @@ fn lint_fix_rewrites_the_files_of_a_directory_in_place() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("4 files: 1 fixed, 2 unchanged, 1 unfixed, 0 not converging; 1 written"),
+        stdout.contains("6 files: 1 fixed, 3 unchanged, 2 unfixed, 0 not converging; 1 written"),
         "{stdout}"
     );
     assert_eq!(
@@ -2488,7 +2626,9 @@ fn lint_fix_over_one_file_adds_the_fix_to_the_lint_report() {
     let schema_path = temp.path().join("schema.pg");
     write_file(&schema_path, "node Person {\n    name: String @key\n}\n");
     let query_path = temp.path().join("queries.gq");
-    let gq_2 = "query named($n: String) { match { $p: Person { name: $n } } return { $p.name } }\n";
+    // GQ 2's missing comma is fixed; its property braces are GQ 3's too, and
+    // stay as written.
+    let gq_2 = "query named($n: String) { match { $p: Person { name: $n }  $p.name != \"\" } return { $p.name } }\n";
     write_query_file(&query_path, gq_2);
 
     let unfixed = output_failure(
@@ -2520,10 +2660,10 @@ fn lint_fix_over_one_file_adds_the_fix_to_the_lint_report() {
     assert_eq!(report["results"][0]["name"], "named");
     assert_eq!(report["fix"]["status"], "fixed");
     assert_eq!(report["fix"]["written"], true);
-    assert_eq!(report["fix"]["applied"], serde_json::json!({"Q010": 1}));
+    assert_eq!(report["fix"]["applied"], serde_json::json!({"Q016": 1}));
     assert_eq!(
         fs::read_to_string(&query_path).unwrap(),
-        "query named($n: String) { match { $p: Person } where $p.name = $n return { $p.name } }\n"
+        "query named($n: String) { match { $p: Person { name: $n }, $p.name != \"\" } return { $p.name } }\n"
     );
 
     // A second run finds nothing to fix.
@@ -2636,7 +2776,7 @@ fn load_json_outputs_summary_for_main_branch() {
     assert_eq!(payload.get("base_branch"), Some(&Value::Null));
     assert_eq!(payload.get("actor_id"), Some(&Value::Null));
     assert_eq!(payload["actor_id"], payload["commit"]["actor_id"]);
-    let body: omnigraph_api_types::GraphBatchLoadOutput =
+    let body: omnigraph_api_types::LoadReportOutput =
         serde_json::from_value(payload.clone()).unwrap();
     assert_eq!(serde_json::to_value(&body).unwrap(), payload);
 
@@ -2715,7 +2855,7 @@ fn load_modes_are_the_write_statements_issue_1278() {
                 .arg(&graph)
                 .arg("-e")
                 .arg(format!(
-                    "query q() {{ match {{ $p: Person }} where $p.name = \"{name}\" return {{ $p.age }} }}"
+                    "query q() {{ match {{ $p: Person, $p.name = \"{name}\" }} return {{ $p.age }} }}"
                 ))
                 .arg("--json"),
         ));
@@ -3492,7 +3632,7 @@ fn csv_query_output_round_trips_through_load_csv() {
     );
 
     let read = "query q() { match { $x: X } \
-                return { $x.slug as slug, $x.s as s, $x.n as n } order { $x.slug } }";
+                return { $x.slug as $slug, $x.s as $s, $x.n as $n } order { $x.slug } }";
     let csv = stdout_string(&output_success(
         cli()
             .arg("query")
@@ -3641,7 +3781,7 @@ fn ranked_read_reports_its_ranking_in_json_and_jsonl() {
         r#"
 query scored($q: String) {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.title, $q) as $score }
-    return { $d.slug, $score as relevance }
+    return { $d.slug, $score as $relevance }
     order { $score desc }
     limit 2
 }
@@ -3739,7 +3879,7 @@ query insert_person($name: String, $age: I32) {
             .arg("--target")
             .arg(&graph)
             .arg("-e")
-            .arg("query no_match() { match { $x: Person } where $x.name = \"Nobody\"  update $x set { age: 99 } }")
+            .arg("query no_match() { match { $x: Person, $x.name = \"Nobody\" }  update $x set { age: 99 } }")
             .arg("--json"),
     ));
     assert_eq!(no_op["affected_nodes"], 0);
@@ -3756,7 +3896,7 @@ query insert_person($name: String, $age: I32) {
 /// door's refusal.
 #[test]
 fn explain_statement_answers_the_plan_as_rows() {
-    const EXPLAIN_ADULTS: &str = "explain query adults() {\n    match { $p: Person }\n    where $p.age > 30\n    return { $p.name }\n}\n";
+    const EXPLAIN_ADULTS: &str = "explain query adults() {\n    match { $p: Person, $p.age > 30 }\n    return { $p.name }\n}\n";
 
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
@@ -4014,8 +4154,9 @@ fn load_statement_refused_before_its_first_effect_reports_no_effects() {
 /// older work, so this cannot claim whole-command no effects or exit 4.
 #[test]
 fn mutate_if_commit_lost_cas_preserves_details_embedded_issue_365() {
-    const FIND_PERSON: &str = "query find($name: String) { match { $p: Person } where $p.name = $name return { $p.age } }";
-    const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person } where $x.name = $name  update $x set { age: $age } }";
+    const FIND_PERSON: &str =
+        "query find($name: String) { match { $p: Person, $p.name = $name } return { $p.age } }";
+    const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person, $x.name = $name }  update $x set { age: $age } }";
 
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
@@ -4098,7 +4239,7 @@ fn mutate_if_commit_lost_cas_preserves_details_embedded_issue_365() {
 /// stop even a conditional mutation before its data request is dispatched.
 #[test]
 fn remote_if_commit_fails_closed_against_an_older_server() {
-    const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person } where $x.name = $name  update $x set { age: $age } }";
+    const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person, $x.name = $name }  update $x set { age: $age } }";
 
     use crate::support::managed_http::{IntentApiFixture, IntentReply};
     for (status, headers) in [
@@ -5021,13 +5162,8 @@ fn remote_human_and_invalid_json_errors_remain_diagnostics() {
             );
             assert_eq!(failure["http_status"], 403);
             assert_eq!(failure["disposition"]["effects"], "none");
-            // Only the resolved destination precedes it, on stderr.
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .lines()
-                    .all(|line| line.starts_with("target ")),
-                "{output:?}"
-            );
+            // Only the resolved destination and the skill hint are on stderr.
+            assert!(only_target_report(&output), "{output:?}");
         } else {
             assert!(output.stdout.is_empty(), "{output:?}");
             assert!(
@@ -5127,7 +5263,7 @@ fn read_supports_inline_query_string() {
             .arg("query")
             .arg("--target").arg(&repo)
             .arg("-e")
-            .arg("query find($name: String) { match { $p: Person } where $p.name = $name return { $p.name, $p.age } }")
+            .arg("query find($name: String) { match { $p: Person, $p.name = $name } return { $p.name, $p.age } }")
             .arg("--params")
             .arg(r#"{"name":"Alice"}"#)
             .arg("--json"),
@@ -5675,7 +5811,7 @@ fn change_supports_inline_query_string() {
             .arg("query")
             .arg("--target").arg(&repo)
             .arg("-e")
-            .arg("query find($name: String) { match { $p: Person } where $p.name = $name return { $p.name } }")
+            .arg("query find($name: String) { match { $p: Person, $p.name = $name } return { $p.name } }")
             .arg("--params")
             .arg(r#"{"name":"Inline"}"#)
             .arg("--json"),
@@ -7288,18 +7424,15 @@ fn target_list_and_inspect_have_the_same_versioned_binding() {
     assert_eq!(shown["target"]["uri"], "file:///data/dev.omni");
     assert_eq!(&shown["target"], local);
     assert_eq!(shown["identity"]["status"], "unknown");
-    // Every inspection names its operator home by digest; only a server
-    // target has the binding digest a Studio link carries.
-    assert!(shown["home"].as_str().unwrap().starts_with("sha256:"));
-    assert!(shown.get("binding").is_none(), "{shown}");
     let server = parse_stdout_json(&output_success(
         cli()
             .env("OMNIGRAPH_HOME", home.path())
             .args(["target", "inspect", "staging", "--json"]),
     ));
-    assert_eq!(&server["target"], &list["staging"]);
-    assert_eq!(server["home"], shown["home"]);
-    assert!(server["binding"].as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(
+        server,
+        json!({"name": "staging", "target": list["staging"]})
+    );
     let missing = output_failure(
         cli()
             .env("OMNIGRAPH_HOME", home.path())
@@ -7423,46 +7556,48 @@ impl FakeOpeners {
     }
 }
 
-/// `studio` validates a server target offline and hands the platform one
-/// link, which names the target, the `--graph` given and the digests
-/// `target inspect --json` reports; it reads no credential. On other Unix
-/// desktops the link goes to the program Studio's registered desktop entry
-/// runs, never to `xdg-open`, so a browser on `PATH` cannot stand in for
-/// Studio. Without anything that opens Studio's links it prints the link and
-/// refuses with `studio_unavailable`. Direct and managed targets refuse
-/// before the platform is asked or any endpoint contacted.
+/// `studio` reads a server or managed target offline and hands the platform
+/// one link, which names the graph (`--graph`, else the target's
+/// `default_graph`) by its address: a server's endpoint, or a managed
+/// target's control plane, organization, cluster and incarnation. It reads no
+/// credential. On other Unix desktops the link goes to the program Studio's
+/// registered desktop entry runs, never to `xdg-open`, so a browser on `PATH`
+/// cannot stand in for Studio. Without anything that opens Studio's links it
+/// prints the link and refuses with `studio_unavailable`. A direct target,
+/// and a target with no graph to name, refuse before the platform is asked
+/// or any endpoint contacted.
 #[cfg(unix)]
 #[test]
-fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
+fn studio_opens_a_graph_of_a_server_or_managed_target_by_its_address() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     probe.set_nonblocking(true).unwrap();
     let endpoint = format!("https://{}", probe.local_addr().unwrap());
+    let encoded = |url: &str| url.replace(':', "%3A").replace('/', "%2F");
     let temp = tempdir().unwrap();
     let absent = temp.path().join("absent");
+    // The profile's and the server's CA files do not exist: the command sends
+    // no request, so it reads no transport.
+    let ca = absent.join("ca.pem");
+    let ca = ca.display();
     let document = format!(
-        "version: 1\nprofiles:\n  work: {{api: '{endpoint}', organization_id: org, auth: {{provider: omnigraph}}}}\n\
+        "version: 1\nprofiles:\n  work: {{api: '{endpoint}', organization_id: org, auth: {{provider: omnigraph}}, \
+         transport: {{tls: {{ca: {{mode: append, file: '{ca}'}}}}}}}}\n\
          targets:\n  staging:\n    kind: server\n    endpoint: '{endpoint}/graph'\n    \
-         auth: {{provider: token, source: {{env: OMNIGRAPH_STAGING_TOKEN}}}}\n    default_graph: knowledge\n  \
+         auth: {{provider: token, source: {{env: OMNIGRAPH_STAGING_TOKEN}}}}\n    default_graph: knowledge\n    \
+         transport: {{tls: {{ca: {{mode: replace, file: '{ca}'}}}}}}\n  \
+         long:\n    kind: server\n    endpoint: 'https://graph.example/{long}'\n    auth: {{provider: anonymous}}\n    \
+         default_graph: notes\n  \
          local:\n    kind: server\n    endpoint: 'http://127.0.0.1:9'\n    auth: {{provider: anonymous}}\n  \
          scratch:\n    kind: direct\n    scope: graph\n    uri: 'file://{graph}'\n  \
          managed:\n    kind: managed\n    profile: work\n    cluster_id: c\n    cluster_incarnation: i\n    \
-         endpoint: '{endpoint}/data'\n    default_graph: knowledge\n",
+         endpoint: '{endpoint}/data'\n    default_graph: knowledge\n  \
+         control:\n    kind: managed\n    profile: work\n    cluster_id: c2\n    cluster_incarnation: i2\n",
         graph = absent.join("graph.omni").display(),
+        long = "a".repeat(omnigraph_config::STUDIO_LINK_MAX),
     );
-    let homes: Vec<_> = (0..2)
-        .map(|_| {
-            let home = tempdir().unwrap();
-            fs::write(home.path().join("config.yaml"), &document).unwrap();
-            home
-        })
-        .collect();
-    let inspect = |home: &std::path::Path, name: &str| {
-        parse_stdout_json(&output_success(
-            cli()
-                .env("OMNIGRAPH_HOME", home)
-                .args(["target", "inspect", name, "--json"]),
-        ))
-    };
+    let home = tempdir().unwrap();
+    fs::write(home.path().join("config.yaml"), &document).unwrap();
+    let home = home.path();
     let opened = |openers: &FakeOpeners, link: &str| {
         let expected: Vec<Vec<String>> = if cfg!(target_os = "macos") {
             vec![vec![
@@ -7490,44 +7625,43 @@ fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
     };
 
     let installed = FakeOpeners::new(StandInStudio::Installed);
-    let mut links = Vec::new();
-    for home in &homes {
-        let output =
-            output_success(&mut installed.studio(home.path(), &["--target", "staging", "--json"]));
-        let report = parse_stdout_json(&output);
-        let inspected = inspect(home.path(), "staging");
-        let (binding, home_digest) = (
-            inspected["binding"].as_str().unwrap(),
-            inspected["home"].as_str().unwrap(),
-        );
-        let link =
-            format!("omnigraph-studio://open?target=staging&binding={binding}&home={home_digest}");
+    let staging = format!(
+        "omnigraph-studio://graph?server={}&graph=knowledge",
+        encoded(&format!("{endpoint}/graph"))
+    );
+    let managed = format!(
+        "omnigraph-studio://graph?api={}&organization=org&cluster=c&incarnation=i&graph=notes",
+        encoded(&endpoint)
+    );
+    for (args, target, graph, link) in [
+        (
+            vec!["--target", "staging"],
+            "staging",
+            "knowledge",
+            &staging,
+        ),
+        (
+            vec!["--target", "managed", "--graph", "notes"],
+            "managed",
+            "notes",
+            &managed,
+        ),
+    ] {
+        let report = parse_stdout_json(&output_success(
+            &mut installed.studio(home, &[args.as_slice(), &["--json"]].concat()),
+        ));
         assert_eq!(
             report,
-            json!({"protocol": 1, "target": "staging", "binding": binding, "home": home_digest, "link": link})
+            json!({"protocol": 2, "target": target, "graph": graph, "link": link})
         );
-        opened(&installed, &link);
-        links.push((binding.to_owned(), home_digest.to_owned()));
+        opened(&installed, link);
     }
-    // The same target in another home: the same binding, another home.
-    assert_eq!(links[0].0, links[1].0);
-    assert_ne!(links[0].1, links[1].1);
-
-    // `--graph` rides in the link; an anonymous server opens too, with its
-    // own binding.
-    let home = homes[0].path();
-    let report = parse_stdout_json(&output_success(
-        &mut installed.studio(home, &["--target", "local", "--graph", "notes", "--json"]),
-    ));
-    let local = inspect(home, "local");
-    assert_ne!(local["binding"], links[0].0.as_str());
-    let link = format!(
-        "omnigraph-studio://open?target=local&binding={}&home={}&graph=notes",
-        local["binding"].as_str().unwrap(),
-        links[0].1
-    );
-    assert_eq!(report["link"], link.as_str());
-    opened(&installed, &link);
+    // Without --json the link is the only line on stdout.
+    let output =
+        output_success(&mut installed.studio(home, &["--target", "local", "--graph", "notes"]));
+    let link = "omnigraph-studio://graph?server=http%3A%2F%2F127.0.0.1%3A9&graph=notes";
+    assert_eq!(stdout_string(&output), format!("{link}\n"));
+    opened(&installed, link);
 
     // Without Studio the link is still printed, and nothing else is run. A
     // handler named without a desktop entry to run leaves the generic opener
@@ -7545,14 +7679,7 @@ fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
             refusal["install"],
             "https://github.com/ModernRelay/omnigraph-studio/releases"
         );
-        assert_eq!(
-            refusal["link"],
-            format!(
-                "omnigraph-studio://open?target=staging&binding={}&home={}",
-                links[0].0, links[0].1
-            )
-            .as_str()
-        );
+        assert_eq!(refusal["link"], staging.as_str());
         let calls = missing.take_calls(1);
         let asked = if cfg!(target_os = "macos") {
             "open"
@@ -7568,17 +7695,20 @@ fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
     }
 
     let inline = absent.join("inline.omni");
-    for target in ["scratch", "managed", inline.to_str().unwrap()] {
+    for (target, code) in [
+        // A link longer than Studio reads is refused before any opener runs.
+        ("long", "target_incompatible"),
+        ("scratch", "target_kind_unsupported"),
+        (inline.to_str().unwrap(), "target_kind_unsupported"),
+        ("local", "graph_required"),
+        ("control", "graph_required"),
+    ] {
         let output = installed
             .studio(home, &["--target", target, "--json"])
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2), "{target}: {output:?}");
-        assert_eq!(
-            parse_stdout_json(&output)["code"],
-            "target_kind_unsupported",
-            "{target}"
-        );
+        assert_eq!(parse_stdout_json(&output)["code"], code, "{target}");
         assert!(installed.take_calls(0).is_empty(), "{target}");
     }
     assert!(!absent.exists(), "a direct target's storage was touched");
@@ -8648,7 +8778,7 @@ fn a_full_text_index_that_no_longer_qualifies_refuses_nothing_issue_1607() {
     let query = temp.path().join("search.gq");
     fs::write(
         &query,
-        "query q() { match { $d: Doc } where match_terms($d.body, terms(\"hello\", mode: any)) return { $d.slug } }\n",
+        "query q() { match { $d: Doc, match_terms($d.body, terms(\"hello\", mode: any)) } return { $d.slug } }\n",
     )
     .unwrap();
     let search = || {

@@ -22,7 +22,7 @@ node X {
 --- query
 query q() {
   match { $x: X }
-  return { (-$x.a) as v }
+  return { (-$x.a) as $v }
 }
 
 --- expect error: E1
@@ -30,7 +30,7 @@ query q() {
 --- query
 query q() {
   match { $x: X }
-  return { (-$x.b) as v }
+  return { (-$x.b) as $v }
 }
 
 --- expect error: E1

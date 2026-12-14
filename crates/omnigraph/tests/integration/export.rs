@@ -108,15 +108,15 @@ query put_membership($tenant: String, $slot: U32, $label: String) {
 }
 
 query move_membership($tenant: String, $next_slot: U32) {
-    match { $x: Membership } where $x.tenant = $tenant
+    match { $x: Membership, $x.tenant = $tenant }
     update $x set { slot: $next_slot }
 }
 "#;
 
 const RENAMED_COMPOSITE_KEY_SCHEMA: &str = r#"
 node RenamedPair {
-    aaaa: Date @rename_from("zeta")
-    zzzz: U32 @rename_from("alpha")
+    aaaa: Date @rename_from(zeta)
+    zzzz: U32 @rename_from(alpha)
     label: String
     @key(aaaa, zzzz)
 }

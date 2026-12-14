@@ -83,8 +83,7 @@ p.age: I32?
 
 --- query
 query some($k: I32) {
-    match { $p: Person }
-    where $p.age > 20
+    match { $p: Person, $p.age > 20 }
     return { $p.handle }
     limit $k
 }

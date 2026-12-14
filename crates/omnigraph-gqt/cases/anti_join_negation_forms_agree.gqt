@@ -44,11 +44,9 @@ edge WorksAt: Person -> Company
 
 --- query
 query not_at_acme() {
-    match { $p: Person }
-    where not exists {
-        $c: Company, $p worksAt $c
-        where $c.name = "Acme"
-    }
+    match { $p: Person, not exists {
+        $c: Company, $p worksAt $c, $c.name = "Acme"
+    } }
     return { $p.name }
 }
 
@@ -62,12 +60,10 @@ p.name: String
 
 --- query
 query not_at_acme_binding() {
-    match { $p: Person }
-    where not exists {
+    match { $p: Person, not exists {
         $p worksAt $c,
-        $c: Company
-        where $c.name = "Acme"
-    }
+        $c: Company, $c.name = "Acme"
+    } }
     return { $p.name }
 }
 
@@ -81,11 +77,9 @@ p.name: String
 
 --- query
 query no_nonacme_employer() {
-    match { $p: Person }
-    where not exists {
-        $c: Company, $p worksAt $c
-        where not ($c.name = "Acme")
-    }
+    match { $p: Person, not exists {
+        $c: Company, $p worksAt $c, not ($c.name = "Acme")
+    } }
     return { $p.name }
 }
 
@@ -99,8 +93,7 @@ p.name: String
 
 --- query
 query unemployed_bare_expand() {
-    match { $p: Person }
-    where not exists { $p worksAt $_ }
+    match { $p: Person, not exists { $p worksAt $_ } }
     return { $p.name }
 }
 
@@ -113,11 +106,9 @@ p.name: String
 
 --- query
 query unemployed_filtered_inner() {
-    match { $p: Person }
-    where not exists {
-        $c: Company, $p worksAt $c
-        where $c.name != ""
-    }
+    match { $p: Person, not exists {
+        $c: Company, $p worksAt $c, $c.name != ""
+    } }
     return { $p.name }
 }
 

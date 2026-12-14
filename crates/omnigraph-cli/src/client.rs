@@ -1,6 +1,7 @@
 //! Graph operations execute through one captured direct or served target.
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
@@ -14,13 +15,13 @@ use omnigraph_api_types::{
     BranchMergeOutcome, BranchMergeOutput, BranchMergeRequest, BranchOutcomeOutput,
     ChangeBaselineOutput, ChangeBaselineRecord, ChangeBaselineRequest, ChangeFeedOutput, ChangeOp,
     ChangeOutput, ChangeRequest, CommitChangesOutput, CommitListOutput, CommitOutput, DiffOutput,
-    EntityKind, ExportRequest, GraphBatchLoadOutput, GraphDiscoveryOutput, GraphListOutput,
-    InvokeStoredQueryRequest, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
+    EntityKind, ExportRequest, GraphDiscoveryOutput, GraphListOutput, InvokeStoredQueryRequest,
+    LoadReportOutput, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
     SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
-    change_scope, commit_changes_output, commit_output, diff_output,
-    graph_batch_load_receipt_output, load_executed_output, load_index_check_output,
-    merge_base_output, read_output, schema_apply_output, show_read_output, snapshot_payload,
+    change_scope, commit_changes_output, commit_output, diff_output, load_executed_output,
+    load_index_check_output, merge_base_output, read_output, schema_apply_output, show_read_output,
+    snapshot_payload,
 };
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::query::file::{BranchCreateFrom, BranchRead, BranchWrite, CommitWrite};
@@ -48,6 +49,15 @@ use crate::helpers::{
 };
 use crate::operator::InvocationConfig;
 use crate::targets::{ResolvedTarget, TargetBinding};
+
+/// What a load does beyond its mode: a dry run, and bounded skipping of
+/// record-level faults.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LoadRequestOptions {
+    pub(crate) check: bool,
+    /// `Some(max)`: skip record-level faults, refusing the load past `max`.
+    pub(crate) skip_max: Option<usize>,
+}
 
 const REMOTE_LOAD_REQUEST_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -183,6 +193,73 @@ fn load_request(request: reqwest::RequestBuilder, data: String) -> reqwest::Requ
     request
         .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
         .body(data)
+}
+
+/// Only a verified native body timeout proves that this attempt could not
+/// have created a branch or committed data. Keep the captured request and
+/// bound all attempts, discovery and receipt reads by the managed load budget.
+async fn send_load(
+    http: &GraphHttpClient,
+    request: reqwest::RequestBuilder,
+    token: Option<&str>,
+    response_limit: Option<usize>,
+) -> Result<LoadReportOutput> {
+    use omnigraph_api_types::{
+        DispositionAction, DispositionEffects, DispositionOutput, ErrorCode,
+    };
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    if response_limit.is_none() {
+        return remote_response_json_bounded(http.send(request).await?, token, response_limit)
+            .await;
+    }
+    let deadline = Instant::now() + RequestDeadline::Data.managed();
+    let mut backoffs = [Duration::from_millis(250), Duration::from_millis(500)].into_iter();
+    loop {
+        let attempt = request
+            .try_clone()
+            .ok_or_else(|| eyre!("load request body could not be retained"))?;
+        let response = timeout_at(deadline, http.send(attempt)).await??;
+        let retry_after: Vec<_> = response
+            .headers()
+            .get_all(reqwest::header::RETRY_AFTER)
+            .iter()
+            .cloned()
+            .collect();
+        let result = timeout_at(
+            deadline,
+            remote_response_json_bounded(response, token, response_limit),
+        )
+        .await?;
+        let Err(error) = &result else { return result };
+        let Some(refusal) = error.downcast_ref::<crate::helpers::RemoteErrorCli>() else {
+            return result;
+        };
+        if refusal.status != StatusCode::REQUEST_TIMEOUT
+            || refusal.output.code != Some(ErrorCode::RequestTimeout)
+            || refusal.output.disposition
+                != Some(DispositionOutput {
+                    effects: DispositionEffects::None,
+                    action: DispositionAction::Retry,
+                })
+            || refusal.output.error.trim().is_empty()
+            || !crate::command_outcome::is_plain_refusal(&refusal.output)
+        {
+            return result;
+        }
+        let Some(delay) = backoffs
+            .next()
+            .and_then(|backoff| crate::command_outcome::retry_delay(&retry_after, backoff))
+        else {
+            return result;
+        };
+        let now = Instant::now();
+        if delay >= deadline.saturating_duration_since(now) {
+            return result;
+        }
+        crate::command_outcome::settle_refused_retry();
+        sleep_until(now + delay).await;
+    }
 }
 
 fn blob_transport_error(error: color_eyre::Report) -> color_eyre::Report {
@@ -588,9 +665,6 @@ impl GraphClient {
                         Some(given.get(SettingId::HistoryReleaseBytes).parse()?)
                 }
                 SettingId::RrfPlan
-                | SettingId::CpuThreads
-                | SettingId::ComputeInflightMax
-                | SettingId::BulkComputeMax
                 | SettingId::StageWriteConcurrency
                 | SettingId::ExplainDumpDir => {
                     bail!(
@@ -1349,6 +1423,7 @@ impl GraphClient {
     /// arm as the server sent it, the embedded arm built from the engine
     /// receipt by the constructor the route uses, attributed to this
     /// process's actor.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn load(
         &self,
@@ -1358,7 +1433,32 @@ impl GraphClient {
         mode: CliLoadMode,
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
-    ) -> Result<GraphBatchLoadOutput> {
+    ) -> Result<LoadReportOutput> {
+        self.load_with_options(
+            branch,
+            from,
+            data,
+            mode,
+            settings,
+            LoadRequestOptions::default(),
+            stderr,
+        )
+        .await
+    }
+
+    /// [`Self::load`] under `options`: a dry run (`check`) and/or `skip` of
+    /// record-level faults, reported in the same envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn load_with_options(
+        &self,
+        branch: &str,
+        from: Option<&str>,
+        data: &str,
+        mode: CliLoadMode,
+        settings: &[(SettingId, SettingValue)],
+        options: LoadRequestOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<LoadReportOutput> {
         match self {
             GraphClient::Remote {
                 http,
@@ -1375,6 +1475,14 @@ impl GraphClient {
                 if let Some(from) = from {
                     query.push(("from", from));
                 }
+                let max_rejected = options.skip_max.map(|max| max.to_string());
+                if options.check {
+                    query.push(("check", "true"));
+                }
+                if let Some(max) = &max_rejected {
+                    query.push(("on_error", "skip"));
+                    query.push(("max_rejected", max));
+                }
                 let request = load_request(
                     apply_bearer_token(
                         http.request_within(
@@ -1386,10 +1494,7 @@ impl GraphClient {
                     ),
                     data,
                 );
-                // One attempt only. A lost response may follow a committed
-                // load or a created branch; neither can be replayed blindly.
-                let response = http.send(request).await?;
-                remote_response_json_bounded(response, token.as_deref(), *response_limit).await
+                send_load(http, request, token.as_deref(), *response_limit).await
             }
             GraphClient::Embedded {
                 uri: _,
@@ -1415,21 +1520,34 @@ impl GraphClient {
                 };
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
-                crate::admission::claim_for_load(&session, branch, from, actor.as_deref()).await?;
+                // A check writes nothing, so it claims nothing.
+                if !options.check {
+                    crate::admission::claim_for_load(&session, branch, from, actor.as_deref())
+                        .await?;
+                }
                 // A missing branch is forked first, which publishes on its
                 // own; the engine marks a later refusal as following it.
-                let receipt = session
-                    .load_graph_batch_as_with_receipt(
+                let engine_options = omnigraph::loader::LoadOptions {
+                    check: options.check,
+                    on_error: match options.skip_max {
+                        Some(max_rejected) => omnigraph::loader::OnError::Skip { max_rejected },
+                        None => omnigraph::loader::OnError::Fail,
+                    },
+                };
+                let outcome = session
+                    .load_graph_batch_with_options_as(
                         branch,
                         from,
                         &data,
                         mode.into(),
                         actor.as_deref(),
+                        engine_options,
                     )
                     .await
                     .engine_write()?;
-                Ok(graph_batch_load_receipt_output(
-                    &receipt,
+                Ok(omnigraph_api_types::load_report(
+                    None,
+                    &outcome,
                     &session.catalog(),
                     mode.into(),
                     actor.clone(),

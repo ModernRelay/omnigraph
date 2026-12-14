@@ -39,8 +39,7 @@ p.name: String
 
 --- query
 query bound_twice() {
-    match { $p: Person, $p: Person }
-    where $p.name = "bob"
+    match { $p: Person, $p: Person, $p.name = "bob" }
     return { $p.name }
 }
 
@@ -52,8 +51,7 @@ p.name: String
 
 --- query
 query bound_twice_in_negation() {
-    match { $p: Person }
-    where not ($p.name = "bob")
+    match { $p: Person, not ($p.name = "bob") }
     return { $p.name }
 }
 
@@ -77,12 +75,10 @@ p.name: String
 
 --- query
 query outer_name_read_inside_negation_non_root() {
-    match { $p: Person, $p knows $q }
-    where not exists {
+    match { $p: Person, $p knows $q, not exists {
         $r: Person,
-        $r knows $q
-        where $q.name = "zzz"
-    }
+        $r knows $q, $q.name = "zzz"
+    } }
     return { $p.name }
 }
 

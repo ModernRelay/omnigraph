@@ -23,8 +23,8 @@ node Person {
 
 --- query
 query exact_total() {
-    match { $p: Person } where $p.team = "cancel"
-    return { sum($p.amount) as total }
+    match { $p: Person, $p.team = "cancel" }
+    return { sum($p.amount) as $total }
 }
 --- expect unordered
 {"total":1.0}
@@ -38,8 +38,8 @@ result columns [total: F64?]
 --- query
 query grouped_total() {
     match { $p: Person }
-    return { sum($p.amount) as total, $p.team }
-    order { total desc, $p.team }
+    return { sum($p.amount) as $total, $p.team }
+    order { $total desc, $p.team }
     limit 2
 }
 --- expect unordered
@@ -55,8 +55,8 @@ result columns [total: F64?, p.team: String]
 
 --- query
 query exact_average() {
-    match { $p: Person } where $p.team = "cancel"
-    return { avg($p.amount) as mean }
+    match { $p: Person, $p.team = "cancel" }
+    return { avg($p.amount) as $mean }
 }
 --- expect unordered
 {"mean":0.5}

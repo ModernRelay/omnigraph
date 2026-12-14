@@ -114,11 +114,11 @@ tables:
 
 --- loop $cycle 0 32
 --- mutate
-query age_set_one() { match { $x: BenchN000 } where $x.name = "n000_r0000000"  update $x set { val: 1 } }
+query age_set_one() { match { $x: BenchN000, $x.name = "n000_r0000000" }  update $x set { val: 1 } }
 --- expect affected: nodes=1 edges=0
 
 --- mutate
-query age_restore_zero() { match { $x: BenchN000 } where $x.name = "n000_r0000000"  update $x set { val: 0 } }
+query age_restore_zero() { match { $x: BenchN000, $x.name = "n000_r0000000" }  update $x set { val: 0 } }
 --- expect affected: nodes=1 edges=0
 
 --- endloop
@@ -149,7 +149,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-source
-query delete_src_0($c: String) { match { $x: BenchE000 } where $x.cohort = $c  delete $x }
+query delete_src_0($c: String) { match { $x: BenchE000, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_src_del"}
 --- expect ok
@@ -172,7 +172,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-source
-query delete_src_1($c: String) { match { $x: BenchE001 } where $x.cohort = $c  delete $x }
+query delete_src_1($c: String) { match { $x: BenchE001, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_src_del"}
 --- expect ok
@@ -195,7 +195,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-source
-query delete_src_2($c: String) { match { $x: BenchE002 } where $x.cohort = $c  delete $x }
+query delete_src_2($c: String) { match { $x: BenchE002, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_src_del"}
 --- expect ok
@@ -218,7 +218,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-source
-query delete_src_3($c: String) { match { $x: BenchE003 } where $x.cohort = $c  delete $x }
+query delete_src_3($c: String) { match { $x: BenchE003, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_src_del"}
 --- expect ok
@@ -309,7 +309,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-target
-query delete_tgt_0($c: String) { match { $x: BenchE000 } where $x.cohort = $c  delete $x }
+query delete_tgt_0($c: String) { match { $x: BenchE000, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_tgt_del"}
 --- expect ok
@@ -332,7 +332,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-target
-query delete_tgt_1($c: String) { match { $x: BenchE001 } where $x.cohort = $c  delete $x }
+query delete_tgt_1($c: String) { match { $x: BenchE001, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_tgt_del"}
 --- expect ok
@@ -355,7 +355,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-target
-query delete_tgt_2($c: String) { match { $x: BenchE002 } where $x.cohort = $c  delete $x }
+query delete_tgt_2($c: String) { match { $x: BenchE002, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_tgt_del"}
 --- expect ok
@@ -378,7 +378,7 @@ tables:
 --- expect ok
 
 --- mutate branch: bench-target
-query delete_tgt_3($c: String) { match { $x: BenchE003 } where $x.cohort = $c  delete $x }
+query delete_tgt_3($c: String) { match { $x: BenchE003, $x.cohort = $c }  delete $x }
 --- params
 {"c": "d50_tgt_del"}
 --- expect ok
@@ -454,7 +454,7 @@ tables:
 --- query branch: main
 query node_0_main() {
     match { $n: BenchN000 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -467,8 +467,8 @@ hi: I32?
 
 --- query branch: main
 query edge_0_main() {
-    match { $a: BenchN000, $a $e:benche000 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN000, $a $e:benchE000 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":5,"payloads":5,"lo":0,"hi":4}
@@ -486,7 +486,7 @@ hi: I32?
 --- query branch: main
 query node_1_main() {
     match { $n: BenchN001 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -499,8 +499,8 @@ hi: I32?
 
 --- query branch: main
 query edge_1_main() {
-    match { $a: BenchN001, $a $e:benche001 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN001, $a $e:benchE001 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":4,"payloads":4,"lo":0,"hi":3}
@@ -518,7 +518,7 @@ hi: I32?
 --- query branch: main
 query node_2_main() {
     match { $n: BenchN002 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -531,8 +531,8 @@ hi: I32?
 
 --- query branch: main
 query edge_2_main() {
-    match { $a: BenchN002, $a $e:benche002 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN002, $a $e:benchE002 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":4,"payloads":4,"lo":0,"hi":3}
@@ -550,7 +550,7 @@ hi: I32?
 --- query branch: main
 query node_3_main() {
     match { $n: BenchN003 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -563,8 +563,8 @@ hi: I32?
 
 --- query branch: main
 query edge_3_main() {
-    match { $a: BenchN003, $a $e:benche003 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN003, $a $e:benchE003 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":4,"payloads":4,"lo":0,"hi":3}
@@ -582,7 +582,7 @@ hi: I32?
 --- query branch: bench-source
 query node_0_bench_source() {
     match { $n: BenchN000 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -595,8 +595,8 @@ hi: I32?
 
 --- query branch: bench-source
 query edge_0_bench_source() {
-    match { $a: BenchN000, $a $e:benche000 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN000, $a $e:benchE000 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":5,"payloads":5,"lo":2147483647,"hi":2147483647}
@@ -614,7 +614,7 @@ hi: I32?
 --- query branch: bench-source
 query node_1_bench_source() {
     match { $n: BenchN001 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -627,8 +627,8 @@ hi: I32?
 
 --- query branch: bench-source
 query edge_1_bench_source() {
-    match { $a: BenchN001, $a $e:benche001 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN001, $a $e:benchE001 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":4,"payloads":4,"lo":2147483647,"hi":2147483647}
@@ -646,7 +646,7 @@ hi: I32?
 --- query branch: bench-source
 query node_2_bench_source() {
     match { $n: BenchN002 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -659,8 +659,8 @@ hi: I32?
 
 --- query branch: bench-source
 query edge_2_bench_source() {
-    match { $a: BenchN002, $a $e:benche002 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN002, $a $e:benchE002 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":4,"payloads":4,"lo":2147483647,"hi":2147483647}
@@ -678,7 +678,7 @@ hi: I32?
 --- query branch: bench-source
 query node_3_bench_source() {
     match { $n: BenchN003 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -691,8 +691,8 @@ hi: I32?
 
 --- query branch: bench-source
 query edge_3_bench_source() {
-    match { $a: BenchN003, $a $e:benche003 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN003, $a $e:benchE003 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":4,"payloads":4,"lo":2147483647,"hi":2147483647}
@@ -710,7 +710,7 @@ hi: I32?
 --- query branch: bench-target
 query node_0_bench_target() {
     match { $n: BenchN000 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -723,8 +723,8 @@ hi: I32?
 
 --- query branch: bench-target
 query edge_0_bench_target() {
-    match { $a: BenchN000, $a $e:benche000 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN000, $a $e:benchE000 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":5,"payloads":5,"lo":0,"hi":4}
@@ -742,7 +742,7 @@ hi: I32?
 --- query branch: bench-target
 query node_1_bench_target() {
     match { $n: BenchN001 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -755,8 +755,8 @@ hi: I32?
 
 --- query branch: bench-target
 query edge_1_bench_target() {
-    match { $a: BenchN001, $a $e:benche001 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN001, $a $e:benchE001 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":4,"payloads":4,"lo":0,"hi":3}
@@ -774,7 +774,7 @@ hi: I32?
 --- query branch: bench-target
 query node_2_bench_target() {
     match { $n: BenchN002 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -787,8 +787,8 @@ hi: I32?
 
 --- query branch: bench-target
 query edge_2_bench_target() {
-    match { $a: BenchN002, $a $e:benche002 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN002, $a $e:benchE002 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":4,"payloads":4,"lo":0,"hi":3}
@@ -806,7 +806,7 @@ hi: I32?
 --- query branch: bench-target
 query node_3_bench_target() {
     match { $n: BenchN003 }
-    return { $n.cohort as cohort, count($n.name) as n, count($n.payload) as payloads, min($n.val) as lo, max($n.val) as hi }
+    return { $n.cohort as $cohort, count($n.name) as $n, count($n.payload) as $payloads, min($n.val) as $lo, max($n.val) as $hi }
 }
 --- expect unordered
 {"cohort":"keep","n":100000,"payloads":100000,"lo":0,"hi":99999}
@@ -819,8 +819,8 @@ hi: I32?
 
 --- query branch: bench-target
 query edge_3_bench_target() {
-    match { $a: BenchN003, $a $e:benche003 $b }
-    return { $e.cohort as cohort, count($e.val) as n, count($e.payload) as payloads, min($e.val) as lo, max($e.val) as hi }
+    match { $a: BenchN003, $a $e:benchE003 $b }
+    return { $e.cohort as $cohort, count($e.val) as $n, count($e.payload) as $payloads, min($e.val) as $lo, max($e.val) as $hi }
 }
 --- expect unordered
 {"cohort":"d50_src_upd","n":4,"payloads":4,"lo":0,"hi":3}

@@ -27,15 +27,12 @@ fn printed_fixes_converge_then_canonical_forms_apply() {
     let out = fix_source(&catalog, source, FixOptions::default());
     assert_eq!(out.report.status, FixStatus::Fixed, "{:?}", out.report);
     assert_eq!(out.report.passes, 2);
-    assert_eq!(
-        codes(&out.report),
-        [("L208", 1), ("Q009", 1), ("Q016", 1), ("Q017", 1)]
-    );
+    assert_eq!(codes(&out.report), [("L208", 1), ("Q009", 1), ("Q016", 2)]);
     assert!(out.report.applied_for_review.is_empty());
     let fixed = out.fixed.unwrap();
     assert_eq!(
         fixed,
-        "query m($n: String) { insert Person { name: $n } }\nquery q() { match { $p: Person } where $p.age > 30 return { $p.name,  $p.age } order { $p.age } }"
+        "query m($n: String) { insert Person { name: $n } }\nquery q() { match { $p: Person, $p.age > 30 } return { $p.name,  $p.age } order { $p.age } }"
     );
     assert!(check_source_all(&catalog, &fixed).is_empty());
     // A fixed text is a fixed point.
@@ -108,7 +105,7 @@ fn canonical_forms_apply_once_nothing_is_refused() {
     let catalog = catalog();
     let out = fix_source(
         &catalog,
-        "query q() { match { $p: Person } where $p.name == \"A\" return { $p.name } order { $p.age asc } }",
+        "query q() { match { $p: Person, $p.name == \"A\" } return { $p.name } order { $p.age asc } }",
         FixOptions::default(),
     );
     // Pass 1 fixes the refusal alone, though the `asc` was there already.
@@ -116,8 +113,8 @@ fn canonical_forms_apply_once_nothing_is_refused() {
     assert_eq!(codes(&out.report), [("L208", 1), ("Q014", 1)]);
 
     for chosen in [
-        "query q() { match { $p: Person } where count { $f: Person, $p knows $f } >= 1 return { $p.name } }",
-        "query q() { match { $p: Person } where count { $f: Person, $p knows $f } = 0 return { $p.name } }",
+        "query q() { match { $p: Person, count { $f: Person, $p knows $f } >= 1 } return { $p.name } }",
+        "query q() { match { $p: Person, count { $f: Person, $p knows $f } = 0 } return { $p.name } }",
     ] {
         assert!(check_source_all(&catalog, chosen).is_empty(), "{chosen}");
         let lint = crate::query::canonical::source_canonical_forms(chosen);
@@ -230,6 +227,65 @@ fn fixes_that_loop_or_never_settle_do_not_converge() {
     assert_eq!(out.fixed, None);
 }
 
+/// The GQ 2 spellings of a name and of its reads are fixed in one pass: an
+/// alias written bare, as a string or as SQL's or GraphQL's `name = value`,
+/// and an `order` key naming it, and a key naming any other name the
+/// declaration binds (a triple's end, an edge binding, a `let`).
+#[test]
+fn an_order_key_naming_a_name_the_query_binds_is_fixed_to_it() {
+    let catalog = catalog();
+    for (source, fixed, passes) in [
+        (
+            "query q() { match { $p: Person } return { $p.name as n } order { n } }",
+            "query q() { match { $p: Person } return { $p.name as $n } order { $n } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person } return { $p.name as n, $p.age as a } order { a desc, n } }",
+            "query q() { match { $p: Person } return { $p.name as $n, $p.age as $a } order { $a desc, $n } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person } return { $p.name as \"Full Name\" } order { full_name } }",
+            "query q() { match { $p: Person } return { $p.name as $full_name } order { $full_name } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person } return { n: $p.name } order { n } }",
+            "query q() { match { $p: Person } return { $p.name as $n } order { $n } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person, $p knows $f } return { $f.name } order { f } }",
+            "query q() { match { $p: Person, $p knows $f } return { $f.name } order { $f } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person, $p $k:knows $f } return { $p.name } order { k } }",
+            "query q() { match { $p: Person, $p $k:knows $f } return { $p.name } order { $k } }",
+            1,
+        ),
+        (
+            "query q() { match { $p: Person, let $a = $p.age } return { $p.name, $a } order { a } }",
+            "query q() { match { $p: Person, let $a = $p.age } return { $p.name, $a } order { $a } }",
+            1,
+        ),
+    ] {
+        for review in [false, true] {
+            let out = fix_source(&catalog, source, FixOptions { review });
+            assert_eq!(
+                out.report.status,
+                FixStatus::Fixed,
+                "{source}\n{:?}",
+                out.report
+            );
+            assert_eq!(out.report.passes, passes, "{source}");
+            assert!(out.report.applied_for_review.is_empty(), "{source}");
+            assert_eq!(out.fixed.as_deref(), Some(fixed), "{source}");
+        }
+    }
+}
+
 /// A refusal whose suggestion has no edits is a refusal with no fix.
 #[test]
 fn a_suggestion_without_edits_is_no_fix() {
@@ -258,17 +314,17 @@ fn gq_2_shapes_converge_to_a_fixed_point() {
     let schema = "node Doc { name: String @key\n n: I32? }\nnode Note { text: String }\nedge Cites: Doc -> Note\n";
     let catalog = build_catalog(&parse_schema(schema).unwrap()).unwrap();
     for (source, fixed) in [
-        // A block of filters alone: one edit moves the comparison to the
-        // `where` and folds the block, which no rule moves back.
+        // A block of tests alone is a test of the row it is written on:
+        // the comma is the one edit, which no rule moves back.
         (
-            "query q() {\n  match {\n    $d: Doc\n    count { $d.n > 2 } != 0\n  }\n  return { max($d.n) as a0 }\n}\n",
-            "query q() {\n  match { $d: Doc } where if(coalesce($d.n > 2, false), 1, 0) != 0\n  return { max($d.n) as a0 }\n}\n",
+            "query q() {\n  match {\n    $d: Doc\n    count { $d.n > 2 } != 0\n  }\n  return { max($d.n) as $a0 }\n}\n",
+            "query q() {\n  match { $d: Doc, count { $d.n > 2 } != 0 }\n  return { max($d.n) as $a0 }\n}\n",
         ),
         // The `insert` after `update … where` runs once, not once per
         // updated row.
         (
             "mutation m() {\n  update Doc set { n: 5 } where n = 1\n  insert Note { text: \"once\" }\n}\n",
-            "query m() {\n  insert Note { text: \"once\" }\n  match { $x: Doc } where $x.n = 1  update $x set { n: 5 }\n}\n",
+            "query m() {\n  insert Note { text: \"once\" }\n  match { $x: Doc, $x.n = 1 }  update $x set { n: 5 }\n}\n",
         ),
     ] {
         let out = fix_source(&catalog, source, FixOptions::default());
@@ -298,23 +354,23 @@ fn printed_fixes_keep_comments_where_they_were_written() {
     for (source, fixed) in [
         (
             "query m() {\n  update Doc set { n: 5 } where n = 1\n  // keep me\n  insert Note { text: \"once\" }\n}\n",
-            "query m() {\n  // keep me\n  insert Note { text: \"once\" }\n  match { $x: Doc } where $x.n = 1  update $x set { n: 5 }\n}\n",
+            "query m() {\n  // keep me\n  insert Note { text: \"once\" }\n  match { $x: Doc, $x.n = 1 }  update $x set { n: 5 }\n}\n",
         ),
         (
             "query m() {\n  update Doc set { n: 5 } where n = 1 // after update\n  insert Note { text: \"once\" }\n}\n",
-            "query m() {\n  insert Note { text: \"once\" }\n  match { $x: Doc } where $x.n = 1  update $x set { n: 5 } // after update\n}\n",
+            "query m() {\n  insert Note { text: \"once\" }\n  match { $x: Doc, $x.n = 1 }  update $x set { n: 5 } // after update\n}\n",
         ),
         (
             "query m() {\n  update Doc set { n: 5 } where n = 1\n  // keep me\n  update Note set { text: \"b\" } where text = \"a\"\n}\n",
-            "query m() {\n  match { $x: Doc } where $x.n = 1  update $x set { n: 5 }\n  // keep me\n  match { $n: Note } where $n.text = \"a\"  update $n set { text: \"b\" }\n}\n",
+            "query m() {\n  match { $x: Doc, $x.n = 1 }  update $x set { n: 5 }\n  // keep me\n  match { $n: Note, $n.text = \"a\" }  update $n set { text: \"b\" }\n}\n",
         ),
         (
             "query m() {\n  // first\n  update Doc set { n: 5 } where n = 1\n  insert Note { text: \"once\" }\n  // last\n}\n",
-            "query m() {\n  // first\n  insert Note { text: \"once\" }\n  match { $x: Doc } where $x.n = 1  update $x set { n: 5 }\n  // last\n}\n",
+            "query m() {\n  // first\n  insert Note { text: \"once\" }\n  match { $x: Doc, $x.n = 1 }  update $x set { n: 5 }\n  // last\n}\n",
         ),
         (
             "query q() {\n  match {\n    $d: Doc // the doc\n    $d.n > 2 /* small */\n  }\n  return { $d.name }\n}\n",
-            "query q() {\n  match { $d: Doc } where // the doc\n    $d.n > 2 /* small */ \n  return { $d.name }\n}\n",
+            "query q() {\n  match { $d: Doc, // the doc\n    $d.n > 2 /* small */  }\n  return { $d.name }\n}\n",
         ),
     ] {
         let out = fix_source(&catalog, source, FixOptions::default());

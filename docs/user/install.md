@@ -208,7 +208,7 @@ CLI and a server can be compared before either connects to the other.
   "channel": "stable",
   "commit": "00b8cca842f2bf009bebeefcf765672b5ff64b26",
   "http_contract": "0.14",
-  "protocols": { "studio": 1, "target": 2, "credential": 2, "access": 2 },
+  "protocols": { "studio": 2, "target": 2, "credential": 2, "access": 2 },
   "internal_schema": {
     "writes": 17,
     "serves": [14, 17]
@@ -230,13 +230,13 @@ release reports its package version as `version`, its commit as
 `source_version` and the storage format it writes as `internal_schema_version`
 on `GET /healthz`.
 
-A binary that speaks GQ 3 also prints its GQ language version, `major.minor`,
+From Omnigraph 0.19.0 a binary also prints its GQ language version, `major.minor`,
 after the `http-contract` line: `gq-language 3.0`, and `"gq_language": "3.0"`
 in `--json` and on `GET /healthz`. The minor number rises when the language
 only accepts more, the major when it accepts less or changes a shape it
-produces. A binary that reports no GQ language version is a GQ language 2 build,
-so the two tell apart even where their versions and contract numbers agree
-([Upgrading queries to GQ 3](queries/upgrading-to-gq3.md)).
+produces. A binary that reports no GQ language version is a release before
+0.19.0, so the two tell apart even where their versions and contract numbers agree
+([Upgrading queries](queries/upgrading-queries.md)).
 
 `internal_schema.writes` is the storage-format stamp of a graph this binary
 creates, the highest it writes, and the one `omnigraph upgrade` converts a
@@ -260,8 +260,7 @@ select one of them. Use protocol 2 for the [current format](cli/targets.md).
 An incompatible change to either contract requires its discovery number to change.
 `protocols.access` identifies the `omnigraph access --json` shape: protocol 2
 uses `actor_id` in place of protocol 1's `actor`. `protocols.studio` identifies
-the [Studio link](cli/studio.md#the-link), `studio --json`, and the `home` and
-`binding` digests `target inspect --json` reports for checking a link.
+the [Studio link](cli/studio.md#the-link) and `studio --json`.
 
 Release archives from v0.14.0 on, and every `edge-<date>-<commit>` build, carry
 a build provenance attestation. When the GitHub CLI (2.49 or later) is installed

@@ -395,7 +395,7 @@ pub(crate) struct CompiledQuery {
     /// The checked core read the shape was taken from: plan acceptance
     /// derives the placement of its conjuncts from it, not from the shape.
     pub(crate) core: Arc<omnigraph_compiler::ir::core::CoreRead>,
-    /// The plan budget the declaration declares, `@budget(plan = n)`,
+    /// The plan budget the declaration declares, `@budget(plan: n)`,
     /// which every session admits against its own `plan_budget_limit`.
     pub(crate) declared_plan: Option<u64>,
 }
@@ -704,7 +704,7 @@ node Chunk { slug: String @key  n: I64 @index }
 "#;
         const QUERIES: &str = r#"
 query put($slug: String, $n: I64) { replace Chunk { slug: $slug, n: $n } }
-query since($n: I64) { match { $c: Chunk } where $c.n >= $n return { $c.slug } }
+query since($n: I64) { match { $c: Chunk, $c.n >= $n } return { $c.slug } }
 "#;
         const COMMITS: i64 = 40;
         let dir = tempfile::tempdir().unwrap();
@@ -792,7 +792,7 @@ node Chunk { slug: String @key  n: I64 @index }
 "#;
         const QUERIES: &str = r#"
 query put($slug: String, $n: I64) { replace Chunk { slug: $slug, n: $n } }
-query since($n: I64) { match { $c: Chunk } where $c.n >= $n return { $c.slug } }
+query since($n: I64) { match { $c: Chunk, $c.n >= $n } return { $c.slug } }
 "#;
         let dir = tempfile::tempdir().unwrap();
         let graph = Arc::new(

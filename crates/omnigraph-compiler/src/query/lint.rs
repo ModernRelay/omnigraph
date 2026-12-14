@@ -11,6 +11,8 @@ use crate::query::file::QueryDecl;
 use crate::query::parser::parse_query_diagnostic;
 
 const L201_CODE: &str = "L201";
+const L219_CODE: &str = "L219";
+const L220_CODE: &str = "L220";
 const HARDCODED_MUTATION_WARNING: &str =
     "mutation declares no params; hardcoded mutations are easy to miss";
 
@@ -186,6 +188,7 @@ pub fn lint_query_file(
 
             let mut findings = lint_update_coverage(catalog, &coverage);
             findings.extend(lint_canonical_forms(query_source));
+            findings.extend(lint_declarations(query_source));
             findings.sort_by(findings_cmp);
 
             let errors = results
@@ -409,6 +412,163 @@ fn lint_canonical_forms(query_source: &str) -> Vec<QueryLintFinding> {
             }
         })
         .collect()
+}
+
+/// The warnings about declarations as written, with no fix, since the
+/// choice is the author's (the GQ 3 RFC, section 5): `L219`, a read that
+/// shadows a registry row added after release B in its source unit, and
+/// `L220`, two triples over one edge type that may match one edge.
+fn lint_declarations(query_source: &str) -> Vec<QueryLintFinding> {
+    use crate::query::syntax::{Body, DeclBody, each_pattern};
+    let Ok(file) = crate::query::syntax::parse::parse_source(query_source) else {
+        return Vec::new();
+    };
+    let decls: Vec<&crate::query::syntax::Decl> = match &file.body {
+        Body::Decls(d) => d.iter().collect(),
+        Body::Explain { before, decl } => before.iter().chain([decl.as_ref()]).collect(),
+        Body::Statement(_) => Vec::new(),
+    };
+    let mut findings = Vec::new();
+    let warning = |decl: &str, code: &str, message: String| QueryLintFinding {
+        severity: QueryLintSeverity::Warning,
+        code: code.to_string(),
+        message,
+        fix: None,
+        type_name: None,
+        property: None,
+        query_names: vec![decl.to_string()],
+        suggestion: None,
+    };
+    for decl in decls {
+        if matches!(decl.body, DeclBody::Read(_))
+            && crate::query::check::shadows_a_registry_row(
+                &decl.name,
+                crate::query::check::is_registry_name,
+            )
+        {
+            findings.push(warning(
+                &decl.name,
+                L219_CODE,
+                format!(
+                    "line {}, column {}: the read `{}` shadows the registry row `{}`: in this file a call of `{}(…)` reads the read, and the row is unreachable here; rename the read to call the row",
+                    decl.at.position.line, decl.at.position.column, decl.name, decl.name, decl.name
+                ),
+            ));
+        }
+        each_pattern(decl, &mut |p| {
+            for message in triples_that_may_share_an_edge(p) {
+                findings.push(warning(&decl.name, L220_CODE, message));
+            }
+        });
+    }
+    findings
+}
+
+/// Each pair of single-hop triples of one element list over one edge
+/// selection that meet at one node, at the same end, with no `!=` among the
+/// list's tests between their other ends or between their edge bindings:
+/// both may match one edge (the GQ 3 RFC, section 2; read:1), which is
+/// what a pattern for two different neighbours rarely means. An anonymous
+/// other end (`$_`) is never compared, so its pair is not reported.
+fn triples_that_may_share_an_edge(p: &crate::query::syntax::Pattern) -> Vec<String> {
+    use crate::query::syntax::{EdgeSelector, Element, Expr, Traversal, print};
+    use crate::query::value::CompOp;
+    fn conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+        match e {
+            Expr::And(l, r) => {
+                conjuncts(l, out);
+                conjuncts(r, out);
+            }
+            other => out.push(other),
+        }
+    }
+    let mut tests = Vec::new();
+    for e in &p.elements {
+        if let Element::Test(t) = e {
+            conjuncts(t, &mut tests);
+        }
+    }
+    let unequal = |a: &str, b: &str| {
+        tests.iter().any(|t| match t {
+            Expr::Compare {
+                op: CompOp::Ne,
+                left,
+                right,
+                ..
+            } => matches!(
+                (left.as_ref(), right.as_ref()),
+                (Expr::Variable(x), Expr::Variable(y)) if (x == a && y == b) || (x == b && y == a)
+            ),
+            _ => false,
+        })
+    };
+    let selection = |t: &Traversal| match &t.selector {
+        EdgeSelector::Alternation(names) => {
+            let mut names = names.clone();
+            names.sort();
+            names.dedup();
+            EdgeSelector::Alternation(names)
+        }
+        other => other.clone(),
+    };
+    let triples: Vec<(usize, &Traversal)> = p
+        .elements
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            Element::Traversal(t) if t.min_hops == 1 && t.max_hops == Some(1) => Some((i, t)),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (n, &(_, a)) in triples.iter().enumerate() {
+        for &(j, b) in &triples[n + 1..] {
+            if selection(a) != selection(b) || a.undirected != b.undirected {
+                continue;
+            }
+            // The node both meet at, and the other end of each.
+            let ends = if a.undirected {
+                [(&a.src, &a.dst), (&a.dst, &a.src)]
+                    .into_iter()
+                    .flat_map(|(sa, oa)| {
+                        [(&b.src, &b.dst), (&b.dst, &b.src)]
+                            .into_iter()
+                            .filter(move |(sb, _)| *sb == sa)
+                            .map(move |(_, ob)| (sa, oa, ob))
+                    })
+                    .find(|(_, oa, ob)| oa != ob)
+            } else if a.src == b.src && a.dst != b.dst {
+                Some((&a.src, &a.dst, &b.dst))
+            } else if a.dst == b.dst && a.src != b.src {
+                Some((&a.dst, &a.src, &b.src))
+            } else {
+                None
+            };
+            let Some((shared, x, y)) = ends else {
+                continue;
+            };
+            if x == "_" || y == "_" || shared == "_" || unequal(x, y) {
+                continue;
+            }
+            if let (Some(k), Some(l)) = (&a.edge_binding, &b.edge_binding)
+                && unequal(k, l)
+            {
+                continue;
+            }
+            let at = p
+                .spans
+                .elements
+                .get(j)
+                .map(|s| format!("line {}, column {}: ", s.position.line, s.position.column))
+                .unwrap_or_default();
+            out.push(format!(
+                "{at}`{}` and `{}` meet at `${shared}` and may match one edge, binding `${x}` and `${y}` to one node; if they mean two edges, write `${x} != ${y}`",
+                print::element(&Element::Traversal(a.clone())),
+                print::element(&Element::Traversal(b.clone())),
+            ));
+        }
+    }
+    out
 }
 
 fn findings_cmp(left: &QueryLintFinding, right: &QueryLintFinding) -> std::cmp::Ordering {

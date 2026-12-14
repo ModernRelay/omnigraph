@@ -1,4 +1,4 @@
-//! The surface tree (the GQ 3 RFC, sections 3, 6 and 7):
+//! The surface tree (the query language RFC, sections 3, 6 and 7):
 //! what the parser builds and the type checker ([`super::check`]) reads.
 //! The front door hands each declaration on as a
 //! [`super::file::QueryDecl`] carrying this tree
@@ -9,7 +9,7 @@
 
 use pest_derive::Parser;
 
-use super::diagnostic::Position;
+use super::diagnostic::{Position, TextEdit};
 use super::file::{FileBody, MutationWriteMode, SettingStmt};
 use super::value::{AggFunc, CompOp, Literal};
 
@@ -96,13 +96,15 @@ pub struct Decl {
 }
 
 /// A non-canonical spelling the parser admits and lowers to its canonical
-/// form's typed IR (the GQ 3 RFC, sections 3 and 6): `case` for nested
-/// `if`, `||` for `concat`, `<>` for `!=`, a single-quoted string, and a
-/// keyword or registry name in another letter case. Lint names each one with
-/// `fix` replacing `start..end` as its byte-range fix.
+/// form's typed IR (the query language RFC, section 6): `case` for nested `if` and a
+/// hop range `{1,1}` for the single hop. Lint names each one with `fix`
+/// replacing `start..end` as its byte-range fix. The parser records `||`,
+/// `<>`, a single-quoted string and another letter case here too, only to
+/// refuse them (`Q014`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Respelling {
-    /// The lint code (`L212` to `L216`).
+    /// The lint code (`L212`, `L218`; `L213` to `L216` for a spelling
+    /// refused).
     pub code: &'static str,
     pub start: usize,
     pub end: usize,
@@ -174,7 +176,7 @@ pub enum DeclBody {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadBody {
-    /// `match { … } where φ`.
+    /// `match { … }`.
     pub pattern: Box<Pattern>,
     pub distinct: bool,
     pub projections: Vec<Projection>,
@@ -184,16 +186,35 @@ pub struct ReadBody {
     pub spans: Box<ReadSpans>,
 }
 
-/// The elements of a `match { … }` and the `where` after its braces, or of
-/// a block's or an `optional`'s braces with the `where` inside them
-/// (section 3): the elements produce rows, the predicate removes them.
+/// The elements of a `match { … }`, of a block's braces or of an
+/// `optional`'s (section 3): one list joined by AND and evaluated in written
+/// order, whose tests remove the rows on which they are not true.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Pattern {
     pub elements: Vec<Element>,
-    /// The one Boolean expression of `where`, evaluated after every element.
-    pub predicate: Option<Expr>,
     /// Where each part was written.
     pub spans: PatternSpans,
+}
+
+impl Pattern {
+    /// The tests of the list, in written order.
+    pub fn tests(&self) -> impl Iterator<Item = &Expr> {
+        self.elements.iter().filter_map(|e| match e {
+            Element::Test(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    /// The tests of the list with where each was written, in written order.
+    pub fn tests_spanned(&self) -> impl Iterator<Item = (&Expr, Option<&SourceSpan>)> {
+        self.elements
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| match e {
+                Element::Test(t) => Some((t, self.spans.elements.get(i))),
+                _ => None,
+            })
+    }
 }
 
 /// Where a pattern's parts were written, for a type-check refusal's position
@@ -203,11 +224,162 @@ pub struct Pattern {
 pub struct PatternSpans {
     /// One per element, in order.
     pub elements: Vec<SourceSpan>,
-    /// The `where` expression.
-    pub predicate: Option<SourceSpan>,
-    /// The byte just after the closing brace of `match { … }`, where a
-    /// `where` would open.
+    /// The byte of the closing brace of `match { … }`, the end of its last
+    /// element's text: where an element appended to the list is written.
     pub close: Option<usize>,
+    /// Each binding written with property braces, whose elements are the
+    /// binding and one test per item.
+    pub braces: Vec<BraceSpans>,
+}
+
+/// A binding written with property braces, `$x: T { p: e, … }`, which means
+/// exactly `$x: T, $x.p = e, …`: the binding's element span is `$x: T`, and
+/// each test's element span, and its comparison's, is its item `p: e`, its
+/// operands' ranges the key and the value. A fix of those elements is
+/// written against that spelling, so one that edits the text between them
+/// ([`BraceSpans::lift`]) writes the element out in it.
+#[derive(Debug, Clone)]
+pub struct BraceSpans {
+    /// The element, from `$x` to its closing brace.
+    pub region: (usize, usize),
+    /// `$x: T`.
+    pub head: (usize, usize),
+    pub head_text: String,
+    /// `$x`, as written.
+    pub variable: String,
+    pub items: Vec<BraceItem>,
+}
+
+/// One item `p: e` of [`BraceSpans`].
+#[derive(Debug, Clone)]
+pub struct BraceItem {
+    pub key: (usize, usize),
+    pub key_text: String,
+    pub value: (usize, usize),
+    pub value_text: String,
+}
+
+/// A range written in the braces, and the range it lands on in the
+/// element's written-out text.
+type Piece = ((usize, usize), (usize, usize));
+
+impl BraceSpans {
+    /// The element as its desugaring writes it, `$x: T, $x.p = e, …`, and
+    /// where each piece written in the braces lands in it: the head, then
+    /// each item's key (as `$x.p`) and value, source range to target range.
+    fn written_out(&self) -> (String, Vec<Piece>) {
+        let mut text = self.head_text.clone();
+        let mut pieces = vec![(self.head, (0, text.len()))];
+        for item in &self.items {
+            text.push_str(", ");
+            let left = text.len();
+            text.push_str(&format!("{}.{}", self.variable, item.key_text));
+            pieces.push((item.key, (left, text.len())));
+            text.push_str(" = ");
+            let value = text.len();
+            text.push_str(&item.value_text);
+            pieces.push((item.value, (value, text.len())));
+        }
+        (text, pieces)
+    }
+
+    /// A byte of the region in [`Self::written_out`]'s text: a piece's ends
+    /// map to its ends and a byte inside it to the same offset (clamped),
+    /// and a byte between two pieces to the start of the next one.
+    fn map(pieces: &[Piece], total: usize, at: usize) -> usize {
+        for &((s, e), (ts, te)) in pieces {
+            if at < s {
+                return ts;
+            }
+            if at == e {
+                return te;
+            }
+            if at < e {
+                return (ts + (at - s)).min(te);
+            }
+        }
+        total
+    }
+
+    /// Whether `e` reads the region as the braces write it: it lies outside
+    /// the region (an insertion before or after it included), inside one
+    /// value, or inside the head, short of an insertion at its end, where
+    /// the braces follow.
+    fn keeps(&self, e: &TextEdit) -> bool {
+        let (r0, r1) = self.region;
+        let within = |(s, end): (usize, usize)| s <= e.start && e.end <= end;
+        let at_head_end = e.start == e.end && e.start == self.head.1;
+        e.end <= r0
+            || e.start >= r1
+            || self.items.iter().any(|i| within(i.value))
+            || (within(self.head) && !at_head_end)
+    }
+
+    /// The edits of one suggestion, those that edit the braces otherwise
+    /// than [`Self::keeps`] admits written as one edit replacing the region
+    /// with its written-out form, edited. An edit across the region's edge
+    /// is split there, its replacement kept outside.
+    pub fn lift(&self, edits: Vec<TextEdit>) -> Vec<TextEdit> {
+        if edits.iter().all(|e| self.keeps(e)) {
+            return edits;
+        }
+        let (r0, r1) = self.region;
+        let mut outside = Vec::new();
+        let mut inside = Vec::new();
+        for e in edits {
+            if e.end <= r0 || e.start >= r1 {
+                outside.push(e);
+                continue;
+            }
+            let (s, end) = (e.start.max(r0), e.end.min(r1));
+            let mut replacement = Some(e.replacement);
+            if e.start < r0 {
+                outside.push(TextEdit {
+                    start: e.start,
+                    end: r0,
+                    replacement: replacement.take().unwrap_or_default(),
+                });
+            }
+            let after = (e.end > r1).then_some((r1, e.end));
+            let inner = match after {
+                Some(_) => String::new(),
+                None => replacement.take().unwrap_or_default(),
+            };
+            inside.push(TextEdit {
+                start: s,
+                end,
+                replacement: inner,
+            });
+            if let Some((a, b)) = after {
+                outside.push(TextEdit {
+                    start: a,
+                    end: b,
+                    replacement: replacement.take().unwrap_or_default(),
+                });
+            }
+        }
+        let (mut text, pieces) = self.written_out();
+        let total = text.len();
+        let mut mapped: Vec<(usize, usize, String)> = inside
+            .into_iter()
+            .map(|e| {
+                let s = Self::map(&pieces, total, e.start);
+                let end = Self::map(&pieces, total, e.end).max(s);
+                (s, end, e.replacement)
+            })
+            .collect();
+        mapped.sort_by_key(|(s, e, _)| std::cmp::Reverse((*s, *e)));
+        for (s, e, replacement) in mapped {
+            text.replace_range(s..e, &replacement);
+        }
+        outside.push(TextEdit {
+            start: r0,
+            end: r1,
+            replacement: text,
+        });
+        outside.sort_by_key(|e| (e.start, e.end));
+        outside
+    }
 }
 
 impl PartialEq for PatternSpans {
@@ -265,7 +437,7 @@ pub enum Limit {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteBody {
-    /// One or more groups: each a selection, `match { … } where φ` or none,
+    /// One or more groups: each a selection, `match { … }` or none,
     /// then the statements that write over its rows (RFC section 2, the
     /// write groups).
     pub groups: Vec<WriteGroup>,
@@ -291,7 +463,7 @@ impl WriteBody {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct WriteGroup {
-    /// The group's `match { … } where φ`; empty for a group with no `match`.
+    /// The group's `match { … }`; empty for a group with no `match`.
     pub pattern: Pattern,
     pub statements: Vec<Stmt>,
     /// Where each statement was written; empty for a group built rather than
@@ -310,7 +482,7 @@ impl PartialEq for GroupSpans {
     }
 }
 
-/// What a keyed statement does when an entity already has its key (the GQ 3
+/// What a keyed statement does when an entity already has its key (the query language
 /// RFC, section 3, Keyed writes). On a new key every mode creates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -361,7 +533,8 @@ pub struct Assignment {
     pub at: SourceSpan,
 }
 
-/// An element of `match { … }`: a form that produces rows.
+/// An element of `match { … }`: a form that produces rows, or a test that
+/// removes them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Element {
     /// `let $name = value`: a named value or a named relation.
@@ -382,6 +555,9 @@ pub enum Element {
         type_name: String,
     },
     Traversal(Traversal),
+    /// A test, any Boolean expression: it keeps the rows on which it is
+    /// true, and a term that can fail after it sees only those rows.
+    Test(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -428,7 +604,7 @@ pub struct Block {
     /// A second argument, `percentile($x.p, 0.5) { … }`'s fraction; the
     /// type checker refuses one for any other function.
     pub fraction: Option<Box<Expr>>,
-    /// The block's elements and its own `where`, inside its braces.
+    /// The block's elements, inside its braces.
     pub pattern: Pattern,
     /// Where the block was written, from its function word to its closing
     /// brace: where a fix that replaces the whole block writes.
@@ -515,7 +691,8 @@ pub enum Expr {
     In {
         needle: Box<Expr>,
         list: Box<Expr>,
-        /// Where it was written: `$d in $x` over a node in `where` is a
+        /// Where it was written: `$d in $x` over a node, where an accepted
+        /// schema names an edge `In`, is a
         /// triple, refused with the `match` element as the fix.
         at: SourceSpan,
     },
@@ -950,4 +1127,110 @@ pub struct Call {
 pub enum Arg {
     Expr(Expr),
     Inline(Box<ReadBody>),
+}
+
+/// Every element list of `decl`, each once, an enclosing list before the
+/// lists inside it: a read's `match` and each write group's, and those of
+/// the blocks, `optional`s, inline reads and `let` relations within them.
+pub fn each_pattern<'a>(decl: &'a Decl, f: &mut dyn FnMut(&'a Pattern)) {
+    match &decl.body {
+        DeclBody::Read(body) => body_patterns(body, f),
+        DeclBody::Write(body) => {
+            for group in &body.groups {
+                pattern_patterns(&group.pattern, f);
+                for stmt in &group.statements {
+                    if let Stmt::Insert { assignments, .. } | Stmt::Update { assignments, .. } =
+                        stmt
+                    {
+                        for a in assignments {
+                            expr_patterns(&a.value, f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn body_patterns<'a>(body: &'a ReadBody, f: &mut dyn FnMut(&'a Pattern)) {
+    pattern_patterns(&body.pattern, f);
+    for p in &body.projections {
+        expr_patterns(&p.expr, f);
+    }
+    for o in &body.order {
+        expr_patterns(&o.expr, f);
+    }
+}
+
+fn pattern_patterns<'a>(p: &'a Pattern, f: &mut dyn FnMut(&'a Pattern)) {
+    f(p);
+    for e in &p.elements {
+        match e {
+            Element::Let { value, .. } => match value {
+                LetValue::Relation(body) => body_patterns(body, f),
+                LetValue::Expr(e) => expr_patterns(e, f),
+            },
+            Element::From { rel, .. } => match rel {
+                RelExpr::Inline(body) => body_patterns(body, f),
+                RelExpr::Call(c) => call_patterns(c, f),
+                RelExpr::Variable(_) => {}
+            },
+            Element::Optional(inner) => pattern_patterns(inner, f),
+            Element::Test(e) => expr_patterns(e, f),
+            Element::Binding { .. } | Element::Traversal(_) => {}
+        }
+    }
+}
+
+fn call_patterns<'a>(c: &'a Call, f: &mut dyn FnMut(&'a Pattern)) {
+    for a in &c.args {
+        match a {
+            Arg::Expr(e) => expr_patterns(e, f),
+            Arg::Inline(body) => body_patterns(body, f),
+        }
+    }
+    for (_, e) in &c.options {
+        expr_patterns(e, f);
+    }
+}
+
+fn expr_patterns<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Pattern)) {
+    crate::stack::deep(|| match e {
+        Expr::Literal(_)
+        | Expr::Variable(_)
+        | Expr::List { .. }
+        | Expr::Prop { .. }
+        | Expr::Meta(_)
+        | Expr::Ident(_) => {}
+        Expr::Call(c) => call_patterns(c, f),
+        Expr::AggDistinct { arg, fraction, .. } => {
+            expr_patterns(arg, f);
+            if let Some(p) = fraction {
+                expr_patterns(p, f);
+            }
+        }
+        Expr::Block(b) => {
+            for a in b.arg.iter().chain(&b.fraction) {
+                expr_patterns(a, f);
+            }
+            pattern_patterns(&b.pattern, f);
+        }
+        Expr::Neg(inner) | Expr::Not(inner) | Expr::IsNull { expr: inner, .. } => {
+            expr_patterns(inner, f)
+        }
+        Expr::Arith { left, right, .. }
+        | Expr::Compare { left, right, .. }
+        | Expr::InfixString { left, right, .. } => {
+            expr_patterns(left, f);
+            expr_patterns(right, f);
+        }
+        Expr::In { needle, list, .. } => {
+            expr_patterns(needle, f);
+            expr_patterns(list, f);
+        }
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            expr_patterns(l, f);
+            expr_patterns(r, f);
+        }
+    })
 }

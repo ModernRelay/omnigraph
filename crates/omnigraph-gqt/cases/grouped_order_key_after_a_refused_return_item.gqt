@@ -22,7 +22,7 @@ node Org {
 --- query
 query refused_item_before_the_key() {
   match { $o: Org }
-  return { $unbound, $o.name, count($unbound) as n }
+  return { $unbound, $o.name, count($unbound) as $n }
   order { $o.name desc }
 }
 
@@ -31,8 +31,8 @@ query refused_item_before_the_key() {
 --- query
 query refused_item_before_an_aggregate_key() {
   match { $o: Org }
-  return { $unbound, $o.name, count($o) as n }
-  order { n desc, $o.name }
+  return { $unbound, $o.name, count($o) as $n }
+  order { $n desc, $o.name }
 }
 
 --- expect error: T6:
@@ -40,7 +40,7 @@ query refused_item_before_an_aggregate_key() {
 --- query
 query grouped() {
   match { $o: Org }
-  return { $o.name, count($o) as n }
+  return { $o.name, count($o) as $n }
   order { $o.name desc }
 }
 

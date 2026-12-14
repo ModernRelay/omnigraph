@@ -339,27 +339,30 @@ fn triple_text(schema: &GenSchema, t: &Triple) -> String {
     )
 }
 
-fn item_text(item: &Item) -> String {
+/// A return item: GQ 2 writes an alias bare, GQ 3 as the name it binds,
+/// `$a`.
+fn item_text(item: &Item, gq_3: bool) -> String {
+    let sigil = if gq_3 { "$" } else { "" };
     match item {
         Item::Prop { var, prop, alias } => match alias {
-            Some(a) => format!("{var}.{prop} as {a}"),
+            Some(a) => format!("{var}.{prop} as {sigil}{a}"),
             None => format!("{var}.{prop}"),
         },
-        Item::Count { var, alias } => format!("count({var}) as {alias}"),
+        Item::Count { var, alias } => format!("count({var}) as {sigil}{alias}"),
     }
 }
 
 /// The `return`, `order` and `limit` of `read`. GQ 2 puts null before every
 /// value and has no `nulls` clause; GQ 3 puts it after, so the GQ 3 text
-/// (`gq_3_placement`) writes GQ 2's placement on each key, `nulls first`
-/// ascending and `nulls last` descending, as the respelling map does where
-/// a read depends on it.
-fn tail(read: &Read, gq_3_placement: bool) -> String {
+/// (`gq_3`) writes GQ 2's placement on each key, `nulls first` ascending and
+/// `nulls last` descending, as the respelling map does where a read depends
+/// on it. GQ 3 writes an alias and an `order` key naming one as `$a`.
+fn tail(read: &Read, gq_3: bool) -> String {
     let mut s = format!(
         "  return {{ {} }}\n",
         read.items
             .iter()
-            .map(item_text)
+            .map(|i| item_text(i, gq_3))
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -374,9 +377,10 @@ fn tail(read: &Read, gq_3_placement: bool) -> String {
                         prop,
                         alias: None,
                     } => format!("{var}.{prop}"),
+                    other if gq_3 => format!("${}", column(other)),
                     other => column(other),
                 };
-                let placement = match (gq_3_placement, *desc) {
+                let placement = match (gq_3, *desc) {
                     (false, _) => "",
                     (true, false) => " nulls first",
                     (true, true) => " nulls last",
@@ -417,8 +421,8 @@ fn gq_2(schema: &GenSchema, read: &Read) -> String {
     )
 }
 
-/// GQ 3: the pattern in `match`, the filters and the negated pattern
-/// in `where`, joined by `and` in written order.
+/// GQ 3: the pattern in `match`, then the filters and the negated pattern
+/// as tests in the same list, in written order.
 fn gq_3(schema: &GenSchema, read: &Read) -> String {
     let mut elements: Vec<String> = read
         .bindings
@@ -437,10 +441,9 @@ fn gq_3(schema: &GenSchema, read: &Read) -> String {
             n.fresh
         ));
     }
+    // The filters are tests, the last elements of the list.
+    elements.extend(conjuncts);
     let mut s = format!("query q() {{\n  match {{ {} }}\n", elements.join(", "));
-    if !conjuncts.is_empty() {
-        let _ = writeln!(s, "  where {}", conjuncts.join(" and "));
-    }
     s.push_str(&tail(read, true));
     s.push_str("}\n");
     s

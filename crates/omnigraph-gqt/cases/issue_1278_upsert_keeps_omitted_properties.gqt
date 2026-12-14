@@ -97,7 +97,7 @@ query upsert_d3_on_feature() {
 
 --- query
 query d3() {
-    match { $d: Doc } where $d.slug = "d3"
+    match { $d: Doc, $d.slug = "d3" }
     return { $d.title, $d.n, $d.tags, $d.emb }
 }
 
@@ -111,7 +111,7 @@ d.emb: Vector(3)?
 
 --- query branch: feature
 query d3() {
-    match { $d: Doc } where $d.slug = "d3"
+    match { $d: Doc, $d.slug = "d3" }
     return { $d.title, $d.n, $d.tags, $d.emb }
 }
 

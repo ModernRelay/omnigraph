@@ -43,7 +43,7 @@ query add_bob() {
 
 --- query
 query bob_by_key() {
-    match { $p: Person } where $p.name = "bob"
+    match { $p: Person, $p.name = "bob" }
     return { $p.name, $p.age }
 }
 
@@ -79,7 +79,7 @@ query add_carol() {
 --- query
 query count_after_second_insert() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered

@@ -33,32 +33,32 @@ edge Rel0: A -> A
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, $n2 $k4:rel0 $n5 }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, $n2 $k4:rel0 $n5 }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }
 
 --- expect error: type error: T90: `$n2 $k4:rel0 $n5` reads `$n2` outside the `optional` that introduces it
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, $n2 rel0{1,2} $n5 }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, $n2 rel0{1,2} $n5 }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }
 
 --- expect error: type error: T90: `$n2 rel0{1,2} $n5` reads `$n2` outside the `optional` that introduces it
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, $n5 rel0 $n2 }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, $n5 rel0 $n2 }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }
 
 --- expect error: type error: T90: `$n5 rel0 $n2` reads `$n2` outside the `optional` that introduces it
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, optional { $n5: A, $n2 $k4:rel0 $n5 } }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, optional { $n5: A, $n2 $k4:rel0 $n5 } }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }
 
 --- expect unordered
@@ -75,8 +75,8 @@ c: String?
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, optional { $n5: A, $n2 rel0{1,2} $n5 } }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, optional { $n5: A, $n2 rel0{1,2} $n5 } }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }
 
 --- expect unordered
@@ -93,8 +93,8 @@ c: String?
 
 --- query
 query q() {
-  match { $n1: A, optional { $n2: A, $n1 rel0 $n2 where $n2.p0 is null }, optional { $n5: A, $n5 rel0 $n2 } }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n2.p0 is null }, optional { $n5: A, $n5 rel0 $n2 } }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }
 
 --- expect unordered
@@ -112,7 +112,7 @@ c: String?
 --- query
 query q() {
   match { $n1: A, optional { $n2: A, $n1 rel0 $n2, $n5: A, $n2 rel0 $n5 } }
-  return { $n1.k as a, $n2.k as b, $n5.k as c }
+  return { $n1.k as $a, $n2.k as $b, $n5.k as $c }
 }
 
 --- expect unordered

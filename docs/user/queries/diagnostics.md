@@ -19,8 +19,8 @@ the construct to use, not the rule broken; with no fix, the decision is named.
 
 The one-line `error` text is the code and the expectation in the legacy form
 (`parse error: …`, `type error: T6: …`, `plan error: P002: …`); the other
-fields travel beside it. Codes that moved in GQ 3 are listed in
-[Upgrading queries to GQ 3](upgrading-to-gq3.md#moved-error-codes).
+fields travel beside it. Codes that moved in Omnigraph 0.19.0 are listed in
+[Upgrading queries](upgrading-queries.md#moved-error-codes).
 
 ## Every refusal in one pass
 
@@ -29,8 +29,8 @@ in one pass, in source order, each with its span; the first is the diagnostic
 and the `error` line, the others its `further` list. The stages are parsing,
 then name resolution and typing (`T83`, `T81` and `T86` included). After a
 parse refusal the parser resumes at the next element, return item or order
-key, assignment, argument, parameter, `where`, statement or declaration. The
-type checker checks every element, conjunct, item, key, statement,
+key, assignment, argument, parameter, refused `where` (`Q025`), statement or
+declaration. The type checker checks every element, conjunct, item, key, statement,
 assignment and operand, in blocks, `optional`s and inline reads too, and
 gives a refused construct an error type that passes every check: what reads
 a name a refused construct would bind is not reported, and a block or inline
@@ -40,14 +40,14 @@ type its fix would give, and a refusal of the scope it returns into is
 reported in the same pass.
 
 ```text
-query q() { match { $c: Company } where $c.names = "x" and $c.slug = 3 return { $c } }
+query q() { match { $c: Company, $c.names = "x" and $c.slug = 3 } return { $c } }
 ```
 
 ```text
 error[T6]: type error: T6: type `Company` has no property `names`; nearest: name (String), slug (String)
-  --> line 1, column 41
+  --> line 1, column 34
 error[T3]: property `slug` has type String, which is not numeric, but got the number 3
-  --> line 1, column 60
+  --> line 1, column 53
   fix: "3"
 ```
 
@@ -100,9 +100,9 @@ Incomplete or ambiguous input can receive textual guidance without
 ## Checked literals
 
 A literal compared with a property, or listed in an `in` against one, is
-checked against the property's type wherever it is written: a `where`, a
-block's or an `optional`'s `where`, a write group's `where` and a `let`, in
-either operand order. An enum value outside the declared set, a number against
+checked against the property's type wherever it is written: a test of a
+read's `match`, of a block, an `optional` or a write group's selection, and a
+`let`, in either operand order. An enum value outside the declared set, a number against
 a property that is not numeric, an integer outside an integer property's range
 and a `date(…)` or `datetime(…)` that does not parse are `T3`: a misspelling,
 refused under every operator, `!=` and `<` included. A float against an integer
@@ -117,7 +117,7 @@ comparison or an `in`, `suggestion` writes that value in its place as
 `needs_review`, since the intended value is a guess. This source:
 
 ```text
-query open_prs() { match { $pr: PullRequest } where $pr.status = "Closed" return { $pr.title } }
+query open_prs() { match { $pr: PullRequest, $pr.status = "Closed" } return { $pr.title } }
 ```
 
 against `status: enum(closed, open)` is refused with `T3`, the expectation
@@ -127,7 +127,7 @@ against `status: enum(closed, open)` is refused with `T3`, the expectation
 ```json
 {
   "applicability": "needs_review",
-  "edits": [{ "start": 65, "end": 73, "replacement": "\"closed\"" }]
+  "edits": [{ "start": 58, "end": 66, "replacement": "\"closed\"" }]
 }
 ```
 
@@ -136,13 +136,13 @@ expected format instead, without an edit.
 
 ## Where the fields appear
 
-- **CLI, human formats** (`table`, `kv`, `csv`): the form above on stderr,
-  then `HTTP 400` when served and the `disposition` line, exit status 1, with no
-  color codes and no backtrace footer.
+- **CLI, human formats** (`table`, `kv`, `csv`): the form above on stderr, then `HTTP 400`
+  when served, the `disposition` line and the [skill hint](../cli/index.md#output-and-errors),
+  exit status 1, with no color codes and no backtrace footer.
 - **CLI, machine formats**: `--json` and `--format json` print the API's error
   body pretty with its `disposition`, `--format jsonl` prints it as one line, and
   `--format toon` prints that same body as TOON. All of them go on stdout with
-  exit status 1. A served refusal keeps the server's `code` field
+  exit status 1; stderr carries the skill hint. A served refusal keeps the server's `code` field
   (`bad_request`); an embedded one has none.
 - **HTTP**: a `400` that refuses a query carries the additive `diagnostic`
   object in its error body. See
@@ -184,20 +184,22 @@ expected format instead, without an edit.
 | `Q005` | A declaration body is refused; `expected` names the construct. |
 | `Q006` | The source nests too deeply, checked before the grammar runs: more than 2,048 levels of brackets, `case`s and adjacent prefix operators (`not`, `!`, unary `-`), or an expression deeper than 16,384 levels when each `and`/`or` of a chain and each operator of an arithmetic or comparison chain also counts one. Each expression is measured alone, so sibling write groups, arguments and assignments never add up. Write a long `or` chain over one property as `$p.name in [...]`. |
 | `Q007` | A traversal is written with an arrow; the fix is the triple. |
-| `Q008` | An `update` or `delete` statement carries a `where`; the fix is the group's `match` and `where`, as in `match { $x: Person } where $x.email = $e  delete $x`. A statement written after it that selects nothing of its own (an `insert`) stays ahead of the group the fix opens, so it runs once, not once per selected row. |
+| `Q008` | An `update` or `delete` statement carries a `where`; the fix is the group's `match`, its filter a test there, as in `match { $x: Person, $x.email = $e }  delete $x`. A statement written after it that selects nothing of its own (an `insert`) stays ahead of the group the fix opens, so it runs once, not once per selected row. |
 | `Q009` | `mutation` is not a declaration keyword; the fix is `query`. |
-| `Q010` | A binding carries a property map or braces; the fix is the binding and the conjunct in `where`, `match { $p: Person } where $p.handle = $h`. |
 | `Q011` | A read body carries `as commit` or `as unattached branch`. |
-| `Q012` | A respelling the language refuses (`not { … }`, a chained comparison, a one-name edge group `(knows)`, an annotation's empty parentheses `@name()`); the fix prints the legal form. |
+| `Q012` | A respelling the language refuses (`not { … }`, fixed to `not exists { … }` where it stands, a chained comparison, a one-name edge group `(knows)`, a quoted edge name `$p "knows" $f`, an annotation's empty parentheses `@name()`); the fix prints the legal form. An edge whose triple spelling is a reserved word is renamed in the schema; until then a binding `$k: In` reaches it. |
 | `Q013` | A write's elements are written without `match { }`, or after a statement; the fix is the group's `match`. |
-| `Q014` | A spelling from another language (`==`, `&&`, `!`, `count(*)`, `like`, …); the fix prints the GQ form. `case`, `\|\|`, `<>`, single quotes and another letter case are accepted ([other spellings](functions.md#other-accepted-spellings)). |
+| `Q014` | A spelling from another language (`==`, `&&`, `!`, `count(*)`, `like`, `\|\|`, `<>`, a single-quoted string, a keyword or function name in another letter case, …); the fix prints the GQ form. `case` is the one other spelling accepted ([other spellings](functions.md#other-accepted-spellings)). |
 | `Q015` | A form the language does not have yet; the message names it: a type test `$x is T` or `$x is not T`, a union binding `$x: A \| B`, a type-variable binding `$x: $t`, `offset`, `returning`, … |
 | `Q016` | Two elements, return items, order keys, call arguments or assignments are separated by whitespace alone; the fix is the comma. |
-| `Q017` | A filter, a `where` or a comparison inside the `match` braces; the fix moves it to the `where` after them, joined with `and`. A block that holds only filters binds nothing: the fix writes the scalar it folds to over the row it tests, `if(coalesce(φ, false), 1, 0)` for `count { φ }`. A block that names a variable only a later element binds stays where it was written, as `let $block = …`. |
-| `Q018` | A bare name where a value is read; a bare name is a return alias in `order` only. |
+| `Q010`, `Q017`, `Q018`, `Q021`, `Q022` | Retired, their numbers never reused: `Q010` refused a binding's property braces, which the language keeps as the binding and its equality tests (`Q027` refuses braces holding anything else); `Q017` moved a test into a `where`, which the language does not have (`Q025` moves it back); `Q018` admitted a bare alias in `order` (`Q024`); `Q021` asked for `name = value` (`Q023`); `Q022` refused `as $n`, now the only spelling of an alias (`Q026`). |
 | `Q019` | A call named by a keyword or a reserved word (`exists(x)`, `where(…)`, `and(a, b)`), or `from` over a parenthesized relation. |
 | `Q020` | A read body's parts are missing, misplaced or unbraced. |
-| `Q021` | An annotation's named argument is written `name: value`; the fix is `name = value`. |
+| `Q023` | A named argument written `name = value`, `@budget(plan = 100)`; the fix is `name: value`, as in calls and schemas. |
+| `Q024` | A bare name where a value is read, `order` included: a property is `$x.name`, a parameter or a return alias `$name`, a string `"name"`; the fix is `$name` where a name the query binds bears it, however its declaration is spelled: a return alias (also `as n` or `as "n"`), a parameter, a binding, a triple's end, `let` or `from … as`. |
+| `Q025` | A `where`, after `match { }` or inside a scope's braces; the fix moves its expression into the `match` list as the last element, the same term, and `lint --fix` applies it. |
+| `Q026` | An alias written bare after `as`, `return { $p.name as n }` or `from … as dist`; the fix is `as $n`. The result column keeps the name without `$`. |
+| `Q027` | A binding's braces hold something other than `property: value` equalities (`$d: Doc { year >= 2025 }`, `{}`, `{ @id: … }`), or an element starts with braces; the fix is the binding and the test after it, `$d: Doc, $d.year >= 2025`. |
 
 Type codes are listed where the construct they guard is described, in
 [Query language](index.md).
@@ -213,13 +215,12 @@ query staff() { match { $c: Company, $p: Person } return { $p.name, $c.name } }
 ```
 
 ```text
-error[T81]: type error: T81: `$p: Person` shares no variable with `$c: Company`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, `where` equates with a literal or a parameter
+error[T81]: type error: T81: `$p: Person` shares no variable with `$c: Company`, so the pattern multiplies their rows by a product; a product is written only when every component but one is key-pinned, one node binding whose every `@key` property, or whose `@id`, a test equates with a literal or a parameter
   --> line 1, column 38
   fix: join them through the edge, `$p worksAt $c`, or write the intended product as a named relation, `let $ps = { match { $p: Person } return { $p } }, from $ps`
 ```
 
-The suggestion writes the named relation, which keeps the product's rows, and
-needs review: joining through the edge the `fix` names changes the rows.
+The suggestion writes the named relation, which keeps the product's rows, and needs review: joining through the edge the `fix` names changes the rows.
 
 ## Triples against their edge's direction
 
@@ -248,12 +249,12 @@ neither in scope nor bound there is `T84`; see
 [Traversal and match patterns](traversal.md#inner-scopes).
 
 ```text
-query loners() { match { $p: Person } where not exists { $p knows $q } return { $p.name } }
+query loners() { match { $p: Person, not exists { $p knows $q } } return { $p.name } }
 ```
 
 ```text
 error[T84]: type error: T84: `$q` is named in a triple of this block but bound nowhere: a name new to a block, an `optional` or an inline read is introduced by a binding element inside it, and a name read from the enclosing scope correlates
-  --> line 1, column 58
+  --> line 1, column 51
   fix: bind it in the block: `$q: Person`
 ```
 
@@ -303,7 +304,7 @@ A write group whose selection reads a type an earlier group of the write
 changes is `T91`, not `T86`: every group selects on the write's snapshot.
 
 ```text
-query reachable($from: String) { match { from union({ match { $p: Person } where $p.handle = $from return { $p as q } }, { match { from reachable($from), $r: Person, $q knows $r } return { $r as q } }) } return distinct { $q } }
+query reachable($from: String) { match { from union({ match { $p: Person, $p.handle = $from } return { $p as q } }, { match { from reachable($from), $r: Person, $q knows $r } return { $r as q } }) } return distinct { $q } }
 ```
 
 ```text
@@ -346,4 +347,4 @@ An execution code refuses a row while the query or write runs (`execution error:
 | `E4` | The rows of one write statement give one entity's property two values, which row order would otherwise decide; make the selection reach each entity once, or agree on the value. |
 | `E5` | A [function](functions.md)'s argument is outside its domain (the root of a negative number, a negative count), or `percentile`'s bound fraction is null or outside 0 to 1. |
 | `E6` | A value does not convert to `cast`'s type: text that is not a literal of the type, or a number out of its range. |
-| `E7` | A recursion's last round under its `@budget(rounds = n)` still added a row, so the read stops short of its fixpoint and fails. Recursion is refused at type check in this release (`T86`); the code is reserved for the stage that runs it. |
+| `E7` | A recursion's last round under its `@budget(rounds: n)` still added a row, so the read stops short of its fixpoint and fails. Recursion is refused at type check in this release (`T86`); the code is reserved for the stage that runs it. |

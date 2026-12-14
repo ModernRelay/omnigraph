@@ -33,7 +33,7 @@ tables:
       embedding: {kind: vector, dimensions: 32}
 
 --- query
-query fixture_people() { match { $p: Person } return { count($p) as n } }
+query fixture_people() { match { $p: Person } return { count($p) as $n } }
 --- expect unordered
 {"n":32}
 --- expect shape

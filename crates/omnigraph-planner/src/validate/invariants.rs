@@ -25,12 +25,12 @@ use super::requirements::{
     Block, ExactScore, FuseRequirements, Requirements, Retrieval, Search, constant_true,
 };
 use super::{AcceptInput, ValidationError};
-use crate::cost::AntiJoinStrategy;
+use crate::cost::{AccessPath, AntiJoinStrategy};
 use crate::logical::{ColumnRef, EDGE_TYPE_MEMBER, IDENTITY_MEMBER};
 use crate::optimizer::{arm_score, contains_aggregate, derived_order};
 use crate::physical::{
     NodeId, OverfetchRung, PhysicalNode, PhysicalPlan, RankScope, RankedAccess, ScanInput,
-    score_kind_name,
+    outer_scan_of, score_kind_name,
 };
 use crate::read_shape::ArmRank;
 use omnigraph_compiler::ir::core::ScoreKind;
@@ -71,11 +71,16 @@ fn pipeline(
 fn check_block_strategy(
     plan: &PhysicalPlan,
     id: NodeId,
-    outer_var: &str,
-    inner: NodeId,
-    strategy: AntiJoinStrategy,
+    block: &PlannedBlock<'_>,
     budget: &mut Budget,
 ) -> Result<(), ValidationError> {
+    let PlannedBlock {
+        outer_var,
+        inner,
+        strategy,
+        ..
+    } = *block;
+    check_block_fallback(plan, id, block)?;
     let nodes = pipeline(plan, inner, budget)?;
     let reaches = |want: &dyn Fn(&PhysicalNode) -> bool| {
         nodes.iter().any(|node| plan.node(*node).is_some_and(want))
@@ -102,6 +107,51 @@ fn check_block_strategy(
                 AntiJoinStrategy::Correlated => "correlated",
                 AntiJoinStrategy::KeySet => "key_set",
             }
+        ),
+    ))
+}
+
+/// The fields of a `PhysicalNode::AntiJoin` the block checks read.
+#[derive(Clone, Copy)]
+struct PlannedBlock<'p> {
+    input: NodeId,
+    inner: NodeId,
+    outer_var: &'p str,
+    predicate: &'p omnigraph_compiler::ir::SubqueryPredicate,
+    strategy: AntiJoinStrategy,
+    fallback: Option<AccessPath>,
+}
+
+/// A declared `id_lookup` fallback sits only on an `exists` block under
+/// `key_set` over the scan `outer_scan_of` admits; refused here, an edited
+/// saved plan never reaches the operator that would fetch rows it lacks.
+fn check_block_fallback(
+    plan: &PhysicalPlan,
+    id: NodeId,
+    block: &PlannedBlock<'_>,
+) -> Result<(), ValidationError> {
+    let holds = match block.fallback {
+        None => true,
+        Some(AccessPath::IdLookup) => {
+            block.strategy == AntiJoinStrategy::KeySet
+                && block.predicate.existence() == Some(true)
+                && outer_scan_of(plan, block.input, block.outer_var).is_some()
+        }
+        Some(AccessPath::HashJoin) => false,
+    };
+    if holds {
+        return Ok(());
+    }
+    Err(ValidationError::violated(
+        "block fallback",
+        format!(
+            "node {id} declares the `{}` fallback for its block over `${}`, which only an `exists` block under `key_set` over the unranked table scan of its binding may take",
+            match block.fallback {
+                Some(AccessPath::IdLookup) => "id_lookup",
+                Some(AccessPath::HashJoin) => "hash_join",
+                None => "none",
+            },
+            block.outer_var
         ),
     ))
 }
@@ -765,14 +815,24 @@ impl Requirements {
         let mut planned: Vec<(&String, &omnigraph_compiler::ir::SubqueryPredicate)> = Vec::new();
         for id in nodes {
             if let Some(PhysicalNode::AntiJoin {
+                input,
                 outer_var,
                 predicate,
                 inner,
                 strategy,
+                fallback,
                 ..
             }) = plan.node(*id)
             {
-                check_block_strategy(plan, *id, outer_var, *inner, *strategy, budget)?;
+                let block = PlannedBlock {
+                    input: *input,
+                    inner: *inner,
+                    outer_var,
+                    predicate,
+                    strategy: *strategy,
+                    fallback: *fallback,
+                };
+                check_block_strategy(plan, *id, &block, budget)?;
                 planned.push((outer_var, predicate));
             }
         }
@@ -1140,7 +1200,7 @@ impl Requirements {
 
     /// The plan runs one `Let` per `let`, computing the same value: a plan
     /// without one would read a column nothing computes, or skip a value's
-    /// failure on a row `where` removes.
+    /// failure on a row a test removes.
     fn check_lets(&self, plan: &PhysicalPlan, top: &[NodeId]) -> Result<(), ValidationError> {
         let mut planned: Vec<&IRExpr> = top
             .iter()
@@ -1290,7 +1350,7 @@ impl Requirements {
 
     /// Whether `conjunct` is required outside every `optional`: the scope's
     /// eligibility holds each optional's conjuncts too, so one written in
-    /// `where` as well counts once more than the optionals write it.
+    /// test as well counts once more than the optionals write it.
     fn top_level_conjunct(&self, conjunct: &IRExpr, eligibility: &HashSet<&IRExpr>) -> bool {
         let in_optionals = self
             .optionals

@@ -1,4 +1,4 @@
-//! The typed core IR (the GQ 3 RFC, section 2).
+//! The typed core IR (the query language RFC, section 2).
 //!
 //! The type checker ([`crate::query::check`]) lowers every
 //! declaration into one [`Term`] tree over the thirteen core operators, the
@@ -251,7 +251,7 @@ pub enum Term {
         max_hops: Option<u32>,
         edge_var: Option<String>,
     },
-    /// A `where` conjunct in its written position, over every element of
+    /// A test's conjunct in its written position, over every element of
     /// its scope, or a closing triple's identity test.
     Filter {
         input: Arc<Term>,
@@ -334,7 +334,7 @@ pub enum Term {
     Fix {
         name: String,
         body: Arc<Term>,
-        /// `@budget(rounds = n)`.
+        /// `@budget(rounds: n)`.
         rounds: Option<u64>,
         /// The column `min` or `max` orders, if any (the lattice columns).
         lattice: Vec<String>,
@@ -697,7 +697,7 @@ pub struct CoreRead {
     pub defaults: Vec<(String, Literal)>,
     pub term: Term,
     pub result: RelTy,
-    /// `@budget(plan = n)`, or the compiler's constant.
+    /// `@budget(plan: n)`, or the compiler's constant.
     pub plan_budget: usize,
     /// The plan budget and the work typing charged to it, which shaping and
     /// planning go on charging ([`crate::budget`]).
@@ -715,7 +715,7 @@ pub enum AssignValue {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Sink {
     Insert {
-        /// What the write does on an existing key (the GQ 3 RFC, section 3,
+        /// What the write does on an existing key (the query language RFC, section 3,
         /// Keyed writes).
         mode: crate::query::syntax::InsertMode,
         target: MutationTarget,

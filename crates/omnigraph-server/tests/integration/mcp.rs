@@ -63,7 +63,7 @@ rules:
         ),
         (
             "person",
-            "query person($name: String) { match { $p: Person } where $p.name = $name return { $p.age } }",
+            "query person($name: String) { match { $p: Person, $p.name = $name } return { $p.age } }",
             true,
         ),
         (
@@ -801,7 +801,7 @@ async fn mcp_schema_and_adhoc_read_reuse_their_routes_and_policy() {
 
     // `query` with source answers exactly `POST /query`'s body, including
     // branch reads.
-    let source = "query adults($min: I32) { match { $p: Person } where $p.age >= $min return { $p.name } order { $p.name asc } }";
+    let source = "query adults($min: I32) { match { $p: Person, $p.age >= $min } return { $p.name } order { $p.name asc } }";
     for arguments in [
         json!({"graph":"default","query":source,"params":{"min":30}}),
         json!({"graph":"default","query":source,"params":{"min":30},"branch":"main"}),
@@ -881,8 +881,8 @@ async fn mcp_schema_and_adhoc_read_reuse_their_routes_and_policy() {
     let before = manifest_dataset_version(&graph_path(temp.path())).await;
     for query in [
         "query add() { replace Person { name: \"Mallory\", age: 1 } }",
-        "query bump() { match { $x: Person } where $x.name = \"Alice\"  update $x set { age: 99 } }",
-        "query drop() { match { $x: Person } where $x.name = \"Alice\"  delete $x }",
+        "query bump() { match { $x: Person, $x.name = \"Alice\" }  update $x set { age: 99 } }",
+        "query drop() { match { $x: Person, $x.name = \"Alice\" }  delete $x }",
         "branch create feature from main",
     ] {
         let refused = call(
@@ -1094,7 +1094,7 @@ fn mcp_tool_calls_fit_a_server_worker_stack() {
             ("snapshot", json!({"graph":"default"})),
             (
                 "query",
-                json!({"graph":"default","query":"query adults() { match { $p: Person } where $p.age >= 30 return { $p.name } }"}),
+                json!({"graph":"default","query":"query adults() { match { $p: Person, $p.age >= 30 } return { $p.name } }"}),
             ),
             (
                 "mutate",
@@ -1616,6 +1616,21 @@ async fn mcp_write_tools_are_conditional_and_policy_gated() {
     )
     .await;
     assert_eq!(loaded["result"]["isError"], false, "{loaded}");
+    // `check` over MCP runs every validation and writes nothing: the report says it only
+    // checked, names no commit, and the row it would load is not there afterwards.
+    // contract: write:8
+    let checked = call(
+        &app,
+        "secret",
+        "load",
+        json!({"graph":"default","mode":"replace","check":true,"data":"{\"type\":\"Person\",\"data\":{\"name\":\"Zara\",\"age\":61}}"}),
+    )
+    .await;
+    assert_eq!(checked["result"]["isError"], false, "{checked}");
+    let report = &checked["result"]["structuredContent"];
+    assert_eq!(report["status"], "checked", "{checked}");
+    assert!(report["commit"].is_null(), "{checked}");
+    assert_eq!(report["total_entities"], 1, "{checked}");
     for (tool, arguments) in [
         (
             "branches_create",
@@ -1649,6 +1664,7 @@ async fn mcp_write_tools_are_conditional_and_policy_gated() {
         assert!(rows.contains(name), "{name}: {rows}");
     }
     assert!(!rows.contains("Frank"));
+    assert!(!rows.contains("Zara"), "a check wrote nothing: {rows}");
     let branches = call(&app, "secret", "branches_list", json!({"graph":"default"})).await;
     assert_eq!(
         branches["result"]["structuredContent"]["branches"],
@@ -2493,8 +2509,7 @@ async fn mcp_a_read_past_the_budget_or_the_cap_is_refused_naming_the_budget() {
     .unwrap()
     .with_mcp_settings(omnigraph_server::McpSettings::default());
     let app = omnigraph_server::build_app(state);
-    let query =
-        "query n($below: I32) { match { $p: Person } where $p.age < $below return { $p.name } }";
+    let query = "query n($below: I32) { match { $p: Person, $p.age < $below } return { $p.name } }";
     let read = |below: i32| {
         let app = app.clone();
         async move {

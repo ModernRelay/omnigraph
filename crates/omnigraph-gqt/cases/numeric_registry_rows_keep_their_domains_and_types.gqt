@@ -44,12 +44,12 @@ node N {
 
 --- query
 query absolute_floor_ceil() {
-    match { $x: N } where $x.k != "min" and $x.k != "huge"
+    match { $x: N, $x.k != "min" and $x.k != "huge" }
     return {
         $x.k,
-        abs($x.i) as ai, abs($x.l) as al, abs($x.f) as af, abs($x.g) as ag,
-        floor($x.f) as ff, ceil($x.f) as cf, floor($x.g) as fg, ceil($x.g) as cg,
-        floor($x.i) as fi, ceil($x.l) as cl
+        abs($x.i) as $ai, abs($x.l) as $al, abs($x.f) as $af, abs($x.g) as $ag,
+        floor($x.f) as $ff, ceil($x.f) as $cf, floor($x.g) as $fg, ceil($x.g) as $cg,
+        floor($x.i) as $fi, ceil($x.l) as $cl
     }
 }
 
@@ -77,16 +77,16 @@ cl: I64?
 
 --- query
 query signed_zero_survives() {
-    match { $x: N } where $x.k = "negzero"
+    match { $x: N, $x.k = "negzero" }
     return {
-        cast($x.f, String) as raw,
-        cast(abs($x.f), String) as a,
-        cast(floor($x.f), String) as fl,
-        cast(ceil($x.f), String) as ce,
-        cast(round($x.f), String) as r,
-        cast(ceil(-0.5), String) as ce_half,
-        cast(round(-0.4), String) as r_small,
-        cast(sqrt($x.f), String) as sq
+        cast($x.f, String) as $raw,
+        cast(abs($x.f), String) as $a,
+        cast(floor($x.f), String) as $fl,
+        cast(ceil($x.f), String) as $ce,
+        cast(round($x.f), String) as $r,
+        cast(ceil(-0.5), String) as $ce_half,
+        cast(round(-0.4), String) as $r_small,
+        cast(sqrt($x.f), String) as $sq
     }
 }
 
@@ -105,17 +105,17 @@ sq: String
 
 --- query
 query round_half_away_from_zero() {
-    match { $x: N } where $x.k in ["pos", "neg", "half", "negzero", "frac", "nulls"]
+    match { $x: N, $x.k in ["pos", "neg", "half", "negzero", "frac", "nulls"] }
     return {
         $x.k,
-        round($x.f) as r0,
-        round($x.f, digits: 1) as r1,
-        round($x.f, digits: 2) as r2,
-        round($x.g, digits: 0) as rg,
-        round($x.l, digits: -2) as rl,
-        round($x.i, digits: -1) as ri,
-        round($x.l, digits: 3) as rl_pos,
-        round($x.f, digits: $x.i) as r_by_i
+        round($x.f) as $r0,
+        round($x.f, digits: 1) as $r1,
+        round($x.f, digits: 2) as $r2,
+        round($x.g, digits: 0) as $rg,
+        round($x.l, digits: -2) as $rl,
+        round($x.i, digits: -1) as $ri,
+        round($x.l, digits: 3) as $rl_pos,
+        round($x.f, digits: $x.i) as $r_by_i
     }
 }
 
@@ -140,18 +140,18 @@ r_by_i: F64?
 
 --- query
 query roots_logs_and_powers() {
-    match { $x: N } where $x.k in ["pos", "half", "frac", "nulls"]
+    match { $x: N, $x.k in ["pos", "half", "frac", "nulls"] }
     return {
         $x.k,
-        sqrt($x.f) as sf,
-        sqrt($x.l) as sl,
-        exp($x.f) as ef,
-        ln($x.f) as lf,
-        log10($x.l) as ll,
-        power($x.f, 2) as p2,
-        power($x.l, 0.5) as ph,
-        power(2, $x.i) as pi,
-        power($x.f, $x.i) as pfi
+        sqrt($x.f) as $sf,
+        sqrt($x.l) as $sl,
+        exp($x.f) as $ef,
+        ln($x.f) as $lf,
+        log10($x.l) as $ll,
+        power($x.f, 2) as $p2,
+        power($x.l, 0.5) as $ph,
+        power(2, $x.i) as $pi,
+        power($x.f, $x.i) as $pfi
     }
 }
 
@@ -175,8 +175,8 @@ pfi: F64?
 
 --- query
 query exact_values() {
-    match { $x: N } where $x.k = "pos"
-    return { sqrt(16) as s, exp(0) as e, ln(1) as l, log10(1000) as t, power(2, 10) as p, power(4, -1) as q, power(-8, 3) as c }
+    match { $x: N, $x.k = "pos" }
+    return { sqrt(16) as $s, exp(0) as $e, ln(1) as $l, log10(1000) as $t, power(2, 10) as $p, power(4, -1) as $q, power(-8, 3) as $c }
 }
 
 --- expect unordered
@@ -193,24 +193,24 @@ c: F64
 
 --- query
 query abs_of_the_smallest_i32() {
-    match { $x: N } where $x.k = "min"
-    return { abs($x.i) as a }
+    match { $x: N, $x.k = "min" }
+    return { abs($x.i) as $a }
 }
 
 --- expect error: E1
 
 --- query
 query abs_of_the_smallest_i64() {
-    match { $x: N } where $x.k = "min"
-    return { abs($x.l) as a }
+    match { $x: N, $x.k = "min" }
+    return { abs($x.l) as $a }
 }
 
 --- expect error: E1
 
 --- query
 query abs_of_a_float_never_overflows() {
-    match { $x: N } where $x.k = "min"
-    return { abs($x.f) as a, abs($x.g) as b }
+    match { $x: N, $x.k = "min" }
+    return { abs($x.f) as $a, abs($x.g) as $b }
 }
 
 --- expect unordered
@@ -222,86 +222,86 @@ b: F32
 
 --- query
 query integer_round_leaves_its_type() {
-    match { $x: N } where $x.k = "big"
-    return { round($x.i, digits: -1) as r }
+    match { $x: N, $x.k = "big" }
+    return { round($x.i, digits: -1) as $r }
 }
 
 --- expect error: E1
 
 --- query
 query float_round_overflows() {
-    match { $x: N } where $x.k = "huge"
-    return { round($x.f, digits: 1) as r }
+    match { $x: N, $x.k = "huge" }
+    return { round($x.f, digits: 1) as $r }
 }
 
 --- expect error: E3
 
 --- query
 query round_digits_outside_i32() {
-    match { $x: N } where $x.k = "pos"
-    return { round($x.f, digits: 3000000000) as r }
+    match { $x: N, $x.k = "pos" }
+    return { round($x.f, digits: 3000000000) as $r }
 }
 
 --- expect error: E5
 
 --- query
 query sqrt_of_a_negative() {
-    match { $x: N } return { sqrt($x.f) as r }
+    match { $x: N } return { sqrt($x.f) as $r }
 }
 
 --- expect error: E5
 
 --- query
 query ln_of_zero() {
-    match { $x: N } where $x.k = "negzero"
-    return { ln($x.l) as r }
+    match { $x: N, $x.k = "negzero" }
+    return { ln($x.l) as $r }
 }
 
 --- expect error: E5
 
 --- query
 query ln_of_negative_zero() {
-    match { $x: N } where $x.k = "negzero"
-    return { ln($x.f) as r }
+    match { $x: N, $x.k = "negzero" }
+    return { ln($x.f) as $r }
 }
 
 --- expect error: E5
 
 --- query
 query log10_of_a_negative() {
-    match { $x: N } where $x.k = "neg"
-    return { log10($x.i) as r }
+    match { $x: N, $x.k = "neg" }
+    return { log10($x.i) as $r }
 }
 
 --- expect error: E5
 
 --- query
 query exp_overflows() {
-    match { $x: N } where $x.k = "pos"
-    return { exp($x.l) as r }
+    match { $x: N, $x.k = "pos" }
+    return { exp($x.l) as $r }
 }
 
 --- expect error: E3
 
 --- query
 query power_overflows() {
-    match { $x: N } where $x.k = "huge"
-    return { power($x.f, 2) as r }
+    match { $x: N, $x.k = "huge" }
+    return { power($x.f, 2) as $r }
 }
 
 --- expect error: E3
 
 --- query
 query negative_base_to_a_fractional_power() {
-    match { $x: N } where $x.k = "neg"
-    return { power($x.f, 0.5) as r }
+    match { $x: N, $x.k = "neg" }
+    return { power($x.f, 0.5) as $r }
 }
 
 --- expect error: E5
 
 --- query
 query unguarded_root_in_where() {
-    match { $x: N } where sqrt($x.f) > 1.0
+    match { $x: N, sqrt($x.f) > 1.0 }
     return { $x.k }
 }
 
@@ -309,7 +309,7 @@ query unguarded_root_in_where() {
 
 --- query
 query guarded_root_in_where() {
-    match { $x: N } where $x.f > 0 and sqrt($x.f) > 1.0
+    match { $x: N, $x.f > 0 and sqrt($x.f) > 1.0 }
     return { $x.k }
 }
 
@@ -324,8 +324,8 @@ x.k: String
 
 --- query
 query guarded_root_inside_if() {
-    match { $x: N } where $x.k != "huge"
-    return { $x.k, if($x.f >= 0, sqrt($x.f), 0.0) as r }
+    match { $x: N, $x.k != "huge" }
+    return { $x.k, if($x.f >= 0, sqrt($x.f), 0.0) as $r }
 }
 
 --- expect unordered
@@ -344,21 +344,21 @@ r: F64
 
 --- query
 query round_with_an_unknown_option() {
-    match { $x: N } return { round($x.f, places: 2) as r }
+    match { $x: N } return { round($x.f, places: 2) as $r }
 }
 
 --- expect error: T71: `round` has no option `places`; it admits `digits`
 
 --- query
 query sqrt_over_a_string() {
-    match { $x: N } return { sqrt($x.k) as r }
+    match { $x: N } return { sqrt($x.k) as $r }
 }
 
 --- expect error: T72: `sqrt` needs a number, got String
 
 --- query
 query round_with_float_digits() {
-    match { $x: N } return { round($x.f, digits: 1.5) as r }
+    match { $x: N } return { round($x.f, digits: 1.5) as $r }
 }
 
 --- expect error: T7: `round`'s `digits` is an I64, I32 or U32, got F64

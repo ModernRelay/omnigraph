@@ -31,7 +31,7 @@ node Doc {
 --- query
 query nearest_matching_rows($q: Vector(4)) {
     match {
-      let $pop = { match { $d: Doc } where $d.n > 3 return { $d } },
+      let $pop = { match { $d: Doc, $d.n > 3 } return { $d } },
       from nearest($pop, $d.embedding, $q, k: 3) as $distance,
     }
     return { $d.slug }

@@ -117,7 +117,7 @@ build skipped for its size is counted again, up to the limit, by each such run.
 
 Existing full-text indexes are preserved, not merged. No query reads one, so
 their coverage is never pending and optimize never recommends the one-way
-[full-text rebuild](upgrade.md#query-language-gq-3). A vector index with no
+[full-text rebuild](upgrade.md#query-language). A vector index with no
 usable vectors stays pending; run optimize again once vectors exist.
 
 ## Build indexes

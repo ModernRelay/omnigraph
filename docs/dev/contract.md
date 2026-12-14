@@ -163,7 +163,9 @@ A mark after a statement says how far to trust it.
   properties and its own id; unkeyed edges of one type may join the same two
   nodes more than once, and a `@key` over the pair makes it one entity. An
   entity with no `@key` gets a new id unless its writer gives one, so the
-  same unkeyed row written twice is two entities.
+  same unkeyed row written twice is two entities. A stored entity's id,
+  its `@id` text, never changes, under any later identity scheme; this
+  promises the value, not the order of ties (`read:1`).
 - **Value:** a property holds a value of its declared type, or null. A value
   reads back as it was written: an integer exactly, at every door, and a
   `DateTime` to the millisecond in UTC. A float that is not finite is refused
@@ -275,11 +277,7 @@ in [Boundary](#boundary).
 holds always. It returns its whole answer within declared limits or refuses,
 and contention ends in a refusal after a bounded number of attempts; these
 hold while the store answers. A server over its load refuses, and says when
-to try again (or that only a configuration change helps); a bulk operation (`optimize`, `export`) first waits a bounded
-time for its turn and is kept from starvation, and a compute refusal names
-the class that refused (`serving` or `bulk`) and an estimate of when to come
-back taken from that class's recent hold times. Compute weight is a claim of
-cores, not a measure of them. When the store cannot be reached, every operation is refused:
+to try again. When the store cannot be reached, every operation is refused:
 none is served stale or queued.
 *Why:* nobody is watching to notice a hung or shortened answer.
 *Kept by:* invariant 11.
@@ -379,14 +377,23 @@ the guide has the full rules and this page keeps the promise.
    sort is a total order: its keys, then the identity (type and id) of every
    node and edge column in column order, then every other column's value in
    column order, nulls last, so rows that still tie are equal in every
-   column. A `limit` without `order` takes the first rows of that order
-   without the keys (`read:11`). A triple's written order is its edge's
-   declared direction, source first. A hop range is bounded and returns each
-   pair of start and end once, however many paths join them, for every end
-   whose shortest distance from the start lies in the range, so a range
-   above one hop never returns the start, through a self-loop or a cycle. A
-   single hop is the edge relation: a self-loop returns its start, and an
-   edge binding returns one row for each edge, parallel edges included `G16`.
+   column. The order of tied rows, within one type or across types, is
+   the same on the same data and release, and is not promised across
+   export and load, which numbers types afresh, or across a later change
+   of identity scheme. A `limit` without `order` takes the first rows of
+   that order without the keys (`read:11`), so which tied rows it keeps is
+   promised the same way. A triple's written order is its edge's declared
+   direction, source first. A triple returns one row for each distinct
+   pair of ends, however many edges join them; binding its edge makes the
+   unit the edge, one row for each edge, parallel edges included, and
+   never changes which pairs match. The
+   triples of one pattern match independently, so two of them can match
+   the same edge, and a read that means two different ends says so with
+   `!=`. A hop range is bounded and returns each pair of start and end
+   once, however many paths join them, for every end whose shortest
+   distance from the start lies in the range, so a range above one hop
+   never returns the start, through a self-loop or a cycle. A single hop
+   is the edge relation, so a self-loop returns its start `G16`.
 2. `read:2` On one branch, a read sees every commit acknowledged before the
    read began, whichever process answers and however the caller learned of
    the commit. So a client's requests see its own writes and never go back
@@ -441,13 +448,19 @@ the guide has the full rules and this page keeps the promise.
     skips nulls; over no rows `count` is 0, `collect` is the empty list and
     every other aggregate is null. A `sum` or `avg` is its values' exact total, divided by their
     count for `avg`, rounded once, so the order rows are read in never
-    changes it. An order key can place nulls with `nulls first` or `nulls last`.
+    changes it. A comparison treats `-0.0` and `0.0` as equal; a sort,
+    `distinct`, grouping, `min` and `max` keep them apart, `-0.0` first, so
+    `min` is the first value of an ascending sort and `max` the last. An order key can place nulls with `nulls first` or `nulls last`.
     `= null` and `!= null` are type errors whose fix is `is null`. Integer
     overflow, a zero divisor and a float result that is not finite are
-    typed errors, never a wrapped value, a null or NaN `G16`.
+    typed errors, never a wrapped value, a null or NaN, and whether a read
+    raises one is decided by its text, never by its plan: a term that can
+    fail is evaluated on exactly the rows the tests written before it keep
+    `G16`.
 11. `read:11` A read at a named commit returns the same rows every time,
-    whatever maintenance ran in between `G14`. Two values come from outside
-    the commit: `now()`, which is one clock reading for the whole request,
+    whatever maintenance ran in between `G14`, except the order of ties
+    `read:1` leaves unpromised across a change of identity scheme. Two values come
+    from outside the commit: `now()`, which is one clock reading for the whole request,
     and the vector of a `nearest` given text, which the embedding provider
     computes during the read.
 12. `read:12` A listing or comparison returned in pages answers every page
@@ -462,8 +475,8 @@ Full rules: [queries](../user/queries/index.md),
 
 ### write
 
-1. `write:1` A write is a series of groups. Each group selects with `match`
-   and `where` on the write's one starting commit, and its statements run
+1. `write:1` A write is a series of groups. Each group selects with its
+   `match`, tests included, on the write's one starting commit, and its statements run
    once per selected row, each seeing the rows the statements before it
    wrote. A group whose selection reads a type that an earlier group of the
    same write changed is refused (`T91`). An assigned value is an
@@ -509,6 +522,24 @@ Full rules: [queries](../user/queries/index.md),
    disconnects or stops waiting. A caller cannot cancel it, and nothing
    bounds how much later it lands. A caller that stopped waiting holds an
    unknown outcome (`E4`).
+8. `write:8` A `load` can be checked: it runs every validation and every key
+   and edge resolution the load would run, writes nothing, moves no head and
+   creates no branch, and reports what it would load and no commit. A check
+   refuses with the error the load would for everything it runs; the errors of
+   staging and publication, and a commit that lands between the check and the
+   load, are outside it. A load can set aside the faults one record carries
+   (a line that does not parse; an unknown type or property; a missing
+   required property or key, except that under `upsert` an omitted property
+   of a new key refuses the load, since whether the stored entity keeps it
+   depends on the stored row; a value its type, `@range`, `@check` or an enum
+   refuses), and each edge to a node it set aside, up to a bound, and still
+   publish one commit of the accepted records; a load that sets aside every
+   record publishes none and says so. With more rejects than the bound, or with
+   any fault of the set as a whole (a duplicate key, an edge whose endpoint
+   exists nowhere, a cardinality), it refuses and publishes nothing. It is
+   refused with `overwrite`. Every JSONL door answers one report: how the load
+   ended, counts per type, the commit, the rejected records by line, the
+   index states and stage timings.
 
 Full rules: [writes](writes.md), [mutations](../user/mutations/index.md).
 
@@ -683,7 +714,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G3` | `E7`, `maintain.changes`, `read:4` | Building a full-text index can change `bm25` scores, their order and a limited result | Invariant 7; [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft: `bm25` exact under every index state |
 | `G4` | Boundary, The store | Azure writes are a preview, and need a separate guard that admits one writer | [RFC 0029](../rfcs/0029-azure-blob-storage.md), accepted, in progress |
 | `G5` | `read+reclaim` | Nothing coordinates `cleanup` with a running read. A read of a commit the keep rule drops is refused as reclaimed if the removal came first, and can fail with an untyped error if the removal lands while it runs. No test covers it | Invariant 3 |
-| `G6` | `write.changes` | A write that selects nothing publishes nothing, but a write that changes no value still publishes a commit, and so does a load with no rows. After GQ 3 only a repeated `upsert`, `replace` or load row, or an `update` assigning a Blob, does: proving one unchanged costs reads on every run | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
+| `G6` | `write.changes` | A write that selects nothing publishes nothing, but a write that changes no value still publishes a commit, and so does a load with no rows. After GQ 3 only a repeated `upsert`, `replace` or load row, or an `update` assigning a Blob, does: proving one unchanged costs reads on every run. A `skip` load that rejected every record publishes none (`write:8`) | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 | `G7` | `E4` | Graph writes carry no request identity. Only a write with a named head or a keyed upsert is safe to send again, the second at the cost of a commit. Recorded operations do carry one | No design yet |
 | `G8` | `write:4` | There is no revert. Undo is a hand-written inverse commit, or a branch started at the earlier commit | No design yet |
 | `G9` | Definitions, Commit | A commit records its actor only | No design yet |
@@ -693,7 +724,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | `G14` | `read:1`, `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
-| `G16` | `read:1`, `read:3`, `read:4`, `read:10`, `read.refuses`, `write:1`, `write:2`, `write:5`, `E6` | The engine serves GQ 2. A keyed `insert` replaces the whole row, and there is no `upsert` or `replace`; load modes are `append`, `merge` (whole-row) and `overwrite`. An assigned value is a constant (a literal, a parameter or `now()`), so an increment is a read followed by a write with a named head, and a write is a list of statements with no groups. Null sorts first ascending and last descending. Sorted rows tie by binding ids only, and groups that tie come back in no stated order. A hop range returns its start through its own self-loop. A float `sum` or `avg` adds in `F64` in the order rows arrive. A past read is refused when a property it asks for was added or renamed since. A full-text search on a property that is not yet searchable is refused. There are no `nulls first` or `nulls last` options, and `= null` is a parse error. A write with a `match` needs only `change` | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
+| `G16` | `read:1`, `read:3`, `read:4`, `read:10`, `read.refuses`, `write:1`, `write:2`, `write:5`, `E6` | The engine serves GQ 2. A keyed `insert` replaces the whole row, and there is no `upsert` or `replace`; load modes are `append`, `merge` (whole-row) and `overwrite`. An assigned value is a constant (a literal, a parameter or `now()`), so an increment is a read followed by a write with a named head, and a write is a list of statements with no groups. Null sorts first ascending and last descending. Sorted rows tie by binding ids only, and groups that tie come back in no stated order. A hop range returns its start through its own self-loop. A float `sum` or `avg` adds in `F64` in the order rows arrive, and a grouped `min` or `max` over both zeros returns the one it met first. A past read is refused when a property it asks for was added or renamed since. A full-text search on a property that is not yet searchable is refused. There are no `nulls first` or `nulls last` options, and `= null` is a parse error. A write with a `match` needs only `change` | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 
 ## Decisions
 

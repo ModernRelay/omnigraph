@@ -813,18 +813,55 @@ pub(crate) fn finish_cluster_state_sync(
 /// The load route's body carries no address, so the caller names the graph.
 pub(crate) fn write_load_human(
     uri: &str,
-    payload: &GraphBatchLoadOutput,
+    payload: &LoadReportOutput,
     writer: &mut dyn Write,
 ) -> Result<()> {
+    match payload.status {
+        omnigraph_api_types::LoadStatus::Checked => writeln!(
+            writer,
+            "checked {} on branch {} with {}: {} entities across {} node types and {} edge types would load; nothing was written",
+            uri,
+            payload.branch,
+            payload.mode.as_str(),
+            payload.total_entities,
+            payload.nodes.len(),
+            payload.edges.len()
+        )?,
+        omnigraph_api_types::LoadStatus::NothingPublished => writeln!(
+            writer,
+            "loaded nothing into {} on branch {}: every record was rejected, so no commit was made",
+            uri, payload.branch
+        )?,
+        omnigraph_api_types::LoadStatus::Published => writeln!(
+            writer,
+            "loaded {} on branch {} with {}: {} entities across {} node types and {} edge types",
+            uri,
+            payload.branch,
+            payload.mode.as_str(),
+            payload.total_entities,
+            payload.nodes.len(),
+            payload.edges.len()
+        )?,
+    }
+    if payload.rejected_count > 0 {
+        writeln!(writer, "{} records rejected:", payload.rejected_count)?;
+        for record in payload.rejected.iter().take(20) {
+            writeln!(writer, "  line {}: {}", record.line, record.reason)?;
+        }
+        if payload.rejected_count > 20 {
+            writeln!(
+                writer,
+                "  ... {} more; --json lists the first {}",
+                payload.rejected_count - 20,
+                payload.rejected.len()
+            )?;
+        }
+    }
+    let timings = &payload.timings;
     writeln!(
         writer,
-        "loaded {} on branch {} with {}: {} entities across {} node types and {} edge types",
-        uri,
-        payload.branch,
-        payload.mode.as_str(),
-        payload.total_entities,
-        payload.nodes.len(),
-        payload.edges.len()
+        "timings: parse {} ms, validate {} ms, commit {} ms, total {} ms",
+        timings.parse_ms, timings.validate_ms, timings.commit_ms, timings.total_ms
     )?;
     if payload.branch_created {
         if let Some(base) = &payload.base_branch {
@@ -1167,14 +1204,14 @@ pub(crate) fn render_prop_type(prop_type: &omnigraph_compiler::PropType) -> Stri
     }
 }
 
-/// `analyzer = "english_v1", scorer = "none"`: the profile and scorer the
-/// index resolves to, an omitted analyzer or scorer named by its default.
+/// `analyzer: english_v1, scorer: none`: the profile and scorer the index
+/// resolves to, an omitted analyzer or scorer named by its default.
 fn render_full_text_analysis(
     analysis: Option<&omnigraph_compiler::schema::analysis::FullTextAnalysis>,
 ) -> String {
     let resolved = omnigraph_compiler::schema::analysis::FullTextAnalysis::resolved(analysis);
     format!(
-        "analyzer = \"{}\", scorer = \"{}\"",
+        "analyzer: {}, scorer: {}",
         resolved.profile(),
         resolved.scorer
     )
@@ -1185,25 +1222,7 @@ pub(crate) fn render_annotations(
 ) -> String {
     annotations
         .iter()
-        .map(|annotation| {
-            let mut args: Vec<String> = Vec::new();
-            // Values are parsed via `decode_string_literal` (quotes stripped), so
-            // re-quote them as string literals on render — otherwise a value with
-            // non-ident chars (e.g. `model=openai/text-embedding-3-large`) fails to
-            // round-trip back through the schema parser (`annotation_kwarg` wants a
-            // quoted `literal`, not a bare token).
-            if let Some(value) = &annotation.value {
-                args.push(format!("\"{}\"", value));
-            }
-            for (key, val) in &annotation.kwargs {
-                args.push(format!("{}=\"{}\"", key, val));
-            }
-            if args.is_empty() {
-                format!("@{}", annotation.name)
-            } else {
-                format!("@{}({})", annotation.name, args.join(", "))
-            }
-        })
+        .map(omnigraph_compiler::schema::parser::annotation_text)
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -2150,7 +2169,7 @@ mod tests {
         .unwrap();
         let refusals = omnigraph_compiler::query::check::check_source_all(
             &catalog,
-            r#"query q() { match { $c: Company } where $c.names = "x" and $c.slug = 3 return { $c } }"#,
+            r#"query q() { match { $c: Company, $c.names = "x" and $c.slug = 3 } return { $c } }"#,
         );
         let first = omnigraph_compiler::QueryDiagnostic::first_of(refusals).unwrap();
         let output = omnigraph_api_types::DiagnosticOutput::from(&first);
@@ -2160,9 +2179,9 @@ mod tests {
                 .chain(super::further_diagnostic_lines(&output))
                 .collect::<Vec<_>>(),
             [
-                "  --> line 1, column 41",
+                "  --> line 1, column 34",
                 "error[T3]: property `slug` has type String, which is not numeric, but got the number 3",
-                "  --> line 1, column 60",
+                "  --> line 1, column 53",
                 "  fix: \"3\"",
             ]
         );
@@ -2219,7 +2238,7 @@ mod tests {
         let rendered = render_annotations(std::slice::from_ref(&embed));
         assert_eq!(
             rendered,
-            r#"@embed("title", model="openai/text-embedding-3-large")"#
+            r#"@embed(title, model: "openai/text-embedding-3-large")"#
         );
 
         // The bug: an unquoted `model=openai/text-embedding-3-large` is not a
@@ -2855,7 +2874,8 @@ mod tests {
 
     #[test]
     fn load_human_preserves_branch_and_embedding_diagnostics() {
-        let mut output = omnigraph_api_types::GraphBatchLoadOutput {
+        let mut output = omnigraph_api_types::LoadReportOutput {
+            uri: None,
             branch: "work".to_string(),
             base_branch: Some("main".to_string()),
             branch_created: true,
@@ -2868,12 +2888,17 @@ mod tests {
             total_entities: 2,
             embedding_generation: Some(omnigraph_api_types::LoadEmbeddingGeneration::Unsupported),
             actor_id: None,
+            status: omnigraph_api_types::LoadStatus::Published,
             commit: None,
             indexes_not_current: None,
             index_check_error: None,
+            rejected_count: 0,
+            rejected: Vec::new(),
+            timings: Default::default(),
         };
         assert_human_format(
             "loaded graph on branch work with insert: 2 entities across 1 node types and 0 edge types\n\
+             timings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n\
              branch work created from main\n\
              Loads do not generate embeddings. Supplied vectors are preserved; omitted vectors follow schema nullability. Supply vectors in the input or prepare them with omnigraph embed.\n",
             |writer| super::write_load_human("graph", &output, writer),
@@ -2881,7 +2906,7 @@ mod tests {
         output.branch_created = false;
         output.embedding_generation = None;
         assert_human_format(
-            "loaded graph on branch work with insert: 2 entities across 1 node types and 0 edge types\n",
+            "loaded graph on branch work with insert: 2 entities across 1 node types and 0 edge types\ntimings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n",
             |writer| super::write_load_human("graph", &output, writer),
         );
         output.indexes_not_current = Some(vec![omnigraph_api_types::IndexStatusOutput {
@@ -2897,9 +2922,73 @@ mod tests {
         }]);
         assert_human_format(
             "loaded graph on branch work with insert: 2 entities across 1 node types and 0 edge types\n\
+             timings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n\
              1 declared indexes are not current, so lookups on them scan; see `omnigraph index status` (build: `omnigraph index build`, a served cluster: the `optimize` operation):\n\
              \x20 node Doc, property id (btree): missing, 0 entities indexed, 2 not\n",
             |writer| super::write_load_human("graph", &output, writer),
+        );
+    }
+
+    #[test]
+    fn load_human_reports_a_check_the_rejected_records_and_the_timings() {
+        let mut output = omnigraph_api_types::LoadReportOutput {
+            uri: None,
+            branch: "main".to_string(),
+            base_branch: None,
+            branch_created: false,
+            mode: omnigraph::loader::LoadMode::Replace,
+            nodes: vec![omnigraph_api_types::GraphBatchDeclarationOutput {
+                name: "Doc".to_string(),
+                entities_loaded: 2,
+            }],
+            edges: Vec::new(),
+            total_entities: 2,
+            embedding_generation: None,
+            actor_id: None,
+            status: omnigraph_api_types::LoadStatus::Checked,
+            commit: None,
+            indexes_not_current: None,
+            index_check_error: None,
+            rejected_count: 1,
+            rejected: vec![omnigraph_api_types::RejectedRecordOutput {
+                line: 3,
+                reason: "unknown node type 'Nope'".to_string(),
+            }],
+            timings: omnigraph_api_types::LoadTimingsOutput {
+                parse_ms: 1,
+                validate_ms: 2,
+                commit_ms: 0,
+                total_ms: 3,
+            },
+        };
+        assert_human_format(
+            "checked graph on branch main with replace: 2 entities across 1 node types and 0 edge types would load; nothing was written\n\
+             1 records rejected:\n\
+             \x20 line 3: unknown node type 'Nope'\n\
+             timings: parse 1 ms, validate 2 ms, commit 0 ms, total 3 ms\n",
+            |writer| super::write_load_human("graph", &output, writer),
+        );
+        output.status = omnigraph_api_types::LoadStatus::NothingPublished;
+        output.total_entities = 0;
+        output.rejected_count = 1;
+        assert_human_format(
+            "loaded nothing into graph on branch main: every record was rejected, so no commit was made\n\
+             1 records rejected:\n\
+             \x20 line 3: unknown node type 'Nope'\n\
+             timings: parse 1 ms, validate 2 ms, commit 0 ms, total 3 ms\n",
+            |writer| super::write_load_human("graph", &output, writer),
+        );
+        output.status = omnigraph_api_types::LoadStatus::Published;
+        output.rejected_count = 25;
+        let text = {
+            let mut bytes = Vec::new();
+            super::write_load_human("graph", &output, &mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(text.starts_with("loaded graph on branch main"), "{text}");
+        assert!(
+            text.contains("... 5 more; --json lists the first 1"),
+            "{text}"
         );
     }
 

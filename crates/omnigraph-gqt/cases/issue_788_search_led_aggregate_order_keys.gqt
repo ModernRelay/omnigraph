@@ -25,8 +25,8 @@ node Doc {
 --- query
 query largest_group($t: String) {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.text, $t) as $score }
-    return { $d.kind, count($d) as n }
-    order { n desc }
+    return { $d.kind, count($d) as $n }
+    order { $n desc }
     limit 1
 }
 
@@ -43,8 +43,8 @@ n: I64
 --- query
 query smallest_group($t: String) {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.text, $t) as $score }
-    return { $d.kind, count($d) as n }
-    order { n asc }
+    return { $d.kind, count($d) as $n }
+    order { $n asc }
     limit 1
 }
 
@@ -61,8 +61,8 @@ n: I64
 --- query
 query every_group_ordered($t: String) {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.text, $t) as $score }
-    return { $d.kind, count($d) as n }
-    order { n desc }
+    return { $d.kind, count($d) as $n }
+    order { $n desc }
     limit 10
 }
 
@@ -79,9 +79,9 @@ n: I64
 
 --- query
 query fused_largest_group($t: String) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "needle needle"), k: 60) as $score, $d: Doc }
-    return { $d.kind, count($d) as n }
-    order { n desc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "needle needle"), rank_constant: 60) as $score, $d: Doc }
+    return { $d.kind, count($d) as $n }
+    order { $n desc }
     limit 1
 }
 
@@ -97,9 +97,9 @@ n: I64
 
 --- query
 query fused_smallest_group($t: String) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "needle needle"), k: 60) as $score, $d: Doc }
-    return { $d.kind, count($d) as n }
-    order { n asc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(bm25($all, $d.text, $t), bm25($all, $d.text, "needle needle"), rank_constant: 60) as $score, $d: Doc }
+    return { $d.kind, count($d) as $n }
+    order { $n asc }
     limit 1
 }
 

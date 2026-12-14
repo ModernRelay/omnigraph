@@ -269,7 +269,7 @@ async fn schema_apply_peak(rows: usize) -> usize {
     let (applied, peak) = peak_above_baseline(async {
         db.apply_schema(
             "node Doc {\n    slug: String @key\n    content: Blob?\n    \
-             name: String? @rename_from(\"label\")\n    note: String?\n}\n",
+             name: String? @rename_from(label)\n    note: String?\n}\n",
         )
         .await?;
         db.apply_schema("node Doc {\n    slug: String @key\n    content: Blob?\n}\n")

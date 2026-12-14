@@ -1,5 +1,5 @@
 //! What a full-text analyzer profile emits, and the measured fingerprint that
-//! proves it (the GQ 3 RFC, section 4, Schema: Text, and RFC 0043).
+//! proves it (the query language RFC, section 4, Schema: Text, and RFC 0043).
 //!
 //! A profile has two implementations in this binary:
 //!
@@ -69,7 +69,7 @@ pub fn native_build() -> NativeBuild {
 
 /// The Lance parameters `profile` builds a full-text segment with, which are
 /// also the tokenizer of its profile analyzer. Every parameter is set
-/// explicitly (the GQ 3 RFC, section 4: no unspecified Lance default is part
+/// explicitly (the query language RFC, section 4: no unspecified Lance default is part
 /// of a profile), including the stop list, which is the profile's checked-in
 /// list, never Lance's default, and the posting block size and format, so
 /// neither Lance's defaults nor `LANCE_FTS_FORMAT_VERSION` can change it.

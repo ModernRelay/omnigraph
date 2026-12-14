@@ -56,14 +56,13 @@ const BLOCK: &str = r#"
             $s0: Source,
             $t0: Touchpoint,
             $t0 touchpointOnSource $s0,
-            $t0 touchpointByIdentity $x
-            where $s0.slug = $excludeFORCE
+            $t0 touchpointByIdentity $x, $s0.slug = $excludeFORCE
         }
 "#;
 
 const RETURN: &str = r#"
-    return { $x.slug, count($t) as repos, max($t.observed_at) as latest }
-    order { repos desc }
+    return { $x.slug, count($t) as $repos, max($t.observed_at) as $latest }
+    order { $repos desc }
     limit 500
 "#;
 
@@ -72,7 +71,7 @@ const RETURN: &str = r#"
 fn reads() -> [(&'static str, String); 3] {
     let query = |block: &str| {
         format!(
-            "query lookalikes($channel: String, $since: DateTime, $exclude: String) {{\n    match {{{OUTER}    }}\n    where {WHERE}{block}{RETURN}}}"
+            "query lookalikes($channel: String, $since: DateTime, $exclude: String) {{\n    match {{{OUTER}, {WHERE}{block}{RETURN}    }}}}"
         )
     };
     [

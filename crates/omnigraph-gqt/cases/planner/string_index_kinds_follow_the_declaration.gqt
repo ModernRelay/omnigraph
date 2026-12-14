@@ -49,8 +49,7 @@ node FullText {
 
 --- query
 query key_only_contains() {
-    match { $n: KeyOnly }
-    where contains($n.text, "engine")
+    match { $n: KeyOnly, contains($n.text, "engine") }
     return { $n.text }
 }
 
@@ -66,8 +65,7 @@ scan KeyOnly as $n: access sequential
 
 --- query
 query plain_contains() {
-    match { $n: Plain }
-    where contains($n.text, "engine")
+    match { $n: Plain, contains($n.text, "engine") }
     return { $n.text }
 }
 
@@ -83,8 +81,7 @@ scan Plain as $n: access index_probe text ngram
 
 --- query
 query key_indexed_contains() {
-    match { $n: KeyIndexed }
-    where contains($n.text, "engine")
+    match { $n: KeyIndexed, contains($n.text, "engine") }
     return { $n.text }
 }
 
@@ -100,8 +97,7 @@ scan KeyIndexed as $n: access index_probe text ngram
 
 --- query
 query full_text_contains() {
-    match { $n: FullText }
-    where contains($n.text, "engine")
+    match { $n: FullText, contains($n.text, "engine") }
     return { $n.text }
 }
 
@@ -117,8 +113,7 @@ scan FullText as $n: access index_probe text ngram
 
 --- query
 query key_only_range() {
-    match { $n: KeyOnly }
-    where $n.text > "c"
+    match { $n: KeyOnly, $n.text > "c" }
     return { $n.text }
 }
 
@@ -134,8 +129,7 @@ scan KeyOnly as $n: access index_probe text btree
 
 --- query
 query key_only_matches() {
-    match { $n: KeyOnly }
-    where match_terms($n.text, terms("engine", mode: any))
+    match { $n: KeyOnly, match_terms($n.text, terms("engine", mode: any)) }
     return { $n.text }
 }
 
@@ -148,8 +142,7 @@ n.text: String
 
 --- query
 query plain_matches() {
-    match { $n: Plain }
-    where match_terms($n.text, terms("engine", mode: any))
+    match { $n: Plain, match_terms($n.text, terms("engine", mode: any)) }
     return { $n.text }
 }
 
@@ -162,8 +155,7 @@ n.text: String
 
 --- query
 query key_indexed_matches() {
-    match { $n: KeyIndexed }
-    where match_terms($n.text, terms("engine", mode: any))
+    match { $n: KeyIndexed, match_terms($n.text, terms("engine", mode: any)) }
     return { $n.text }
 }
 
@@ -176,8 +168,7 @@ n.text: String
 
 --- query
 query full_text_matches() {
-    match { $n: FullText }
-    where match_terms($n.text, terms("engine", mode: any))
+    match { $n: FullText, match_terms($n.text, terms("engine", mode: any)) }
     return { $n.text }
 }
 

@@ -22,7 +22,7 @@ node Person {
 
 --- query
 query pushed_not_contains() {
-    match { $p: Person } where not (contains($p.name, "li"))
+    match { $p: Person, not (contains($p.name, "li")) }
     return { $p.slug }
 }
 
@@ -38,7 +38,7 @@ scan Person as $p: filter reads [p.name]
 
 --- query
 query pushed_not_starts_with() {
-    match { $p: Person } where not (starts_with($p.name, "a"))
+    match { $p: Person, not (starts_with($p.name, "a")) }
     return { $p.slug }
 }
 
@@ -50,7 +50,7 @@ p.slug: String
 
 --- query
 query pushed_not_list_contains() {
-    match { $p: Person } where not ("rust" in $p.tags)
+    match { $p: Person, not ("rust" in $p.tags) }
     return { $p.slug }
 }
 
@@ -62,7 +62,7 @@ p.slug: String
 
 --- query
 query null_parameter_needle($needle: String?) {
-    match { $p: Person } where not (contains($p.name, $needle))
+    match { $p: Person, not (contains($p.name, $needle)) }
     return { $p.slug }
 }
 
@@ -76,8 +76,7 @@ p.slug: String
 
 --- query
 query residual_not_contains() {
-    match { $p: Person, $q: Person }
-    where $q.slug = "a" and not (contains($p.name, $q.name))
+    match { $p: Person, $q: Person, $q.slug = "a" and not (contains($p.name, $q.name)) }
     return { $p.slug }
 }
 
@@ -93,8 +92,7 @@ filter reads [p.name, q.name]
 
 --- query
 query residual_not_starts_with() {
-    match { $p: Person, $q: Person }
-    where $q.slug = "b" and not (starts_with($p.name, $q.name))
+    match { $p: Person, $q: Person, $q.slug = "b" and not (starts_with($p.name, $q.name)) }
     return { $p.slug }
 }
 
@@ -106,8 +104,7 @@ p.slug: String
 
 --- query
 query residual_not_list_contains() {
-    match { $p: Person, $q: Person }
-    where $q.slug = "a" and not ($q.name in $p.tags)
+    match { $p: Person, $q: Person, $q.slug = "a" and not ($q.name in $p.tags) }
     return { $p.slug }
 }
 

@@ -28,7 +28,7 @@ node Doc {
 
 --- query
 query kept_nearest($q: Vector(4)) {
-    match { let $pop = { match { $d: Doc } where $d.keep = true return { $d } }, from nearest($pop, $d.embedding, $q, k: 5) as $distance }
+    match { let $pop = { match { $d: Doc, $d.keep = true } return { $d } }, from nearest($pop, $d.embedding, $q, k: 5) as $distance }
     return { $d.slug }
     order { $distance }
     limit 5

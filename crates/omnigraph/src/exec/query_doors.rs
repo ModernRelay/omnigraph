@@ -330,6 +330,7 @@ impl Session {
             catalog: &catalog,
             graph_index: Arc::new(graph_index),
             load: None,
+            planned: Default::default(),
         };
         engine::execute(accepted, &context).await
     }
@@ -384,7 +385,7 @@ impl Omnigraph {
     /// or `explain` over one), cached in `ReadCaches::compiled_queries`; errors are
     /// never cached. A hit needs the memoized catalog `Arc` of the schema gate.
     ///
-    /// A declaration whose `@budget(plan = n)` is above the session's
+    /// A declaration whose `@budget(plan: n)` is above the session's
     /// `plan_budget_limit` is refused (`T89`) before it is compiled; a cached
     /// one is admitted against the session's ceiling too, since the cache
     /// spans sessions.

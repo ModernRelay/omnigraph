@@ -21,7 +21,7 @@ node Person {
 --- query
 query null_operands($tags: [String]?, $name: String?, $flag: Bool?) {
     match { $p: Person }
-    return { "a" in $tags as present, $name = "a" as same_name, $flag = true as same_flag, starts_with($name, "a") as prefixed }
+    return { "a" in $tags as $present, $name = "a" as $same_name, $flag = true as $same_flag, starts_with($name, "a") as $prefixed }
 }
 
 --- params
@@ -39,7 +39,7 @@ prefixed: Bool?
 --- query
 query bound_list($tags: [String]?) {
     match { $p: Person }
-    return { "a" in $tags as present }
+    return { "a" in $tags as $present }
 }
 
 --- params

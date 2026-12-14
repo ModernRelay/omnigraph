@@ -22,8 +22,7 @@ node Matter {
 
 --- query
 query cites() {
-    match { $p: Paper, let $ms = { match { $m: Matter } return { $m } }, from $ms }
-    where contains($p.text, $m.number)
+    match { $p: Paper, let $ms = { match { $m: Matter } return { $m } }, from $ms, contains($p.text, $m.number) }
     return { $p.slug, $m.number }
 }
 --- expect unordered

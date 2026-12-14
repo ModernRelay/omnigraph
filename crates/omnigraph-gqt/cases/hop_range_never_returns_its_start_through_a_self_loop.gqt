@@ -27,8 +27,7 @@ edge Knows: Person -> Person
 
 --- query
 query the_single_hop_returns_the_start() {
-    match { $p: Person, $p knows $q }
-    where $p.handle = "p1"
+    match { $p: Person, $p knows $q, $p.handle = "p1" }
     return { $q.handle }
 }
 
@@ -41,8 +40,7 @@ q.handle: String
 
 --- query
 query a_range_never_returns_the_start() {
-    match { $p: Person, $p knows{1,2} $q }
-    where $p.handle = "p1"
+    match { $p: Person, $p knows{1,2} $q, $p.handle = "p1" }
     return { $q.handle }
 }
 
@@ -54,8 +52,7 @@ q.handle: String
 
 --- query
 query a_range_from_the_second_hop() {
-    match { $p: Person, $p knows{2,3} $q }
-    where $p.handle = "p1"
+    match { $p: Person, $p knows{2,3} $q, $p.handle = "p1" }
     return { $q.handle }
 }
 

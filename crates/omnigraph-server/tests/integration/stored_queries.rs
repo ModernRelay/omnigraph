@@ -15,7 +15,7 @@ use crate::support::*;
 #[tokio::test(flavor = "multi_thread")]
 async fn stored_wildcard_keeps_both_authorization_gates_issue_659() {
     let source = r#"query neighbors() {
-        match { $p: Person, $f: Person, $p * $f } where $p.name = "Alice"
+        match { $p: Person, $f: Person, $p * $f, $p.name = "Alice" }
         return { $f.name }
     }"#;
     let (_temp, app) = app_with_stored_queries(
@@ -150,7 +150,7 @@ async fn server_boots_with_a_valid_stored_query_registry() {
     let graph = graph_path(temp.path());
     let registry = stored_query_registry(&[(
         "find_person",
-        "query find_person($name: String) { match { $p: Person } where $p.name = $name return { $p.age } }",
+        "query find_person($name: String) { match { $p: Person, $p.name = $name } return { $p.age } }",
         false,
     )]);
     let state = AppState::open_single_with_queries(
@@ -430,7 +430,7 @@ async fn a_stored_query_that_fails_to_compile_is_unavailable_and_the_graph_serve
         // the grammar refuses (`||` is an admitted spelling of `concat`).
         (
             "shout",
-            "query shout() { match { $p: Person } where $p.name == \"Alice\" return { $p.name } }",
+            "query shout() { match { $p: Person, $p.name == \"Alice\" } return { $p.name } }",
             true,
         ),
         // One file of three declarations, each available on its own: the
@@ -465,7 +465,7 @@ async fn a_stored_query_that_fails_to_compile_is_unavailable_and_the_graph_serve
         .iter()
         .find(|q| q["name"] == "old_mate")
         .unwrap();
-    assert_eq!(old_mate["diagnostic"]["code"], "Q010", "{old_mate}");
+    assert_eq!(old_mate["diagnostic"]["code"], "Q016", "{old_mate}");
     assert_eq!(
         old_mate["diagnostic"]["position"]["line"], 7,
         "the refusal is placed in the file: {old_mate}"
@@ -535,7 +535,7 @@ async fn a_stored_query_that_fails_to_compile_is_unavailable_and_the_graph_serve
 
 /// A stored-query file whose declarations compile one by one: a refused
 /// declaration (line 7) and its caller sit beside one that serves.
-const MIXED_GQ: &str = "query fine_mate() {\n  match { $p: Person }\n  return { $p.name }\n}\n\nquery old_mate() {\n  match { $p: Person { name: \"Alice\" } }\n  return { $p }\n}\n\nquery calls_old() {\n  match { from old_mate() }\n  return { $p.name }\n}\n";
+const MIXED_GQ: &str = "query fine_mate() {\n  match { $p: Person }\n  return { $p.name }\n}\n\nquery old_mate() {\n  match { $p: Person  $p.name = \"Alice\" }\n  return { $p }\n}\n\nquery calls_old() {\n  match { from old_mate() }\n  return { $p.name }\n}\n";
 
 /// The strict registry keeps today's behavior: one stored query that fails
 /// to compile refuses the graph.
@@ -581,7 +581,7 @@ async fn a_strict_registry_refuses_boot_on_type_broken_stored_query() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invoke_stored_read_returns_rows() {
-    const RANKED_PEOPLE_GQ: &str = "query ranked_people($q: String) { match { let $pop = { match { $p: Person } return { $p } }, from bm25($pop, $p.name, $q) as $score } return { $p.name, $score as relevance } order { $score desc } limit 2 }";
+    const RANKED_PEOPLE_GQ: &str = "query ranked_people($q: String) { match { let $pop = { match { $p: Person } return { $p } }, from bm25($pop, $p.name, $q) as $score } return { $p.name, $score as $relevance } order { $score desc } limit 2 }";
     let (_temp, app) = app_with_stored_queries(
         &[
             ("find_person", FIND_PERSON_GQ, false),
@@ -1096,7 +1096,7 @@ async fn list_queries_returns_only_exposed_with_typed_params() {
             ),
             (
                 "people_named",
-                "query people_named($note: String?, $name: String = \"Alice\") { match { $p: Person } where $p.name = $name return { $p.name } }",
+                "query people_named($note: String?, $name: String = \"Alice\") { match { $p: Person, $p.name = $name } return { $p.name } }",
                 true,
             ),
             (
@@ -1182,7 +1182,7 @@ async fn list_queries_surfaces_query_description_and_instruction() {
     let described = "query described($name: String) \
         @description(\"Find a person by exact name.\") \
         @instruction(\"Use for exact lookups; prefer search for fuzzy matches.\") \
-        { match { $p: Person } where $p.name = $name return { $p.age } }";
+        { match { $p: Person, $p.name = $name } return { $p.age } }";
     let (_temp, app) = app_with_stored_queries(
         &[
             ("described", described, true),
@@ -1349,7 +1349,7 @@ async fn invoke_stored_mutation_graph_commit_precondition_issue_365() {
     assert_receipt_commit_matches_get(&app, &body, "t-full").await;
 }
 
-const OLDER_OR_NAMED_GQ: &str = "query older_or_named($name: String) { match { $p: Person } where ($p.age > 30 or $p.name = $name) return { $p.name } }";
+const OLDER_OR_NAMED_GQ: &str = "query older_or_named($name: String) { match { $p: Person, ($p.age > 30 or $p.name = $name) } return { $p.name } }";
 
 /// A stored query whose predicate is a disjunction answers with the rows of
 /// both arms.
@@ -1431,7 +1431,7 @@ async fn registry_rewritten_away_from_reserved_words_reloads_without_quarantine(
                 && detail.contains("error[Q005] at line 1, column ")
                 && detail.contains("cannot be a return alias")
                 && detail.contains("edits: bytes ")
-                && detail.matches("\"and_\"").count() == 2
+                && detail.matches("\"$and_\"").count() == 2
         }),
         "{details:?}"
     );
@@ -1504,12 +1504,12 @@ graphs:
     .unwrap();
     std::fs::write(
         rewritten.path().join("mutations.gq"),
-        "query add_person($slug: String, $n: I64) { replace Person { slug: $slug, conj: $n } }\nquery clear_flag() { match { $x: Person } where $x.conj = 1  update $x set { conj: 0 } }\n",
+        "query add_person($slug: String, $n: I64) { replace Person { slug: $slug, conj: $n } }\nquery clear_flag() { match { $x: Person, $x.conj = 1 }  update $x set { conj: 0 } }\n",
     )
     .unwrap();
     std::fs::write(
         rewritten.path().join("reads.gq"),
-        "query by_conj() { match { $p: Person } return { $p.slug, $p.conj as conj } order { conj } }\n",
+        "query by_conj() { match { $p: Person } return { $p.slug, $p.conj as $conj } order { $conj } }\n",
     )
     .unwrap();
     std::fs::write(rewritten.path().join("cluster.yaml"), cluster_yaml).unwrap();

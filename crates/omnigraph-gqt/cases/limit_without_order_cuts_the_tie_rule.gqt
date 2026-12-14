@@ -94,7 +94,7 @@ p: Person
 query values_after_references() {
     match {
       $p: Person,
-      from { match { $q: Person } return distinct { $q.city as c } },
+      from { match { $q: Person } return distinct { $q.city as $c } },
     }
     return { $p.name, $c }
     limit 3
