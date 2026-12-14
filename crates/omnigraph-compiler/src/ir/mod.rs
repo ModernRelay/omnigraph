@@ -995,6 +995,38 @@ mod render_tests {
         ] {
             assert!(leaf.check_types().is_err());
         }
+        // A literal reaches the exact carrier only by widening an integer
+        // type. A float literal has no exact-carrier cast, whatever its
+        // members: the validator refuses what the evaluator cannot build.
+        let exact_list = ExprType::ExactInteger {
+            list: true,
+            nullable: false,
+        };
+        let list_literal = |scalar, items| {
+            IRExpr::Literal(
+                Literal::List(items),
+                ExprType::from_prop(&PropType::list_of(scalar, false)),
+            )
+        };
+        for (literal, valid) in [
+            (
+                list_literal(
+                    crate::types::ScalarType::I64,
+                    vec![Literal::Integer(-1), Literal::Integer(2)],
+                ),
+                true,
+            ),
+            (
+                list_literal(crate::types::ScalarType::F64, vec![Literal::Float(2.0)]),
+                false,
+            ),
+        ] {
+            let cast = IRExpr::Cast {
+                expr: Box::new(literal),
+                ty: exact_list.clone(),
+            };
+            assert_eq!(cast.check_types().is_ok(), valid, "{cast:?}");
+        }
     }
 
     #[test]

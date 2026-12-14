@@ -343,17 +343,43 @@ mod tests {
             .unwrap();
         assert_eq!(values.values(), &[9_007_199_254_740_993, 2]);
 
-        let exact = IRExpr::Cast {
+        // A literal reaches the exact carrier only by widening an integer
+        // type; the evaluator refuses the float cast the validator refuses.
+        let exact = |items, scalar| IRExpr::Cast {
             expr: Box::new(IRExpr::Literal(
-                Literal::List(vec![Literal::Float(2.0)]),
-                ExprType::from_prop(&PropType::list_of(ScalarType::F64, false)),
+                Literal::List(items),
+                ExprType::from_prop(&PropType::list_of(scalar, false)),
             )),
             ty: ExprType::ExactInteger {
                 list: true,
                 nullable: false,
             },
         };
-        assert!(evaluate_constant_array(&exact, &ParamMap::new()).is_err());
+        let widened = evaluate_constant_array(
+            &exact(
+                vec![Literal::Integer(-1), Literal::Integer(2)],
+                ScalarType::I64,
+            ),
+            &ParamMap::new(),
+        )
+        .unwrap();
+        let widened = widened
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap()
+            .value(0);
+        let widened = widened
+            .as_any()
+            .downcast_ref::<arrow_array::Decimal128Array>()
+            .unwrap();
+        assert_eq!(widened.values(), &[-1, 2]);
+        assert!(
+            evaluate_constant_array(
+                &exact(vec![Literal::Float(2.0)], ScalarType::F64),
+                &ParamMap::new()
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -194,7 +194,9 @@ fn numeric_cast_shape(source: &ExprType, target: &ExprType) -> bool {
 }
 
 /// Literal narrowing is legal only when every member, as written, is exact in
-/// the target domain. Parameter payloads never participate in this proof.
+/// the target domain. Parameter payloads never participate in this proof. The
+/// exact carrier has no literal form, so a literal reaches it only by the
+/// widening of an integer type that `cast_allowed` admits.
 pub fn cast_expr_allowed(expr: &IRExpr, target: &ExprType) -> bool {
     if cast_allowed(expr.ty(), target) {
         return true;
@@ -298,8 +300,8 @@ pub fn block(left: BlockAggregateExpr, op: CompOp, right: IRExpr) -> Result<Subq
 
 /// Round trips judge each member as written. An Integer member of a list
 /// unified to F64 is its integer, not its F64 rounding: the engine builds a
-/// cast literal from its written members at the target type, so the proof
-/// and the value it admits agree.
+/// narrowed literal from its written members at the target type, so the proof
+/// and the value it admits agree. No literal narrows to the exact carrier.
 fn literal_round_trips(value: &Literal, target: Domain) -> bool {
     match value {
         Literal::Null => true,
@@ -313,9 +315,8 @@ fn literal_round_trips(value: &Literal, target: Domain) -> bool {
 }
 
 fn integer_round_trips(value: i128, target: Domain) -> bool {
-    use Domain::{Exact, Scalar};
+    use Domain::Scalar;
     match target {
-        Exact => true,
         Scalar(ScalarType::I32) => i32::try_from(value).is_ok(),
         Scalar(ScalarType::I64) => i64::try_from(value).is_ok(),
         Scalar(ScalarType::U32) => u32::try_from(value).is_ok(),
@@ -330,7 +331,7 @@ fn float_round_trips(value: f64, target: Domain) -> bool {
     if !value.is_finite() {
         return false;
     }
-    use Domain::{Exact, Scalar};
+    use Domain::Scalar;
     let range = match target {
         Scalar(ScalarType::F64) => return true,
         Scalar(ScalarType::F32) => return f64::from(value as f32).to_bits() == value.to_bits(),
@@ -338,7 +339,6 @@ fn float_round_trips(value: f64, target: Domain) -> bool {
         Scalar(ScalarType::I64) => (-2_f64.powi(63), 2_f64.powi(63)),
         Scalar(ScalarType::U32) => (0.0, 2_f64.powi(32)),
         Scalar(ScalarType::U64) => (0.0, 2_f64.powi(64)),
-        Exact => (-1e38, 1e38),
         _ => return false,
     };
     value.fract() == 0.0

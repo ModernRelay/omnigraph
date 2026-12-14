@@ -272,34 +272,22 @@ pub(super) fn cast_array(array: &ArrayRef, source: &IRExpr, target: &ExprType) -
     cast_recorded_array(array, source.ty(), target)
 }
 
-/// A recorded cast of a literal builds the literal's written members at the
-/// target type. `cast_expr_allowed` proves the narrowing on those members as
-/// written, so a list that mixes integers and floats is never rounded through
-/// its unified `F64` type first: `[9007199254740993, 2.0]` narrowed to `I64`
-/// keeps 9007199254740993. A widening builds the same values the array cast
-/// would. The internal exact-integer carrier has no literal form, so a cast to
-/// it casts the literal's array, which is exact only for an integer literal.
+/// A recorded cast of a literal. A widening converts the literal built at its
+/// own type, as for any other expression; it is the only cast to the exact
+/// carrier. A narrowing is admitted only when every member, as written, is
+/// exact in the target (`cast_expr_allowed`), so it builds those members at
+/// the target: a list that mixes integers and floats is never rounded through
+/// its unified `F64` type, and `[9007199254740993, 2.0]` narrowed to `I64`
+/// keeps 9007199254740993.
 pub(super) fn cast_literal(
     literal: &Literal,
     source: &IRExpr,
     target: &ExprType,
     rows: usize,
 ) -> Result<ArrayRef> {
-    if matches!(target, ExprType::ExactInteger { .. }) {
-        if !matches!(
-            source.ty(),
-            ExprType::Value {
-                scalar: ScalarType::I32 | ScalarType::I64 | ScalarType::U32 | ScalarType::U64,
-                ..
-            }
-        ) {
-            return Err(OmniError::manifest_internal(format!(
-                "a {} literal has no exact-integer cast",
-                source.ty().spelling()
-            )));
-        }
+    if omnigraph_compiler::ir::coerce::cast_allowed(source.ty(), target) {
         let values = typed_literal_to_array(literal, source.ty(), rows)?;
-        return cast_array(&values, source, target);
+        return cast_recorded_array(&values, source.ty(), target);
     }
     if !omnigraph_compiler::ir::coerce::cast_expr_allowed(source, target) {
         return Err(OmniError::manifest_internal(format!(
