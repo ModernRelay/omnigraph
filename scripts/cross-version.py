@@ -73,6 +73,7 @@ BULLETS = {
     "language.accepted-item-beside-aggregates": "Language: a Boolean or property item beside aggregates (`T9`, `T58`) is accepted.",
     "language.accepted-lexical-under-not-or": "Language: a lexical predicate under `not` or `or` (`T38`) is accepted.",
     "language.diagnostic": "Language: no GQ 2 text compiles after the break; it fails with its diagnostic, whose printed fix an agent applies.",
+    "schema.reserved-edge-renamed": "Schema: an edge named with a reserved word, `edge In`, is refused in a schema being admitted and respelled once under `@rename_from`, which keeps its identity and data; a row naming the edge's type names the new one.",
     "results.index-state": "Results: rows change where GQ 2's answer depended on index state.",
     "results.letter-case": "Results: rows change where GQ 2's answer depended on letter case.",
     "results.full-text-analysis": "Results: rows change on every full-text field where GQ 2's analysis differs from its profile (`english_v1` by default: the token filter, the stop list's stems and NFC).",
