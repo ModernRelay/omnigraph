@@ -1,7 +1,7 @@
 import GQ.Spec.Observe
 
 /-!
-The single hop, with and without its edge (the GQ 3 RFC, section 2,
+The single hop, with and without its edge (the query language RFC, section 2,
 `Expand`): `$a $k:e $b` gives one row per edge, `$a e $b` one row per
 endpoint pair.
 

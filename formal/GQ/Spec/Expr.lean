@@ -2,7 +2,7 @@ import GQ.Data.List
 import GQ.Spec.Snapshot
 
 /-!
-Scalar expressions (the GQ 3 RFC, section 2, "Scalar expressions" and
+Scalar expressions (the query language RFC, section 2, "Scalar expressions" and
 "Arithmetic"): three-valued logic, the guards `and`, `or`, `if` and `coalesce`,
 comparison, and arithmetic whose failures are typed errors that keep their
 place.

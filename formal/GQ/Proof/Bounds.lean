@@ -2,7 +2,7 @@ import GQ.Proof.Order
 import GQ.Proof.Expand
 
 /-!
-Row bounds (the GQ 3 RFC, section 2, the operator table's "Cardinality"
+Row bounds (the query language RFC, section 2, the operator table's "Cardinality"
 column; axiom A1): every operator's output is bounded by its input, which is
 what makes a read's cost a function of its plan and the snapshot.
 

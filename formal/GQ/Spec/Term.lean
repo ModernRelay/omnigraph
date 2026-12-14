@@ -1,7 +1,7 @@
 import GQ.Spec.Value
 
 /-!
-The core IR (the GQ 3 RFC, section 2): the Lean mirror of
+The core IR (the query language RFC, section 2): the Lean mirror of
 `crates/omnigraph-compiler/src/ir/core.rs` and of the bound expression it
 holds (`ir/expr.rs`).
 

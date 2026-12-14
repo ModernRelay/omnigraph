@@ -10,7 +10,7 @@ This directory is a Lean 4 package, `gq`, that holds three things:
 
 1. **A specification.** `GQ/Spec` mirrors the core IR
    (`crates/omnigraph-compiler/src/ir/core.rs`, `ir/expr.rs`) and evaluates it
-   from the operator table of [the GQ 3 RFC](../docs/rfcs/2026-11-07-gq-3.md),
+   from the operator table of [the query language RFC](../docs/rfcs/2026-11-07-gq-3.md),
    section 2: `eval : Ctx → Row → Term → Except Error (List Row)`.
 2. **Proofs.** `GQ/Proof` proves laws of that evaluator for every snapshot, row
    and term, with no `sorry`, `axiom` or `native_decide`.

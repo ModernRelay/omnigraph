@@ -3,7 +3,7 @@ import GQ.Spec.Expr
 /-!
 Binding: which written value a declared parameter accepts, and the value it
 then holds (invariant 9: binding validates every declared parameter,
-including an unused one; the GQ 3 RFC and the user guide state the rule for
+including an unused one; the query language RFC and the user guide state the rule for
 a missing argument, a default and null).
 
 This file is the rule, stated once. It has three parts, and nothing outside

@@ -2,7 +2,7 @@ import GQ.Spec.Expr
 import GQ.Spec.ExactSum
 
 /-!
-The operators (the GQ 3 RFC, section 2, "Operators"): `eval` computes a term's
+The operators (the query language RFC, section 2, "Operators"): `eval` computes a term's
 rows on one snapshot, row by row from the operator table, with no index,
 planner or optimizer.
 

@@ -2,7 +2,7 @@ import GQ.Spec.Observe
 import GQ.Proof.ValueOrder
 
 /-!
-`Order` and `Cut` (the GQ 3 RFC, section 2; section 4, laws 2 and 6).
+`Order` and `Cut` (the query language RFC, section 2; section 4, laws 2 and 6).
 
 * Every cut is total, over one total order: `Order` sorts by a total order
   whose ties are equal rows, so its output is a function of the bag it is

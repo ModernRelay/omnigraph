@@ -1,5 +1,5 @@
 /-!
-Values (the GQ 3 RFC, section 2, "Values").
+Values (the query language RFC, section 2, "Values").
 
 A cell of a relation holds a scalar, a node or edge reference, a list of
 scalars, or null. A list holds no list: the RFC's `List<scalar>` and its

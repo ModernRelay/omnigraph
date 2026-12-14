@@ -1,7 +1,7 @@
 import GQ.Spec.Eval
 
 /-!
-The fixed value order is a total order (the GQ 3 RFC, section 2, "Values";
+The fixed value order is a total order (the query language RFC, section 2, "Values";
 section 4, law 6: every cut is total, over one total order).
 
 `Value.cmp` compares injective keys in a product of ordered types, so its

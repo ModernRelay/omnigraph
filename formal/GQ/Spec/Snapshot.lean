@@ -1,7 +1,7 @@
 import GQ.Spec.Term
 
 /-!
-One snapshot (the GQ 3 RFC, axiom A2): the nodes and edges of every type, the
+One snapshot (the query language RFC, axiom A2): the nodes and edges of every type, the
 schema facts an operator reads (each type's stable type id, each edge type's
 endpoint types, the system columns' spellings), and nothing else. A read
 observes one `Snapshot` for its whole evaluation; no operator takes a second.
