@@ -2,6 +2,7 @@
 # red_on: b28cd8b0, keyed insert silently replaces the row instead of refusing the existing key.
 # notes: Exercise both sources of omitted cells, the pinned snapshot and an earlier statement.
 # notes: A later update must never weaken an insert's create-only check on the same table.
+# notes: generated_load_preserves_branch_and_restart covers reopened snapshots outside the HTTP runner.
 # notes: A supplied list must not silently turn incompatible numeric values into null elements.
 
 --- runner
@@ -128,8 +129,6 @@ query complete_image() {
 }
 
 --- expect affected: nodes=1 edges=1
-
---- restart
 
 --- query
 query replacement() {
