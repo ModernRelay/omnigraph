@@ -1,0 +1,312 @@
+---
+rfc: "2026-12-15-logical-graph-fingerprints"
+title: "Logical graph fingerprints"
+track: maintainer
+status: draft
+implementation: not-started
+authors:
+  - aaltshuler
+created: 2026-12-15
+updated: 2026-12-15
+discussion: null
+supersedes: []
+superseded_by: []
+blocked_on: []
+---
+
+# RFC: Logical graph fingerprints
+
+## Summary
+
+Give the embedded Rust SDK one read that answers, “What are the logical
+contents of this graph at this commit?” Two independently loaded graphs
+with the same schema, entity IDs, values and directed edges should produce
+the same fingerprint. A caller can compare them even when their commit IDs
+and storage layouts differ.
+
+Compute the answer on demand. Reuse work across related snapshots when
+the engine can prove what stayed the same. A fresh scan defines the answer
+in every case. Ordinary writes do no fingerprint work.
+
+Contract: keeps E1, E4, E5, E6, E7, read.sees, read.changes, read:2, read:3,
+read:6 and read:11 in [the contract](../dev/contract.md). This proposal
+leaves D7, D9, D18, D24 and D26 open.
+
+## Motivation
+
+Suppose a graph has a million people and one million `WorksAt` edges.
+After a copy, one edge connects the right person to the wrong company.
+The branch names, schema and every row count still match. The edge
+fingerprint must change. Conversely, rewriting a file during compaction
+can change every byte of that file while leaving the answer unchanged.
+
+[Export and load](../dev/contract.md#assumptions) can reproduce one
+branch's contents. Comparing exports of six related branches can decode
+the same large values six times on each side. A byte comparison also
+depends on the export encoding. Native diff already understands changes
+within one history. Two independently loaded roots need a common definition
+of equality that neither shared history nor an export file can supply.
+
+The [benchmark digest](../../crates/omnigraph-bench/src/real_graph.rs)
+deliberately omits generated entity IDs. That is useful for comparing
+fixtures. An ID change here must be visible, even for two parallel edges
+with the same endpoints and properties.
+
+## User and operational behavior
+
+An SDK caller would read each graph independently.
+
+```rust
+let source = original.fingerprint(ReadTarget::snapshot(a)).await?;
+let copy = rebuilt.fingerprint(ReadTarget::snapshot(b)).await?;
+```
+
+The same method accepts a branch through `ReadTarget::branch`. Return one
+complete report. Keep the identity of the read separate from its content.
+
+| Field | Meaning |
+|---|---|
+| Target | Resolved graph commit and the branch identity when selected by branch. A caller keeps the report with the root it read. |
+| Algorithm | The version of the entire comparison, initially `og-logical-v1`. |
+| Schema digest | Accepted schema semantics, independent of locally allocated identities. |
+| Types | Ordered entries with kind, name, live row count and content digest, including empty types. |
+| Graph digest | Commitment to the schema and the complete type inventory and contents. |
+
+Compare the algorithm first. Different algorithms are incomparable. With
+the same algorithm, matching graph digests give cryptographic evidence of
+equal contents. On mismatch the type entries narrow the investigation.
+Equal digests do not prove equal ancestry, future merge behavior, access
+policy, history retention or the integrity of storage after the read.
+
+For a branch set, capture the complete inventory separately. Match branches
+by the intended mapping, including empty branches, and fingerprint each
+pinned commit on its own root. A missing branch fails the comparison even
+if its contents duplicate another branch. Recheck the inventory and heads
+before using the result as a statement about current branches. A branch
+deleted and recreated under the same name invalidates the earlier binding.
+There is no atomic read across branches.
+
+## Design
+
+### Capture one view
+
+Use the engine's [export read protection](../../crates/omnigraph/src/db/omnigraph/export.rs)
+from resolution through the last Blob read. Resolve a branch once or open
+the requested retained commit through the normal historical read rules.
+Bind the schema, complete type inventory and table versions to that
+commit. A historical read uses today's catalog to check admissibility.
+It must still fingerprint the selected commit's accepted schema. Refuse
+if that cannot be established, even if projecting a subset would succeed.
+A later constraint change or new empty type cannot alter an old digest.
+Concurrent writes can advance the branch while the result continues to
+name the captured commit.
+
+Apply the same root exclusions and contention outcome as export, including
+conflicts with cleanup and another export in the same process. This is
+local coordination. Cross-process protection remains subject to D7.
+Release the read on completion, cancellation or error. Reject an
+unavailable target before consulting cached data. An unreadable required
+table, unsupported value, duplicate logical ID within a type or incomplete
+read produces a typed failure and no report.
+
+### Define equality once
+
+Use the compiler's [identity-free schema projection](../../crates/omnigraph-compiler/src/catalog/schema_ir.rs)
+from accepted SchemaIR. Include interfaces, declarations, property types,
+annotations, constraints, ordered keys and edge cardinality. Normalize
+system references by their resolved roles before encoding the canonical
+`SchemaShape`. A user property named `id` remains distinct from `@id`.
+An ambiguous projection is unsupported. Pin the compact shape encoding
+with test vectors so a compiler serialization change cannot silently
+redefine v1.
+
+Use [native typed row equality](../../crates/omnigraph/src/changes/row_compare.rs)
+as the reference. A row includes its kind, type name, logical ID, directed
+source and destination for an edge, and every declared property in byte
+order by name. Include generated IDs and user fields beginning with
+`_row_`. Exclude physical row addresses, Lance virtual columns, physical
+index state, commit metadata and local schema allocation IDs.
+
+- Encode each value with its declared type and a presence bit. Null has no
+  payload. Preserve UTF-8 bytes, integer width and sign, finite IEEE float
+  bits including signed zero, and list and vector order and dimensions.
+  Encode `Date` as signed days since the Unix epoch and `DateTime` as
+  signed UTC milliseconds since that epoch.
+- For a managed Blob encode the length and SHA-256 of the actual bytes.
+  Reuse the batched [Blob reader](../dev/lance-fences.md#blob-batch-reads)
+  before base64 rendering. Pass only managed rows. Null, empty and a
+  missing payload have three distinct outcomes.
+- An external Blob commits to its exact URI, offset and length under a
+  separate tag. Never fetch it. Equal references say nothing about changes
+  to the external object.
+
+### Make the full and incremental answers identical
+
+Use a fixed, shallow Merkle tree per type. A row's bucket depends on its
+logical ID alone. Inserting the first ID in sort order cannot shift every
+later row to a new bucket.
+
+1. Use SHA-256 throughout. Prefix each tree hash with the algorithm and
+   a distinct domain for schema, row, bucket, type or graph. Encode fields
+   unambiguously with big-endian fixed-width numbers, unsigned 64-bit
+   byte lengths for variable fields and unsigned 64-bit sequence counts.
+2. Route each ID by the first 16 bits of SHA-256 of its UTF-8 bytes.
+   Hash each occupied bucket's number and sorted `(ID, row digest)` pairs
+   in byte order by ID. Bucket collisions retain every pair. Reject duplicate
+   IDs. Spill only compact keys and digests if sorting needs scratch space.
+3. Hash the kind, name, live count and ordered `(bucket number, digest)`
+   entries for each type. An empty type hashes the empty sequence. Hash
+   the schema digest and ordered `(kind, name, count, type digest)` entries
+   for the graph. Order nodes before edges and names by UTF-8 bytes.
+
+The version fixes these choices including domain tags and all value
+encodings. Publish byte-level vectors with the first implementation before
+exposing v1. Different file layouts, row order, batch sizes, thread counts
+and cache state must produce identical bytes.
+
+### Reuse only proven work
+
+Start cold with a bounded scan of pinned Arrow batches. Retain compact
+ID and digest pairs grouped by bucket, plus bucket and type digests. A
+warm read can share unchanged buckets across branches. Copy a bucket only
+when it changes. Never copy a source cache into a rebuilt destination.
+
+1. Resolve the target independently. Reuse an identical pinned type only
+   within the same root lifetime, with the same schema and table lifetimes,
+   complete immutable version identity and algorithm. A matching name,
+   path, row count or version number alone is insufficient.
+2. For changed pins, ask [native change discovery](../../crates/omnigraph/src/changes/row_identity.rs)
+   for a complete difference from a cached base on that root. Use the
+   engine's proof rules, including deletion state. Equal row stamps on
+   sibling branches or across a merge cannot establish equality.
+3. Remove deleted IDs, replace changed rows and insert new IDs from the
+   captured view. Check before-images against the base. Group changes
+   by bucket so each affected bucket and parent is rehashed once per
+   target. Use the destination's own committed data.
+   Hashing the import request on both sides would miss a dropped write.
+4. If the base is unavailable, coverage is incomplete, or change discovery
+   would exceed its bounds, scan the affected type once. Prefer a scan
+   over replaying a long history. A contradiction in authoritative input
+   fails the read. Reuse is optional even when safe.
+
+Cache entries are private derived data. Bound resident bytes, scratch
+space, concurrent reads and elapsed time. Charge actual retained batches
+and oversized Blobs. Scratch files contain sensitive keys. Keep them
+private and remove them on success, refusal and cancellation. Exceeding
+a read limit returns a resource error.
+Eviction can drop reuse at any time. A later implementation may retain
+entries across restarts in private local storage outside the graph root
+only if it can revalidate the root lifetime and immutable pins. Install
+complete entries atomically, check their integrity and discard torn,
+stale or incompatible entries. A cache never keeps a commit alive.
+
+## Invariants
+
+[Invariants](../dev/invariants.md) 1–4, 6–8 and 10–13 apply. The read
+publishes nothing. Lance supplies pinned data and the engine owns logical
+identity, schema and the graph cut. No raw writer, second history, new
+storage authority, queued job or work on the write path is introduced.
+Losing all acceleration state leaves the same answer available by scan.
+
+This is an embedded read under the existing trust boundary. The report
+reveals counts and content equality. Keep it and the cache as private as
+the graph. This RFC adds no CLI command, HTTP or MCP route, permission,
+cross-root reader, write receipt or automatic cutover decision.
+
+## Compatibility and reversibility
+
+A reader can compare reports across releases only when both implement the
+same algorithm. Neither reader has to open the other root's format.
+Unsupported formats still fail at open. Any change to equality or encoding
+requires a new algorithm ID. The existing graph format, export encoding
+and commit protocol remain unchanged. Removing the optimization drops
+the cache. Withdrawing a published SDK method requires an API change.
+
+## Alternatives
+
+- **Counts or sampling.** Cheap, but a single rewired edge can pass.
+- **Compare complete sorted exports.** Useful as an independent test on
+  supported fixtures. Repeated work grows with every branch's full size,
+  and comparing serialized bytes ties equality to the export format.
+- **Record a root on every commit.** Fast subsequent reads, at the cost
+  of changing every publication path and maintaining a new durable field.
+  On-demand calculation trades a cold scan for unchanged write costs.
+- **One flat streaming hash.** Simpler and potentially faster for unrelated
+  graphs. A change near the beginning forces a full rehash. Keep this as
+  a performance baseline to measure the cost of the tree.
+
+## Evidence and tests
+
+Follow [test ownership](../dev/test-ownership.md) and the [testing rules](../dev/testing.md).
+The substrate reviewed is Lance 15.0.0. Reuse the existing fences for
+[row stamps](../dev/lance-fences.md#row-version-stamps),
+[Blob batches](../dev/lance-fences.md#blob-batch-reads),
+[ordered walks](../dev/lance-fences.md#ordered-walks) and
+[cleanup](../dev/lance-fences.md#cleanup). Relevant upstream contracts
+include [table versioning](https://lance.org/format/table/versioning/),
+[row lineage](https://lance.org/format/table/row_id_lineage/) and
+[Blob reads](https://lance.org/guide/blob/). No new Lance capability is
+required.
+
+- Extend engine `integration/changes.rs` and `point_in_time.rs`. Compare
+  every warm answer with a cold scan and an independently enumerated
+  typed fixture. Require zero discrepancies. Exercise diverged siblings,
+  merge commits, deletion-only changes, branch recreation, reclaimed
+  commits, schema drop and re-add, cancellation and a moving head.
+  After a constraint-only edit or adding an empty type, the old commit
+  must yield its original digest or a typed historical read refusal.
+- Extend `integration/export.rs` and `maintenance.rs`. Rebuild the same
+  graph in a different order. Rewire one edge, omit one update, replace
+  one parallel edge's ID with a fresh ID, change one vector element and
+  replace a Blob with different bytes of the same length, one fault at
+  a time. Each must change the result.
+  Compaction and Blob relocation must preserve it. Include parallel edges,
+  empty types, null versus empty values and a forbidden external read.
+- Extend `integration/changes_cost.rs` with deterministic counters. Require
+  zero data payload reads for a verified unchanged pin and zero external
+  Blob fetches. Force the candidate limit and verify the scan fallback.
+  Discard a corrupted cache and compare with an uncached read.
+
+For [Acquire and Sync](../dev/workload.md#what-an-agent-does), add a
+reproducible instrument to `omnigraph-bench`. Compare two independent
+roots, each with one common base and five forks. Use one million nodes,
+one million edges, 1 KiB per entity and 50 managed Blobs of 12 MiB each.
+Change 5% of each type on each fork with a fixed seed, including deletes
+and equal-count replacements. Keep the Blobs unchanged for this case.
+Also run 1% and 50% churn, changed Blobs, and unrelated branches.
+
+Measure the full tree scan per head, a sequential digest of the same
+already ordered logical values, cold reuse across branches, and warm
+reuse with only the base primed on each side. Include discovery, reads,
+hashing and comparison. Report priming separately and in the cold total.
+Use five measured runs per mode on identical hardware and storage, with
+rotating order. Report median wall time, requests, payload bytes, peak
+memory, scratch bytes and fallback counts.
+
+The **10× target** is met when the median warm validation time on the 5%
+workload is at most one tenth of the faster full-scan median. Report cold
+and high-churn regressions alongside it. This is a benchmark goal. Never
+assert timing in CI or count transfer and history verification toward a
+validation speedup.
+
+## Rollout
+
+1. Add the SDK read to the contract's read inventory and concurrent
+   operation rules alongside export when implementing the full scan.
+   Ship with fixed v1 vectors and typed refusals. Mark implementation
+   partial. No persisted cache is needed.
+2. Add in-process reuse after differential and cost tests pass. Publish
+   the benchmark results, including a missed target. Mark implementation
+   complete when both paths meet the correctness and resource gates.
+3. Permit optional restart reuse only after isolation, interrupted writes
+   and root replacement pass the same tests. Cold reads remain available.
+
+## Unresolved questions
+
+None for the read contract. The benchmark informs whether reuse across
+restarts earns its additional storage and invalidation cost.
+
+## Decision log
+
+- 2026-12-15 — Proposed one embedded read with an independent full-scan
+  reference and optional incremental evaluation.
