@@ -520,6 +520,7 @@ pub struct BranchCreateOutput {
 /// Query parameters for listing branches.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct BranchListQuery {
     /// `true` adds `details`: each branch's head, the branch and commit it
     /// started from, when it was created, and when it last moved. Defaults
@@ -1836,6 +1837,7 @@ pub struct QueryRequest {
 /// Query parameters shared by `GET` and `HEAD /graphs/{graph_id}/blob`.
 #[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct BlobReadQuery {
     /// Select a logical node or edge cell.
     pub entity: EntityKind,
@@ -2166,7 +2168,8 @@ pub struct ChangeRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InvokeStoredQueryRequest {
-    /// JSON object whose keys match the stored query's declared parameters.
+    /// JSON object keyed by declared parameter name. Unknown names are
+    /// rejected even when the omitted parameter is nullable.
     #[serde(default)]
     pub params: Option<Value>,
     /// Branch to run against. Defaults to `main`; for a stored mutation the
@@ -2515,6 +2518,7 @@ pub struct IngestRequest {
 /// Query parameters for `POST /load/ndjson` and `POST /load/ndjson/check`.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct GraphBatchLoadQuery {
     /// Target branch. Defaults to `main`. Without `from`, it must exist.
     pub branch: Option<String>,
@@ -2570,6 +2574,7 @@ pub struct ExportRequest {
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotQuery {
     /// Branch whose snapshot to read. Defaults to `main`.
     pub branch: Option<String>,
@@ -2827,8 +2832,9 @@ impl<'de> Deserialize<'de> for CommitListQuery {
     {
         // Retired selectors are recognized only to refuse them. Keeping this
         // helper private excludes them from IntoParams and the public query
-        // type, while unrelated unknown parameters retain their old behavior.
+        // type while retaining the migration hint for these two keys.
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Raw {
             branch: Option<String>,
             #[serde(default)]
