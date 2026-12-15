@@ -1257,7 +1257,7 @@ mod tests {
             let mut owners = DirectGraphAdmissions::decorating_storage(ledger_stamp_fault(fault));
             let mut announced = None;
             let error = owners
-                .acquire(&binding, root, |lock_id| {
+                .acquire(&binding, root, |_, lock_id| {
                     assert!(!lock_path.exists(), "announced before the lock request");
                     announced = Some(lock_id.to_owned());
                     Ok(())

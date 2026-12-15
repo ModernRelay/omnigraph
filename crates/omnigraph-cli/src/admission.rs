@@ -489,8 +489,8 @@ async fn ensure_graph_with_binding(
     // survives. Only a refusal that changed nothing is released
     // ([`Admissions::settle`]).
     let (owner, acquired) = owners
-        .acquire(binding, root, |lock_id| {
-            announce_lock(stderr, root, lock_id)
+        .acquire(binding, root, |canonical, lock_id| {
+            announce_lock(stderr, canonical, lock_id)
         })
         .await
         .map_err(report)?;
@@ -520,9 +520,7 @@ pub(crate) fn announce_lock(
     writeln!(
         stderr,
         "cluster admission requested: root={} lock_id={lock_id}. Unless this command reports this lock_id released, {}.",
-        omnigraph::storage::redacted_storage_uri(
-            &omnigraph::storage::normalize_root_uri(root).unwrap_or_else(|_| root.to_owned())
-        ),
+        omnigraph::storage::redacted_storage_uri(root),
         omnigraph_cluster::lock_recovery_rule(lock_id)
     )?;
     stderr.flush()

@@ -60,14 +60,14 @@ impl DirectGraphAdmissions {
 
     /// Admit a graph under its probed cluster root and report whether this
     /// call acquired the lock. Membership is checked against the ledger before
-    /// the first stamp and on reuse. `announce` receives the ID of the lock a
-    /// new acquisition requests, before the request that could install it; a
-    /// reuse requests nothing and announces nothing.
+    /// the first stamp and on reuse. `announce` receives the canonical root
+    /// and the ID of the lock a new acquisition requests, before the request
+    /// that could install it; a reuse requests nothing and announces nothing.
     pub async fn acquire(
         &mut self,
         binding: &CapturedStorageBinding,
         cluster_root: &str,
-        announce: impl FnOnce(&str) -> std::io::Result<()>,
+        announce: impl FnOnce(&str, &str) -> std::io::Result<()>,
     ) -> Result<(ClusterAdmission, bool), Diagnostic> {
         let root_binding = binding.for_uri(cluster_root).map_err(|error| {
             Diagnostic::error("storage_root_invalid", "storage", error.to_string())
@@ -84,11 +84,12 @@ impl DirectGraphAdmissions {
             Some(decorate) => store.with_decorated_storage(decorate.as_ref()),
             None => store,
         };
+        let canonical = store.canonical_root()?;
         let owner = acquire_for_graph(
             store,
             binding.uri(),
             ClusterAdmissionPurpose::GraphOperation,
-            announce,
+            |lock_id: &str| announce(&canonical, lock_id),
         )
         .await
         .inspect_err(|error| {
