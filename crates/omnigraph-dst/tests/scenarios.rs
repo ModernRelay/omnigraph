@@ -5462,10 +5462,7 @@ fn direct_graph_admission_cost_rows(replay: &str) -> String {
                 .await
                 .unwrap()
                 .unwrap();
-            let (owner, acquired) = command
-                .acquire(&binding, &root, |_| Ok(()))
-                .await
-                .unwrap();
+            let (owner, acquired) = command.acquire(&binding, &root, |_| Ok(())).await.unwrap();
             assert_eq!(acquired, fresh);
             assert!(owner.graph_policy(binding.uri()).await.unwrap().is_none());
             let stamps = ledger

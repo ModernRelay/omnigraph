@@ -2816,6 +2816,36 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         "lock release on local roots, where an unlink completes before it returns and a dead process sends nothing late, and on Azure, whose admission wrapper excludes other owners",
     ),
     (
+        "omnigraph-cluster/storage_faults.rs",
+        ".delete(",
+        1,
+        "test-only decorator compiled under cfg(test) or the test-util feature; forwards the call unchanged to the adapter it wraps",
+    ),
+    (
+        "omnigraph-cluster/storage_faults.rs",
+        ".delete_prefix(",
+        1,
+        "test-only decorator compiled under cfg(test) or the test-util feature; forwards the call unchanged to the adapter it wraps",
+    ),
+    (
+        "omnigraph-cluster/storage_faults.rs",
+        ".rename_text(",
+        1,
+        "test-only decorator compiled under cfg(test) or the test-util feature; forwards the call unchanged to the adapter it wraps",
+    ),
+    (
+        "omnigraph-cluster/storage_faults.rs",
+        ".write_bytes(",
+        1,
+        "test-only decorator compiled under cfg(test) or the test-util feature; forwards the call unchanged to the adapter it wraps",
+    ),
+    (
+        "omnigraph-cluster/storage_faults.rs",
+        ".write_text(",
+        1,
+        "test-only decorator compiled under cfg(test) or the test-util feature; forwards the call unchanged to the adapter it wraps",
+    ),
+    (
         "omnigraph-cluster/store.rs",
         ".delete(",
         1,
