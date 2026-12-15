@@ -1,3 +1,3 @@
-- An `order` key that is a node or edge reference, returned or not, sorts by its identity instead of failing at run time. See the [query guide][order-reference-guide].
+- An `order` key that is a node or edge reference sorts by its identity whether or not it is returned; one not returned was refused with `T42`. See the [query guide][order-reference-guide].
 
 [order-reference-guide]: ../docs/user/queries/index.md
