@@ -27,8 +27,10 @@ root (`load`, maintenance, a `cluster apply` that fails or does not
 converge, and any `cluster apply` on Azure; a standalone graph takes no
 cluster lock) keep the lock: once that
 owner's writes have settled,
-clear it with `cluster force-unlock <LOCK_ID>` before the next start (see
-[cluster mode](cluster.md)).
+clear it with `cluster force-unlock <LOCK_ID>` before the next start, by the
+ID that owner reported (a command's `cluster admission requested` line, a
+server's `cluster lock requested` log event) while `cluster status` still
+names it (see [cluster mode](cluster.md)).
 
 `--base <URI>` beside a URI `--cluster` starts the server on an empty root as
 a graph shallow clone of the cluster at the base: it serves the base's graphs,

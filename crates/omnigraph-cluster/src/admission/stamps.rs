@@ -21,6 +21,12 @@ impl StampBudget {
         !self.submitted && self.refusal.is_none()
     }
 
+    /// Whether a stamp PUT was sent and no answer settled it: neither its
+    /// read-back nor a refusal, which applies nothing.
+    pub(super) fn unresolved(&self) -> bool {
+        self.submitted && self.refusal.is_none()
+    }
+
     fn readback_error(&self, object: &str, lock_id: &str, error: Diagnostic) -> Diagnostic {
         if self.submitted {
             Diagnostic::error(

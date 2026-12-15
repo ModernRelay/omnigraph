@@ -706,8 +706,12 @@ fn cluster_e2e_offline_deployment_has_root_only_receipts_and_explicit_unlock() {
             "identity_mismatch"
         );
         let guidance = String::from_utf8_lossy(&unresolved.stderr);
+        // Status names the held lock with the one recovery rule: unlock it
+        // only as reported by its owner, never substituting the ID status shows.
         assert!(
-            guidance.contains(lock_id) && guidance.contains("exact-ID force-unlock"),
+            guidance.contains(&format!("cluster force-unlock {lock_id}"))
+                && guidance.contains("as reported by its owner")
+                && guidance.contains("never substitute the lock_id status shows"),
             "{guidance}"
         );
         assert_eq!(

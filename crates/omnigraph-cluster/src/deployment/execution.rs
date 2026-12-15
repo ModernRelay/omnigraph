@@ -519,20 +519,25 @@ pub async fn upgrade_deployment_ledger(
         ClusterStore::for_storage_root(root)?,
         writers_stopped,
         caller,
+        crate::store::log_lock_request,
     )
     .await
 }
 
 /// Ledger conversion with the selected target's captured provider authority.
+/// `announce_lock` receives the ID of the lock it requests before the request
+/// that could install it.
 pub async fn upgrade_deployment_ledger_with_binding(
     binding: &omnigraph_storage::CapturedStorageBinding,
     writers_stopped: bool,
     caller: &DeploymentCaller,
+    announce_lock: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> Result<DeploymentStatus, Diagnostic> {
     upgrade_deployment_ledger_in_store(
         ClusterStore::for_storage_binding(binding)?,
         writers_stopped,
         caller,
+        announce_lock,
     )
     .await
 }
@@ -541,6 +546,7 @@ async fn upgrade_deployment_ledger_in_store(
     store: ClusterStore,
     writers_stopped: bool,
     caller: &DeploymentCaller,
+    announce_lock: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> Result<DeploymentStatus, Diagnostic> {
     if !writers_stopped {
         return Err(refusal(
@@ -566,7 +572,7 @@ async fn upgrade_deployment_ledger_in_store(
     policies(&store, &before, caller).await?;
     let mut observations = store.observations();
     let mut guard = store
-        .acquire_lock("upgrade_ledger", &mut observations)
+        .acquire_lock("upgrade_ledger", &mut observations, announce_lock)
         .await?;
     // Lost conversion acknowledgement must not silently release v2 admission.
     guard.hold_on_drop();
@@ -685,10 +691,13 @@ async fn require_empty_graph_namespace(store: &ClusterStore) -> Result<(), Diagn
 
 /// Initialize only an empty root; all graph effects then use the same
 /// deployment protocol as updates. Existing roots require a stamped ledger.
+/// `announce_lock` receives the bootstrap lock's ID before the request that
+/// could install it.
 pub(super) async fn bootstrap_ledger(
     store: &ClusterStore,
     bundle: &DeploymentBundle,
     caller: &DeploymentCaller,
+    announce_lock: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> Result<(), Diagnostic> {
     caller.authority()?;
     if let Some(state) = store.read_state(&mut store.observations()).await?.state {
@@ -696,7 +705,9 @@ pub(super) async fn bootstrap_ledger(
     }
     authorize_bootstrap_bundle(bundle, caller)?;
     let mut observations = store.observations();
-    let mut guard = store.acquire_lock("bootstrap", &mut observations).await?;
+    let mut guard = store
+        .acquire_lock("bootstrap", &mut observations, announce_lock)
+        .await?;
     guard.hold_on_drop();
     let checked = async {
         if store
@@ -1922,6 +1933,7 @@ pub async fn apply_deployment(
         bundle,
         requested_id,
         caller,
+        crate::store::log_lock_request,
         report_id,
     )
     .await
@@ -1942,17 +1954,22 @@ pub async fn apply_deployment_at_root(
         bundle,
         requested_id,
         caller,
+        crate::store::log_lock_request,
         report_id,
     )
     .await
 }
 
 /// Apply source to a target without re-reading provider endpoint settings.
+/// `announce_lock` receives the ID of each lock the apply requests, before
+/// the request that could install it, so a caller that stops during the
+/// apply's admission has already reported it.
 pub async fn apply_deployment_with_binding(
     config_dir: impl AsRef<Path>,
     binding: &omnigraph_storage::CapturedStorageBinding,
     requested_id: Option<&str>,
     caller: &DeploymentCaller,
+    announce_lock: impl FnMut(&str) -> std::io::Result<()>,
     report_id: impl FnOnce(&str, &str, &str),
 ) -> Result<DeploymentLookup, Diagnostic> {
     let bundle = capture_deployment_at_root(config_dir, binding.uri())?;
@@ -1961,6 +1978,7 @@ pub async fn apply_deployment_with_binding(
         bundle,
         requested_id,
         caller,
+        announce_lock,
         report_id,
     )
     .await
@@ -1971,9 +1989,10 @@ async fn apply_direct_bundle(
     bundle: CapturedDeployment,
     requested_id: Option<&str>,
     caller: &DeploymentCaller,
+    mut announce_lock: impl FnMut(&str) -> std::io::Result<()>,
     report_id: impl FnOnce(&str, &str, &str),
 ) -> Result<DeploymentLookup, Diagnostic> {
-    bootstrap_ledger(&store, &bundle, caller).await?;
+    bootstrap_ledger(&store, &bundle, caller, &mut announce_lock).await?;
     if let Some(id) = requested_id {
         let (state, _) = read_existing(&store).await?;
         let found = lookup(&state, id)?;
@@ -1994,6 +2013,7 @@ async fn apply_direct_bundle(
     let (admission, stamped_cas) = Box::pin(admission::acquire_with_store_checked(
         &store,
         ClusterAdmissionPurpose::Deployment,
+        &mut announce_lock,
         async |state: &ClusterState, cas: &str| {
             if let Some(id) = requested_id
                 && !matches!(lookup(state, id)?, DeploymentLookup::NotRecorded)
@@ -3400,22 +3420,27 @@ pub async fn reconcile_deployment(
         id,
         writers_stopped,
         caller,
+        crate::store::log_lock_request,
     )
     .await
 }
 
 /// Reconcile one accepted invocation with the selected provider binding.
+/// `announce_lock` receives the ID of the lock it requests before the request
+/// that could install it.
 pub async fn reconcile_deployment_with_binding(
     binding: &omnigraph_storage::CapturedStorageBinding,
     id: &str,
     writers_stopped: bool,
     caller: &DeploymentCaller,
+    announce_lock: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> Result<DeploymentLookup, Diagnostic> {
     reconcile_deployment_in_store(
         ClusterStore::for_storage_binding(binding)?,
         id,
         writers_stopped,
         caller,
+        announce_lock,
     )
     .await
 }
@@ -3516,6 +3541,7 @@ async fn reconcile_deployment_in_store(
     id: &str,
     writers_stopped: bool,
     caller: &DeploymentCaller,
+    announce_lock: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> Result<DeploymentLookup, Diagnostic> {
     let (before, _) = read_existing(&store).await?;
     require_deployment_ledger(&before)?;
@@ -3538,6 +3564,7 @@ async fn reconcile_deployment_in_store(
         ClusterAdmissionPurpose::Reconcile {
             deployment_id: id.to_owned(),
         },
+        announce_lock,
         async |state: &ClusterState, _: &str| {
             let policy = lookup_policies(&store, state, caller, Some(id)).await?;
             let pending = authorized_recovery_base(state, &policy, caller, id)?;

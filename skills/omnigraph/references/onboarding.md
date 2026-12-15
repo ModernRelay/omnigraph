@@ -431,14 +431,15 @@ graphs:
 Create a served copy in `./served` and load the seed again, since
 `cluster apply` creates the graph empty. A finished `cluster apply` releases
 its lock, but a direct `load` keeps the cluster locked: once it has finished,
-release that lock with the `lock_id` from
-`omnigraph cluster status --target ./served --json` before the server starts.
+release that lock before the server starts, by the `lock_id` the load printed
+(`cluster admission requested: … lock_id=<LOCK_ID>`) while `cluster status`
+still names that same ID. Never take the ID from status alone.
 
 ```bash
 mkdir served
 omnigraph cluster apply --target ./served --config . --json
 omnigraph load --data seed.jsonl --mode merge --target ./served --graph knowledge
-omnigraph cluster status --target ./served --json   # note lock_id
+omnigraph cluster status --target ./served --json   # confirm it names the load's lock_id
 omnigraph cluster force-unlock <LOCK_ID> --target ./served
 ```
 

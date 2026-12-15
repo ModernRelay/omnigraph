@@ -41,6 +41,11 @@ enum Point {
 enum Fault {
     LostResponse,
     CancelAfterCommit,
+    /// The store refuses the conditional replace, which applies nothing.
+    Refused,
+    /// The real backend applies the conditional replace and answers without
+    /// its new ETag.
+    AppliedWithoutToken,
 }
 
 #[derive(Debug)]
@@ -116,21 +121,20 @@ impl Controlled {
             }
         };
         match fault {
-            Some(Fault::LostResponse)
-                if matches!(point, Some(Point::LedgerStamp | Point::OperationsStamp)) =>
-            {
-                Err(admission_stamps::unresolved())
-            }
-            Some(Fault::LostResponse) => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "injected response lost after backend commit",
-            )
-            .into()),
+            // The storage contract surfaces a conditional write's lost
+            // answer only as `Unresolved`, at every point.
+            Some(Fault::LostResponse) => Err(omnigraph_storage::StorageError::Unresolved(
+                omnigraph_storage::StorageFailure::new(
+                    omnigraph_storage::StorageFailureKind::Transient,
+                    "injected response lost after backend commit",
+                ),
+            )),
             Some(Fault::CancelAfterCommit) => {
                 self.committed.notify_one();
                 std::future::pending::<StorageResult<()>>().await
             }
-            None => Ok(()),
+            // Both act before the write (`write_text_if_match`).
+            Some(Fault::Refused | Fault::AppliedWithoutToken) | None => Ok(()),
         }
     }
 
@@ -320,6 +324,38 @@ impl StorageAdapter for Controlled {
                 barrier.wait().await;
             }
         }
+        let before_write = {
+            let mut active = self.fault.lock().unwrap();
+            match *active {
+                Some((armed, fault @ (Fault::Refused | Fault::AppliedWithoutToken)))
+                    if Some(armed) == point =>
+                {
+                    *active = None;
+                    Some(fault)
+                }
+                _ => None,
+            }
+        };
+        match before_write {
+            Some(Fault::Refused) => {
+                return Err(omnigraph_storage::StorageError::Backend(
+                    omnigraph_storage::StorageFailure::new(
+                        omnigraph_storage::StorageFailureKind::Configuration,
+                        "injected refusal of the conditional replace",
+                    ),
+                ));
+            }
+            Some(Fault::AppliedWithoutToken) => {
+                self.inner.omit_write_etag(true);
+                let answer = self
+                    .inner
+                    .write_text_if_match(self.key(uri), contents, expected)
+                    .await;
+                self.inner.omit_write_etag(false);
+                return answer;
+            }
+            _ => {}
+        }
         let version = self
             .inner
             .write_text_if_match(self.key(uri), contents, expected)
@@ -473,7 +509,51 @@ async fn committed_claim_with_lost_response_grants_no_replay_admission() {
     );
     assert!(claim_in_store(&store, &receipt).await.is_err());
     assert_eq!(adapter.read(CLUSTER_LOCK_FILE).await, lock);
+
     adapter.assert_no_forbidden_calls().await;
+
+    // An ordinary admission's claim over a released lock that applied with
+    // no usable answer, whether the answer was lost or the backend omitted
+    // its new ETag, names the lock it announced as unconfirmed: the claim may
+    // be what the root holds (the storage contract's `Unresolved`).
+    for fault in [Fault::LostResponse, Fault::AppliedWithoutToken] {
+        let (_directory, bundle, store, adapter) = fixture();
+        let receipt = bootstrap_in_store(&store, &bundle, &super::tests::owner())
+            .await
+            .unwrap();
+        let (_, _, owner) = claim_in_store(&store, &receipt).await.unwrap().into_parts();
+        owner.unwrap().release_after_settlement().await.unwrap();
+        let released = adapter.read(CLUSTER_LOCK_FILE).await;
+        adapter.arm(Point::Claim, fault);
+        let mut announced = None;
+        let error = crate::admission::acquire_with_store_checked(
+            &store,
+            crate::ClusterAdmissionPurpose::GraphOperation,
+            |lock_id: &str| {
+                announced = Some(lock_id.to_owned());
+                Ok(())
+            },
+            async |_, _| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert!(adapter.fault.lock().unwrap().is_none(), "{fault:?}");
+        let claimed = adapter.read(CLUSTER_LOCK_FILE).await;
+        assert_ne!(claimed, released, "{fault:?}: the claim applied");
+        let claimed_id = serde_json::from_str::<serde_json::Value>(&claimed).unwrap()["lock_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(announced.as_deref(), Some(claimed_id.as_str()), "{fault:?}");
+        assert_eq!(
+            error.admission_lock,
+            Some(crate::AdmissionLock::Unconfirmed {
+                lock_id: claimed_id
+            }),
+            "{fault:?}: {error:?}"
+        );
+        adapter.assert_no_forbidden_calls().await;
+    }
 }
 
 #[tokio::test]
@@ -637,10 +717,14 @@ async fn clean_release_and_concurrent_reacquisition_keep_delayed_writes_harmless
 async fn lost_bootstrap_release_acknowledgement_is_reported_unconfirmed_issue_1359() {
     let (_directory, bundle, store, adapter) = fixture();
     adapter.arm(Point::Release, Fault::LostResponse);
-    let error =
-        crate::deployment::execution::bootstrap_ledger(&store, &bundle, &super::tests::owner())
-            .await
-            .unwrap_err();
+    let error = crate::deployment::execution::bootstrap_ledger(
+        &store,
+        &bundle,
+        &super::tests::owner(),
+        crate::store::log_lock_request,
+    )
+    .await
+    .unwrap_err();
     assert!(adapter.fault.lock().unwrap().is_none());
     let lock: serde_json::Value =
         serde_json::from_str(&adapter.read(CLUSTER_LOCK_FILE).await).unwrap();
@@ -656,6 +740,58 @@ async fn lost_bootstrap_release_acknowledgement_is_reported_unconfirmed_issue_13
     assert_eq!(error.code, "cluster_admission_release_failed");
     assert_eq!(error.path, CLUSTER_LOCK_FILE);
     adapter.assert_no_forbidden_calls().await;
+}
+
+/// A failed release says what it left, from what storage answered. The
+/// store refusing the release's conditional replace applied nothing, so the
+/// root still holds the exact lock: held, never unconfirmed (a lost answer is
+/// unconfirmed, `lost_release_acknowledgement_never_replays_over_the_successor`).
+/// A lock replaced before the release applied is no longer held: nothing is
+/// left, and nothing is to be unlocked.
+#[tokio::test]
+async fn release_failures_name_what_storage_left() {
+    for replaced in [false, true] {
+        let (_directory, bundle, store, adapter) = fixture();
+        let receipt = bootstrap_in_store(&store, &bundle, &super::tests::owner())
+            .await
+            .unwrap();
+        let (_, _, owner) = claim_in_store(&store, &receipt).await.unwrap().into_parts();
+        let owner = owner.unwrap();
+        let lock_id = owner.lock_id().to_owned();
+        let held = adapter.read(CLUSTER_LOCK_FILE).await;
+        if replaced {
+            let uri = format!("{ROOT}/{CLUSTER_LOCK_FILE}");
+            let (_, version) = adapter
+                .inner
+                .read_text_versioned(adapter.key(&uri))
+                .await
+                .unwrap();
+            let other = held.replace(&lock_id, "01M9TVV771492PE6STAPWE4TRB");
+            adapter
+                .inner
+                .write_text_if_match(adapter.key(&uri), &other, &version)
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            adapter.arm(Point::Release, Fault::Refused);
+        }
+        let error = owner.release_after_settlement().await.unwrap_err();
+        if replaced {
+            assert_eq!(error.code, "cluster_admission_lost", "{error:?}");
+            assert_eq!(error.admission_lock, None, "{error:?}");
+        } else {
+            assert!(adapter.fault.lock().unwrap().is_none());
+            assert_eq!(error.code, "cluster_admission_release_refused", "{error:?}");
+            assert_eq!(
+                error.admission_lock,
+                Some(crate::AdmissionLock::Held { lock_id }),
+                "{error:?}"
+            );
+            assert_eq!(adapter.read(CLUSTER_LOCK_FILE).await, held);
+        }
+        adapter.assert_no_forbidden_calls().await;
+    }
 }
 
 #[tokio::test]
@@ -680,6 +816,13 @@ async fn lost_release_acknowledgement_never_replays_over_the_successor() {
                 .await
                 .unwrap_err();
                 assert_eq!(error.code, "cluster_admission_release_failed");
+                // The release may have landed: the lock is unconfirmed, never held.
+                assert_eq!(
+                    error.admission_lock,
+                    Some(crate::AdmissionLock::Unconfirmed {
+                        lock_id: old_id.clone()
+                    })
+                );
                 assert!(error.message.contains(&receipt.deployment_id), "{error:?}");
                 assert!(error.message.contains(&old_id), "{error:?}");
                 assert!(
@@ -698,6 +841,9 @@ async fn lost_release_acknowledgement_never_replays_over_the_successor() {
                     () = adapter.committed.notified() => {},
                     () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("release did not reach backend"),
                 }
+            }
+            Fault::Refused | Fault::AppliedWithoutToken => {
+                unreachable!("this test arms only lost and cancelled answers")
             }
         }
         assert!(adapter.fault.lock().unwrap().is_none());

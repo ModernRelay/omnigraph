@@ -324,6 +324,10 @@ pub(crate) struct Failure {
     pub(crate) missing_credential: Option<MissingCredential>,
     #[serde(skip)]
     pub(crate) exit: i32,
+    /// Whether the refusal answers a condition the caller set, which keeps
+    /// its own exit while nothing took effect.
+    #[serde(skip)]
+    conditional: bool,
 }
 
 impl Failure {
@@ -332,6 +336,25 @@ impl Failure {
         self.output
             .disposition
             .expect("a classified failure carries its disposition")
+    }
+
+    /// Account for an effect the command left beside the one this failure
+    /// classified, such as the cluster admission lock a direct write leaves
+    /// ([`crate::admission::Admissions::settle`]): the disposition reports
+    /// the stronger of the two, and its exit follows. An effect that becomes
+    /// unknown asks the caller to reconcile before writing again.
+    pub(crate) fn include(&mut self, left: Effects) {
+        let mut disposition = self.disposition();
+        let effects = stronger(disposition.effects, left);
+        if effects == disposition.effects {
+            return;
+        }
+        disposition.effects = effects;
+        if effects == Effects::Unknown {
+            disposition.action = Action::Reconcile;
+        }
+        self.output.disposition = Some(disposition);
+        self.exit = exit_for(&disposition, self.conditional);
     }
 
     pub(crate) fn classify(error: Report, evidence: Evidence) -> Self {
@@ -486,8 +509,20 @@ impl Failure {
             request_dispatched,
             missing_credential,
             exit,
+            conditional,
         }
     }
+}
+
+/// The stronger of two effects: what may have happened, from nothing to
+/// part of it to unknown.
+pub(crate) fn stronger(a: Effects, b: Effects) -> Effects {
+    let rank = |effects| match effects {
+        Effects::None => 0,
+        Effects::Partial => 1,
+        Effects::Unknown => 2,
+    };
+    if rank(b) > rank(a) { b } else { a }
 }
 
 /// An embedded write's own error, rendered as the request path renders it.

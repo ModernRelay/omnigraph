@@ -44,17 +44,26 @@ accept local paths and `file://` URIs and, with the server stopped, an inline
 [S3 cluster roots](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/s3-cluster-roots.md)); an
 inline `s3://` graph, without `--graph`, serves the direct reads and `init`,
 `schema apply` and `load` for a graph nobody serves.
-Every direct writer on the root (`cluster apply`, maintenance) takes the
-cluster's admission lock. Maintenance keeps it after it finishes; `cluster
-apply` releases it after convergence and settlement on local storage and S3.
+Every direct writer on the root (`cluster apply`, `load`, maintenance) takes the
+cluster's admission lock. A write that finishes keeps it, and so does maintenance; `cluster
+apply` releases it after convergence and settlement on local storage and S3, and a
+write that fails with `effects: none` (a policy denial, for one) releases it too,
+except on Azure or while its storage I/O is uncertain; `load --check` takes no
+lock. Every lock owner reports the lock's ID before requesting it: a command
+prints `cluster admission requested` on stderr, a server logs `cluster lock
+requested`. A direct write ends with one stderr line per lock: `released` or
+`lost` (take no action), `retained` (the root holds that ID), or `unconfirmed`
+(it may or may not). Its disposition then reports `effects: partial` or
+`unknown`. Recover only by the ID the owner reported.
 If release is unconfirmed, compare the apply's admission ID with the current
 holder before taking any recovery action. Reading a recorded deployment ID
 leaves the lock unchanged. `cluster plan` and
-`cluster status` only observe the lock, and `cluster status --json` reports the
-current holder's `lock_id`. Before the next writer or the server starts,
-establish that the holder has stopped and its I/O has settled, then release
-that exact ID with `cluster force-unlock`. Never release a lock you only
-observed. Every other command (`mutate`, `branch create|delete|merge`, `commit
+`cluster status` only observe the lock; `cluster status --json` confirms whether
+an ID is still held. Before the next writer or the server starts, establish
+that the owner has stopped and its I/O has settled, then release the ID that
+owner reported with `cluster force-unlock`, only while status names that same
+ID. Never take the ID from status or from a refusal: after a release it can be
+a successor's. If status names another ID or none, take no unlock action. Every other command (`mutate`, `branch create|delete|merge`, `commit
 publish|drop`, `blob put|clear`, `changes`, `cluster observe`, `policy`) and
 any `az://` address refuses an inline cloud target: select a registered server
 or managed target, whose host holds the cloud storage settings and
@@ -133,7 +142,8 @@ new deployments still require current permission.
 
 ```bash
 omnigraph cluster status --target file:///srv/company-data --deployment-id ID --json
-# Only after prior-owner and native/control-I/O quiescence:
+# LOCK_ID: the ID the stopped owner reported, while status still names it,
+# and only after prior-owner and native/control-I/O quiescence:
 omnigraph cluster force-unlock LOCK_ID --target file:///srv/company-data
 omnigraph cluster apply --target file:///srv/company-data --deployment-id ID --writers-stopped --json
 ```

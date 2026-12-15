@@ -89,6 +89,7 @@ pub(crate) async fn run(
                     id,
                     writers_stopped,
                     &caller,
+                    |lock_id| crate::admission::announce_lock(stderr, root, lock_id),
                 )
                 .await;
                 let status =
@@ -145,6 +146,7 @@ pub(crate) async fn run(
                         &binding,
                         writers_stopped,
                         &caller,
+                        |lock_id| crate::admission::announce_lock(stderr, root, lock_id),
                     )
                     .await,
                     json,
@@ -283,8 +285,9 @@ fn report_deployment_lock(
     if let Some(lock) = &status.lock_id {
         writeln!(
             stderr,
-            "Admission lock retained: {lock} ({}); establish prior-work quiescence before exact-ID force-unlock",
-            omnigraph::storage::redacted_storage_uri(&status.canonical_root)
+            "Admission lock held: {lock} ({}); {}",
+            omnigraph::storage::redacted_storage_uri(&status.canonical_root),
+            omnigraph_cluster::lock_recovery_rule(lock)
         )?;
         stderr.flush()?;
     }
@@ -298,7 +301,8 @@ fn deployment_status_identity(status: &omnigraph_cluster::DeploymentStatus) -> S
     );
     if let Some(lock) = &status.lock_id {
         identity.push_str(&format!(
-            "\nAdmission lock: {lock}; establish prior-work quiescence before exact-ID force-unlock"
+            "\nAdmission lock: {lock}; {}",
+            omnigraph_cluster::lock_recovery_rule(lock)
         ));
     }
     identity
@@ -318,16 +322,30 @@ pub(crate) async fn apply_source(
 ) -> Result<()> {
     let mut custody = None;
     let mut custody_report = Ok(());
+    // The lock's announcement and the deployment's identity share stderr.
+    // Like the identity, an announcement that cannot be delivered does not
+    // abort the deployment; its failure is reported with the result.
+    let stderr = std::cell::RefCell::new(stderr);
+    let announce_report = std::cell::RefCell::new(Ok(()));
     let result = omnigraph_cluster::apply_deployment_with_binding(
         config,
         binding,
         requested_id,
         caller,
+        |lock_id| {
+            if let Err(error) =
+                crate::admission::announce_lock(*stderr.borrow_mut(), binding.uri(), lock_id)
+            {
+                *announce_report.borrow_mut() = Err(error.into());
+            }
+            Ok(())
+        },
         |id, root, lock| {
             let root = omnigraph::storage::redacted_storage_uri(root);
             let message =
                 format!("Deployment-ID: {id}\nCluster-root: {root}\nAdmission lock: {lock}");
             custody_report = (|| -> Result<()> {
+                let mut stderr = stderr.borrow_mut();
                 writeln!(stderr, "{message}")?;
                 stderr.flush()?;
                 Ok(())
@@ -336,6 +354,7 @@ pub(crate) async fn apply_source(
         },
     )
     .await;
+    let custody_report = announce_report.into_inner().and(custody_report);
     let outcome_report = finish_core_deployment(result, json, stdout);
     let reports = finish_deployment_reports(outcome_report, custody_report);
     match custody {
@@ -405,6 +424,7 @@ mod tests {
             message: "admission original-lock remains held pending settlement".to_owned(),
             detail: None,
             storage_failure: None,
+            admission_lock: None,
         };
         let expected = "deployment_outcome_unknown cluster: admission original-lock remains held pending settlement";
         for json in [false, true] {

@@ -56,7 +56,10 @@ pub fn apply_schema_outside_deployment(root: &Path, graph: &str, schema: &str) {
             .unwrap();
         let binding = CapturedStorageBinding::capture(&uri, &StorageDestination::Local).unwrap();
         let mut command = omnigraph_cluster::DirectGraphAdmissions::default();
-        let (owner, _) = command.acquire(&binding, &root).await.unwrap();
+        let (owner, _) = command
+            .acquire(&binding, &root, |_, _| Ok(()))
+            .await
+            .unwrap();
         drop(command);
         let db = owner
             .bind_graph(Omnigraph::open(&uri).await.unwrap())

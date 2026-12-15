@@ -139,12 +139,13 @@ async fn execute(
         stdout_is_terminal,
         stderr,
     ));
-    let (result, evidence) = if let Some(kind) = observe {
-        let (result, evidence) =
+    let ((result, evidence), admissions) = if let Some(kind) = observe {
+        let ((result, evidence), admissions) =
             admission::scope(explicit_claim, command_outcome::observe(kind, invocation)).await;
-        (result, Some(evidence))
+        ((result, Some(evidence)), admissions)
     } else {
-        (admission::scope(explicit_claim, invocation).await, None)
+        let (result, admissions) = admission::scope(explicit_claim, invocation).await;
+        ((result, None), admissions)
     };
     let (evidence, observed) = if kind.is_some() {
         (evidence, None)
@@ -152,15 +153,19 @@ async fn execute(
         (None, evidence)
     };
     let result_started = stdout.started;
-    finish(
+    // Boxed, as the invocation is: settling the command's admissions keeps
+    // its storage state off callers' stacks.
+    Box::pin(finish(
         result,
         evidence,
         observed,
         machine,
         result_started,
         &mut stdout,
+        admissions,
         stderr,
-    )
+    ))
+    .await
 }
 
 /// A command's stdout, noting whether any of its result reached it. A failure
@@ -194,20 +199,32 @@ impl Write for StartedOutput<'_> {
 
 /// `evidence` classifies a data command's failure; `observed` only decides
 /// whether another command's refused `--as` assertion exits 4.
-fn finish(
+///
+/// `admissions` are the cluster admissions the command holds or left. They
+/// are settled before the command's outcome is reported, so the outcome
+/// accounts for them: a classified failure that changed nothing releases
+/// them, and its disposition includes every lock that stays (contract E4,
+/// E6). Every other outcome keeps them and reports each on stderr.
+#[allow(clippy::too_many_arguments)] // The completion's inputs and its two report channels.
+async fn finish(
     result: Result<Completion>,
     evidence: Option<command_outcome::Evidence>,
     observed: Option<command_outcome::Evidence>,
     machine: Option<MachineErrors>,
     result_started: bool,
     stdout: &mut dyn Write,
+    admissions: admission::Admissions,
     stderr: &mut dyn Write,
 ) -> Result<Completion> {
     let error = match result {
         // Nonzero reports were already flushed by their owner. Touching either
         // stream again can invalidate a delivered refusal or recovery record.
-        Ok(completion) if completion.code() != 0 => return Ok(completion),
+        Ok(completion) if completion.code() != 0 => {
+            admissions.settle(false, stderr).await;
+            return Ok(completion);
+        }
         Ok(completion) => {
+            admissions.settle(false, stderr).await;
             if let Err(delivery) = stdout.flush().and_then(|()| stderr.flush()) {
                 // A result may already be delivered. Never append a second
                 // machine response while reporting a final output failure.
@@ -232,6 +249,7 @@ fn finish(
         .downcast_ref::<cluster_remote::WaitTimeout>()
         .is_some()
     {
+        admissions.settle(false, stderr).await;
         stdout.flush()?;
         return Ok(Completion::exit(5));
     }
@@ -246,16 +264,19 @@ fn finish(
         // caller to fix the destination the command named.
         let mut exit = 2;
         if let Some(evidence) = evidence {
-            let failure = command_outcome::Failure::classify(
+            let mut failure = command_outcome::Failure::classify(
                 color_eyre::eyre::eyre!(refusal.to_string()),
                 evidence,
             );
+            settle_into(&mut failure, admissions, stderr).await;
             let mut disposition = failure.disposition();
             if disposition.effects == omnigraph_api_types::DispositionEffects::None {
                 disposition.action = omnigraph_api_types::DispositionAction::Fix;
             }
             body["disposition"] = serde_json::to_value(disposition)?;
             exit = failure.exit;
+        } else {
+            admissions.settle(false, stderr).await;
         }
         match machine {
             Some(format) => {
@@ -270,7 +291,8 @@ fn finish(
         return Ok(Completion::exit(exit));
     }
     if let Some(evidence) = evidence {
-        let failure = command_outcome::Failure::classify(error, evidence);
+        let mut failure = command_outcome::Failure::classify(error, evidence);
+        settle_into(&mut failure, admissions, stderr).await;
         let delivered = (|| -> Result<()> {
             match machine {
                 // Part of the result already reached stdout, so the failure
@@ -317,6 +339,7 @@ fn finish(
         }
         return Ok(Completion::exit(failure.exit));
     }
+    admissions.settle(false, stderr).await;
     let actor_refused = observed
         .as_ref()
         .is_some_and(|observed| command_outcome::actor_assertion_refused(&error, observed));
@@ -360,6 +383,18 @@ fn finish(
     }
     // Unstructured transport errors keep their stderr-only diagnostic path.
     Err(error)
+}
+
+/// Settle a failed command's admissions by its classified disposition: one
+/// that changed nothing releases them. Whatever they leave on their roots
+/// becomes part of the disposition the failure then reports.
+async fn settle_into(
+    failure: &mut command_outcome::Failure,
+    admissions: admission::Admissions,
+    stderr: &mut dyn Write,
+) {
+    let release = failure.disposition().effects == omnigraph_api_types::DispositionEffects::None;
+    failure.include(admissions.settle(release, stderr).await);
 }
 
 fn write_machine<T: Serialize>(

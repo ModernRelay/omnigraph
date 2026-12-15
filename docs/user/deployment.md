@@ -298,7 +298,7 @@ admits only reconciliation of its exact original ID.
 Keep older binaries, raw storage tools and embedded writers outside this
 cooperating boundary stopped; the lock cannot fence their native storage I/O.
 
-Ordinary direct writes retain admission. A converged local or S3 direct `cluster apply` closes its storage scope
+Ordinary direct writes retain admission. One that fails with `effects: none`, such as a policy denial, releases it on local storage and S3 once its storage requests settle. It keeps the lock on Azure, whose storage tracks no settlement, and while any of its storage requests is uncertain. A `load --check` takes no admission. Every lock owner reports the lock's ID before the request that could install it: a CLI command prints `cluster admission requested` on stderr (a direct write, maintenance, `cluster apply` and `cluster upgrade-ledger` alike), and a server logs a `cluster lock requested` event. A direct write ends with one line per lock it requested: `cluster admission released` (take no action), `retained` (the root holds that exact lock), `unconfirmed` (the root may or may not hold it), or `lost` (the lock was released or replaced before its release; take no action). A failure's disposition includes the lock: `effects: partial` for a retained lock and `effects: unknown` for an unconfirmed one, never `none`. Recover a lock only by the ID its own owner reported, once that owner has stopped and its I/O has settled, and only while `cluster status --json` names that same ID. Status never supplies the ID to unlock: after a release, a lost release acknowledgement or a takeover it names another owner's lock. When status names another ID or none, the lock you were recovering is gone; take no unlock action, and `cluster force-unlock` refuses an ID the root no longer holds. A converged local or S3 direct `cluster apply` closes its storage scope
 and waits for accepted writes to settle before releasing admission. A clean server shutdown bounds that wait by its deadline.
 For an unconfirmed release, see [direct apply recovery](clusters/index.md#bootstrap-a-cluster). Writable Azure operations retain admission.
 A completed read-only preflight refusal during new deployment, conversion or admission construction
@@ -308,9 +308,9 @@ requests, lock age or a stopped PID alone does not prove that previously
 accepted storage writes have settled. Before transferring ownership, stop the
 prior owner and establish that its graph work and control-store I/O are terminal.
 Exclude new admissions and other unlock attempts until the exact-ID unlock
-finishes. Then start the next owner. Use the root-addressed
+finishes. Then start the next owner. Take the lock ID its owner reported; the
 [status and recovery commands](clusters/index.md#inspect-and-recover-a-deployment)
-to obtain the lock ID; unlocking never resolves an uncertain deployment.
+only confirm that the same ID is held. Unlocking never resolves an uncertain deployment.
 
 Use the same current toolchain for restart. Older binaries refuse the released
 S3 lock record; do not delete that record to bypass the version check.
