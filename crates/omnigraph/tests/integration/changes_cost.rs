@@ -1546,7 +1546,7 @@ async fn graph_diff_to_a_commit_id_takes_the_route_its_lineage_allows() {
         let db = helpers::session(db);
         let commit = |receipt: omnigraph::loader::LoadReceipt| receipt.commit.graph_commit_id;
         let base = commit(
-            db.load_with_receipt("main", &rows(0..64, 0), LoadMode::Merge)
+            db.load_with_receipt("main", &rows(0..64, 0), LoadMode::Replace)
                 .await
                 .unwrap(),
         );
@@ -1554,7 +1554,7 @@ async fn graph_diff_to_a_commit_id_takes_the_route_its_lineage_allows() {
         let mut feature = Vec::new();
         for (name, age) in [(1u64, 1u64), (2, 1), (900, 1)] {
             feature.push(commit(
-                db.load_with_receipt("feature", &rows(std::iter::once(name), age), LoadMode::Merge)
+                db.load_with_receipt("feature", &rows(std::iter::once(name), age), LoadMode::Replace)
                     .await
                     .unwrap(),
             ));
@@ -1562,7 +1562,7 @@ async fn graph_diff_to_a_commit_id_takes_the_route_its_lineage_allows() {
         let mut on_main = Vec::new();
         for name in [10u64, 11] {
             on_main.push(commit(
-                db.load_with_receipt("main", &rows(std::iter::once(name), 2), LoadMode::Merge)
+                db.load_with_receipt("main", &rows(std::iter::once(name), 2), LoadMode::Replace)
                     .await
                     .unwrap(),
             ));
@@ -1628,7 +1628,7 @@ async fn graph_diff_to_a_commit_id_takes_the_route_its_lineage_allows() {
         // An unpublished proposal and an unattached snapshot are on no branch.
         db.branch_create("next").await.unwrap();
         for name in [20u64, 21] {
-            db.load_with_receipt("next", &rows(std::iter::once(name), 3), LoadMode::Merge)
+            db.load_with_receipt("next", &rows(std::iter::once(name), 3), LoadMode::Replace)
                 .await
                 .unwrap();
         }
