@@ -81,7 +81,11 @@ lifetimes and heads separately. There is no atomic cut across roots or
 branches. A historical read uses the schema accepted at that commit and
 fails if the complete view is unavailable.
 
-Each handle can reuse work from earlier reads. Allow for a full scan.
+Each handle can reuse earlier reads by branch or commit ID. For a set of
+related branches, fingerprint their common base first on each root, then
+read the pinned commits on those same handles. Allow for a full scan when
+the engine cannot prove which rows changed.
+
 A fingerprint shares the local export slot with exports and change
 baselines. The operation returns a resource error on contention, after
 15 minutes, or above the memory budgets of 256 MiB per decoded batch

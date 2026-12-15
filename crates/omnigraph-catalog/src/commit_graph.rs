@@ -531,11 +531,29 @@ impl CommitGraph {
         buffered: &[crate::GraphLineageRow],
         history: HistoryCache,
     ) -> Self {
+        Self::from_commit(
+            root_uri,
+            session,
+            graph_commit_from_manifest_row(head),
+            buffered,
+            history,
+        )
+    }
+
+    /// A graph rooted at an admitted commit and the buffered parents that
+    /// accompanied it, even when the commit itself was in a branch buffer.
+    pub fn from_commit(
+        root_uri: &str,
+        session: Arc<lance::session::Session>,
+        head: GraphCommit,
+        buffered: &[crate::GraphLineageRow],
+        history: HistoryCache,
+    ) -> Self {
         Self {
             root_uri: root_uri.trim_end_matches('/').to_string(),
             session,
             held: HeldCommits {
-                head: graph_commit_from_manifest_row(head),
+                head,
                 buffered: buffered
                     .iter()
                     .cloned()
@@ -827,7 +845,7 @@ impl CommitGraph {
     /// from `descendant`, read as [`Self::first_parent_page`] reads it, `limit`
     /// commits at a time, and no commit above it on that chain names a merged
     /// parent. The walk stops at the commit, at the first merge commit above
-    /// it, or at the first commit below the commit's own generation, so the
+    /// it, or at a different commit at or below its generation, so the
     /// reads follow the distance between the two. `generation` is that
     /// generation when the caller knows it; otherwise the commit is read
     /// first. A commit neither the held commits nor `__history` hold, either
@@ -857,7 +875,7 @@ impl CommitGraph {
                 if commit.graph_commit_id == commit_id {
                     return Ok(true);
                 }
-                if commit.merged_parent_commit_id.is_some() || commit.generation < generation {
+                if commit.merged_parent_commit_id.is_some() || commit.generation <= generation {
                     return Ok(false);
                 }
             }

@@ -2,9 +2,16 @@
 //! compact leaves survive the scan. A fork shares every unmodified bucket.
 use super::*;
 
-const ROW_BYTES: u64 = 192;
-const BUCKET_BYTES: u64 = 768;
-// Includes conservative B-tree node and Arc overhead. No keys spill to disk.
+// The pinned Rust 1.97 BTreeMap (alloc/collections/btree/{node,map}.rs)
+// has 11 slots, a header of at most 16 bytes and up to 12 child pointers.
+// Every non-root node holds at least five entries, even after deletions.
+const ROW_NODE_BYTES: u64 = 16 + 11 * size_of::<(Box<str>, Digest)>() as u64 + 12 * 8;
+const NODE_SHARE: u64 = ROW_NODE_BYTES.div_ceil(5);
+// Allow 32 bytes per boxed ID allocation in addition to its actual length.
+const ROW_BYTES: u64 = NODE_SHARE + 32;
+// A bucket's first row already pays one share of its root. Cover the rest
+// once, plus the Arc<Bucket>, outer map and changed set entries.
+const BUCKET_BYTES: u64 = ROW_NODE_BYTES - NODE_SHARE + 256;
 pub(super) const MAX_TREE_BYTES: u64 = 512 << 20;
 
 #[derive(Clone, Default)]
@@ -134,4 +141,31 @@ pub(super) fn check_count(entry: &DatasetEntry, count: u64) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn million_nodes_and_million_edges_with_uuid_ids_fit_one_tree_budget() {
+        // A collision isolates the additional row charge from the cost of
+        // opening a bucket. Extrapolate with every bucket occupied.
+        let a = "00000000-0000-4000-8000-00000000005d";
+        let b = "00000000-0000-4000-8000-00000000012e";
+        assert_eq!(route(a), route(b));
+        let mut builder = Builder::default();
+        builder.apply(a, [1; 32], false, 0).unwrap();
+        let first = builder.tree.bytes;
+        builder.apply(b, [2; 32], false, 0).unwrap();
+        let additional = builder.tree.bytes - first;
+        let buckets = u64::from(u16::MAX) + 1;
+        let per_type = buckets * first + (1_000_000 - buckets) * additional;
+        assert!(2 * per_type < MAX_TREE_BYTES, "{} bytes", 2 * per_type);
+
+        builder.apply(a, [1; 32], true, 0).unwrap();
+        assert_eq!(builder.tree.bytes, first);
+        builder.apply(b, [2; 32], true, 0).unwrap();
+        assert_eq!(builder.tree.bytes, 0);
+    }
 }

@@ -619,11 +619,11 @@ async fn fingerprint_reuses_the_pin_and_reads_only_changed_blob_cells() {
         for blob_rows in [8u64, 32] {
             let dir = tempfile::tempdir().unwrap();
             let db = blob_documents(dir.path().to_str().unwrap(), blob_rows).await;
-            let read = async |branch: &str, mode| {
+            let read = async |target: ReadTarget, mode| {
                 let probes = MergeWriteProbes::default();
                 let (result, io) = measure(with_merge_write_probes(
                     probes.clone(),
-                    db.fingerprint_for_bench(ReadTarget::branch(branch), mode),
+                    db.fingerprint_for_bench(target, mode),
                 ))
                 .await;
                 let (report, stats) = result.unwrap();
@@ -631,10 +631,10 @@ async fn fingerprint_reuses_the_pin_and_reads_only_changed_blob_cells() {
                 (report, stats, io, probes.blob_payload_read_calls())
             };
 
-            let (base, cold, _, cells) = read("main", Reuse).await;
+            let (base, cold, _, cells) = read(ReadTarget::branch("main"), Reuse).await;
             assert!(cold.payload_bytes > 0);
             assert_eq!(cells, blob_rows);
-            let (repeated, warm, io, cells) = read("main", Reuse).await;
+            let (repeated, warm, io, cells) = read(ReadTarget::branch("main"), Reuse).await;
             assert_eq!(base, repeated);
             assert_eq!(warm.reused_types, 1);
             assert_eq!((io.data_scan_reads, warm.payload_bytes, cells), (0, 0, 0));
@@ -643,14 +643,63 @@ async fn fingerprint_reuses_the_pin_and_reads_only_changed_blob_cells() {
             db.load("fork", REVISED_DOCUMENT, LoadMode::Replace)
                 .await
                 .unwrap();
-            let (changed, delta, io, cells) = read("fork", Reuse).await;
+            let (changed, delta, io, cells) = read(ReadTarget::branch("fork"), Reuse).await;
             assert_ne!(base.graph_digest, changed.graph_digest);
             assert_eq!((delta.incremental_types, delta.fallbacks), (1, 0));
             assert!(io.candidate_fragment_metadata_steps > 0);
             assert_eq!(cells, 2, "one before-image and one after-image");
-            let (reference, _, _, cells) = read("fork", Full).await;
+            let (reference, _, _, cells) = read(ReadTarget::branch("fork"), Full).await;
             assert_eq!(cells, blob_rows);
             assert_eq!(changed, reference);
+
+            // An older cached base must not trigger a history walk on an exact hit.
+            let (_, repeat, _, cells) = read(ReadTarget::branch("fork"), Reuse).await;
+            assert_eq!(
+                (repeat.reused_types, repeat.lineage_checks, cells),
+                (1, 0, 0)
+            );
+
+            // A main-bound reader gets the fork's buffered ancestry and the
+            // selected generation even after a newer commit lands on the fork.
+            let revise = |note: &str| REVISED_DOCUMENT.replace("revised", note);
+            db.load("fork", &revise("second"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let pinned = ReadTarget::snapshot(db.resolve_snapshot("fork").await.unwrap());
+            db.load("fork", &revise("third"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let reader = Omnigraph::open(db.uri()).await.unwrap();
+            reader
+                .fingerprint(ReadTarget::snapshot(
+                    db.resolve_snapshot("main").await.unwrap(),
+                ))
+                .await
+                .unwrap();
+            let (expected, _, _, _) = read(pinned.clone(), Full).await;
+            for attempt in 0..2 {
+                let probes = MergeWriteProbes::default();
+                let (actual, stats) = with_merge_write_probes(
+                    probes.clone(),
+                    reader.fingerprint_for_bench(pinned.clone(), Reuse),
+                )
+                .await
+                .unwrap();
+                assert_eq!(actual, expected);
+                if attempt == 0 {
+                    assert_eq!((stats.incremental_types, stats.fallbacks), (1, 0));
+                    assert_eq!(probes.blob_payload_read_calls(), 2);
+                } else {
+                    assert_eq!(
+                        (
+                            stats.reused_types,
+                            stats.lineage_checks,
+                            stats.payload_bytes
+                        ),
+                        (1, 0, 0)
+                    );
+                }
+            }
         }
     })
     .await;

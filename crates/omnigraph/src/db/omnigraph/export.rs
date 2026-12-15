@@ -790,6 +790,22 @@ impl<'a> BlobRowReader<'a> {
         properties: &'a std::collections::HashSet<String>,
         ranged: RangedExternalBlobs,
     ) -> Result<Self> {
+        Self::open_with_buffers(source_ds, batch, row_ids, properties, ranged, |_| {
+            Ok(crate::storage_layer::BLOB_READ_IO_BUFFER_BYTES)
+        })
+        .await
+    }
+
+    /// Classify and admit every column before opening the first stream.
+    /// Set Lance's physical read budget to the admitted size for each column.
+    pub(super) async fn open_with_buffers(
+        source_ds: &Dataset,
+        batch: &RecordBatch,
+        row_ids: &[u64],
+        properties: &'a std::collections::HashSet<String>,
+        ranged: RangedExternalBlobs,
+        mut buffer_for: impl FnMut(&[crate::blob::BlobDescriptor]) -> Result<u64>,
+    ) -> Result<Self> {
         let mut names = properties.iter().map(String::as_str).collect::<Vec<_>>();
         names.sort_unstable();
         let mut classified = Vec::with_capacity(names.len());
@@ -802,13 +818,13 @@ impl<'a> BlobRowReader<'a> {
                         "expected blob descriptions for export column '{name}'"
                     ))
                 })?;
-            classified.push((
-                name,
-                classify_blob_cells(name, descriptions, row_ids, ranged)?,
-            ));
+            let (cells, managed_row_ids) =
+                classify_blob_cells(name, descriptions, row_ids, ranged)?;
+            let buffer = buffer_for(&cells)?;
+            classified.push((name, cells, managed_row_ids, buffer));
         }
         let mut columns = Vec::with_capacity(classified.len());
-        for (name, (cells, managed_row_ids)) in classified {
+        for (name, cells, managed_row_ids, buffer) in classified {
             columns.push(BlobColumnRows {
                 name,
                 cells: cells.into_iter(),
@@ -816,33 +832,12 @@ impl<'a> BlobRowReader<'a> {
                     source_ds,
                     name,
                     managed_row_ids,
+                    buffer,
                 )
                 .await?,
             });
         }
         Ok(Self { columns })
-    }
-
-    /// Charge a descriptor batch and each stream's largest possible buffer
-    /// before polling any payload. Oversized cells travel alone.
-    pub(super) fn retained_bytes(&self) -> u64 {
-        use crate::blob::BlobDescriptor;
-        self.columns.iter().fold(0u64, |total, column| {
-            let mut bytes = column.cells.len() as u64 * (size_of::<BlobDescriptor>() as u64 + 8);
-            let mut buffer = 0;
-            for cell in column.cells.as_slice() {
-                match cell {
-                    BlobDescriptor::Managed { length } => {
-                        buffer = buffer
-                            .max(*length)
-                            .max(crate::storage_layer::BLOB_READ_IO_BUFFER_BYTES);
-                    }
-                    BlobDescriptor::External { uri, .. } => bytes += uri.capacity() as u64,
-                    BlobDescriptor::Null => {}
-                }
-            }
-            total.saturating_add(bytes).saturating_add(buffer)
-        })
     }
 
     pub(super) fn columns(&mut self) -> impl Iterator<Item = (&'a str, &mut BlobColumnRows<'a>)> {

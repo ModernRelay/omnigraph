@@ -4,6 +4,7 @@ use super::*;
 use crate::EntityKind;
 use crate::changes::fingerprint::{BatchStream, candidate_batches, full_batches};
 use crate::db::DatasetEntry;
+use crate::db::manifest::CommitBuffer;
 use crate::ordered_cursor::{KeyOrder, OrderedRowCursor, WalkSubject};
 use futures::TryStreamExt;
 use sha2::{Digest as _, Sha256};
@@ -63,6 +64,7 @@ pub struct FingerprintStats {
     pub fallbacks: u64,
     pub reused_types: u64,
     pub incremental_types: u64,
+    pub lineage_checks: u64,
 }
 
 struct Hash(Sha256);
@@ -139,7 +141,7 @@ struct Image {
     snapshot: Snapshot,
     contract: SchemaContractIdentity,
     commit_id: String,
-    generation: Option<u64>,
+    generation: u64,
     trees: HashMap<String, Arc<Tree>>,
     report: GraphFingerprint,
 }
@@ -203,9 +205,42 @@ impl Image {
 struct Cut {
     coord: Arc<GraphCoordinator>,
     snapshot: Snapshot,
-    commit_id: String,
-    generation: Option<u64>,
+    commit: GraphCommit,
+    buffer: Option<CommitBuffer>,
     branch: Option<FingerprintBranch>,
+}
+
+/// Proofs are local to this read. Try all identical pins first, then
+/// prove each changed base at most once across the entire inventory.
+struct Base {
+    image: Arc<Image>,
+    linear: Option<bool>,
+}
+
+impl Cut {
+    async fn is_linear(
+        &self,
+        image: &Image,
+        known: &mut Option<bool>,
+        stats: &mut FingerprintStats,
+    ) -> Result<bool> {
+        if let Some(linear) = *known {
+            return Ok(linear);
+        }
+        stats.lineage_checks += 1;
+        let linear = self
+            .coord
+            .descends_in_interval(
+                &self.commit,
+                self.buffer.as_ref(),
+                &image.commit_id,
+                image.generation,
+                1024,
+            )
+            .await?;
+        *known = Some(linear);
+        Ok(linear)
+    }
 }
 
 impl Omnigraph {
@@ -265,16 +300,15 @@ impl Omnigraph {
                 Ok(Cut {
                     snapshot: coord.snapshot(),
                     coord,
-                    commit_id: commit.graph_commit_id,
-                    generation: Some(commit.generation),
+                    commit,
+                    buffer: None,
                     branch: Some(FingerprintBranch { name, lifetime_id }),
                 })
             }
             ReadTarget::Snapshot(id) => {
-                let resolved = Box::pin(bound.resolve_target(&ReadTarget::Snapshot(id))).await?;
-                let commit_id = resolved
-                    .graph_commit_id
-                    .ok_or_else(|| OmniError::manifest("missing fingerprint commit"))?;
+                // Keep the admitted commit and its parents from the same
+                // lookup. A main-bound handle need not hold a fork's buffer.
+                let resolved = Box::pin(bound.commit_state(&id)).await?;
                 let (catalog, live) = self.load_accepted_view_with_schema_gate_held().await?;
                 let catalog = self
                     .catalog_for_image_vintage(&resolved.snapshot, catalog)
@@ -285,14 +319,11 @@ impl Omnigraph {
                     .snapshot
                     .clone()
                     .bind_catalog_aliases(&catalog, &live)?;
-                let generation = bound
-                    .captured_commit(&commit_id)?
-                    .map(|commit| commit.generation);
                 Ok(Cut {
                     coord: bound,
                     snapshot: resolved.snapshot,
-                    commit_id,
-                    generation,
+                    commit: resolved.commit,
+                    buffer: resolved.buffer,
                     branch: None,
                 })
             }
@@ -322,15 +353,10 @@ impl Omnigraph {
                 if image.report.schema_digest != schema_digest {
                     continue;
                 }
-                let linear = match (image.generation, cut.generation) {
-                    (Some(from), Some(to)) if from < to && to - from <= 1024 => {
-                        cut.coord
-                            .descends_linearly_from(&cut.commit_id, &image.commit_id, from)
-                            .await?
-                    }
-                    _ => false,
-                };
-                bases.push((image, linear));
+                bases.push(Base {
+                    image,
+                    linear: None,
+                });
             }
         }
         tokio::task::yield_now().await;
@@ -358,12 +384,13 @@ impl Omnigraph {
                 flat(&ty, entry, &ds, &mut stats).await?
             } else {
                 let eligible = if verified {
-                    bases.as_slice()
+                    bases.as_mut_slice()
                 } else {
                     stats.fallbacks += u64::from(!bases.is_empty());
-                    &[]
+                    &mut []
                 };
-                let tree = Box::pin(evaluate(&ty, entry, &ds, eligible, bytes, &mut stats)).await?;
+                let tree =
+                    Box::pin(evaluate(&ty, entry, &ds, &cut, eligible, bytes, &mut stats)).await?;
                 bytes += tree.bytes;
                 limit("fingerprint_tree_bytes", tree::MAX_TREE_BYTES, bytes)?;
                 let digest = tree.check(entry)?;
@@ -378,7 +405,7 @@ impl Omnigraph {
             });
         }
         let report = GraphFingerprint {
-            commit_id: cut.commit_id.clone(),
+            commit_id: cut.commit.graph_commit_id.clone(),
             branch: cut.branch,
             algorithm: if mode == FingerprintMode::Flat {
                 "bench-flat"
@@ -393,8 +420,8 @@ impl Omnigraph {
             self.read_caches.fingerprints.insert(Image {
                 snapshot: cut.snapshot,
                 contract,
-                commit_id: cut.commit_id,
-                generation: cut.generation,
+                commit_id: cut.commit.graph_commit_id,
+                generation: cut.commit.generation,
                 trees,
                 report: report.clone(),
             });
@@ -428,25 +455,28 @@ async fn evaluate(
     ty: &Type<'_>,
     entry: &DatasetEntry,
     ds: &Dataset,
-    bases: &[(Arc<Image>, bool)],
+    cut: &Cut,
+    bases: &mut [Base],
     prior: u64,
     stats: &mut FingerprintStats,
 ) -> Result<Arc<Tree>> {
     let key = &entry.type_key;
-    let mut candidate = None;
-    for (image, linear) in bases {
-        let Some((base, tree)) = image.snapshot.dataset(key).zip(image.trees.get(key)) else {
-            continue;
-        };
-        if base.same_physical_version(entry) {
+    for Base { image, .. } in bases.iter() {
+        if let Some((base, tree)) = image.snapshot.dataset(key).zip(image.trees.get(key))
+            && base.same_physical_version(entry)
+        {
             stats.reused_types += 1;
             return Ok(tree.clone());
         }
-        if *linear && candidate.is_none() && base.identity == entry.identity {
-            candidate = Some((&image.snapshot, base, tree));
-        }
     }
-    if let Some((snapshot, base, tree)) = candidate {
+    for Base { image, linear } in bases.iter_mut() {
+        let snapshot = &image.snapshot;
+        let Some((base, tree)) = snapshot.dataset(key).zip(image.trees.get(key)) else {
+            continue;
+        };
+        if base.identity != entry.identity || !cut.is_linear(image, linear, stats).await? {
+            continue;
+        }
         let source = match snapshot.open_lance_dataset(key).await {
             Ok(ds) => Some(ds),
             Err(OmniError::HistoricalVersionReclaimed { .. }) => None,
@@ -468,6 +498,8 @@ async fn evaluate(
             stats.incremental_types += 1;
             return Ok(builder.finish(ty));
         }
+        // One candidate attempt per type. Fall back to a single full scan.
+        break;
     }
     if !bases.is_empty() {
         stats.fallbacks += 1;

@@ -4438,6 +4438,22 @@ async fn check_recreated_branch_history(db: Session, uri: &str) {
     let mut retained = checked_fingerprint(&db, "feature").await;
     let original = retained.branch.take().unwrap();
     assert!(original.lifetime_id.is_some());
+    // A merge can settle the source commits while the fork point
+    // stays in main's buffer. The interval ends before the merge.
+    let reader = Omnigraph::open(uri).await.unwrap();
+    reader
+        .fingerprint(ReadTarget::snapshot(fork_point.clone()))
+        .await
+        .unwrap();
+    let (settled, reuse) = reader
+        .fingerprint_for_bench(
+            ReadTarget::snapshot(feature_head.clone()),
+            omnigraph::db::FingerprintMode::Reuse,
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled, retained);
+    assert_eq!(reuse.incremental_types, 1);
     checked_fingerprint(&db, "unmerged").await;
     db.branch_delete("feature").await.unwrap();
     db.branch_delete("unmerged").await.unwrap();

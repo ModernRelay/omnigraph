@@ -1,6 +1,8 @@
 //! Canonical row encoding. Both scans pass through this exact encoder.
 use super::super::export::{BlobCell, BlobRowReader, named_string_column};
 use super::*;
+use crate::blob::BlobDescriptor;
+use crate::storage_layer::BLOB_READ_IO_BUFFER_BYTES;
 use arrow_array::{
     BooleanArray, Date32Array, Date64Array, FixedSizeListArray, Float32Array, Float64Array,
     Int32Array, Int64Array, ListArray, UInt32Array,
@@ -51,7 +53,7 @@ impl<'a> Type<'a> {
         stats: &mut FingerprintStats,
         mut emit: impl FnMut(&str, Digest) -> Result<()>,
     ) -> Result<()> {
-        let retained = batch.get_array_memory_size() as u64;
+        let mut retained = batch.get_array_memory_size() as u64;
         limit("fingerprint_batch_bytes", MAX_BATCH_BYTES, retained)?;
         stats.payload_bytes +=
             crate::table_store::batch_slice_memory_size(batch, 0, batch.num_rows())?;
@@ -73,19 +75,15 @@ impl<'a> Type<'a> {
             }
             ids.values().as_ref()
         };
-        let mut blobs = BlobRowReader::open(
+        let mut blobs = BlobRowReader::open_with_buffers(
             ds,
             batch,
             row_ids,
             self.blobs,
             RangedExternalBlobs::Describe,
+            |cells| blob_read_buffer(cells, &mut retained),
         )
         .await?;
-        limit(
-            "fingerprint_batch_bytes",
-            MAX_BATCH_BYTES,
-            retained.saturating_add(blobs.retained_bytes()),
-        )?;
         let fields = self
             .fields
             .iter()
@@ -139,6 +137,33 @@ impl<'a> Type<'a> {
         }
         blobs.finish().await
     }
+}
+
+/// Charge descriptors, row IDs and one physical batch per column. A small
+/// selection needs less than the default ceiling. Apply that smaller budget
+/// to Lance too, since coalescing nearby ranges can read the gaps between
+/// values. A single value larger than the buffer travels alone.
+fn blob_read_buffer(cells: &[BlobDescriptor], retained: &mut u64) -> Result<u64> {
+    let mut bytes = cells.len() as u64 * (size_of::<BlobDescriptor>() as u64 + 8);
+    let mut requested = 0u64;
+    let mut largest = 0;
+    for cell in cells {
+        match cell {
+            BlobDescriptor::Managed { length } => {
+                requested = requested.saturating_add(*length);
+                largest = largest.max(*length);
+            }
+            BlobDescriptor::External { uri, .. } => bytes += uri.capacity() as u64,
+            BlobDescriptor::Null => {}
+        }
+    }
+    let buffer = requested.min(BLOB_READ_IO_BUFFER_BYTES);
+    *retained = retained
+        .saturating_add(bytes)
+        .saturating_add(buffer.max(largest));
+    limit("fingerprint_batch_bytes", MAX_BATCH_BYTES, *retained)?;
+    // Lance requires a positive budget even for a valid empty value.
+    Ok(buffer.max(1))
 }
 
 fn blob(
@@ -227,4 +252,29 @@ fn scalar(hash: &mut Hash, ty: ScalarType, values: &dyn Array, row: usize) -> Re
         ScalarType::Blob => return Err(OmniError::manifest("unexpected nested Blob")),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_batch_admission_caps_the_stream_and_charges_an_oversized_cell_in_full() {
+        let managed = |length| BlobDescriptor::Managed { length };
+        let large = 2 * BLOB_READ_IO_BUFFER_BYTES;
+        let mut retained = 0;
+        let buffer = blob_read_buffer(&[managed(large), managed(1)], &mut retained).unwrap();
+        assert_eq!(buffer, BLOB_READ_IO_BUFFER_BYTES);
+        assert!(retained >= large);
+        let overhead = retained - large;
+        let mut exact = MAX_BATCH_BYTES - overhead - large;
+        blob_read_buffer(&[managed(large), managed(1)], &mut exact).unwrap();
+        assert_eq!(exact, MAX_BATCH_BYTES);
+        let mut over = MAX_BATCH_BYTES - overhead - large + 1;
+        assert!(matches!(
+            blob_read_buffer(&[managed(large), managed(1)], &mut over),
+            Err(OmniError::ResourceLimitExceeded { limit: MAX_BATCH_BYTES, actual, .. })
+                if actual == MAX_BATCH_BYTES + 1
+        ));
+    }
 }

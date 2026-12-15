@@ -3097,8 +3097,13 @@ impl TableStore {
             descriptors.push(descriptor);
         }
 
-        let mut managed_blobs =
-            Self::managed_blob_payloads(ds, column_name, managed_row_ids).await?;
+        let mut managed_blobs = Self::managed_blob_payloads(
+            ds,
+            column_name,
+            managed_row_ids,
+            BLOB_READ_IO_BUFFER_BYTES,
+        )
+        .await?;
 
         for descriptor in descriptors {
             match descriptor {
@@ -3144,6 +3149,7 @@ impl TableStore {
         ds: &Dataset,
         column_name: &'a str,
         managed_row_ids: Vec<u64>,
+        io_buffer_bytes: u64,
     ) -> Result<ManagedBlobPayloads<'a>> {
         let stream = if managed_row_ids.is_empty() {
             None
@@ -3155,7 +3161,7 @@ impl TableStore {
                     .map_err(OmniError::storage)?
                     .with_row_ids(managed_row_ids)
                     .preserve_order(true)
-                    .with_io_buffer_size_bytes(BLOB_READ_IO_BUFFER_BYTES)
+                    .with_io_buffer_size_bytes(io_buffer_bytes)
                     .try_into_stream()
                     .await
                     .map_err(OmniError::storage)?,

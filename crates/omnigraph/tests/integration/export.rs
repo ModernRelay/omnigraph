@@ -1485,6 +1485,49 @@ node Document {
     assert_eq!(&later[..], &[0, 1, 2, 3, 255]);
 }
 
+/// Thirty-two columns would exhaust the 256 MiB batch allowance if each
+/// one-byte selection were charged the full 8 MiB scheduler ceiling.
+#[tokio::test]
+async fn fingerprint_charges_small_blob_columns_by_request() {
+    use omnigraph::db::FingerprintMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fields = (0..32).map(|i| format!("b{i}: Blob?")).collect::<Vec<_>>();
+    let schema = format!("node Document {{ {} }}", fields.join("\n"));
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), &schema)
+            .await
+            .unwrap(),
+    );
+    let mut row = serde_json::json!({"type": "Document", "id": "d", "data": {}});
+    for i in 0..32 {
+        row["data"][format!("b{i}")] = "base64:QQ==".into();
+    }
+    db.load_jsonl(&row.to_string(), LoadMode::Append)
+        .await
+        .unwrap();
+    let target = ReadTarget::branch("main");
+    let original = db.fingerprint(target.clone()).await.unwrap();
+    assert_eq!(original.types[0].row_count, 1);
+
+    row["data"]["b0"] = "base64:".into();
+    row["data"]["b1"] = serde_json::Value::Null;
+    db.load_jsonl(&row.to_string(), LoadMode::Replace)
+        .await
+        .unwrap();
+    let (updated, stats) = db
+        .fingerprint_for_bench(target.clone(), FingerprintMode::Reuse)
+        .await
+        .unwrap();
+    assert_eq!(stats.incremental_types, 1);
+    assert_ne!(updated.graph_digest, original.graph_digest);
+    let (full, _) = db
+        .fingerprint_for_bench(target, FingerprintMode::Full)
+        .await
+        .unwrap();
+    assert_eq!(updated, full);
+}
+
 /// Export reads the managed Blob cells of a batch through one batched read per
 /// Blob column, not one read per row, and hands each row its own payload. The
 /// rows load in reverse id order, so an id-ordered chunk requests descending

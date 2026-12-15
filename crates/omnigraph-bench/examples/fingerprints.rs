@@ -9,14 +9,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
-use omnigraph::Session;
-use omnigraph::db::{FingerprintMode, Omnigraph, ReadTarget};
+use omnigraph::db::{FingerprintMode, Omnigraph, ReadTarget, SnapshotId};
 use omnigraph::instrumentation::{
     CountingStorageAdapter, LogicalCallCounter, QueryIoProbes, StorageReadCounts,
     with_query_io_probes,
 };
 use omnigraph::loader::LoadMode;
 use omnigraph::settings::SessionSettings;
+use omnigraph::{EntityKind, Session};
 use omnigraph_bench::machine::capture_machine_identity;
 use omnigraph_bench::runner::validate_durable_recording_process;
 use omnigraph_compiler::ir::ParamMap;
@@ -29,6 +29,8 @@ type Digest = [u8; 32];
 
 const ROOTS: [&str; 2] = ["source", "rebuilt"];
 const HEADS: [&str; 6] = ["main", "a", "b", "c", "d", "e"];
+type PinnedPair = [String; ROOTS.len()];
+const TYPES: usize = 2;
 const SEED: usize = 1709;
 const REPETITIONS: usize = 5;
 const SCHEMA: &str = "
@@ -87,6 +89,16 @@ struct Size {
     blob_bytes: usize,
 }
 
+// UUIDv8 with separate fields for the entity kind, identity cohort and
+// row. A value update keeps its original ID on both independently built roots.
+fn entity_id(kind: EntityKind, identity: usize, row: usize) -> String {
+    let namespace = match kind {
+        EntityKind::Node => 0,
+        EntityKind::Edge => 1,
+    };
+    format!("{namespace:08x}-{identity:04x}-8000-8000-{row:012x}")
+}
+
 impl Size {
     fn new(smoke: bool) -> Self {
         if smoke {
@@ -107,7 +119,7 @@ impl Size {
     // Each adjacent pair of nodes has one edge in each direction. Replacing
     // complete pairs makes the cascade remove exactly as many edges as nodes.
     // The last rows hold all the Blobs and only the changed-Blob case touches them.
-    async fn build(self, dir: &Path, case: Case) -> Result<()> {
+    async fn build(self, dir: &Path, case: Case) -> Result<Session> {
         let db = Session::from_defaults(
             Arc::new(Omnigraph::init(dir.to_str().ok_or("non-UTF8 path")?, SCHEMA).await?),
             SessionSettings::default(),
@@ -121,7 +133,7 @@ impl Size {
             for (i, branch) in HEADS.iter().enumerate() {
                 self.load(&db, branch, 0..self.rows_per_type, i, i).await?;
             }
-            return Ok(());
+            return Ok(db);
         }
         self.load(&db, HEADS[0], 0..self.rows_per_type, 0, 0)
             .await?;
@@ -152,7 +164,7 @@ impl Size {
             self.load(&db, branch, start..mid, fork, fork).await?;
             self.load(&db, branch, mid..start + count, 0, fork).await?;
         }
-        Ok(())
+        Ok(db)
     }
 
     async fn load(
@@ -198,14 +210,16 @@ impl Size {
                     ""
                 };
                 let payload = format!("{revision}-{row:0>1022}");
+                let node = entity_id(EntityKind::Node, identity, row);
+                let other = entity_id(EntityKind::Node, identity, row ^ 1);
+                let edge = entity_id(EntityKind::Edge, identity, row);
                 writeln!(
                     batch,
-                    r#"{{"type":"Item","id":"n{identity}-{row}","data":{{"cohort":{row},"payload":"{payload}"{content}}}}}"#
+                    r#"{{"type":"Item","id":"{node}","data":{{"cohort":{row},"payload":"{payload}"{content}}}}}"#
                 )?;
-                let other = row ^ 1;
                 writeln!(
                     batch,
-                    r#"{{"edge":"Link","id":"e{identity}-{row}","from":"n{identity}-{row}","to":"n{identity}-{other}","data":{{"payload":"{payload}"}}}}"#
+                    r#"{{"edge":"Link","id":"{edge}","from":"{node}","to":"{other}","data":{{"payload":"{payload}"}}}}"#
                 )?;
             }
             let mode = if identity == revision {
@@ -326,7 +340,7 @@ async fn measure(
     roots: &[Root; 2],
     size: Size,
     mode: Mode,
-    heads: &[&str],
+    pins: &[PinnedPair],
     calls: &LogicalCallCounter,
     probes: &QueryIoProbes,
 ) -> Result<(Metrics, Vec<Digest>)> {
@@ -337,28 +351,32 @@ async fn measure(
     };
     let initial_scratch = scratch();
     let mut metrics = Metrics::default();
-    let mut digests = Vec::with_capacity(heads.len());
+    let mut digests = Vec::with_capacity(pins.len());
     let before = roots
         .each_ref()
         .map(|r| (r.reads(), r.control.mutation_calls()));
     calls.take();
     let start = Instant::now();
-    for &branch in heads {
+    for (branch, ids) in HEADS.into_iter().zip(pins) {
         let mut pair = Vec::with_capacity(2);
-        for Root { db, .. } in roots {
+        for (Root { db, .. }, id) in roots.iter().zip(ids) {
             let path = match mode {
                 Mode::Full => FingerprintMode::Full,
                 Mode::Flat => FingerprintMode::Flat,
                 Mode::Cold | Mode::Warm => FingerprintMode::Reuse,
             };
-            let (report, stats) = db
-                .fingerprint_for_bench(ReadTarget::branch(branch), path)
-                .await?;
+            let target = ReadTarget::snapshot(SnapshotId::new(id));
+            let (report, stats) = db.fingerprint_for_bench(target, path).await?;
+            if report.commit_id != *id || report.branch.is_some() {
+                return Err(
+                    format!("fingerprint did not name the pinned commit of {branch}").into(),
+                );
+            }
             metrics.payload_bytes += stats.payload_bytes;
             metrics.reused_types += stats.reused_types;
             metrics.incremental_types += stats.incremental_types;
             metrics.fallbacks += stats.fallbacks;
-            if report.types.len() != 2
+            if report.types.len() != TYPES
                 || report
                     .types
                     .iter()
@@ -385,6 +403,8 @@ async fn measure(
 }
 
 async fn worker(directory: &Path, size: Size, mode: Mode) -> Result<Sample> {
+    let pins: [PinnedPair; HEADS.len()] =
+        serde_json::from_slice(&std::fs::read(directory.join("pins.json"))?)?;
     let calls = LogicalCallCounter::default();
     let probes = QueryIoProbes {
         manifest_wrapper: Some(calls.wrapper()),
@@ -396,14 +416,14 @@ async fn worker(directory: &Path, size: Size, mode: Mode) -> Result<Sample> {
         let roots = [Root::open(&left).await?, Root::open(&right).await?];
         let priming = if mode == Mode::Warm {
             Some(
-                measure(&roots, size, mode, &HEADS[..1], &calls, &probes)
+                measure(&roots, size, mode, &pins[..1], &calls, &probes)
                     .await?
                     .0,
             )
         } else {
             None
         };
-        let (measured, digests) = measure(&roots, size, mode, &HEADS, &calls, &probes).await?;
+        let (measured, digests) = measure(&roots, size, mode, &pins, &calls, &probes).await?;
         if digests.iter().collect::<BTreeSet<_>>().len() != HEADS.len() {
             return Err("expected distinct contents at all six heads".into());
         }
@@ -419,9 +439,19 @@ async fn worker(directory: &Path, size: Size, mode: Mode) -> Result<Sample> {
 
 async fn run(case: Case, size: Size, smoke: bool) -> Result<()> {
     let directory = tempfile::tempdir()?;
-    for side in ROOTS {
-        size.build(&directory.path().join(side), case).await?;
+    // Capture once on the fixture writers. Every fresh worker compares the
+    // same six commits on each side, with no branch lookup warming its caches.
+    let mut pins = HEADS.map(|_| ROOTS.map(|_| String::new()));
+    for (side, name) in ROOTS.into_iter().enumerate() {
+        let db = size.build(&directory.path().join(name), case).await?;
+        for (branch, ids) in HEADS.into_iter().zip(&mut pins) {
+            ids[side] = db.resolve_snapshot(branch).await?.to_string();
+        }
     }
+    std::fs::write(
+        directory.path().join("pins.json"),
+        serde_json::to_vec(&pins)?,
+    )?;
     let mut samples = Vec::new();
     let mut order = Mode::value_variants().to_vec();
     for _ in 0..REPETITIONS {
@@ -440,6 +470,19 @@ async fn run(case: Case, size: Size, smoke: bool) -> Result<()> {
                 return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
             }
             let sample: Sample = serde_json::from_slice(&output.stdout)?;
+            if smoke
+                && matches!(case, Case::One | Case::Five)
+                && matches!(mode, Mode::Cold | Mode::Warm)
+            {
+                let expected = ((HEADS.len() - 1) * ROOTS.len() * TYPES) as u64;
+                if sample.measured.incremental_types != expected {
+                    return Err(format!(
+                        "expected {expected} incremental fork reads, observed {}",
+                        sample.measured.incremental_types
+                    )
+                    .into());
+                }
+            }
             samples.push(sample);
         }
         order.rotate_left(1);

@@ -159,7 +159,7 @@ impl DeletedIdBudget {
     }
 }
 
-/// Scheduler I/O buffer of every batched managed Blob read; Lance's default is
+/// Maximum scheduler I/O buffer for a batched managed Blob read. Lance's default is
 /// 32 MiB times the store's I/O parallelism. Lance plans the reads in
 /// request-order batches no larger than this, a larger value alone, and reads a
 /// batch when the stream reaches it, so a reader that takes values one at a

@@ -520,6 +520,11 @@ const LOW_LEVEL_READ_ONLY_SURFACES: &[(&str, &str, &str)] = &[
     (
         "db/graph_coordinator.rs",
         "GraphCoordinator",
+        "commit_state",
+    ),
+    (
+        "db/graph_coordinator.rs",
+        "GraphCoordinator",
         "capture_change_cut",
     ),
     (
@@ -551,6 +556,11 @@ const LOW_LEVEL_READ_ONLY_SURFACES: &[(&str, &str, &str)] = &[
         "db/graph_coordinator.rs",
         "GraphCoordinator",
         "descends_linearly_from",
+    ),
+    (
+        "db/graph_coordinator.rs",
+        "GraphCoordinator",
+        "descends_in_interval",
     ),
     (
         "omnigraph-catalog/lib.rs",
@@ -626,7 +636,17 @@ const LOW_LEVEL_READ_ONLY_SURFACES: &[(&str, &str, &str)] = &[
     (
         "omnigraph-catalog/lib.rs",
         "ManifestCoordinator",
+        "record_in_live_branches_with_buffer",
+    ),
+    (
+        "omnigraph-catalog/lib.rs",
+        "ManifestCoordinator",
         "record_in_hinted_branch",
+    ),
+    (
+        "omnigraph-catalog/lib.rs",
+        "ManifestCoordinator",
+        "record_in_hinted_branch_with_buffer",
     ),
     (
         "omnigraph-catalog/lib.rs",

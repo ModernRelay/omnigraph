@@ -253,11 +253,18 @@ even when the table pin stays fixed and native diff reports no changes.
    Verify the manifest ETag or the recorded transaction UUID, including
    on stores that omit ETags. With neither witness, scan. A contradictory
    witness fails the read. A matching name, path, row count or version
-   number alone is insufficient.
+   number alone is insufficient. Check all cached pins before asking
+   for ancestry. An exact hit does no lineage walk for reuse, even when
+   the cache also holds an older base.
 2. For changed pins, ask [native change discovery](../../crates/omnigraph/src/changes/row_identity.rs)
    for a complete difference from a cached base on that root. Use the
    engine's proof rules, including deletion state. Equal row stamps on
    sibling branches or across a merge cannot establish equality.
+   Use the admitted commit's generation and the buffered parents from
+   its manifest lookup, including when the handle is bound to another
+   branch. Start at the requested commit even if its branch has advanced.
+   Prove a candidate interval at most once per read and share that proof
+   across types. Bound the walk by the generation difference.
 3. Remove deleted IDs, replace changed rows and insert new IDs from the
    captured view. Check before-images against the base. Group changes
    by bucket so each affected bucket and parent is rehashed once per
@@ -270,7 +277,21 @@ even when the table pin stays fixed and native diff reports no changes.
 
 Cache entries are private derived data. Bound resident bytes, scratch
 space, concurrent reads and elapsed time. Charge actual retained batches
-and oversized Blobs. Scratch files contain sensitive keys. Keep them
+and oversized Blobs. For each managed Blob column, set Lance's read
+budget to the smaller of the selected byte count and 8 MiB, with a
+one-byte minimum for empty values. Charge the larger of the payload
+budget and the largest single value, plus descriptors and row IDs.
+
+The in-memory tree charges each occupied bucket for its root and shared
+overhead. Further B-tree nodes are charged across their minimum occupancy
+of five entries on the pinned Rust toolchain. With every bucket occupied,
+one million nodes and one million edges with 36-byte IDs cost 492,663,296
+bytes in this model before snapshot metadata, within the 512 MiB budget.
+The [tree test](../../crates/omnigraph/src/db/omnigraph/fingerprint/tree.rs)
+pins that boundary. The byte estimate is a budget for the tree, independent
+of the process's total resident memory.
+
+Scratch files contain sensitive keys. Keep them
 private and remove them on success, refusal and cancellation. Exceeding
 a read limit returns a resource error.
 Eviction can drop reuse at any time. A later implementation may retain
@@ -366,6 +387,9 @@ For [Acquire and Sync](../dev/workload.md#what-an-agent-does), add a
 reproducible instrument to `omnigraph-bench`. Compare two independent
 roots, each with one common base and five forks. Use one million nodes,
 one million edges, 1 KiB per entity and 50 managed Blobs of 12 MiB each.
+Use 36-byte UUIDs for both node and edge IDs. Capture the commit IDs of
+all six heads once on each root before timing. Each timed call resolves
+a pinned commit by ID, including historical admission and pin checks.
 Change 5% of each type on each fork with a fixed seed, including deletes
 and equal-count replacements. Keep the Blobs unchanged for this case.
 Also run 1% and 50% churn, changed Blobs, and unrelated branches.
@@ -388,37 +412,38 @@ validation speedup.
 
 The [instrument](../../crates/omnigraph-bench/examples/fingerprints.rs)
 ran in debug mode on local storage on an Apple M5 Pro with 24 GiB of RAM
-and macOS 26.5. The small fixture used 400 nodes and 400 edges per head
-and two 12 KiB Blobs. All paired comparisons and full versus incremental
-checks agreed across five rotating repetitions per mode. The medians
-below are milliseconds for both roots, measured after the builds finished.
-The million-row release measurement and the 10× evaluation remain open.
+and macOS 26.5. Each pinned commit held 400 nodes and 400 edges with
+36-byte UUIDs and two 12 KiB Blobs. All paired comparisons agreed.
+Both reuse modes matched the full tree across five rotating repetitions.
+The medians below are milliseconds for both roots, measured after the
+builds finished. The full release benchmark and the 10× evaluation remain
+open.
 
 | Workload | Full tree | Flat | Cold | Warm | Priming |
 |---|---:|---:|---:|---:|---:|
-| 5% | 104.45 | 110.94 | 67.49 | 53.11 | 14.33 |
-| 1% | 102.26 | 108.81 | 57.68 | 44.15 | 14.47 |
-| 50% | 105.57 | 110.02 | 111.06 | 97.73 | 14.19 |
-| Changed Blobs | 104.06 | 109.65 | 77.06 | 63.83 | 14.12 |
-| Unrelated | 93.21 | 96.13 | 93.61 | 80.73 | 14.24 |
+| 5% | 137.22 | 149.35 | 102.11 | 86.17 | 15.56 |
+| 1% | 138.62 | 145.58 | 93.60 | 77.28 | 15.64 |
+| 50% | 143.74 | 149.77 | 148.64 | 134.19 | 15.15 |
+| Changed Blobs | 139.05 | 148.51 | 113.96 | 96.89 | 15.14 |
+| Unrelated | 129.54 | 132.88 | 127.71 | 112.58 | 15.58 |
 
-At 5%, warm reuse decoded 92% fewer bytes than the full tree, but made
+At 5%, warm reuse decoded 92% fewer bytes than the full tree. It made
 more logical read calls to discover and verify changes.
 
 | Mode | Read calls | Decoded bytes | Peak RSS in bytes |
 |---|---:|---:|---:|
-| Full tree | 614 | 10,572,056 | 64,274,432 |
-| Flat | 1,098 | 10,647,576 | 70,467,584 |
-| Cold | 712 | 2,618,884 | 68,501,504 |
-| Warm | 680 | 856,988 | 68,550,656 |
-| Priming | 44 | 1,761,896 | 61,620,224 |
+| Full tree | 1,034 | 11,153,336 | 64,798,720 |
+| Flat | 1,606 | 11,228,856 | 71,204,864 |
+| Cold | 1,132 | 2,764,436 | 68,780,032 |
+| Warm | 1,094 | 905,660 | 68,829,184 |
+| Priming | 54 | 1,858,776 | 62,128,128 |
 
-No scan spilled to disk. Both reuse modes fell back to scans for all 20
-fork types in the unrelated case and for none in the other cases. Cold
-reuse took longer than the full tree at 50% churn and on unrelated
-branches. In an earlier run during builds, even warm reuse was slower
-than the full tree at 50% churn and with changed Blobs. The small fixture
-checks the instrument and is sensitive to concurrent work.
+No scan spilled to disk. Both reuse modes processed all 20 fork types
+incrementally in each related workload. Both fell back to full scans
+for all 20 in the unrelated case. Cold reuse at 50% churn took 4.90 ms
+longer than a full tree scan. Warm reuse saved 9.55 ms at that churn
+level before counting 15.15 ms of priming. These timings are specific
+to the small fixture.
 
 ## Rollout
 
@@ -448,3 +473,6 @@ restarts earns its additional storage and invalidation cost.
   A change to the accepted IR invalidates both. The read scans after 1,024
   generations or when it cannot prove a linear interval. The [user guide](../user/branching/changes.md#compare-copies-in-rust)
   lists the memory, time and concurrency limits.
+- 2026-12-15 — Retained the selected commit's ancestry for incremental
+  reads, deferred lineage checks until a pin changes and refined Blob and
+  tree accounting. The benchmark now compares pinned commits with UUIDs.

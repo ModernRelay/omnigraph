@@ -3302,6 +3302,8 @@ fn warm_read_labels(commits: u64) -> Vec<String> {
         "FingerprintCold",
         "FingerprintWarm",
         "FingerprintDelta",
+        "FingerprintPinnedFork",
+        "FingerprintPinnedRepeat",
     ]
     .iter()
     .map(|label| format!("{label}History{commits}"))
@@ -3464,6 +3466,33 @@ impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for W
         assert_eq!(cold.graph_digest, warm.graph_digest);
         assert_ne!(warm.graph_digest, delta.graph_digest);
         assert_eq!(delta.graph_digest, reference.graph_digest);
+
+        // Pin the fork by ID from a reader bound to main. On the repeat the
+        // cache holds both the initial base and the selected fork.
+        writer.branch_create("copy").await.unwrap();
+        writer
+            .mutate(
+                "copy",
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Bob")], &[("$age", 42)]),
+            )
+            .await
+            .unwrap();
+        let pinned =
+            omnigraph::db::ReadTarget::snapshot(writer.resolve_snapshot("copy").await.unwrap());
+        omnigraph_dst::cost::set_label(&labels[10]);
+        let fork = fresh.fingerprint(pinned.clone()).await.unwrap();
+        omnigraph_dst::cost::set_label(&labels[11]);
+        let repeat = fresh.fingerprint(pinned).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_verify");
+        let expected = writer
+            .fingerprint(omnigraph::db::ReadTarget::branch("copy"))
+            .await
+            .unwrap();
+        assert_ne!(delta.graph_digest, fork.graph_digest);
+        assert_eq!(fork.graph_digest, expected.graph_digest);
+        assert_eq!(fork, repeat);
     }
 }
 
