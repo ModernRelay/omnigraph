@@ -807,7 +807,7 @@ impl CommitGraph {
         start: &str,
         limit: usize,
     ) -> Result<Option<FirstParentPage>> {
-        let (commits, end) = self.read_first_parents(start, limit).await?;
+        let (commits, end) = self.read_first_parents(start, limit, |_| false).await?;
         match end {
             ChainEnd::Missing(_) if commits.is_empty() => Ok(None),
             ChainEnd::Missing(id) => Err(missing_parent(&id)),
@@ -845,14 +845,27 @@ impl CommitGraph {
         }
         let generation = match generation {
             Some(generation) => generation,
-            None => match self.read_first_parents(commit_id, 1).await?.0.first() {
+            None => match self
+                .read_first_parents(commit_id, 1, |_| false)
+                .await?
+                .0
+                .first()
+            {
                 Some(commit) => commit.generation,
                 None => return Ok(false),
             },
         };
+        // The commit that answers: `commit_id` itself, a merge commit above it,
+        // or the first commit below its generation. The read stops there, so
+        // it never reads further down the chain than the answer needs.
+        let decides = |commit: &GraphCommit| {
+            commit.graph_commit_id == commit_id
+                || commit.merged_parent_commit_id.is_some()
+                || commit.generation < generation
+        };
         let mut start = descendant.to_string();
         loop {
-            let (commits, end) = self.read_first_parents(&start, limit).await?;
+            let (commits, end) = self.read_first_parents(&start, limit, decides).await?;
             for commit in &commits {
                 if commit.graph_commit_id == commit_id {
                     return Ok(true);
@@ -869,11 +882,13 @@ impl CommitGraph {
     }
 
     /// Up to `limit` commits of the first-parent chain from `start`, newest
-    /// first, and how the run ended.
+    /// first, and how the run ended. The run also ends after the first commit
+    /// `last` accepts, before its parent is read.
     async fn read_first_parents(
         &self,
         start: &str,
         limit: usize,
+        last: impl Fn(&GraphCommit) -> bool,
     ) -> Result<(Vec<GraphCommit>, ChainEnd)> {
         let settled = self.history.held();
         let mut read: HashMap<String, GraphCommit> = HashMap::new();
@@ -923,7 +938,11 @@ impl CommitGraph {
                 )));
             }
             next = commit.parent_commit_id.clone();
+            let ends = last(&commit);
             commits.push(commit);
+            if ends {
+                break;
+            }
         }
         Ok((
             commits,

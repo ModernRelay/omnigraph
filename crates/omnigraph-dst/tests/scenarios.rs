@@ -4637,15 +4637,25 @@ fn writer_claim_cost_rows(replay: &str) -> String {
 }
 
 /// A graph diff's first page and its continuation on a reopened handle, for
-/// the two-point and the branch form, beside one and nine idle branches. A
+/// the two-point form spelled by branch names and by published commit ids,
+/// and for the branch form, beside one and nine idle branches. A
 /// continuation resolves its sides again and opens each token commit through
 /// what reached it, so its rows equal at both sizes and read no more than its
-/// first page.
+/// first page. A side spelled as a commit id walks the lineage of the branch
+/// it was published on; resolving the id on the first page still reads every
+/// live branch, so only that page's rows grow with the idle branches.
 fn diff_cost_rows(replay: &str) -> String {
     use omnigraph::changes::{ChangeFeedScope, GraphDiffRequest, GraphDiffSides};
 
+    #[derive(Clone, Copy)]
+    enum Sides {
+        BranchNames,
+        CommitIds,
+        BranchForm,
+    }
+
     struct DiffCost {
-        branch_form: bool,
+        sides: Sides,
         idle: u64,
         first: &'static str,
         next: &'static str,
@@ -4685,22 +4695,31 @@ fn diff_cost_rows(replay: &str) -> String {
             for i in 0..self.idle {
                 db.branch_create(&format!("idle{i}")).await.unwrap();
             }
+            let head = async |branch: &str| {
+                db.list_commits(Some(branch)).await.unwrap()[0]
+                    .graph_commit_id
+                    .clone()
+            };
+            let (main_head, feature_head) = (head("main").await, head("feature").await);
             let detached = db.detach();
             let db = detached.attach(Arc::new(
                 Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
                     .await
                     .unwrap(),
             ));
-            let sides = if self.branch_form {
-                GraphDiffSides::Branch {
-                    source: "feature".to_string(),
-                    target: "main".to_string(),
-                }
-            } else {
-                GraphDiffSides::Between {
+            let sides = match self.sides {
+                Sides::BranchNames => GraphDiffSides::Between {
                     from: "main".to_string(),
                     to: "feature".to_string(),
-                }
+                },
+                Sides::CommitIds => GraphDiffSides::Between {
+                    from: main_head,
+                    to: feature_head,
+                },
+                Sides::BranchForm => GraphDiffSides::Branch {
+                    source: "feature".to_string(),
+                    target: "main".to_string(),
+                },
             };
             let request = |page_token: Option<String>| GraphDiffRequest {
                 sides: sides.clone(),
@@ -4725,17 +4744,39 @@ fn diff_cost_rows(replay: &str) -> String {
     }
 
     let mut rows = String::new();
-    for (branch_form, idle, first, next) in [
-        (false, 1, "DiffPageIdle1", "DiffContinuationIdle1"),
-        (false, 9, "DiffPageIdle9", "DiffContinuationIdle9"),
+    for (sides, idle, first, next) in [
         (
-            true,
+            Sides::BranchNames,
+            1,
+            "DiffPageIdle1",
+            "DiffContinuationIdle1",
+        ),
+        (
+            Sides::BranchNames,
+            9,
+            "DiffPageIdle9",
+            "DiffContinuationIdle9",
+        ),
+        (
+            Sides::CommitIds,
+            1,
+            "CommitIdDiffPageIdle1",
+            "CommitIdDiffContinuationIdle1",
+        ),
+        (
+            Sides::CommitIds,
+            9,
+            "CommitIdDiffPageIdle9",
+            "CommitIdDiffContinuationIdle9",
+        ),
+        (
+            Sides::BranchForm,
             1,
             "BranchDiffPageIdle1",
             "BranchDiffContinuationIdle1",
         ),
         (
-            true,
+            Sides::BranchForm,
             9,
             "BranchDiffPageIdle9",
             "BranchDiffContinuationIdle9",
@@ -4744,7 +4785,7 @@ fn diff_cost_rows(replay: &str) -> String {
         rows.push_str(&labeled_cost_rows_of(
             format!("shared-memory://dst-diff-cost-{replay}-{first}"),
             &DiffCost {
-                branch_form,
+                sides,
                 idle,
                 first,
                 next,

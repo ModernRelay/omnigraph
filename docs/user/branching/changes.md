@@ -91,7 +91,9 @@ fragments that hold them, not the table's size, and stays flat across a
 compaction. That pairing applies when the `from` side is on the `to` side's
 history with no merge commit after it: a branch review whose merge base is on
 the source's first-parent history, and a two-point diff whose `to` names a
-branch whose first-parent chain holds `from`. A merge, a fast forward included,
+branch, or a published commit of a live branch, whose first-parent chain holds
+`from`. A `to` that names an unpublished proposal, an unattached snapshot or a
+commit whose branch was deleted compares every row. A merge, a fast forward included,
 can give a type the merged branch's rows, whose history never passed through
 `from`. A diff of two diverged heads compares every row of each changed type,
 and so do a review of a branch that has merged its target since the fork, a
