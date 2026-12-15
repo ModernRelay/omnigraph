@@ -216,10 +216,12 @@ ERROR_OBSERVATION = re.compile(r"actual (?:[a-z ]+ )?error: (.*)", re.S)
 
 OPERATION = re.compile(r"operation: ordinal=\d+ .*? expected=(\w+)(.*)", re.S)
 DECLARATION_NAME = re.compile(r'\bname: "([^"]*)"')
+CSV_SECTION = re.compile(r"^---[ \t]+csv[ \t]+(\S+)", re.M)
+LOAD_SOURCE = re.compile(r'LoadStmt \{ source: "(file://[^"]*/)([^"/]+)"')
 ORDINAL_FIELD = re.compile(r"ordinal: \d+,? ?")
 
 
-def signature(text: str) -> str:
+def signature(text: str, csv_names: frozenset[str] = frozenset()) -> str:
     """What identifies a step across the two texts of a case: its kind and its
     declared query name, or for a step without one its parsed statement."""
     found = OPERATION.match(text)
@@ -229,10 +231,18 @@ def signature(text: str) -> str:
     if kind in ("Query", "Mutate"):
         name = DECLARATION_NAME.search(rest)
         return f"{kind}:{name.group(1) if name else ''}"
+    # Case.materialize_csv_fixtures prepends a fresh directory per run.
+    # Only strip it from a declared fixture. Keep the target and mode.
+    if kind == "Control" and csv_names:
+        source = LOAD_SOURCE.search(rest)
+        if source and source.group(2) in csv_names:
+            rest = rest[:source.start(1)] + rest[source.end(1):]
     return f"{kind}:{ORDINAL_FIELD.sub('', rest)[:160]}"
 
 
-def observations(trace: Path) -> tuple[dict[tuple, Observation], list[tuple[tuple, str]]]:
+def observations(
+    trace: Path, csv_names: frozenset[str] = frozenset()
+) -> tuple[dict[tuple, Observation], list[tuple[tuple, str]]]:
     """Every step's observation from one attempt's diagnostic trace, and the
     steps in the order they ran, each with its signature."""
     steps: dict[tuple, Observation] = {}
@@ -244,7 +254,7 @@ def observations(trace: Path) -> tuple[dict[tuple, Observation], list[tuple[tupl
             if kind == "observation" and str(row.get("text", "")).startswith("operation: "):
                 key = step_key(row)[:2]
                 if not order or order[-1][0] != key:
-                    order.append((key, signature(row["text"])))
+                    order.append((key, signature(row["text"], csv_names)))
             if kind == "evidence":
                 record = row.get("record")
                 value = row.get("value") or {}
@@ -488,12 +498,13 @@ def run_side(
     reuse: bool = False,
     measure: bool = False,
 ) -> SideResult:
+    csv_names = frozenset(CSV_SECTION.findall(text))
     case_path = work / "cases" / relative
     artifacts = work / "artifacts" / relative
     status_file = artifacts / "status.json"
     if reuse and status_file.exists():
         saved = json.loads(status_file.read_text())
-        return read_side(artifacts, saved["status"], saved["message"])
+        return read_side(artifacts, saved["status"], saved["message"], csv_names)
     case_path.parent.mkdir(parents=True, exist_ok=True)
     case_path.write_text(simulated(text))
     if artifacts.exists():
@@ -520,10 +531,10 @@ def run_side(
     # The output opens with trace paths; its end holds the verdict.
     tail = " ".join(output.split())[-900:]
     status_file.write_text(json.dumps({"status": status, "message": tail}))
-    return read_side(artifacts, status, tail)
+    return read_side(artifacts, status, tail, csv_names)
 
 
-def read_side(artifacts: Path, status: str, message: str) -> SideResult:
+def read_side(artifacts: Path, status: str, message: str, csv_names: frozenset[str]) -> SideResult:
     traces = sorted((artifacts / "trace").glob("*.jsonl")) if (artifacts / "trace").exists() else []
     first = None
     for trace in traces:
@@ -532,13 +543,13 @@ def read_side(artifacts: Path, status: str, message: str) -> SideResult:
         if start.get("replay") == 0:
             first = trace
             break
-    steps, order = observations(first) if first else ({}, [])
+    steps, order = observations(first, csv_names) if first else ({}, [])
     return SideResult(
         status,
         steps,
         order,
         message,
-        failed_assertion(first) if first else None,
+        failed_assertion(first, csv_names) if first else None,
         step_costs(artifacts),
     )
 
@@ -570,14 +581,14 @@ def step_costs(artifacts: Path) -> dict[int, dict[str, int]]:
     return costs
 
 
-def failed_assertion(trace: Path) -> tuple | None:
+def failed_assertion(trace: Path, csv_names: frozenset[str]) -> tuple | None:
     """The (signature, message) of the step whose assertion failed, if any."""
     names: dict = {}
     with trace.open() as handle:
         for line in handle:
             row = json.loads(line)
             if row.get("kind") == "observation" and str(row.get("text", "")).startswith("operation: "):
-                names[step_key(row)[:2]] = signature(row["text"])
+                names[step_key(row)[:2]] = signature(row["text"], csv_names)
             if row.get("kind") == "evidence" and row.get("record") == "assertion":
                 value = row.get("value") or {}
                 if value.get("status") == "failed":
@@ -845,6 +856,29 @@ class SelfTest(unittest.TestCase):
     def test_signature_names_the_declaration(self):
         text = 'operation: ordinal=4 line=Some(9) binding=None generation=0 expected=Query(QueryStep { ordinal: 4, source: "q", name: "rows" })'
         self.assertEqual(signature(text), "Query:rows")
+
+    def test_load_alignment_uses_the_declared_csv_name_across_temporary_directories(self):
+        names = frozenset(CSV_SECTION.findall("--- csv partial.csv\n--- csv short.csv\n--- csv replace.csv\n"))
+
+        def load(directory, name):
+            return (
+                'operation: ordinal=6 line=Some(20) binding=None generation=0 '
+                'expected=Control(ControlStep { ordinal: 6, name: "load csv", prefix: [], '
+                'write: Load { stmt: LoadStmt { source: "file:///' + directory + '/' + name
+                + '", target: Node("Person"), mode: Overwrite } } })'
+            )
+
+        before = load("old", "replace.csv")
+        after = load("new", "replace.csv")
+        self.assertNotEqual(signature(before), signature(after))
+        old = [((6, ""), signature(before, names))]
+        new = [
+            ((6, ""), signature(load("new", "partial.csv"), names)),
+            ((7, ""), signature(load("new", "short.csv"), names)),
+            ((8, ""), "Query:partial"),
+            ((9, ""), signature(after, names)),
+        ]
+        self.assertEqual(align(old, new), {(9, ""): (6, "")})
 
     def test_unordered_rows_compare_as_multisets(self):
         a = Observation(columns=["x"], types=["Int64"], rows=[{"x": 1}, {"x": 2}])
