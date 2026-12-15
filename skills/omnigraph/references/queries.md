@@ -354,7 +354,9 @@ index; a free-text String index does not accelerate these exact predicates.
 
 `$m.number in $numbers` keeps the rows whose value is a member of a list
 parameter or literal, one query instead of one per candidate; the right side
-must be a list of the value's type.
+must be a compatible list. For integer properties, membership in a numeric
+literal list compares each member as `=` would, including in a mutation
+`where`. Use `[I64]` or `[U64]` parameters to pass exact 64-bit integers.
 
 ```gq
 match {

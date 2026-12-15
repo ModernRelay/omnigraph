@@ -704,8 +704,10 @@ schema identities and snapshot facts remain fixed through execution.
 As built, the replay envelope carries the query source and name, the scope,
 the digest of the accepted schema, the bound plan (whose values are the
 captured parameters) and a member's derivation, under `replay_version` 1,
-`rules_version` 2 and `semantics_version` 2 (the typed lowering and the
-step 5 total order). A version mismatch, a different
+`rules_version` 2 and `semantics_version` 3. Version 2 introduced typed
+lowering and the step 5 total order. Version 3 preserves the written values
+in a narrowed literal list. An older plan can record the same cast and
+select a different integer on the same snapshot. A version mismatch, a different
 schema digest and a dataset the plan did not pin are conflicts (409) that ask
 for the query again; malformed evidence or a plan failing a check is a bad
 request (400); exhaustion is `ResourceLimitExceeded` (413). The recorded

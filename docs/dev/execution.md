@@ -825,7 +825,11 @@ run-time choice the run makes is data the planner wrote:
 - Every expression stores its declared type; explicit `Cast` nodes carry the
   compiler's numeric comparison conversions. Execution and scan pushdown apply
   those conversions, including declared F32 rounding and the Decimal128 carrier
-  for mixed signed/U64 comparisons. Parameter values cannot select another
+  for mixed signed/U64 comparisons. A narrowing literal cast builds the
+  array directly from the members proved exact at the target type. For a
+  64-bit integer tested against a numeric literal list, lowering keeps exact
+  members together and puts any required floating-point comparisons in a
+  separate membership test. Parameter values cannot select another
   comparison domain. Fresh and replayed plans validate local expression rules
   before empty paths can skip evaluation. The separate final block comparator
   remains the next stage's boundary; its ordinary child expressions are typed.

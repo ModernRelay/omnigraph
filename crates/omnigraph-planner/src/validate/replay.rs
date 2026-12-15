@@ -28,8 +28,11 @@ pub const REPLAY_VERSION: u32 = 1;
 /// keeps its meaning within one version.
 pub const RULES_VERSION: u32 = 2;
 
-/// The compiler and operator semantics a plan was built under.
-pub const SEMANTICS_VERSION: u32 = 2;
+/// The compiler and operator semantics a plan was built under. A plan
+/// records its expressions, not their meaning: a change to what a recorded
+/// plan evaluates to on the same snapshot bumps it, so an old plan is refused
+/// as replan-required instead of replaying to other rows.
+pub const SEMANTICS_VERSION: u32 = 3;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.
@@ -280,9 +283,15 @@ mod tests {
     /// is no envelope.
     #[test]
     fn versions_are_checked_before_the_body() {
-        for field in ["replay_version", "rules_version", "semantics_version"] {
+        for (field, unsupported) in [
+            ("replay_version", u32::MAX),
+            ("rules_version", u32::MAX),
+            ("semantics_version", u32::MAX),
+            // A v2 plan may have rounded a list member before narrowing (#1650).
+            ("semantics_version", 2),
+        ] {
             let mut value = serde_json::to_value(envelope()).unwrap();
-            value[field] = serde_json::json!(u32::MAX);
+            value[field] = serde_json::json!(unsupported);
             value["plan"] = serde_json::json!("not a plan");
             let refusal = decode_replay(
                 &serde_json::to_vec(&value).unwrap(),
