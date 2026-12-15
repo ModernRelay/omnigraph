@@ -628,6 +628,10 @@ async fn blob_get_preserves_empty_null_edge_and_target_semantics() {
             "invalid entity kind",
             g("/blob?entity=dataset&type=Document&id=readme&property=content"),
         ),
+        (
+            "misspelled branch",
+            blob_uri("node", "Document", "readme", "content", "&branchh=probe"),
+        ),
     ];
     for method in [Method::GET, Method::HEAD] {
         for (case, uri) in &malformed_selectors {
@@ -3627,10 +3631,16 @@ async fn commit_routes_list_publish_and_drop_unpublished_commits() {
             }
         }
     }
-    for query in ["listing=unknown", "listing=history&listing=unpublished"] {
+    for query in [
+        "listing=unknown",
+        "listing=history&listing=unpublished",
+        "future_option=ignored",
+        "branchh=probe",
+    ] {
         let (status, body) = get_json(&app, g(&format!("/commits?{query}"))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
         assert_eq!(body["code"], "bad_request", "{body}");
+        assert_eq!(body["disposition"]["effects"], "none", "{body}");
     }
     assert_eq!(main_head_commit_id(&app).await, head_before);
     let pia = propose_person(&app, "Pia").await;
@@ -3647,12 +3657,6 @@ async fn commit_routes_list_publish_and_drop_unpublished_commits() {
     let (status, explicit_history) = get_json(&app, g("/commits?listing=history")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(explicit_history, history);
-    let (status, with_unknown) = get_json(&app, g("/commits?future_option=ignored")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        with_unknown, history,
-        "only the two retired keys change unknown-key handling"
-    );
     assert!(
         history["commits"]
             .as_array()
@@ -6573,6 +6577,7 @@ async fn remote_branch_list_create_merge_flow_works() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[serial(branch_merge_pre_return)] // Shares branch deletion with the pre-tombstone failpoint test.
 async fn remote_branch_delete_flow_works() {
     let (_temp, app) = app_for_loaded_graph().await;
 
@@ -8477,6 +8482,62 @@ async fn diff_routes_refuse_malformed_and_unknown_sides() {
             body["error"].as_str().unwrap_or_default().contains(needle),
             "{uri}: {body}"
         );
+    }
+}
+
+/// Ignoring an input here can turn a dry run into a merge or direct a
+/// request to main. The probe branch has a commit that would fast-forward main.
+// contract: E4, E7, merge.changes, branch.changes
+#[tokio::test(flavor = "multi_thread")]
+async fn misspelled_or_misplaced_branch_options_have_no_effect_issue_528() {
+    let graph = matrix::Harness::new().await;
+    let app = &graph.app;
+    branch_one_commit_ahead(app, "probe", "Featured").await;
+    let (status, before) = get_json(app, g("/branches?detailed=true")).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    let row = r#"{"type":"Person","data":{"name":"Unexpected","age":30}}"#;
+    for request in [
+        json_post(
+            "/branches/merge",
+            &json!({"source": "probe", "dryRun": true}),
+        ),
+        json_post(
+            "/branches/merge",
+            &json!({"source": "probe", "targetBranch": "other"}),
+        ),
+        json_post(
+            "/branches",
+            &json!({"name": "child", "fromBranch": "probe"}),
+        ),
+        json_post("/load", &json!({"data": row, "branchh": "probe"})),
+        json_post("/load?branch=probe", &json!({"data": row})),
+        Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/load/ndjson?branchh=probe"))
+            .method(Method::POST)
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(row))
+            .unwrap(),
+        json_post("/changes/baseline", &json!({"branchh": "probe"})),
+        bodiless(Method::GET, "/snapshot?branchh=probe"),
+        bodiless(Method::GET, "/branches?branchh=probe"),
+    ] {
+        let uri = request.uri().clone();
+        let (status, body) = json_response(app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["code"], "bad_request", "{uri}: {body}");
+        assert_eq!(
+            body["disposition"],
+            json!({"effects": "none", "action": "fix"}),
+            "{uri}: {body}"
+        );
+    }
+    let (status, after) = get_json(app, g("/branches?detailed=true")).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after, before, "branch names and both heads must stay put");
+    assert!(!graph.person_exists("main", "Featured").await);
+    for branch in ["main", "probe"] {
+        assert!(!graph.person_exists(branch, "Unexpected").await, "{branch}");
     }
 }
 

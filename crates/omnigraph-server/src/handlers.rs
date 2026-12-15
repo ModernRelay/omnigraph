@@ -2517,6 +2517,19 @@ async fn invoke_stored_query(
         .and_then(|registry| registry.lookup(&name))
         .ok_or_else(|| ApiError::not_found(NOT_FOUND))?;
 
+    // Check names against the authorized declaration before dispatch. The
+    // shared inline binder can infer extra keys and fill a missing nullable
+    // parameter with null, which would hide a typo in a stored call.
+    if let Some(Value::Object(params)) = &req.params {
+        for key in params.keys() {
+            if !stored.decl.params.iter().any(|param| param.name == *key) {
+                return Err(ApiError::bad_request(format!(
+                    "unknown stored query parameter '{key}'"
+                )));
+            }
+        }
+    }
+
     // Detach what we need before `handle` moves into the runner — the
     // registry borrow lives inside `handle`.
     let source = Arc::clone(&stored.source);

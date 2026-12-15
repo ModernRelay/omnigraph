@@ -50,17 +50,14 @@ export and correlation with incoming W3C trace context.
 
 ## HTTP contract
 
-Refresh the CLI, server and HTTP integrations together ([0.14 release notes](../../releases/v0.14.0.md)). Every protected
-request requires exactly one `Omnigraph-Http-Api: 0.14`: graph, registry and
-cluster-deployment calls, including `/graphs/discovery`, JSON, streams and Blob GET/HEAD. Missing,
-duplicate, combined or unsupported values return `400 api_contract_mismatch`
-after authentication but before graph lookup, body decoding or execution. This HTTP identifier is
-separate from package/storage versions and grants no permission. Earlier prerelease builds also use `0.14`,
-so header admission cannot detect their older shapes; refresh components together and regenerate SDKs.
+Upgrade the CLI, server and HTTP integrations together and regenerate SDKs ([0.14 release notes](../../releases/v0.14.0.md)).
+Every protected graph, registry and deployment request, including `/graphs/discovery`, streams and Blob GET/HEAD,
+requires exactly one `Omnigraph-Http-Api: 0.14`. Missing, duplicate, combined or unsupported values return
+`400 api_contract_mismatch` after authentication and before graph lookup, decoding or execution. The header
+grants no permission and identifies neither package nor storage version. Earlier builds can share this header.
 
-Ordinary responses, including errors and streams, carry the same header. Check
-it before decoding or emitting the body. A missing/incompatible response header
-means unknown effects, never permission to replay. Proxies must preserve it both ways.
+Proxies must preserve the header both ways. Check it on all ordinary responses, including errors and streams,
+before decoding or emitting the body. A missing or incompatible response header leaves effects unknown. Never replay on that basis.
 
 Server URLs name the service root, including its proxy prefix. Select a graph
 with `--graph`, `default_graph` or `alias.graph`. Migrate graph-qualified server
@@ -74,15 +71,19 @@ Every composed route must retain that captured choice. A more specific target
 with another owner or anonymous access blocks the request before discovery;
 the CLI never switches credentials to match the nested route.
 
-Public `/healthz`, `/readyz` and `/openapi.json` need no header and identify the
-contract in their responses. Before every graph, registry or deployment request, the CLI sends
-`HEAD /healthz` to that base with a five-second bound, no bearer, body consumption
-or cache. Failure prevents data dispatch. Each request adds one discovery round
-trip; its existing deadline stays separate. Neither request follows redirects
-or retries automatically. Older clients/servers without this contract are unsupported.
+Public `/healthz`, `/readyz` and `/openapi.json` return the header without requiring it. Before each protected request,
+the CLI sends an uncached `HEAD /healthz` without credentials or body consumption. This adds a round trip with its own
+five-second deadline. Failure prevents dispatch. Neither request follows redirects or retries automatically.
+Older clients and servers without this contract are unsupported. MCP and OAuth metadata omit this header. Managed control-plane APIs use their own protocol.
 
-MCP/OAuth metadata neither require nor return this header; managed control-plane
-APIs keep their separate protocol.
+### Request fields
+
+JSON request objects and branch selectors reject unknown keys with `400 bad_request`. Keep URL parameters off
+JSON operations. Upgrade every server first, since older builds can ignore extra keys even under HTTP 0.14.
+
+- Put `branch` in the body for JSON loads, queries and mutations. Raw NDJSON loads take `?branch=probe` in the URL. Omission selects `main`.
+- To preview a merge, send `{"source":"probe","dry_run":true}` to `POST /graphs/{graph_id}/branches/merge`.
+  Check the JSON your client sends. If it drops `dry_run`, the server receives a real merge request.
 
 ## Authentication
 
@@ -275,9 +276,9 @@ curl -sS http://localhost:8080/graphs/knowledge/queries/find_person \
   -d '{"params":{"name":"Ada"}}'
 ```
 
-Authorization denials for stored-query invocation appear as `404`, preventing
-callers from probing registry names. A stored query then receives the normal
-`read` or `change` authorization check for its body.
+Only declared names are valid inside `params`, including on conditional calls. Omitting a nullable parameter
+binds null. Misspelling one returns `400`. Invocation denials return `404` to prevent registry probing.
+The normal `read` or `change` authorization check still applies to the body.
 
 ## Conditional mutations
 
