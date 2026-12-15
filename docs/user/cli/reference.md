@@ -64,8 +64,8 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `init` | Create an empty graph from a `.pg` schema | direct |
 | `catalogue` | Query this binary's engine registries with `-e` or `--query`; optional `--json` | local, no operator config or graph storage |
 | `query` | Run a read query, or a branch read (`branch list`, `diff`, `merge-base`, `merge … dry run`), `show`, or `explain` statement | direct or served |
-| `mutate` | Run an insert/update/delete query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create` (refused with `branch_exists` when a branch holds the name), `branch delete` (also removes a [not-ready branch](../branching/index.md#branch-workflow) and finishes a pending retirement), `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |
-| `load` | Load graph JSONL in `overwrite`, `append`, or `merge` mode | direct or served |
+| `mutate` | Run a mutation query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create` (refused with `branch_exists` when a branch holds the name), `branch delete` (also removes a [not-ready branch](../branching/index.md#branch-workflow) and finishes a pending retirement), `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |
+| `load` | Load graph JSONL in `overwrite`, `append`, `upsert` or `replace` mode | direct or served |
 | `blob get/stat/put/clear` | Read, inspect, replace or clear one Blob cell | direct or served |
 | `branch create/list/delete/merge/diff/merge-base` | Manage graph branches; `create --from-commit` starts a branch at a commit, `list --detailed` adds each branch's head, start, times, writer epoch and whether the process holds it, `merge --as-commit` leaves the merge unpublished, `merge --dry-run` reports the outcome or conflicts and writes nothing, `diff` reviews what a branch changed since its merge base, `merge-base` prints that base | direct or served |
 | `snapshot` | Show a branch snapshot: `internal_schema_version`, `graph_manifest_version`, and the datasets of one captured graph version | direct or served |
@@ -229,13 +229,12 @@ address. See [storage upgrade](../operations/upgrade.md#storage-upgrade).
 
 ## Load modes
 
-`load --mode` is required:
-
 | Mode | Existing entities | Typical use |
 |---|---|---|
 | `overwrite` | Each node or edge type represented in the batch is replaced; other types remain | Initial load or import of a complete export |
 | `append` | Kept; duplicate IDs fail | Strict batch insertion |
-| `merge` | Updated by ID | Idempotent synchronization |
+| `upsert` | Only supplied properties change | Partial keyed edits |
+| `replace` | Omitted nullable properties become null | Complete row replay by id |
 
 `--branch <NAME>` selects a branch. Add `--from <BASE>` to create it if missing.
 Overwrite is destructive and may require `--yes` for non-local storage.

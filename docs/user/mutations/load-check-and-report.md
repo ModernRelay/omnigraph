@@ -19,8 +19,8 @@ Use `--check` with the same mode and input as the intended load. The second
 example uses a [registered server target](../cli/targets.md) named `standalone`.
 
 ```bash
-omnigraph load --mode merge --check --data people.jsonl --target ./graph.omni
-omnigraph load --mode merge --check --json --data people.jsonl --target standalone --graph knowledge
+omnigraph load --mode replace --check --data people.jsonl --target ./graph.omni
+omnigraph load --mode replace --check --json --data people.jsonl --target standalone --graph knowledge
 ```
 
 For remote checks the updated CLI sends raw NDJSON to
@@ -31,8 +31,8 @@ the server refuses a malformed boolean. Servers through 0.18.1 lack these
 routes and refuse the request. The CLI never falls back to a write route.
 
 ```bash
-curl -fsS "$SERVER/graphs/knowledge/load/ndjson/check?mode=merge" \
-  -H 'Omnigraph-Http-Api: 0.14' \
+curl -fsS "$SERVER/graphs/knowledge/load/ndjson/check?mode=replace" \
+  -H 'Omnigraph-Http-Api: 0.15' \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/x-ndjson' \
   --data-binary @people.jsonl

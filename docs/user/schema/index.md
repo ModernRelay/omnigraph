@@ -73,8 +73,8 @@ queries rank results by those columns. A graph whose schema already declared
 either name before this reservation keeps opening; only new schemas are
 refused.
 
-On edge types the names `from` and `to` are also reserved: they are the
-insert parameters that name the endpoints.
+Edge types reserve `from` and `to` for the endpoint arguments of
+`insert`, `upsert` and `replace`.
 
 ## Constraints
 

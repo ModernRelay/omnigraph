@@ -175,6 +175,16 @@ pub(crate) struct PendingUsage {
     pub(crate) payload_bytes: u64,
 }
 
+/// Which columns of a stored row are still needed. A sparse load may
+/// replace a Blob on one row and need the very same column on another.
+pub(crate) enum PendingProjection<'a> {
+    ReplaceBlobs(&'a [&'a str]),
+    Upsert {
+        rows: std::collections::HashMap<&'a str, usize>,
+        supplied: Vec<(&'a str, &'a arrow_array::BooleanArray)>,
+    },
+}
+
 /// Resource budget for a pending-aware keyed scan that will feed one mutation
 /// table transaction.
 ///
@@ -652,8 +662,8 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
     ) -> Result<Vec<RecordBatch>>;
 
     /// Blob-aware sibling of `scan_with_pending` for mutation updates; see
-    /// `TableStore::scan_with_pending_materialized_blobs`. `omit_blob_columns`
-    /// names the Blobs the caller replaces, which are never read or returned.
+    /// `TableStore::scan_with_pending_materialized_blobs`. Never fetch or
+    /// authorize a Blob payload the caller replaces.
     async fn scan_with_pending_materialized_blobs(
         &self,
         snapshot: &SnapshotHandle,
@@ -661,7 +671,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         pending_schema: Option<SchemaRef>,
         filter: Option<Expr>,
         key_column: Option<&str>,
-        omit_blob_columns: &[&str],
+        projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>>;
 
@@ -1266,7 +1276,7 @@ impl TableStorage for TableStore {
         pending_schema: Option<SchemaRef>,
         filter: Option<Expr>,
         key_column: Option<&str>,
-        omit_blob_columns: &[&str],
+        projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>> {
         TableStore::scan_with_pending_materialized_blobs(
@@ -1276,7 +1286,7 @@ impl TableStorage for TableStore {
             pending_schema,
             filter,
             key_column,
-            omit_blob_columns,
+            projection,
             budget,
         )
         .await

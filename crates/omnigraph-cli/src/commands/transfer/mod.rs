@@ -8,7 +8,7 @@ mod args;
 pub(crate) mod blob;
 pub(crate) mod load;
 
-pub(crate) use args::{BlobCommand, CliLoadMode, ExportArgs, LoadArgs};
+pub(crate) use args::{BlobCommand, ExportArgs, LoadArgs};
 pub(crate) use blob::run_blob;
 pub(crate) use load::run_load;
 

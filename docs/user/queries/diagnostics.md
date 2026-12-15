@@ -137,3 +137,8 @@ whatever the `match` block declares first, so a ranking on a binding a
 traversal reaches is no longer refused, and an `rrf()` whose arms rank two
 bindings one traversal connects is the type error `T59`
 ([Search](../search/index.md#ranking-a-traversal-reached-binding)).
+
+## Keyed writes
+
+`T60` means `upsert` or `replace` targeted a type without `@key`. Use
+`insert` to create an unkeyed row. See [write operations](../mutations/index.md#insert-and-update-identity).

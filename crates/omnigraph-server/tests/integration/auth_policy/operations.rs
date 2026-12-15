@@ -214,7 +214,7 @@ fn names(response: &Value) -> Vec<&str> {
 }
 
 fn load() -> Value {
-    json!({"branch":"loaded","from":"main", "mode":"merge",
+    json!({"branch":"loaded","from":"main", "mode":"replace",
         "data": r#"{"type":"Person","data":{"name":"Loaded","age":31}}"#})
 }
 

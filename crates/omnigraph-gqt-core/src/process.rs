@@ -443,7 +443,7 @@ impl<'a> ProcessClient<'a> {
                 "--data".into(),
                 data.to_string_lossy().into_owned(),
                 "--mode".into(),
-                load_mode_word(mode).into(),
+                mode.as_str().into(),
                 "--branch".into(),
                 branch.to_string(),
             ];
@@ -457,14 +457,6 @@ impl<'a> ProcessClient<'a> {
                 })?;
         }
         Ok(())
-    }
-}
-
-fn load_mode_word(mode: LoadMode) -> &'static str {
-    match mode {
-        LoadMode::Overwrite => "overwrite",
-        LoadMode::Append => "append",
-        LoadMode::Merge => "merge",
     }
 }
 

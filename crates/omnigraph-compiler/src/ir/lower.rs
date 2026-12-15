@@ -313,9 +313,11 @@ fn lower_single_mutation(catalog: &Catalog, op: &CheckedMutationOp) -> Result<Mu
     };
     match op {
         CheckedMutationOp::Insert {
+            mode,
             target,
             assignments,
         } => Ok(MutationOpIR::Insert {
+            mode: *mode,
             target: target.clone(),
             assignments: lower_assignments(assignments)?,
         }),

@@ -21,7 +21,7 @@ Writing `.gq` query files in Omnigraph.
 ## File Organization
 
 - One `.gq` file per primary node type (`signals.gq`, `patterns.gq`, `elements.gq`)
-- One `mutations.gq` file for all insert/update/delete queries
+- One `mutations.gq` file for all mutation queries
 - Put query files in `queries/`, then declare `graphs.<id>.queries: queries/` in
   `cluster.yaml`; cluster mode does not scan an undeclared directory.
 
@@ -371,7 +371,7 @@ match {
 
 ## Mutations
 
-> **No top-level `mutation { ... }` wrapper.** Agents trained on GraphQL reflexively write `mutation { insert T { ... } }` — that fails the parser at character 1 with `parse error: expected query_file`. Every executable block in a `.gq` file is a named `query`; the body's verb (`insert` / `update` / `delete`) determines whether it's a write. Dispatch via `omnigraph mutate` (not `query`).
+> Declare mutations as named `query` blocks. The parser rejects a top-level `mutation { ... }` wrapper. Run queries containing `insert`, `upsert`, `replace`, `update` or `delete` with `omnigraph mutate`.
 
 ### Insert
 
@@ -446,13 +446,19 @@ query add_and_link($slug: String, $pattern: String, $createdAt: DateTime, $updat
 }
 ```
 
-There is no `upsert` keyword: `insert` on a node or edge with `@key` upserts
-the derived identity. Without a key, `insert` is strict; inserting an unkeyed
-edge twice creates two edges. Use `load --mode merge` for bulk upsert. Edge
-`update` is unsupported; reinsert a keyed edge to change non-key properties,
-or delete and reinsert an unkeyed edge.
+`insert` creates only. Repeating a key fails. Without a key, inserting an
+edge twice creates two edges. For keyed nodes and edges use `upsert` to
+change just the supplied values, or `replace` to clear omitted nullable
+values and write a whole row. Both create on a miss. New rows and whole
+replacements require every required field. To clear a property explicitly,
+bind a nullable parameter to null. To keep a property, omit its assignment.
+An omitted nullable parameter still binds null and clears an assigned property.
+Use `load --mode upsert` for bulk partial edits. Edge `update` is unsupported.
+Delete and reinsert an unkeyed edge.
 
-> **Insert/update-only OR delete-only (the D₂ rule).** A single mutation query may contain inserts and updates, **or** deletes — never both. Mixing a `delete` with an `insert`/`update` in the same query is refused when the mutation executes, before any effect — `lint` does not catch it. The split is deliberate: one mutation query is constructive XOR destructive. Split a delete-then-insert into two separate mutations.
+**Run deletes separately.** A mutation may contain inserts, upserts,
+replacements and updates together, or deletes alone. Mixing them is refused
+when the mutation executes, before any effect.
 
 A mutation `where` may compare at most four properties more than once each with `=`, `!=` or `in` (for example `s in ["a"] or s in ["b"]` compares `s` twice). One that compares more is refused before any effect; split the condition across statements or simplify it.
 

@@ -184,11 +184,7 @@ fn run_rfc023_external_writer_action(
     payload: String,
     action: &'static str,
 ) -> std::result::Result<(), String> {
-    let mode = match mode {
-        LoadMode::Append => "append",
-        LoadMode::Merge => "merge",
-        LoadMode::Overwrite => "overwrite",
-    };
+    let mode = mode.as_str();
     let stdout = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
     let stderr = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
     let mut child = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
@@ -255,15 +251,10 @@ fn rfc023_external_writer_process() {
     }
     let uri = std::env::var(RFC023_EXTERNAL_URI_ENV).expect("external writer URI");
     let payload = std::env::var(RFC023_EXTERNAL_PAYLOAD_ENV).expect("external writer payload");
-    let mode = match std::env::var(RFC023_EXTERNAL_MODE_ENV)
+    let mode = std::env::var(RFC023_EXTERNAL_MODE_ENV)
         .expect("external writer mode")
-        .as_str()
-    {
-        "append" => LoadMode::Append,
-        "merge" => LoadMode::Merge,
-        "overwrite" => LoadMode::Overwrite,
-        other => panic!("unknown external writer mode '{other}'"),
-    };
+        .parse::<LoadMode>()
+        .expect("known load mode");
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -315,7 +306,9 @@ fn rfc023_external_writer_process() {
                 }
                 "collector_late_base_carrier" => {
                     db.branch_create("carrier").await.unwrap();
-                    db.load("carrier", &payload, LoadMode::Merge).await.unwrap();
+                    db.load("carrier", &payload, LoadMode::Replace)
+                        .await
+                        .unwrap();
                     db.branch_merge("carrier", "source").await.unwrap();
                     db.branch_merge("carrier", "target").await.unwrap();
                     db.branch_delete("carrier").await.unwrap();
@@ -950,7 +943,7 @@ async fn branch_write_ignores_unavailable_cleanup_classifier() {
     let row = r#"{"type":"Person","data":{"name":"Grace","age":37}}"#;
     {
         let _fp = catalog::CLASSIFY_FRESH_READ.fire_always();
-        db.load_as("feature", None, row, LoadMode::Merge, None)
+        db.load_as("feature", None, row, LoadMode::Replace, None)
             .await
             .expect("fresh writes do not require cleanup classification");
     }
@@ -1326,12 +1319,18 @@ async fn rfc023_effect_free_conflict_is_typed_or_fully_reprepared() {
 
     for (case, mode, expected_attempts, expected_score) in [
         ("strict", LoadMode::Append, 1_u64, 1_i32),
-        ("upsert", LoadMode::Merge, 2_u64, 2_i32),
+        ("replace", LoadMode::Replace, 2_u64, 2_i32),
+        ("upsert", LoadMode::Upsert, 2_u64, 2_i32),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
         let db = Arc::new(helpers::session(
-            Omnigraph::init(&uri, RFC023_KEY_SCHEMA).await.unwrap(),
+            Omnigraph::init(
+                &uri,
+                "node Person { name: String @key\n score: I32\n sibling: I32?\n }",
+            )
+            .await
+            .unwrap(),
         ));
         let probes = MergeWriteProbes::default();
 
@@ -1356,7 +1355,7 @@ async fn rfc023_effect_free_conflict_is_typed_or_fully_reprepared() {
             run_rfc023_external_writer(
                 external_uri,
                 mode,
-                r#"{"type":"Person","data":{"name":"racer","score":1}}"#.to_string(),
+                r#"{"type":"Person","data":{"name":"racer","score":1,"sibling":17}}"#.to_string(),
             )
         })
         .await
@@ -1407,6 +1406,14 @@ async fn rfc023_effect_free_conflict_is_typed_or_fully_reprepared() {
             "{case}: an exact effect-free conflict must retire its Armed sidecar"
         );
         assert_eq!(count_rows(&db, "node:Person").await, 1);
+        if mode == LoadMode::Upsert {
+            // The first attempt saw a miss. The retry must read the winner
+            // rather than reuse the nulls of that earlier new-row image.
+            assert_eq!(
+                collect_i32_column(&read_table(&db, "node:Person").await, "sibling"),
+                vec![17]
+            );
+        }
         assert_eq!(
             collect_i32_column(&read_table(&db, "node:Person").await, "score"),
             vec![expected_score],
@@ -2094,13 +2101,13 @@ async fn update_of_a_fragment_optimize_rewrote_meanwhile_prepares_again_under_th
 }
 
 /// Issue #1331: an upsert of a row in a fragment the `optimize` publication
-/// rewrote, a keyed insert of an existing key or a load merge, cannot be
+/// rewrote, a keyed upsert or a replacement load, cannot be
 /// carried either; it prepares again once, under the writer gates, and
 /// commits the new value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn upsert_of_a_row_optimize_rewrote_meanwhile_prepares_again_once_issue_1331() {
-    for kind in ["keyed insert", "load merge"] {
+    for kind in ["keyed upsert", "load replace"] {
         let _scenario = FailScenario::setup();
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(init_and_load(&dir).await);
@@ -2109,11 +2116,11 @@ async fn upsert_of_a_row_optimize_rewrote_meanwhile_prepares_again_once_issue_13
         let write = {
             let db = Arc::clone(&db);
             async move {
-                if kind == "keyed insert" {
+                if kind == "keyed upsert" {
                     mutate_main(
                         &db,
-                        MUTATION_QUERIES,
-                        "insert_person",
+                        "query amend($name: String, $age: I32) { upsert Person { name: $name, age: $age } }",
+                        "amend",
                         &mixed_params(&[("$name", "early-0")], &[("$age", 77)]),
                     )
                     .await
@@ -2122,7 +2129,7 @@ async fn upsert_of_a_row_optimize_rewrote_meanwhile_prepares_again_once_issue_13
                     db.load(
                         "main",
                         r#"{"type":"Person","data":{"name":"early-0","age":77}}"#,
-                        LoadMode::Merge,
+                        LoadMode::Replace,
                     )
                     .await
                     .map(|_| ())
@@ -2210,7 +2217,7 @@ async fn each_writers_gated_attempt_prepares_with_the_gate_check_issue_1369() {
                         db.load(
                             "main",
                             r#"{"type":"Person","data":{"name":"early-0","age":77}}"#,
-                            LoadMode::Merge,
+                            LoadMode::Replace,
                         )
                         .await
                         .map(|_| ())
@@ -2679,7 +2686,7 @@ async fn a_write_after_publication_cannot_change_a_blob_put_receipt() {
     let foreign = r#"{"type":"Document","data":{"title":"readme","content":"base64:Zm9yZWlnbg==","preview":"base64:UDA=","note":"n0"}}"#;
     let external_uri = uri.clone();
     tokio::task::spawn_blocking(move || {
-        run_rfc023_external_writer(external_uri, LoadMode::Merge, foreign.to_string())
+        run_rfc023_external_writer(external_uri, LoadMode::Replace, foreign.to_string())
     })
     .await
     .unwrap()
@@ -4582,14 +4589,14 @@ async fn assert_schema_apply_post_commit_failure_leaves_readable_contract(uri: &
 
     db.load_jsonl(
         r#"{"type":"Company","data":{"name":"SameHandle"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("the same handle writes the published new type after the fault clears");
     fresh
         .load_jsonl(
             r#"{"type":"Company","data":{"name":"FreshHandle"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .expect("a fresh handle writes the published new type after the fault clears");
@@ -4766,13 +4773,13 @@ async fn load_after_schema_apply_pre_publish_failure_keeps_the_accepted_catalog(
     // accepted catalog stays authoritative, so the new type is unknown.
     db.load_jsonl(
         "{\"type\":\"Tag\",\"data\":{\"label\":\"t1\"}}\n",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect_err("an unpublished apply's type must not be loadable");
     db.load_jsonl(
         "{\"type\":\"Person\",\"data\":{\"name\":\"bob\",\"age\":31}}\n",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("the accepted schema keeps accepting rows");
@@ -4819,7 +4826,7 @@ async fn load_waits_for_schema_apply_publication() {
                 "main",
                 None,
                 "{\"type\":\"Person\",\"data\":{\"name\":\"Alice\",\"age\":30}}\n",
-                LoadMode::Merge,
+                LoadMode::Replace,
                 None,
             )
             .await
@@ -5857,7 +5864,7 @@ node Embedding {
         r#"{"type":"Work","data":{"name":"w0"}}
 {"type":"Embedding","data":{"name":"e0","vector":null}}
 "#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -5870,7 +5877,7 @@ node Embedding {
     );
     db.load_jsonl(
         r#"{"type":"Embedding","data":{"name":"e1","vector":null}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -5890,7 +5897,7 @@ node Embedding {
     for name in ["w1", "w2", "w3", "w4"] {
         db.load_jsonl(
             &format!(r#"{{"type":"Work","data":{{"name":"{name}"}}}}"#),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -6104,7 +6111,7 @@ async fn optimize_keeps_a_tables_fold_when_its_index_build_fails() {
     db.load_jsonl(
         "{\"type\":\"Doc\",\"data\":{\"slug\":\"d1\",\"n\":1}}\n\
          {\"type\":\"Doc\",\"data\":{\"slug\":\"d2\",\"n\":2}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -6123,7 +6130,7 @@ async fn optimize_keeps_a_tables_fold_when_its_index_build_fails() {
     db.load_jsonl(
         "{\"type\":\"Doc\",\"data\":{\"slug\":\"d3\",\"n\":3,\"embedding\":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]}}\n\
          {\"type\":\"Doc\",\"data\":{\"slug\":\"d4\",\"n\":4,\"embedding\":[0.8,0.7,0.6,0.5,0.4,0.3,0.2,0.1]}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -6753,7 +6760,7 @@ async fn optimize_plans_the_whole_catalog_when_no_op_turns_drain_beside_a_rewrit
     let db = helpers::session(Omnigraph::init(&uri, &schema).await.unwrap());
     for n in 0..12 {
         let row = format!(r#"{{"type": "T{n:02}", "data": {{"k": "a"}}}}"#);
-        db.load_jsonl(&row, LoadMode::Merge).await.unwrap();
+        db.load_jsonl(&row, LoadMode::Replace).await.unwrap();
     }
     db.optimize_as(None, omnigraph::db::OptimizeRequest::default())
         .await
@@ -6763,7 +6770,7 @@ async fn optimize_plans_the_whole_catalog_when_no_op_turns_drain_beside_a_rewrit
         // run's one productive turn, parked until the planner ran ahead.
         for i in 0..3 {
             let row = format!(r#"{{"type": "T00", "data": {{"k": "p{planning}x{i}"}}}}"#);
-            db.load_jsonl(&row, LoadMode::Merge).await.unwrap();
+            db.load_jsonl(&row, LoadMode::Replace).await.unwrap();
         }
         let rendezvous =
             helpers::failpoint::Rendezvous::park_first(&catalog::OPTIMIZE_BEFORE_COMPACT);
@@ -8237,7 +8244,7 @@ async fn publisher_retries_retryable_load_publish_state_error() {
     // unaffected.
     let _fp = catalog::PUBLISH_LOAD_STATE.fire_once_at(1);
     let row = r#"{"type":"Person","data":{"name":"Grace","age":37}}"#;
-    db.load_as("main", None, row, LoadMode::Merge, None)
+    db.load_as("main", None, row, LoadMode::Replace, None)
         .await
         .expect("publisher must retry the one-shot retryable load_publish_state error and commit");
 }
@@ -8270,7 +8277,7 @@ node Document {
         .load(
             "feature",
             r#"{"type":"Document","data":{"title":"aba","content":"base64:T2xk"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -8307,7 +8314,7 @@ node Document {
             .load(
                 "feature",
                 r#"{"type":"Document","data":{"title":"aba","content":"base64:TmV3"}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await?;
         control.snapshot_of(ReadTarget::branch("feature")).await
@@ -8390,7 +8397,7 @@ node Document {
         .load(
             "feature",
             r#"{"type":"Document","data":{"title":"aba","content":"old"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -8428,7 +8435,7 @@ node Document {
             .load(
                 "feature",
                 r#"{"type":"Document","data":{"title":"aba","content":"new"}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await?;
         control.snapshot_of(ReadTarget::branch("feature")).await
@@ -8484,7 +8491,7 @@ async fn load_aba_markers(db: &Session) -> String {
             .load_with_receipt(
                 "feature",
                 &format!(r#"{{"type":"Marker","data":{{"name":"{marker}"}}}}"#),
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
@@ -8532,7 +8539,7 @@ async fn change_feed_poll_refuses_delete_recreate_aba_before_table_open() {
         .load(
             "feature",
             r#"{"type":"Document","data":{"title":"aba","content":"old"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -8568,7 +8575,7 @@ async fn change_feed_poll_refuses_delete_recreate_aba_before_table_open() {
             .load(
                 "feature",
                 r#"{"type":"Document","data":{"title":"aba","content":"new"}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await?;
         control.snapshot_of(ReadTarget::branch("feature")).await
@@ -8628,7 +8635,7 @@ async fn change_feed_poll_refuses_table_open_aba_without_etag_witness() {
         .load(
             "feature",
             r#"{"type":"Document","data":{"title":"aba","content":"old"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -8661,7 +8668,7 @@ async fn change_feed_poll_refuses_table_open_aba_without_etag_witness() {
             .load(
                 "feature",
                 r#"{"type":"Document","data":{"title":"aba","content":"new"}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
     }
@@ -8736,7 +8743,7 @@ node Document {
                 "\n",
                 r#"{"type":"Document","data":{"title":"victim","content":"doomed"}}"#,
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -8790,14 +8797,14 @@ query remove_victim() {
             .load(
                 "feature",
                 r#"{"type":"Document","data":{"title":"repl-one","content":"one"}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await?;
         control
             .load(
                 "feature",
                 r#"{"type":"Document","data":{"title":"repl-two","content":"two"}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await?;
         control.snapshot_of(ReadTarget::branch("feature")).await
@@ -9315,7 +9322,7 @@ async fn branch_merge_captured_source_survives_concurrent_cleanup() {
     db.load(
         "main",
         r#"{"type":"Person","data":{"name":"p","age":0}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -9325,7 +9332,7 @@ async fn branch_merge_captured_source_survives_concurrent_cleanup() {
         db.load(
             "source",
             &format!(r#"{{"type":"Person","data":{{"name":"p","age":{age}}}}}"#),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -9347,7 +9354,7 @@ async fn branch_merge_captured_source_survives_concurrent_cleanup() {
     let child = tokio::task::spawn_blocking(move || {
         run_rfc023_external_writer_action(
             child_uri,
-            LoadMode::Merge,
+            LoadMode::Replace,
             r#"{"type":"Person","data":{"name":"p","age":3}}"#.to_string(),
             "collector_advance_merge_source",
         )
@@ -9726,7 +9733,7 @@ async fn assert_write_detached_pin_survives_next_write(uri: &str) {
                 r#"{"type":"Person","data":{"name":"Alice","age":30}}
 {"type":"Company","data":{"name":"Acme"}}
 "#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .expect_err("publication landed before its acknowledgement was lost");
@@ -9745,7 +9752,7 @@ async fn assert_write_detached_pin_survives_next_write(uri: &str) {
     db.load_jsonl(
         r#"{"type":"Person","data":{"name":"Bob","age":25}}
 "#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("the next write extends the detached pin");
@@ -9801,7 +9808,7 @@ async fn assert_optimize_detached_pin_survives_next_write(uri: &str) {
     db.load_jsonl(
         r#"{"type":"Person","data":{"name":"AfterOptimize","age":25}}
 "#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("the next write extends the compacted detached pin");
@@ -11133,7 +11140,7 @@ impl omnigraph::seams::Decide for AdvanceBeforeLostAck {
         }
         run_rfc023_external_writer(
             self.uri.clone(),
-            LoadMode::Merge,
+            LoadMode::Replace,
             r#"{"type":"Company","data":{"name":"later-writer"}}"#.to_string(),
         )
         .unwrap();
@@ -11569,7 +11576,7 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
                     &format!(
                         "{{\"type\": \"Person\", \"data\": {{\"name\": \"lf{index}\", \"age\": 42}}}}"
                     ),
-                    LoadMode::Merge,
+                    LoadMode::Replace,
                     None,
                 )
                 .await
@@ -11581,7 +11588,7 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
                         "{{\"type\": \"Person\", \"data\": {{\"name\": \"lt{index}\", \"age\": 43}}}}\n\
                          {{\"type\": \"Company\", \"data\": {{\"name\": \"lc{index}\"}}}}"
                     ),
-                    LoadMode::Merge,
+                    LoadMode::Replace,
                 )
                 .await
                 .map(|_| ())
@@ -12801,7 +12808,7 @@ async fn branch_merge_in_doubt_keeps_input_tags_until_cleanup() {
     db.load(
         "source",
         r#"{"type":"Person","data":{"name":"merge-indeterminate","age":42}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -12869,7 +12876,7 @@ async fn merge_as_commit_probe_failure_retains_inputs_issue_1067() {
     db.load(
         "source",
         r#"{"type":"Person","data":{"name":"probe-failed","age":42}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -13541,7 +13548,7 @@ async fn abandoned_merge_input_tags_expire_after_target_advances_issue_1589() {
     db.load(
         "main",
         r#"{"type":"Person","data":{"name":"p","age":0}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -13551,7 +13558,7 @@ async fn abandoned_merge_input_tags_expire_after_target_advances_issue_1589() {
         db.load(
             "source",
             &format!(r#"{{"type":"Person","data":{{"name":"p","age":{age}}}}}"#),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -13620,7 +13627,7 @@ async fn abandoned_merge_input_tags_expire_after_target_advances_issue_1589() {
     db.load(
         "target",
         r#"{"type":"Person","data":{"name":"q","age":4}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -13787,7 +13794,7 @@ async fn cleanup_keeps_a_late_retired_merge_base_provider() {
         db.load(
             "main",
             &format!(r#"{{"type":"Person","data":{{"name":"{name}","age":0}}}}"#),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -13802,7 +13809,7 @@ async fn cleanup_keeps_a_late_retired_merge_base_provider() {
     let child = tokio::task::spawn_blocking(move || {
         run_rfc023_external_writer_action(
             child_uri,
-            LoadMode::Merge,
+            LoadMode::Replace,
             r#"{"type":"Person","data":{"name":"p","age":1}}"#.to_string(),
             "collector_late_base_carrier",
         )
@@ -13818,7 +13825,7 @@ async fn cleanup_keeps_a_late_retired_merge_base_provider() {
             .load(
                 branch,
                 &format!(r#"{{"type":"Person","data":{{"name":"{name}","age":2}}}}"#),
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();

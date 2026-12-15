@@ -481,7 +481,7 @@ impl ServerClient {
             check: None,
             branch: Some(branch.to_string()),
             from: None,
-            mode: Some(mode),
+            mode,
             data,
         };
         self.post::<_, Value>("/load", &request).await?.map(|_| ())
@@ -813,7 +813,7 @@ impl ServedSession {
                     check: None,
                     branch: Some(op.branch.clone()),
                     from: None,
-                    mode: Some(recipe.mode),
+                    mode: recipe.mode,
                     data: recipe.generated.dealt_row(op.dealt_index(seq))?,
                 };
                 Ok(self
