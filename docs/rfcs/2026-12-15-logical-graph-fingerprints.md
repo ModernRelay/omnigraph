@@ -68,7 +68,7 @@ complete report. Keep the identity of the read separate from its content.
 |---|---|
 | Target | Resolved graph commit and the branch identity when selected by branch. A caller keeps the report with the root it read. |
 | Algorithm | The version of the entire comparison, initially `og-logical-v1`. |
-| Schema digest | Accepted schema semantics, independent of locally allocated identities. |
+| Schema digest | Accepted schema semantics, including the order used to derive entity IDs. Local allocation IDs are excluded. |
 | Types | Ordered entries with kind, name, live row count and content digest, including empty types. |
 | Graph digest | Commitment to the schema and the complete type inventory and contents. |
 
@@ -111,14 +111,21 @@ read produces a typed failure and no report.
 
 ### Define equality once
 
-Use the compiler's [identity-free schema projection](../../crates/omnigraph-compiler/src/catalog/schema_ir.rs)
-from accepted SchemaIR. Include interfaces, declarations, property types,
-annotations, constraints, ordered keys and edge cardinality. Normalize
-system references by their resolved roles before encoding the canonical
-`SchemaShape`. A user property named `id` remains distinct from `@id`.
-An ambiguous projection is unsupported. Pin the compact shape encoding
-with test vectors so a compiler serialization change cannot silently
-redefine v1.
+Start with the compiler's [identity-free schema projection](../../crates/omnigraph-compiler/src/catalog/schema_ir.rs)
+of the selected commit's accepted SchemaIR. Include interfaces, declarations,
+property types, annotations, constraints and edge cardinality. Normalize
+system references by their resolved roles. A user property named `id`
+remains distinct from `@id`.
+
+`SchemaShape` sorts key members by name. A rename can change that order
+while preserving the tuple used to derive entity IDs. For the fingerprint
+alone, replace each node and edge `@key` in the normalized shape with the
+ordered tuple from [`build_catalog_from_ir`](../../crates/omnigraph-compiler/src/catalog/mod.rs)
+on the same SchemaIR. Encode property names in catalog order, with the
+roles `@src` and `@dst` first for edges. Never sort the tuple again or
+encode local allocation IDs. Refuse an ambiguous projection. Pin the
+resulting schema encoding with test vectors so a compiler serialization
+change cannot silently redefine v1.
 
 Use [native typed row equality](../../crates/omnigraph/src/changes/row_compare.rs)
 as the reference. A row includes its kind, type name, logical ID, directed
@@ -171,10 +178,22 @@ ID and digest pairs grouped by bucket, plus bucket and type digests. A
 warm read can share unchanged buckets across branches. Copy a bucket only
 when it changes. Never copy a source cache into a rebuilt destination.
 
-1. Resolve the target independently. Reuse an identical pinned type only
-   within the same root lifetime, with the same schema and table lifetimes,
-   complete immutable version identity and algorithm. A matching name,
-   path, row count or version number alone is insufficient.
+Resolve the target independently and compute its schema digest and type
+inventory from that commit. Reuse a digest only when every input to it
+is proven unchanged. A constraint edit can change the schema and graph
+digests even when every row digest stays the same.
+
+Before either reuse path, require the same root lifetime, schema identity
+domain, type and property identities, table incarnation and algorithm.
+Compare all schema inputs to the row encoder at both commits, including
+the kind, public type name, system roles and the ordered list of property
+names and declared types. If any differ or the proof is incomplete, scan
+the affected type. Renaming `Person` to `Human` changes every row hash
+even when the table pin stays fixed and native diff reports no changes.
+
+1. For an unchanged pin, reuse the type digest only after verifying the
+   complete immutable version identity. A matching name, path, row count
+   or version number alone is insufficient.
 2. For changed pins, ask [native change discovery](../../crates/omnigraph/src/changes/row_identity.rs)
    for a complete difference from a cached base on that root. Use the
    engine's proof rules, including deletion state. Equal row stamps on
@@ -248,13 +267,29 @@ include [table versioning](https://lance.org/format/table/versioning/),
 [Blob reads](https://lance.org/guide/blob/). No new Lance capability is
 required.
 
-- Extend engine `integration/changes.rs` and `point_in_time.rs`. Compare
-  every warm answer with a cold scan and an independently enumerated
-  typed fixture. Require zero discrepancies. Exercise diverged siblings,
-  merge commits, deletion-only changes, branch recreation, reclaimed
-  commits, schema drop and re-add, cancellation and a moving head.
-  After a constraint-only edit or adding an empty type, the old commit
-  must yield its original digest or a typed historical read refusal.
+Compare every warm answer with a cold scan of the same commit and an
+independently enumerated typed fixture. Require zero discrepancies.
+
+- Extend the [schema apply tests](../../crates/omnigraph/tests/schema_apply.rs)
+  to compare warm and cold results across every supported schema change.
+  Prime a populated `Person` type and rename it to `Human`. Fingerprint
+  immediately in one run and after inserting one `Human` in another.
+  Use the pre-rename cache in both runs. Require the type and graph
+  digests to match a fresh scan of `Human`, including untouched rows.
+- In the same suite, start with `@key(alpha, zeta)`. Rename `alpha` to
+  `zzzz` and `zeta` to `aaaa`. Compare with a fresh type whose key is
+  `(aaaa, zzzz)`. The evolved tuple is `(zzzz, aaaa)`. Even with empty
+  tables, the schema and graph digests must differ. Cover node keys and
+  the scalar members of edge keys. Conversely, create the same keyed type
+  at initialization on one root and add it later on another. Verify that
+  different property IDs with the same tuple order and contents yield
+  identical digests.
+- Extend engine `integration/changes.rs` and `point_in_time.rs`. Exercise
+  diverged siblings, merge commits, deletion-only changes, branch
+  recreation, reclaimed commits, schema drop and re-add, cancellation and
+  a moving head. After a constraint-only edit or adding an empty type,
+  require new schema and graph digests at the head. The old commit must
+  yield its original digest or a typed historical read refusal.
 - Extend `integration/export.rs` and `maintenance.rs`. Rebuild the same
   graph in a different order. Rewire one edge, omit one update, replace
   one parallel edge's ID with a fresh ID, change one vector element and
@@ -263,8 +298,8 @@ required.
   Compaction and Blob relocation must preserve it. Include parallel edges,
   empty types, null versus empty values and a forbidden external read.
 - Extend `integration/changes_cost.rs` with deterministic counters. Require
-  zero data payload reads for a verified unchanged pin and zero external
-  Blob fetches. Force the candidate limit and verify the scan fallback.
+  zero data payload reads for an unchanged pin eligible for reuse and zero
+  external Blob fetches. Force the candidate limit and verify the scan fallback.
   Discard a corrupted cache and compare with an uncached read.
 
 For [Acquire and Sync](../dev/workload.md#what-an-agent-does), add a
@@ -310,3 +345,5 @@ restarts earns its additional storage and invalidation cost.
 
 - 2026-12-15 — Proposed one embedded read with an independent full-scan
   reference and optional incremental evaluation.
+- 2026-12-15 — Preserved catalog key order in the schema digest and required
+  both reuse paths to verify the schema inputs to each row hash.
