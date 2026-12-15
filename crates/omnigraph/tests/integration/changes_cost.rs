@@ -530,6 +530,36 @@ async fn changes_page_unproven_op_scan_term_grows_with_table_extent() {
     .await;
 }
 
+const REVISED_DOCUMENT: &str =
+    r#"{"type":"Document","data":{"title":"d000","note":"revised","payload":"base64:QQ=="}}"#;
+
+async fn blob_documents(uri: &str, blob_rows: u64) -> omnigraph::Session {
+    let db = Omnigraph::init(
+        uri,
+        r#"
+node Document {
+    title: String @key
+    note: String?
+    payload: Blob?
+}
+"#,
+    )
+    .await
+    .unwrap();
+    let db = helpers::session(db);
+    let batch: Vec<String> = (0..blob_rows)
+        .map(|i| {
+            format!(
+                r#"{{"type":"Document","data":{{"title":"d{i:03}","note":"one","payload":"base64:QQ=="}}}}"#
+            )
+        })
+        .collect();
+    db.load_with_receipt("main", &batch.join("\n"), LoadMode::Merge)
+        .await
+        .unwrap();
+    db
+}
+
 /// Blob laziness: a Δ=1 scalar-only update on a Blob-bearing table pays
 /// payload I/O only for the one emitted image. Unchanged sibling rows compare
 /// by descriptor identity and are never dereferenced, so total data reads stay
@@ -542,35 +572,9 @@ async fn changes_page_blob_payload_work_tracks_emitted_changes_not_scanned_rows(
         let mut curve: Vec<(u64, IoCounts)> = Vec::new();
         for blob_rows in [8u64, 32] {
             let dir = tempfile::tempdir().unwrap();
-            let db = Omnigraph::init(
-                dir.path().to_str().unwrap(),
-                r#"
-node Document {
-    title: String @key
-    note: String?
-    payload: Blob?
-}
-"#,
-            )
-            .await
-            .unwrap();
-            let db = helpers::session(db);
-            let batch: Vec<String> = (0..blob_rows)
-                .map(|i| {
-                    format!(
-                        r#"{{"type":"Document","data":{{"title":"d{i:03}","note":"one","payload":"base64:QQ=="}}}}"#
-                    )
-                })
-                .collect();
-            db.load_with_receipt("main", &batch.join("\n"), LoadMode::Merge)
-                .await
-                .unwrap();
+            let db = blob_documents(dir.path().to_str().unwrap(), blob_rows).await;
             let updated = db
-                .load_with_receipt(
-                    "main",
-                    r#"{"type":"Document","data":{"title":"d000","note":"revised","payload":"base64:QQ=="}}"#,
-                    LoadMode::Merge,
-                )
+                .load_with_receipt("main", REVISED_DOCUMENT, LoadMode::Merge)
                 .await
                 .unwrap();
 
@@ -602,6 +606,127 @@ node Document {
         );
     })
     .await;
+}
+
+/// Contract E7. The cache eliminates data reads only after the pin is
+/// verified. A child changing one document reads exactly its two images.
+#[tokio::test]
+async fn fingerprint_reuses_the_pin_and_reads_only_changed_blob_cells() {
+    use omnigraph::db::FingerprintMode::{Full, Reuse};
+    use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
+
+    cost_harness(async {
+        for blob_rows in [8u64, 32] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = blob_documents(dir.path().to_str().unwrap(), blob_rows).await;
+            let read = async |branch: &str, mode| {
+                let probes = MergeWriteProbes::default();
+                let (result, io) = measure(with_merge_write_probes(
+                    probes.clone(),
+                    db.fingerprint_for_bench(ReadTarget::branch(branch), mode),
+                ))
+                .await;
+                let (report, stats) = result.unwrap();
+                assert_eq!((io.data_writes, io.manifest_writes), (0, 0));
+                (report, stats, io, probes.blob_payload_read_calls())
+            };
+
+            let (base, cold, _, cells) = read("main", Reuse).await;
+            assert!(cold.payload_bytes > 0);
+            assert_eq!(cells, blob_rows);
+            let (repeated, warm, io, cells) = read("main", Reuse).await;
+            assert_eq!(base, repeated);
+            assert_eq!(warm.reused_types, 1);
+            assert_eq!((io.data_scan_reads, warm.payload_bytes, cells), (0, 0, 0));
+
+            db.branch_create("fork").await.unwrap();
+            db.load("fork", REVISED_DOCUMENT, LoadMode::Merge)
+                .await
+                .unwrap();
+            let (changed, delta, io, cells) = read("fork", Reuse).await;
+            assert_ne!(base.graph_digest, changed.graph_digest);
+            assert_eq!((delta.incremental_types, delta.fallbacks), (1, 0));
+            assert!(io.candidate_fragment_metadata_steps > 0);
+            assert_eq!(cells, 2, "one before-image and one after-image");
+            let (reference, _, _, cells) = read("fork", Full).await;
+            assert_eq!(cells, blob_rows);
+            assert_eq!(changed, reference);
+        }
+    })
+    .await;
+}
+
+/// The fingerprint commits to each byte-range component without asking
+/// the object store whether this forbidden object exists.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn fingerprint_never_probes_or_reads_external_blob_payloads() {
+    use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = Omnigraph::init(uri, "node Document { title: String @key content: Blob? }")
+        .await
+        .unwrap();
+    helpers::seed_ranged_external_blob_row(&db, uri).await;
+    let probes = MergeWriteProbes::default();
+    let read =
+        || with_merge_write_probes(probes.clone(), helpers::checked_fingerprint(&db, "main"));
+    let initial = read().await;
+    helpers::replace_ranged_external_blob_range(&db, uri, 5, 8).await;
+    let shifted = read().await;
+    helpers::replace_ranged_external_blob_range(&db, uri, 5, 9).await;
+    let longer = read().await;
+    assert_ne!(initial.graph_digest, shifted.graph_digest);
+    assert_ne!(shifted.graph_digest, longer.graph_digest);
+    assert_eq!(probes.external_blob_probe_calls(), 0);
+    assert_eq!(probes.external_blob_payload_read_calls(), 0);
+    assert_eq!(probes.blob_payload_read_calls(), 0);
+    assert_eq!(probes.blob_managed_batch_read_calls(), 0);
+}
+
+/// One more insertion than the native row-identity candidate limit must
+/// trigger one target scan, with no candidate or base payloads first.
+#[tokio::test]
+async fn fingerprint_falls_back_once_above_the_candidate_limit() {
+    use omnigraph::db::FingerprintMode::{Full, Reuse};
+    use std::fmt::Write as _;
+
+    const ROWS: u64 = 65_537;
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(
+            dir.path().to_str().unwrap(),
+            "node Person { name: String @key }",
+        )
+        .await
+        .unwrap(),
+    );
+    db.load_jsonl(
+        r#"{"type":"Person","data":{"name":"seed"}}"#,
+        LoadMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    db.fingerprint(ReadTarget::branch("main")).await.unwrap();
+
+    let mut input = String::new();
+    for i in 0..ROWS {
+        writeln!(input, r#"{{"type":"Person","data":{{"name":"p{i}"}}}}"#).unwrap();
+    }
+    db.load_jsonl(&input, LoadMode::Overwrite).await.unwrap();
+    let (result, io) = measure(db.fingerprint_for_bench(ReadTarget::branch("main"), Reuse)).await;
+    let (changed, stats) = result.unwrap();
+    assert!(io.candidate_fragment_metadata_steps > 0);
+    assert_eq!((stats.incremental_types, stats.fallbacks), (0, 1));
+    let (reference, full) = db
+        .fingerprint_for_bench(ReadTarget::branch("main"), Full)
+        .await
+        .unwrap();
+    assert_eq!(reference.types[0].row_count, ROWS);
+    assert_eq!(changed, reference);
+    assert!(full.payload_bytes > 0);
+    assert_eq!(stats.payload_bytes, full.payload_bytes);
 }
 
 /// A caught-up poll examines zero commits: it captures the cut, proves the

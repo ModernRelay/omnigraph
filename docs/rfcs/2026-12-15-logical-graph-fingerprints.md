@@ -3,7 +3,7 @@ rfc: "2026-12-15-logical-graph-fingerprints"
 title: "Logical graph fingerprints"
 track: maintainer
 status: draft
-implementation: not-started
+implementation: partial
 authors:
   - aaltshuler
 created: 2026-12-15
@@ -171,6 +171,63 @@ encodings. Publish byte-level vectors with the first implementation before
 exposing v1. Different file layouts, row order, batch sizes, thread counts
 and cache state must produce identical bytes.
 
+### V1 encoding and test vectors
+
+A variable field is a u64 byte count followed by that many bytes. A
+sequence starts with a u64 element count. All numbers use big-endian byte
+order. Each hash begins with two variable UTF-8 fields, `og-logical-v1`
+and its lowercase domain name. Child digests use 32 raw bytes. A type
+identity is one byte (0 node, 1 edge) followed by the variable name.
+
+| Domain | Fields in order |
+|---|---|
+| `schema` | One variable field with the compact UTF-8 JSON of the [logical schema shape](../../crates/omnigraph-compiler/src/catalog/schema_ir.rs), in declaration order of the Rust struct fields |
+| `row` | Type identity, variable ID, for edges variable source and destination IDs, then a sequence of properties |
+| `bucket` | u16 bucket number, then a sequence of variable ID and row digest pairs |
+| `type` | Type identity, u64 live count, then a sequence of u16 number and bucket digest pairs |
+| `graph` | Schema digest, then a sequence of type identity, u64 live count and type digest triples |
+
+Each property starts with its variable name, its variable compact
+`PropType` JSON and a presence byte. Zero ends the field. One introduces
+the payload. Booleans use one byte (0 or 1), strings use a variable field,
+and numbers and dates use the widths above. A vector is a sequence of
+finite binary32 values. Each list element has its own presence byte and
+uses the declared element type. Blob tag 0 precedes a u64 length and
+the raw SHA-256 of managed bytes. Tag 1 precedes a variable URI, a u64
+offset and an optional u64 length with its own presence byte.
+
+For `node A { n: I32 }`, the schema field contains these bytes without
+a trailing newline.
+
+```json
+{"interfaces":[],"nodes":[{"name":"A","annotations":[],"implements":[],"properties":[{"name":"n","prop_type":{"scalar":"I32","nullable":false,"list":false,"enum_values":null},"annotations":[],"property_constraints":[],"embed_source":null,"declared_directly":true,"satisfies_interface_properties":[]}],"constraints":[]}],"edges":[]}
+```
+
+For the single node with ID `a` and `n = -42`, the row payload following
+the two domain fields is shown in hex. Line breaks separate fields.
+
+```text
+00 0000000000000001 41
+0000000000000001 61
+0000000000000001
+0000000000000001 6e
+0000000000000041 7b227363616c6172223a22493332222c226e756c6c61626c65223a66616c73652c226c697374223a66616c73652c22656e756d5f76616c756573223a6e756c6c7d
+01 ffffffd6
+```
+
+| Value | SHA-256 in hex |
+|---|---|
+| Schema | `739ce50f83e2087ee5b214c409daa400aac6d99f21836413a8af5ccfe899c551` |
+| Graph before insert | `81cb5af986ba909429ff6fdf19af4d9c428fa061c04a0e98220762b4554a125f` |
+| Row | `da9a01fe4a7d3747e385684aeed6477bfbc9782079f4f5d750f0a78a611a7a8a` |
+| Bucket `ca97` | `0fe739cdb6a5fa2f0b7f654a9690ddb4de040a47bfad295da9e4a07a22b844b5` |
+| Type after insert | `ae16c1f26c3b266eeb424545b2797c06dbb05008d8bcf4c84a00b22c379208c2` |
+| Graph after insert | `c3ea5bd42857cc680036d61cc9cb4ebe55e2f95e018f50849a832da2c31f82f4` |
+
+The [SDK tests](../../crates/omnigraph/src/db/omnigraph/fingerprint/mod.rs)
+pin this example. A second [typed fixture](../../crates/omnigraph/tests/integration/export.rs)
+includes two parallel edges whose IDs collide in bucket `967f`.
+
 ### Reuse only proven work
 
 Start cold with a bounded scan of pinned Arrow batches. Retain compact
@@ -192,8 +249,11 @@ the affected type. Renaming `Person` to `Human` changes every row hash
 even when the table pin stays fixed and native diff reports no changes.
 
 1. For an unchanged pin, reuse the type digest only after verifying the
-   complete immutable version identity. A matching name, path, row count
-   or version number alone is insufficient.
+   complete immutable version identity. Open the captured pin afresh.
+   Verify the manifest ETag or the recorded transaction UUID, including
+   on stores that omit ETags. With neither witness, scan. A contradictory
+   witness fails the read. A matching name, path, row count or version
+   number alone is insufficient.
 2. For changed pins, ask [native change discovery](../../crates/omnigraph/src/changes/row_identity.rs)
    for a complete difference from a cached base on that root. Use the
    engine's proof rules, including deletion state. Equal row stamps on
@@ -324,6 +384,42 @@ and high-churn regressions alongside it. This is a benchmark goal. Never
 assert timing in CI or count transfer and history verification toward a
 validation speedup.
 
+### Implementation measurements
+
+The [instrument](../../crates/omnigraph-bench/examples/fingerprints.rs)
+ran in debug mode on local storage on an Apple M5 Pro with 24 GiB of RAM
+and macOS 26.5. The small fixture used 400 nodes and 400 edges per head
+and two 12 KiB Blobs. All paired comparisons and full versus incremental
+checks agreed across five rotating repetitions per mode. The medians
+below are milliseconds for both roots, measured after the builds finished.
+The million-row release measurement and the 10× evaluation remain open.
+
+| Workload | Full tree | Flat | Cold | Warm | Priming |
+|---|---:|---:|---:|---:|---:|
+| 5% | 104.45 | 110.94 | 67.49 | 53.11 | 14.33 |
+| 1% | 102.26 | 108.81 | 57.68 | 44.15 | 14.47 |
+| 50% | 105.57 | 110.02 | 111.06 | 97.73 | 14.19 |
+| Changed Blobs | 104.06 | 109.65 | 77.06 | 63.83 | 14.12 |
+| Unrelated | 93.21 | 96.13 | 93.61 | 80.73 | 14.24 |
+
+At 5%, warm reuse decoded 92% fewer bytes than the full tree, but made
+more logical read calls to discover and verify changes.
+
+| Mode | Read calls | Decoded bytes | Peak RSS in bytes |
+|---|---:|---:|---:|
+| Full tree | 614 | 10,572,056 | 64,274,432 |
+| Flat | 1,098 | 10,647,576 | 70,467,584 |
+| Cold | 712 | 2,618,884 | 68,501,504 |
+| Warm | 680 | 856,988 | 68,550,656 |
+| Priming | 44 | 1,761,896 | 61,620,224 |
+
+No scan spilled to disk. Both reuse modes fell back to scans for all 20
+fork types in the unrelated case and for none in the other cases. Cold
+reuse took longer than the full tree at 50% churn and on unrelated
+branches. In an earlier run during builds, even warm reuse was slower
+than the full tree at 50% churn and with changed Blobs. The small fixture
+checks the instrument and is sensitive to concurrent work.
+
 ## Rollout
 
 1. Add the SDK read to the contract's read inventory and concurrent
@@ -347,3 +443,8 @@ restarts earns its additional storage and invalidation cost.
   reference and optional incremental evaluation.
 - 2026-12-15 — Preserved catalog key order in the schema digest and required
   both reuse paths to verify the schema inputs to each row hash.
+- 2026-12-15 — Added the embedded read, fixed v1 vectors and bounded
+  in-process reuse. The handle retains a common base and its latest result.
+  A change to the accepted IR invalidates both. The read scans after 1,024
+  generations or when it cannot prove a linear interval. The [user guide](../user/branching/changes.md#compare-copies-in-rust)
+  lists the memory, time and concurrency limits.

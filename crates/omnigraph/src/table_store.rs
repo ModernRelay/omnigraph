@@ -3358,11 +3358,17 @@ impl TableStore {
         let skip_logging = options.skip_logging;
         let callback = options.execution_stats_callback;
         let plan_for_metrics = Arc::clone(&plan);
+        let spilled = crate::instrumentation::capture_query_io_probes()
+            .map(|probes| probes.ordered_scan_spilled_bytes);
         let stream = stream.finally(move || {
-            if !skip_logging || callback.is_some() {
+            if !skip_logging || callback.is_some() || spilled.is_some() {
                 let mut counts = ExecutionSummaryCounts::default();
                 collect_execution_metrics(plan_for_metrics.as_ref(), &mut counts);
                 collect_ordered_scan_spills(plan_for_metrics.as_ref(), &mut counts);
+                if let Some(counter) = spilled {
+                    let bytes = counts.all_counts.get("spilled_bytes").copied().unwrap_or_default();
+                    counter.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 if !skip_logging {
                     let output_rows = plan_for_metrics
                         .metrics()
@@ -9992,18 +9998,22 @@ mod tests {
             .order_by(Some(vec![ColumnOrdering::asc_nulls_last("id".to_string())]))
             .unwrap();
         scanner.batch_size(1_024);
-        let mut stream = TableStore::execute_bounded_ordered_scan(
-            scanner,
-            LanceExecutionOptions {
-                use_spilling: true,
-                mem_pool_size: Some(2 * 1024 * 1024),
-                max_temp_directory_size: Some(64 * 1024 * 1024),
-                batch_size: Some(1_024),
-                execution_stats_callback: Some(Arc::new(move |counts| {
-                    *summary_for_callback.lock().unwrap() = Some(counts.clone());
-                })),
-                ..Default::default()
-            },
+        let probes = crate::instrumentation::QueryIoProbes::default();
+        let mut stream = crate::instrumentation::with_query_io_probes(
+            probes.clone(),
+            TableStore::execute_bounded_ordered_scan(
+                scanner,
+                LanceExecutionOptions {
+                    use_spilling: true,
+                    mem_pool_size: Some(2 * 1024 * 1024),
+                    max_temp_directory_size: Some(64 * 1024 * 1024),
+                    batch_size: Some(1_024),
+                    execution_stats_callback: Some(Arc::new(move |counts| {
+                        *summary_for_callback.lock().unwrap() = Some(counts.clone());
+                    })),
+                    ..Default::default()
+                },
+            ),
         )
         .await
         .unwrap();
@@ -10029,6 +10039,12 @@ mod tests {
         assert_eq!(observed, ROWS);
 
         let summary = summary.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            probes
+                .ordered_scan_spilled_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            summary.all_counts["spilled_bytes"] as u64,
+        );
         for metric in ["spill_count", "spilled_bytes", "spilled_rows"] {
             assert!(
                 summary.all_counts.get(metric).copied().unwrap_or_default() > 0,

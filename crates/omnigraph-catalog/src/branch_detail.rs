@@ -69,7 +69,7 @@ impl BranchLifetime {
 /// Use the same opaque identity as merge retention. Main has no pair and
 /// Lance's synthetic identifier for a legacy ref ends in a version-zero pair
 /// derived from the name and creation second, which can repeat.
-fn named_lifetime_id(identifier: &BranchIdentifier) -> Result<Option<String>> {
+pub fn named_lifetime_id(identifier: &BranchIdentifier) -> Result<Option<String>> {
     let Some((version, token)) = identifier.version_mapping.last() else {
         return Ok(None);
     };

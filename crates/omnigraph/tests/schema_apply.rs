@@ -129,9 +129,14 @@ async fn apply_schema_interface_evolution_is_identity_only_and_durable() {
         .collect::<Vec<_>>();
     table_versions_before.sort();
 
+    let original = checked_fingerprint(&db, "main").await;
     let with_interface = format!("interface Named {{\n    name: String\n}}\n\n{TEST_SCHEMA}");
     let added = db.apply_schema(&with_interface).await.unwrap();
     assert!(added.supported && added.applied);
+    let named = checked_fingerprint(&db, "main").await;
+    assert_ne!(original.schema_digest, named.schema_digest);
+    assert_ne!(original.graph_digest, named.graph_digest);
+    assert_eq!(original.types, named.types);
     assert!(added.steps.iter().any(|step| matches!(
         step,
         SchemaMigrationStep::AddType {
@@ -146,6 +151,10 @@ async fn apply_schema_interface_evolution_is_identity_only_and_durable() {
         format!("interface Named {{\n    name: String\n    alias: String?\n}}\n\n{TEST_SCHEMA}");
     let extended = db.apply_schema(&extended_interface).await.unwrap();
     assert!(extended.supported && extended.applied);
+    let aliased = checked_fingerprint(&db, "main").await;
+    assert_ne!(named.schema_digest, aliased.schema_digest);
+    assert_ne!(named.graph_digest, aliased.graph_digest);
+    assert_eq!(named.types, aliased.types);
     assert!(extended.steps.iter().any(|step| matches!(
         step,
         SchemaMigrationStep::AddProperty {
@@ -1736,6 +1745,46 @@ node Document {
 #[tokio::test]
 #[cfg_attr(feature = "failpoints", serial_test::parallel)]
 async fn apply_schema_column_changes_keep_data_files_ids_and_index_coverage_issue_1014() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let initial = r#"
+node Document {
+    title: String @key
+    rank: I32? @index
+    note: String? @index
+    content: Blob?
+}
+
+node Tag {
+    name: String @key
+    weight: I32? @index
+    color: I32? @index
+}
+"#;
+    let db = helpers::session(Omnigraph::init(uri, initial).await.unwrap());
+    let packed = base64::engine::general_purpose::STANDARD.encode(vec![b'p'; 96 * 1024]);
+    let dedicated = base64::engine::general_purpose::STANDARD.encode(vec![b'd'; 5 * 1024 * 1024]);
+    let rows = [
+        serde_json::json!({"type": "Document", "data": {"title": "inline", "rank": 1, "note": "n1", "content": "base64:SW5saW5l"}}),
+        serde_json::json!({"type": "Document", "data": {"title": "packed", "rank": 2, "note": "n2", "content": format!("base64:{packed}")}}),
+        serde_json::json!({"type": "Document", "data": {"title": "dedicated", "rank": 3, "note": "n3", "content": format!("base64:{dedicated}")}}),
+        serde_json::json!({"type": "Document", "data": {"title": "empty", "rank": 4, "note": "n4", "content": "base64:"}}),
+        serde_json::json!({"type": "Document", "data": {"title": "null", "rank": 5, "note": "n5", "content": null}}),
+        serde_json::json!({"type": "Tag", "data": {"name": "red", "weight": 7, "color": 1}}),
+        serde_json::json!({"type": "Tag", "data": {"name": "blue", "weight": 9, "color": 2}}),
+    ]
+    .iter()
+    .map(|row| row.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    db.load_jsonl(&rows, LoadMode::Overwrite).await.unwrap();
+    db.ensure_indices_as(None).await.unwrap();
+
+    let db = Box::pin(check_column_changes(db)).await;
+    Box::pin(check_writes_to_evolved_tables(db)).await;
+}
+
+async fn check_column_changes(db: Session) -> Session {
     use lance::index::DatasetIndexExt;
 
     const MARKER: &str = "omnigraph.stable_property_id";
@@ -1789,43 +1838,9 @@ async fn apply_schema_column_changes_keep_data_files_ids_and_index_coverage_issu
             .unwrap_or_else(|| panic!("no field '{name}' in {fields:?}"))
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap();
-    let initial = r#"
-node Document {
-    title: String @key
-    rank: I32? @index
-    note: String? @index
-    content: Blob?
-}
-
-node Tag {
-    name: String @key
-    weight: I32? @index
-    color: I32? @index
-}
-"#;
-    let db = helpers::session(Omnigraph::init(uri, initial).await.unwrap());
-    let packed = base64::engine::general_purpose::STANDARD.encode(vec![b'p'; 96 * 1024]);
-    let dedicated = base64::engine::general_purpose::STANDARD.encode(vec![b'd'; 5 * 1024 * 1024]);
-    let rows = [
-        serde_json::json!({"type": "Document", "data": {"title": "inline", "rank": 1, "note": "n1", "content": "base64:SW5saW5l"}}),
-        serde_json::json!({"type": "Document", "data": {"title": "packed", "rank": 2, "note": "n2", "content": format!("base64:{packed}")}}),
-        serde_json::json!({"type": "Document", "data": {"title": "dedicated", "rank": 3, "note": "n3", "content": format!("base64:{dedicated}")}}),
-        serde_json::json!({"type": "Document", "data": {"title": "empty", "rank": 4, "note": "n4", "content": "base64:"}}),
-        serde_json::json!({"type": "Document", "data": {"title": "null", "rank": 5, "note": "n5", "content": null}}),
-        serde_json::json!({"type": "Tag", "data": {"name": "red", "weight": 7, "color": 1}}),
-        serde_json::json!({"type": "Tag", "data": {"name": "blue", "weight": 9, "color": 2}}),
-    ]
-    .iter()
-    .map(|row| row.to_string())
-    .collect::<Vec<_>>()
-    .join("\n");
-    db.load_jsonl(&rows, LoadMode::Overwrite).await.unwrap();
-    db.ensure_indices_as(None).await.unwrap();
-
     let before = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
     let before_snapshot = db.resolve_snapshot("main").await.unwrap();
+    let original = checked_fingerprint(&db, "main").await;
     let mut before_state = HashMap::new();
     for table in ["node:Document", "node:Tag"] {
         let coverage_before = coverage(&db, table).await;
@@ -1886,6 +1901,13 @@ node Tag {
         );
     }
 
+    let changed = checked_fingerprint(&db, "main").await;
+    assert_ne!(original.schema_digest, changed.schema_digest);
+    assert_ne!(original.graph_digest, changed.graph_digest);
+    for (old, new) in original.types.iter().zip(&changed.types) {
+        assert_eq!(old.name, new.name);
+        assert_ne!(old.content_digest, new.content_digest);
+    }
     let mut dropped_ids = Vec::new();
     for (table, renamed, from, dropped) in [
         ("node:Document", "score", "rank", "note"),
@@ -2029,6 +2051,10 @@ node Tag {
         vec![b'p'; 96 * 1024]
     );
 
+    db
+}
+
+async fn check_writes_to_evolved_tables(db: Session) {
     // Keyed writes, filtered queries and optimize work on the evolved tables.
     db.load_jsonl(
         &serde_json::json!({
@@ -2592,6 +2618,7 @@ async fn relaxing_edge_cardinality_applies_as_metadata_issue_1403() {
         .map(|key| snapshot.dataset(key).unwrap().published_dataset_version)
     };
     let before = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+    let original = checked_fingerprint(&db, "main").await;
     let applied = db
         .apply_schema(&relaxed)
         .await
@@ -2604,6 +2631,10 @@ async fn relaxing_edge_cardinality_applies_as_metadata_issue_1403() {
         "relaxing @card writes no edge table"
     );
     assert!(after.graph_manifest_version() > before.graph_manifest_version());
+    let changed = checked_fingerprint(&db, "main").await;
+    assert_ne!(original.schema_digest, changed.schema_digest);
+    assert_ne!(original.graph_digest, changed.graph_digest);
+    assert_eq!(original.types, changed.types);
 
     db.load_jsonl(&web_page_chunk("c-web", "w2"), LoadMode::Append)
         .await
@@ -2718,6 +2749,12 @@ async fn apply_schema_pure_type_rename_preserves_identity_path_and_version() {
     let before_incarnation = db.catalog().table_incarnation_id("Person").unwrap();
     let before_name_property_id = db.catalog().property_id("Person", "name").unwrap();
     let people_before = count_rows(&db, "node:Person").await;
+    // Each reader starts from Person. Only the first observes the unchanged
+    // pin under Human, the second must account for four untouched rows too.
+    let immediate = Omnigraph::open(uri).await.unwrap();
+    let delayed = Omnigraph::open(uri).await.unwrap();
+    let mut original = checked_fingerprint(&immediate, "main").await;
+    assert_eq!(original, checked_fingerprint(&delayed, "main").await);
     let before_avatar = db
         .read_blob_at(
             ReadTarget::branch("main"),
@@ -2791,6 +2828,14 @@ edge WorksAt: Human -> Company
     assert_eq!(count_rows(&db, "node:Human").await, people_before);
     assert!(after_snapshot.dataset("node:Person").is_none());
 
+    let renamed = checked_fingerprint(&immediate, "main").await;
+    assert_ne!(original.schema_digest, renamed.schema_digest);
+    assert_ne!(original.graph_digest, renamed.graph_digest);
+    let person = original.types.iter().find(|t| t.name == "Person").unwrap();
+    let human = renamed.types.iter().find(|t| t.name == "Human").unwrap();
+    assert_eq!(human.row_count, 4);
+    assert_ne!(person.content_digest, human.content_digest);
+
     let current_avatar = read_managed_blob_bytes(
         &db,
         ReadTarget::branch("main"),
@@ -2818,7 +2863,7 @@ edge WorksAt: Human -> Company
     );
     let historical_avatar = read_managed_blob_bytes(
         &db,
-        ReadTarget::snapshot(before_snapshot_id),
+        ReadTarget::snapshot(before_snapshot_id.clone()),
         node_blob_cell("Human", "Alice", "avatar"),
     )
     .await;
@@ -2851,6 +2896,28 @@ edge WorksAt: Human -> Company
         before.published_dataset_version
     );
     assert!(historical_snapshot.dataset("node:Human").is_none());
+
+    db.load_jsonl(
+        r#"{"type":"Human","data":{"name":"Eve"}}"#,
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let appended = checked_fingerprint(&delayed, "main").await;
+    let five = appended.types.iter().find(|t| t.name == "Human").unwrap();
+    assert_eq!(five.row_count, 5);
+    assert_ne!(human.content_digest, five.content_digest);
+    assert_ne!(renamed.graph_digest, appended.graph_digest);
+
+    // The historical read above uses today's alias. A fingerprint must
+    // still name Person and encode the schema that published its rows.
+    original.branch = None;
+    assert_eq!(
+        db.fingerprint(ReadTarget::snapshot(before_snapshot_id))
+            .await
+            .unwrap(),
+        original
+    );
 }
 
 #[tokio::test]
@@ -3077,6 +3144,91 @@ edge WorksAt: Human -> Company
 
 #[tokio::test]
 #[cfg_attr(feature = "failpoints", serial_test::parallel)]
+async fn fingerprint_uses_effective_key_order_independently_of_property_allocations() {
+    const BASE: &str = "node Anchor { name: String @key }";
+    for (declaration, endpoints, row) in [
+        (
+            "node Pair",
+            "",
+            r#"{"type":"Pair","data":{"aaaa":"A","zzzz":"Z"}}"#,
+        ),
+        (
+            "edge Pair: Anchor -> Anchor",
+            "@src, @dst, ",
+            r#"{"edge":"Pair","from":"a","to":"a","data":{"aaaa":"A","zzzz":"Z"}}"#,
+        ),
+    ] {
+        let initial = format!(
+            "{BASE}\n{declaration} {{ alpha: String zeta: String @key({endpoints}alpha, zeta) }}"
+        );
+        let desired = format!(
+            r#"{BASE}
+{declaration} {{
+    aaaa: String @rename_from("zeta")
+    zzzz: String @rename_from("alpha")
+    @key({endpoints}aaaa, zzzz)
+}}"#
+        );
+        let final_schema = format!(
+            "{BASE}\n{declaration} {{ aaaa: String zzzz: String @key({endpoints}aaaa, zzzz) }}"
+        );
+        let key = |db: &Omnigraph| {
+            let catalog = db.catalog();
+            if endpoints.is_empty() {
+                catalog.node_types["Pair"].key.clone().unwrap()
+            } else {
+                catalog.edge_types["Pair"].key.clone().unwrap()
+            }
+        };
+        let evolved_dir = tempfile::tempdir().unwrap();
+        let evolved = Omnigraph::init(evolved_dir.path().to_str().unwrap(), &initial)
+            .await
+            .unwrap();
+        checked_fingerprint(&evolved, "main").await;
+        assert!(evolved.apply_schema(&desired).await.unwrap().applied);
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh = helpers::session(
+            Omnigraph::init(fresh_dir.path().to_str().unwrap(), &final_schema)
+                .await
+                .unwrap(),
+        );
+        assert!(key(&evolved).ends_with(&["zzzz".into(), "aaaa".into()]));
+        assert!(key(&fresh).ends_with(&["aaaa".into(), "zzzz".into()]));
+        let crossed = checked_fingerprint(&evolved, "main").await;
+        let lexical = checked_fingerprint(&fresh, "main").await;
+        assert_eq!(crossed.types, lexical.types);
+        assert_ne!(crossed.schema_digest, lexical.schema_digest);
+        assert_ne!(crossed.graph_digest, lexical.graph_digest);
+
+        // Adding Pair later shifts both property IDs while preserving the tuple.
+        let later_dir = tempfile::tempdir().unwrap();
+        let later = helpers::session(
+            Omnigraph::init(later_dir.path().to_str().unwrap(), BASE)
+                .await
+                .unwrap(),
+        );
+        assert!(later.apply_schema(&final_schema).await.unwrap().applied);
+        assert_eq!(key(&later), key(&fresh));
+        for property in ["aaaa", "zzzz"] {
+            assert_ne!(
+                later.catalog().property_id("Pair", property).unwrap(),
+                fresh.catalog().property_id("Pair", property).unwrap()
+            );
+        }
+        let data = format!("{{\"type\":\"Anchor\",\"data\":{{\"name\":\"a\"}}}}\n{row}");
+        for db in [&fresh, &later] {
+            db.load_jsonl(&data, LoadMode::Overwrite).await.unwrap();
+        }
+        let added = checked_fingerprint(&later, "main").await;
+        let seeded = checked_fingerprint(&fresh, "main").await;
+        assert_eq!(added.schema_digest, seeded.schema_digest);
+        assert_eq!(added.types, seeded.types);
+        assert_eq!(added.graph_digest, seeded.graph_digest);
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(feature = "failpoints", serial_test::parallel)]
 async fn composite_key_identity_survives_lexically_crossing_property_renames() {
     let initial = r#"
 node Pair {
@@ -3165,6 +3317,14 @@ node Anchor { name: String @key }
     )
     .await
     .unwrap();
+    let db = helpers::session(db);
+    db.load_jsonl(
+        r#"{"type":"Person","data":{"name":"Eve"}}"#,
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let original = checked_fingerprint(&db, "main").await;
     let before = db
         .snapshot_of(ReadTarget::branch("main"))
         .await
@@ -3203,6 +3363,18 @@ node Anchor { name: String @key }
     );
     assert_ne!(after.dataset_path, before.dataset_path);
     assert_eq!(after.published_dataset_version, 1);
+    let recreated = checked_fingerprint(&db, "main").await;
+    assert_eq!(original.schema_digest, recreated.schema_digest);
+    assert_ne!(original.graph_digest, recreated.graph_digest);
+    assert_eq!(
+        recreated
+            .types
+            .iter()
+            .find(|t| t.name == "Person")
+            .unwrap()
+            .row_count,
+        0
+    );
 }
 
 // ─── Drops reclaim at cleanup, never at apply ────────────────────────────────
@@ -3529,7 +3701,11 @@ async fn enum_widening_apply_is_metadata_only_and_accepts_new_variant() {
 
     let v2 =
         "node Ticket {\n    slug: String @key\n    status: enum(todo, doing, done, blocked)\n}\n";
+    let original = checked_fingerprint(&db, "main").await;
     let result = db.apply_schema(v2).await.expect("enum widening must apply");
+    let widened = checked_fingerprint(&db, "main").await;
+    assert_ne!(original.schema_digest, widened.schema_digest);
+    assert_ne!(original.graph_digest, widened.graph_digest);
     assert!(result.supported, "widening must be a supported plan");
     assert!(result.applied, "widening must apply");
 
@@ -4036,11 +4212,15 @@ async fn issue_721_backfilled_nullable_property_promotes_to_required_unique() {
     .await
     .expect("backfilled rows load");
 
+    let original = checked_fingerprint(&db, "main").await;
     let result = db
         .apply_schema(ISSUE_721_V2)
         .await
         .expect("promotion of a fully backfilled, distinct property must apply");
     assert!(result.supported && result.applied);
+    let promoted = checked_fingerprint(&db, "main").await;
+    assert_ne!(original.schema_digest, promoted.schema_digest);
+    assert_ne!(original.graph_digest, promoted.graph_digest);
 
     db.load_jsonl(
         r#"{"type":"Decision","data":{"slug":"c"}}"#,

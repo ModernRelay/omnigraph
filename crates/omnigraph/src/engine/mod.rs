@@ -65,7 +65,7 @@ use expr::*;
 use scan::*;
 use search::*;
 use typed_value::{check_array_type, typed_literal_to_array};
-pub(crate) use typed_value::{fill_declared_params, validate_params};
+pub(crate) use typed_value::{check_stored_schema, fill_declared_params, validate_params};
 
 use bind::bind;
 pub(crate) use constant::evaluate_constant;

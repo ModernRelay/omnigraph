@@ -258,9 +258,9 @@ Every complete managed Blob read goes through
 `TableStore::managed_blob_payloads`, the one
 `Dataset::read_blobs(column).with_row_ids(..).preserve_order(true)` call, and
 consumes `try_into_stream`, never `execute`. Materializing rewrites
-(`TableStore::rebuild_blob_column`) take one batch's values; export and the
+(`TableStore::rebuild_blob_column`) take one batch's values; export, fingerprints and the
 change-feed baseline (`BlobRowReader`) open one call per Blob column per batch
-of rows and take its values row by row as they render; change-feed images, the
+of rows and consume values row by row before rendering or hashing; change-feed images, the
 change comparator's payload tie-break and entity reads open a one-row reader.
 Callers pass managed row ids only: given an external row, `read_blobs` opens and
 reads the referenced object. Every call sets

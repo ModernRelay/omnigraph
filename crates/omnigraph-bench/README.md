@@ -62,6 +62,48 @@ Missing sources and absent cache entries remain distinct. See `help config`,
 `help cache`, or the versioned `help --json` schema. Inspection/help do not need
 a release build or a dataset cache.
 
+## Logical graph fingerprints
+
+The [fingerprint instrument](examples/fingerprints.rs) compares two independently
+loaded local roots through the embedded SDK. GQT cannot hold both roots or
+invoke this read. Run the small correctness check first. The full matrix
+can write tens of GiB under the system temporary directory. Set `TMPDIR`
+to select a filesystem with enough free space.
+
+```bash
+cargo run --locked -p omnigraph-bench --example fingerprints -- --smoke
+RUSTFLAGS= cargo run --release --locked -p omnigraph-bench --example fingerprints
+```
+
+Use `--case five`, `one`, `fifty`, `changed-blobs` or `unrelated` to select
+one workload. Each root holds one million nodes and one million edges with
+1 KiB of text each, plus 50 managed Blobs of 12 MiB. The main branch has
+five forks. Seed 1709 scatters the changed rows across files. Nodes are
+paired with reciprocal edges. Half the changes replace pairs and their
+edges under fresh IDs, and the other half update values. Each fork changes
+5%, 1% or 50% of each type. The changed-Blob case changes 5% including all
+Blobs. Unrelated branches fork before any data is loaded and have disjoint
+IDs. Smoke runs use 400 rows per type and two 12 KiB Blobs.
+
+Each workload emits one JSON line. Five repetitions rotate the order of
+four modes. Every sample opens the same two immutable fixtures in a fresh
+process. The clock covers six head resolutions per root, discovery, reads,
+hashing and comparison. The full mode scans each head independently. The
+flat mode uses an ordered walk and a sequential digest. Cold reuse builds
+the base on each side inside the measurement. Warm reuse primes only the
+two bases before measuring all heads again. The instrument reports priming
+separately. It checks the row counts and paired digests on every run and
+checks both reuse modes against the full tree on each head.
+
+Medians include wall time in microseconds, logical store read calls (get,
+head, list and control reads), decoded Arrow and managed Blob bytes,
+process peak RSS including priming, bytes spilled by ordered scans and counts of reused
+types, incremental reads and scan fallbacks. Opening the two handles and
+generating the fixtures are outside the timed interval. Cold and warm
+speedups divide the faster full-scan median by the respective median.
+Only the 5% workload evaluates the [RFC's 10× goal](../../docs/rfcs/2026-12-15-logical-graph-fingerprints.md#evidence-and-tests).
+Smoke runs omit speedups. Timing never determines success.
+
 ## Architecture
 
 The harness is this crate and its binary. It contains a host, and the host

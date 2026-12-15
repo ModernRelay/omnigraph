@@ -102,6 +102,8 @@ pub struct QueryIoProbes {
     /// handle cache (Fix 3) serves them.
     pub table_wrapper: Option<Arc<dyn WrappingObjectStore>>,
     pub probe_count: Arc<AtomicU64>,
+    /// Bytes spilled by bounded ordered plans, including the key-only sort.
+    pub ordered_scan_spilled_bytes: Arc<AtomicU64>,
     /// Counts DATA-table open CALLS through the one instrumented chokepoint
     /// (`open_dataset`), classified by URI so the
     /// internal/system tables (`__manifest`) are EXCLUDED — the publisher CAS

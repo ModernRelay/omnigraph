@@ -16,6 +16,9 @@ pub(crate) mod write_queue;
 pub use commit_graph::{GraphCommit, GraphCommitKind};
 pub use graph_coordinator::{ReadTarget, ResolvedTarget, SnapshotId};
 pub use manifest::{ClaimPublication, DatasetEntry, DatasetUpdate};
+pub use omnigraph::fingerprint::{
+    FingerprintBranch, FingerprintMode, FingerprintStats, GraphFingerprint, TypeFingerprint,
+};
 pub use omnigraph::{
     ArtifactRefresh, ArtifactSkip, AuthorityCapture, BranchCreated, BranchDetail, BranchListing,
     BuiltIndex, BuiltIndexAction, BuiltIndexKind, COMMIT_LIST_DEFAULT_PAGE_COMMITS,

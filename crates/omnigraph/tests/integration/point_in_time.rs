@@ -8,6 +8,69 @@ use omnigraph::loader::LoadMode;
 use omnigraph_compiler::ir::ParamMap;
 
 #[tokio::test]
+async fn fingerprint_uses_the_schema_and_inventory_of_the_selected_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let original_id = snapshot_id(&db, "main").await.unwrap();
+    let mut original = checked_fingerprint(&db, "main").await;
+
+    let indexed_schema = TEST_SCHEMA.replace("age: I32?", "age: I32? @index");
+    assert!(db.apply_schema(&indexed_schema).await.unwrap().applied);
+    let indexed_id = snapshot_id(&db, "main").await.unwrap();
+    let mut indexed = checked_fingerprint(&db, "main").await;
+    assert_eq!(original.types, indexed.types);
+    assert_ne!(original.schema_digest, indexed.schema_digest);
+    assert_ne!(original.graph_digest, indexed.graph_digest);
+
+    let expanded_schema = format!("{indexed_schema}\nnode Empty {{ name: String @key }}");
+    assert!(db.apply_schema(&expanded_schema).await.unwrap().applied);
+    let expanded = checked_fingerprint(&db, "main").await;
+    assert_ne!(indexed.schema_digest, expanded.schema_digest);
+    assert_ne!(indexed.graph_digest, expanded.graph_digest);
+    assert_eq!(expanded.types.len(), indexed.types.len() + 1);
+    assert_eq!(expanded.types[1].name, "Empty");
+    assert_eq!(expanded.types[1].row_count, 0);
+
+    let cold = Omnigraph::open(db.uri()).await.unwrap();
+    original.branch = None;
+    indexed.branch = None;
+    for (id, expected) in [(original_id, original), (indexed_id, indexed)] {
+        let target = ReadTarget::snapshot(id);
+        assert_eq!(db.fingerprint(target.clone()).await.unwrap(), expected);
+        assert_eq!(cold.fingerprint(target).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn fingerprint_during_a_cascade_matches_one_named_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let before = snapshot_id(&db, "main").await.unwrap();
+    let writer = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+    let args = params(&[("$name", "Alice")]);
+    let (read, write) = tokio::join!(
+        db.fingerprint(ReadTarget::branch("main")),
+        mutate_main(&writer, MUTATION_QUERIES, "remove_person", &args)
+    );
+    write.unwrap();
+    let after = snapshot_id(&db, "main").await.unwrap();
+    assert_ne!(before, after);
+    let mut report = read.unwrap();
+    assert_eq!(report.branch.take().unwrap().name, "main");
+    let selected = [before, after]
+        .into_iter()
+        .find(|id| id.as_str() == report.commit_id)
+        .unwrap();
+    let cold = Omnigraph::open(db.uri()).await.unwrap();
+    assert_eq!(
+        report,
+        cold.fingerprint(ReadTarget::snapshot(selected))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn wildcard_reads_refuse_historical_targets_issue_659() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
@@ -1277,6 +1340,8 @@ async fn historical_read_of_reclaimed_version_is_typed() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     let v1 = version_main(&db).await.unwrap();
+    let target = ReadTarget::snapshot(snapshot_id(&db, "main").await.unwrap());
+    db.fingerprint(target.clone()).await.unwrap();
 
     // Sanity: the historical entity read works while the version is retained.
     let alice = db.entity_at("node:Person", "Alice", v1).await.unwrap();
@@ -1311,4 +1376,10 @@ async fn historical_read_of_reclaimed_version_is_typed() {
         matches!(err, OmniError::HistoricalVersionReclaimed { .. }),
         "expected the typed reclaimed-version error, got: {err:?}"
     );
+    let err = db.fingerprint(target).await.unwrap_err();
+    assert!(
+        matches!(err, OmniError::HistoricalVersionReclaimed { .. }),
+        "{err:?}"
+    );
+    checked_fingerprint(&db, "main").await;
 }
