@@ -556,7 +556,8 @@ fn round(
 
 /// Sample deviation of ascending finite values, or null below two values.
 /// Subtract a nearby origin before rounding the mean. Scale the differences
-/// into [-1, 1] before squaring. Across zero, zero itself is a safe origin
+/// by a power of two before squaring, without rounding the scaled values.
+/// Across zero, zero itself is a safe origin
 /// even when the distance between the endpoints overflows.
 pub fn sample_stddev(values: &[f64]) -> Result<Option<f64>, NotFinite> {
     let n = values.len();
@@ -567,11 +568,14 @@ pub fn sample_stddev(values: &[f64]) -> Result<Option<f64>, NotFinite> {
     if lo == hi {
         return Ok(Some(0.0));
     }
-    let (origin, scale) = if lo < 0.0 && hi > 0.0 {
+    let (origin, range) = if lo < 0.0 && hi > 0.0 {
         (0.0, hi.max(-lo))
     } else {
         (lo, hi - lo)
     };
+    // Retain just the exponent. The largest magnitude is then below two.
+    // Use the smallest normal power of two for a subnormal range.
+    let scale = f64::from_bits(range.to_bits() & (0x7ff_u64 << 52)).max(f64::MIN_POSITIVE);
     let normalized = || values.iter().map(|x| (x - origin) / scale);
     let mut total = ExactSum::new();
     for x in normalized() {

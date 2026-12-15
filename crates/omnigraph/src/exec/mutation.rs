@@ -605,6 +605,21 @@ fn build_insert_batch(
         }
         None => schema.clone(),
     };
+    // A null FixedSizeList still allocates its full child array. Bound all
+    // placeholders together before building any, including required vectors
+    // temporarily made nullable for a sparse upsert.
+    let mut vector_bytes = 0_u64;
+    for field in schema.fields() {
+        if field.is_nullable()
+            && let Some(width) = crate::table_store::fixed_width_row_bytes(field.data_type())
+            && matches!(assignments.get(field.name()), None | Some(Literal::Null))
+        {
+            vector_bytes = vector_bytes.checked_add(width).ok_or_else(|| {
+                OmniError::manifest_internal("vector placeholder byte count overflow")
+            })?;
+        }
+    }
+    write_budget.check("vector placeholder bytes", vector_bytes)?;
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
 
     for field in schema.fields() {

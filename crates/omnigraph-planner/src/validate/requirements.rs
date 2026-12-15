@@ -744,22 +744,45 @@ impl Requirements {
         // A projection and a sort can agree with a malformed shape and
         // still read a binding that never leaves its inner scope. Use the
         // output relation, not the set of scans inside the plan.
-        let mut owners = columns.iter().map(TieColumn::binding).collect::<std::collections::BTreeSet<_>>();
-        for step in pipeline {
-            if let PatternStep::Let { name, .. } = step {
-                owners.insert(name);
+        let mut owners = columns
+            .iter()
+            .map(TieColumn::binding)
+            .collect::<std::collections::BTreeSet<_>>();
+        // Optional joins expose the inner lets, nullable on a miss. A
+        // correlated read only exposes its projected columns above.
+        fn visible_lets<'a>(
+            steps: &'a [PatternStep],
+            owners: &mut std::collections::BTreeSet<&'a str>,
+        ) {
+            for step in steps {
+                match step {
+                    PatternStep::Let { name, .. } => {
+                        owners.insert(name);
+                    }
+                    PatternStep::Optional { inner, .. } => visible_lets(inner, owners),
+                    _ => {}
+                }
             }
         }
-        for expr in return_exprs.iter().map(|p| &p.expr).chain(order_by.iter().map(|k| &k.expr)) {
+        visible_lets(pipeline, &mut owners);
+        for expr in return_exprs
+            .iter()
+            .map(|p| &p.expr)
+            .chain(order_by.iter().map(|k| &k.expr))
+        {
             let mut missing = None;
             expr.visit_leaves(|leaf| {
-                if let IRExpr::PropAccess {variable, ..} | IRExpr::Variable(variable, _) = leaf
-                    && !owners.contains(variable.as_str()) {
+                if let IRExpr::PropAccess { variable, .. } | IRExpr::Variable(variable, _) = leaf
+                    && !owners.contains(variable.as_str())
+                {
                     missing = Some(variable.clone());
                 }
             });
             if let Some(name) = missing {
-                return Err(ValidationError::violated("binding identity", format!("no output binding for '${name}'")));
+                return Err(ValidationError::violated(
+                    "binding identity",
+                    format!("no output binding for '${name}'"),
+                ));
             }
         }
         let mut regions = Vec::new();

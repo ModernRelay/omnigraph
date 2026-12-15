@@ -2432,10 +2432,18 @@ fn a_conjunct_before_the_first_that_can_fail_may_run_in_its_scan() {
 #[test]
 fn returning_an_unbound_property_fails_before_execution() {
     let mut fixture = Fixture::new("query q() { match { $d: Doc } return { $d.title } }", &[]);
-    let IRExpr::PropAccess { variable, .. } = &mut fixture.ir.return_exprs[0].expr else { panic!("property projection") };
+    let IRExpr::PropAccess { variable, .. } = &mut fixture.ir.return_exprs[0].expr else {
+        panic!("property projection")
+    };
     *variable = "lost".into();
     let plan = fixture.plan();
-    assert!(matches!(fixture.accept(plan), Err(ValidationError::Violated { check: "binding identity", .. })));
+    assert!(matches!(
+        fixture.accept(plan),
+        Err(ValidationError::Violated {
+            check: "binding identity",
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -2445,12 +2453,20 @@ fn an_outer_cut_uses_the_exported_relation() {
         ("order { $d.slug }", "", false),
         ("order { $d.slug }", "order { length($value) }", true),
     ] {
-        let q = format!("query q() {{ match {{ from {{ match {{ $d: Doc }} return {{ $d.title as $value }} {inner} }} }} return {{ $value }} {outer} limit 1 }}");
+        let q = format!(
+            "query q() {{ match {{ from {{ match {{ $d: Doc }} return {{ $d.title as $value }} {inner} }} }} return {{ $value }} {outer} limit 1 }}"
+        );
         let fixture = Fixture::new(&q, &[]);
         let plan = fixture.plan();
-        let tie = plan.live().find_map(|(_,node)| match node {PhysicalNode::Sort { tiebreak,.. } => Some(tiebreak), _=>None});
-        assert_eq!(tie.is_some(),sort,"{q}");
-        if let Some(tie) = tie { assert_eq!(tie.len(),1); assert_eq!(tie[0].property.as_deref(),Some("value")); }
+        let tie = plan.live().find_map(|(_, node)| match node {
+            PhysicalNode::Sort { tiebreak, .. } => Some(tiebreak),
+            _ => None,
+        });
+        assert_eq!(tie.is_some(), sort, "{q}");
+        if let Some(tie) = tie {
+            assert_eq!(tie.len(), 1);
+            assert_eq!(tie[0].property.as_deref(), Some("value"));
+        }
         fixture.accept(plan).unwrap();
     }
 }

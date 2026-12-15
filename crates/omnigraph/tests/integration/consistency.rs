@@ -1094,7 +1094,9 @@ async fn load_replace_replaces_existing_and_inserts_new() {
     // Replace: Alice updated to age=31, Charlie is new
     let replace_data = r#"{"type": "Person", "data": {"name": "Alice", "age": 31}}
 {"type": "Person", "data": {"name": "Charlie", "age": 35}}"#;
-    db.load_jsonl(merge_data, LoadMode::Replace).await.unwrap();
+    db.load_jsonl(replace_data, LoadMode::Replace)
+        .await
+        .unwrap();
 
     // Should have 3 persons total (not 4)
     assert_eq!(count_rows(&db, "node:Person").await, 3);
