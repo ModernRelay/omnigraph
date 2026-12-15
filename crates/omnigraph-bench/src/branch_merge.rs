@@ -1481,7 +1481,7 @@ async fn prepare_reversible_updates(db: &Session, plan: &BranchMergePlan) -> Bra
                 ));
                 chunk.push('\n');
             }
-            db.load(MAIN_BRANCH, &chunk, LoadMode::Merge)
+            db.load(MAIN_BRANCH, &chunk, LoadMode::Replace)
                 .await
                 .map_err(|error| {
                     fixture_error(format!(
@@ -1539,7 +1539,7 @@ async fn diverge(
         };
         if split.updates > 0 {
             // The public mutation grammar intentionally refuses edge updates.
-            // A Merge load with the same explicit edge id is the supported
+            // A Replace load with the same explicit edge id is the supported
             // keyed replacement path, and produces the same ordinary table
             // history the measured branch merge consumes.
             let start = match side {
@@ -1565,7 +1565,7 @@ async fn diverge(
                     ));
                     chunk.push('\n');
                 }
-                db.load(branch, &chunk, LoadMode::Merge)
+                db.load(branch, &chunk, LoadMode::Replace)
                     .await
                     .map_err(|error| {
                         fixture_error(format!(
@@ -2320,7 +2320,7 @@ mod tests {
                 }]});
                 writeln!(
                     updates,
-                    "\n--- load generate: v1 seed: 0 mode: merge\n{}\n--- expect ok",
+                    "\n--- load generate: v1 seed: 0 mode: replace\n{}\n--- expect ok",
                     serde_json::to_string_pretty(&recipe).unwrap()
                 )
                 .unwrap();

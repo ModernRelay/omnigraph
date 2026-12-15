@@ -618,7 +618,7 @@ async fn cleanup_retains_live_branch_staging_until_owner_recreation() {
             "feature",
             None,
             r#"{"type":"Person","data":{"name":"Grace","age":37}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
             None,
         )
         .await;
@@ -763,7 +763,7 @@ async fn run_cell(
             &format!(
                 "{{\"type\": \"Person\", \"data\": {{\"name\": \"m{index}_fts\", \"city\": \"machine learning\"}}}}"
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();

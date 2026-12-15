@@ -58,7 +58,7 @@ async fn graph_lineage_lives_only_in_manifest() {
     main.mutate_as(
         "main",
         MUTATION_QUERIES,
-        "insert_person",
+        "upsert_person",
         &mixed_params(&[("$name", "Alice")], &[("$age", 30)]),
         Some("act-alice"),
     )
@@ -67,7 +67,7 @@ async fn graph_lineage_lives_only_in_manifest() {
     main.mutate_as(
         "main",
         MUTATION_QUERIES,
-        "insert_person",
+        "upsert_person",
         &mixed_params(&[("$name", "Bob")], &[("$age", 41)]),
         Some("act-bob"),
     )

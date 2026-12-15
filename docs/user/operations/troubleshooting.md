@@ -183,8 +183,8 @@ A `409` is not one universal retry signal:
 
 - A read-set or version conflict means another writer changed an input. Inspect
   the whole-command disposition and re-read before deciding on a new operation.
-- A key conflict means strict insertion found an existing ID. Change the ID or
-  use merge/upsert semantics; repeating the strict insert is not useful.
+- A key conflict means the ID already exists. To change a keyed row, use
+  [`upsert` for partial edits or `replace` for a whole row](../mutations/index.md#insert-and-update-identity).
 - A merge conflict requires an explicit resolution on one branch before
   merging again.
 - A full-text incompatibility includes

@@ -2595,7 +2595,7 @@ async fn redeclared_graph_is_isolated_from_delayed_old_storage_requests() {
             omnigraph::settings::SessionSettings::default(),
         );
         let row = serde_json::json!({"type":"Person","data":{"name":name}});
-        db.load_jsonl(&row.to_string(), omnigraph::loader::LoadMode::Merge)
+        db.load_jsonl(&row.to_string(), omnigraph::loader::LoadMode::Replace)
             .await
             .unwrap();
         db.snapshot_of("main").await.unwrap()

@@ -1207,11 +1207,11 @@ across retries.
 
 Statement execution accumulates logical changes in `MutationStaging`:
 
-- insert and update append pending row batches;
-- update reads the committed snapshot plus prior pending batches;
-- delete records predicates and stages one deletion transaction at finalize;
-- the D2 rule rejects a query that mixes constructive
-  (insert/update) and destructive (delete) statements.
+- Insert, upsert, replace and update stage pending changes.
+- Upsert and update read the committed snapshot plus prior pending changes.
+- Delete records predicates and stages one deletion transaction at finalize.
+- The D2 rule rejects a query that mixes a delete with any of the
+  constructive statements above.
 
 No statement advances a production table HEAD. After every statement and
 cross-table validation succeeds, finalize stages one bounded transaction per
@@ -1226,7 +1226,8 @@ All load modes share the mutation publisher and recovery protocol:
 |---|---|
 | `Overwrite` | One staged replacement per touched table. |
 | `Append` | Strict insert by exact physical `id`; an existing ID is a typed conflict. The public mode name does not mean a bare Lance Append transaction. |
-| `Merge` | Upsert by exact physical `id`; the last input occurrence wins. |
+| `Replace` | Write the complete row by exact physical `id`. |
+| `Upsert` | Resolve omitted properties by key against the pinned base before judging and staging complete rows. |
 
 A `load csv` overwrite runs as a write plan: the planner routes
 `Operation::Load` to the engine, which lowers `CsvSource → Validate →
@@ -1252,9 +1253,9 @@ them `judged`; then the checks are judged in refusal order against the
 committed image under each check's access) and DataFusion's `DataSinkExec`
 over `LanceFragmentSink`, which stages the fragments through the mutation
 staging and never commits. The attempt then commits the staged transaction
-detached and publishes once, the epilogue every write shares. Append, merge
-and JSONL loads keep the keyed path below; the source is the one wide load
-operator, the validation and the sink run one stream each.
+detached and publishes once, the epilogue every write shares. Only the
+source runs in parallel. Validation and the sink each run one stream.
+Append, replace and upsert use the keyed path for both CSV and JSONL.
 
 Integer endpoint sets admit their input capacity, directory, retained keys,
 build offsets and parsed probe buffer to `query_memory_bytes` before allocation.
@@ -1288,7 +1289,7 @@ refusal in a run of several partitions marks the source refused so the loader
 reruns it single-partitioned. Lease metadata and registry growth under a share
 are counted on the pool and never refused.
 
-Mutation insert/update and keyed Load retain the per-table limit of 8,192 rows.
+Constructive mutations and keyed loads retain the per-table limit of 8,192 rows.
 An immutable `WriteBudget` captures the session's `write_max_bytes` (default
 32 MiB) once, including retries. Retained row data has one allowance per table
 and one across tables; logical Blob payloads have a separate allowance.
@@ -1339,7 +1340,7 @@ edge (`evaluate_replaced_cardinality`), and memory stays with the delta. A
 `load csv` plan names that scan as the `cardinality` check's `scan` access and
 the node-side count as the typed `source_cardinality` check; the overwrite
 judge (`validate/load.rs`) refuses a plan whose minimum lacks the scan, and
-append and merge reach the evaluator.
+append, upsert and replace reach the evaluator.
 
 Validation completes before recovery arm and table effects. For selected
 external Blob inputs, policy and retained-metadata accounting complete before

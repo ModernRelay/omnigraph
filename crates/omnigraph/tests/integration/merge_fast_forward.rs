@@ -369,7 +369,7 @@ node Person {
         .load(
             "feature",
             r#"{"type":"Person","data":{"name":"new","age":31}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -514,7 +514,7 @@ async fn append_only_fast_forward_merge_of_a_commit_chain_is_a_pointer_switch() 
     }
     let feature = helpers::session(Omnigraph::open(uri).await.unwrap());
     feature
-        .load("feature", &first_commit, LoadMode::Merge)
+        .load("feature", &first_commit, LoadMode::Replace)
         .await
         .unwrap();
     feature
@@ -523,7 +523,7 @@ async fn append_only_fast_forward_merge_of_a_commit_chain_is_a_pointer_switch() 
             &format!(
                 "{{\"type\":\"Person\",\"data\":{{\"name\":\"ff_chunk_{CHUNK_ROWS}\",\"age\":30}}}}\n"
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -575,7 +575,7 @@ async fn fast_forward_merge_proof_crosses_an_index_build_on_the_source_issue_840
         .load(
             "feature",
             "{\"type\":\"Person\",\"data\":{\"name\":\"ff_indexed\",\"age\":30}}\n",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -629,7 +629,7 @@ async fn nested_source_lineage_merges_without_false_read_set_conflict() {
         .load(
             "feature",
             r#"{"type":"Person","data":{"name":"nested-feature","age":31}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -641,7 +641,7 @@ async fn nested_source_lineage_merges_without_false_read_set_conflict() {
         .load(
             "experiment",
             r#"{"type":"Person","data":{"name":"nested-experiment","age":32}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1495,7 +1495,7 @@ async fn fast_forward_merge_defers_vector_index_to_reconciler() {
     }
     let feature = helpers::session(Omnigraph::open(uri).await.unwrap());
     feature
-        .load("feature", &rows, LoadMode::Merge)
+        .load("feature", &rows, LoadMode::Replace)
         .await
         .unwrap();
 
@@ -1537,13 +1537,13 @@ async fn merged_outcome_defers_vector_index_to_reconciler() {
     }
     let feature = helpers::session(Omnigraph::open(uri).await.unwrap());
     feature
-        .load("feature", &source_rows, LoadMode::Merge)
+        .load("feature", &source_rows, LoadMode::Replace)
         .await
         .unwrap();
     main.load(
         "main",
         r#"{"type":"Chunk","data":{"slug":"target-only","embedding":[0,1,2,3,4,5,6,7]}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();

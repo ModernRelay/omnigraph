@@ -2,7 +2,7 @@
 name: omnigraph
 description: Operate Omnigraph graphs and deployments. Use for first-time setup and onboarding, `.pg` schemas, `.gq` queries, Omnigraph CLI commands, `file://`/`s3://`/`az://`/`gs://` graph URIs, `cluster.yaml`, operator config, bearer-authenticated servers, graph-backed knowledge or memory, Blob values, embeddings, branches, commits, and change feeds. Apply especially before schema changes, bulk loads, and retries after uncertain remote outcomes.
 license: MIT (see LICENSE at repo root)
-compatibility: Covers the current Omnigraph CLI and server, using HTTP contract 0.14. Upgrade the CLI, server and HTTP integrations together; the storage formats `omnigraph version` reports are served, and a standalone v8, v9 or v13 graph is converted by the offline `omnigraph upgrade`, never on open.
+compatibility: Covers the current Omnigraph CLI and server, using HTTP contract 0.15. Upgrade the CLI, server and HTTP integrations together; the storage formats `omnigraph version` reports are served, and a standalone v8, v9 or v13 graph is converted by the offline `omnigraph upgrade`, never on open.
 metadata:
   author: ModernRelay
   version: "0.18.2"
@@ -104,7 +104,7 @@ edge WorksOn: Person -> Project {             // declared PascalCase
   `@range(prop, 0..10)`, `@check(prop, "regex")`; on an edge `@card(min..max)`
   and `@unique(@src, @dst)`. A node an edge's `@card` minimum requires must
   arrive in the same load or mutation as that edge.
-- `@key(@src, @dst)` in an edge body makes repeated inserts of a pair upsert.
+- `@key(@src, @dst)` in an edge body lets `upsert` address the pair.
 - Create a graph: `omnigraph init --schema schema.pg ./graph.omni`.
 
 More: `references/schema.md`; for design choices, `references/schema-design.md`.
@@ -178,14 +178,18 @@ query remove_person($slug: String) {
 ```
 
 - There is no `mutation { }` wrapper: a write is a named `query` whose body is
-  `insert`, `update` or `delete`. Run it with `omnigraph mutate`, not `query`.
-- One mutation query holds inserts and updates, or deletes, never both. Lint
+  `insert`, `upsert`, `replace`, `update` or `delete`. Run it with `omnigraph mutate`, not `query`.
+- Run deletes separately from inserts, upserts, replacements and updates. Lint
   does not catch a mix; `mutate` refuses it. Use two mutations.
 - An `insert` gives every non-nullable property (lint error `T12`).
-- `insert` on a keyed node upserts. An unkeyed edge inserted twice is two edges;
-  an edge type created with `@key(@src, @dst)` upserts instead, and identical
-  keyed inserts on two branches converge on merge.
-- Edges cannot be updated: delete and insert again. An `update` cannot change
+- `insert` creates only. A repeated key fails. An unkeyed edge inserted
+  twice creates two edges.
+- With `@key`, `upsert` changes only supplied properties on a match and
+  `replace` writes the entire row, clearing omitted nullable properties
+  including vectors and Blobs. Both create on a miss and then require every
+  required property. Explicit null clears a nullable property.
+- To change a keyed edge use `upsert`. Delete and reinsert an unkeyed edge.
+  An `update` cannot change
   a `@key` value: insert the node under the new key with its edges, then
   delete the old node, as two mutations.
 
@@ -199,14 +203,15 @@ More: `references/queries.md` (Mutations), `references/data.md`.
 ```
 
 ```bash
-omnigraph load --data f.jsonl --mode merge --target ./graph.omni
+omnigraph load --data f.jsonl --mode replace --target ./graph.omni
 ```
 
-- `--mode` is required: `merge` upserts by key and keeps everything else;
-  `append` refuses an existing ID; `overwrite` replaces every node and edge
-  type that appears in the file.
+- Choose a mode on every load or check. Use `append` for strict creation,
+  `upsert` for partial keyed records, `replace` for complete records by id,
+  and `overwrite` to rebuild the types present in the input. `merge` was
+  retired. Use `replace` for its previous whole-row behavior.
 - Keyed nodes get their identity from `@key`; `data` holds only declared
-  properties. Re-running a `merge` file duplicates unkeyed edges unless each
+  properties. Re-running a `replace` file duplicates unkeyed edges unless each
   edge line carries a stable top-level `"id"` (or the edge type has
   `@key(@src, @dst)`).
 - `Date` is `"YYYY-MM-DD"`; `DateTime` is ISO 8601 to the millisecond.
@@ -232,7 +237,7 @@ omnigraph schema apply --schema next.pg --target ./graph.omni
   `@unique`, new enum values, wider `@card`, renames, drops, and `T?` → `T`
   once every row has a value.
 - A required property on a populated type takes three steps: add it as `T?`
-  and apply, fill it with `update` or `load --mode merge`, then make it `T`
+  and apply, fill it with `update` or a keyed `load --mode upsert`, then make it `T`
   and apply.
 - Refused, and needing a rebuild: changing `@key`, narrowing enums, adding
   `@range`, `@check` or an edge `@unique` to an existing type.
@@ -294,7 +299,7 @@ JSONL, is never returned by `return { $n }`, and is read and written with
 1. **Lint before commit** — `omnigraph lint --schema schema.pg --query queries/foo.gq` validates both sides against each other. No running repo required.
 2. **Plan before apply** — never run `schema apply` without a successful `schema plan` first. Apply is destructive; plan is free. (Cluster mode has the same rule with different verbs: `cluster plan` before `cluster apply` — the plan embeds the engine's real migration steps.)
 3. **Branches are for data; apply is for schema** — review bulk data loads on a feature branch then merge. Schema changes go straight to `main`: in cluster mode edit the `.pg` and run `cluster apply` (a server target deploys without restart; a direct root target requires stopped serving; a direct `schema apply` **refuses** a cluster-managed graph); for the managed service commit, `cluster push --target managed`, `cluster plan --target managed --rev <rev>`, then `cluster apply --target managed --plan <preview-id>`; `schema plan`/`apply` is for a non-cluster store.
-4. **Pick the right write command** — `mutate` for edits (typechecked, parameterized); `load` for bulk JSONL, local **or** remote, with a **required** `--mode` (`merge` upsert · `append` strict-insert · `overwrite` replaces only the node/edge types represented in the batch). `load --from <base>` forks a review branch in one shot; bare `load` needs an existing target branch.
+4. **Pick the right write command** — `mutate` for edits (typechecked, parameterized); `load` for bulk JSONL, local **or** remote, with a **required** `--mode` (`upsert` partial · `replace` whole row · `append` strict-insert · `overwrite` replaces only the node/edge types represented in the batch). `load --from <base>` forks a review branch in one shot; bare `load` needs an existing target branch.
 5. **Parameterize everything** — never string-interpolate values into `.gq` bodies or `--params`. Declare `$var: Type` and pass via `--params`.
 6. **Expose agent reads as aliases** — aliases decouple a read operation name
    from its stored-query implementation. Aliases are read-only; invoke a served
@@ -303,7 +308,7 @@ JSONL, is never returned by `return { $n }`, and is read and written with
 
 ## CLI Reference (condensed)
 
-`omnigraph version` prints the CLI version, the HTTP contract (`0.14`) and the
+`omnigraph version` prints the CLI version, the HTTP contract (`0.15`) and the
 storage formats, `internal-schema 20 (serves v14 to v20)`: the format a new
 graph gets, then the range served. Upgrade the CLI, server and integrations
 together; `references/migrations.md` covers upgrades and offline conversion. Each command
@@ -312,7 +317,7 @@ prints its resolved target on stderr and results on stdout.
 | Family | Operations and applicability |
 |---|---|
 | Engine inventory | `catalogue -e '<gq>'` or `catalogue --query file.gq`, optionally `--json`; local, without operator configuration, credentials or storage |
-| Data | `query`, `mutate`, `load --mode overwrite\|append\|merge`, `branch`, `commit`, `snapshot`, `export`, `blob`, `diff`, `changes`; direct or served targets |
+| Data | `query`, `mutate`, `load --mode overwrite\|append\|upsert\|replace`, `branch`, `commit`, `snapshot`, `export`, `blob`, `diff`, `changes`; direct or served targets |
 | Managed data | `graphs list` and common served graph commands, subject to endpoint capabilities and policy; no direct maintenance fallback |
 | Direct schema | `schema plan`; `schema apply` and `schema upgrade-system-columns` require standalone graph targets |
 | Maintenance | `optimize` on a direct target, or on a cluster server as a recorded operation; `index build`, `index rebuild --kind full-text`, `cleanup` direct only; `upgrade --target ADDRESS` is standalone and offline |
@@ -339,11 +344,11 @@ command and flag: `references/commands.md`. Targets, storage and credentials: `r
 | Standalone `enum Foo { ... }` block | `parse error: expected EOI or schema_decl` | Inline: `kind: enum(a, b)` |
 | `[Category]` (list of enum) | compile error | Use `[String]`; lists must contain scalars |
 | `mutation { ... }` wrapper in `.gq` | `parse error: expected query_file` at line 1 | Use `query <name>(...) { insert T { ... } }`; there is no top-level `mutation` keyword |
-| Mixing `delete` with `insert`/`update` in one query | lint passes; `mutate` fails "mixes inserts/updates and deletes" | Split into two mutations (D₂ rule) |
+| Mixing `delete` with another kind of write in one query | lint passes; `mutate` fails "mixes deletes with inserts, upserts, replacements or updates" | Split into two mutations (D₂ rule) |
 | Missing required field in `insert` | ``T12: insert for `X` must provide non-nullable property `Y` `` | Accept the param in the mutation signature |
 | `$p.id`, `{ id: $v }`, `where id =` for identity | ``T6``/``T2``/``T11``: ``type `Person` has no property `id`; the system identity is `$p.@id` `` (a failing stored-query registry quarantines its graph) | Use `$p.@id`, `$e.@src`/`@dst`, `where @id =`; `id` means a declared user property |
-| `omnigraph load` without `--mode` | `the following required arguments were not provided: --mode <MODE>` | Pass `--mode merge\|append\|overwrite` — there is no default (overwrite is destructive, so it is never implicit). Address direct storage or a served graph |
-| Re-running a `--mode merge` load with unkeyed edges | duplicate edges | Supply stable top-level edge `id`s, or declare `@key(@src, @dst)` when creating the edge type |
+| `omnigraph load` without `--mode` | `the following required arguments were not provided: --mode <MODE>` | Pass `--mode upsert\|replace\|append\|overwrite` — there is no default (overwrite is destructive, so it is never implicit). Address direct storage or a served graph |
+| Re-running a `--mode replace` load with unkeyed edges | duplicate edges | Supply stable top-level edge `id`s, or declare `@key(@src, @dst)` when creating the edge type |
 | `schema apply` with feature branches open | `schema apply requires a graph with only main` | Delete them (`merge --delete-branch` or `branch delete`); a merge alone leaves the branch live |
 | Adding non-nullable property without backfill | unsupported migration | Add it optional → backfill → promote `T?` → `T`; the promotion is refused, changing nothing, while a stored row holds a null (OG-MF-104) |
 | `nearest(...)` / `rrf(...)` without `limit` | compile error | Add `limit N`; a BM25-only query may omit it, though bounded output is recommended |

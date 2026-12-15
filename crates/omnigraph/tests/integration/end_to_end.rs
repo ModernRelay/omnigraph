@@ -916,23 +916,25 @@ async fn mutation_delete_edge() {
 }
 
 #[tokio::test]
-async fn mutation_insert_duplicate_key_upserts() {
+async fn mutation_insert_refuses_duplicate_key_then_upsert_updates() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
+    let before = version_main(&db).await.unwrap();
+    let values = mixed_params(&[("$name", "Alice")], &[("$age", 99)]);
+    let error = mutate_main(&db, MUTATION_QUERIES, "insert_person", &values)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        OmniError::KeyConflict { type_key, entity_id: Some(id) }
+            if type_key == "node:Person" && id == "Alice"
+    ));
+    assert_eq!(version_main(&db).await.unwrap(), before);
 
-    // Alice already exists with age=30. Insert again with age=99.
-    let result = mutate_main(
-        &db,
-        MUTATION_QUERIES,
-        "insert_person",
-        &mixed_params(&[("$name", "Alice")], &[("$age", 99)]),
-    )
-    .await
-    .unwrap();
-
+    let result = mutate_main(&db, MUTATION_QUERIES, "upsert_person", &values)
+        .await
+        .unwrap();
     assert_eq!(result.affected_nodes, 1);
-
-    // Should still be exactly 1 Alice (upsert, not duplicate)
     let qr = query_main(
         &db,
         TEST_QUERIES,
@@ -2465,7 +2467,7 @@ async fn assert_graph_root_refuses_overlapping_bases(
             "data": {"title": "seed", "content": "base64:AQID"},
         })
         .to_string(),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2552,7 +2554,7 @@ async fn assert_graph_root_refuses_overlapping_bases(
                 },
             })
             .to_string(),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap_err();
@@ -2573,13 +2575,16 @@ async fn assert_graph_root_refuses_overlapping_bases(
     );
     assert!(db.shares_runtime_owner(&denied));
     assert!(matches!(
-        denied.load_jsonl(&row, LoadMode::Merge).await.unwrap_err(),
+        denied
+            .load_jsonl(&row, LoadMode::Replace)
+            .await
+            .unwrap_err(),
         OmniError::ExternalBlobPolicy { .. }
     ));
     assert_eq!(graph_state(graph_uri).await, before);
     // The old admitted view keeps its allow-list; the replacement denies new
     // external ingestion without changing the old policy or graph ownership.
-    db.load_jsonl(&row, LoadMode::Merge).await.unwrap();
+    db.load_jsonl(&row, LoadMode::Replace).await.unwrap();
 }
 
 // ─── Regression: blob load with external file URI ────────────────────────────

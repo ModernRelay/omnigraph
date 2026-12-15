@@ -1558,6 +1558,64 @@ insert Person { age: $age }
 }
 
 #[test]
+fn only_upsert_can_omit_required_non_key_properties_issue_1278() {
+    let schema = parse_schema(
+        r#"
+node Person { org: String name: String city: String @key(org, name) }
+edge Knows: Person -> Person { kind: String since: String @key(@src, @dst, kind) }
+"#,
+    )
+    .unwrap();
+    let catalog = build_catalog(&schema).unwrap();
+    let check = |stmt: &str| {
+        let file = parse_query(&format!("query q() {{ {stmt} }}")).unwrap();
+        typecheck_query_decl(&catalog, file.single_decl())
+    };
+    for (key, missing) in [
+        (r#"Person { org: "o", name: "n" }"#, "city"),
+        (r#"Knows { from: "a", to: "b", kind: "k" }"#, "since"),
+    ] {
+        check(&format!("upsert {key}")).unwrap();
+        for mode in ["insert", "replace"] {
+            let err = check(&format!("{mode} {key}")).unwrap_err().to_string();
+            assert!(
+                err.contains("T12") && err.contains(missing) && err.contains(mode),
+                "{err}"
+            );
+        }
+    }
+    for (partial, missing) in [
+        (r#"Person { org: "o" }"#, "name"),
+        (r#"Knows { from: "a", to: "b" }"#, "kind"),
+        (r#"Knows { from: "a", kind: "k" }"#, "to"),
+        (r#"Knows { to: "b", kind: "k" }"#, "from"),
+    ] {
+        let err = check(&format!("upsert {partial}")).unwrap_err().to_string();
+        assert!(
+            err.contains("T12") && err.contains(&format!("`{missing}`")),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn only_insert_accepts_unkeyed_nodes_and_edges_issue_1278() {
+    let catalog = setup();
+    for target in [r#"Person { name: "n" }"#, r#"Knows { from: "a", to: "b" }"#] {
+        for mode in ["upsert", "replace"] {
+            let file = parse_query(&format!("query q() {{ {mode} {target} }}")).unwrap();
+            let err = typecheck_query_decl(&catalog, file.single_decl())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("T60") && err.contains("@key") && err.contains(mode),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_mutation_insert_allows_embed_target_omission_when_source_present() {
     let catalog = setup_embed_vector();
     let qf = parse_query(

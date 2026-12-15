@@ -1,5 +1,5 @@
 # issue: none
-# notes: Generated append and keyed merge loads preserve values and branch isolation across restart.
+# notes: Generated append and keyed replace loads preserve values and branch isolation across restart.
 
 --- runner
 timeout_ms: 10000
@@ -29,7 +29,7 @@ tables:
 branch create work from main
 --- expect ok
 
---- load generate: v1 seed: 42 mode: merge branch: work
+--- load generate: v1 seed: 42 mode: replace branch: work
 tables:
   - kind: node
     name: Person

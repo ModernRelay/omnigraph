@@ -24,8 +24,8 @@ node Doc {
 --- mutate
 set write_max_bytes = 30000;
 query upsert_twice($payload: Blob) {
-    insert Doc { slug: "same", content: $payload, note: "first" }
-    insert Doc { slug: "same", content: $payload, note: "second" }
+    upsert Doc { slug: "same", content: $payload, note: "first" }
+    upsert Doc { slug: "same", content: $payload, note: "second" }
 }
 
 --- params

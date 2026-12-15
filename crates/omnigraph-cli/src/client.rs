@@ -36,7 +36,6 @@ use crate::blob_cli::{
     external_response_headers, managed_response_headers, map_embedded_blob_error,
     remote_blob_error, whole_external_uri,
 };
-use crate::cli::CliLoadMode;
 use crate::command_outcome::{EngineWrite as _, EngineWriteError};
 #[cfg(test)]
 use crate::graph_http::ApiContractError;
@@ -49,6 +48,7 @@ use crate::helpers::{
 };
 use crate::operator::InvocationConfig;
 use crate::targets::{ResolvedTarget, TargetBinding};
+use omnigraph::loader::LoadMode;
 
 /// What a load does beyond its mode: a dry run, and bounded skipping of
 /// record-level faults.
@@ -1425,7 +1425,7 @@ impl GraphClient {
         branch: &str,
         from: Option<&str>,
         data: &str,
-        mode: CliLoadMode,
+        mode: LoadMode,
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<LoadReportOutput> {
@@ -1449,7 +1449,7 @@ impl GraphClient {
         branch: &str,
         from: Option<&str>,
         data: &str,
-        mode: CliLoadMode,
+        mode: LoadMode,
         settings: &[(SettingId, SettingValue)],
         options: LoadRequestOptions,
         stderr: &mut dyn Write,
@@ -1502,7 +1502,7 @@ impl GraphClient {
                         || report.index_check_error.is_some()
                         || report.branch != branch
                         || report.base_branch.as_deref() != from
-                        || report.mode != mode.into())
+                        || report.mode != mode)
                 {
                     return Err(ContradictoryReply::report(
                         "invalid load check response. Effects are unknown. Check branch history before retrying.",
@@ -1553,7 +1553,7 @@ impl GraphClient {
                         branch,
                         from,
                         &data,
-                        mode.into(),
+                        mode,
                         actor.as_deref(),
                         engine_options,
                     )
@@ -1563,7 +1563,7 @@ impl GraphClient {
                     None,
                     &outcome,
                     &session.catalog(),
-                    mode.into(),
+                    mode,
                     actor.clone(),
                 ))
             }
@@ -3613,12 +3613,13 @@ mod tests {
 
         let target = IntentApiFixture::new(vec![]);
         crate::operator_routing::test_transport_scope(&[&target.origin], async {
-            let cases: [(u16, Vec<(String, String)>); 10] = [
+            let cases: [(u16, Vec<(String, String)>); 11] = [
                 (200, vec![]),
                 (200, vec![(HEADER.into(), "0.11".into())]),
                 (200, vec![(HEADER.into(), "0.12".into())]),
                 (200, vec![(HEADER.into(), "0.13".into())]),
-                (200, vec![(HEADER.into(), "0.15".into())]),
+                (200, vec![(HEADER.into(), "0.14".into())]),
+                (200, vec![(HEADER.into(), "0.16".into())]),
                 (
                     200,
                     vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
@@ -3984,7 +3985,7 @@ mod tests {
                                 "main",
                                 None,
                                 file.path().to_str().unwrap(),
-                                CliLoadMode::Append,
+                                LoadMode::Append,
                                 &[],
                                 &mut std::io::sink(),
                             )

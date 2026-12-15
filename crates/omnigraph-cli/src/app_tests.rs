@@ -831,11 +831,11 @@ async fn baseline_keeps_installed_snapshot_locked_through_cursor_delivery() {
 
 #[tokio::test]
 async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay() {
-    use crate::cli::CliLoadMode;
     use crate::client::GraphClient;
     use crate::commands::transfer::blob::{BlobOperation, execute_blob};
     use crate::commands::transfer::load::{LoadOperation, execute_load};
     use crate::managed_http_fixture::{IntentApiFixture, IntentReply};
+    use omnigraph::loader::LoadMode;
     use omnigraph_api_types::{BlobWriteQuery, EntityKind};
 
     let temp = tempfile::tempdir().unwrap();
@@ -884,7 +884,7 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                                         branch: "main".into(),
                                         from: None,
                                         data: data.clone(),
-                                        mode: CliLoadMode::Append,
+                                        mode: LoadMode::Append,
                                         settings: Vec::new(),
                                         options: crate::client::LoadRequestOptions::default(),
                                         json,
@@ -1018,7 +1018,7 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                         branch: "main".into(),
                         from: None,
                         data,
-                        mode: CliLoadMode::Append,
+                        mode: LoadMode::Append,
                         settings: Vec::new(),
                         options: crate::client::LoadRequestOptions::default(),
                         json: true,

@@ -237,9 +237,15 @@ pub(crate) fn parse_arguments(
         .map_err(|_| "generator seed must be an unsigned 64-bit integer")?;
     let mode = match values.get("mode:").copied() {
         Some("append") => LoadMode::Append,
-        Some("merge") => LoadMode::Merge,
+        Some("replace") => LoadMode::Replace,
+        Some("upsert") => LoadMode::Upsert,
         None if !is_load => LoadMode::Append,
-        _ => return Err("a generated load requires `mode: append` or `mode: merge`".into()),
+        _ => {
+            return Err(
+                "a generated load requires `mode: append`, `mode: replace` or `mode: upsert`"
+                    .into(),
+            );
+        }
     };
     let branch = values.get("branch:").copied().unwrap_or("main");
     if branch.is_empty() {

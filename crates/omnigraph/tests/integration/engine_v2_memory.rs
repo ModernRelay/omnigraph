@@ -1044,7 +1044,7 @@ async fn wide_source_fanout_stays_within_the_query_pool() {
     v2.load_jsonl(
         &serde_json::json!({"type":"Person","data":{"name":"hub","payload":"x".repeat(16 * 1024)}})
             .to_string(),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
