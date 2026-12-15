@@ -55,7 +55,7 @@ pub(super) struct NodeRead<'n> {
 }
 
 impl<'n> NodeRead<'n> {
-    fn validate(
+    async fn validate(
         ds: &Dataset,
         node_type: &omnigraph_compiler::catalog::NodeType,
         table_key: &str,
@@ -86,18 +86,20 @@ impl<'n> NodeRead<'n> {
                         .iter()
                         .map(|target| target.property.as_str()),
                 ),
-        )?;
+        )
+        .await?;
         super::typed_value::check_scan_leaves(
             ds,
             &node_type.arrow_schema,
             table_key,
             contract_covers,
             filters,
-        )?;
+        )
+        .await?;
         Ok(())
     }
 
-    pub(super) fn for_index_split(
+    pub(super) async fn for_index_split(
         ds: Dataset,
         type_name: &str,
         contract_covers: bool,
@@ -122,7 +124,8 @@ impl<'n> NodeRead<'n> {
             catalog,
             &SearchMode::default(),
             &columns,
-        )?;
+        )
+        .await?;
         Ok(Self {
             filter_expr: build_lance_filter_expr(filters, params, Some(&node_type.arrow_schema)),
             ds,
@@ -159,7 +162,8 @@ impl<'n> NodeRead<'n> {
             catalog,
             search_mode,
             &read_columns,
-        )?;
+        )
+        .await?;
 
         let mut filter_expr =
             build_lance_filter_expr(filters, params, Some(&node_type.arrow_schema));

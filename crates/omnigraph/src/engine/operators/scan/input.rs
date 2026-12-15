@@ -293,14 +293,16 @@ async fn hydrate_nodes(
             .stored_columns()
             .into_iter()
             .chain([catalog.system_columns.id]),
-    )?;
+    )
+    .await?;
     crate::engine::typed_value::check_scan_leaves(
         &ds,
         &node_type.arrow_schema,
         &table_key,
         contract_covers,
         dst_filters,
-    )?;
+    )
+    .await?;
 
     memory
         .entries::<datafusion::prelude::Expr>(ids.len())
