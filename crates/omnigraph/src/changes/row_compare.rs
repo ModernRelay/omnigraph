@@ -28,7 +28,7 @@ use crate::db::{
     LogicalBlobValue, RangedExternalBlobs, STABLE_PROPERTY_ID_METADATA_KEY, row_blob_values,
 };
 use crate::error::{OmniError, Result};
-use crate::ordered_cursor::{KeyFilter, KeyOrder, OrderedRowCursor, WalkSubject};
+use crate::ordered_cursor::{HydratedRow, KeyFilter, KeyOrder, OrderedRowCursor, WalkSubject};
 
 /// Fingerprint of one table's user-visible schema for the schema-compatibility
 /// proof both change surfaces rely on: per field, its Arrow type, nullability,
@@ -397,19 +397,27 @@ impl OrderedRows {
         })
     }
 
-    /// Pass over every row whose id sorts below `target`, reading only the
-    /// walk's narrow keys for the rows it has not yet hydrated
-    /// ([`OrderedRowCursor::skip_below`]). The next row this walk answers
-    /// is the first whose id is `target` or above.
-    pub(crate) async fn skip_below(&mut self, target: &str) -> Result<u64> {
+    /// Match the row the other walk just popped, batching any subsequent
+    /// matches already visible in its current chunk.
+    pub(crate) async fn pop_matching(
+        &mut self,
+        target: &str,
+        following: &mut Self,
+    ) -> Result<Option<RawRow>> {
         if let Some(row) = &self.pending {
             if row.id.as_str() >= target {
-                return Ok(0);
+                return Ok(self.pending.take_if(|row| row.id == target));
             }
             self.pending = None;
-            return Ok(1 + self.rows.skip_below(target).await?);
         }
-        self.rows.skip_below(target).await
+        let Some(row) = self
+            .rows
+            .next_matching(target, following.rows.remaining_ids())
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.prepare(row)
     }
 
     pub(crate) async fn peek(&mut self) -> Result<Option<&RawRow>> {
@@ -429,6 +437,11 @@ impl OrderedRows {
         let Some(row) = self.rows.next().await? else {
             return Ok(());
         };
+        self.pending = self.prepare(row)?;
+        Ok(())
+    }
+
+    fn prepare(&mut self, row: HydratedRow) -> Result<Option<RawRow>> {
         let key = (row.chunk, row.batch_index);
         let cursor = match &mut self.batch {
             Some((prepared, cursor)) if *prepared == key => cursor,
@@ -438,8 +451,7 @@ impl OrderedRows {
             }
         };
         cursor.next_row = row.row_index;
-        self.pending = cursor.next(&self.dataset)?;
-        Ok(())
+        cursor.next(&self.dataset)
     }
 
     pub(crate) fn dataset(&self) -> &Dataset {

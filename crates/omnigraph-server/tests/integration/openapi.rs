@@ -2262,6 +2262,10 @@ fn post_endpoints_have_request_body() {
         ("/graphs/{graph_id}/export", "ExportRequest"),
         ("/graphs/{graph_id}/branches", "BranchCreateRequest"),
         ("/graphs/{graph_id}/branches/merge", "BranchMergeRequest"),
+        (
+            "/graphs/{graph_id}/changes/baseline",
+            "ChangeBaselineRequest",
+        ),
     ];
 
     for (path, expected_schema) in post_paths {
@@ -2275,6 +2279,10 @@ fn post_endpoints_have_request_body() {
         assert!(
             ref_path.contains(expected_schema),
             "POST {path} requestBody should reference {expected_schema}, got {ref_path}"
+        );
+        assert_eq!(
+            doc["components"]["schemas"][expected_schema]["additionalProperties"], false,
+            "POST {path} must reject unknown fields"
         );
     }
 }
@@ -2304,6 +2312,10 @@ fn invoke_stored_query_request_body_is_optional() {
     assert!(
         ref_path.contains("InvokeStoredQueryRequest"),
         "POST /queries/{{query_name}} requestBody should reference InvokeStoredQueryRequest, got {ref_path}"
+    );
+    assert_eq!(
+        doc["components"]["schemas"]["InvokeStoredQueryRequest"]["additionalProperties"], false,
+        "a stored query must reject unknown fields even though its body is optional"
     );
 }
 
