@@ -32,7 +32,7 @@ pub const RULES_VERSION: u32 = 2;
 /// records its expressions, not their meaning: a change to what a recorded
 /// plan evaluates to on the same snapshot bumps it, so an old plan is refused
 /// as replan-required instead of replaying to other rows.
-pub const SEMANTICS_VERSION: u32 = 3;
+pub const SEMANTICS_VERSION: u32 = 4;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.
@@ -289,6 +289,8 @@ mod tests {
             ("semantics_version", u32::MAX),
             // A v2 plan may have rounded a list member before narrowing (#1650).
             ("semantics_version", 2),
+            // A v3 filter could match both signs of zero.
+            ("semantics_version", 3),
         ] {
             let mut value = serde_json::to_value(envelope()).unwrap();
             value[field] = serde_json::json!(unsupported);

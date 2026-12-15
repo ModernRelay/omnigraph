@@ -357,6 +357,8 @@ parameter or literal, one query instead of one per candidate; the right side
 must be a compatible list. For integer properties, membership in a numeric
 literal list compares each member as `=` would, including in a mutation
 `where`. Use `[I64]` or `[U64]` parameters to pass exact 64-bit integers.
+GQ comparisons and membership distinguish `-0.0` from `0.0`. The former sorts
+lower. Integer zero matches only the positive zero.
 
 ```gq
 match {
