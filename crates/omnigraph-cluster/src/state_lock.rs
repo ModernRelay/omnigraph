@@ -14,6 +14,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use ulid::Ulid;
 
+use crate::AdmissionLock;
+
 const LOCK_VERSION: u32 = 1;
 const RELEASED_LOCK_VERSION: u32 = 2;
 /// A held lock with a lease (`lease`): a successor may take it over after
@@ -38,6 +40,13 @@ pub(crate) enum StateLockError {
     },
     #[error("could not encode cluster state lock: {0}")]
     LockEncode(serde_json::Error),
+    /// The lock's ID could not be reported before the request that would
+    /// install it, so that request was never sent.
+    #[error("could not report cluster lock {lock_id} before requesting it: {source}")]
+    Unannounced {
+        lock_id: String,
+        source: std::io::Error,
+    },
     #[error("could not parse cluster state lock: {0}")]
     LockParse(serde_json::Error),
     #[error("unsupported cluster state lock version {0}")]
@@ -305,12 +314,18 @@ const SERVE_OPERATION: &str = "serve";
 /// heartbeats, and a successor's watch and claim, go through
 /// `lease_adapter`: the same root outside the owner's storage scope, with
 /// the backend's own retries (`lease`).
+///
+/// `announce` receives the ID of the lock this call will request, before the
+/// first request that could install it, so a process that stops anywhere
+/// after that request has already reported the lock it may leave. An
+/// announcement that fails stops the acquisition before anything is sent.
 pub(crate) async fn acquire_state_lock(
     adapter: Arc<dyn StorageAdapter>,
     lease_adapter: Arc<dyn StorageAdapter>,
     kind: StorageKind,
     lock_uri: &str,
     operation: &str,
+    announce: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> Result<StateLockAcquire, StateLockError> {
     acquire_state_lock_leased(
         adapter,
@@ -319,6 +334,7 @@ pub(crate) async fn acquire_state_lock(
         lock_uri,
         operation,
         crate::lease::configured_lease_seconds(),
+        announce,
     )
     .await
 }
@@ -330,10 +346,15 @@ async fn acquire_state_lock_leased(
     lock_uri: &str,
     operation: &str,
     lease_seconds: u32,
+    announce: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> Result<StateLockAcquire, StateLockError> {
     let root = cluster_root_from_lock_uri(lock_uri)?;
     let lock = StateLockFile::held(operation, kind, lease_seconds);
     let payload = serde_json::to_string_pretty(&lock).map_err(StateLockError::LockEncode)?;
+    announce(lock.lock_id()).map_err(|source| StateLockError::Unannounced {
+        lock_id: lock.lock_id().to_owned(),
+        source,
+    })?;
     // When the request that makes this record visible was sent: a lease
     // counts its owner's first deadline from here (`lease`).
     let mut lock_sent = tokio::time::Instant::now();
@@ -477,45 +498,109 @@ async fn take_over(
     Ok(replaced.then_some(sent))
 }
 
+/// A failed exact release: what it left of the lock it was releasing, from
+/// what storage answered, and why it failed.
+#[derive(Debug)]
+pub(crate) struct ReleaseFailure {
+    /// `None` when the root no longer holds the lock: it was released or
+    /// replaced before or by this release.
+    pub(crate) left: Option<AdmissionLock>,
+    pub(crate) error: StateLockError,
+}
+
 /// The caller must have settled every accepted effect and excluded competing
 /// administrative unlocks. Remote clean release never deletes the lock key.
+///
+/// Every failure says what it left, by one rule: before its release request
+/// the lock is held as read; a request storage refused leaves it held; a
+/// request whose outcome no answer settled leaves it unconfirmed; and a lock
+/// read as absent, released or another's, or replaced before the request
+/// applied, is no longer held.
 pub(crate) async fn release_settled_lock(
     adapter: &Arc<dyn StorageAdapter>,
     kind: StorageKind,
     uri: &str,
     lock_id: &str,
-) -> Result<(), StateLockError> {
-    let (text, version) = adapter
+) -> Result<(), ReleaseFailure> {
+    let held = || {
+        Some(AdmissionLock::Held {
+            lock_id: lock_id.to_owned(),
+        })
+    };
+    let fail = |left: Option<AdmissionLock>, error: StateLockError| ReleaseFailure { left, error };
+    let read = adapter
         .read_text_versioned_if_exists_bounded(uri, LOCK_RECORD_MAX_BYTES)
-        .await?
-        .ok_or_else(|| StateLockError::InvalidBinding("held lock is absent".into()))?;
-    let lock = StateLockFile::parse(&text)?;
+        .await
+        .map_err(|error| fail(held(), error.into()))?;
+    let Some((text, version)) = read else {
+        return Err(fail(
+            None,
+            StateLockError::InvalidBinding("held lock is absent".into()),
+        ));
+    };
+    // Unreadable bytes say nothing about whose lock the key holds.
+    let lock = StateLockFile::parse(&text).map_err(|error| {
+        fail(
+            Some(AdmissionLock::Unconfirmed {
+                lock_id: lock_id.to_owned(),
+            }),
+            error,
+        )
+    })?;
     if lock.is_released() || lock.lock_id() != lock_id {
-        return Err(StateLockError::InvalidBinding(
-            "settled release no longer owns the exact held lock".into(),
+        return Err(fail(
+            None,
+            StateLockError::InvalidBinding(
+                "settled release no longer owns the exact held lock".into(),
+            ),
         ));
     }
+    // A release request's error: a refusal storage settled leaves the lock;
+    // any other may have applied.
+    let requested = |error: StorageError, settled: bool| {
+        let left = if settled && !error.is_unresolved_conditional() {
+            held()
+        } else {
+            Some(AdmissionLock::Unconfirmed {
+                lock_id: lock_id.to_owned(),
+            })
+        };
+        fail(left, error.into())
+    };
     match kind {
         // Azure preserves the explicit legacy settlement obligation and its
         // independent admission wrapper; server shutdown does not call this
-        // as an automatic Azure release path.
-        StorageKind::Local | StorageKind::Azure => adapter.delete(uri).await?,
+        // as an automatic Azure release path. A local delete has finished
+        // when it returns; a remote delete's error settles nothing.
+        StorageKind::Local | StorageKind::Azure => adapter
+            .delete(uri)
+            .await
+            .map_err(|error| requested(error, !kind.is_object_store()))?,
         // `ClusterStore::for_storage_root` refuses gs:// cluster roots.
         StorageKind::Gcs => {
-            return Err(StateLockError::InvalidBinding(
-                "cluster state locks do not support gs:// roots".into(),
+            return Err(fail(
+                held(),
+                StateLockError::InvalidBinding(
+                    "cluster state locks do not support gs:// roots".into(),
+                ),
             ));
         }
         StorageKind::S3 => {
             let payload = serde_json::to_string_pretty(&lock.mark_released())
-                .map_err(StateLockError::LockEncode)?;
+                .map_err(|error| fail(held(), StateLockError::LockEncode(error)))?;
+            // A conditional write's error is a settled refusal unless it is
+            // unresolved (`StorageError::Unresolved`).
             if adapter
                 .write_text_if_match(uri, &payload, &version)
-                .await?
+                .await
+                .map_err(|error| requested(error, true))?
                 .is_none()
             {
-                return Err(StateLockError::InvalidBinding(
-                    "settled release lost its exact-version CAS".into(),
+                return Err(fail(
+                    None,
+                    StateLockError::InvalidBinding(
+                        "settled release lost its exact-version CAS: the lock was replaced".into(),
+                    ),
                 ));
             }
         }
@@ -527,14 +612,21 @@ const BOOTSTRAP_OPERATION: &str = "bootstrap_serving";
 
 /// No release path exists in initial bootstrap, including a lost write
 /// acknowledgement before a guard could be constructed.
+/// `announce` receives the lock's ID before the request that could install
+/// it, as for every lock ([`acquire_state_lock`]).
 pub(crate) async fn acquire_bootstrap_lock(
     adapter: Arc<dyn StorageAdapter>,
     kind: StorageKind,
     uri: &str,
+    announce: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> Result<(StateLockGuard, String), StateLockError> {
     require_conditional_bootstrap(kind, uri)?;
     let lock = StateLockFile::new(BOOTSTRAP_OPERATION);
     let payload = serde_json::to_string_pretty(&lock).map_err(StateLockError::LockEncode)?;
+    announce(lock.lock_id()).map_err(|source| StateLockError::Unannounced {
+        lock_id: lock.lock_id().to_owned(),
+        source,
+    })?;
     if !adapter.write_text_if_absent(uri, &payload).await? {
         return Err(StateLockError::InvalidBinding(
             "bootstrap lock is already held".into(),
@@ -738,6 +830,7 @@ mod tests {
                 lock_uri,
                 operation,
                 LEASE,
+                |_: &str| Ok(()),
             )
         };
         let StateLockAcquire::Acquired(owner) = acquire("serve").await.unwrap() else {
@@ -816,6 +909,7 @@ mod tests {
                     lock_uri,
                     SERVE_OPERATION,
                     LEASE,
+                    |_: &str| Ok(()),
                 )
             };
             let StateLockAcquire::Acquired(owner) = owner_runtime.block_on(acquire()).unwrap()
@@ -884,6 +978,7 @@ mod tests {
                 lock_uri,
                 SERVE_OPERATION,
                 LEASE,
+                |_: &str| Ok(()),
             )
         };
         let StateLockAcquire::Acquired(owner) = acquire().await.unwrap() else {
@@ -933,6 +1028,7 @@ mod tests {
             lock_uri,
             "serve",
             2,
+            |_: &str| Ok(()),
         )
         .await
         .unwrap() else {
@@ -1023,6 +1119,7 @@ mod tests {
                 &lock_uri,
                 SERVE_OPERATION,
                 2,
+                |_: &str| Ok(()),
             )
             .await
             .unwrap(),
@@ -1046,6 +1143,7 @@ mod tests {
             storage.kind(),
             &lock_uri,
             "apply",
+            |_: &str| Ok(()),
         )
         .await
         .unwrap()
@@ -1086,7 +1184,8 @@ mod tests {
                     storage.adapter(),
                     storage.kind(),
                     &lock_uri,
-                    operation
+                    operation,
+                    |_: &str| Ok(())
                 )
                 .await
                 .unwrap(),
@@ -1104,6 +1203,7 @@ mod tests {
                 storage.kind(),
                 &lock_uri,
                 "apply",
+                |_: &str| Ok(()),
             )
             .await
             .unwrap(),

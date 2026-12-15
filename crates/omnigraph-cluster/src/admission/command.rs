@@ -23,7 +23,21 @@ use crate::{AdmissionLock, ClusterStore, Diagnostic};
 pub struct DirectGraphAdmissions {
     held: BTreeMap<String, ClusterAdmission>,
     left: Vec<LeftAdmissionLock>,
+    /// Test only: wraps the storage each acquisition's store reaches, so a
+    /// test can inject a storage fault under the production acquisition.
+    #[cfg(any(test, feature = "test-util"))]
+    decorate: Option<StorageDecorator>,
 }
+
+/// Test only: a wrapper over the storage adapter an acquisition reaches.
+#[cfg(any(test, feature = "test-util"))]
+pub type StorageDecorator = std::sync::Arc<
+    dyn Fn(
+            std::sync::Arc<dyn omnigraph_storage::StorageAdapter>,
+        ) -> std::sync::Arc<dyn omnigraph_storage::StorageAdapter>
+        + Send
+        + Sync,
+>;
 
 /// A lock a failed acquisition left on the cluster root it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,14 +48,26 @@ pub struct LeftAdmissionLock {
 }
 
 impl DirectGraphAdmissions {
+    /// Test only: admissions whose acquisitions reach their storage through
+    /// `decorate`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn decorating_storage(decorate: StorageDecorator) -> Self {
+        Self {
+            decorate: Some(decorate),
+            ..Self::default()
+        }
+    }
+
     /// Admit a graph under its probed cluster root and report whether this
     /// call acquired the lock. Membership is checked against the ledger before
-    /// the first stamp and on reuse. The command reports custody before
-    /// dispatching work under a newly acquired lock.
+    /// the first stamp and on reuse. `announce` receives the ID of the lock a
+    /// new acquisition requests, before the request that could install it; a
+    /// reuse requests nothing and announces nothing.
     pub async fn acquire(
         &mut self,
         binding: &CapturedStorageBinding,
         cluster_root: &str,
+        announce: impl FnOnce(&str) -> std::io::Result<()>,
     ) -> Result<(ClusterAdmission, bool), Diagnostic> {
         let root_binding = binding.for_uri(cluster_root).map_err(|error| {
             Diagnostic::error("storage_root_invalid", "storage", error.to_string())
@@ -53,10 +79,16 @@ impl DirectGraphAdmissions {
         }
         let store = ClusterStore::for_storage_binding(&root_binding)?
             .with_io_scope(omnigraph_storage::StorageIoScope::new())?;
+        #[cfg(any(test, feature = "test-util"))]
+        let store = match &self.decorate {
+            Some(decorate) => store.with_decorated_storage(decorate.as_ref()),
+            None => store,
+        };
         let owner = acquire_for_graph(
             store,
             binding.uri(),
             ClusterAdmissionPurpose::GraphOperation,
+            announce,
         )
         .await
         .inspect_err(|error| {

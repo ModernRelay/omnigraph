@@ -6,6 +6,8 @@
 mod command;
 mod stamps;
 
+#[cfg(any(test, feature = "test-util"))]
+pub use command::StorageDecorator;
 pub use command::{DirectGraphAdmissions, LeftAdmissionLock};
 
 use stamps::{StampBudget, check_lock, check_record};
@@ -700,7 +702,9 @@ pub async fn acquire_graph_admission(
         return Ok(None);
     };
     let store = ClusterStore::for_storage_root(&root)?;
-    acquire_for_graph(store, graph_uri, purpose).await.map(Some)
+    acquire_for_graph(store, graph_uri, purpose, crate::store::log_lock_request)
+        .await
+        .map(Some)
 }
 
 /// Admit a graph using the same fixed provider authority for its cluster probe and lock.
@@ -718,21 +722,25 @@ pub async fn acquire_graph_admission_with_binding(
         ClusterStore::for_storage_binding(&root_binding)?,
         binding.uri(),
         purpose,
+        crate::store::log_lock_request,
     )
     .await
     .map(Some)
 }
 
+/// `announce` receives the requested lock's ID before the request that could
+/// install it ([`acquire_with_store_checked`]).
 async fn acquire_for_graph(
     mut store: ClusterStore,
     graph_uri: &str,
     purpose: ClusterAdmissionPurpose,
+    announce: impl FnOnce(&str) -> std::io::Result<()>,
 ) -> Result<ClusterAdmission, Diagnostic> {
     if purpose == ClusterAdmissionPurpose::Serve {
         store = store.with_io_scope(omnigraph_storage::StorageIoScope::new())?;
     }
     let canonical = store.canonical_root()?;
-    acquire_with_store_checked(&store, purpose.clone(), async |state, _| {
+    acquire_with_store_checked(&store, purpose.clone(), announce, async |state, _| {
         require_ordinary_purpose(&purpose)?;
         admitted_graph_id(&canonical, &state.applied_revision.graph_roots, graph_uri).map(drop)
     })
@@ -755,18 +763,28 @@ pub(crate) async fn acquire_with_store(
     store: &ClusterStore,
     purpose: ClusterAdmissionPurpose,
 ) -> Result<Option<ClusterAdmission>, Diagnostic> {
-    acquire_with_store_checked(store, purpose.clone(), async |_, _| {
-        require_ordinary_purpose(&purpose)
-    })
+    acquire_with_store_checked(
+        store,
+        purpose.clone(),
+        crate::store::log_lock_request,
+        async |_, _| require_ordinary_purpose(&purpose),
+    )
     .await
     .map(|acquired| acquired.map(|(owner, _)| owner))
 }
 
 /// The authorization callback evaluates the exact ledger snapshot whose version
 /// will condition the stamp, including the winner of every definite conflict.
+///
+/// `announce` receives the ID of the lock this acquisition requests before
+/// the request that could install it, so an owner that stops anywhere after
+/// that, during its ledger stamp included, has already reported the lock it
+/// may leave. Every acquirer names where it reports: a command's stderr, or a
+/// server's log ([`crate::store::log_lock_request`]).
 pub(crate) async fn acquire_with_store_checked(
     store: &ClusterStore,
     purpose: ClusterAdmissionPurpose,
+    announce: impl FnOnce(&str) -> std::io::Result<()>,
     authorize: impl AsyncFnMut(&ClusterState, &str) -> Result<(), Diagnostic>,
 ) -> Result<Option<(ClusterAdmission, String)>, Diagnostic> {
     let mut observations = store.observations();
@@ -776,7 +794,7 @@ pub(crate) async fn acquire_with_store_checked(
     stamps::require_current_version(&state)?;
     let canonical_root = store.canonical_root()?;
     let mut guard = store
-        .acquire_lock(purpose.operation(), &mut observations)
+        .acquire_lock(purpose.operation(), &mut observations, announce)
         .await?;
     guard.hold_on_drop();
     let mut budget = StampBudget::default();
@@ -1045,10 +1063,15 @@ mod tests {
         let store = ClusterStore::for_storage_root(&identified).unwrap();
         std::fs::remove_file(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
         assert_eq!(
-            acquire_for_graph(store, uri, ClusterAdmissionPurpose::GraphOperation)
-                .await
-                .unwrap_err()
-                .code,
+            acquire_for_graph(
+                store,
+                uri,
+                ClusterAdmissionPurpose::GraphOperation,
+                crate::store::log_lock_request
+            )
+            .await
+            .unwrap_err()
+            .code,
             "cluster_state_missing"
         );
     }
@@ -1212,6 +1235,57 @@ mod tests {
         next.release_after_settlement().await.unwrap();
     }
 
+    /// A direct command's acquisition announces the lock it requests while
+    /// the root holds no lock yet, and an acquisition whose ledger stamp then
+    /// fails keeps the lock it left beside the admissions it holds, by that
+    /// announced ID: held after a refused stamp, unconfirmed after an
+    /// unresolved one. The command's end reads exactly this
+    /// (`DirectGraphAdmissions::into_parts`).
+    #[tokio::test]
+    async fn a_failed_direct_acquisition_keeps_the_lock_it_announced() {
+        use crate::storage_faults::{LedgerStampFault, ledger_stamp_fault};
+        for fault in [LedgerStampFault::Refused, LedgerStampFault::Unresolved] {
+            let dir = state_fixture(crate::types::STAMPED_LEDGER_VERSION, false);
+            let root = dir.path().to_str().unwrap();
+            let lock_path = dir.path().join("__cluster/lock.json");
+            let graph = dir.path().join(KNOWLEDGE_ROOT);
+            let binding = omnigraph_storage::CapturedStorageBinding::capture(
+                graph.to_str().unwrap(),
+                &omnigraph_storage::StorageDestination::Local,
+            )
+            .unwrap();
+            let mut owners = DirectGraphAdmissions::decorating_storage(ledger_stamp_fault(fault));
+            let mut announced = None;
+            let error = owners
+                .acquire(&binding, root, |lock_id| {
+                    assert!(!lock_path.exists(), "announced before the lock request");
+                    announced = Some(lock_id.to_owned());
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            let announced = announced.expect("the acquisition announced its lock");
+            let lock: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&lock_path).unwrap()).unwrap();
+            assert_eq!(lock["lock_id"], announced.as_str(), "{fault:?}");
+            let expected = match fault {
+                LedgerStampFault::Refused => AdmissionLock::Held { lock_id: announced },
+                LedgerStampFault::Unresolved => AdmissionLock::Unconfirmed { lock_id: announced },
+            };
+            assert_eq!(error.admission_lock.as_ref(), Some(&expected), "{error:?}");
+            let (held, left) = owners.into_parts();
+            assert!(held.is_empty());
+            assert_eq!(
+                left,
+                vec![LeftAdmissionLock {
+                    root: binding.for_uri(root).unwrap().uri().to_owned(),
+                    lock: expected,
+                }],
+                "{fault:?}"
+            );
+        }
+    }
+
     /// A converged direct apply (#1359) relies on the release itself to refuse
     /// uncertain storage: unlike the server, it checks nothing before the call.
     #[tokio::test]
@@ -1342,6 +1416,7 @@ mod tests {
         let refused = acquire_with_store_checked(
             &ClusterStore::for_storage_root(root).unwrap(),
             purpose.clone(),
+            crate::store::log_lock_request,
             async |_, _| {
                 Err(crate::deployment::refusal(
                     "authorization_denied",
@@ -1359,6 +1434,7 @@ mod tests {
         let (owner, _) = acquire_with_store_checked(
             &ClusterStore::for_storage_root(root).unwrap(),
             purpose,
+            crate::store::log_lock_request,
             async |_, _| Ok(()),
         )
         .await

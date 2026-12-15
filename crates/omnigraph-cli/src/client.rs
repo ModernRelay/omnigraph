@@ -587,6 +587,23 @@ impl GraphClient {
         Ok(session)
     }
 
+    /// An embedded read-only session judged by the graph's policy, for an
+    /// operation that validates a write without effect
+    /// ([`crate::admission::open_read_only_judged`]).
+    async fn open_judged_session(
+        binding: &CapturedStorageBinding,
+        base: Option<&str>,
+        settings: &[(SettingId, SettingValue)],
+    ) -> Result<Session> {
+        let (defaults, sources) = omnigraph::settings::from_env()?;
+        let db = crate::admission::open_read_only_judged(binding, base).await?;
+        let mut session = Arc::new(db).session(defaults, sources);
+        for (id, value) in settings {
+            session.set(*id, value, Source::Request)?;
+        }
+        Ok(session)
+    }
+
     /// The embedded CLI is the process (the Session settings RFC): one session over the
     /// environment's defaults and the `--set` values, every setting accepted;
     /// the source's own `set` lines apply per call, on top.
@@ -1532,13 +1549,19 @@ impl GraphClient {
                     Err(omnigraph::error::OmniError::Io(error)) => return Err(error.into()),
                     Err(error) => return Err(error).engine_write(),
                 };
-                let session =
-                    Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
-                // A check writes nothing, so it claims nothing.
-                if !options.check {
+                // A check writes nothing, so it takes no admission and claims
+                // nothing: it opens read-only, judged by the graph's policy
+                // as the load would be (contract write:8).
+                let session = if options.check {
+                    Self::open_judged_session(binding, base.as_deref(), settings).await?
+                } else {
+                    let session =
+                        Self::open_write_session(binding, base.as_deref(), settings, stderr)
+                            .await?;
                     crate::admission::claim_for_load(&session, branch, from, actor.as_deref())
                         .await?;
-                }
+                    session
+                };
                 // A missing branch is forked first, which publishes on its
                 // own; the engine marks a later refusal as following it.
                 let engine_options = omnigraph::loader::LoadOptions {

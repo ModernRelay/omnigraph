@@ -8094,9 +8094,20 @@ query insert_person($name: String, $age: I32) {
                 // A refusal that changed nothing leaves no admission behind
                 // (contract E6), so the next write needs no force-unlock.
                 assert_eq!(held_lock(), Value::Null, "{actor:?}: {output:?}");
+                // The lock it released is the one it announced before
+                // requesting it.
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                assert!(
-                    stderr.contains("cluster admission released"),
+                let lock_id = |prefix: &str| {
+                    let line = stderr.lines().find(|line| line.starts_with(prefix));
+                    line.and_then(|line| line.split("lock_id=").nth(1))
+                        .and_then(|rest| rest.split(['.', ':']).next())
+                        .map(str::to_owned)
+                };
+                let requested = lock_id("cluster admission requested:");
+                assert!(requested.is_some(), "{actor:?}: {stderr}");
+                assert_eq!(
+                    lock_id("cluster admission released:"),
+                    requested,
                     "{actor:?}: {stderr}"
                 );
                 let refusal = parse_stdout_json(&output);
@@ -8113,6 +8124,39 @@ query insert_person($name: String, $age: I32) {
             }
             assert_eq!(manifest_dataset_version(&store), before, "{actor:?}");
         }
+    }
+
+    // A check validates without effect, so it takes no admission whoever
+    // asks: no custody line, no lock, no ledger stamp, so the load it checked
+    // is not blocked. The policy still judges it as it judges the load
+    // (contract write:8).
+    let ledger = root.join("__cluster/state.json");
+    for (actor, permitted) in [("act-reader", false), ("act-writer", true)] {
+        let ledger_before = fs::read(&ledger).unwrap();
+        let before = manifest_dataset_version(&store);
+        let output = cli()
+            .arg("load")
+            .arg("--target")
+            .arg(&root)
+            .args(["--graph", "knowledge", "--data"])
+            .arg(temp.path().join("row-1.jsonl"))
+            .args(["--mode", "append", "--check", "--json", "--as", actor])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), permitted, "{actor}: {output:?}");
+        let body = parse_stdout_json(&output);
+        if permitted {
+            assert_eq!(body["status"], "checked", "{actor}: {body}");
+        } else {
+            assert_eq!(body["code"], "forbidden", "{actor}: {body}");
+        }
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("cluster admission"),
+            "{actor}: {output:?}"
+        );
+        assert_eq!(held_lock(), Value::Null, "{actor}");
+        assert_eq!(fs::read(&ledger).unwrap(), ledger_before, "{actor}");
+        assert_eq!(manifest_dataset_version(&store), before, "{actor}");
     }
 
     // `--base` over the graph's store is refused before the read-through

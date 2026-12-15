@@ -124,6 +124,31 @@ impl GraphReadAuthority {
     }
 }
 
+impl GraphReadAuthority {
+    /// The policy the captured revision binds to this graph, or `None` when
+    /// it binds none: the policy a writable open installs, for a read-only
+    /// handle that judges an operation it validates without effect (a load
+    /// check). Refused when the revision changed since capture.
+    pub async fn graph_policy(
+        &self,
+    ) -> Result<Option<std::sync::Arc<omnigraph_policy::PolicyEngine>>, Diagnostic> {
+        let snapshot = self
+            .store
+            .read_state(&mut self.store.observations())
+            .await?;
+        if snapshot.state_cas.as_deref() != Some(self.state_cas.as_str()) {
+            return Err(revision_changed());
+        }
+        let state = snapshot.state.ok_or_else(revision_changed)?;
+        let graph = admitted_graph_id(
+            &self.store.canonical_root()?,
+            &state.applied_revision.graph_roots,
+            &self.graph_uri,
+        )?;
+        crate::authorization::AppliedPolicies::load_graph(&self.store, &state, &graph).await
+    }
+}
+
 fn revision_changed() -> Diagnostic {
     Diagnostic::error(
         "cluster_read_revision_changed",

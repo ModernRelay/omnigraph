@@ -81,7 +81,10 @@ pub(crate) enum ClusterCommand {
     /// Remove an exact persisted lock after stopping the owner and establishing
     /// graph/control I/O quiescence, with admissions and other unlocks excluded.
     ForceUnlock {
-        /// Exact lock id from cluster status or a state_lock_held diagnostic.
+        /// The exact lock id its owner reported when it requested the lock (a
+        /// command's `cluster admission requested` line, a server's `cluster
+        /// lock requested` log event). `cluster status` only confirms that the
+        /// same id is still held; never take the id to unlock from status.
         lock_id: String,
         /// Emit JSON.
         #[arg(long)]

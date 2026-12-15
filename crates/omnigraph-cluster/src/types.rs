@@ -51,6 +51,19 @@ pub enum AdmissionLock {
     Unconfirmed { lock_id: String },
 }
 
+/// The one rule for recovering a cluster lock, said wherever a lock ID is
+/// reported for recovery: a lock is recovered only by the ID its own owner
+/// reported when it requested the lock (a command's `cluster admission
+/// requested` line, a server's `cluster lock requested` log event), once that
+/// owner has stopped and its I/O has settled. `cluster status` only confirms
+/// that the same ID is still held; an ID read from status alone can belong to
+/// a successor, and a lock released or replaced needs no action.
+pub fn lock_recovery_rule(lock_id: &str) -> String {
+    format!(
+        "recover the root by lock_id {lock_id} only, as reported by its owner: once that owner has stopped and its graph/control I/O has settled, and only while cluster status --json names this same lock_id, run cluster force-unlock {lock_id}. If status names another lock_id or none, this lock is gone; take no unlock action, and never substitute the lock_id status shows"
+    )
+}
+
 impl AdmissionLock {
     pub fn lock_id(&self) -> &str {
         match self {

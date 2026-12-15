@@ -438,6 +438,17 @@ impl ClusterStore {
         self.storage.kind()
     }
 
+    /// Test only: reach this store's storage through `decorate`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn with_decorated_storage(
+        mut self,
+        decorate: &dyn Fn(Arc<dyn StorageAdapter>) -> Arc<dyn StorageAdapter>,
+    ) -> Self {
+        self.adapter = decorate(self.adapter);
+        self.lease_adapter = decorate(self.lease_adapter);
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_bootstrap_test_adapter(mut self, adapter: Arc<dyn StorageAdapter>) -> Self {
         self.lease_adapter = adapter.clone();
@@ -494,6 +505,7 @@ impl ClusterStore {
             self.adapter.clone(),
             self.kind(),
             &self.uri(CLUSTER_LOCK_FILE),
+            log_lock_request,
         )
         .await
         .map_err(bootstrap_lock_error)
@@ -1383,10 +1395,13 @@ impl ClusterStore {
 
     // ---- lock ----
 
+    /// Request the root's lock. `announce` receives the lock's ID before the
+    /// request that could install it ([`acquire_state_lock`]).
     pub(crate) async fn acquire_lock(
         &self,
         operation: &str,
         observations: &mut StateObservations,
+        announce: impl FnOnce(&str) -> std::io::Result<()>,
     ) -> Result<StateLockGuard, Diagnostic> {
         let lock_uri = self.uri(CLUSTER_LOCK_FILE);
         match acquire_state_lock(
@@ -1395,6 +1410,7 @@ impl ClusterStore {
             self.storage.kind(),
             &lock_uri,
             operation,
+            announce,
         )
         .await
         {
@@ -1419,6 +1435,13 @@ impl ClusterStore {
                 ),
             )
             .leaving(Some(AdmissionLock::Unconfirmed { lock_id }))),
+            Err(StateLockError::Unannounced { lock_id, source }) => Err(Diagnostic::error(
+                "state_lock_unannounced",
+                CLUSTER_LOCK_FILE,
+                format!(
+                    "could not report cluster lock {lock_id} before requesting it, so it was not requested: {source}"
+                ),
+            )),
             Err(StateLockError::LockEncode(err)) => Err(Diagnostic::error(
                 "state_lock_error",
                 CLUSTER_LOCK_FILE,
@@ -1471,7 +1494,8 @@ impl ClusterStore {
                 }
                 None => omnigraph_storage::storage_handle_for_uri_scoped(&self.root, scope.clone()),
             }
-            .map_err(|error| release_unconfirmed(lock_id, error))?
+            // Nothing was sent: the lock is held as it was.
+            .map_err(|error| release_failed(lock_id, held(lock_id), error))?
             .adapter()
         } else {
             self.adapter.clone()
@@ -1483,13 +1507,16 @@ impl ClusterStore {
             lock_id,
         )
         .await
-        .map_err(|error| release_unconfirmed(lock_id, error));
+        .map_err(|failure| release_failed(lock_id, failure.left, failure.error));
         if let Some(scope) = release_scope {
             scope.close();
             scope.wait_idle().await;
             if scope.is_uncertain() {
-                return Err(release_unconfirmed(
+                return Err(release_failed(
                     lock_id,
+                    Some(AdmissionLock::Unconfirmed {
+                        lock_id: lock_id.to_owned(),
+                    }),
                     "final lock release acknowledgement is uncertain; do not replay it",
                 ));
             }
@@ -1532,12 +1559,14 @@ impl ClusterStore {
         observations.observe_lock_metadata(&lock);
         observations.locked = true;
         if lock.lock_id() != lock_id {
+            // Terminal for the named lock: it was released or replaced, and
+            // the lock now held is another owner's, recovered only by the ID
+            // that owner reported, never substituted from this refusal.
             return Err(Diagnostic::error(
                 "state_lock_id_mismatch",
                 CLUSTER_LOCK_FILE,
                 format!(
-                    "lock id mismatch: held lock is {}, refusing to remove (pass the exact id from `cluster status`)",
-                    lock.lock_id()
+                    "the root no longer holds lock {lock_id}: it was released or replaced, so take no unlock action for it. The lock the root holds now belongs to another owner; unlock it only by the lock_id that owner reported, never by reading it here or from cluster status"
                 ),
             ));
         }
@@ -1722,25 +1751,55 @@ pub(crate) fn parse_lock_file_for_unlock(text: &str) -> Result<StateLockFile, Di
 pub(crate) fn state_lock_held_message(observations: &StateObservations) -> String {
     match observations.lock_id.as_deref() {
         Some(lock_id) => format!(
-            "cluster state lock already exists (lock id {lock_id}); run `omnigraph cluster force-unlock {lock_id}` only after confirming no cluster operation is active"
+            "cluster state lock already exists (lock id {lock_id}); it belongs to the owner that requested it: wait for that owner, or {}",
+            crate::lock_recovery_rule(lock_id)
         ),
-        None => "cluster state lock already exists; remove it only after confirming no cluster operation is active".to_string(),
+        None => "cluster state lock already exists; it belongs to the owner that requested it: wait for that owner, or recover the root by the lock_id that owner reported".to_string(),
     }
 }
 
-/// The one description of an exact release whose outcome is unknown: the
-/// backend may hold the release or the lock, so the message states neither and
-/// names the admission to compare with `cluster status --json`. Every release
-/// caller (bootstrap, apply, ledger upgrade, server shutdown) passes it through.
-fn release_unconfirmed(lock_id: &str, cause: impl std::fmt::Display) -> Diagnostic {
-    Diagnostic::error(
-        "cluster_admission_release_failed",
-        CLUSTER_LOCK_FILE,
-        format!(
-            "could not confirm release of admission {lock_id}; compare this ID with lock_id in cluster status --json: {cause}"
-        ),
-    )
-    .leaving(Some(AdmissionLock::Unconfirmed {
+/// The announcement of a lock requested by a process that reports to its
+/// log: the lock's ID, before the request that could install it. Logs carry
+/// no storage path.
+pub(crate) fn log_lock_request(lock_id: &str) -> std::io::Result<()> {
+    tracing::info!(lock_id, "cluster lock requested");
+    Ok(())
+}
+
+fn held(lock_id: &str) -> Option<AdmissionLock> {
+    Some(AdmissionLock::Held {
         lock_id: lock_id.to_owned(),
-    }))
+    })
+}
+
+/// The one description of a failed exact release, by what it left
+/// (`left`, from what storage answered): a lock still held was refused, one
+/// that may or may not be held is unconfirmed and names the admission to
+/// compare with `cluster status --json`, and one no longer held needs no
+/// action. Every release caller (bootstrap, apply, ledger upgrade, server
+/// shutdown, a direct write's end) passes through it.
+fn release_failed(
+    lock_id: &str,
+    left: Option<AdmissionLock>,
+    cause: impl std::fmt::Display,
+) -> Diagnostic {
+    let (code, message) = match &left {
+        Some(AdmissionLock::Held { .. }) => (
+            "cluster_admission_release_refused",
+            format!("release of admission {lock_id} was refused; the root still holds it: {cause}"),
+        ),
+        Some(AdmissionLock::Unconfirmed { .. }) => (
+            "cluster_admission_release_failed",
+            format!(
+                "could not confirm release of admission {lock_id}; compare this ID with lock_id in cluster status --json: {cause}"
+            ),
+        ),
+        None => (
+            "cluster_admission_lost",
+            format!(
+                "admission {lock_id} no longer holds its lock, which was released or replaced; take no unlock action for it: {cause}"
+            ),
+        ),
+    };
+    Diagnostic::error(code, CLUSTER_LOCK_FILE, message).leaving(left)
 }

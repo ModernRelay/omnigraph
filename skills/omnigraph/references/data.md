@@ -300,13 +300,13 @@ omnigraph commit list --target $REPO --branch main --json        # history
 > access, stop the server, select the cluster root with `--target ROOT --graph
 > ID`, and before restarting the server release the lock the direct write
 > keeps: once that write has finished and its I/O has settled, take the
-> `lock_id` the write printed on stderr (`cluster admission acquired`, and its
+> `lock_id` the write printed on stderr (`cluster admission requested`, and its
 > final `retained` or `unconfirmed` line), check that `cluster status --target
 > ROOT --json` names that same ID, then `cluster force-unlock <LOCK_ID>
-> --target ROOT`. An ID read from status alone can be a successor's. A write
-> that ends with `cluster admission released` (one refused with `effects:
-> none` on local storage or S3) needs no unlock; a failure that keeps a lock
-> reports `effects: partial` or `unknown`. An inline `s3://` graph (no
+> --target ROOT`. Never take the ID from status: it can be a successor's. A
+> write that ends with `cluster admission released` or `lost` (one refused
+> with `effects: none` on local storage or S3), and `load --check`, need no
+> unlock; a failure that keeps a lock reports `effects: partial` or `unknown`. An inline `s3://` graph (no
 > `--graph`) serves the direct reads and `init`, `schema apply` and `load`; the
 > reads and `load` also take an `s3://` cluster root with `--graph`, and such a
 > `load` takes the cluster's admission lock and keeps it;

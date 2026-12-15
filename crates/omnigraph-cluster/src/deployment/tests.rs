@@ -201,10 +201,16 @@ async fn direct_source_operations_use_selected_root_and_same_id_never_reexecutes
     assert!(preview.ok, "{:?}", preview.diagnostics);
     assert!(!source.path().join(CLUSTER_STATE_FILE).exists());
     assert!(!selected.path().join(CLUSTER_STATE_FILE).exists());
-    let result =
-        apply_deployment_with_binding(source.path(), &binding, None, &owner(), |_, _, _| {})
-            .await
-            .unwrap();
+    let result = apply_deployment_with_binding(
+        source.path(),
+        &binding,
+        None,
+        &owner(),
+        crate::store::log_lock_request,
+        |_, _, _| {},
+    )
+    .await
+    .unwrap();
     let DeploymentLookup::Complete { result } = result else {
         panic!("{result:?}");
     };
@@ -218,6 +224,7 @@ async fn direct_source_operations_use_selected_root_and_same_id_never_reexecutes
         &binding,
         Some(&result.id),
         &owner(),
+        crate::store::log_lock_request,
         |_, _, _| panic!("known identity must not execute"),
     )
     .await
@@ -255,9 +262,14 @@ async fn direct_source_operations_use_selected_root_and_same_id_never_reexecutes
             .any(|error| error.code == "external_blob_base_overlaps_storage_root")
     );
     assert_eq!(
-        apply_deployment_with_binding(source.path(), &binding, None, &owner(), |_, _, _| panic!(
-            "overlapping destination must not execute"
-        ))
+        apply_deployment_with_binding(
+            source.path(),
+            &binding,
+            None,
+            &owner(),
+            crate::store::log_lock_request,
+            |_, _, _| panic!("overlapping destination must not execute")
+        )
         .await
         .unwrap_err()
         .code,
@@ -284,9 +296,14 @@ async fn direct_source_operations_use_selected_root_and_same_id_never_reexecutes
             .ok
     );
     assert_eq!(
-        apply_deployment_with_binding(source.path(), &binding, None, &owner(), |_, _, _| panic!(
-            "mismatched target must not execute"
-        ))
+        apply_deployment_with_binding(
+            source.path(),
+            &binding,
+            None,
+            &owner(),
+            crate::store::log_lock_request,
+            |_, _, _| panic!("mismatched target must not execute")
+        )
         .await
         .unwrap_err()
         .code,

@@ -377,6 +377,7 @@ async fn deletion_cannot_restart_its_exhausted_stamp_budget_issue_1589() {
         ClusterAdmissionPurpose::Reconcile {
             deployment_id: id.clone(),
         },
+        crate::store::log_lock_request,
         async |_, _| Ok(()),
     )
     .await
@@ -553,6 +554,7 @@ async fn displaced_startup_cannot_retry_its_stamp_over_its_successor_issue_1589(
     let stalled = crate::admission::acquire_with_store_checked(
         &store,
         ClusterAdmissionPurpose::Serve,
+        crate::store::log_lock_request,
         async |_, _| {
             parked.notify_one();
             resume.notified().await;

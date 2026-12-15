@@ -265,8 +265,8 @@ omnigraph --target file:///srv/company-brain \
   cluster status --deployment-id '<DEPLOYMENT_ID>' --json
 ```
 
-Establish prior-owner and accepted-I/O quiescence, exclude concurrent admissions
-and unlocks, then reconcile that exact ID:
+Establish prior-owner and accepted-I/O quiescence, exclude concurrent admissions and unlocks, then reconcile that exact ID.
+`<LOCK_ID>` is the ID the stopped server logged (`cluster lock requested`); status only confirms it is held:
 
 ```bash
 omnigraph --target file:///srv/company-brain cluster force-unlock '<LOCK_ID>'

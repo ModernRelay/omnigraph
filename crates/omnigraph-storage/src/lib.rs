@@ -286,10 +286,11 @@ pub enum StorageError {
         #[source]
         source: std::io::Error,
     },
-    /// A conditional write whose outcome no answer settled: a copy may still
-    /// land, or a failed write's read-back could not say whether it applied.
-    /// Every other error of a conditional write is a refusal that applied
-    /// nothing.
+    /// A conditional write that may have applied and whose answer settles
+    /// nothing a caller can use: a copy may still land, a failed write's
+    /// read-back could not say whether it applied, or it applied and its
+    /// answer could not be used. Every other error of a conditional write is
+    /// a refusal that applied nothing.
     #[error("{0}")]
     Unresolved(StorageFailure),
     #[error("storage resource '{resource}' for '{uri}' exceeds limit {limit} (actual {actual})")]
@@ -350,6 +351,22 @@ impl StorageError {
             format!(
                 "storage {action} is unresolved for '{}': the read-back that was to settle it \
                  failed, so whether it applied is unknown: {self}",
+                redacted_storage_uri(uri)
+            ),
+        ))
+    }
+
+    /// This error, met after a conditional write applied: the write took
+    /// effect, so the error is never a refusal.
+    fn after_applied(self, action: &str, uri: &str) -> Self {
+        let kind = self
+            .failure()
+            .map_or(StorageFailureKind::Unknown, |failure| failure.kind);
+        Self::Unresolved(StorageFailure::new(
+            kind,
+            format!(
+                "storage {action} applied for '{}' but its answer cannot be used, so a \
+                 read of the key must settle it: {self}",
                 redacted_storage_uri(uri)
             ),
         ))
@@ -1313,8 +1330,10 @@ pub struct ObjectStorageAdapter {
     supports_conditional_update: bool,
     #[cfg(test)]
     omit_read_etag: bool,
-    #[cfg(test)]
-    omit_write_etag: bool,
+    /// Test only: answer an applied conditional replace as a backend that
+    /// omits its new ETag ([`Self::omit_write_etag`]).
+    #[cfg(any(test, feature = "test-util"))]
+    omit_write_etag: std::sync::atomic::AtomicBool,
     /// Set when `store` reads through a frozen directory; `codec` is then
     /// [`UriCodec::Local`] and nothing may reach the directory tree except
     /// through `store`.
@@ -1359,6 +1378,20 @@ struct AzureLocation {
 }
 
 impl ObjectStorageAdapter {
+    /// Test only: answer each applied conditional replace from now on without
+    /// its new ETag, as a backend that omits it does, or stop doing so.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn omit_write_etag(&self, omit: bool) {
+        self.omit_write_etag
+            .store(omit, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn omits_write_etag(&self) -> bool {
+        self.omit_write_etag
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Local-filesystem backend rooted at `/`. URIs are plain paths or
     /// `file://` URIs; relative paths are lexically absolutized against the
     /// current working directory.
@@ -1370,8 +1403,8 @@ impl ObjectStorageAdapter {
             supports_conditional_update: false,
             #[cfg(test)]
             omit_read_etag: false,
-            #[cfg(test)]
-            omit_write_etag: false,
+            #[cfg(any(test, feature = "test-util"))]
+            omit_write_etag: std::sync::atomic::AtomicBool::new(false),
             read_through: None,
         }
     }
@@ -1416,8 +1449,8 @@ impl ObjectStorageAdapter {
             supports_conditional_update: true,
             #[cfg(test)]
             omit_read_etag: false,
-            #[cfg(test)]
-            omit_write_etag: false,
+            #[cfg(any(test, feature = "test-util"))]
+            omit_write_etag: std::sync::atomic::AtomicBool::new(false),
             read_through: None,
         };
         match (scope, retrying) {
@@ -1611,8 +1644,8 @@ impl ObjectStorageAdapter {
             supports_conditional_update: true,
             #[cfg(test)]
             omit_read_etag: false,
-            #[cfg(test)]
-            omit_write_etag: false,
+            #[cfg(any(test, feature = "test-util"))]
+            omit_write_etag: std::sync::atomic::AtomicBool::new(false),
             read_through: None,
         }
     }
@@ -1633,8 +1666,8 @@ impl ObjectStorageAdapter {
             supports_conditional_update: true,
             #[cfg(test)]
             omit_read_etag: false,
-            #[cfg(test)]
-            omit_write_etag: false,
+            #[cfg(any(test, feature = "test-util"))]
+            omit_write_etag: std::sync::atomic::AtomicBool::new(false),
             read_through: None,
         }
     }
@@ -1744,8 +1777,8 @@ impl ObjectStorageAdapter {
             supports_conditional_update: true,
             #[cfg(test)]
             omit_read_etag: false,
-            #[cfg(test)]
-            omit_write_etag: false,
+            #[cfg(any(test, feature = "test-util"))]
+            omit_write_etag: std::sync::atomic::AtomicBool::new(false),
             read_through: Some(mount.clone()),
         };
         Ok(match (scope, retrying) {
@@ -1791,8 +1824,8 @@ impl ObjectStorageAdapter {
             supports_conditional_update: false,
             #[cfg(test)]
             omit_read_etag: false,
-            #[cfg(test)]
-            omit_write_etag: false,
+            #[cfg(any(test, feature = "test-util"))]
+            omit_write_etag: std::sync::atomic::AtomicBool::new(false),
             read_through: Some(mount),
         })
     }
@@ -2838,9 +2871,12 @@ impl StorageAdapter for ObjectStorageAdapter {
             {
                 Resolution::Applied { value: result, .. } => {
                     let etag = self.remote_token(result.e_tag, result.version);
-                    #[cfg(test)]
-                    let etag = if self.omit_write_etag { None } else { etag };
-                    return Ok(Some(self.required_token("write_if_match", uri, etag)?));
+                    #[cfg(any(test, feature = "test-util"))]
+                    let etag = if self.omits_write_etag() { None } else { etag };
+                    return self
+                        .required_token("write_if_match", uri, etag)
+                        .map(Some)
+                        .map_err(|error| error.after_applied("write_if_match", uri));
                 }
                 Resolution::Conflict(_) => return Ok(None),
                 Resolution::Refused(error) => {
@@ -5283,7 +5319,7 @@ mod tests {
                 },
                 supports_conditional_update: true,
                 omit_read_etag: false,
-                omit_write_etag: false,
+                omit_write_etag: std::sync::atomic::AtomicBool::new(false),
                 read_through: None,
             },
             probe,
@@ -5875,7 +5911,7 @@ mod tests {
             },
             supports_conditional_update: true,
             omit_read_etag: false,
-            omit_write_etag: false,
+            omit_write_etag: std::sync::atomic::AtomicBool::new(false),
             read_through: None,
         };
         assert_bounded_list_prefix_and_uri_contract(
@@ -6128,7 +6164,7 @@ mod tests {
             codec,
             supports_conditional_update: true,
             omit_read_etag: false,
-            omit_write_etag: false,
+            omit_write_etag: std::sync::atomic::AtomicBool::new(false),
             read_through: None,
         };
         match scope {
@@ -6159,7 +6195,7 @@ mod tests {
                 codec: UriCodec::Local,
                 supports_conditional_update: false,
                 omit_read_etag: false,
-                omit_write_etag: false,
+                omit_write_etag: std::sync::atomic::AtomicBool::new(false),
                 read_through: None,
             }
             .with_scope(scope.clone());
@@ -6207,7 +6243,7 @@ mod tests {
                     codec: UriCodec::Local,
                     supports_conditional_update: false,
                     omit_read_etag: false,
-                    omit_write_etag: false,
+                    omit_write_etag: std::sync::atomic::AtomicBool::new(false),
                     read_through: None,
                 },
                 _ => scripted_adapter(&store, UriCodec::Memory, None),
@@ -6901,7 +6937,7 @@ mod tests {
             },
             supports_conditional_update: true,
             omit_read_etag: false,
-            omit_write_etag: false,
+            omit_write_etag: std::sync::atomic::AtomicBool::new(false),
             read_through: None,
         }
     }
@@ -7915,7 +7951,7 @@ mod tests {
             },
             supports_conditional_update: true,
             omit_read_etag: false,
-            omit_write_etag: false,
+            omit_write_etag: std::sync::atomic::AtomicBool::new(false),
             read_through: None,
         };
         assert!(
@@ -7967,15 +8003,19 @@ mod tests {
             .expect_err("a bounded remote read must require its own ETag");
         assert!(error.to_string().contains("omitted the required ETag"));
 
-        let mut missing_write = ObjectStorageAdapter::in_memory();
+        let missing_write = ObjectStorageAdapter::in_memory();
         missing_write.write_text(uri, "v1").await.unwrap();
         let (_, version) = missing_write.read_text_versioned(uri).await.unwrap();
-        missing_write.omit_write_etag = true;
+        missing_write.omit_write_etag(true);
         let error = missing_write
             .write_text_if_match(uri, "v2", &version)
             .await
             .expect_err("a successful remote CAS without its new ETag must fail closed");
         assert!(error.to_string().contains("omitted the required ETag"));
+        assert!(
+            error.is_unresolved_conditional(),
+            "an applied write's error is never a refusal: {error:?}"
+        );
         assert_eq!(
             missing_write.read_text(uri).await.unwrap(),
             "v2",

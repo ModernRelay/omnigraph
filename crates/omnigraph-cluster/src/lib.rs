@@ -23,6 +23,8 @@ use ulid::Ulid;
 
 pub mod seams;
 #[cfg(any(test, feature = "test-util"))]
+pub mod storage_faults;
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 
 mod admission;
@@ -48,6 +50,8 @@ pub mod lease_protocol {
     pub use crate::lease::{LeaseKeeper, Watch, lease_dir, watch_and_claim};
     pub use crate::state_lock::leased_lock_record;
 }
+#[cfg(any(test, feature = "test-util"))]
+pub use admission::StorageDecorator;
 pub use admission::{
     ClusterAdmission, ClusterAdmissionPurpose, DirectGraphAdmissions, LeftAdmissionLock,
     OperationsLock, OperationsUpdate, acquire_cluster_admission, acquire_graph_admission,

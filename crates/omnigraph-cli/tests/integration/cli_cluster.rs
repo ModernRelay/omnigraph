@@ -3078,6 +3078,9 @@ fn cluster_force_unlock_json_removes_lock() {
     assert!(!temp.path().join("__cluster/lock.json").exists());
 }
 
+/// Unlocking a lock the root no longer holds is terminal for that lock: the
+/// refusal names the requested lock as gone and never offers the held lock's
+/// ID, which belongs to another owner (a successor after a release lands).
 #[test]
 fn cluster_force_unlock_wrong_id_exits_nonzero() {
     let temp = tempdir().unwrap();
@@ -3096,13 +3099,20 @@ fn cluster_force_unlock_wrong_id_exits_nonzero() {
             .arg("--json"),
     ));
     assert_eq!(json["ok"], false);
+    let mismatch = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "state_lock_id_mismatch")
+        .unwrap_or_else(|| panic!("{json}"));
+    let message = mismatch["message"].as_str().unwrap();
     assert!(
-        json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|diagnostic| diagnostic["code"] == "state_lock_id_mismatch")
+        message.contains("no longer holds lock other-lock"),
+        "{message}"
     );
+    assert!(message.contains("take no unlock action"), "{message}");
+    assert!(!message.contains("held-lock"), "{message}");
+    assert!(!message.contains("from `cluster status`"), "{message}");
     assert_eq!(fs::read(&lock_path).unwrap(), before);
 }
 
