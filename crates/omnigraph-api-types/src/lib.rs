@@ -2125,10 +2125,11 @@ pub fn parse_blob_if_match<'a>(
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeRequest {
-    /// GQ mutation source. `insert` creates only. On a type with `@key`, both
-    /// `upsert` and `replace` create missing rows. On a match, `upsert` keeps
-    /// omitted properties and `replace` clears omitted nullable properties.
-    /// Use `update` for selected nodes or `delete` to remove rows.
+    /// GQ mutation source. `insert` creates only. On a type with `@key`,
+    /// `upsert` and `replace` create a node or edge when no key matches.
+    /// On a match, `upsert` keeps omitted properties and `replace` clears
+    /// omitted nullable properties. Use `update` to change selected nodes
+    /// or `delete` to remove nodes or edges.
     /// May declare multiple named mutations; pick one with `name`. May instead
     /// be one branch statement (grammar: `BranchStmt` in `omnigraph-compiler`),
     /// sent with no `name`, `params`, or `branch`.
@@ -2360,9 +2361,10 @@ pub struct IngestRequest {
     /// creation is opt-in by presence of this field; omit it to require an
     /// existing branch.
     pub from: Option<String>,
-    /// Required, including on checks. `append` refuses existing ids, `replace` writes
-    /// whole rows, `upsert` requires `@key` and keeps omitted properties on a match, and
-    /// `overwrite` replaces every type represented in the batch.
+    /// Required, including on checks. `append` refuses existing ids.
+    /// `replace` writes each node or edge in full, clearing omitted nullable
+    /// properties. `upsert` requires `@key` and keeps omitted properties on a
+    /// match. `overwrite` replaces every type represented in the batch.
     #[schema(value_type = LoadModeSchema)]
     pub mode: LoadMode,
     /// NDJSON payload: one record per line, each shaped
@@ -2387,9 +2389,10 @@ pub struct GraphBatchLoadQuery {
     pub branch: Option<String>,
     /// Parent branch used to create a missing target branch.
     pub from: Option<String>,
-    /// Required, including on checks. `append` refuses existing ids, `replace` writes
-    /// whole rows, `upsert` requires `@key` and keeps omitted properties on a match, and
-    /// `overwrite` replaces every type represented in the batch.
+    /// Required, including on checks. `append` refuses existing ids.
+    /// `replace` writes each node or edge in full, clearing omitted nullable
+    /// properties. `upsert` requires `@key` and keeps omitted properties on a
+    /// match. `overwrite` replaces every type represented in the batch.
     #[param(value_type = LoadModeSchema)]
     pub mode: LoadMode,
     /// On `POST /load/ndjson`, `true` asks for validation only (default `false`).

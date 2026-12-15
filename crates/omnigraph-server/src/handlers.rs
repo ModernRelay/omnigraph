@@ -2841,9 +2841,10 @@ async fn run_json_load(
 /// Compatibility-load NDJSON data through a JSON envelope.
 ///
 /// `data` is NDJSON with one record per line. Choose a `mode` explicitly.
-/// `append` refuses existing ids, `replace` writes complete rows and clears
-/// omitted nullable properties, `upsert` requires `@key` and keeps omitted properties on a match,
-/// and `overwrite` replaces type data. Branch creation is opt-in by
+/// `append` refuses existing ids. `replace` writes each node or edge in full,
+/// clearing omitted nullable properties. `upsert` requires `@key` and keeps
+/// omitted properties on a match. `overwrite` replaces every type represented
+/// in the batch. Branch creation is opt-in by
 /// presence of `from`: with `from` set, a missing `branch` is created from
 /// it; without `from`, `branch` must already exist — a missing branch is a
 /// 404, never an implicit fork. **Destructive** when `mode` is `overwrite`

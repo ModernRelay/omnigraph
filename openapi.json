@@ -9559,7 +9559,7 @@
           "mutations"
         ],
         "summary": "Compatibility-load NDJSON data through a JSON envelope.",
-        "description": "`data` is NDJSON with one record per line. Choose a `mode` explicitly.\n`append` refuses existing ids, `replace` writes complete rows and clears\nomitted nullable properties, `upsert` requires `@key` and keeps omitted properties on a match,\nand `overwrite` replaces type data. Branch creation is opt-in by\npresence of `from`: with `from` set, a missing `branch` is created from\nit; without `from`, `branch` must already exist — a missing branch is a\n404, never an implicit fork. **Destructive** when `mode` is `overwrite`\nor when the load produces conflicting writes.\n\nFor validation use `POST /load/check`. Older servers can ignore the\ncompatibility flag `check: true` on this route and publish.",
+        "description": "`data` is NDJSON with one record per line. Choose a `mode` explicitly.\n`append` refuses existing ids. `replace` writes each node or edge in full,\nclearing omitted nullable properties. `upsert` requires `@key` and keeps\nomitted properties on a match. `overwrite` replaces every type represented\nin the batch. Branch creation is opt-in by\npresence of `from`: with `from` set, a missing `branch` is created from\nit; without `from`, `branch` must already exist — a missing branch is a\n404, never an implicit fork. **Destructive** when `mode` is `overwrite`\nor when the load produces conflicting writes.\n\nFor validation use `POST /load/check`. Older servers can ignore the\ncompatibility flag `check: true` on this route and publish.",
         "operationId": "load",
         "parameters": [
           {
@@ -10346,7 +10346,7 @@
           {
             "name": "mode",
             "in": "query",
-            "description": "Required, including on checks. `append` refuses existing ids, `replace` writes\nwhole rows, `upsert` requires `@key` and keeps omitted properties on a match, and\n`overwrite` replaces every type represented in the batch.",
+            "description": "Required, including on checks. `append` refuses existing ids.\n`replace` writes each node or edge in full, clearing omitted nullable\nproperties. `upsert` requires `@key` and keeps omitted properties on a\nmatch. `overwrite` replaces every type represented in the batch.",
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/LoadMode"
@@ -10800,7 +10800,7 @@
           {
             "name": "mode",
             "in": "query",
-            "description": "Required, including on checks. `append` refuses existing ids, `replace` writes\nwhole rows, `upsert` requires `@key` and keeps omitted properties on a match, and\n`overwrite` replaces every type represented in the batch.",
+            "description": "Required, including on checks. `append` refuses existing ids.\n`replace` writes each node or edge in full, clearing omitted nullable\nproperties. `upsert` requires `@key` and keeps omitted properties on a\nmatch. `overwrite` replaces every type represented in the batch.",
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/LoadMode"
@@ -16267,7 +16267,7 @@
           },
           "query": {
             "type": "string",
-            "description": "GQ mutation source. `insert` creates only. On a type with `@key`, both\n`upsert` and `replace` create missing rows. On a match, `upsert` keeps\nomitted properties and `replace` clears omitted nullable properties.\nUse `update` for selected nodes or `delete` to remove rows.\nMay declare multiple named mutations; pick one with `name`. May instead\nbe one branch statement (grammar: `BranchStmt` in `omnigraph-compiler`),\nsent with no `name`, `params`, or `branch`.",
+            "description": "GQ mutation source. `insert` creates only. On a type with `@key`,\n`upsert` and `replace` create a node or edge when no key matches.\nOn a match, `upsert` keeps omitted properties and `replace` clears\nomitted nullable properties. Use `update` to change selected nodes\nor `delete` to remove nodes or edges.\nMay declare multiple named mutations; pick one with `name`. May instead\nbe one branch statement (grammar: `BranchStmt` in `omnigraph-compiler`),\nsent with no `name`, `params`, or `branch`.",
             "example": "query insert_person($name: String, $age: I32) {\n    insert Person { name: $name, age: $age }\n}"
           },
           "settings": {
@@ -17330,7 +17330,7 @@
           },
           "mode": {
             "$ref": "#/components/schemas/LoadMode",
-            "description": "Required, including on checks. `append` refuses existing ids, `replace` writes\nwhole rows, `upsert` requires `@key` and keeps omitted properties on a match, and\n`overwrite` replaces every type represented in the batch."
+            "description": "Required, including on checks. `append` refuses existing ids.\n`replace` writes each node or edge in full, clearing omitted nullable\nproperties. `upsert` requires `@key` and keeps omitted properties on a\nmatch. `overwrite` replaces every type represented in the batch."
           }
         },
         "additionalProperties": false
