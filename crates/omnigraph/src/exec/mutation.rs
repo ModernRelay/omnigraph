@@ -2520,6 +2520,9 @@ impl Omnigraph {
         }
         // Statements of a group are contiguous and share one snapshot read.
         let mut selected = None;
+        // A staged update or delete counts matching rows, including
+        // unchanged ones. Only its group's constant keyed inserts use this.
+        let mut matched = false;
         for op in &ir.ops {
             let result = match op {
                 WriteOp::Insert {
@@ -2531,7 +2534,8 @@ impl Omnigraph {
                     // A selected insert's maps stay charged until its rows
                     // are staged.
                     let (rows, _charge) = match rows {
-                        InsertRows::Once => {
+                        InsertRows::IfMatched if !matched => continue,
+                        InsertRows::IfMatched | InsertRows::Once => {
                             (vec![evaluate_assignments(assignments, params)?], None)
                         }
                         InsertRows::Selected(rows) => {
@@ -2660,6 +2664,9 @@ impl Omnigraph {
                     }
                 },
             };
+            if !matches!(op, WriteOp::Insert { .. }) {
+                matched = result.affected_nodes != 0 || result.affected_edges != 0;
+            }
             total.affected_nodes += result.affected_nodes;
             total.affected_edges += result.affected_edges;
         }

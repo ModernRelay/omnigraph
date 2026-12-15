@@ -364,19 +364,20 @@ owned) is reclaimed by `cleanup`.
 ## Mutation and Load
 
 A mutation runs its groups in order, one keyed statement per sink
-(`omnigraph-compiler` `shape/write.rs` owns the rule). A group's `match …
-where` selects the rows its statements run over, evaluated once, before the
-group's first statement. When the selection is a scan of the statements'
-target filtered by predicates a staged scan evaluates, and the group's one
-`update` or `delete` is its first statement, that statement takes the
-predicate as its selection, read together with the groups staged before it,
-and an `insert` after it stages one row per row it matched. Every other group with
-a selection, a group of two or more `update` or `delete` statements included,
-runs it as a read that the read planner shapes, against the snapshot the
-write captured: the read returns, per row, the identity of each `update` or
-`delete` variable and the value of each assignment that reads the row, the
-statement then selects exactly those identities, and an `insert` stages one
-row per row. A `delete` evaluates the identities 8,192 at a time
+(`omnigraph-compiler` `shape/write.rs` owns the rule). A group's clauses
+select the rows once, before its first statement. A filtered scan can feed
+its predicate directly to a leading `update` or `delete` when the staged scan
+can evaluate the predicate, no assignment reads the row and all later
+statements are keyed inserts. Each such insert produces the same key and
+values for every match, so it runs once if the first statement matched
+anything, including a row whose values already agreed with the update.
+
+Every other group with a selection runs it as a read against the write's
+snapshot. The read returns the identity of each `update` or `delete`
+variable and the value of each assignment that reads the row. Each statement
+then selects those identities. An unkeyed insert keeps every row. A keyed
+insert coalesces identical assignments to the same key and refuses
+conflicting values. A `delete` evaluates the identities 8,192 at a time
 (`PROBE_CHUNK_KEYS`), one membership predicate per chunk, so no predicate it
 scans grows with the selection. An `update` stages at least one row per
 identity, so one selecting more entities than one table stages (8,192,

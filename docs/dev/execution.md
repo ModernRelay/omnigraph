@@ -341,13 +341,13 @@ arm pipeline of its own (`PatternStep::Fuse`), as fusion keeps only the
 target and the fused score.
 
 A write body checks to `CoreWrite`: groups of clauses and their sinks. The
-engine's `exec/write_plan.rs` lowers each group in one of two forms. A group
-whose clauses are a scan of its statements' target, filtered by predicates a
-staged scan evaluates (no search predicate, arithmetic or registry call), and
-whose assignments read no row lowers to staged statements: an `update` or
-`delete` takes the predicate and reads it together with the statements staged
-before it, an `insert` after one runs once per matched row, and an `insert`
-with no clauses runs once. Every other group lowers its selection to a read
+compiler's `shape/write.rs` selects one of two forms for each group.
+An insert without clauses runs once. A staged scan can feed its predicate
+directly to a leading `update` or `delete` when all later statements are
+keyed inserts, the assignments read no row and the scan can evaluate the
+predicate (no search predicate, arithmetic or registry call). Each such
+insert runs once if the scan matched any rows, as all would produce the
+same key and values. Every other group lowers its selection to a read
 shaped by `read_shape` and run by the engine (`engine::execute_selection`)
 against the write's captured snapshot and catalog, with the `now()` the write
 bound: it returns per row the `@id` of each `update` or `delete` variable and

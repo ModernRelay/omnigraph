@@ -4,8 +4,9 @@
 //! A group's clauses select the rows its statements run over, evaluated
 //! once, before its first statement, in one of two forms. When they are a
 //! scan of the statements' target filtered by predicates a staged scan
-//! evaluates, and the sole statement updates or deletes that variable,
-//! the statement takes the predicate directly. Every other group with clauses lowers
+//! evaluates, and the first statement updates or deletes that variable,
+//! it can take the predicate directly if any remaining statements only
+//! need to know whether it matched. Every other group with clauses lowers
 //! its selection to a read that the read planner shapes ([`ReadShape`]) and
 //! the engine runs against the snapshot the write captured. The read returns,
 //! per row, the identity of each `update` or `delete` variable and the value
@@ -118,6 +119,9 @@ pub struct SelectedRows {
 pub enum InsertRows {
     /// A group with no clauses: once.
     Once,
+    /// A keyed insert independent of the row, once if the group's leading
+    /// staged update or delete matched any rows.
+    IfMatched,
     /// Once per row of the group's selection read.
     Selected(SelectedRows),
 }
@@ -204,7 +208,7 @@ impl WriteShape {
             )));
         }
         for (g, group) in write.groups.iter().enumerate() {
-            match staged(group) {
+            match staged(group, catalog) {
                 Some(selection) => lower_staged(name, g, group, selection, &mut ops)?,
                 None => {
                     let index = selections.len();
@@ -253,13 +257,13 @@ enum Staged {
 /// the group needs a selection read: its clauses are more than a filtered
 /// scan, a filter holds a term a staged scan does not evaluate (a search
 /// predicate, arithmetic, a registry call), a statement names another
-/// variable, an assignment reads the row, or several statements share a
-/// selection. Either form evaluates the selection once before the first
+/// variable, an assignment reads the row, or a later statement needs more
+/// than the existence of a match. Either form evaluates the selection once before the first
 /// statement. A group whose selection reads a table an earlier group changes
 /// never reaches either form (`T91`), so the staged scan, which reads the
 /// rows staged before it, and the selection read, which reads the snapshot,
 /// select the same rows.
-fn staged(group: &WriteGroup) -> Option<Staged> {
+fn staged(group: &WriteGroup, catalog: &Catalog) -> Option<Staged> {
     let mut conjuncts = Vec::new();
     let mut term = &group.input;
     let (var, conjuncts) = loop {
@@ -283,18 +287,38 @@ fn staged(group: &WriteGroup) -> Option<Staged> {
     if cols.iter().any(|c| c != var) || conjuncts.iter().any(|c| !stageable(c)) {
         return None;
     }
-    // A receipt counts effects, not input rows. Any insert over a match
-    // needs the actual selection for identity, multiplicity and budgeting.
-    match group.sinks.as_slice() {
-        [
-            Sink::Update {
-                var: target,
-                assignments,
-                ..
-            },
-        ] if target == var && !assignments.iter().any(|(_, value)| reads_row(value)) => {}
-        [Sink::Delete { var: target, .. }] if target == var => {}
+    let (first, rest) = group.sinks.split_first()?;
+    match first {
+        Sink::Update {
+            var: target,
+            assignments,
+            ..
+        } if target == var && !assignments.iter().any(|(_, value)| reads_row(value)) => {}
+        Sink::Delete { var: target, .. } if target == var => {}
         _ => return None,
+    }
+    // Equal rows with one key coalesce to one insert. An unkeyed insert
+    // needs every row, even when all its assignments are constant.
+    for sink in rest {
+        let Sink::Insert {
+            target,
+            assignments,
+            ..
+        } = sink
+        else {
+            return None;
+        };
+        match target {
+            MutationTarget::Node { type_name } => {
+                catalog.node_types.get(type_name)?.key.as_ref()?
+            }
+            MutationTarget::Edge { type_name } => {
+                catalog.edge_types.get(type_name)?.key.as_ref()?
+            }
+        };
+        if assignments.iter().any(|(_, value)| reads_row(value)) {
+            return None;
+        }
     }
     let mut conjuncts = conjuncts;
     conjuncts.reverse();
@@ -348,12 +372,15 @@ fn lower_staged(
                     target,
                     assignments,
                 },
-                Staged::Unit,
+                selection,
             ) => WriteOp::Insert {
                 mode: *mode,
                 target: target.clone(),
                 assignments: constants(assignments),
-                rows: InsertRows::Once,
+                rows: match selection {
+                    Staged::Unit => InsertRows::Once,
+                    Staged::Scan { .. } => InsertRows::IfMatched,
+                },
             },
             (
                 Sink::Update {
@@ -371,9 +398,6 @@ fn lower_staged(
                 target: target.clone(),
                 selection: Selection::Predicate(predicate.clone()),
             },
-            (Sink::Insert { .. }, Staged::Scan { .. }) => {
-                unreachable!("a selected insert needs a read")
-            }
             (Sink::Update { .. } | Sink::Delete { .. }, Staged::Unit) => {
                 return Err(ShapeError::Internal(format!(
                     "statement {} of group {} of `{name}` names a variable its group does not bind, which the type checker refuses (T77)",
