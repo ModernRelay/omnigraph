@@ -2,7 +2,7 @@
 name: omnigraph
 description: Operate Omnigraph graphs and deployments. Use for first-time setup and onboarding, `.pg` schemas, `.gq` queries, Omnigraph CLI commands, `file://`/`s3://`/`az://`/`gs://` graph URIs, `cluster.yaml`, operator config, bearer-authenticated servers, graph-backed knowledge or memory, Blob values, embeddings, branches, commits, and change feeds. Apply especially before schema changes, bulk loads, and retries after uncertain remote outcomes.
 license: MIT (see LICENSE at repo root)
-compatibility: Covers the current Omnigraph CLI and server, using HTTP contract 0.14. Upgrade the CLI, server and HTTP integrations together; the storage formats `omnigraph version` reports are served, and a standalone v8, v9 or v13 graph is converted by the offline `omnigraph upgrade`, never on open.
+compatibility: Covers the current Omnigraph CLI and server, using HTTP contract 0.15. Upgrade the CLI, server and HTTP integrations together; the storage formats `omnigraph version` reports are served, and a standalone v8, v9 or v13 graph is converted by the offline `omnigraph upgrade`, never on open.
 metadata:
   author: ModernRelay
   version: "0.18.2"
@@ -327,7 +327,7 @@ JSONL, is never returned by `return { $n }`, and is read and written with
 
 ## CLI Reference (condensed)
 
-`omnigraph version` prints the CLI version, the HTTP contract (`0.14`) and the
+`omnigraph version` prints the CLI version, the HTTP contract (`0.15`) and the
 storage formats, `internal-schema 20 (serves v14 to v20)`: the format a new
 graph gets, then the range served. Upgrade the CLI, server and integrations
 together; `references/migrations.md` covers upgrades and offline conversion. Each command

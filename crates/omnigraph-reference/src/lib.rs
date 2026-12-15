@@ -1344,39 +1344,14 @@ impl<'a> Interpreter<'a> {
                             .ok_or_else(|| Refusal::Input(format!("{} of {v:?}", agg.func)))
                     })
                     .collect::<R<Vec<f64>>>()?;
-                let n = x.len();
-                match self.fraction(agg, env)? {
-                    // The sample deviation: squared differences from the
-                    // mean over n − 1, each sum added in the sorted order;
-                    // null over one value.
-                    None if n < 2 => Value::Null,
-                    None => {
-                        let mut total = 0.0;
-                        for v in &x {
-                            total += v;
-                        }
-                        let mean = total / n as f64;
-                        let mut squares = 0.0;
-                        for v in &x {
-                            squares += (v - mean) * (v - mean);
-                        }
-                        Value::Float((squares / (n - 1) as f64).sqrt())
-                    }
-                    // PERCENTILE_CONT: the value at the index p · (n − 1)
-                    // when it is whole, otherwise interpolated linearly
-                    // between its two neighbors.
-                    Some(p) => {
-                        let h = p * (n - 1) as f64;
-                        let lo = h.floor();
-                        let below = x[lo as usize];
-                        if h == lo {
-                            Value::Float(below)
-                        } else {
-                            let above = x[lo as usize + 1];
-                            Value::Float(below + (above - below) * (h - lo))
-                        }
-                    }
-                }
+                use omnigraph_compiler::exact_sum::{interpolated_percentile, sample_stddev};
+                let value = match self.fraction(agg, env)? {
+                    None => sample_stddev(&x).map_err(|_| {
+                        Refusal::Runtime("E3", "`stddev` over floats is not finite".into())
+                    })?,
+                    Some(p) => interpolated_percentile(&x, p),
+                };
+                value.map_or(Value::Null, Value::Float)
             }
         })
     }

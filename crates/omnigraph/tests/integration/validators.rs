@@ -6,6 +6,7 @@
 use crate::helpers;
 
 use omnigraph::db::Omnigraph;
+use omnigraph::error::OmniError;
 use omnigraph::loader::LoadMode;
 
 use crate::helpers::{count_rows, mutate_main, params};
@@ -59,7 +60,11 @@ node User {
 
 const UNIQUE_MUTATIONS: &str = r#"
 query insert_user($name: String, $email: String) {
-    replace User { name: $name, email: $email }
+    insert User { name: $name, email: $email }
+}
+
+query upsert_user($name: String, $email: String) {
+    upsert User { name: $name, email: $email }
 }
 "#;
 
@@ -318,29 +323,18 @@ async fn cross_version_unique_rejected_on_mutation_insert() {
     );
 }
 
-/// The cross-version unique check must NOT flag a row updating itself: an upsert
-/// of an existing `@key` (same id) is an update, not a duplicate. Re-inserting
-/// the same key with its own `@unique` value must succeed (the evaluator excludes
-/// the committed same-id holder).
+/// Upserting a key with its own unique value excludes the committed same-id holder.
 #[tokio::test]
-async fn reinsert_existing_key_is_upsert_not_unique_violation() {
+async fn upsert_existing_key_is_not_a_unique_violation() {
     let (_dir, db) = init_with(UNIQUE_SCHEMA, "").await;
-    mutate_main(
-        &db,
-        UNIQUE_MUTATIONS,
-        "insert_user",
-        &params(&[("$name", "Alice"), ("$email", "alice@example.com")]),
-    )
-    .await
-    .unwrap();
-    mutate_main(
-        &db,
-        UNIQUE_MUTATIONS,
-        "insert_user",
-        &params(&[("$name", "Alice"), ("$email", "alice@example.com")]),
-    )
-    .await
-    .expect("re-inserting an existing @key upserts; it is not a unique violation");
+    let values = params(&[("$name", "Alice"), ("$email", "alice@example.com")]);
+    mutate_main(&db, UNIQUE_MUTATIONS, "insert_user", &values)
+        .await
+        .unwrap();
+    mutate_main(&db, UNIQUE_MUTATIONS, "upsert_user", &values)
+        .await
+        .expect("a row can keep its unique value");
+    assert_eq!(count_rows(&db, "node:User").await, 1);
 }
 
 // ─── Cross-version uniqueness + RI on the LOADER path (Slice 3) ───────────────
@@ -435,12 +429,12 @@ async fn noncolliding_write_to_date_unique_column_succeeds() {
     assert_eq!(count_rows(&db, "node:Task").await, 2);
 }
 
-/// Fix B: a Merge-load that MOVES an edge to a new src must recount the OLD
+/// Fix B: a Replace load that MOVES an edge to a new src must recount the OLD
 /// src. Moving Alice's only WorksAt to Bob drops Alice to zero, below
 /// @card(1..). Before the fix only the new src (Bob) was in the affected set,
 /// so Alice's underflow was missed and the load silently succeeded.
 #[tokio::test]
-async fn merge_load_edge_src_move_rechecks_vacated_src_cardinality() {
+async fn replace_load_edge_src_move_rechecks_vacated_src_cardinality() {
     let seed = r#"{"type":"Person","data":{"name":"Alice"}}
 {"type":"Person","data":{"name":"Bob"}}
 {"type":"Company","data":{"name":"Acme"}}
@@ -462,13 +456,13 @@ async fn merge_load_edge_src_move_rechecks_vacated_src_cardinality() {
     );
 }
 
-/// Fix A: a Merge-load batch listing the same edge id twice with different srcs
+/// Fix A: a Replace load batch listing the same edge id twice with different srcs
 /// must be counted ONCE (commit dedupes by id, last-wins). Alice keeps her one
 /// committed edge and Bob gets the (deduped) E1, both within @card(0..1), so the
 /// load must succeed. Before the fix E1 was counted under both srcs, giving
 /// Alice a phantom second edge and a spurious max violation.
 #[tokio::test]
-async fn merge_load_duplicate_edge_id_counts_once_per_card() {
+async fn replace_load_duplicate_edge_id_counts_once_per_card() {
     let seed = r#"{"type":"Person","data":{"name":"Alice"}}
 {"type":"Person","data":{"name":"Bob"}}
 {"type":"Company","data":{"name":"Acme"}}
@@ -677,10 +671,10 @@ async fn jsonl_edge_overwrite_recounts_the_sources_it_empties() {
     assert_eq!(count_rows(&db, "edge:WorksAt").await, 2);
 }
 
-/// A Merge load re-upserting an existing `@key` with its own `@unique` value is
+/// A Replace load re-upserting an existing `@key` with its own `@unique` value is
 /// an update, not a duplicate — it must NOT false-trigger the cross-version check.
 #[tokio::test]
-async fn merge_load_reupsert_existing_key_is_not_unique_violation() {
+async fn replace_load_reupsert_existing_key_is_not_unique_violation() {
     let (_dir, db) = init_with(UNIQUE_SCHEMA, "").await;
     let row = r#"{"type":"User","data":{"name":"Alice","email":"alice@example.com"}}"#;
     db.load_jsonl(row, LoadMode::Replace).await.unwrap();
@@ -689,7 +683,7 @@ async fn merge_load_reupsert_existing_key_is_not_unique_violation() {
         .expect("merge-load re-upserting an existing @key is not a unique violation");
 }
 
-// #765 on the Append- and Merge-load paths, which both probe committed rows for
+// #765 on the Append- and Replace load paths, which both probe committed rows for
 // `@unique` collisions. `issue_765_camelcase_unique_property_insert.gqt` covers
 // `insert`; a GQT case cannot reach the load paths because it seeds only with
 // Overwrite, which skips the committed probe. A camelCase `@unique` column must
@@ -1027,29 +1021,37 @@ const EDGE_KEY_SEED: &str = r#"{"type":"Person","data":{"name":"Alice"}}
 
 const EDGE_KEY_MUTATIONS: &str = r#"
 query add_knows($from: String, $to: String) {
-    replace Knows { @src: $from, @dst: $to }
+    insert Knows { @src: $from, @dst: $to }
 }
 
-query add_knows_since($from: String, $to: String, $since: String) {
-    replace Knows { @src: $from, @dst: $to, since: $since }
+query upsert_knows($from: String, $to: String) {
+    upsert Knows { @src: $from, @dst: $to }
+}
+
+query upsert_knows_since($from: String, $to: String, $since: String) {
+    upsert Knows { @src: $from, @dst: $to, since: $since }
 }
 "#;
 
-/// Two separate mutations inserting the same keyed (src, dst) pair converge to
-/// one row: the derived id makes the second insert an upsert of the first.
+/// An endpoint pair derives one id. Repeated inserts fail and upserts converge.
 #[tokio::test]
-async fn keyed_edge_reinsert_converges_to_one_row() {
+async fn keyed_edge_insert_refuses_duplicate_and_upsert_converges() {
     let (_dir, db) = init_with(EDGE_KEY_SCHEMA, EDGE_KEY_SEED).await;
-    for _ in 0..2 {
-        mutate_main(
-            &db,
-            EDGE_KEY_MUTATIONS,
-            "add_knows",
-            &params(&[("$from", "Alice"), ("$to", "Bob")]),
-        )
+    let pair = params(&[("$from", "Alice"), ("$to", "Bob")]);
+    mutate_main(&db, EDGE_KEY_MUTATIONS, "add_knows", &pair)
         .await
-        .expect("re-inserting an existing keyed edge upserts");
-    }
+        .unwrap();
+    let error = mutate_main(&db, EDGE_KEY_MUTATIONS, "add_knows", &pair)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        OmniError::KeyConflict { type_key, entity_id: Some(id) }
+            if type_key == "edge:Knows" && id == r#"["Alice","Bob"]"#
+    ));
+    mutate_main(&db, EDGE_KEY_MUTATIONS, "upsert_knows", &pair)
+        .await
+        .unwrap();
     assert_eq!(count_rows(&db, "edge:Knows").await, 1);
 }
 
@@ -1070,22 +1072,30 @@ async fn keyed_edge_distinct_pairs_stay_distinct() {
     assert_eq!(count_rows(&db, "edge:Knows").await, 2);
 }
 
-/// A re-insert with a different non-key property updates the row in place
-/// (last write wins on the derived id), matching the keyed-node contract.
+/// A non-key property changes without creating a second edge.
 #[tokio::test]
-async fn keyed_edge_reinsert_updates_non_key_properties() {
+async fn keyed_edge_upsert_updates_non_key_properties() {
     let (_dir, db) = init_with(EDGE_KEY_SCHEMA, EDGE_KEY_SEED).await;
     for since in ["2020", "2021"] {
         mutate_main(
             &db,
             EDGE_KEY_MUTATIONS,
-            "add_knows_since",
+            "upsert_knows_since",
             &params(&[("$from", "Alice"), ("$to", "Bob"), ("$since", since)]),
         )
         .await
         .unwrap();
     }
     assert_eq!(count_rows(&db, "edge:Knows").await, 1);
+    let rows = helpers::query_main(
+        &db,
+        "query notes() { match { $a: Person, $a $e:knows $b } return { $e.since } }",
+        "notes",
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(helpers::first_column_sorted(&rows), ["2021"]);
 }
 
 const EDGE_KEY_UNIQUE_SCHEMA: &str = r#"
@@ -1097,17 +1107,17 @@ edge Knows: Person -> Person {
 "#;
 
 /// A `@unique` group over the key's column set must not turn a keyed
-/// re-insert into a unique violation. (This pins the outcome, not the
+/// upsert into a unique violation. (This pins the outcome, not the
 /// subsumption skip itself: the evaluator's same-id exclusion alone would
 /// also pass it — the skip's observable effect is only the saved probe.)
 #[tokio::test]
 async fn keyed_edge_unique_group_equal_to_key_is_subsumed() {
     let (_dir, db) = init_with(EDGE_KEY_UNIQUE_SCHEMA, EDGE_KEY_SEED).await;
-    for _ in 0..2 {
+    for query in ["add_knows", "upsert_knows"] {
         mutate_main(
             &db,
             EDGE_KEY_MUTATIONS,
-            "add_knows",
+            query,
             &params(&[("$from", "Alice"), ("$to", "Bob")]),
         )
         .await
@@ -1208,7 +1218,7 @@ async fn keyed_edge_scalar_member_derives_end_to_end() {
         mutate_main(
             &db,
             EDGE_KEY_MUTATIONS,
-            "add_knows_since",
+            "upsert_knows_since",
             &params(&[("$from", "Alice"), ("$to", "Bob"), ("$since", since)]),
         )
         .await

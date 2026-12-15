@@ -35,11 +35,11 @@ use tempfile::{Builder as TempDirBuilder, TempDir};
 
 mod blob_copy;
 mod blob_write;
-pub(crate) mod keep_omitted;
 pub(crate) mod merge;
 pub(crate) mod mutation;
 mod query_doors;
 pub(crate) mod staging;
+pub(crate) mod upsert;
 pub(crate) mod write_plan;
 
 /// A failure to find a named statement in query text, as an engine error: a

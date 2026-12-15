@@ -77,13 +77,51 @@ impl LoadTarget {
 }
 
 /// `mode insert | upsert | replace | overwrite`, the load modes `omnigraph load` takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoadStmtMode {
     Overwrite,
     Insert,
     Upsert,
     Replace,
+}
+
+impl LoadStmtMode {
+    /// Every mode's name, in the order a refusal lists them.
+    pub const NAMES: [&'static str; 4] = ["insert", "upsert", "replace", "overwrite"];
+
+    /// The mode a name spells. GQ 2's `append` and `merge` are refused
+    /// with the name that now means what they meant.
+    pub fn parse(name: &str) -> std::result::Result<Self, String> {
+        match name {
+            "insert" => Ok(Self::Insert),
+            "upsert" => Ok(Self::Upsert),
+            "replace" => Ok(Self::Replace),
+            "overwrite" => Ok(Self::Overwrite),
+            "append" => Err(removed_mode_message("append", "insert")),
+            "merge" => Err(removed_mode_message("merge", "replace")),
+            other => Err(format!(
+                "unknown load mode `{other}`; the modes are `insert`, `upsert`, `replace` and `overwrite`"
+            )),
+        }
+    }
+}
+
+/// The refusal of a GQ 2 load mode name, naming its replacement.
+pub fn removed_mode_message(old: &str, new: &str) -> String {
+    format!(
+        "the load mode `{old}` was removed; write `{new}`, which means what `{old}` meant \
+         (`upsert` sets only the properties a record names)"
+    )
+}
+
+impl<'de> serde::Deserialize<'de> for LoadStmtMode {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let name = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&name).map_err(serde::de::Error::custom)
+    }
 }
 
 impl LoadStmtMode {

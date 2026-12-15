@@ -29,11 +29,11 @@ pub use omnigraph_compiler::settings;
 
 pub mod operations;
 
-/// The single request/response discriminator for the v0.14 HTTP contract.
+/// The single request/response discriminator for the v0.15 HTTP contract.
 /// This is independent of the package version and graph-storage stamp.
 pub const HTTP_API_CONTRACT_HEADER: &str = "omnigraph-http-api";
 /// Exact header value; consumers must reject missing or repeated values.
-pub const HTTP_API_CONTRACT: &str = "0.14";
+pub const HTTP_API_CONTRACT: &str = "0.15";
 /// An optional request header naming the actor the caller expects its
 /// credential to resolve to. The server refuses a mismatch with
 /// [`ErrorCode::ActorMismatch`] before graph lookup or effects; a matching
@@ -400,8 +400,8 @@ enum LoadModeSchema {
     /// mode as its fix.
     #[schema(rename = "insert")]
     Insert,
-    /// Creates a record whose key is absent; on an existing key sets the
-    /// properties the record names and keeps the others.
+    /// Requires a declared key. Creates a record when absent. On a match,
+    /// sets the properties the record names and keeps the others.
     #[schema(rename = "upsert")]
     Upsert,
     /// Creates a record whose key is absent; on an existing key writes the
@@ -912,7 +912,7 @@ pub struct ChangeOutput {
 #[serde(rename_all = "snake_case")]
 pub enum LoadEmbeddingGeneration {
     /// Loads never generate vectors, including with a configured provider.
-    /// Supplied vectors are preserved; omissions follow schema nullability.
+    /// An upsert keeps omitted vectors on existing rows. Other omissions follow schema nullability.
     Unsupported,
 }
 
@@ -933,7 +933,7 @@ impl LoadEmbeddingGeneration {
     pub const fn message(self) -> &'static str {
         match self {
             Self::Unsupported => {
-                "Loads do not generate embeddings. Supplied vectors are preserved; omitted vectors follow schema nullability. Supply vectors in the input or prepare them with omnigraph embed."
+                "Loads do not generate embeddings. An upsert keeps omitted vectors on existing rows. Otherwise an omitted vector becomes null or fails if required. Supply vectors in the input or prepare them with omnigraph embed."
             }
         }
     }
@@ -1241,8 +1241,8 @@ pub fn load_report(
 
 /// What a `load csv` statement's plan measured as it ran, beside the
 /// statement's [`ChangeOutput`]: the source partitions and bytes it read, the
-/// count its sink staged, and what each operator did. Absent for an append
-/// or merge load, which the keyed adapters run, and for every other change.
+/// count its sink staged, and what each operator did. Only an overwrite
+/// load reports this plan. The keyed adapters run insert, replace and upsert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct LoadExecutedOutput {
     /// Source partitions the plan read.
@@ -1801,9 +1801,8 @@ pub struct ChangeErrorOutput {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRequest {
-    /// GQ read-query source. May declare one or more named queries; pick one
-    /// with `name` when more than one is declared. Mutations
-    /// (`insert`/`update`/`delete`) get 400 — use `POST /mutate` instead. May be the branch
+    /// GQ read-query source. If it declares several queries, pick one with
+    /// `name`. Mutations get 400. Use `POST /mutate` for writes. May be the branch
     /// statement `branch list` or a branch control read (`branch diff …`,
     /// `branch merge-base …`, `branch merge … dry run`), sent with no `name`,
     /// `params`, `branch`, or `snapshot`; or one `explain` statement (`explain query …`), which
@@ -2498,10 +2497,10 @@ pub struct IngestRequest {
     /// existing branch.
     pub from: Option<String>,
     /// What a record does to an existing key: `insert`, `upsert`, `replace`
-    /// or `overwrite`. Defaults to `replace`; `append` and `merge` are
+    /// or `overwrite`. Required. `append` and `merge` are
     /// refused with `insert` and `replace` as their fixes.
-    #[schema(value_type = Option<LoadModeSchema>)]
-    pub mode: Option<LoadMode>,
+    #[schema(value_type = LoadModeSchema)]
+    pub mode: LoadMode,
     /// NDJSON payload: one record per line, each shaped
     /// `{"type": "<TypeName>", "data": {...}}`.
     #[schema(
@@ -2525,10 +2524,10 @@ pub struct GraphBatchLoadQuery {
     /// Parent branch used to create a missing target branch.
     pub from: Option<String>,
     /// What a record does to an existing key: `insert`, `upsert`, `replace`
-    /// or `overwrite`. Defaults to `replace`; `append` and `merge` are
+    /// or `overwrite`. Required. `append` and `merge` are
     /// refused with `insert` and `replace` as their fixes.
-    #[param(value_type = Option<LoadModeSchema>)]
-    pub mode: Option<LoadMode>,
+    #[param(value_type = LoadModeSchema)]
+    pub mode: LoadMode,
     /// On `POST /load/ndjson`, `true` asks for validation only (default `false`).
     /// Older servers can ignore this flag and publish. Use `POST /load/ndjson/check`,
     /// which always validates without writing, regardless of this parameter.

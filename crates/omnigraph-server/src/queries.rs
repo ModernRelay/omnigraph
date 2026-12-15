@@ -48,8 +48,7 @@ pub struct StoredQuery {
 }
 
 impl StoredQuery {
-    /// `true` if the selected declaration contains insert/update/delete
-    /// statements — drives read-vs-mutate routing at invocation time.
+    /// Whether invocation of this declaration takes the mutation route.
     pub fn is_mutation(&self) -> bool {
         self.decl.is_mutation()
     }

@@ -1,6 +1,6 @@
 # issue: 1225
 # red_on: 3e0e467e; both pipeline-route loads planned `edge_ri ... : access probe` for the unindexed Person table.
-# notes: A merge or append edge load checks its endpoints against a node table with no usable BTREE
+# notes: A replace or append edge load checks its endpoints against a node table with no usable BTREE
 # notes: on the key by one projected scan of the id column, not by a probe: an unindexed probe hands
 # notes: Lance one `id IN (every endpoint in the batch)` filter that is copied per fragment for the
 # notes: whole read, so a request's memory grows with fragments times batch (11 GB at 3,400 fragments

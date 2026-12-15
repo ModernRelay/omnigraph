@@ -602,7 +602,7 @@ r1: ok
 A session is `<label>[ x<n>][ on <branch>]: <statement>` at column 0,
 continued on the lines that follow: one query or mutation declaration with
 no parameters, a `branch merge <source> into <target>`, or a `load
-generate: v1 seed: <u64> mode: <append|merge>` recipe on the indented lines
+generate: v1 seed: <u64> mode: <append|replace|upsert>` recipe on the indented lines
 after it, on `main` unless `on <branch>` says otherwise. A block declares
 at most four labels. `x<n>` declares `n` workers `<label>.0` to
 `<label>.<n-1>` with the same statement (a scripted host admits at most 8
@@ -1032,7 +1032,7 @@ one `I32`, `I64` or `U32` `@key`; `judged`, after the drain, otherwise.
 `load validate removal` claims the node's `removal`: `scan` when the plan
 finds the committed ids an overwrite removes, `none` when no planned check
 reads them (an empty committed table, a node target no edge type references,
-an edge target, append and merge).
+an edge target, append, upsert or replace).
 `load write` claims the `FragmentWrite` node's mode and adapter.
 `load pipeline` claims one entry of the document's `pipelines` by position:
 its source node, its streaming operators in run order, the sink it drains

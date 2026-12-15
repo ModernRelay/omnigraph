@@ -1,0 +1,1 @@
+- Numeric predicates now compare `-0.0` and `0.0` as equal in projections, filters and mutations. Ordering, grouping and `distinct` still distinguish both signs.

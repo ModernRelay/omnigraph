@@ -243,3 +243,29 @@ query moved() { match { $p: Person, $p.name = "eve" or $p.name = "fay" } return 
 p.name: String
 p.age: I32?
 p.city: String?
+
+--- mutate
+query shared_badge() {
+  match { $p: Person, $p.name in ["eve", "fay"] }
+  update $p set { city: "oslo" }
+  insert Badge { owner: "shared" }
+}
+
+--- expect affected: nodes=3 edges=0
+
+--- mutate
+query shared_badge_again() {
+  match { $p: Person, $p.name in ["eve", "fay"], length($p.name) = 3 }
+  update $p set { city: "oslo" }
+  upsert Badge { owner: "shared" }
+}
+
+--- expect affected: nodes=3 edges=0
+
+--- mutate
+query present_badge() {
+  match { $b: Badge, $b is not null, $b.owner = "shared" }
+  delete $b
+}
+
+--- expect affected: nodes=1 edges=0

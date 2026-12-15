@@ -153,7 +153,7 @@ async fn load_append_rejects_existing_id_without_update() {
 }
 
 /// RFC-023's in-memory keyed adapter has a hard 8,192-row ceiling per
-/// Append/Merge attempt. The boundary is inclusive; one row over must fail
+/// Append/Replace attempt. The boundary is inclusive; one row over must fail
 /// before recovery is armed or either graph/table visibility moves. Overwrite
 /// uses Lance's replacement transaction rather than the keyed adapter, so the
 /// canonical strict graph-batch boundary must not impose that row ceiling.
@@ -1079,7 +1079,7 @@ node Thing {
 }
 
 #[tokio::test]
-async fn load_merge_upserts_existing_and_inserts_new() {
+async fn load_replace_replaces_existing_and_inserts_new() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = helpers::session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
@@ -1091,8 +1091,8 @@ async fn load_merge_upserts_existing_and_inserts_new() {
 
     assert_eq!(count_rows(&db, "node:Person").await, 2);
 
-    // Merge: Alice updated to age=31, Charlie is new
-    let merge_data = r#"{"type": "Person", "data": {"name": "Alice", "age": 31}}
+    // Replace: Alice updated to age=31, Charlie is new
+    let replace_data = r#"{"type": "Person", "data": {"name": "Alice", "age": 31}}
 {"type": "Person", "data": {"name": "Charlie", "age": 35}}"#;
     db.load_jsonl(merge_data, LoadMode::Replace).await.unwrap();
 
@@ -1135,7 +1135,7 @@ async fn load_merge_upserts_existing_and_inserts_new() {
 /// semantics with strict native duplicate matching; genuine source duplicates
 /// remain rejected by `loader_rejects_intra_batch_duplicate_keys`.
 #[tokio::test]
-async fn load_merge_repeated_against_overlapping_keys_succeeds() {
+async fn load_replace_repeated_against_overlapping_keys_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let schema = r#"
@@ -1169,12 +1169,12 @@ node Thing {
 
     db.load_jsonl(&delta, LoadMode::Replace)
         .await
-        .expect("first merge must succeed");
+        .expect("first replacement must succeed");
     assert_eq!(count_rows(&db, "node:Thing").await, 55);
 
     db.load_jsonl(&delta, LoadMode::Replace)
         .await
-        .expect("second merge against same keys must succeed");
+        .expect("second replacement against same keys must succeed");
     assert_eq!(count_rows(&db, "node:Thing").await, 55);
 }
 
@@ -1429,12 +1429,12 @@ query insert_item($slug: String, $a: String, $b: String) {
     assert_eq!(count_rows(&reopened, "node:Item").await, 2);
 }
 
-/// Repeated merge loads remain valid after explicit index reconciliation.
+/// Repeated replace loads remain valid after explicit index reconciliation.
 /// The stale-index native route behind lance-format/lance#6877 is pinned by
 /// the staged-table known-present-update owner; load upserts use the sealed
 /// adapter's filter-bearing route even when an index exists.
 #[tokio::test]
-async fn load_merge_repeated_with_index_rebuilds_succeeds() {
+async fn load_replace_repeated_with_index_rebuilds_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let schema = r#"
@@ -1455,7 +1455,7 @@ node Thing {
     }
     db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
 
-    // Build the key index explicitly before exercising the merge loads.
+    // Build the key index explicitly before exercising the replace loads.
     db.ensure_indices_as(None).await.unwrap();
 
     let mut delta = String::new();
@@ -1468,11 +1468,11 @@ node Thing {
 
     db.load_jsonl(&delta, LoadMode::Replace)
         .await
-        .expect("first merge after ensure_indices must succeed");
+        .expect("first replacement after ensure_indices must succeed");
     db.ensure_indices_as(None).await.unwrap();
     db.load_jsonl(&delta, LoadMode::Replace)
         .await
-        .expect("second merge after ensure_indices must succeed");
+        .expect("second replacement after ensure_indices must succeed");
     assert_eq!(count_rows(&db, "node:Thing").await, 55);
 }
 

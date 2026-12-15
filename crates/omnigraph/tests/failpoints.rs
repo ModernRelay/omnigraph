@@ -1325,7 +1325,12 @@ async fn rfc023_effect_free_conflict_is_typed_or_fully_reprepared() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
         let db = Arc::new(helpers::session(
-            Omnigraph::init(&uri, RFC023_KEY_SCHEMA).await.unwrap(),
+            Omnigraph::init(
+                &uri,
+                "node Person { name: String @key\n score: I32\n sibling: I32?\n }",
+            )
+            .await
+            .unwrap(),
         ));
         let probes = MergeWriteProbes::default();
 
@@ -1350,7 +1355,7 @@ async fn rfc023_effect_free_conflict_is_typed_or_fully_reprepared() {
             run_rfc023_external_writer(
                 external_uri,
                 mode,
-                r#"{"type":"Person","data":{"name":"racer","score":1}}"#.to_string(),
+                r#"{"type":"Person","data":{"name":"racer","score":1,"sibling":17}}"#.to_string(),
             )
         })
         .await
@@ -1401,6 +1406,14 @@ async fn rfc023_effect_free_conflict_is_typed_or_fully_reprepared() {
             "{case}: an exact effect-free conflict must retire its Armed sidecar"
         );
         assert_eq!(count_rows(&db, "node:Person").await, 1);
+        if mode == LoadMode::Upsert {
+            // The first attempt saw a miss. The retry must read the winner
+            // rather than reuse the nulls of that earlier new-row image.
+            assert_eq!(
+                collect_i32_column(&read_table(&db, "node:Person").await, "sibling"),
+                vec![17]
+            );
+        }
         assert_eq!(
             collect_i32_column(&read_table(&db, "node:Person").await, "score"),
             vec![expected_score],
@@ -2088,13 +2101,13 @@ async fn update_of_a_fragment_optimize_rewrote_meanwhile_prepares_again_under_th
 }
 
 /// Issue #1331: an upsert of a row in a fragment the `optimize` publication
-/// rewrote, a keyed insert of an existing key or a load merge, cannot be
+/// rewrote, a keyed upsert or a replacement load, cannot be
 /// carried either; it prepares again once, under the writer gates, and
 /// commits the new value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn upsert_of_a_row_optimize_rewrote_meanwhile_prepares_again_once_issue_1331() {
-    for kind in ["keyed insert", "load merge"] {
+    for kind in ["keyed upsert", "load replace"] {
         let _scenario = FailScenario::setup();
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(init_and_load(&dir).await);
@@ -2103,11 +2116,11 @@ async fn upsert_of_a_row_optimize_rewrote_meanwhile_prepares_again_once_issue_13
         let write = {
             let db = Arc::clone(&db);
             async move {
-                if kind == "keyed insert" {
+                if kind == "keyed upsert" {
                     mutate_main(
                         &db,
-                        MUTATION_QUERIES,
-                        "insert_person",
+                        "query amend($name: String, $age: I32) { upsert Person { name: $name, age: $age } }",
+                        "amend",
                         &mixed_params(&[("$name", "early-0")], &[("$age", 77)]),
                     )
                     .await

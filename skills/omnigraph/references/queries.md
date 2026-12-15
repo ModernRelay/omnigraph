@@ -22,7 +22,7 @@ Writing `.gq` query files in Omnigraph.
 ## File Organization
 
 - One `.gq` file per primary node type (`signals.gq`, `patterns.gq`, `elements.gq`)
-- One `mutations.gq` file for all insert/update/delete queries
+- One `mutations.gq` file for all mutation queries
 - Put query files in `queries/`, then declare `graphs.<id>.queries: queries/` in
   `cluster.yaml`; cluster mode does not scan an undeclared directory.
 
@@ -119,6 +119,11 @@ exactly the rows the tests written before it keep, as does a `from` or an
 `optional` over one, so it fails (`E1`, `E2`, `E3`, `E5`, `E6`) on rows only a
 later test removes: write that test first, guard it with `if(cond, value, 0)`
 or write it in `return`, which runs after every element.
+Numeric predicates treat `-0.0` and `0.0` as equal. Sorting, grouping and
+`distinct` distinguish them. With an integer property, `$p.n in [9007199254740993, 2.0]`
+compares the integer exactly and the float as `F64`, just like two scalar
+equalities. A list parameter uses its declared element type.
+
 Arithmetic (`+ - * / %`, unary `-`), `if` and `coalesce` widen two numeric
 types to their common one: the wider integer, `I64` for `U32` with a signed
 integer, `F64` for an integer or `F32` with a float. An integer literal,

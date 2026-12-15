@@ -1,6 +1,6 @@
 mod sort_input;
 
-use crate::storage_layer::WriteBudget;
+use crate::storage_layer::{PendingProjection, WriteBudget};
 use arrow_array::{
     Array, ArrayRef, LargeBinaryArray, RecordBatch, StringArray, StructArray, UInt64Array,
     builder::StringBuilder,
@@ -6969,12 +6969,9 @@ impl TableStore {
     /// of Lance's merge plans, making physical index presence a performance
     /// detail rather than a correctness precondition.
     ///
-    /// `omit_blob_columns` names Blob columns the caller replaces wholesale
-    /// (an update's assigned Blobs). Their old cells are never taken, probed,
-    /// authorized or read, and both sides return the dataset's schema without
-    /// them, in schema order. Every other Blob column is carried: a stored
-    /// external reference there must pass the graph's external Blob policy,
-    /// and a refusal names the row as [`OmniError::StoredExternalBlobDenied`].
+    /// Updates replace whole Blob columns. Sparse upserts also project
+    /// away wholly supplied scalar/vector columns, and mask replaced Blob
+    /// cells before inspecting the descriptors of a mixed batch.
     pub async fn scan_with_pending_materialized_blobs(
         &self,
         committed_ds: &Dataset,
@@ -6982,36 +6979,76 @@ impl TableStore {
         pending_schema: Option<SchemaRef>,
         filter: Option<Expr>,
         key_column: Option<&str>,
-        omit_blob_columns: &[&str],
+        projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>> {
-        let blob_columns = committed_ds
+        let omitted = match &projection {
+            PendingProjection::ReplaceBlobs(names) => {
+                if let Some(unknown) = names.iter().find(|name| {
+                    !committed_ds
+                        .schema()
+                        .fields
+                        .iter()
+                        .any(|f| f.is_blob() && f.name == **name)
+                }) {
+                    return Err(OmniError::manifest_internal(format!(
+                        "cannot omit '{unknown}' from a Blob-materializing scan: it is not a Blob column"
+                    )));
+                }
+                names.to_vec()
+            }
+            PendingProjection::Upsert { supplied, .. } => supplied
+                .iter()
+                .filter(|(name, mask)| Some(*name) != key_column && mask.true_count() == mask.len())
+                .map(|(name, _)| *name)
+                .collect(),
+        };
+        let kept = committed_ds
             .schema()
             .fields
             .iter()
-            .filter(|field| field.is_blob())
-            .map(|field| field.name.clone())
+            .filter(|f| !omitted.contains(&f.name.as_str()))
+            .map(|f| f.name.as_str())
             .collect::<Vec<_>>();
-        if let Some(unknown) = omit_blob_columns
+        let pending_projection = (!omitted.is_empty()).then_some(kept.as_slice());
+        if !committed_ds
+            .schema()
+            .fields
             .iter()
-            .find(|name| !blob_columns.iter().any(|blob| blob == *name))
+            .any(|field| field.is_blob())
         {
-            return Err(OmniError::manifest_internal(format!(
-                "cannot omit '{unknown}' from a Blob-materializing scan: it is not a Blob column"
-            )));
-        }
-        if blob_columns.is_empty() {
             return self
                 .scan_with_pending(
                     committed_ds,
                     pending_batches,
                     pending_schema,
-                    None,
+                    pending_projection,
                     filter,
                     key_column,
                     budget,
                 )
                 .await;
+        }
+        let mut carried = if omitted.is_empty() {
+            committed_ds.schema().clone()
+        } else {
+            committed_ds
+                .schema()
+                .project(&kept)
+                .map_err(OmniError::lance_internal)?
+        };
+        // A masked descriptor is a transient null even for a required field.
+        // The caller restores each replaced value before validation.
+        if let PendingProjection::Upsert { supplied, .. } = &projection {
+            for field in &mut carried.fields {
+                if field.is_blob()
+                    && supplied
+                        .iter()
+                        .any(|(name, mask)| *name == field.name && mask.true_count() != 0)
+                {
+                    field.nullable = true;
+                }
+            }
         }
 
         // Select the matched rows without blob columns, retaining stable
@@ -7024,8 +7061,7 @@ impl TableStore {
         // `filtered_scan_projects_blob_descriptors_on_indexed_multi_fragment_table`).
         // Payload I/O remains proportional to matched rows and independent of
         // which merge/index plan Lance selects later.
-        let non_blob_columns = committed_ds
-            .schema()
+        let non_blob_columns = carried
             .fields
             .iter()
             .filter(|field| !field.is_blob())
@@ -7034,22 +7070,6 @@ impl TableStore {
         let pending_keys = match key_column {
             Some(key_col) => collect_string_column_values(pending_batches, key_col)?,
             None => std::collections::HashSet::new(),
-        };
-        let (carried, pending_projection) = if omit_blob_columns.is_empty() {
-            (committed_ds.schema().clone(), None)
-        } else {
-            let kept = committed_ds
-                .schema()
-                .fields
-                .iter()
-                .filter(|field| !omit_blob_columns.contains(&field.name.as_str()))
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>();
-            let carried = committed_ds
-                .schema()
-                .project(&kept)
-                .map_err(OmniError::lance_internal)?;
-            (carried, Some(kept))
         };
         let pending = if pending_batches.is_empty() {
             Vec::new()
@@ -7132,7 +7152,7 @@ impl TableStore {
             // can share buffers with rows it does not contain, so measure a
             // copy of the matched rows, as `PendingScanAccount::retain` does.
             let batch = copy_batch_range(&batch, 0, batch.num_rows())?;
-            let non_blob_bytes = non_blob_column_bytes(committed_ds, &batch)?;
+            let non_blob_bytes = non_blob_column_bytes(&carried, &batch)?;
             account.remaining_bytes_after(non_blob_bytes)?;
             let payload_budget = account.write_budget.bytes() - account.payload_bytes;
 
@@ -7151,6 +7171,24 @@ impl TableStore {
                 .take_rows(&row_ids, carried.clone())
                 .await
                 .map_err(OmniError::storage)?;
+            // A full-row merge rewrites a carried URI as managed bytes.
+            // Refuse before authorization or network I/O when the caller
+            // promised that an omitted property would retain its reference.
+            let descriptors = if let PendingProjection::Upsert { rows, supplied } = &projection {
+                let descriptors =
+                    mask_replaced_blobs(&carried, descriptors, key_column, rows, supplied)?;
+                let mut selection = PersistedBlobSelection::default();
+                selection.include_batch(&descriptors)?;
+                if selection.external_cell_count() != 0 {
+                    return Err(OmniError::manifest(format!(
+                        "upsert on '{}' cannot preserve an omitted external Blob in a row rewrite. Use a column update or supply a complete replacement",
+                        account.table_key()
+                    )));
+                }
+                descriptors
+            } else {
+                descriptors
+            };
             let materialized = match self
                 .materialize_blob_batch_with_row_ids(
                     committed_ds,
@@ -7258,7 +7296,7 @@ impl TableStore {
                         None,
                         Some(filter),
                         Some(&request.id_column),
-                        &[],
+                        PendingProjection::ReplaceBlobs(&[]),
                         budget,
                     )
                     .await?;
@@ -8089,7 +8127,7 @@ pub struct UpdateMatches {
 
 /// Bytes per row of a fixed-width vector column (`FixedSizeList` of a
 /// primitive), `None` for any other type.
-fn fixed_width_row_bytes(data_type: &arrow_schema::DataType) -> Option<u64> {
+pub(crate) fn fixed_width_row_bytes(data_type: &arrow_schema::DataType) -> Option<u64> {
     match data_type {
         arrow_schema::DataType::FixedSizeList(item, length) => {
             let width = item.data_type().primitive_width()?;
@@ -8262,11 +8300,56 @@ impl PendingScanAccount {
     }
 }
 
+/// Align input presence to the actual scan order. Masking the descriptor
+/// parent suppresses both URI preflight and managed payload reads, without
+/// issuing a fresh table scan for every combination of omitted properties.
+fn mask_replaced_blobs(
+    carried: &LanceSchema,
+    descriptors: RecordBatch,
+    id: Option<&str>,
+    rows: &std::collections::HashMap<&str, usize>,
+    supplied: &[(&str, &arrow_array::BooleanArray)],
+) -> Result<RecordBatch> {
+    let keys = id
+        .and_then(|name| descriptors.column_by_name(name))
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        .ok_or_else(|| OmniError::manifest_internal("upsert descriptor scan missing id"))?;
+    let input = keys
+        .iter()
+        .map(|key| {
+            key.and_then(|key| rows.get(key).copied()).ok_or_else(|| {
+                OmniError::manifest_internal("upsert descriptor scan returned unknown id")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut fields = descriptors.schema().fields().to_vec();
+    let mut columns = descriptors.columns().to_vec();
+    for field in carried.fields.iter().filter(|field| field.is_blob()) {
+        let Some((_, mask)) = supplied
+            .iter()
+            .find(|(name, mask)| *name == field.name && mask.true_count() != 0)
+        else {
+            continue;
+        };
+        let index = descriptors
+            .schema()
+            .index_of(&field.name)
+            .map_err(OmniError::arrow_internal)?;
+        let replace =
+            arrow_array::BooleanArray::from_iter(input.iter().map(|&row| Some(mask.value(row))));
+        fields[index] = Arc::new(fields[index].as_ref().clone().with_nullable(true));
+        columns[index] = arrow_select::nullif::nullif(columns[index].as_ref(), &replace)
+            .map_err(OmniError::arrow_internal)?;
+    }
+    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+        .map_err(OmniError::arrow_internal)
+}
+
 /// Exact Arrow bytes already present in the eventual logical output before
 /// blob payload arrays are rebuilt. This lets the blob-size preflight consume
 /// only the true remaining table budget before any `BlobFile::read`.
-fn non_blob_column_bytes(ds: &Dataset, batch: &RecordBatch) -> Result<u64> {
-    ds.schema()
+fn non_blob_column_bytes(schema: &LanceSchema, batch: &RecordBatch) -> Result<u64> {
+    schema
         .fields
         .iter()
         .filter(|field| !field.is_blob())

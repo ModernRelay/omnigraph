@@ -5337,7 +5337,7 @@ impl Ctx<'_> {
                     params: params.clone(),
                     bindings: bindings.clone(),
                 });
-                let out = self.read_decl(decl);
+                let out = crate::stack::deep(|| self.read_decl(decl));
                 self.frames.pop();
                 let Rel {
                     term, ty, shaped, ..

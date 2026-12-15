@@ -1125,8 +1125,8 @@ pub(crate) fn access_body(
 ///
 /// Designed for ad-hoc exploration and AI-agent tool-use: short field
 /// names (`query`, `name`) match the CLI `-e` flag and the GQ `query`
-/// keyword. Mutations (`insert`/`update`/`delete`) are rejected with 400
-/// -- use `POST /mutate` for writes. Select a branch or snapshot and obtain
+/// keyword. Mutations receive HTTP 400. Use `POST /mutate` for writes.
+/// Select a branch or snapshot and obtain
 /// the pinned graph-commit token with the response. Cedar authorizes Read for
 /// read queries and Change for `explain load csv`.
 ///
@@ -2186,7 +2186,7 @@ pub(crate) async fn run_query(
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
     if query_decl.is_mutation() {
         return Err(ApiError::bad_request(format!(
-            "query '{}' contains mutations (insert/update/delete); use POST /mutate for write queries",
+            "query '{}' contains mutations. Use POST /mutate for write queries",
             query_decl.name
         )));
     }
@@ -2801,7 +2801,7 @@ async fn run_json_load(
 ) -> std::result::Result<LoadReportOutput, ApiError> {
     let branch = request.branch.unwrap_or_else(|| "main".to_string());
     let from = request.from;
-    let mode = request.mode.unwrap_or(omnigraph::loader::LoadMode::Replace);
+    let mode = request.mode;
     let actor_arc = actor
         .map(|actor| Arc::clone(&actor.actor_id))
         .unwrap_or_else(|| Arc::<str>::from("anonymous"));
@@ -3099,7 +3099,7 @@ async fn run_ndjson_load(
         .ok_or_else(|| ApiError::internal("missing ingress reservation"))?;
     let branch = query.branch.unwrap_or_else(|| "main".to_string());
     let from = query.from;
-    let mode = query.mode.unwrap_or(omnigraph::loader::LoadMode::Replace);
+    let mode = query.mode;
     let options = omnigraph::loader::LoadOptions {
         check: route.check_only(query.check),
         on_error: match query.on_error.unwrap_or(api::LoadOnError::Fail) {

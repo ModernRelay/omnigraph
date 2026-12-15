@@ -62,9 +62,9 @@ codes! {
     T7 = "assignment or comparison operands are invalid";
     T8 = "an aggregate argument is invalid for the aggregate function";
     T9 = "grouping is invalid or a negation block is uncorrelated";
-    T10 = "insert has no assignment";
+    T10 = "a mutation has an invalid target or no assignments";
     T11 = "a mutation property or meta-field is unavailable in this context";
-    T12 = "insert omits a required property";
+    T12 = "a mutation omits a required property or edge endpoint";
     T13 = "duplicate assignment";
     T15 = "traversal hop bounds or nearest operands are invalid";
     // T16 is withdrawn: `update` takes an edge variable as it takes a node

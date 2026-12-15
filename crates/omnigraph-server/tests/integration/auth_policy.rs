@@ -764,7 +764,8 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
         vec![HeaderValue::from_static("0.11")],
         vec![HeaderValue::from_static("0.12")],
         vec![HeaderValue::from_static("0.13")],
-        vec![HeaderValue::from_static("0.15")],
+        vec![HeaderValue::from_static("0.14")],
+        vec![HeaderValue::from_static("0.16")],
         vec![HeaderValue::from_str(&format!("{HTTP_API_CONTRACT}, {HTTP_API_CONTRACT}")).unwrap()],
         vec![
             HeaderValue::from_static(HTTP_API_CONTRACT),
@@ -4373,13 +4374,16 @@ rules:
             ("POST /mutate", post("/mutate", mutate(main))),
             (
                 "POST /load",
-                post("/load", json!({"branch": main, "data": person})),
+                post(
+                    "/load",
+                    json!({"branch": main, "mode": "insert", "data": person}),
+                ),
             ),
             (
                 "POST /load from",
                 post(
                     "/load",
-                    json!({"branch": "fresh", "from": main, "data": person}),
+                    json!({"branch": "fresh", "from": main, "mode": "insert", "data": person}),
                 ),
             ),
             (

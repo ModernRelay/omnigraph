@@ -12,11 +12,12 @@ environments:
 node Person {
     slug: String @key
     age: I32 @index
+    n: I64? @index
 }
 
 --- seed
-{"type":"Person","data":{"slug":"alpha","age":11}}
-{"type":"Person","data":{"slug":"beta","age":22}}
+{"type":"Person","data":{"slug":"alpha","age":11,"n":9007199254740993}}
+{"type":"Person","data":{"slug":"beta","age":22,"n":9007199254740992}}
 
 --- query
 query reversed() {
@@ -63,3 +64,30 @@ p.slug: String
 --- expect plan
 scan Person as $p: access index_probe __id
 pass key_to_id
+
+--- query
+query mixed_precision() {
+    match { $p: Person, $p.n in [9007199254740993, 2.0] }
+    return { $p.slug }
+}
+--- expect unordered
+{"p.slug":"alpha"}
+--- expect shape
+p.slug: String
+
+--- mutate
+query update_one_neighbor() {
+    match { $p: Person, $p.n in [9007199254740993, 2.0] }
+    update $p set { age: 99 }
+}
+--- expect affected: nodes=1 edges=0
+
+--- query
+query untouched_neighbor() {
+    match { $p: Person, $p.slug = "beta" }
+    return { $p.age }
+}
+--- expect unordered
+{"p.age":22}
+--- expect shape
+p.age: I32

@@ -1,5 +1,5 @@
 # issue: none
-# notes: A failure after main's __manifest commit surfaces as an error while the write is already durable. The same handle sees the row exactly once, a retry of the keyed insert adds no row, and an update lands and survives restart.
+# notes: A failure after main's __manifest commit surfaces as an error while the write is already durable. The same handle sees the row exactly once, a retry of the keyed upsert adds no row, and an update lands and survives restart.
 
 --- runner
 timeout_ms: 10000

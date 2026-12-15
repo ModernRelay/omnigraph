@@ -856,7 +856,17 @@ fn a_called_read_is_typed_once_however_often_it_is_called() {
     }
     reads.reverse();
     let source = reads.join("\n");
-    let checked = check(&source);
+    // Keep this independent of the test runner's RUST_MIN_STACK.
+    let checked = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn({
+            let source = source.clone();
+            move || check(&source)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
     assert!(
         checked.iter().all(|(_, c)| c.is_ok()),
         "every read in the chain is accepted"

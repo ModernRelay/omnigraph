@@ -1539,7 +1539,7 @@ async fn diverge(
         };
         if split.updates > 0 {
             // The public mutation grammar intentionally refuses edge updates.
-            // A Merge load with the same explicit edge id is the supported
+            // A Replace load with the same explicit edge id is the supported
             // keyed replacement path, and produces the same ordinary table
             // history the measured branch merge consumes.
             let start = match side {

@@ -798,6 +798,131 @@ edge Has: Doc -> Tag
     assert_eq!(head_commit_id(uri).await, head);
 }
 
+/// Rust: both JSON load doors and the check/skip receipts, including the
+/// original line numbers after errors discovered by the snapshot lookup.
+// contract: write:8, write:5, E2, E3
+#[tokio::test]
+async fn load_upsert_fills_only_omissions_before_check_and_skip_issue_1278() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome, OnError};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let schema = r#"
+node Doc { slug: String @key title: String note: String? }
+edge Cites: Doc -> Doc { weight: I64 note: String? @key(@src, @dst) }
+node Unkeyed { title: String }
+"#;
+    let db = helpers::session(Omnigraph::init(uri, schema).await.unwrap());
+    db.load_jsonl(
+        r#"{"type":"Doc","data":{"slug":"one","title":"first","note":"old"}}
+{"type":"Doc","data":{"slug":"two","title":"second","note":"keep"}}
+{"edge":"Cites","from":"one","to":"two","data":{"weight":3,"note":"old"}}"#,
+        LoadMode::Insert,
+    )
+    .await
+    .unwrap();
+    let head = head_commit_id(uri).await;
+    let incomplete = r#"{"type":"Doc","data":{"slug":"new"}}"#;
+    let explicit_null = r#"{"type":"Doc","data":{"slug":"one","title":null}}"#;
+    let unkeyed = r#"{"type":"Unkeyed","id":"id1","data":{"title":"first"}}"#;
+    let invalid = r#"{"type":"Doc","data":{"slug":"one","note":42}}"#;
+    let duplicate = r#"{"type":"Doc","data":{"slug":"one","note":null,"note":"second"}}"#;
+    let wrong_id = r#"{"edge":"Cites","from":"one","to":"two","id":"wrong","data":{"weight":4}}"#;
+    for (fault, field) in [
+        (incomplete, "title"),
+        (explicit_null, "title"),
+        (unkeyed, "@key"),
+        (invalid, "note"),
+        (duplicate, "duplicate JSON member"),
+        (wrong_id, "explicit id"),
+    ] {
+        let source = format!(
+            "{}\n{fault}",
+            r#"{"type":"Doc","id":"two","data":{"slug":"two","title":"must not publish"}}"#
+        );
+        for strict in [false, true] {
+            let error = if strict {
+                db.load_graph_batch("main", &source, LoadMode::Upsert).await
+            } else {
+                db.load_jsonl(&source, LoadMode::Upsert).await
+            }
+            .unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
+        }
+    }
+    assert_eq!(head_commit_id(uri).await, head);
+    let source = [
+        r#"{"type":"Doc","data":{"slug":"bad","title":1}}"#,
+        r#"{"type":"Doc","data":{"slug":"one","note":null}}"#,
+        incomplete,
+        r#"{"edge":"Cites","from":"new","to":"one","data":{"weight":2}}"#,
+        r#"{"type":"Doc","data":{"slug":"two","title":"retitled"}}"#,
+        r#"{"type":"Doc","data":{"slug":"fresh","title":"added"}}"#,
+        r#"{"edge":"Cites","from":"one","to":"two","data":{"note":"changed"}}"#,
+    ]
+    .join("\n");
+    for check in [true, false] {
+        let options = LoadOptions {
+            check,
+            on_error: OnError::Skip { max_rejected: 3 },
+        };
+        let outcome = db
+            .load_graph_batch_with_options_as(
+                "main",
+                None,
+                &source,
+                LoadMode::Upsert,
+                None,
+                options,
+            )
+            .await
+            .unwrap();
+        let diagnostics = match outcome {
+            LoadOutcome::Checked(report) if check => {
+                assert_eq!(head_commit_id(uri).await, head);
+                report.diagnostics
+            }
+            LoadOutcome::Published(report) if !check => {
+                assert_eq!(report.result.nodes_loaded["Doc"], 3);
+                assert_eq!(report.result.edges_loaded["Cites"], 1);
+                report.diagnostics
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        let rejected = diagnostics.rejected;
+        assert_eq!(
+            rejected.iter().map(|r| r.line).collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        assert!(rejected[1].reason.contains("title"));
+        assert_eq!(rejected[2].reason, "endpoint rejected at line 3");
+    }
+    // The compatibility reader uses the same mask rules as strict NDJSON.
+    db.load_jsonl(
+        r#"{"type":"Doc","id":"two",
+            "data":{"slug":"two","title":"final"}}
+{"edge":"Cites","from":"one","to":"two","id":"[\"one\",\"two\"]","data":{"weight":4}}"#,
+        LoadMode::Upsert,
+    )
+    .await
+    .unwrap();
+    let result = query_main(
+        &db,
+        r#"query verify() { match {
+            $a: Doc, $a.title = "first",
+            $a.note is null,
+            $a $e:cites $b,
+            $e.note = "changed",
+            $e.weight = 4,
+            $b.note = "keep"
+        } return { $b.title } }"#,
+        "verify",
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_column_sorted(&result), ["final"]);
+}
+
 /// A `skip` load that rejects every record publishes no commit and says so: the outcome is
 /// `NothingAccepted`, the head does not move, and the rejects are reported. A load of no records at
 /// all still publishes its empty commit (`G6`).
@@ -2146,7 +2271,7 @@ async fn explain_load_answers_the_plan_without_reading_the_source() {
 }
 
 /// One probe per statement in every mode; the payload reads are the route's:
-/// append and merge capture once and every attempt parses it, overwrite reads
+/// append, replace and upsert capture once and every attempt parses it, overwrite reads
 /// the head range then its one partition's one piece. Rust: process counters.
 #[tokio::test]
 async fn load_csv_statement_probes_and_reads_its_source_once() {
@@ -3613,7 +3738,7 @@ query clear_both($content: Blob?, $preview: Blob?) {
     );
     db.load_jsonl(&whole_rows, LoadMode::Replace)
         .await
-        .expect("a merge load of the whole row never reads the stored cells");
+        .expect("a replace load of the whole row never reads the stored cells");
     for cell in [node("content"), edge("payload")] {
         assert_eq!(
             read_managed_blob_bytes(&db, ReadTarget::branch("main"), cell).await,
@@ -3712,6 +3837,26 @@ query set_content($c: Blob?) {
     let omnigraph::BlobContent::External(stored) = stored.content else {
         panic!("overwrite load must retain the external descriptor");
     };
+    // A narrow upsert uses the same patch under deny. A load that
+    // requires a whole-row rewrite must fail before copying the reference.
+    db.mutate(
+        "main",
+        r#"query retitle() { upsert Document { title: "doc", note: "before" } }"#,
+        "retitle",
+        &params(&[]),
+    )
+    .await
+    .unwrap();
+    let original_head = head_commit_id(&uri).await;
+    let err = db
+        .load_jsonl(
+            r#"{"type":"Document","data":{"title":"doc","note":"unsafe"}}"#,
+            LoadMode::Upsert,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot preserve"), "{err}");
+    assert_eq!(head_commit_id(&uri).await, original_head);
     let before = snapshot_main(&db).await.unwrap();
     let before_manifest = before.graph_manifest_version();
     let before_table = before
@@ -5035,7 +5180,7 @@ query add_person($name: String, $friend: String) {
 /// insert) pointing Alice's WorksAt at Bigco. Cardinality must count
 /// Alice's edges as 1 (the post-merge count), not 2 (committed + pending).
 #[tokio::test]
-async fn load_merge_mode_dedupes_edge_for_cardinality_count() {
+async fn load_replace_mode_dedupes_edge_for_cardinality_count() {
     use omnigraph::loader::LoadMode;
 
     const CARD_SCHEMA: &str = r#"
@@ -5072,17 +5217,17 @@ edge WorksAt: Person -> Company @card(0..1)
     assert_eq!(count_rows(&db, "edge:WorksAt").await, 1);
 }
 
-/// A Merge load whose input has TWO rows with the same edge id must be
+/// A Replace load whose input has TWO rows with the same edge id must be
 /// deduped at cardinality-count time, not just during end-of-query staging. Without
 /// dedup, two pending rows count twice → spurious `@card` violation.
 /// With dedup (last-occurrence-wins, mirroring
 /// `dedupe_merge_batches_by_id`), the pending side counts once.
 ///
-/// This is a separate path from `load_merge_mode_dedupes_edge_for_cardinality_count`
+/// This is a separate path from `load_replace_mode_dedupes_edge_for_cardinality_count`
 /// (which dedupes committed-vs-pending). Here we verify pending-vs-pending
 /// dedup.
 #[tokio::test]
-async fn load_merge_mode_dedupes_within_pending_for_cardinality_count() {
+async fn load_replace_mode_dedupes_within_pending_for_cardinality_count() {
     use omnigraph::loader::LoadMode;
 
     const CARD_SCHEMA: &str = r#"
@@ -5105,7 +5250,7 @@ edge WorksAt: Person -> Company @card(0..1)
 "#;
     db.load_jsonl(seed, LoadMode::Overwrite).await.unwrap();
 
-    // Merge load with the SAME edge id twice — the second row supersedes
+    // Replace load with the SAME edge id twice — the second row supersedes
     // the first in the end-of-query dedupe. If pending-counting doesn't
     // dedupe, Alice has 2 pending edges → @card(0..1) trips → load
     // fails. With dedupe, Alice has 1 → load succeeds.
@@ -5114,7 +5259,7 @@ edge WorksAt: Person -> Company @card(0..1)
 "#;
     db.load_jsonl(dup_data, LoadMode::Replace)
         .await
-        .expect("Merge load with within-input dup ids must dedupe pending count");
+        .expect("Replace load with within-input dup ids must dedupe pending count");
 
     // Exactly one WorksAt edge after the dedup; the second row wins
     // (last-occurrence) so dst should be Bigco.
@@ -5270,6 +5415,167 @@ query upsert_then_replace_blob(
     )
     .await;
     assert_eq!(&blob[..], b"last write wins");
+}
+
+/// GQT checks the scalar/vector result. Read the managed payload through
+/// the public Blob API and ensure a narrow node upsert leaves it unread.
+#[tokio::test]
+async fn omitted_managed_blob_survives_keyed_writes_issue_1278() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(
+            uri,
+            "node Doc { slug: String @key\n title: String\n file: Blob?\n }",
+        )
+        .await
+        .unwrap(),
+    );
+    let bytes = vec![0x5a; 300_000];
+    let file = format!(
+        "base64:{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
+    let rows = ["a", "b"].map(|slug| {
+        serde_json::json!({"type":"Doc","data":{"slug":slug,"title":"old","file":file}}).to_string()
+    });
+    db.load_jsonl(&rows.join("\n"), LoadMode::Insert)
+        .await
+        .unwrap();
+
+    let probes = omnigraph::instrumentation::MergeWriteProbes::default();
+    omnigraph::instrumentation::with_merge_write_probes(
+        probes.clone(),
+        db.mutate(
+            "main",
+            r#"query title() { upsert Doc { slug: "a", title: "changed" } }"#,
+            "title",
+            &params(&[]),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probes.blob_payload_read_calls(), 0);
+    let read = |key: &str| node_blob_cell("Doc", key, "file");
+    assert_eq!(
+        &read_managed_blob_bytes(&db, ReadTarget::branch("main"), read("a")).await[..],
+        &bytes
+    );
+
+    // The two records omit different columns. Never read or carry a Blob
+    // that an explicit null clears on a different row of the same batch.
+    let probes = omnigraph::instrumentation::MergeWriteProbes::default();
+    omnigraph::instrumentation::with_merge_write_probes(
+        probes.clone(),
+        db.load_jsonl(
+            r#"{"type":"Doc","data":{"slug":"a","file":null}}
+{"type":"Doc","data":{"slug":"b","title":"via load"}}"#,
+            LoadMode::Upsert,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probes.blob_payload_read_calls(), 1);
+    assert!(
+        db.read_blob_at(ReadTarget::branch("main"), read("a"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        &read_managed_blob_bytes(&db, ReadTarget::branch("main"), read("b")).await[..],
+        &bytes
+    );
+
+    db.mutate(
+        "main",
+        r#"query replace_b() { replace Doc { slug: "b", title: "whole" } }"#,
+        "replace_b",
+        &params(&[]),
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.read_blob_at(ReadTarget::branch("main"), read("b"))
+            .await
+            .is_err()
+    );
+
+    // Export omits nulls. Replaying a snapshot over populated rows requires
+    // whole-row replacement. The same bytes as a patch keep the old file.
+    let snapshot = db.export_jsonl("main", &[]).await.unwrap();
+    db.load_jsonl(&rows[0], LoadMode::Replace).await.unwrap();
+    db.load_jsonl(&snapshot, LoadMode::Upsert).await.unwrap();
+    assert_eq!(
+        &read_managed_blob_bytes(&db, ReadTarget::branch("main"), read("a")).await[..],
+        &bytes
+    );
+    db.load_jsonl(&snapshot, LoadMode::Replace).await.unwrap();
+    assert_eq!(db.export_jsonl("main", &[]).await.unwrap(), snapshot);
+}
+
+/// A load must stop before reading a second table's carried payload.
+/// Only a read probe can distinguish this from rejecting at staging.
+#[tokio::test]
+async fn load_upsert_limits_carried_blobs_before_reading_next_table_issue_1278() {
+    use base64::Engine as _;
+    use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
+    use omnigraph::settings::{SettingId, SettingValue, Source};
+
+    let dir = tempfile::tempdir().unwrap();
+    let schema = r#"
+node Doc { slug: String @key file: Blob? }
+node Photo { slug: String @key file: Blob? }
+edge Shows: Doc -> Photo { file: Blob? @key(@src, @dst) }
+"#;
+    let mut db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), schema)
+            .await
+            .unwrap(),
+    );
+    let file = format!(
+        "base64:{}",
+        base64::engine::general_purpose::STANDARD.encode(vec![5_u8; 300_000])
+    );
+    let seed = [
+        serde_json::json!({"type":"Doc","data":{"slug":"d","file":file}}),
+        serde_json::json!({"type":"Photo","data":{"slug":"p","file":file}}),
+        serde_json::json!({"edge":"Shows","from":"d","to":"p","data":{"file":file}}),
+    ]
+    .map(|row| row.to_string())
+    .join("\n");
+    db.load_jsonl(&seed, LoadMode::Insert).await.unwrap();
+    let before = version_main(&db).await.unwrap();
+    db.set(
+        SettingId::WriteMaxBytes,
+        &SettingValue::Integer(500_000),
+        Source::File,
+    )
+    .unwrap();
+    for next in [
+        r#"{"type":"Photo","data":{"slug":"p"}}"#,
+        r#"{"edge":"Shows","from":"d","to":"p"}"#,
+    ] {
+        let source = format!("{}\n{next}", r#"{"type":"Doc","data":{"slug":"d"}}"#);
+        let probes = MergeWriteProbes::default();
+        let error = with_merge_write_probes(
+            probes.clone(),
+            db.load_graph_batch("main", &source, LoadMode::Upsert),
+        )
+        .await
+        .unwrap_err()
+        .into_completion_evidence()
+        .0;
+        assert!(
+            matches!(&error,
+                OmniError::ResourceLimitExceeded { resource, limit: 500_000, actual: 600_000 }
+                if resource == "materialized blob payload bytes"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(probes.blob_payload_read_calls(), 1);
+        assert_eq!(version_main(&db).await.unwrap(), before);
+    }
 }
 
 /// Two Blob properties interleaved with scalars: an update assigns one Blob and
@@ -5786,7 +6092,7 @@ query find_person($name: String) {
 
 /// Regression: iss-merge-rowid-overlap-corrupts-filtered-reads / lance#7444.
 ///
-/// An update-style merge (same-key merge load) reuses the updated rows'
+/// A same-key replace load reuses the updated rows'
 /// stable row ids in the rewritten fragments while the superseded fragment
 /// keeps its full row-id sequence plus a deletion vector — overlapping
 /// cross-fragment id ranges, legal per the Lance row-id-lineage spec. A

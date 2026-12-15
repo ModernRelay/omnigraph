@@ -4,7 +4,7 @@
 //! replaces only the JSON normalization step; admission, staging, validation
 //! and the branch-owned `__manifest` publication are the loader's, unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::ops::Range;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use datafusion::arrow::csv::ReaderBuilder;
 use datafusion::arrow::csv::reader::Format;
 use omnigraph_compiler::SystemColumns;
 use omnigraph_compiler::catalog::{Catalog, EdgeType, NodeType};
-use omnigraph_compiler::query::file::{LoadStmt, LoadStmtMode, LoadTarget};
+use omnigraph_compiler::query::file::{LoadStmt, LoadTarget};
 use omnigraph_compiler::types::{PropType, ScalarType};
 
 use super::{
@@ -64,12 +64,7 @@ impl CsvLoadRequest {
         Self {
             source: stmt.source.clone(),
             target: stmt.target.clone(),
-            mode: match stmt.mode {
-                LoadStmtMode::Overwrite => LoadMode::Overwrite,
-                LoadStmtMode::Insert => LoadMode::Insert,
-                LoadStmtMode::Upsert => LoadMode::Upsert,
-                LoadStmtMode::Replace => LoadMode::Replace,
-            },
+            mode: stmt.mode,
             delimiter: stmt.delimiter,
             header: stmt.header,
             columns: stmt.columns.clone(),
@@ -81,12 +76,7 @@ impl CsvLoadRequest {
         LoadStmt {
             source: self.source.clone(),
             target: self.target.clone(),
-            mode: match self.mode {
-                LoadMode::Overwrite => LoadStmtMode::Overwrite,
-                LoadMode::Insert => LoadStmtMode::Insert,
-                LoadMode::Upsert => LoadStmtMode::Upsert,
-                LoadMode::Replace => LoadStmtMode::Replace,
-            },
+            mode: self.mode,
             delimiter: self.delimiter,
             header: self.header,
             columns: self.columns.clone(),
@@ -126,28 +116,8 @@ pub(crate) struct PreparedCsvBatch {
     pub(crate) is_edge: bool,
     pub(crate) batches: Vec<RecordBatch>,
     pub(crate) rows: usize,
-    /// A `merge` load's properties the source has no column for: every
-    /// record omits them, so an existing key keeps its stored values and the
-    /// batches are on the relaxed schema until those cells are filled.
-    pub(crate) omitted_columns: Vec<String>,
-}
-
-impl PreparedCsvBatch {
-    /// The batches beside the cells their records omit.
-    pub(crate) fn batches_with_omitted_cells(
-        &self,
-    ) -> Vec<(RecordBatch, crate::exec::keep_omitted::OmittedCells)> {
-        self.batches
-            .iter()
-            .map(|batch| {
-                let mut omitted = crate::exec::keep_omitted::OmittedCells::default();
-                for column in &self.omitted_columns {
-                    omitted.push(column, vec![true; batch.num_rows()]);
-                }
-                (batch.clone(), omitted)
-            })
-            .collect()
-    }
+    /// Property columns present in the CSV mapping, even for empty cells.
+    pub(super) supplied: HashSet<String>,
 }
 
 /// The strict batch shape the target's delta carries: the type's own Arrow
@@ -351,44 +321,21 @@ pub(crate) fn prepare_csv_batches(
         )));
     }
 
-    // An `upsert` load keeps what its source omits: a non-key property with no
-    // column is left to the stored row of each existing key. An empty field
-    // is a value, null, which clears it.
-    let omitted_columns = if request.mode == LoadMode::Upsert {
-        let key = match &request.target {
-            LoadTarget::Node(name) => catalog.node_types[name].key.as_ref(),
-            LoadTarget::Edge(name) => catalog.edge_types[name].key.as_ref(),
-        };
-        let leading = if resolved.is_edge { 3 } else { 1 };
-        resolved
-            .arrow_schema
-            .fields()
-            .iter()
-            .skip(leading)
-            .map(|field| field.name())
-            .filter(|name| !key.is_some_and(|key| key.iter().any(|k| k == *name)))
-            .filter(|name| {
-                !resolved.roles.iter().any(
-                    |role| matches!(role, ColumnRole::Property { name: column, .. } if column == *name),
-                )
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let mut relaxed_omitted = crate::exec::keep_omitted::OmittedCells::default();
-    for column in &omitted_columns {
-        relaxed_omitted.push(column, vec![true]);
+    let schema = super::input::input_schema(catalog, &table_key, request.mode)?;
+    let mut supplied = HashSet::new();
+    if request.mode == LoadMode::Upsert {
+        for role in &resolved.roles {
+            if let ColumnRole::Property { name, .. } = role {
+                supplied.insert(name.clone());
+            }
+        }
     }
-    let arrow_schema =
-        crate::exec::keep_omitted::relaxed_schema(&resolved.arrow_schema, &relaxed_omitted);
     let typing = CsvTyping {
         catalog,
         target: &request.target,
         table_key: &table_key,
         properties: resolved.properties,
-        arrow_schema: &arrow_schema,
+        arrow_schema: &schema,
         roles: &resolved.roles,
         is_edge: resolved.is_edge,
     };
@@ -400,7 +347,7 @@ pub(crate) fn prepare_csv_batches(
         is_edge: resolved.is_edge,
         batches,
         rows,
-        omitted_columns,
+        supplied,
     })
 }
 
@@ -1417,7 +1364,7 @@ fn parse_records(
 ) -> Result<Vec<RecordBatch>> {
     let parse_error = |error| csv_parse_error(&request.source, table_key, error);
     let row_limit = match request.mode {
-        LoadMode::Insert | LoadMode::Upsert | LoadMode::Replace => Some(KEYED_WRITE_MAX_ROWS),
+        LoadMode::Insert | LoadMode::Replace | LoadMode::Upsert => Some(KEYED_WRITE_MAX_ROWS),
         LoadMode::Overwrite => None,
     };
     let batch_rows = row_limit
@@ -1758,7 +1705,7 @@ mod tests {
 
     #[test]
     fn keyed_modes_read_the_row_cap_as_one_batch_and_refuse_one_more() {
-        for mode in [LoadMode::Insert, LoadMode::Replace] {
+        for mode in [LoadMode::Insert, LoadMode::Replace, LoadMode::Upsert] {
             let at_cap = key_source(KEYED_WRITE_MAX_ROWS);
             let batches = parse_records(
                 at_cap.as_bytes(),
@@ -2179,7 +2126,7 @@ mod tests {
             super::super::CsvLoadRequest::from_statement(&LoadStmt {
                 source: "s3://bucket/people.csv".to_string(),
                 target: LoadTarget::Node("Person".to_string()),
-                mode: LoadStmtMode::Overwrite,
+                mode: LoadMode::Overwrite,
                 delimiter: b',',
                 header: false,
                 columns: None,

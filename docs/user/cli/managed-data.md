@@ -198,7 +198,7 @@ the same allowance. No setting changes it. An overwrite cannot be split; a
 delete can be split into several commits.
 
 The server allows **30 seconds by default** to receive the entire request
-body ([server settings](../deployment.md)). Use smaller `append` or `merge`
+body ([server settings](../deployment.md)). Use smaller `insert`, `upsert` or `replace`
 batches if uploads approach this deadline. When the server returns HTTP 408
 with `request_timeout` and confirms `effects: none`, `action: retry`, the
 CLI retries the identical batch up to twice with backoff. Attempts and

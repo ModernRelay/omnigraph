@@ -927,14 +927,9 @@ fn openapi_raw_graph_batch_has_ndjson_body_and_logical_result() {
             "#/components/schemas/LoadReportOutput"
         );
         let parameters = operation["parameters"].as_array().unwrap();
-        for name in [
-            "branch",
-            "from",
-            "mode",
-            "check",
-            "on_error",
-            "max_rejected",
-        ] {
+        let mode = parameters.iter().find(|p| p["name"] == "mode").unwrap();
+        assert_eq!(mode["required"], true, "{path}: {mode}");
+        for name in ["branch", "from", "check", "on_error", "max_rejected"] {
             assert!(
                 parameters.iter().any(|parameter| parameter["name"] == name),
                 "raw graph-batch endpoint must document query parameter {name}"

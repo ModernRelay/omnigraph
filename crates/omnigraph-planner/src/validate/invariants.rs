@@ -1719,7 +1719,7 @@ impl Requirements {
     /// the query neither orders nor cuts its rows. A `limit` with no `order`
     /// cuts the tie rule's order alone (RFC, `Cut`).
     fn required_keys(&self) -> Option<Vec<IROrdering>> {
-        let cut_or_ordered = self.ordered || self.limit.is_some();
+        let cut_or_ordered = self.ordered || (self.limit.is_some() && !self.inherited);
         if self.aggregate {
             // A search leads no sort of groups: with no key after it and no
             // `limit` they leave unordered.

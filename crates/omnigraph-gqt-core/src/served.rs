@@ -263,6 +263,7 @@ struct ServerClient {
 #[derive(Deserialize)]
 struct ErrorDetail {
     error: String,
+    diagnostic: Option<Value>,
     #[serde(default)]
     read_set_conflict: Option<Value>,
     #[serde(default)]
@@ -364,9 +365,17 @@ impl ServerClient {
             .disposition
             .as_ref()
             .is_none_or(|disposition| disposition["effects"] == "none");
+        // The local runner includes parse codes. HTTP carries them separately.
+        let error = match (
+            detail.error.strip_prefix("parse error: "),
+            detail.diagnostic.as_ref().and_then(|d| d["code"].as_str()),
+        ) {
+            (Some(message), Some(code)) => format!("parse error: {code}: {message}"),
+            _ => detail.error,
+        };
         Ok(Err(Refusal {
             status,
-            error: detail.error,
+            error,
             lost_read_set: status == reqwest::StatusCode::CONFLICT
                 && detail.read_set_conflict.is_some()
                 && applied_nothing,
@@ -482,7 +491,7 @@ impl ServerClient {
             check: None,
             branch: Some(branch.to_string()),
             from: None,
-            mode: Some(mode),
+            mode,
             data,
         };
         self.post::<_, Value>("/load", &request).await?.map(|_| ())
@@ -814,7 +823,7 @@ impl ServedSession {
                     check: None,
                     branch: Some(op.branch.clone()),
                     from: None,
-                    mode: Some(recipe.mode),
+                    mode: recipe.mode,
                     data: recipe.generated.dealt_row(op.dealt_index(seq))?,
                 };
                 Ok(self

@@ -13,6 +13,19 @@ pub use omnigraph_compiler::shape::read::{
 
 use crate::error::PlanError;
 
+/// An independent read starts a relation in its own order. Filter and
+/// projection preserve that order, while a join starts a new bag.
+pub(crate) fn inherits_order(pipeline: &[PatternStep]) -> bool {
+    pipeline
+        .iter()
+        .rev()
+        .find(|step| !matches!(step, PatternStep::Filter { .. } | PatternStep::Let { .. }))
+        .is_some_and(|step| {
+            matches!(step, PatternStep::Correlate {outer_var: None, read, ..}
+        if !read.order_by.is_empty() || read.limit.is_some() || read.limit_expr.is_some())
+        })
+}
+
 /// The shape of a checked read, or the planner's defect.
 pub fn shape(read: &CoreRead, catalog: &Catalog) -> Result<ReadShape, PlanError> {
     ReadShape::of(read, catalog).map_err(PlanError::from)

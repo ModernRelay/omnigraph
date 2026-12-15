@@ -17,11 +17,11 @@
 //! whose write must apply to the head it read names that head
 //! (`expected_head`), and a moved head is then its terminal precondition
 //! failure. Which rows a write that selects existing rows (an update, a
-//! delete, an overwrite load, a Blob put) touches depends on the branch
+//! delete, an upsert, an overwrite load, a Blob put) touches depends on the branch
 //! incarnation and the accepted schema it was compiled against, so such an
 //! attempt that sees either differ from the first attempt's returns
 //! `ReadSetChanged` instead ([`WriteAttempt::admit`]). A write that only adds
-//! or upserts rows by key goes on, onto a branch created again under its name
+//! or replaces whole rows by key goes on, onto a branch recreated under its name
 //! or a schema an apply accepted meanwhile.
 //!
 //! The next attempt prepares with the branch's writer gates held, from its

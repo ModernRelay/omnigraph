@@ -2083,7 +2083,12 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                                 .skip_while(|q| q.as_span() != p.as_span())
                                 .cloned()
                                 .collect();
-                            return Err(where_statement(s, selection.as_ref(), &tail));
+                            return Err(where_statement(
+                                s,
+                                selection.as_ref(),
+                                &tail,
+                                !spans.statements.is_empty() || tail.len() > 1,
+                            ));
                         }
                         _ => {
                             spans.statements.push(source_span(p));
@@ -2309,7 +2314,7 @@ fn statement_inner(input: &str, s: Pair<Rule>) -> R<Stmt> {
                 _ => InsertMode::Insert,
             };
             let type_name = inner.next().unwrap().as_str().to_string();
-            let assignments = assignment_list(input, &assigns(&s))?;
+            let assignments = assignment_list(input, &assigns(&s), None)?;
             Ok(Stmt::Insert {
                 mode,
                 type_name,
@@ -2322,7 +2327,7 @@ fn statement_inner(input: &str, s: Pair<Rule>) -> R<Stmt> {
                 .into_inner()
                 .find(|p| p.as_rule() == Rule::variable)
                 .unwrap();
-            let assignments = assignment_list(input, &assigns(&s))?;
+            let assignments = assignment_list(input, &assigns(&s), Some(var.as_str()))?;
             Ok(Stmt::Update {
                 variable: var.as_str()[1..].to_string(),
                 assignments,
@@ -2337,7 +2342,7 @@ fn statement_inner(input: &str, s: Pair<Rule>) -> R<Stmt> {
                 variable: var.as_str()[1..].to_string(),
             })
         }
-        Rule::where_stmt => Err(where_statement(s, None, &[])),
+        Rule::where_stmt => Err(where_statement(s, None, &[], false)),
         Rule::create_rec => {
             let word = s
                 .clone()
@@ -2499,7 +2504,12 @@ fn statement_inner(input: &str, s: Pair<Rule>) -> R<Stmt> {
 
 /// Assignments, with the recognised respellings refused together so one
 /// suggestion fixes every one of them.
-fn assignment_list(input: &str, pairs: &[Pair<Rule>]) -> R<Vec<Assignment>> {
+fn assignment_list(
+    input: &str,
+    pairs: &[Pair<Rule>],
+    variable: Option<&str>,
+) -> R<Vec<Assignment>> {
+    let mut applicability = MACHINE;
     let mut edits = Vec::new();
     let mut first: Option<(&'static str, (usize, usize))> = None;
     let mut note = None;
@@ -2521,7 +2531,11 @@ fn assignment_list(input: &str, pairs: &[Pair<Rule>]) -> R<Vec<Assignment>> {
                 let mut kv = a.clone().into_inner();
                 let target = kv.next().unwrap();
                 let value = kv.next().unwrap();
-                let prop = target.clone().into_inner().nth(1).unwrap();
+                let mut parts = target.clone().into_inner();
+                if Some(parts.next().unwrap().as_str()) != variable {
+                    applicability = REVIEW;
+                }
+                let prop = parts.next().unwrap();
                 edits.push(edit(
                     target.as_span().start(),
                     value.as_span().start(),
@@ -2553,7 +2567,7 @@ fn assignment_list(input: &str, pairs: &[Pair<Rule>]) -> R<Vec<Assignment>> {
                 .len(),
         );
         let _ = span;
-        return Err(refusal(input, Q005, message, whole, edits, MACHINE));
+        return Err(refusal(input, Q005, message, whole, edits, applicability));
     }
     pairs.iter().map(|p| assignment(p.clone())).collect()
 }
@@ -2574,7 +2588,12 @@ fn assignment_list(input: &str, pairs: &[Pair<Rule>]) -> R<Vec<Assignment>> {
 /// written in, in written order, and each `T … where` statement follows as
 /// its own group. A statement written after `update T … where φ` keeps the
 /// one run it had, rather than running once per updated row.
-fn where_statement(s: Pair<Rule>, selection: Option<&Pair<Rule>>, tail: &[Pair<Rule>]) -> Refusal {
+fn where_statement(
+    s: Pair<Rule>,
+    selection: Option<&Pair<Rule>>,
+    tail: &[Pair<Rule>],
+    has_siblings: bool,
+) -> Refusal {
     let input = input_of(&s);
     let span = span_of(&s);
     let span = (span.0, input[..span.1].trim_end().len());
@@ -2628,7 +2647,14 @@ fn where_statement(s: Pair<Rule>, selection: Option<&Pair<Rule>>, tail: &[Pair<R
             edit(at, at, format!(", {filter}")),
             edit(span.0, span.1, statement),
         ];
-        return refusal(input, Q008, message, span, edits, MACHINE);
+        return refusal(
+            input,
+            Q008,
+            message,
+            span,
+            edits,
+            if has_siblings { REVIEW } else { MACHINE },
+        );
     }
     let message = format!(
         "`{kind} {type_name} … where …` is not a statement: a statement names a bound variable, and the group's `match` selects its rows"
