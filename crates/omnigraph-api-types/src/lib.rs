@@ -468,6 +468,7 @@ pub struct SnapshotOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BranchCreateRequest {
     /// Parent branch to fork from; the new branch starts at its head.
     /// Mutually exclusive with `from_commit`. Defaults to `main`.
@@ -495,6 +496,7 @@ pub struct BranchCreateOutput {
 /// Query parameters for listing branches.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct BranchListQuery {
     /// `true` adds `details`: each branch's head, the branch and commit it
     /// started from, when it was created, and when it last moved. Defaults
@@ -572,6 +574,7 @@ pub struct BranchDeleteOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BranchMergeRequest {
     /// Source branch whose commits will be merged.
     pub source: String,
@@ -1095,8 +1098,8 @@ pub enum LoadStatus {
     NothingPublished,
 }
 
-/// The one report every load door answers (the CLI's `--json`, `POST /load`,
-/// `POST /load/ndjson` and the MCP `load` tool), built from the engine's
+/// The shared report for the CLI, HTTP load and check routes, and MCP
+/// `load` tool, built from the engine's
 /// outcome by [`load_report`]: the counts per type, the commit, the index
 /// states, the records a `skip` load rejected and the stage timings.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1705,6 +1708,7 @@ pub struct ChangeFeedQuery {
 
 /// Body for the change baseline handshake.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeBaselineRequest {
     /// Branch to capture. Defaults to `main`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1817,6 +1821,7 @@ pub struct QueryRequest {
 /// Query parameters shared by `GET` and `HEAD /graphs/{graph_id}/blob`.
 #[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct BlobReadQuery {
     /// Select a logical node or edge cell.
     pub entity: EntityKind,
@@ -2144,8 +2149,10 @@ pub struct ChangeRequest {
 /// named in the path. The query source and name come from the registry,
 /// never the body; only the runtime inputs are supplied here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct InvokeStoredQueryRequest {
-    /// JSON object whose keys match the stored query's declared parameters.
+    /// JSON object keyed by declared parameter name. Unknown names are
+    /// rejected even when the omitted parameter is nullable.
     #[serde(default)]
     pub params: Option<Value>,
     /// Branch to run against. Defaults to `main`; for a stored mutation the
@@ -2339,6 +2346,7 @@ impl From<omnigraph_compiler::SystemColumns> for SystemColumnsOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IngestRequest {
     /// Target branch. Defaults to `main`. Without `from`, the branch must
     /// already exist — a missing branch is a 404, never an implicit fork.
@@ -2356,16 +2364,17 @@ pub struct IngestRequest {
         example = "{\"type\": \"Person\", \"data\": {\"name\": \"Alice\", \"age\": 30}}\n{\"type\": \"Person\", \"data\": {\"name\": \"Bob\", \"age\": 25}}"
     )]
     pub data: String,
-    /// Run every validation and resolution the load would, write nothing, and
-    /// report what it would load (`check: true` in the report, no commit).
-    /// Defaults to `false`.
+    /// On `POST /load`, `true` asks for validation only (default `false`).
+    /// Older servers can ignore this flag and publish. Use `POST /load/check`,
+    /// which always validates without writing, regardless of this field.
     #[serde(default)]
     pub check: Option<bool>,
 }
 
-/// Query parameters for `POST /load/ndjson`.
+/// Query parameters for `POST /load/ndjson` and `POST /load/ndjson/check`.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct GraphBatchLoadQuery {
     /// Target branch. Defaults to `main`. Without `from`, it must exist.
     pub branch: Option<String>,
@@ -2374,14 +2383,16 @@ pub struct GraphBatchLoadQuery {
     /// How existing entities are handled. Defaults to `merge`.
     #[param(value_type = Option<LoadModeSchema>)]
     pub mode: Option<LoadMode>,
-    /// Run every validation and resolution the load would, write nothing, and
-    /// report what it would load. Defaults to `false`.
+    /// On `POST /load/ndjson`, `true` asks for validation only (default `false`).
+    /// Older servers can ignore this flag and publish. Use `POST /load/ndjson/check`,
+    /// which always validates without writing, regardless of this parameter.
     #[serde(default)]
     pub check: Option<bool>,
     /// What a faulty record does: `fail` (the default) refuses the whole load,
     /// `skip` rejects record-level faults (an unparseable line, an unknown
-    /// type, a value of the wrong type), loads the rest as one atomic commit,
-    /// and lists the rejected records. A fault of the set as a whole (a
+    /// type, a value of the wrong type) and lists the rejected records.
+    /// A load commits the rest atomically. A check only reports what it
+    /// would load. A fault of the set as a whole (a
     /// duplicate key, an edge with no endpoint) is never skipped. `skip` is
     /// refused with `mode=overwrite`.
     #[serde(default)]
@@ -2417,6 +2428,7 @@ pub struct ExportRequest {
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotQuery {
     /// Branch whose snapshot to read. Defaults to `main`.
     pub branch: Option<String>,
@@ -2674,8 +2686,9 @@ impl<'de> Deserialize<'de> for CommitListQuery {
     {
         // Retired selectors are recognized only to refuse them. Keeping this
         // helper private excludes them from IntoParams and the public query
-        // type, while unrelated unknown parameters retain their old behavior.
+        // type while retaining the migration hint for these two keys.
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Raw {
             branch: Option<String>,
             #[serde(default)]

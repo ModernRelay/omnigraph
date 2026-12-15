@@ -16,7 +16,7 @@ use omnigraph_api_types::{
     ChangeBaselineOutput, ChangeBaselineRecord, ChangeBaselineRequest, ChangeFeedOutput, ChangeOp,
     ChangeOutput, ChangeRequest, CommitChangesOutput, CommitListOutput, CommitOutput, DiffOutput,
     EntityKind, ExportRequest, GraphDiscoveryOutput, GraphListOutput, InvokeStoredQueryRequest,
-    LoadReportOutput, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
+    LoadReportOutput, LoadStatus, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
     SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
     change_scope, commit_changes_output, commit_output, diff_output, load_executed_output,
@@ -270,8 +270,8 @@ fn blob_transport_error(error: color_eyre::Report) -> color_eyre::Report {
     }
 }
 
-/// Why a served `load` refuses a `--set`: neither load route's request
-/// type carries a `settings` field, so a value could only be dropped.
+/// No served load route carries a `settings` field. Refuse a `--set`
+/// here so its value can never be silently dropped.
 const SETTINGS_AT_SERVED_LOAD: &str = "load takes --set only on an embedded store; \
                                        the served load routes carry no settings field";
 
@@ -1471,25 +1471,44 @@ impl GraphClient {
                     query.push(("from", from));
                 }
                 let max_rejected = options.skip_max.map(|max| max.to_string());
-                if options.check {
-                    query.push(("check", "true"));
-                }
                 if let Some(max) = &max_rejected {
                     query.push(("on_error", "skip"));
                     query.push(("max_rejected", max));
                 }
+                // A server can ignore an unknown query parameter and publish.
+                // A check must never target a route that can write.
+                let path: &[&str] = if options.check {
+                    &["load", "ndjson", "check"]
+                } else {
+                    &["load", "ndjson"]
+                };
                 let request = load_request(
                     apply_bearer_token(
                         http.request_within(
                             Method::POST,
-                            remote_url(base_url, &["load", "ndjson"], &query)?,
+                            remote_url(base_url, path, &query)?,
                             RequestDeadline::Data,
                         )?,
                         token.as_deref(),
                     ),
                     data,
                 );
-                send_load(http, request, token.as_deref(), *response_limit).await
+                let report = send_load(http, request, token.as_deref(), *response_limit).await?;
+                if options.check
+                    && (report.status != LoadStatus::Checked
+                        || report.commit.is_some()
+                        || report.branch_created
+                        || report.indexes_not_current.is_some()
+                        || report.index_check_error.is_some()
+                        || report.branch != branch
+                        || report.base_branch.as_deref() != from
+                        || report.mode != mode.into())
+                {
+                    return Err(ContradictoryReply::report(
+                        "invalid load check response. Effects are unknown. Check branch history before retrying.",
+                    ));
+                }
+                Ok(report)
             }
             GraphClient::Embedded {
                 uri: _,

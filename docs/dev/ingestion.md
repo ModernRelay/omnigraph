@@ -33,6 +33,17 @@ The HTTP handler authorizes both change and any requested branch creation before
 
 The engine `ingest*` methods are deprecated parser/default shims over the same loader, with no separate fast path or durability contract. They retain the old default of forking a missing branch from `main` when no base is supplied. CLI and HTTP integrations use `load` or `/load/ndjson`, which require an explicit base to create a missing branch.
 
+### Load checks
+
+`POST /graphs/{graph_id}/load/ndjson/check` takes the strict batch and
+`POST /graphs/{graph_id}/load/check` the compatibility envelope. Both
+select validation by path. They enforce the corresponding load's permissions,
+input limits and parsing rules. They validate against the base when a fork
+would be needed, without creating the branch, and stop before staging
+([`write:8`](contract.md#write)). Keep the remote CLI on the strict check
+route even if the server refuses it. The [load guide](../user/mutations/load-check-and-report.md#check-a-load-without-writing)
+describes the older clients and servers.
+
 ## Transaction contract
 
 A third input, the `load csv` statement, reads an external object under the Blob policy ([blob.md](blob.md)), bounded by `load_source_max_bytes`, and never forks a branch. The JSONL inputs are bounded by the same setting through `omnigraph::loader::check_load_source_len`, called with a length before any read or parse (`read_load_source_file` from file metadata for the CLI, the server from `Content-Length` and the collected total or the `data` string's length); the embedded `load_as` (bulk-replacement contract) and `load_graph_batch_as` (own parse accounting) apply no source bound; `OmniError::load_source_over_budget` is the one refusal, and `resource_limit_origin` in `omnigraph-core` is the one table that says where a limit comes from. All surfaces converge on the same writer:

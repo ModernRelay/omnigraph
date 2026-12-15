@@ -138,20 +138,18 @@ a supplied top-level `id` must equal the derivation exactly.
 omnigraph load --data batch.jsonl --mode merge --target ./graph.omni
 ```
 
-One load request is one graph commit. Use `--branch <name> --from <base>` to
-create a missing review branch and load onto it in the same workflow.
+One load publishes at most one commit. `--branch <name> --from <base>` creates a missing review branch first.
+Upgrade the CLI and server before using [`--check` remotely](load-check-and-report.md#check-a-load-without-writing).
+The 0.18.0 and 0.18.1 CLIs can publish the batch on servers older than 0.18.0.
 
-Loads preserve supplied embeddings and do not generate them. Results report
-`embedding_generation: "unsupported"` when a loaded node type declares
-`@embed`, or `null` otherwise; see [Embeddings](../search/embeddings.md).
+Loads preserve supplied [embeddings](../search/embeddings.md) and generate none.
+`embedding_generation` is `"unsupported"` for loaded node types with `@embed`, otherwise `null`.
 
 ### CSV loading
 
-The `load csv` statement reads one CSV object into one declared node or edge
-type, with every cell typed by the `.pg` declaration. It is a GQ statement, so
-it runs wherever a `branch create` statement runs: `omnigraph mutate -e`, a
-`.gq` file, or `POST /mutate` with the request `branch` as its target (`main`
-when omitted). It is the one CSV surface: `omnigraph load` reads JSONL only.
+The GQ statement `load csv` reads one CSV object into one declared node or edge type.
+The `.pg` declaration types each cell. Use `omnigraph mutate -e`, a `.gq` file or
+`POST /mutate` with the target `branch` (default `main`). `omnigraph load` reads JSONL only.
 
 ```gq
 load csv "s3://imports/person.csv" into node:Person mode append delimiter "|" header
@@ -209,7 +207,9 @@ admits a larger object. A direct `omnigraph mutate` run installs an
 embedded-only base over a `file://` source's directory for that statement, so
 the file is admitted by the same rule, unless it overlaps the cluster's storage
 root (by default its config directory; a standalone graph's own root); a served
-run refuses a `file://` source. A refusal has `effects: none`, `action: fix`. A JSONL source (`omnigraph load`, `POST /load`, `POST /load/ndjson`, MCP `load`) is bounded by the same setting from its length, before it is read or parsed, at every door (`resource_limit`, resource `load_source_bytes`).
+run refuses a `file://` source. A refusal has `effects: none`, `action: fix`. The CLI,
+the HTTP load and check routes, and MCP `load` apply the same setting to a
+JSONL source before reading or parsing it (`resource_limit`, resource `load_source_bytes`).
 
 `explain` before a `load csv` statement prints the load's plan, the same
 document a query's explain prints: the source, the one validation with each

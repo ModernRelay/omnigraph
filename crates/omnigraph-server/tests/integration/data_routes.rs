@@ -628,6 +628,10 @@ async fn blob_get_preserves_empty_null_edge_and_target_semantics() {
             "invalid entity kind",
             g("/blob?entity=dataset&type=Document&id=readme&property=content"),
         ),
+        (
+            "misspelled branch",
+            blob_uri("node", "Document", "readme", "content", "&branchh=probe"),
+        ),
     ];
     for method in [Method::GET, Method::HEAD] {
         for (case, uri) in &malformed_selectors {
@@ -3627,10 +3631,16 @@ async fn commit_routes_list_publish_and_drop_unpublished_commits() {
             }
         }
     }
-    for query in ["listing=unknown", "listing=history&listing=unpublished"] {
+    for query in [
+        "listing=unknown",
+        "listing=history&listing=unpublished",
+        "future_option=ignored",
+        "branchh=probe",
+    ] {
         let (status, body) = get_json(&app, g(&format!("/commits?{query}"))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
         assert_eq!(body["code"], "bad_request", "{body}");
+        assert_eq!(body["disposition"]["effects"], "none", "{body}");
     }
     assert_eq!(main_head_commit_id(&app).await, head_before);
     let pia = propose_person(&app, "Pia").await;
@@ -3647,12 +3657,6 @@ async fn commit_routes_list_publish_and_drop_unpublished_commits() {
     let (status, explicit_history) = get_json(&app, g("/commits?listing=history")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(explicit_history, history);
-    let (status, with_unknown) = get_json(&app, g("/commits?future_option=ignored")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        with_unknown, history,
-        "only the two retired keys change unknown-key handling"
-    );
     assert!(
         history["commits"]
             .as_array()
@@ -4999,15 +5003,16 @@ async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collect
 async fn load_doors_answer_one_report_with_check_and_skip() {
     let (_temp, app) = app_for_loaded_graph().await;
     let head = main_head_commit_id(&app).await;
-    let ndjson = |query: &str, body: &str| {
+    let raw = |path: &str, body: &str| {
         Request::builder()
             .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-            .uri(g(&format!("/load/ndjson?{query}")))
+            .uri(g(path))
             .method(Method::POST)
             .header("content-type", "application/x-ndjson")
             .body(Body::from(body.to_string()))
             .unwrap()
     };
+    let ndjson = |query: &str, body: &str| raw(&format!("/load/ndjson?{query}"), body);
     let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}"#;
 
     // Strict door, check: no commit, the would-be counts, the report fields.
@@ -5057,6 +5062,67 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
     ] {
         assert!(report.get(field).is_some(), "the JSON door reports {field}");
     }
+
+    // A dedicated check never publishes, even when the legacy flag is false.
+    // Check both an existing target and a load that would first create a branch.
+    let mixed = format!("{valid}\nnot json");
+    let edge = r#"{"edge":"Knows","from":"Diana","to":"Alice"}"#;
+    for (request, branch, rejected) in [
+        (
+            json_post(
+                "/load/check",
+                &json!({"data": edge, "mode": "overwrite", "check": false}),
+            ),
+            "main",
+            0,
+        ),
+        (
+            raw("/load/ndjson/check?mode=overwrite&check=false", edge),
+            "main",
+            0,
+        ),
+        (
+            json_post(
+                "/load/check",
+                &json!({"branch": "planned", "from": "main", "data": valid}),
+            ),
+            "planned",
+            0,
+        ),
+        (
+            raw(
+                "/load/ndjson/check?branch=planned&from=main&on_error=skip&max_rejected=1",
+                &mixed,
+            ),
+            "planned",
+            1,
+        ),
+    ] {
+        let path = request.uri().to_string();
+        let (status, report) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {report}");
+        assert_eq!(report["status"], "checked", "{path}: {report}");
+        assert_eq!(report.get("commit"), Some(&Value::Null), "{path}: {report}");
+        assert_eq!(report["branch"], branch, "{path}: {report}");
+        assert_eq!(report["branch_created"], false, "{path}: {report}");
+        assert_eq!(report["total_entities"], 1, "{path}: {report}");
+        assert_eq!(report["rejected_count"], rejected, "{path}: {report}");
+    }
+    for request in [
+        json_post(
+            "/load/check",
+            &json!({"branch": "planned", "from": "main", "data": "not json"}),
+        ),
+        raw("/load/ndjson/check?branch=planned&from=main", "not json"),
+    ] {
+        let (status, error) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["disposition"]["effects"], "none", "{error}");
+    }
+    assert_eq!(main_head_commit_id(&app).await, head);
+    let (status, branches) = get_json(&app, g("/branches")).await;
+    assert_eq!(status, StatusCode::OK, "{branches}");
+    assert_eq!(branches["branches"], json!(["main"]), "{branches}");
 
     // Strict door, skip: the faulty records are rejected by line, the rest is one commit.
     let source = format!(
@@ -6085,36 +6151,25 @@ async fn invalid_raw_graph_batch_has_no_effect() {
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_graph_batch_requires_ndjson_and_enforces_body_cap() {
     let (_temp, app) = app_for_loaded_graph().await;
-    let wrong_type = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                .uri(g("/load/ndjson?branch=main"))
-                .method(Method::POST)
-                .header("content-type", "application/json")
-                .body(Body::from("{}"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(wrong_type.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-
-    let oversized = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                .uri(g("/load/ndjson?branch=main"))
-                .method(Method::POST)
-                .header("content-type", "application/x-ndjson")
-                .header("content-length", (32_u64 * 1024 * 1024 + 1).to_string())
-                .body(Body::from("{}"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for path in ["/load/ndjson?branch=main", "/load/ndjson/check?branch=main"] {
+        let post = || Request::post(g(path)).header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT);
+        let wrong_type = post()
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let oversized = post()
+            .header("content-type", "application/x-ndjson")
+            .header("content-length", (32_u64 * 1024 * 1024 + 1).to_string())
+            .body(Body::from("{}"))
+            .unwrap();
+        for (request, expected) in [
+            (wrong_type, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (oversized, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6124,34 +6179,36 @@ async fn raw_graph_batch_policy_refusal_does_not_poll_body() {
         INGEST_CREATE_ONLY_POLICY_YAML,
     )
     .await;
-    let polled = Arc::new(AtomicBool::new(false));
-    let body_polled = Arc::clone(&polled);
-    let body = Body::from_stream(futures::stream::once(async move {
-        body_polled.store(true, Ordering::SeqCst);
-        Ok::<Bytes, Infallible>(Bytes::from_static(
-            br#"{"type":"Person","data":{"name":"Denied","age":1}}"#,
-        ))
-    }));
+    for path in ["/load/ndjson?branch=main", "/load/ndjson/check?branch=main"] {
+        let polled = Arc::new(AtomicBool::new(false));
+        let body_polled = Arc::clone(&polled);
+        let body = Body::from_stream(futures::stream::once(async move {
+            body_polled.store(true, Ordering::SeqCst);
+            Ok::<Bytes, Infallible>(Bytes::from_static(
+                br#"{"type":"Person","data":{"name":"Denied","age":1}}"#,
+            ))
+        }));
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                .uri(g("/load/ndjson?branch=main"))
-                .method(Method::POST)
-                .header("authorization", "Bearer team-token")
-                .header("content-type", "application/x-ndjson")
-                .body(body)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert!(
-        !polled.load(Ordering::SeqCst),
-        "Cedar refusal must happen before the NDJSON body is polled"
-    );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .uri(g(path))
+                    .method(Method::POST)
+                    .header("authorization", "Bearer team-token")
+                    .header("content-type", "application/x-ndjson")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "Cedar refusal must happen before the NDJSON body is polled"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6520,6 +6577,7 @@ async fn remote_branch_list_create_merge_flow_works() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[serial(branch_merge_pre_return)] // Shares branch deletion with the pre-tombstone failpoint test.
 async fn remote_branch_delete_flow_works() {
     let (_temp, app) = app_for_loaded_graph().await;
 
@@ -8424,6 +8482,62 @@ async fn diff_routes_refuse_malformed_and_unknown_sides() {
             body["error"].as_str().unwrap_or_default().contains(needle),
             "{uri}: {body}"
         );
+    }
+}
+
+/// Ignoring an input here can turn a dry run into a merge or direct a
+/// request to main. The probe branch has a commit that would fast-forward main.
+// contract: E4, E7, merge.changes, branch.changes
+#[tokio::test(flavor = "multi_thread")]
+async fn misspelled_or_misplaced_branch_options_have_no_effect_issue_528() {
+    let graph = matrix::Harness::new().await;
+    let app = &graph.app;
+    branch_one_commit_ahead(app, "probe", "Featured").await;
+    let (status, before) = get_json(app, g("/branches?detailed=true")).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    let row = r#"{"type":"Person","data":{"name":"Unexpected","age":30}}"#;
+    for request in [
+        json_post(
+            "/branches/merge",
+            &json!({"source": "probe", "dryRun": true}),
+        ),
+        json_post(
+            "/branches/merge",
+            &json!({"source": "probe", "targetBranch": "other"}),
+        ),
+        json_post(
+            "/branches",
+            &json!({"name": "child", "fromBranch": "probe"}),
+        ),
+        json_post("/load", &json!({"data": row, "branchh": "probe"})),
+        json_post("/load?branch=probe", &json!({"data": row})),
+        Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/load/ndjson?branchh=probe"))
+            .method(Method::POST)
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(row))
+            .unwrap(),
+        json_post("/changes/baseline", &json!({"branchh": "probe"})),
+        bodiless(Method::GET, "/snapshot?branchh=probe"),
+        bodiless(Method::GET, "/branches?branchh=probe"),
+    ] {
+        let uri = request.uri().clone();
+        let (status, body) = json_response(app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["code"], "bad_request", "{uri}: {body}");
+        assert_eq!(
+            body["disposition"],
+            json!({"effects": "none", "action": "fix"}),
+            "{uri}: {body}"
+        );
+    }
+    let (status, after) = get_json(app, g("/branches?detailed=true")).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after, before, "branch names and both heads must stay put");
+    assert!(!graph.person_exists("main", "Featured").await);
+    for branch in ["main", "probe"] {
+        assert!(!graph.person_exists(branch, "Unexpected").await, "{branch}");
     }
 }
 

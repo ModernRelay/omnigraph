@@ -59,6 +59,7 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `/graphs/{graph_id}/mutate/if-graph-commit` | Conditional inline mutation (header `Omnigraph-If-Graph-Commit`) |
 | `/graphs/{graph_id}/queries` | List/invoke stored queries; `/queries/{query_name}/if-graph-commit` for conditional writes |
 | `/graphs/{graph_id}/load`, `/load/ndjson` | Bounded atomic loads |
+| `/graphs/{graph_id}/load/check`, `/load/ndjson/check` | [Validate without writing](data.md) with the same permissions |
 | `/graphs/{graph_id}/blob` | GET/HEAD one Blob cell; PUT/DELETE replace or clear it (`change`) |
 | `/graphs/{graph_id}/branches` | Create, list (`?detailed=true` adds head, start and times), delete and merge (`dry_run: true` previews); `GET /branches/diff` and `/branches/merge-base` review a branch |
 | `/graphs/{graph_id}/snapshot`, `/commits` | Snapshot and paged history; `GET /commits?listing=unpublished\|unattached`, `POST /commits/{commit_id}/publish`, `DELETE /commits/{commit_id}` |
@@ -69,6 +70,11 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `/graphs/{graph_id}/schema` | Read the accepted schema |
 | `/graphs/{graph_id}/export` | Stream a branch snapshot |
 | `GET /graphs/{graph_id}/access` | The caller's actor and allowed actions (`?branch=`, `&target_branch=`); check before a write instead of learning from a 403 |
+
+Use only documented keys. Put `branch` in the body for JSON loads, mutations
+and stored queries, and in the URL for raw NDJSON loads. For a merge preview
+send `"dry_run": true` in the JSON body. Unknown JSON request fields and
+branch selectors return `400`. Older servers can ignore them and write to `main`.
 
 Every request to a graph, registry or deployment route must carry exactly one
 `Omnigraph-Http-Api: 0.14` header; a missing, repeated or other value is
