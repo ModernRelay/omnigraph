@@ -1,5 +1,5 @@
 # issue: none
-# notes: A merge-mode load uses the session's write_max_bytes: a 4,097-byte base64: value is refused at 4096 and leaves the row unchanged, a 4,096-byte value loads.
+# notes: A replace-mode load uses the session's write_max_bytes: a 4,097-byte base64: value is refused at 4096 and leaves the row unchanged, a 4,096-byte value loads.
 # notes: Blob bytes cannot be projected, so the observable is the title written in the same upsert.
 # notes: No omnigraph-server environment: served runs refuse settings steps and the HTTP load routes take no setting.
 
@@ -27,7 +27,7 @@ set write_max_bytes = 4096;
 
 --- expect ok
 
---- load generate: v1 seed: 1 mode: merge
+--- load generate: v1 seed: 1 mode: replace
 tables:
   - kind: node
     name: Doc
@@ -49,7 +49,7 @@ query after_refusal() { match { $d: Doc } return { $d.slug, $d.title } }
 d.slug: String
 d.title: String
 
---- load generate: v1 seed: 1 mode: merge
+--- load generate: v1 seed: 1 mode: replace
 tables:
   - kind: node
     name: Doc

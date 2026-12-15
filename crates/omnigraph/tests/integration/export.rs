@@ -104,7 +104,7 @@ edge Related: Membership -> Membership
 
 const COMPOSITE_KEY_MUTATION: &str = r#"
 query put_membership($tenant: String, $slot: U32, $label: String) {
-    insert Membership { tenant: $tenant, slot: $slot, label: $label }
+    upsert Membership { tenant: $tenant, slot: $slot, label: $label }
 }
 
 query move_membership($tenant: String, $next_slot: U32) {
@@ -1412,7 +1412,7 @@ node Document {
             "title": "external", "content": url::Url::from_file_path(alternate).unwrap().to_string()
         }
     });
-    db.load_jsonl(&update.to_string(), LoadMode::Merge)
+    db.load_jsonl(&update.to_string(), LoadMode::Replace)
         .await
         .unwrap();
     let moved = checked_fingerprint(&db, "main").await;

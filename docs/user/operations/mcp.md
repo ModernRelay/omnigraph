@@ -238,7 +238,7 @@ The user can still supply a graph id for other tools. The `initialize` instructi
   `explain load csv …` requires `change` on its target branch before probing
   source metadata; it reads no payload byte and publishes nothing. It accepts
   `branch`, while refusing `snapshot`, `name` and `params`.
-  The tool refuses `insert`, `update`, `delete` and branch writes with the route's 400.
+  The tool refuses mutations and branch writes with HTTP 400.
 
 ### Write tools
 

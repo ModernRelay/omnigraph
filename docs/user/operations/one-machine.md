@@ -135,7 +135,7 @@ Choose by what the data is, then follow the steps.
 | Case | Route |
 |---|---|
 | Whole types, first load or full replacement | `load csv … mode overwrite`, the fast path |
-| Increments of at most 8,192 rows per type | `load --mode append` or `merge`, or `load csv` in those modes |
+| Increments of at most 8,192 rows per type | `load --mode append`, `upsert` or `replace`, or `load csv` in those modes |
 | Larger increments | Split them, one commit per chunk |
 
 ### The fast path
@@ -160,7 +160,7 @@ endpoint exists. `explain load csv …` prints the plan and reads no payload
 
 ### The 8,192-row cap and why
 
-Append and merge, and every insert or update mutation, stage at most 8,192 rows
+Incremental loads and constructive mutations stage at most 8,192 rows
 per touched type in one commit, and at most `write_max_bytes` of row data. The
 engine fences each keyed chunk in both rows and materialized bytes: the byte
 bound limits the staging memory, and the row bound stops filter expressions over

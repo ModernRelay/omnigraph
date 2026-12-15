@@ -142,7 +142,7 @@ pub fn lower_load(catalog: &Catalog, stmt: &LoadStmt) -> LoadIR {
         header: stmt.header,
         columns: stmt.columns.clone(),
         mapped_columns: mapped_columns(catalog, stmt),
-        checks: checks(catalog, &stmt.target, stmt.mode),
+        checks: checks_for(catalog, &stmt.target, stmt.mode.delta(), false),
     }
 }
 
@@ -163,15 +163,16 @@ fn mapped_columns(catalog: &Catalog, stmt: &LoadStmt) -> usize {
     }
 }
 
-/// A load's checks: its mode says whether the table is replaced; a load
-/// removes no id of its own.
-fn checks(catalog: &Catalog, target: &LoadTarget, mode: LoadStmtMode) -> Vec<LoadCheck> {
-    let delta = match mode {
-        LoadStmtMode::Overwrite => DeltaClass::Replace,
-        LoadStmtMode::Append => DeltaClass::Insert,
-        LoadStmtMode::Merge => DeltaClass::Upsert,
-    };
-    checks_for(catalog, target, delta, false)
+impl LoadStmtMode {
+    /// The scope of validation. A row replacement keeps other rows in the
+    /// table, so its checks consult the same committed data as an upsert.
+    pub fn delta(self) -> DeltaClass {
+        match self {
+            Self::Overwrite => DeltaClass::Replace,
+            Self::Append => DeltaClass::Insert,
+            Self::Replace | Self::Upsert => DeltaClass::Upsert,
+        }
+    }
 }
 
 /// The constraints a write judges on one table, in evaluation order, which

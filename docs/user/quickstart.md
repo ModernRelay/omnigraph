@@ -56,7 +56,7 @@ Data is newline-delimited JSON, one node or edge per line. Save this as
 The keyed `slug` values become node IDs, so the edges can refer to
 `load-test`, `production-metrics`, and `lower-latency`. One load can contain
 several node and edge types and publishes them as one graph commit. `--mode` is
-required (`overwrite | append | merge`):
+required (`overwrite | append | upsert | replace`):
 
 ```bash
 omnigraph load --data evidence.jsonl --mode overwrite --target ./graph.omni

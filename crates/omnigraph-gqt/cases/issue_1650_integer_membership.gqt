@@ -1,0 +1,141 @@
+# issue: 1650
+# red_on: b28cd8b0, the mixed list selects and deletes the neighbor at 2^53.
+# notes: contract: read:10, write:1. Integer membership agrees with scalar equality even beside a fraction.
+# notes: Check the surviving keys too. A delete can report the expected count for the wrong row.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [42]
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node P {
+    slug: String @key
+    n: I64?
+    u: U64?
+}
+
+--- seed
+{"type":"P","data":{"slug":"a","n":9007199254740993,"u":18446744073709551615}}
+{"type":"P","data":{"slug":"b","n":9007199254740992,"u":18446744073709551614}}
+{"type":"P","data":{"slug":"two","n":2,"u":2}}
+{"type":"P","data":{"slug":"missing"}}
+
+--- query
+query equalities() {
+    match { $p: P $p.n = 9007199254740993 or $p.n = 2.0 }
+    return { $p.slug }
+}
+
+--- expect unordered
+{"p.slug":"a"}
+{"p.slug":"two"}
+
+--- expect shape
+p.slug: String
+
+--- query
+query membership() {
+    match { $p: P $p.n in [9007199254740993, 2.0] }
+    return { $p.slug }
+}
+
+--- expect unordered
+{"p.slug":"a"}
+{"p.slug":"two"}
+
+--- expect shape
+p.slug: String
+
+--- query
+query projected() {
+    match { $p: P }
+    return {
+        $p.slug,
+        [0.5, 9007199254740993] contains $p.n as signed,
+        $p.u in [18446744073709551615, 0.5] as unsigned,
+        $p.u in [18446744073709551615, -1.0] as negative
+    }
+}
+
+--- expect unordered
+{"p.slug":"a","signed":true,"unsigned":true,"negative":true}
+{"p.slug":"b","signed":false,"unsigned":false,"negative":false}
+{"p.slug":"two","signed":false,"unsigned":false,"negative":false}
+{"p.slug":"missing"}
+
+--- expect shape
+p.slug: String
+signed: Bool?
+unsigned: Bool?
+negative: Bool?
+
+--- query
+query limits() {
+    match { $p: P }
+    return {
+        $p.slug,
+        $p.u in [2, 18446744073709551616.0] as widened,
+        $p.n in [9223372036854775808, 0.5] as impossible,
+        9007199254740993 in [9007199254740992, 0.5] as folded
+    }
+}
+
+--- expect unordered
+{"p.slug":"a","widened":true,"impossible":false,"folded":false}
+{"p.slug":"b","widened":true,"impossible":false,"folded":false}
+{"p.slug":"two","widened":true,"impossible":false,"folded":false}
+{"p.slug":"missing","folded":false}
+
+--- expect shape
+p.slug: String
+widened: Bool?
+impossible: Bool?
+folded: Bool
+
+--- query
+query negated() {
+    match { $p: P not ($p.u in [0.5, 18446744073709551615]) }
+    return { $p.slug }
+}
+
+--- expect unordered
+{"p.slug":"b"}
+{"p.slug":"two"}
+
+--- expect shape
+p.slug: String
+
+--- mutate
+query update_one() {
+    update P set { u: 3 } where u in [18446744073709551614, 0.5]
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query delete_named_rows() {
+    delete P where n in [9007199254740993, 2.0]
+}
+
+--- expect affected: nodes=2 edges=0
+
+--- query
+query survivors() {
+    match { $p: P }
+    return { $p.slug, $p.u }
+}
+
+--- expect unordered
+{"p.slug":"b","p.u":3}
+{"p.slug":"missing"}
+
+--- expect shape
+p.slug: String
+p.u: U64?

@@ -1320,7 +1320,7 @@ crate::operator_routing::test_transport_scope(&[&cp_origin], async {
                         "review",
                         Some("main"),
                         batch.to_str().unwrap(),
-                        crate::cli::CliLoadMode::Append,
+                        omnigraph::loader::LoadMode::Append,
                         &[],
                         &mut Vec::new(),
                     )
@@ -1680,7 +1680,7 @@ async fn managed_data_transport_refuses_redirect_and_bounds_body() {
                                 "main",
                                 None,
                                 batch.path().to_str().unwrap(),
-                                crate::cli::CliLoadMode::Append,
+                                omnigraph::loader::LoadMode::Append,
                                 &[],
                                 &mut Vec::new(),
                             )
@@ -1852,7 +1852,7 @@ async fn managed_data_errors_redact_reflected_credentials_including_precondition
                                 "main",
                                 None,
                                 batch.path().to_str().unwrap(),
-                                crate::cli::CliLoadMode::Append,
+                                omnigraph::loader::LoadMode::Append,
                                 &[],
                                 &mut Vec::new(),
                             )
@@ -1967,7 +1967,7 @@ async fn managed_load_sends_exact_ndjson_and_preserves_the_server_receipt() {
                 "review",
                 Some("main"),
                 batch.to_str().unwrap(),
-                crate::cli::CliLoadMode::Append,
+                omnigraph::loader::LoadMode::Append,
                 &[],
                 &mut Vec::new(),
             )
@@ -2017,7 +2017,7 @@ async fn managed_load_refuses_local_overflow_before_io_and_never_replays_failed_
                     "review",
                     Some("main"),
                     file.path().to_str().unwrap(),
-                    crate::cli::CliLoadMode::Append,
+                    omnigraph::loader::LoadMode::Append,
                     &[],
                     &mut Vec::new(),
                 )
@@ -2033,7 +2033,7 @@ async fn managed_load_refuses_local_overflow_before_io_and_never_replays_failed_
                     "review",
                     Some("main"),
                     file.path().to_str().unwrap(),
-                    crate::cli::CliLoadMode::Append,
+                    omnigraph::loader::LoadMode::Append,
                     &[],
                     &mut Vec::new(),
                 )
@@ -2074,7 +2074,7 @@ async fn managed_load_refuses_local_overflow_before_io_and_never_replays_failed_
                             "review",
                             Some("main"),
                             file.path().to_str().unwrap(),
-                            crate::cli::CliLoadMode::Append,
+                            omnigraph::loader::LoadMode::Append,
                             &[],
                             &mut Vec::new(),
                         )
@@ -2103,7 +2103,7 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
     let success = IntentReply::json(
         200,
         json!({
-            "branch":"review","base_branch":"main","branch_created":false,"mode":"merge",
+            "branch":"review","base_branch":"main","branch_created":false,"mode":"replace",
             "nodes":[],"edges":[],"total_entities":0,"embedding_generation":null,
             "status":"nothing_published","commit":null
         }),
@@ -2174,7 +2174,7 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
                     "review",
                     Some("main"),
                     file.path().to_str().unwrap(),
-                    crate::cli::CliLoadMode::Merge,
+                    omnigraph::loader::LoadMode::Replace,
                     &[],
                     &mut Vec::new(),
                 ),
@@ -2194,7 +2194,7 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
                 assert_eq!(request.method, "POST");
                 assert_eq!(
                     request.path,
-                    "/graphs/knowledge/load/ndjson?branch=review&mode=merge&from=main"
+                    "/graphs/knowledge/load/ndjson?branch=review&mode=replace&from=main"
                 );
                 assert_eq!(
                     request.headers["authorization"],

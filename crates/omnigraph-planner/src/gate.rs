@@ -763,14 +763,16 @@ fn route_decision(
                         logical: plan,
                         explain: explain.engine(),
                     },
-                    LoadStmtMode::Append | LoadStmtMode::Merge => executor_planned(
-                        Unrouted::ModeOnExecutor {
-                            mode: ir.mode.as_str(),
-                        },
-                        explain,
-                        plan,
-                        optimized.physical,
-                    ),
+                    LoadStmtMode::Append | LoadStmtMode::Replace | LoadStmtMode::Upsert => {
+                        executor_planned(
+                            Unrouted::ModeOnExecutor {
+                                mode: ir.mode.as_str(),
+                            },
+                            explain,
+                            plan,
+                            optimized.physical,
+                        )
+                    }
                 }
             }
             Err(error) => executor(

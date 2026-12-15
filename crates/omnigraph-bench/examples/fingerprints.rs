@@ -211,7 +211,7 @@ impl Size {
             let mode = if identity == revision {
                 LoadMode::Append
             } else {
-                LoadMode::Merge
+                LoadMode::Replace
             };
             let loaded = db.load(branch, &batch, mode).await?;
             if loaded.nodes_loaded["Item"] != end - start

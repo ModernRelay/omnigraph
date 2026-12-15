@@ -61,8 +61,8 @@ key). Name rules depend on the graph's vintage:
   `__src`/`__dst` on edges, and Lance's virtual column names (`_rowid`,
   `_rowaddr`, …). Other `_` names are still accepted there, but they block
   `schema upgrade-system-columns`.
-- **All vintages:** `from` and `to` are reserved edge property names (insert
-  endpoints), and `_distance`/`_score` are refused as property names.
+- **All vintages:** Edge types reserve `from` and `to` for endpoint arguments.
+  All types reserve `_distance` and `_score`.
 
 Inspect `system_columns` in `schema show --json` rather than inferring the
 graph vintage from the binary. Writing bare `src` in an edge constraint on a
@@ -83,11 +83,11 @@ edge PartOfArtifact: Chunk -> InformationArtifact @card(1..1) {
 An edge may declare `@key(@src, @dst)` (plus additional non-null scalar
 properties) to derive identity from that tuple. Both endpoints are required
 key members. Declare it when creating the type: adding, removing, or changing
-a key on an existing edge type is refused by the planner. Repeated inserts of
-the same key upsert the edge; without a key, repeated endpoint pairs remain
+a key on an existing edge type is refused by the planner. A repeated key fails on `insert`.
+Use `upsert` to edit the edge. Without a key, repeated endpoint pairs remain
 distinct edges. The derived id orders `@src`, `@dst`, then scalar members in
 catalog order (not declaration order), so omit `id` rather than building it by
-hand. Edges cannot be `update`d (`T16`): re-insert a keyed edge to change its
+hand. Edges cannot be `update`d (`T16`): use `upsert` on a keyed edge to change its
 non-key properties. The property-level `@key` shorthand is refused on edge
 properties.
 
@@ -151,7 +151,7 @@ unsupported. Pattern:
 
 1. Add as optional: `new_prop: String?`
 2. Apply
-3. Backfill via a `mutate` or `load --mode merge`
+3. Backfill via `update` or a keyed `load --mode upsert`
 4. Promote it: change `new_prop: String?` to `new_prop: String` and apply. The
    constraints section below says when that apply is refused.
 

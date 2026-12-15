@@ -118,7 +118,7 @@ pub const DET_REPLAY: Detector = Detector {
 };
 
 const NAMES: [&str; 8] = ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"];
-/// The load alphabet — names the merge-load ops upsert. Distinct from
+/// The load alphabet — names the replacement loads write. Distinct from
 /// the mutation alphabets so load/mutation interference stays diagnosable in
 /// op logs.
 const LOAD_NAMES: [&str; 4] = ["l0", "l1", "l2", "l3"];
@@ -677,7 +677,7 @@ pub struct Scenario {
     /// keyword-like, whitespace) instead of the clean w0..w7 set.
     pub hostile: bool,
     /// widened workload: adds schema-evolution, mid-life bulk
-    /// load (merge/append/fork-from-base), and refresh/sync ops to the
+    /// load (replace/append/fork-from-base), and refresh/sync ops to the
     /// sampler (die 12 → 16). Gated so every pre-existing pinned seed keeps
     /// its exact op stream.
     pub wide: bool,
@@ -863,7 +863,7 @@ fn milestone_steps(window: &str) -> Vec<Milestone> {
         "branch_create" | "branch_control" => vec![EnsureBranch],
         "fork" => vec![ForkLoad],
         "load" if window == "load.post_branch_create_pre_stage" => vec![ForkLoad],
-        "load" => vec![DataOnBranch], // LoadMerge/Append on main
+        "load" => vec![DataOnBranch], // LoadReplace/Append on main
         "mutation" | "graph_publish" | "publish" | "classify" => vec![MutateMain],
         // Index maintenance builds only missing indexes, and so does an
         // Optimize; the sampler holds Optimize back while a recipe still
@@ -1602,9 +1602,9 @@ enum Op {
     SchemaAddProperty {
         count: usize,
     },
-    /// Mid-life bulk load, `LoadMode::Merge` (upsert by @key) over the load
+    /// Mid-life bulk load, `LoadMode::Replace` (whole rows by @key) over the load
     /// alphabet. Model: upsert each payload row.
-    LoadMerge {
+    LoadReplace {
         people: Vec<(String, i64, i64)>,
     },
     /// Mid-life bulk load, `LoadMode::Append` (StrictInsert) — names are
@@ -1759,22 +1759,22 @@ async fn exec_op(db: &Session, branch: &str, op: &Op) -> OmniResult<()> {
         Op::SchemaAddProperty { count } => Box::pin(db.apply_schema(&schema_with_extras(*count)))
             .await
             .map(|_| ()),
-        Op::LoadMerge { people } => {
+        Op::LoadReplace { people } => {
             // A constant Company row rides along so the load stages TWO
             // tables (node:Person + node:Company) — otherwise
             // `load.between_table_stages` can never be crossed. Invisible to
             // the model by design (oracles observe persons + Knows edges);
-            // Merge upserts it idempotently by @key.
+            // Replace writes it idempotently by @key.
             let payload = format!(
                 "{}\n{{\"type\": \"Company\", \"data\": {{\"name\": \"lc0\"}}}}",
                 person_jsonl(people)
             );
-            Box::pin(db.load_jsonl(&payload, LoadMode::Merge))
+            Box::pin(db.load_jsonl(&payload, LoadMode::Replace))
                 .await
                 .map(|_| ())
         }
         Op::LoadAppend { people } => {
-            // Two-table payload like LoadMerge, but Append (StrictInsert)
+            // Two-table payload like LoadReplace, but Append (StrictInsert)
             // can't reuse a constant Company — derive a fresh one from the
             // op's own fresh person name (unique by construction).
             let payload = format!(
@@ -1835,7 +1835,7 @@ fn apply_to_model(model: &mut Model, op: &Op, rows: &mut EdgeRowId) {
         Op::InsertLegacy { name, age } => {
             model.persons.insert(name.clone(), (*age, -1));
         }
-        Op::LoadMerge { people } | Op::LoadAppend { people } => {
+        Op::LoadReplace { people } | Op::LoadAppend { people } => {
             for (name, age, ver) in people {
                 model.persons.insert(name.clone(), (*age, *ver));
             }
@@ -1961,7 +1961,7 @@ fn sample_world_op(
                 };
             }
             // Distinct names by construction: the engine REJECTS a payload
-            // carrying the same @key twice even in Merge mode (BadRequest
+            // carrying the same @key twice even in Replace mode (BadRequest
             // "@unique violation on Person.name: value 'l1' held by 'l1' and
             // 'l1'", observed 2026-08-11).
             let first = rng.below(LOAD_NAMES.len() as u64) as usize;
@@ -1987,7 +1987,7 @@ fn sample_world_op(
             }
             return WorldOp::Data {
                 branch: "main".to_string(),
-                op: Op::LoadMerge { people },
+                op: Op::LoadReplace { people },
             };
         }
         14 => {
@@ -2070,7 +2070,7 @@ fn is_mutation_op(op: &Op) -> bool {
 /// Mid-life bulk-load ops — they route through the loader pipeline and the
 /// shared `commit_all` machinery (the shared load/mutation boundary).
 fn is_load_op(op: &Op) -> bool {
-    matches!(op, Op::LoadMerge { .. } | Op::LoadAppend { .. })
+    matches!(op, Op::LoadReplace { .. } | Op::LoadAppend { .. })
 }
 
 /// Window family (failpoint name prefix) → the op kinds that can execute
@@ -2113,7 +2113,7 @@ fn window_matches(window: &str, wop: &WorldOp) -> bool {
             wop,
             WorldOp::LoadFork { .. }
                 | WorldOp::Data {
-                    op: Op::LoadMerge { .. } | Op::LoadAppend { .. },
+                    op: Op::LoadReplace { .. } | Op::LoadAppend { .. },
                     ..
                 }
         ),
@@ -2214,12 +2214,12 @@ async fn exec_world_op(db: &Session, wop: &WorldOp) -> OmniResult<()> {
         }
         WorldOp::BranchDelete { name } => Box::pin(db.branch_delete(name)).await,
         WorldOp::LoadFork { branch, people } => {
-            // Same two-table payload trick as LoadMerge (see there).
+            // Same two-table payload trick as LoadReplace (see there).
             let payload = format!(
                 "{}\n{{\"type\": \"Company\", \"data\": {{\"name\": \"lc0\"}}}}",
                 person_jsonl(people)
             );
-            Box::pin(db.load_as(branch, Some("main"), &payload, LoadMode::Merge, None))
+            Box::pin(db.load_as(branch, Some("main"), &payload, LoadMode::Replace, None))
                 .await
                 .map(|_| ())
         }
@@ -7544,7 +7544,7 @@ mod history_schema_tests {
             db.branch_delete("blocks-schema").await.unwrap();
             db.load_jsonl(
                 r#"{"type":"Person","data":{"name":"after-schema","age":61,"ver":7}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();

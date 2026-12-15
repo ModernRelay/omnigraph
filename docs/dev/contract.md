@@ -467,18 +467,21 @@ Full rules: [queries](../user/queries/index.md),
 
 ### write
 
-1. `write:1` Inside one mutation, a later insert or update sees the earlier
+1. `write:1` Inside one mutation, each insert, upsert, replace or update sees earlier
    statements' rows. Its delete statements all read the starting commit and
-   remove everything they match. A mutation holds inserts and updates, or
+   remove everything they match. A mutation holds inserts, upserts, replacements and updates, or
    deletes, never both. An assigned value is a constant for the request (a
    literal, a parameter or `now()`) and cannot read the stored value, so an
    increment is a read followed by a write with a named head `D25`. So a
    writer that records a position (a sync's
    place in its source) can commit it with its inserts and updates, and
    needs a second commit for deletes.
-2. `write:2` A strict insert never becomes an upsert. An insert into a `@key`
-   type is an upsert by design. A key cannot be updated: changing it deletes
-   one entity and inserts another `D25`.
+2. `write:2` An `insert` only creates. It refuses an existing key, even one
+   created earlier in the mutation. With a declared key, `upsert` changes
+   only the properties supplied on a match and `replace` writes the entire
+   row, clearing omitted nullable properties. Both create on a miss.
+   Creation and replacement need every required value. An explicit null
+   clears a nullable property. A key cannot be updated.
 3. `write:3` A write with a named head applies only if that commit is still
    the head; the comparison is made at publication with the current head,
    never with the view the write was prepared on. Without one, a write
@@ -492,12 +495,13 @@ Full rules: [queries](../user/queries/index.md),
 4. `write:4` A revert publishes the inverse of one commit or one merge as a
    new commit, and leaves every other change in place. It is refused where a
    later commit depends on what it would undo `G8`.
-5. `write:5` A `load` has a mode. `append` refuses an id that exists.
-   `merge` upserts by id, and the last duplicate in the input wins.
-   `overwrite` makes each type in the batch exactly the batch's rows, so it
-   removes the entities the batch omits; types not in the batch are
-   unchanged. `merge` and `overwrite` are safe to send again; `append` is
-   refused the second time `D25`.
+5. `write:5` Every load names a mode. `append` refuses an existing id.
+   `replace` writes complete rows by id. `upsert` requires a declared key
+   and follows `write:2` independently for every record. Missing CSV
+   columns are omitted properties. A present empty cell supplies null.
+   Duplicate declared keys in one input are refused. For an unkeyed edge
+   with a repeated explicit id, `replace` keeps the last row. `overwrite`
+   makes each supplied type exactly the batch's rows. Other types are unchanged.
 6. `write:6` An edge whose `src` or `dst` does not exist is refused before
    publication, at every door. Deleting a node in a mutation deletes its
    edges in both directions in the same commit. A `load` that would leave a
@@ -745,7 +749,7 @@ says so in its contract line.
 | `D22` † | Definitions, Commit | When a fact held true is an ordinary property, and nothing ranks, filters or supersedes by it | Valid time and supersession as a schema convention, or as a construct? |
 | `D23` † | Boundary, Versions | Every process on a graph is upgraded together | Old and new releases serving one graph while one replaces the other? |
 | `D24` † | Boundary, Failures covered | Nothing checks stored state against its history, so storage that lies is not detected | A check an operator can run? |
-| `D25` | `read:1`, `read:4`, `read:10`, `write:1`, `write:2`, `write:5` | These statements describe the language as it is. [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), a draft, changes each: a keyed `insert` becomes strict, beside `upsert` and `replace`; the load modes are renamed; an assignment can read the stored value; a write is a series of groups; a full-text search with no index is answered by a scan; one total order covers every read | Accept GQ 3? Then these statements change in the same pull request |
+| `D25` | `read:1`, `read:4`, `read:10`, `write:1` | These statements describe the language as it is. [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), a draft, changes each: an assignment can read the stored value; a write is a series of groups; a full-text search with no index is answered by a scan; one total order covers every read | Accept GQ 3? Then these statements change in the same pull request |
 | `D26` | Boundary, Versions | No document promises that error codes, query syntax or the export encoding stay the same across releases | Which of them are stable, and from which release? |
 
 ## Boundary

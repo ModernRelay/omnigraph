@@ -3960,7 +3960,7 @@ impl Lowering<'_> {
     }
 
     /// Pass 9 costs the committed lookup from the accepted node count and
-    /// index metadata when an overwrite replaces the table; append and merge
+    /// index metadata when an overwrite replaces the table. Other load modes
     /// keep it, so their lookups probe only under full index coverage.
     fn validate_access(
         &mut self,
