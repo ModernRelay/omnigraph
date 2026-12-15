@@ -72,15 +72,14 @@ the fix.
 
 | Older form | Current form | Code |
 |---|---|---|
-| `mutation name(…) { … }` | `query name(…) { … }` | `Q009` |
 | a filter clause in `match` or a block, `match { $p: Person  $p.age > 30 }` | the same clause in its place, a test of the list, with commas: `match { $p: Person, $p.age > 30 }` | `Q016` |
 | `$x: T { p: v }` over a list property, which earlier releases matched by membership | `$x: T, "v" in $x.p`: the braces stay, meaning `$x: T, $x.p = v`, equality only, so a list compared with an element is refused and the fix writes the binding and its tests out | `T7` |
 | elements, `return` items, order keys, arguments or assignments separated by whitespace | commas | `Q016` |
 | `not { P }` | `not exists { P }`, a test where it stands | `Q012` |
 | `not { φ }`, a block holding only filters, `not { $p.age > 30 }` | `not coalesce(φ, false)`, which keeps the rows a null `φ` kept | `Q012` |
-| a block whose only element re-mentions an outer binding to filter it, `not exists { $p: Person, $p.name = "bob" }` | that filter, `not ($p.name = "bob")`, or `not coalesce($p.age > 30, false)` where the predicate can be null; under `count` or an aggregate, the scalar the block folds to over the one row it tests, `if(φ, 1, 0)` for `count` | `T68` |
+| a block whose only element re-mentions an outer binding to filter it, `not { $p: Person  $p.name = "bob" }` | that filter, `not ($p.name = "bob")`, or `not coalesce($p.age > 30, false)` where the predicate can be null; under `count` or an aggregate, the scalar the block folds to over the one row it tests, `if(φ, 1, 0)` for `count` | `Q016` and `Q012`, then `T68` |
 | a block holding only filters under `exists`, `count` or an aggregate, `count { $p.age > 30 } > 0` | the same block: a block of tests alone tests the row it is written on, and answers as before | none |
-| a block among the elements naming a variable that only a later element binds, `$p: Person  exists { $p knows $x }  $x: Company` | the block kept where it was written, a test: a test correlates only on the names bound before it, as the block did, and its new name is bound inside it | `Q016`, then `T84` |
+| a block among the elements naming a variable that only a later element binds, `$p: Person  exists { $p worksAt $c }  $c: Company` | the block kept where it was written, a test: a test correlates only on the names bound before it, as the block did, and its new name is bound inside it; the later binding, which the older release joined as a product, is then the row two below | `Q016`, then `T84`, then `T81` |
 | a block, `optional` or inline read naming a new variable only in a triple, `count { $p worksAt $c }` | the binding inserted with the edge's end type, `count { $c: Company, $p worksAt $c }` | `T84` |
 | a triple written against its edge's declared direction, `$c worksAt $p` | the ends swapped, `$p worksAt $c` | `T82` |
 | two pattern components that share no variable, neither key-pinned | a triple joining them, or the product as a named relation drawn with `from` | `T81` |
@@ -98,9 +97,8 @@ the fix.
 | `omnigraph load --mode append`, `load csv … mode append` | `insert` | the CLI's and HTTP's mode refusal, `Q004` |
 | `--mode merge`, `mode merge` | `replace` | the same |
 | a quoted edge name, `$d "knows" $x` | the bare name, `$d knows $x` | `Q012` |
-| an edge written in another letter case, `$d Knows $x` | its triple spelling exactly, the declared name with the first letter lower-cased, `$d knows $x` | `T4` |
 | a bare return alias, `return { $p.name as n } order { n }` | the alias written as the name it binds, `as $n`, and read as `$n` in `order`; the result column is still `n` | `Q026`; `Q024` for the `order` key |
-| a return alias that names a binding or parameter in scope, `return { $q.name as $p }` | another alias | `T68` |
+| a bare return alias with a binding's or parameter's name, `return { $q.name as p }` beside `$p` | another alias | `Q026`, then `T68` |
 | an edge declared `In`, `And`, `Or`, `Not`, `Is` or `Null`, read as `$d in $x` | the edge renamed in the schema under `@rename_from`, its identity and data kept; until then, an edge binding `$k: In` reaches it, and `$d in $x` is membership | refused when the schema is admitted; `T7` for the triple |
 | a read named after a registry function or an element keyword, `query count()`; a read named `search`, `match_text` or `fuzzy` whose body makes that call | the read renamed to the first `<name>_<n>` from 2 no declaration uses, `count_2`, printed for review since a caller invokes a read by its name; renamed, the call is the older function again and prints its own fix | `T74`; `T69` for the call |
 
@@ -162,7 +160,7 @@ code. Scripts and agents that match codes need these changes.
 
 | Before | Situation | Now |
 |---|---|---|
-| `T2` | a property the type does not declare, read in a query (`$p.id`) | `T6` |
+| `T2` | a property the type does not declare, in a binding's braces (`$p: Person { idd: "x" }`) | `T6` |
 | `T11` | a property or meta-field the type does not have, in a write's filter | `T6`; an assignment of one stays `T11` |
 | `T3` | list equality written in property braces | `T7`, at the brace item |
 | `T7` | an aggregate call in a filter, `count($m) > 2` | `T8`, whose fix is a block |
@@ -170,18 +168,20 @@ code. Scripts and agents that match codes need these changes.
 | `T40` | a block compared with a property of the outer row | accepted |
 | `T44` | an aggregate in a write's filter or an assignment | `T8` |
 | `T44` | a full-text predicate (`match_terms`) in a write's filter | accepted |
-| `T45`, `T36` | a bare property name in an assignment or a filter; an alias projected again in `return` | `Q024` |
+| `T45` | a bare property name in an assignment | `Q024` |
+| `T7` | a bare property name in a read's filter (`age > 3`) | `Q024` |
+| `T36` | an alias projected again in `return` | `Q024` |
 | `T23` | an edge binding returned whole, `return { $k }` | runs: its edge object (`@id`, `@src`, `@dst`, `@type` over several types, its properties) |
 | `T23` | an edge binding inside a block, `optional` or inline read reusing an outer name | `T68` |
 | `T32`, `T33`, `T54` | a ranking under an aggregate, a projected rank, `asc` on a rank key | `T65` |
-| `T35` | a full-text call projected in `return` | runs: the row's Boolean |
+| `T35` | a full-text call projected in `return` | runs under an alias: the row's Boolean |
 | `T38` | a full-text predicate under `or` or `not` | accepted |
 | `T58` | an aggregate compared with an ungrouped property in `return` | `T9` |
 | `T59` | `rrf` arms ranking two bindings one traversal connects | `T75` |
 | `Q000` | a parse refusal in `lint` | the refusal's own code, `Q001` and up |
 | `T14` | a write's variable that is not a declared parameter | `T6` |
 | `T16` | an `update` of an edge type | runs: `update $k set { … }` over a bound edge |
-| `T21` | `rrf` in `order` without a `limit`, or an arm that is not `nearest` or `bm25` | `T65`: a ranking is drawn with `from`, and any ranking is an arm |
+| `T21` | `rrf` in `order` without a `limit` | `T65`: a ranking is drawn with `from`, and any ranking is an arm |
 | `T46` | `true` or `false` on a type declaring a property of that name, in a write's filter | no longer arises: a property is always read as `$x.p` |
 
 `T23` still refuses an edge binding over a multi-hop traversal, one reusing
@@ -204,17 +204,18 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   ([Functions and operators](functions.md#other-accepted-spellings)); lint
   names each with its canonical form, and `lint --fix` writes that form.
   `||`, `<>`, single-quoted strings and keywords or function names in another
-  letter case are refused (`Q014`), the GQ form printed as the fix.
+  letter case stay refused, now as `Q014` with the GQ form printed as the
+  fix where the older release gave a parse error.
 - A named argument is `name: value` everywhere: `@budget(plan: 100)` in a
-  query (`=` is `Q023`), and in a schema `@index(fulltext, analyzer:
-  english_v1)`, `Vector(3, distance: cosine)`, `@embed(text)` and
-  `@rename_from(Old)`, an enumerated value or a name written bare. A schema
-  written the old way is refused when it is applied; one already accepted
-  still opens. `rrf`'s constant is `rank_constant:` (`k:` on `rrf` is `T71`),
+  query (`=` is `Q023`), and in a schema `@embed(text, model: "m")` and
+  `@rename_from(Old)`, an enumerated value or a name written bare, as the new
+  `@index(fulltext, analyzer: english_v1)` and `Vector(3, distance: cosine)`
+  are. A schema written the older way, `model = "m"` or a quoted name, is
+  refused when it is applied; one already accepted still opens. `rrf`'s constant is `rank_constant:` (`k:` on `rrf` is `T71`),
   and `terms` always names its `mode:`.
 - Over grouped rows (an aggregate or `return distinct`), every order key must
-  be a `return` item or its alias (`T42`); before, a key such as `$p.@id` or
-  `$e.@type` was accepted there.
+  be a `return` item or its alias (`T42`); before, a key such as `$e.@type`
+  was accepted there.
 - Null follows every value in the fixed order, as in Cypher and PostgreSQL: an
   `order` key with no `nulls` puts nulls last ascending and first descending,
   where the older release put them first ascending, and the tie rule compares
@@ -225,7 +226,9 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   rewrite names the column `_distance` or `_score`.
 - `lint --json` reports every refusal of a refused query in that result's
   `diagnostics`, each with its own code, position and suggestion; a parse
-  refusal is no longer `Q000` ([Lint](lint.md)).
+  refusal is no longer `Q000` ([Lint](lint.md)). A result field of a query's
+  descriptor (`lint --json`, `queries list`) is named by its column, `p.name`,
+  where the older release named it `name`.
 - Writes name their intent: `insert` creates and fails on an existing key,
   `upsert` (new) sets only the named properties, `replace` writes the whole
   row, and `update` now takes an edge variable as well as a node one; an
@@ -258,15 +261,15 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   `max_edits: n`, which is then `T71` (`max_edits` is 0 to 2) with no edit. The older release searched with any budget, and no current form
   matches more than two edits; choose a budget of 2 or less by hand, which
   can match fewer rows.
-- Three texts the older release refused now run: an empty list `[]` assigned
-  to a list property of any element type (it was typed `[String]`, `T3`); a
-  whole-number float literal assigned to an integer property, `n: 100.0`,
-  stored as `100` (it failed at run time; a fractional one is still refused);
-  and a float literal with an exponent, `4.6e+18` (a parse error, `Q001`).
+- Two texts the older release refused now run: a whole-number float literal
+  assigned to an integer property, `n: 100.0`, stored as `100` (it failed at
+  run time; a fractional one is still refused), and a float literal with an
+  exponent, `4.6e+18` (a parse error).
 - Rows can change for the same text: a `limit` with no `order` returns the
   first rows under the tie rule, not a scan's first rows; a float `sum` or
-  `avg` is the exact total rounded once, so its last bits no longer depend on
-  row order; a whole-number float literal beside an integer property is `F64`,
+  `avg` is the exact total rounded once, where the older release added in
+  `F64` and could lose small values beside large ones (`1e100`, twenty `1.0`
+  and `-1e100` summed to `0`, now `20`); a whole-number float literal beside an integer property is `F64`,
   so a comparison above 2^53 converts the property; and a hop range above one
   hop never returns its start node through a self-loop.
 - A source that declares one query name twice is refused (`T83`), naming both
