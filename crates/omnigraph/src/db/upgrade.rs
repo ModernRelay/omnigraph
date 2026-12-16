@@ -1991,8 +1991,9 @@ async fn fence_main_with_session(
     }
 }
 
-/// The stamp-only route: a metadata commit per branch stamped below the
-/// binary's, main first with the rows of every ref. Lance keeps using each
+/// The stamp-only route: a metadata commit per branch stamped below
+/// `IN_PLACE_UPGRADE_TARGET`, main first, carrying the rows of every ref when
+/// main has no branch rows yet. Lance keeps using each
 /// native ref to address its manifest tree, so no ref is unlinked
 /// (`docs/decisions/2026-11-19-branch-row-in-the-catalog.md`).
 async fn stamp_live_refs(

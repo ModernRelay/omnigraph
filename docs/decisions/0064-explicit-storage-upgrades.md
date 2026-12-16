@@ -1,6 +1,6 @@
 # Explicit storage upgrades
 
-**Decides:** a graph changes storage format only through the offline `omnigraph upgrade` command, which runs a compiled conversion route chosen from the source stamp, fences the root with an intent on main before any effect, and activates main last.
+**Decides:** a graph is converted to a newer storage format only by the offline `omnigraph upgrade` command, which runs a compiled route chosen from the source stamp; a conversion fences the root with an intent on main and activates main last, and the stamp-only route writes one metadata commit per branch with no fence.
 **Contract:** keeps E2
 **Code:** `crates/omnigraph/src/db/upgrade.rs`, `crates/omnigraph/src/db/upgrade/root_schema.rs`, `crates/omnigraph-catalog/src/migrations.rs`, `crates/omnigraph-cli/src/upgrade.rs`
 **Cited as:** RFC 0064
@@ -21,9 +21,12 @@ recovery.
   `MIN_SUPPORTED..=CURRENT` and refuses a root that carries a pending
   upgrade intent.
 - The binary registers compiled routes and selects one from the source
-  stamp: `history-lance-files-v{8,9,13}-to-v18` for those standalone roots,
-  and a stamp-only route that raises a served v14 to v17 graph's live refs.
-  Any other stamp refuses before effects and names export and load.
+  stamp: a history conversion for the standalone stamps in
+  `UPGRADE_SOURCE_FORMATS`, and a stamp-only route for a served graph with a
+  live branch below `IN_PLACE_UPGRADE_TARGET`. Both end at that target, and
+  a graph already at the binary's stamp is `already_current`. Any other
+  stamp refuses before effects and names export and load. An ordinary
+  publish raises a served branch only as far as `stamp_after_publish` says.
   `--to-format` sets a target; it never names a handler.
 - `--check` is read-only and reports the route, blocking findings with
   stable codes, and work. Outcomes are `check_passed`, `already_current`,
@@ -32,7 +35,8 @@ recovery.
 - Execution requires every server, writer and maintenance process stopped;
   a local lock is not proof of exclusion. Preflight runs again under that
   control.
-- Before any other effect, an intent on main records the attempt, source
+- In a conversion, after the accepted schema is archived as a create-only
+  object and before any other effect, an intent on main records the attempt, source
   and target formats, schema contract and every live ref's source version
   and identity, and stamps main with the target so an older executable
   refuses the root.

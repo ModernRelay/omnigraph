@@ -7,8 +7,8 @@
 //! DataFusion sorts them under the query's memory and scratch budgets (a
 //! blocking stage per batch that may spill), and destination hydration sends
 //! batches through a second bounded queue. Its batches hold at most
-//! `EXPAND_OUTPUT_ROWS` rows and target a thirty-second of the query memory
-//! budget, at most 1 MiB; a wider indivisible row stays subject to the pool.
+//! `EXPAND_OUTPUT_ROWS` rows and target `batch_bytes_for_limit` of the query
+//! memory budget; a wider indivisible row stays subject to the pool.
 //! Producer-held chunks, queued buffers and consumer handoffs are all
 //! charged, so queue length is not the memory bound. The expanded result is
 //! never collected here.

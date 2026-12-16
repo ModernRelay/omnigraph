@@ -28,8 +28,8 @@ succeeds. The filter therefore protects only if no keyed write omits it.
   compiles for tests only, and `forbidden_apis.rs` pins it.
 - Strict insert probes the pinned base for every id, then stages a pure
   insertion `Update` that carries the exact-id filter. Upsert uses Lance's v2
-  merge-insert with `use_index(false)`, because the indexed path attaches no
-  filter. The adapter refuses a staged transaction whose filter is not over
+  merge-insert, through the id index or a full key join as the upsert cost
+  model chooses, and both routes carry the same filter. The adapter refuses a staged transaction whose filter is not over
   exactly the id field.
 - A strict insert never becomes an upsert under contention. An id present at
   the base, or a same-id conflict a fresh probe confirms, is `KeyConflict`. A

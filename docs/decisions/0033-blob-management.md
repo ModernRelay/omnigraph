@@ -42,7 +42,9 @@ publication.
 - Payload bytes count against `write_max_bytes` (at most 32 MiB) apart from the
   batch's framing, before any effect.
 - HTTP GET and HEAD serve managed bytes with one byte range and conditionals;
-  an external cell is a 302 with `Cache-Control: no-store`, never proxied. PUT
+  a whole-object external cell is a 302 with `Cache-Control: no-store`, never
+  proxied, and a ranged external descriptor is refused, since a redirect
+  would expose bytes outside the cell. PUT
   takes raw `application/octet-stream`; DELETE clears.
 - The CLI has `blob get`, `stat`, `put`, `clear`, sharing output types and
   `If-Match` parsing with the server. Redirects are not followed.

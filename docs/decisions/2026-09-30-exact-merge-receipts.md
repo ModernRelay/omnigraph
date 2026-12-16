@@ -1,7 +1,7 @@
 # Exact merge receipts
 
-**Decides:** a merge returns the commit its own publication produced, carried from the publisher to the caller, and never a commit re-read from history or the target head.
-**Contract:** keeps E4, write:7
+**Decides:** a publishing merge returns the commit its own publication produced, carried from the publisher to the caller, and never a commit re-read from history or the target head.
+**Contract:** keeps E4, merge.changes
 **Code:** `crates/omnigraph/src/db/omnigraph.rs` (`MergeResult`), `crates/omnigraph/src/exec/merge.rs`, `crates/omnigraph-api-types/src/lib.rs`, `crates/omnigraph-server/src/handlers.rs`, `crates/omnigraph-cli/src/client.rs`
 
 ## Context
@@ -10,7 +10,7 @@ A merge's caller needs to know which commit it made. Reading the target's head o
 
 ## Decision
 
-- `branch_merge` and `branch_merge_as` return `MergeResult { outcome, commit }`. `FastForward` and `Merged` carry the commit that merge published; `AlreadyUpToDate` carries none and publishes nothing. The pairing holds at construction.
+- `branch_merge` and `branch_merge_as` return `MergeResult { outcome, commit }`. `FastForward` and `Merged` carry the commit that merge published; `AlreadyUpToDate` carries none and publishes nothing. The pairing holds at construction. A dry run answers its classification with `dry_run: true` and no commit, and a merge `as commit` returns a proposal, which moves no head.
 - A fast-forward publishes its own target commit with the source head as merged parent; the receipt is that commit, not the source's.
 - `POST /branches/merge`, GQ `branch merge` through `POST /mutate` and both CLI access paths return the same `CommitOutput` in `commit`, or `commit: null` for an up-to-date merge.
 - Deleting the source after the merge is a separate, separately authorized effect. When requested, `branch_deleted` is `true` or `false`; a failed delete adds `branch_delete_error_details` as the shared `ErrorOutput`, keeps the merge result, and answers HTTP 200 and CLI exit 0. It is never a reason to send the merge again.

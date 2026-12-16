@@ -1,6 +1,6 @@
 # Branch statements in GQ
 
-**Decides:** branch create, delete, merge and list are GQ statements, each standing alone in its file and naming every branch it touches, and the compiler's classification of the file picks the door: control writes enter through `POST /mutate`, control reads through `POST /query`, each running the same handler body as its `/branches` route.
+**Decides:** branch create, delete, merge and list are GQ statements, each standing alone in its file and fixing every branch it touches by name or by the language's default (`main`), with no request-level branch selector, and the compiler's classification of the file picks the door: control writes enter through `POST /mutate`, control reads through `POST /query`, each running the same handler body as its `/branches` route.
 **Contract:** keeps E2, E6, merge.refuses, branch:4
 **Code:** `crates/omnigraph-compiler/src/query/query.pest`, `crates/omnigraph-compiler/src/query/ast.rs`, `crates/omnigraph-server/src/handlers/dispatch.rs`, `crates/omnigraph-server/src/handlers.rs`, `crates/omnigraph-api-types/src/lib.rs`, `crates/omnigraph-cli/src/commands/query/prepare.rs`, `crates/omnigraph-gqt-core/src/lib.rs`
 **Cited as:** RFC 0055
