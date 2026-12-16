@@ -1,19 +1,41 @@
 name: TLA+ models
 
-# Model-checks the protocol models under docs/dev/tla and compares each result
-# with the exit status its .cfg expects (docs/dev/tla/README.md). The planted
+# Model-checks the protocol models under verification/tla and compares each
+# result with what its .cfg expects (verification/tla/README.md). The planted
 # failures must keep failing: they show the checker still finds the bugs the
-# models were written for.
+# models were written for. A pull request runs the quick configurations; the
+# nightly run adds the ones marked `ci: skip` (`check.sh --full`).
 on:
   pull_request:
     paths:
-      - "docs/dev/tla/**"
+      - "verification/tla/**"
       - ".github/workflows/tla.yml"
+      # The code the models describe (each model's MIRRORS file; check.py
+      # refuses a path missing here).
+      - "crates/omnigraph-catalog/src/publisher.rs"
+      - "crates/omnigraph-catalog/src/writer_epoch.rs"
+      - "crates/omnigraph-cluster/src/admission.rs"
+      - "crates/omnigraph-cluster/src/admission/stamps.rs"
+      - "crates/omnigraph-cluster/src/operations.rs"
+      - "crates/omnigraph-cluster/src/state_lock.rs"
+      - "crates/omnigraph-server/src/recorded_operations.rs"
   push:
     branches: [main]
     paths:
-      - "docs/dev/tla/**"
+      - "verification/tla/**"
       - ".github/workflows/tla.yml"
+      # The code the models describe (each model's MIRRORS file; check.py
+      # refuses a path missing here).
+      - "crates/omnigraph-catalog/src/publisher.rs"
+      - "crates/omnigraph-catalog/src/writer_epoch.rs"
+      - "crates/omnigraph-cluster/src/admission.rs"
+      - "crates/omnigraph-cluster/src/admission/stamps.rs"
+      - "crates/omnigraph-cluster/src/operations.rs"
+      - "crates/omnigraph-cluster/src/state_lock.rs"
+      - "crates/omnigraph-server/src/recorded_operations.rs"
+  schedule:
+    - cron: "45 4 * * *"
+  workflow_dispatch:
 
 concurrency:
   group: tla-${{ github.event.pull_request.number || github.run_id }}
@@ -25,6 +47,7 @@ permissions:
 jobs:
   tla:
     name: TLA+ models
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -34,4 +57,18 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/everystate" everystate@0.4.6
           echo "$RUNNER_TEMP/everystate/node_modules/.bin" >> "$GITHUB_PATH"
       - name: Check the models
-        run: docs/dev/tla/check.sh
+        run: verification/tla/check.sh
+
+  tla-full:
+    name: TLA+ models (full)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - name: Install everystate
+        run: |
+          npm install --prefix "$RUNNER_TEMP/everystate" everystate@0.4.6
+          echo "$RUNNER_TEMP/everystate/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Check every configuration
+        run: verification/tla/check.sh --full

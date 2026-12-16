@@ -163,6 +163,10 @@ Next ==
 Spec == Init /\ [][Next]_vars /\ WF_vars(RunHook) /\ WF_vars(RunEngine)
         /\ WF_vars(RunDecide) /\ WF_vars(RunWrite) /\ WF_vars(Interrupt) /\ WF_vars(Settle)
 
+\* The same steps with no fairness: nothing is promised to happen.  Used only to show that the
+\* checker reports EventuallyEnds when it does not hold.
+SpecUnfair == Init /\ [][Next]_vars
+
 \* --- properties ----------------------------------------------------------
 
 TypeOK ==
