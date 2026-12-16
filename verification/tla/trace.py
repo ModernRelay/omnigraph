@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Check recordings of the code against a TLA+ model: trace validation (README.md).
+
+The code runs under test and records its steps; each recording is mapped to observations of the
+model's trace spec, and `everystate conform` says whether the model allows them. A model that
+supports it has a directory `<Model>/trace/` with:
+
+  SOURCE            how to record: `command:` (run from the repository root; `{dir}` and `{seeds}`
+                    are replaced), `files:` (the paths that make the recording: each is a `paths:`
+                    entry of .github/workflows/tla.yml), `seeds:` (how many a run takes by default)
+  map.py            the event mapping: `observations(lines) -> (observations, constants)`, MODULE,
+                    SPEC, HIDDEN and the hand-mutated recordings MUTATIONS
+  <MODULE>.tla      the trace spec, beside links to the model and ObjectStore.tla
+  (map.py FINDINGS) the mismatches that are open: a recording of the shape of one must be rejected
+  mutants/*.patch   optional: changes to the code that the model has a variant for (see `mutants`)
+
+Usage: trace.py check   <Model> [--seeds N] [--first-seed S] [--raw DIR] [--keep DIR]
+       trace.py selftest <Model> [--seeds N] ...      hand-mutated recordings must be rejected
+       trace.py mutants  <Model> [--seeds N] ...      a changed code must be rejected (needs a clean tree)
+       trace.py lint     <Model>                      SOURCE `files:` are triggers of tla.yml
+
+Exit status: 0 every verdict is the expected one, 1 not, 2 usage.
+"""
+
+import argparse
+import concurrent.futures
+import glob
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+WORKFLOW = os.path.join(ROOT, ".github", "workflows", "tla.yml")
+
+
+class Model:
+    def __init__(self, name):
+        self.name = name
+        self.dir = os.path.join(HERE, name, "trace")
+        if not os.path.isdir(self.dir):
+            sys.exit(f"{name}: no trace/ directory (see trace.py --help)")
+        spec = importlib.util.spec_from_file_location(f"map_{name}", os.path.join(self.dir, "map.py"))
+        self.map = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.map)
+        self.source = {}
+        for line in open(os.path.join(self.dir, "SOURCE")):
+            line = line.split("#")[0].strip()
+            if ":" in line:
+                key, value = line.split(":", 1)
+                self.source.setdefault(key.strip(), []).append(value.strip())
+        self.findings = getattr(self.map, "FINDINGS", [])
+
+
+def record(model, directory, seeds, first):
+    """Run the code and have it write one recording per seed into `directory`."""
+    command = model.source["command"][0]
+    numbers = ",".join(str(first + i) for i in range(seeds))
+    env = dict(os.environ, OMNIGRAPH_TRACE_DIR=directory, OMNIGRAPH_DST_SEEDS=numbers)
+    shell = command.replace("{dir}", directory).replace("{seeds}", numbers)
+    started = time.time()
+    done = subprocess.run(shell, shell=True, cwd=ROOT, env=env, capture_output=True, text=True)
+    if done.returncode != 0:
+        print(done.stdout[-3000:] + done.stderr[-3000:])
+        sys.exit(f"{model.name}: the recording run failed (exit {done.returncode}): {shell}")
+    return time.time() - started
+
+
+def conform(model, path, variant=None, workdir=None):
+    """Check one recording. -> (verdict, seconds, detail); the verdict is `conforms`, `rejected`,
+    `unmodelled`, `limit` or `error`."""
+    lines = [json.loads(line) for line in open(path)]
+    try:
+        observations, constants = model.map.observations(lines)
+    except model.map.Unmodelled as problem:
+        return "unmodelled", 0.0, str(problem)
+    if variant:
+        constants["Variant"] = f'"{variant}"'
+    with tempfile.TemporaryDirectory(dir=workdir) as work:
+        for module in glob.glob(os.path.join(model.dir, "*.tla")):
+            os.symlink(os.path.realpath(module), os.path.join(work, os.path.basename(module)))
+        with open(os.path.join(work, "trace.jsonl"), "w") as out:
+            out.writelines(json.dumps(observation) + "\n" for observation in observations)
+        with open(os.path.join(work, "trace.cfg"), "w") as out:
+            out.write(f"SPECIFICATION {model.map.SPEC}\nCONSTANTS "
+                      + " ".join(f"{key} = {value}" for key, value in constants.items()) + "\n")
+        command = ["everystate", "conform", "-hidden", str(model.map.HIDDEN), "-stutter", "-limit",
+                   str(getattr(model.map, "LIMIT", 100000)), "-trace", "trace.jsonl",
+                   "-config", "trace.cfg", model.map.MODULE + ".tla"]
+        started = time.time()
+        done = subprocess.run(command, cwd=work, capture_output=True, text=True)
+        seconds = time.time() - started
+        text = done.stdout + done.stderr
+    verdict = {0: "conforms", 20: "rejected", 22: "limit"}.get(done.returncode, "error")
+    if verdict == "conforms":
+        states = re.search(r"(\d+) spec states", text)
+        text = f"{len(observations)} observations" + (f", {states.group(1)} states left" if states else "")
+    return verdict, seconds, text.strip()
+
+
+def natural(text):
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", text)]
+
+
+def validate(model, directory, variant=None, jobs=None):
+    """-> {seed: (verdict, seconds, detail)} for every recording in `directory`."""
+    paths = sorted(glob.glob(os.path.join(directory, "*.jsonl")), key=natural)
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(jobs or os.cpu_count() or 1) as pool:
+        futures = {pool.submit(conform, model, path, variant): path for path in paths}
+        for future in concurrent.futures.as_completed(futures):
+            path = futures[future]
+            results[os.path.basename(path)[: -len(".jsonl")]] = future.result() + (path,)
+    return dict(sorted(results.items(), key=lambda item: natural(item[0])))
+
+
+def finding(model, path):
+    """The open finding whose shape the recording at `path` has, if any."""
+    lines = [json.loads(line) for line in open(path)]
+    return next((name for name, shape in model.findings if shape(lines)), None)
+
+
+def report(model, results, show=True):
+    """Print each verdict; -> the recordings whose verdict is not the expected one. A recording that
+    has the shape of an open finding is expected to be rejected, any other to conform."""
+    unexpected = []
+    for seed, (verdict, seconds, detail, path) in results.items():
+        known = finding(model, path)
+        want = "rejected" if known else "conforms"
+        good = verdict == want
+        print(f"{'ok  ' if good else 'FAIL'} {seed} {verdict} {seconds:.1f}s {detail.splitlines()[0] if verdict == 'conforms' else ''}"
+              + (f"  (finding {known}: rejected as expected)" if known and good else ""))
+        if not good:
+            unexpected.append(seed)
+            if show:
+                print(f"     recording: {path}")
+                print("     " + "\n     ".join(detail.splitlines()[:40]))
+    return unexpected
+
+
+def obtain(model, args):
+    """The directory of recordings to check, and whether the caller owns it."""
+    if args.raw:
+        return args.raw, False
+    directory = args.keep or tempfile.mkdtemp(prefix=f"{model.name}-trace-")
+    if args.keep:
+        shutil.rmtree(directory, ignore_errors=True)
+        os.makedirs(directory)
+    seconds = record(model, directory, args.seeds or int(model.source["seeds"][0]), args.first_seed)
+    print(f"recorded {len(glob.glob(os.path.join(directory, '*.jsonl')))} runs of the code in {seconds:.0f}s")
+    return directory, not args.keep
+
+
+def check(model, args):
+    directory, temporary = obtain(model, args)
+    started = time.time()
+    results = validate(model, directory, jobs=args.jobs)
+    bad = report(model, results)
+    tally = {}
+    for verdict, *_ in results.values():
+        tally[verdict] = tally.get(verdict, 0) + 1
+    print(f"{len(results)} recordings checked in {time.time() - started:.0f}s: {tally}")
+    if temporary and not bad:
+        shutil.rmtree(directory, ignore_errors=True)
+    return 1 if bad else 0
+
+
+def selftest(model, args):
+    """A recording of the code, changed by hand, must be rejected: the validator can fail."""
+    directory, temporary = obtain(model, args)
+    results = validate(model, directory, jobs=args.jobs)
+    if report(model, results, show=False):
+        print("the recordings themselves do not all give the expected verdict: run `check`")
+        return 1
+    failed = False
+    for name, mutate, allowed_by in model.map.MUTATIONS:
+        tried = accepted = 0
+        for seed, (verdict, _, _, path) in results.items():
+            if verdict != "conforms":
+                continue
+            lines = mutate([json.loads(line) for line in open(path)])
+            if lines is None:
+                continue
+            tried += 1
+            changed = os.path.join(tempfile.mkdtemp(prefix="mutated-"), f"{name}-{seed}.jsonl")
+            with open(changed, "w") as out:
+                out.writelines(json.dumps(line) + "\n" for line in lines)
+            verdict, seconds, detail = conform(model, changed)
+            also = ""
+            if allowed_by:
+                other, _, _ = conform(model, changed, variant=allowed_by)
+                accepted += other == "conforms"
+                also = f"; under variant {allowed_by}: {other}"
+            good = verdict == "rejected"
+            print(f"{'ok  ' if good else 'FAIL'} {name} on {seed}: {verdict} {seconds:.1f}s{also}")
+            failed |= not good
+            if tried >= 2:
+                break
+        if tried == 0:
+            print(f"FAIL {name}: no recording of the fleet it applies to (use more seeds)")
+            failed = True
+        elif allowed_by and not accepted:
+            # The change is what the variant describes, so the variant must allow it somewhere; it
+            # need not on a recording whose other steps (a crash before the publish) it forbids.
+            print(f"FAIL {name}: no changed recording is allowed by the variant {allowed_by}")
+            failed = True
+    if temporary:
+        shutil.rmtree(directory, ignore_errors=True)
+    return 1 if failed else 0
+
+
+def git(*args, check=True):
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=check)
+
+
+def mutants(model, args):
+    """The code, changed so that it breaks a promise the model has a variant for, is rejected."""
+    patches = sorted(glob.glob(os.path.join(model.dir, "mutants", "*.patch")))
+    if not patches:
+        sys.exit(f"{model.name}: no mutants/*.patch")
+    failed = False
+    for patch in patches:
+        name = os.path.basename(patch)[: -len(".patch")]
+        variant = re.search(r"^# variant: (\w+)", open(patch).read(), re.M).group(1)
+        touched = re.findall(r"^\+\+\+ b/(\S+)", open(patch).read(), re.M)
+        if git("status", "--porcelain", "--", *touched).stdout.strip():
+            sys.exit(f"{name}: {touched} have local changes; a mutant is applied to a clean file")
+        git("apply", patch)
+        try:
+            directory = tempfile.mkdtemp(prefix=f"{model.name}-{name}-")
+            print(f"mutant {name}: {open(patch).readline().strip('# \n')}")
+            seconds = record(model, directory, args.seeds or int(model.source["seeds"][0]), args.first_seed)
+            print(f"  recorded in {seconds:.0f}s")
+            results = validate(model, directory, jobs=args.jobs)
+        finally:
+            git("apply", "-R", patch)
+        # A recording with the shape of an open finding is rejected without the change: it says nothing about it.
+        results = {seed: r for seed, r in results.items() if not finding(model, r[3])}
+        rejected = {seed: r for seed, r in results.items() if r[0] == "rejected"}
+        other = {seed: r for seed, r in results.items() if r[0] not in ("conforms", "rejected")}
+        print(f"  {len(rejected)} of {len(results)} recordings rejected by `main`; seeds {sorted(rejected)}")
+        if rejected:
+            seed = min(rejected)
+            print("  the first, %s:\n    %s" % (seed, "\n    ".join(rejected[seed][2].splitlines()[:14])))
+        under = {seed: conform(model, r[3], variant=variant)[0] for seed, r in rejected.items()}
+        print(f"  under the variant `{variant}`: " + ", ".join(f"{seed} {verdict}" for seed, verdict in under.items()))
+        # The variant describes the change, so it allows what the change did. A recording it also
+        # rejects holds a step the model has no variant for (the output says which).
+        good = bool(rejected) and not other and "conforms" in under.values()
+        print(f"{'ok  ' if good else 'FAIL'} mutant {name}")
+        failed |= not good
+        shutil.rmtree(directory, ignore_errors=True)
+    return 1 if failed else 0
+
+
+def lint(model, args):
+    workflow = open(WORKFLOW).read()
+    triggers = re.findall(r"^  (pull_request|push):\n((?:    .*\n)+)", workflow, re.M)
+    found = []
+    for path in model.source.get("files", []):
+        if not os.path.exists(os.path.join(ROOT, path)):
+            found.append(f"{model.name}/trace/SOURCE: {path} does not exist")
+        for trigger, body in triggers:
+            if f'- "{path}"' not in body:
+                found.append(f"{model.name}/trace/SOURCE: {path} is not a `paths:` entry of `{trigger}` in tla.yml")
+    for line in found:
+        print("FAIL", line)
+    return 1 if found else 0
+
+
+def main(argv):
+    sys.stdout.reconfigure(line_buffering=True)  # a run that is killed still shows how far it got
+    # A mutant is applied to the working tree: a stop must still take it back out.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=["check", "selftest", "mutants", "lint"])
+    parser.add_argument("model")
+    parser.add_argument("--seeds", type=int, help="how many seeded runs of the code (SOURCE gives the default)")
+    parser.add_argument("--first-seed", type=int, default=0)
+    parser.add_argument("--raw", help="check the recordings in this directory instead of recording")
+    parser.add_argument("--keep", help="record into this directory and keep it")
+    parser.add_argument("--jobs", type=int, help="checker processes at once (default: one per core)")
+    args = parser.parse_args(argv)
+    model = Model(args.model)
+    return {"check": check, "selftest": selftest, "mutants": mutants, "lint": lint}[args.command](model, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,18 @@
+# publish asserts nothing about the writer epoch or the admission (assert_writer_epoch returns at once for a publish)
+# variant: noEpoch
+# The model's `noEpoch`: "publish without assert_writer_epoch". A deposed owner whose handle lives on publishes
+# over its successor's claim. Test-only: applied to a clean tree by `trace.py mutants`, never merged.
+diff --git a/crates/omnigraph-catalog/src/publisher.rs b/crates/omnigraph-catalog/src/publisher.rs
+index 25f893f0..53f21969 100644
+--- a/crates/omnigraph-catalog/src/publisher.rs
++++ b/crates/omnigraph-catalog/src/publisher.rs
+@@ -831,6 +831,9 @@ impl GraphNamespacePublisher {
+         assertion: EpochAssertion,
+         before_load: Option<u64>,
+     ) -> Result<EpochVerdict> {
++        if assertion == EpochAssertion::Publish {
++            return Ok(EpochVerdict::Proceed);
++        }
+         let row = row.filter(|row| row.native.as_deref() == native);
+         let current = row.map_or(0, |row| row.epoch);
+         let recorded_admission = row.and_then(|row| row.admission);

@@ -1,0 +1,8 @@
+# Where the recordings of WriterFence come from (verification/tla/trace.py).
+# Seeded universes of the real cluster lease, ledger stamp and writer epoch over one simulated bucket.
+command: cd crates/omnigraph-dst && cargo test --locked --test integration writer_fence_trace
+seeds: 16
+# What makes a recording; a change to one runs the validation (tla.yml `paths:`).
+files: crates/omnigraph-dst/tests/integration/writer_fence_trace.rs
+files: crates/omnigraph-dst/src/lance_faults.rs
+files: crates/omnigraph-storage/src/simulated_bucket.rs
