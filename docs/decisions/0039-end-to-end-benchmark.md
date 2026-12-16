@@ -44,7 +44,7 @@ different experiments never compare silently.
 - `--server` is the one server flag. A URL names a provisioned server. No
   value or a path names the server binary the run starts.
 - The record archive is the source of truth. `projection export` writes the
-  records and their catalogs as rows that `omnigraph load --mode merge`
+  records and their catalogs as rows that `omnigraph load --mode replace`
   loads into a graph under `projection/schema.pg`. That graph is rebuildable.
 - A case is declarative: GQT dataset and query files plus versioned YAML.
   The run, not the case, names the backend and the surface, and a case

@@ -17,7 +17,7 @@ A mutation, a load or a Blob write prepares outside the writer gates and revalid
 - Lance decides compatibility. An update, delete or upsert of a row in a fragment a rewrite replaced is a conflict, and the attempt is sent back.
 - A caller's named head (`expected_head`, `--if-commit`) is never carried, and neither is an unattached base.
 - A write sent back, for any cause, reruns its request (its query, or its input) on the current head. Its next attempt holds the branch's writer gates from capture through publication (`PreEffectReprepares`). Every publisher on the branch in the process, optimize included, takes that gate, so a write finishes within two attempts in one process. Publications by another process are bounded by `MAX_PRE_EFFECT_REPREPARES` (32).
-- A later attempt of a write that selects existing rows (update, delete, overwrite load, Blob write) returns `ReadSetChanged` if the branch incarnation or accepted schema differs from its first attempt's. An insert, append or merge goes on.
+- A later attempt of a write that selects existing rows (upsert, update, delete, overwrite load, Blob write) returns `ReadSetChanged` if the branch incarnation or accepted schema differs from its first attempt's. An insert, a replacement or an append load goes on.
 - The publisher, its exact pin CAS and `ExactGraphHead` are unchanged. The graph commit is parented on the head it was carried to.
 - Optimize does not wait for writers.
 

@@ -81,8 +81,8 @@ tables are scanned once and not once per query; a miss on one scope also
 waits for a build of another. A build that fails caches nothing and the next
 waiter builds. A historical read (`run_query_at`) takes its index from the
 same cache as a live read. Its key includes every requested edge name, even
-when the table is absent at that snapshot. Its retained and peak bytes have no bound
-(`G15`, [contract](contract.md#gaps)).
+when the table is absent at that snapshot. Its retained and peak bytes are unbounded
+(`G15`).
 
 An explicitly bound edge must scan its edge table because topology alone does
 not contain edge properties. Every edge probe (`scan_edges_stream` and
