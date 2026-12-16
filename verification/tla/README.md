@@ -16,6 +16,7 @@ here.
 |---|---|---|
 | [`RecordGate`](RecordGate/RecordGate.tla) | A cancel answered 202 is on the operation's terminal record (`E4`, #1554) | The recorded-operation gate ([`MIRRORS`](RecordGate/MIRRORS)) |
 | [`WriterFence`](WriterFence/WriterFence.tla) | Never two writers publishing to one graph root; a stale writer's publish is rejected (Boundary, Processes; `G2`; #1589, #1590, #1597, #1600) | Lease takeover, the admission stamp and the writer epoch ([`MIRRORS`](WriterFence/MIRRORS)) |
+| [`RfcLog`](RfcLog/RfcLog.tla) | An acknowledged commit is never lost, a read is a prefix of the landed history, a fenced writer is not acknowledged, and a request is applied once (`E1`, `E2`, `E4`, `read:2`; `G2`, `G7`) | A design, not code: the RFC "Graph writes through one log" (draft, [#1714](https://github.com/ModernRelay/omnigraph/pull/1714)) |
 
 The header comment of each module lists what it abstracts and what it leaves
 out.
@@ -158,6 +159,28 @@ stops waiting, unless stated.
 | `unheard` | `NothingLandsUnheard` fails | not a promise: shows the model reaches a write that takes effect after its sender crashed or stopped waiting |
 | `unfair` | `Progress` fails | with no fairness nothing is promised to happen |
 
+`RfcLog`: three writers (two in the lost-reply configurations), one
+collector and one branch. The names
+say which protocol runs: `drafted` is the RFC as first drafted (the collector
+deletes entries below a watermark), `floor` adds a floor record in the log,
+`names` puts the writer's epoch in the entry name, and `tomb` replaces a
+collected entry with a tombstone at the same name.
+
+| Configuration | Expect | What it shows |
+|---|---|---|
+| `drafted_lostAck` | `NoLostAck` fails | a late create lands in a collected position and is acknowledged; no reader finds it |
+| `drafted_cold` | `ColdFoldExact` fails | a cold reader that walks back while the collector deletes returns a history that never existed |
+| `drafted_refresh` / `drafted_regress` | `RefreshPrefix` / `RefreshNoRegress` fail | a refreshing reader applies a late entry out of order |
+| `drafted_epoch` / `drafted_fenced` | `UniqueEpochOwner` / `FencedNoAck` fail | a late claim lands in a collected position: two writers hold one epoch, and a fenced writer is acknowledged |
+| `floor_noClaimCheck` | `UniqueEpochOwner` fails | with the floor check on commits only, a late claim still gives two holders of one epoch |
+| `names` | `NoLostAck` fails | epoch in the name alone does not close the lost acknowledgement |
+| `tomb` | pass | never-vacated positions: the three writer properties hold (`NoLostAck`, `FencedNoAck`, `UniqueEpochOwner`), with replies never lost |
+| `tomb_stale` | pass, nightly | `tomb` with a collector that acts on a bound it read earlier |
+| `tomb_lossy_conflict` | `NoFalseConflict` fails | replies may be lost. A writer sends its create again, the first one lands, and "already present" is read as another writer's win |
+| `tomb_lossy_twice` | `AppliedOnce` fails | the same variant one step later: the writer prepares the request again and it lands twice |
+| `tomb_lossy_digest` | pass | the tombstone keeps a digest of the entry it replaced, and a writer compares what is at its position with what it put: every property holds with lost replies, crashes and a collector, with no takeover |
+| `tomb_lossy_digest_takeover` | pass, nightly | `tomb_lossy_digest` with one writer takeover |
+
 ## What the models leave out
 
 `WriterFence` leaves out: beats and `superseded.json` (they only move the
@@ -167,6 +190,23 @@ release, branches other than `main`, table-data writes, and every delete:
 no delete, a `__manifest` version name is never free again, which is why a
 late create cannot land there. A model that adds `cleanup` of `__manifest`
 versions must check that again.
+
+`RfcLog` describes a design, so it has no `MIRRORS` path and no code to
+compare with. It keeps its own store and in-flight requests, written before
+`ObjectStore.tla`; they state the same failures, and moving it onto the shared
+module is open. The digest of an entry is modelled as its request identity, so
+the model assumes two different entries never share a digest. No passing configuration checks the four reader
+properties (`ColdFoldExact`, `RefreshPrefix`, `RefreshNoRegress`, and
+`ColdMonotone`, which no configuration here checks): they are shown failing
+only. The model takes about 9 KB of memory a state, so two failing runs of
+the lab (`ColdMonotone` as drafted, `RefreshPrefix` with the floor record;
+2.9 and 1.9 million states, 22 and 18 GB) are left out: no runner here holds
+them. It leaves out:
+the tables and the flush to them (a checkpoint only moves a bound), the
+request window and request base, the carried limit, more than one branch,
+forks, and the name-probe search (a reader lists names). Its bounds are small:
+at most three commits, five positions and one takeover, and the lost-reply
+configurations at most two commits and four positions (three with a takeover).
 
 `RecordGate` does not use `ObjectStore.tla`. Every step of it is one hold of
 the in-process gate that reads the record and writes it by compare-and-swap,

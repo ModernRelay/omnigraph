@@ -1,0 +1,748 @@
+---------------------------- MODULE RfcLog ----------------------------
+(*
+  Model of the log protocol of the RFC "Graph writes through one log"
+  (docs/rfcs/2026-11-26-graph-writes-through-one-log.md), with the claim
+  and epoch semantics of the writer-epoch-fence RFC.  It describes a design:
+  no code implements this protocol yet.  ../README.md gives the
+  configurations and what each shows.
+
+  Store and failures.  This module keeps its own store (`log`, `ctl`) and
+  its own set of in-flight requests (`net`), written before ObjectStore.tla
+  existed.  They state the same failures: a create is put-if-absent, a
+  request lands at any later time, also after its sender stopped waiting
+  (Timeout) or stopped (Crash), and a read sees every landed write.  Moving
+  it onto ObjectStore.tla is follow-up work (README.md).
+
+  What is modelled:
+   - A store of entries by key.  A create is put-if-absent.  Delete is allowed.
+     Listing and reads are strongly consistent (S3 list-after-write).
+   - Entry = one record + a copy of the branch map (+ a floor field for fix 1).
+     Record kinds: genesis, commit (with epoch, previous-commit pointer, and a
+     snapshot every SnapEvery commits), claim, checkpoint (flush), floor.
+   - Writers: read the newest entry, admit, build the next entry, issue a
+     conditional create as an IN-FLIGHT request (a set `net`) that may land
+     arbitrarily later.  The reply goes to the writer only if it still waits.
+     Optional lost acknowledgement / timeout / read-back / crash.
+   - GC: watermark W = min over branches of min(newest snapshot, covered),
+     atomic read-and-delete, or a stale deleter that read the bound earlier.
+   - Cold reader: newest entry map, then chases previous-commit pointers back
+     to the newest snapshot, one get per step (interleaves with GC, late create).
+   - Refreshing reader: lists names after the newest name seen, applies them.
+   - Ghost state (never read by the protocol): `truth` = the commits that
+     landed in log order (landing at newest+1), `gEpoch` = highest epoch a
+     claim has landed for, `acked` = acknowledged commits with how they landed.
+
+  Fix flags (all FALSE = the protocol as written):
+   FixFloorLog  1: floor record in the log; GC deletes below the published
+                   floor; writer re-reads newest entry after its create lands
+                   and refuses to acknowledge when its position is at or below
+                   the floor.
+   FixTombstone 2: GC overwrites a deleted entry with a tombstone at the same name.
+   TombPosture     how a publisher settles a create whose answer it did not get
+                   (LossyAck), by reading its position back:
+                   "conflict"  a tombstone there, or a second put answered "already
+                               present", means another writer won: prepare the
+                               request again (the RFC as revised on 2026-12-15,
+                               before the digest);
+                   "digest"    the tombstone keeps a digest of the entry it replaced.
+                               The read-back compares what is there, entry or
+                               tombstone, with the digest of the object the publisher
+                               put: equal is success, different is the conflict.
+                               The same read settles a second put answered
+                               "already present".
+   FixCas       3: floor and epochs live in one CAS object `ctl`; claims and
+                   floor raises are CAS requests; writer re-reads ctl before ack.
+   FixNamespace 4: entry names include the epoch of the creator; a claim
+                   closes the old epoch's namespace at the claim's position.
+                   (single branch only; readers get an oracle for "in force".)
+   AckRecheckEpoch  an ack-time re-read of the newest map, refusing when its
+                   epoch is above the writer's (used with 4, and alone as "6").
+   ReaderValidate 5: after folding / applying, re-read the newest map and
+                   retry when any position read is below the watermark.
+*)
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+
+CONSTANTS Writers, ColdReaders, Refreshers, Gcs, Branches, RB, NoWriter
+CONSTANTS MaxPos, MaxEp, MaxCommits, MaxFlushes, MaxRaises, MaxSeq, MaxPuts,
+          SnapEvery, MaxColdReads, MaxRefreshes, MaxGcRuns, MaxRetries
+CONSTANTS FixFloorLog, FixTombstone, FixCas, FixNamespace,
+          AckRecheckEpoch, ReaderValidate, RefreshDense,
+          LossyAck, GcAtomicOn, GcStaleOn
+CONSTANTS FixAge, AgeD, MaxTick
+\* FloorCheckClaims: with FixFloorLog, also apply the post-create floor check to claim records
+\* (FALSE = check commit records only; used to ask whether the claim path needs the check).
+CONSTANTS FloorCheckClaims
+CONSTANTS TombPosture
+ASSUME TombPosture \in {"conflict", "digest"}
+
+\* ------------------------------------------------------------ helpers
+Max(S) == CHOOSE x \in S : \A y \in S : y <= x
+Min(S) == CHOOSE x \in S : \A y \in S : x <= y
+Epochs == 0..MaxEp
+IsPrefix(s, t) == Len(s) <= Len(t) /\ SubSeq(t, 1, Len(s)) = s
+
+VARIABLES log, ctl, net, clk, landTick,
+          truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
+          deleted, holeTry, zombieLanded, refused, falseLost,
+          nCommit, nFlush, nRaise,
+          wSt, wEp, wOp, wReq, wRep, wTry, wRetry, wSeq,
+          crSt, crM, crCur, crAcc, crMin, crLen, crNum, returned,
+          fSt, fList, fNum, fS, fHist, fMEp, fMHd, fReg,
+          kS, kHist, kMEp, kMHd, kReg, kFirst,
+          gcSt, gcBound, gcRuns
+
+storeV  == <<log, ctl, net, clk, landTick>>
+ghostV  == <<truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
+             deleted, holeTry, zombieLanded, refused, falseLost>>
+cntV    == <<nCommit, nFlush, nRaise>>
+wV      == <<wSt, wEp, wOp, wReq, wRep, wTry, wRetry, wSeq>>
+crV     == <<crSt, crM, crCur, crAcc, crMin, crLen, crNum, returned>>
+fV      == <<fSt, fList, fNum, fS, fHist, fMEp, fMHd, fReg,
+             kS, kHist, kMEp, kMHd, kReg, kFirst>>
+gcV     == <<gcSt, gcBound, gcRuns>>
+vars    == <<storeV, ghostV, cntV, wV, crV, fV, gcV>>
+
+Rec(kind, br, ep, id, prev, snap, hist, new, upto) ==
+  [kind |-> kind, br |-> br, ep |-> ep, id |-> id, prev |-> prev,
+   snap |-> snap, hist |-> hist, new |-> new, upto |-> upto]
+Entry(rec, bm, fl) == [rec |-> rec, bm |-> bm, fl |-> fl]
+
+GenId == <<NoWriter, 0>>
+GenRec == Rec("genesis", RB, 0, GenId, 0, TRUE, <<>>, 0, 0)
+GenBM == [b \in Branches |-> [head |-> 1, cnt |-> 0, snap |-> 1, cov |-> 1, ep |-> 0]]
+GenEntry == Entry(GenRec, GenBM, 0)
+TombE == Entry(Rec("tomb", RB, 0, GenId, 0, FALSE, <<>>, 0, 0), GenBM, 0)
+IsTomb(e) == e.rec.kind = "tomb"
+\* The tombstone that replaces entry e.  Under "digest" it keeps the digest of e (here the
+\* request id: no two entries put at one name share it).
+TombOf(e) == IF TombPosture = "digest"
+             THEN Entry(Rec("tomb", RB, 0, e.rec.id, 0, FALSE, <<>>, 0, 0), GenBM, 0)
+             ELSE TombE
+
+NoReq == [w |-> NoWriter, t |-> "none", key |-> <<0, 0>>, e |-> TombE,
+          ver |-> 0, ep |-> 0, fl |-> 0, br |-> RB, bt |-> 0,
+          re |-> 0]   \* re: which sending of the same create this is (0 the first)
+PutReq(w, k, e) == [NoReq EXCEPT !.w = w, !.t = "put", !.key = k, !.e = e, !.bt = clk]
+CasReq(w, t, b, v, ep, fl) ==
+  [NoReq EXCEPT !.w = w, !.t = t, !.br = b, !.ver = v, !.ep = ep, !.fl = fl]
+NoOp == [kind |-> "none", br |-> RB, id |-> GenId]
+NoRep == [st |-> "none", late |-> FALSE, valid |-> FALSE, post |-> FALSE]
+
+
+\* ------------------------------------------------------------ store views
+NS(e) == IF FixNamespace THEN e ELSE 0
+
+NameValid(k) ==
+  IF ~FixNamespace THEN TRUE
+  ELSE LET e == k[1]  p == k[2] IN
+       /\ IF e = 0 THEN TRUE ELSE (closeAt[e-1] # 0 /\ p > closeAt[e-1])
+       /\ (closeAt[e] = 0 \/ p <= closeAt[e])
+
+ValidNames == {k \in DOMAIN log : NameValid(k)}
+NewestPos  == Max({k[2] : k \in ValidNames})
+NewestKey  == CHOOSE k \in ValidNames : k[2] = NewestPos
+NewestE    == log[NewestKey]
+PresentAt(p) == \E k \in ValidNames : k[2] = p /\ ~IsTomb(log[k])
+EntryAt(p)   == log[CHOOSE k \in ValidNames : k[2] = p /\ ~IsTomb(log[k])]
+
+BmW(bm) == Min({Min({bm[b].snap, bm[b].cov}) : b \in Branches})
+
+AdmEp(b) == IF FixCas THEN ctl.ep[b] ELSE NewestE.bm[b].ep
+GcBoundNow == IF FixCas THEN ctl.fl
+              ELSE IF FixFloorLog THEN NewestE.fl
+              ELSE BmW(NewestE.bm)
+
+BadFold == [ok |-> FALSE, f |-> <<>>]
+RECURSIVE Chase(_, _, _, _)
+Chase(b, cur, sp, acc) ==
+  IF cur = 0 \/ cur < sp \/ ~PresentAt(cur) THEN BadFold
+  ELSE LET e == EntryAt(cur) IN
+       IF cur = sp
+       THEN IF e.rec.kind = "genesis"
+               \/ (e.rec.kind = "commit" /\ e.rec.br = b /\ e.rec.snap)
+            THEN [ok |-> TRUE, f |-> e.rec.hist \o acc]
+            ELSE BadFold
+       ELSE IF e.rec.kind = "commit" /\ e.rec.br = b
+            THEN Chase(b, e.rec.prev, sp, <<e.rec.id>> \o acc)
+            ELSE BadFold
+StoreFold(b) == LET m == NewestE.bm[b] IN Chase(b, m.head, m.snap, <<>>)
+
+\* ------------------------------------------------------------ init
+Init ==
+  /\ log = (<<0, 1>> :> GenEntry)
+  /\ ctl = [ver |-> 0, fl |-> 0, ep |-> [b \in Branches |-> 0]]
+  /\ net = {}
+  /\ clk = 0 /\ landTick = (<<0, 1>> :> 0)
+  /\ truth = [b \in Branches |-> <<>>]
+  /\ gEpoch = [b \in Branches |-> 0]
+  /\ closeAt = [e \in Epochs |-> 0]
+  /\ landInfo = (<<0, 1>> :> NoRep)
+  /\ acked = {} /\ ackedClaims = {}
+  /\ deleted = FALSE /\ holeTry = FALSE /\ zombieLanded = FALSE /\ refused = 0
+  /\ falseLost = FALSE
+  /\ nCommit = 0 /\ nFlush = 0 /\ nRaise = 0
+  /\ wSt = [w \in Writers |-> "Idle"]
+  /\ wEp = [w \in Writers |-> [b \in Branches |-> 0]]
+  /\ wOp = [w \in Writers |-> NoOp]
+  /\ wReq = [w \in Writers |-> NoReq]
+  /\ wRep = [w \in Writers |-> NoRep]
+  /\ wTry = [w \in Writers |-> 0]
+  /\ wRetry = [w \in Writers |-> 0]
+  /\ wSeq = [w \in Writers |-> 0]
+  /\ crSt = [r \in ColdReaders |-> "idle"]
+  /\ crM = [r \in ColdReaders |-> GenBM[RB]]
+  /\ crCur = [r \in ColdReaders |-> 0]
+  /\ crAcc = [r \in ColdReaders |-> <<>>]
+  /\ crMin = [r \in ColdReaders |-> 0]
+  /\ crLen = [r \in ColdReaders |-> 0]
+  /\ crNum = [r \in ColdReaders |-> 0]
+  /\ returned = {}
+  /\ fSt = [f \in Refreshers |-> "idle"]
+  /\ fList = [f \in Refreshers |-> {}]
+  /\ fNum = [f \in Refreshers |-> 0]
+  /\ fS = [f \in Refreshers |-> 1]
+  /\ fHist = [f \in Refreshers |-> <<>>]
+  /\ fMEp = [f \in Refreshers |-> 0]
+  /\ fMHd = [f \in Refreshers |-> 1]
+  /\ fReg = [f \in Refreshers |-> FALSE]
+  /\ kS = [f \in Refreshers |-> 1]
+  /\ kHist = [f \in Refreshers |-> <<>>]
+  /\ kMEp = [f \in Refreshers |-> 0]
+  /\ kMHd = [f \in Refreshers |-> 1]
+  /\ kReg = [f \in Refreshers |-> FALSE]
+  /\ kFirst = [f \in Refreshers |-> 0]
+  /\ gcSt = [g \in Gcs |-> "idle"]
+  /\ gcBound = [g \in Gcs |-> 0]
+  /\ gcRuns = [g \in Gcs |-> 0]
+
+\* ------------------------------------------------------------ writers
+\* Plan: what the writer would send if it prepared op now.
+Mk(can, fenced, req) == [can |-> can, fenced |-> fenced, req |-> req]
+NoPlan == Mk(FALSE, FALSE, NoReq)
+
+Plan(w, op) ==
+  LET E == NewestE
+      n == NewestPos
+      b == op.br
+      bmb == E.bm[b]
+      mine == wEp[w][b]
+      adm == AdmEp(b)
+      room == n + 1 <= MaxPos
+  IN
+  IF op.kind = "commit" THEN
+    IF mine < adm THEN Mk(FALSE, TRUE, NoReq)
+    ELSE
+      LET cnt == bmb.cnt + 1
+          isSnap == (cnt % SnapEvery = 0)
+          fold == StoreFold(b)
+          rec == Rec("commit", b, mine, op.id, bmb.head, isSnap,
+                     IF isSnap THEN fold.f \o <<op.id>> ELSE <<>>, 0, 0)
+          nbm == [E.bm EXCEPT ![b] = [head |-> n + 1, cnt |-> cnt,
+                    snap |-> IF isSnap THEN n + 1 ELSE bmb.snap,
+                    cov |-> bmb.cov, ep |-> bmb.ep]]
+      IN IF room /\ fold.ok
+         THEN Mk(TRUE, FALSE, PutReq(w, <<NS(mine), n + 1>>,
+                                     Entry(rec, nbm, E.fl)))
+         ELSE NoPlan
+  ELSE IF op.kind = "claim" THEN
+    IF adm >= MaxEp \/ (mine = adm /\ adm > 0) THEN NoPlan
+    ELSE IF FixCas
+         THEN Mk(TRUE, FALSE, CasReq(w, "casclaim", b, ctl.ver, adm + 1, 0))
+         ELSE LET rec == Rec("claim", b, adm, op.id, 0, FALSE, <<>>, adm + 1, 0)
+                  nbm == [E.bm EXCEPT ![b] = [bmb EXCEPT !.ep = adm + 1]]
+              IN IF room THEN Mk(TRUE, FALSE, PutReq(w, <<NS(adm), n + 1>>,
+                                                      Entry(rec, nbm, E.fl)))
+                 ELSE NoPlan
+  ELSE IF op.kind = "flush" THEN
+    IF bmb.head > bmb.cov /\ room
+    THEN LET rec == Rec("ckpt", b, 0, op.id, 0, FALSE, <<>>, 0, bmb.head)
+             nbm == [E.bm EXCEPT ![b] = [bmb EXCEPT !.cov = bmb.head]]
+         IN Mk(TRUE, FALSE, PutReq(w, <<NS(adm), n + 1>>, Entry(rec, nbm, E.fl)))
+    ELSE NoPlan
+  ELSE \* raise
+    IF FixCas THEN
+      IF BmW(E.bm) > ctl.fl
+      THEN Mk(TRUE, FALSE, CasReq(w, "casraise", b, ctl.ver, 0, BmW(E.bm)))
+      ELSE NoPlan
+    ELSE IF FixFloorLog /\ BmW(E.bm) > E.fl /\ room
+    THEN LET rec == Rec("floor", b, 0, op.id, 0, FALSE, <<>>, 0, BmW(E.bm))
+         IN Mk(TRUE, FALSE, PutReq(w, <<NS(adm), n + 1>>,
+                                   Entry(rec, E.bm, BmW(E.bm))))
+    ELSE NoPlan
+
+KindOK(kind) ==
+  CASE kind = "commit" -> nCommit < MaxCommits
+    [] kind = "flush"  -> nFlush < MaxFlushes
+    [] kind = "raise"  -> (FixFloorLog \/ FixCas) /\ nRaise < MaxRaises
+    [] OTHER -> TRUE
+
+Bump(kind) ==
+  /\ nCommit' = IF kind = "commit" THEN nCommit + 1 ELSE nCommit
+  /\ nFlush'  = IF kind = "flush"  THEN nFlush + 1 ELSE nFlush
+  /\ nRaise'  = IF kind = "raise"  THEN nRaise + 1 ELSE nRaise
+
+Start(w, kind, b) ==
+  /\ wSt[w] = "Idle" /\ wSeq[w] < MaxSeq /\ KindOK(kind)
+  /\ LET op == [kind |-> kind, br |-> b, id |-> <<w, wSeq[w] + 1>>]
+         pl == Plan(w, op)
+     IN \/ /\ pl.fenced
+           /\ wEp' = [wEp EXCEPT ![w][b] = 0]
+           /\ wSeq' = [wSeq EXCEPT ![w] = @ + 1]
+           /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wSt, wOp, wReq,
+                          wRep, wTry, wRetry>>
+        \/ /\ pl.can
+           /\ net' = net \cup {pl.req}
+           /\ wSt' = [wSt EXCEPT ![w] = "Waiting"]
+           /\ wOp' = [wOp EXCEPT ![w] = op]
+           /\ wReq' = [wReq EXCEPT ![w] = pl.req]
+           /\ wTry' = [wTry EXCEPT ![w] = 1]
+           /\ wRetry' = [wRetry EXCEPT ![w] = 0]
+           /\ wSeq' = [wSeq EXCEPT ![w] = @ + 1]
+           /\ Bump(kind)
+           /\ UNCHANGED <<log, ctl, clk, landTick, ghostV, crV, fV, gcV, wEp, wRep>>
+
+Abandon(w) ==
+  /\ wSt' = [wSt EXCEPT ![w] = "Idle"]
+  /\ wOp' = [wOp EXCEPT ![w] = NoOp]
+  /\ wReq' = [wReq EXCEPT ![w] = NoReq]
+  /\ wRep' = [wRep EXCEPT ![w] = NoRep]
+
+\* A lost create: re-read the newest entry, re-admit, try again.
+Retry(w) ==
+  /\ wSt[w] = "Retry"
+  /\ LET op == wOp[w]  pl == Plan(w, op) IN
+     \/ /\ pl.fenced
+        /\ wEp' = [wEp EXCEPT ![w][op.br] = 0]
+        /\ Abandon(w)
+        /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wTry, wRetry, wSeq>>
+     \/ /\ pl.can /\ wTry[w] < MaxPuts
+        /\ net' = net \cup {pl.req}
+        /\ wSt' = [wSt EXCEPT ![w] = "Waiting"]
+        /\ wReq' = [wReq EXCEPT ![w] = pl.req]
+        /\ wTry' = [wTry EXCEPT ![w] = @ + 1]
+        /\ wRetry' = [wRetry EXCEPT ![w] = 0]
+        /\ UNCHANGED <<log, ctl, clk, landTick, ghostV, cntV, crV, fV, gcV, wEp, wOp, wRep, wSeq>>
+     \/ /\ ~pl.fenced /\ (~pl.can \/ wTry[w] >= MaxPuts)
+        /\ Abandon(w)
+        /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wEp, wTry, wRetry, wSeq>>
+
+\* The store processes one in-flight request, whenever it likes.
+LandPut(req) ==
+  LET k == req.key  p == k[2]  e == req.e  r == e.rec
+      nw == NewestPos
+      free == k \notin DOMAIN log
+      valid == free /\ p = nw + 1 /\ NameValid(k)
+      late == r.kind = "commit" /\ r.ep < gEpoch[r.br]
+      post == gEpoch[r.br] >= 1 /\ deleted
+      rep == IF free THEN [st |-> "ok", late |-> late, valid |-> valid, post |-> post]
+             ELSE [NoRep EXCEPT !.st = "exists"]
+      waiting == wSt[req.w] = "Waiting" /\ wReq[req.w] = req
+  IN
+  /\ net' = net \ {req}
+  /\ log' = IF free THEN log @@ (k :> e) ELSE log
+  /\ landTick' = IF free THEN (k :> clk) @@ landTick ELSE landTick
+  /\ landInfo' = IF free THEN (k :> rep) @@ landInfo ELSE landInfo
+  /\ truth' = IF valid /\ r.kind = "commit"
+              THEN [truth EXCEPT ![r.br] = Append(@, r.id)] ELSE truth
+  /\ gEpoch' = IF valid /\ r.kind = "claim"
+               THEN [gEpoch EXCEPT ![r.br] = Max({@, r.new})] ELSE gEpoch
+  /\ closeAt' = IF valid /\ r.kind = "claim" /\ FixNamespace
+                THEN [closeAt EXCEPT ![r.ep] = p] ELSE closeAt
+  /\ holeTry' = (holeTry \/ p <= nw \/ ~NameValid(k))
+  /\ zombieLanded' = (zombieLanded \/ (free /\ ~valid))
+  /\ wSt' = IF waiting THEN [wSt EXCEPT ![req.w] = "Replied"] ELSE wSt
+  /\ wRep' = IF waiting THEN [wRep EXCEPT ![req.w] = rep] ELSE wRep
+  /\ UNCHANGED <<ctl, clk, acked, ackedClaims, deleted, refused, falseLost, cntV, crV, fV, gcV,
+                 wEp, wOp, wReq, wTry, wRetry, wSeq>>
+
+LandCas(req) ==
+  LET match == ctl.ver = req.ver
+      claim == req.t = "casclaim"
+      nctl == IF claim
+              THEN [ctl EXCEPT !.ver = @ + 1, !.ep[req.br] = req.ep]
+              ELSE [ctl EXCEPT !.ver = @ + 1, !.fl = req.fl]
+      rep == [st |-> IF match THEN "ok" ELSE "stale", late |-> FALSE,
+              valid |-> match, post |-> FALSE]
+      waiting == wSt[req.w] = "Waiting" /\ wReq[req.w] = req
+  IN
+  /\ net' = net \ {req}
+  /\ ctl' = IF match THEN nctl ELSE ctl
+  /\ gEpoch' = IF match /\ claim THEN [gEpoch EXCEPT ![req.br] = req.ep] ELSE gEpoch
+  /\ wSt' = IF waiting THEN [wSt EXCEPT ![req.w] = "Replied"] ELSE wSt
+  /\ wRep' = IF waiting THEN [wRep EXCEPT ![req.w] = rep] ELSE wRep
+  /\ UNCHANGED <<log, clk, landTick, truth, closeAt, landInfo, acked, ackedClaims, deleted,
+                 holeTry, zombieLanded, refused, falseLost, cntV, crV, fV, gcV,
+                 wEp, wOp, wReq, wTry, wRetry, wSeq>>
+
+Land(req) == /\ req \in net
+             /\ IF req.t = "put" THEN LandPut(req) ELSE LandCas(req)
+
+\* The checks a writer makes after its create landed and before it acknowledges.
+AckOK(req) ==
+  LET E == NewestE  p == req.key[2]  r == req.e.rec IN
+  IF req.t # "put" THEN TRUE
+  ELSE IF FixAge /\ clk - req.bt < AgeD THEN TRUE   \* fast path: no extra request
+  ELSE /\ (~FixAge \/ p >= BmW(E.bm))
+       /\ (~FixAge \/ r.kind # "commit" \/ E.bm[r.br].ep <= r.ep)
+       /\ (~FixAge \/ r.kind # "claim" \/ E.bm[r.br].ep <= r.new)
+       /\ (~FixFloorLog \/ (r.kind = "claim" /\ ~FloorCheckClaims) \/ p > E.fl)
+       /\ (~FixCas \/ (p > ctl.fl /\ (r.kind # "commit" \/ r.ep >= ctl.ep[r.br])))
+       /\ (~AckRecheckEpoch \/
+             /\ (r.kind # "commit" \/ E.bm[r.br].ep <= r.ep)
+             /\ (r.kind # "claim" \/ E.bm[r.br].ep <= r.new))
+
+HandleReply(w) ==
+  /\ wSt[w] = "Replied"
+  /\ LET rep == wRep[w]  req == wReq[w]  r == req.e.rec  op == wOp[w] IN
+     IF rep.st = "exists" /\ req.t = "put" /\ req.re > 0 /\ TombPosture = "digest" THEN
+        \* a second put answered "already present": the first may be what is there.  Read it.
+        /\ wSt' = [wSt EXCEPT ![w] = "Unknown"]
+        /\ wRep' = [wRep EXCEPT ![w] = NoRep]
+        /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wEp, wOp, wReq, wTry,
+                       wRetry, wSeq>>
+     ELSE IF rep.st # "ok" THEN
+        \* lost create (or stale CAS): re-prepare, bounded.
+        \* Ghost: falseLost records a writer that concludes "another writer won" for a commit
+        \* that is already in the landed history.
+        /\ wSt' = [wSt EXCEPT ![w] = "Retry"]
+        /\ wRep' = [wRep EXCEPT ![w] = NoRep]
+        /\ falseLost' = (falseLost \/ (op.kind = "commit"
+                                        /\ \E i \in 1..Len(truth[op.br]) : truth[op.br][i] = op.id))
+        /\ UNCHANGED <<storeV, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
+                       deleted, holeTry, zombieLanded, refused, cntV, crV, fV, gcV,
+                       wEp, wOp, wReq, wTry, wRetry, wSeq>>
+     ELSE IF AckOK(req) THEN
+        /\ acked' = IF op.kind = "commit"
+                    THEN acked \cup {[id |-> r.id, br |-> r.br, pos |-> req.key[2],
+                                      ep |-> r.ep, late |-> rep.late,
+                                      valid |-> rep.valid, post |-> rep.post]}
+                    ELSE acked
+        /\ ackedClaims' = IF op.kind = "claim"
+                          THEN ackedClaims \cup {[br |-> op.br, new |->
+                                  IF req.t = "put" THEN r.new ELSE req.ep, w |-> w]}
+                          ELSE ackedClaims
+        /\ wEp' = IF op.kind = "claim"
+                  THEN [wEp EXCEPT ![w][op.br] = IF req.t = "put" THEN r.new ELSE req.ep]
+                  ELSE wEp
+        /\ Abandon(w)
+        /\ UNCHANGED <<log, ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, deleted,
+                       holeTry, zombieLanded, refused, falseLost, cntV, crV, fV, gcV,
+                       wTry, wRetry, wSeq>>
+     ELSE
+        /\ refused' = refused + 1
+        /\ Abandon(w)
+        /\ UNCHANGED <<storeV, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
+                       deleted, holeTry, zombieLanded, falseLost, cntV, crV, fV, gcV,
+                       wEp, wTry, wRetry, wSeq>>
+
+\* Lost acknowledgement / client timeout: the writer stops waiting.
+Timeout(w) ==
+  /\ LossyAck
+  /\ wSt[w] \in {"Waiting", "Replied"} /\ wReq[w].t = "put"
+  /\ wSt' = [wSt EXCEPT ![w] = "Unknown"]
+  /\ wRep' = [wRep EXCEPT ![w] = NoRep]
+  /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wEp, wOp, wReq, wTry,
+                 wRetry, wSeq>>
+
+\* Read the entry at the position back (RFC failure posture).
+\*  - what is there is mine (the entry, or under "digest" its tombstone): take the answer the
+\*    create got;
+\*  - something else is there: a conflict, prepare again;
+\*  - nothing is there: send the same create again, a bounded number of times.
+ReadBack(w) ==
+  /\ wSt[w] = "Unknown"
+  /\ LET req == wReq[w]  k == req.key
+         there == k \in DOMAIN log
+         mine == there /\ (log[k] = req.e
+                           \/ (TombPosture = "digest" /\ IsTomb(log[k]) /\ log[k].rec.id = req.e.rec.id))
+     IN
+     IF mine THEN
+        /\ wSt' = [wSt EXCEPT ![w] = "Replied"]
+        /\ wRep' = [wRep EXCEPT ![w] = landInfo[k]]
+        /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wEp, wOp, wReq, wTry,
+                       wRetry, wSeq>>
+     ELSE IF there THEN
+        /\ wSt' = [wSt EXCEPT ![w] = "Replied"]
+        /\ wRep' = [wRep EXCEPT ![w] = [NoRep EXCEPT !.st = "conflict"]]
+        /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wEp, wOp, wReq, wTry,
+                       wRetry, wSeq>>
+     ELSE IF wRetry[w] < MaxRetries THEN
+        /\ LET again == [req EXCEPT !.re = wRetry[w] + 1] IN
+           /\ net' = net \cup {again}
+           /\ wReq' = [wReq EXCEPT ![w] = again]
+        /\ wSt' = [wSt EXCEPT ![w] = "Waiting"]
+        /\ wRetry' = [wRetry EXCEPT ![w] = @ + 1]
+        /\ UNCHANGED <<log, ctl, clk, landTick, ghostV, cntV, crV, fV, gcV, wEp, wOp, wRep,
+                       wTry, wSeq>>
+     ELSE
+        /\ Abandon(w)
+        /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wEp, wTry, wRetry, wSeq>>
+
+Crash(w) ==
+  /\ LossyAck
+  /\ wSt[w] \in {"Waiting", "Replied", "Unknown", "Retry"}
+  /\ wEp' = [wEp EXCEPT ![w] = [b \in Branches |-> 0]]
+  /\ Abandon(w)
+  /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wTry, wRetry, wSeq>>
+
+\* ------------------------------------------------------------ GC
+DelSet(B) == {k \in ValidNames : k[2] < B /\ ~IsTomb(log[k])
+                   /\ (~FixAge \/ clk - landTick[k] >= AgeD)}
+ApplyDel(D) ==
+  IF FixTombstone
+  THEN [k \in DOMAIN log |-> IF k \in D THEN TombOf(log[k]) ELSE log[k]]
+  ELSE [k \in DOMAIN log \ D |-> log[k]]
+
+GcAtomic(g) ==
+  /\ GcAtomicOn /\ gcSt[g] = "idle" /\ gcRuns[g] < MaxGcRuns
+  /\ DelSet(GcBoundNow) # {}
+  /\ log' = ApplyDel(DelSet(GcBoundNow))
+  /\ deleted' = TRUE
+  /\ gcRuns' = [gcRuns EXCEPT ![g] = @ + 1]
+  /\ UNCHANGED <<ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
+                 holeTry, zombieLanded, falseLost, refused, cntV, wV, crV, fV, gcSt, gcBound>>
+
+GcRead(g) ==
+  /\ GcStaleOn /\ gcSt[g] = "idle" /\ gcRuns[g] < MaxGcRuns
+  /\ gcSt' = [gcSt EXCEPT ![g] = "hold"]
+  /\ gcBound' = [gcBound EXCEPT ![g] = GcBoundNow]
+  /\ gcRuns' = [gcRuns EXCEPT ![g] = @ + 1]
+  /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, fV>>
+
+GcDelOne(g, k) ==
+  /\ gcSt[g] = "hold"
+  /\ k \in DelSet(gcBound[g])
+  /\ log' = ApplyDel({k})
+  /\ deleted' = TRUE
+  /\ UNCHANGED <<ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
+                 holeTry, zombieLanded, falseLost, refused, cntV, wV, crV, fV, gcV>>
+
+GcDone(g) ==
+  /\ gcSt[g] = "hold"
+  /\ gcSt' = [gcSt EXCEPT ![g] = "idle"]
+  /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, fV, gcBound, gcRuns>>
+
+\* ------------------------------------------------------------ clock (fix 6 only)
+Tick ==
+  /\ FixAge /\ clk < MaxTick
+  /\ clk' = clk + 1
+  /\ UNCHANGED <<log, ctl, net, landTick, ghostV, cntV, wV, crV, fV, gcV>>
+
+\* ------------------------------------------------------------ cold reader
+CrStart(r) ==
+  /\ crSt[r] = "idle" /\ crNum[r] < MaxColdReads
+  /\ LET m == NewestE.bm[RB] IN
+     /\ crSt' = [crSt EXCEPT ![r] = "chase"]
+     /\ crM' = [crM EXCEPT ![r] = m]
+     /\ crCur' = [crCur EXCEPT ![r] = m.head]
+     /\ crAcc' = [crAcc EXCEPT ![r] = <<>>]
+     /\ crMin' = [crMin EXCEPT ![r] = NewestPos]
+     /\ crLen' = [crLen EXCEPT ![r] = Len(truth[RB])]
+     /\ crNum' = [crNum EXCEPT ![r] = @ + 1]
+  /\ UNCHANGED <<storeV, ghostV, cntV, wV, fV, gcV, returned>>
+
+CrFail(r) ==
+  /\ crSt' = [crSt EXCEPT ![r] = "idle"]
+  /\ UNCHANGED <<storeV, ghostV, cntV, wV, fV, gcV, crM, crCur, crAcc, crMin,
+                 crLen, crNum, returned>>
+
+CrReturn(r, fold) ==
+  /\ returned' = returned \cup {<<crLen[r], fold>>}
+  /\ crSt' = [crSt EXCEPT ![r] = "idle"]
+  /\ UNCHANGED <<storeV, ghostV, cntV, wV, fV, gcV, crM, crCur, crAcc, crMin,
+                 crLen, crNum>>
+
+CrStep(r) ==
+  /\ crSt[r] = "chase"
+  /\ LET cur == crCur[r]  m == crM[r] IN
+     IF cur = 0 \/ cur < m.snap \/ ~PresentAt(cur) THEN CrFail(r)
+     ELSE LET e == EntryAt(cur) IN
+       IF cur = m.snap THEN
+          IF e.rec.kind = "genesis"
+             \/ (e.rec.kind = "commit" /\ e.rec.br = RB /\ e.rec.snap)
+          THEN IF ReaderValidate
+               THEN /\ crSt' = [crSt EXCEPT ![r] = "validate"]
+                    /\ crAcc' = [crAcc EXCEPT ![r] = e.rec.hist \o crAcc[r]]
+                    /\ crMin' = [crMin EXCEPT ![r] = Min({@, cur})]
+                    /\ UNCHANGED <<storeV, ghostV, cntV, wV, fV, gcV, crM, crCur,
+                                   crLen, crNum, returned>>
+               ELSE CrReturn(r, e.rec.hist \o crAcc[r])
+          ELSE CrFail(r)
+       ELSE IF e.rec.kind = "commit" /\ e.rec.br = RB THEN
+          /\ crAcc' = [crAcc EXCEPT ![r] = <<e.rec.id>> \o @]
+          /\ crCur' = [crCur EXCEPT ![r] = e.rec.prev]
+          /\ crMin' = [crMin EXCEPT ![r] = Min({@, cur})]
+          /\ UNCHANGED <<storeV, ghostV, cntV, wV, fV, gcV, crSt, crM, crLen,
+                         crNum, returned>>
+       ELSE CrFail(r)
+
+CrValidate(r) ==
+  /\ crSt[r] = "validate"
+  /\ IF crMin[r] >= BmW(NewestE.bm) THEN CrReturn(r, crAcc[r]) ELSE CrFail(r)
+
+\* ------------------------------------------------------------ refreshing reader
+FrList(f) ==
+  /\ fSt[f] = "idle" /\ fNum[f] < MaxRefreshes
+  /\ LET names == {k[2] : k \in {x \in ValidNames : x[2] > fS[f]}} IN
+     /\ names # {}
+     /\ fNum' = [fNum EXCEPT ![f] = @ + 1]
+     /\ IF RefreshDense /\ names # (fS[f] + 1)..Max(names)
+        THEN UNCHANGED <<fSt, fList, kS, kHist, kMEp, kMHd, kReg, kFirst>>
+        ELSE /\ fSt' = [fSt EXCEPT ![f] = "apply"]
+             /\ fList' = [fList EXCEPT ![f] = names]
+             /\ kS' = [kS EXCEPT ![f] = fS[f]]
+             /\ kHist' = [kHist EXCEPT ![f] = fHist[f]]
+             /\ kMEp' = [kMEp EXCEPT ![f] = fMEp[f]]
+             /\ kMHd' = [kMHd EXCEPT ![f] = fMHd[f]]
+             /\ kReg' = [kReg EXCEPT ![f] = fReg[f]]
+             /\ kFirst' = [kFirst EXCEPT ![f] = 0]
+  /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fS, fHist, fMEp, fMHd, fReg>>
+
+FrReset(f) ==
+  /\ fSt' = [fSt EXCEPT ![f] = "idle"]
+  /\ fList' = [fList EXCEPT ![f] = {}]
+
+FrApply(f) ==
+  /\ fSt[f] = "apply" /\ fList[f] # {}
+  /\ LET p == Min(fList[f]) IN
+     IF ~PresentAt(p) THEN
+        /\ FrReset(f)
+        /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fNum, fS, fHist, fMEp,
+                       fMHd, fReg, kS, kHist, kMEp, kMHd, kReg, kFirst>>
+     ELSE LET e == EntryAt(p)  r == e.rec
+              nH == IF r.kind = "commit" /\ r.br = RB
+                    THEN Append(kHist[f], r.id) ELSE kHist[f]
+              nReg == kReg[f] \/ e.bm[RB].ep < kMEp[f] \/ e.bm[RB].head < kMHd[f]
+          IN /\ kS' = [kS EXCEPT ![f] = p]
+             /\ kHist' = [kHist EXCEPT ![f] = nH]
+             /\ kMEp' = [kMEp EXCEPT ![f] = e.bm[RB].ep]
+             /\ kMHd' = [kMHd EXCEPT ![f] = e.bm[RB].head]
+             /\ kReg' = [kReg EXCEPT ![f] = nReg]
+             /\ kFirst' = [kFirst EXCEPT ![f] = IF @ = 0 THEN p ELSE @]
+             /\ fList' = [fList EXCEPT ![f] = @ \ {p}]
+             /\ IF ReaderValidate
+                THEN UNCHANGED <<fS, fHist, fMEp, fMHd, fReg>>
+                ELSE /\ fS' = [fS EXCEPT ![f] = p]
+                     /\ fHist' = [fHist EXCEPT ![f] = nH]
+                     /\ fMEp' = [fMEp EXCEPT ![f] = e.bm[RB].ep]
+                     /\ fMHd' = [fMHd EXCEPT ![f] = e.bm[RB].head]
+                     /\ fReg' = [fReg EXCEPT ![f] = nReg]
+             /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fSt, fNum>>
+
+FrFinish(f) ==
+  /\ fSt[f] = "apply" /\ fList[f] = {}
+  /\ fSt' = [fSt EXCEPT ![f] = "idle"]
+  /\ IF ReaderValidate /\ kFirst[f] # 0 /\ kFirst[f] >= BmW(NewestE.bm)
+     THEN /\ fS' = [fS EXCEPT ![f] = kS[f]]
+          /\ fHist' = [fHist EXCEPT ![f] = kHist[f]]
+          /\ fMEp' = [fMEp EXCEPT ![f] = kMEp[f]]
+          /\ fMHd' = [fMHd EXCEPT ![f] = kMHd[f]]
+          /\ fReg' = [fReg EXCEPT ![f] = kReg[f]]
+     ELSE UNCHANGED <<fS, fHist, fMEp, fMHd, fReg>>
+  /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fList, fNum,
+                 kS, kHist, kMEp, kMHd, kReg, kFirst>>
+
+\* ------------------------------------------------------------ Next
+Next ==
+  \/ \E w \in Writers :
+       \/ \E kind \in {"commit", "claim", "flush", "raise"}, b \in Branches :
+            Start(w, kind, b)
+       \/ Retry(w) \/ HandleReply(w) \/ Timeout(w) \/ ReadBack(w) \/ Crash(w)
+  \/ \E req \in net : Land(req)
+  \/ Tick
+  \/ \E r \in ColdReaders : CrStart(r) \/ CrStep(r) \/ CrValidate(r)
+  \/ \E f \in Refreshers : FrList(f) \/ FrApply(f) \/ FrFinish(f)
+  \/ \E g \in Gcs : GcAtomic(g) \/ GcRead(g) \/ GcDone(g)
+                     \/ \E k \in DOMAIN log : GcDelOne(g, k)
+
+Spec == Init /\ [][Next]_vars
+
+Perms == Permutations(Writers)
+
+\* ------------------------------------------------------------ properties
+TypeOK ==
+  /\ DOMAIN log \subseteq (Epochs \X (1..MaxPos))
+  /\ \A k \in DOMAIN log : log[k].rec.kind \in
+        {"genesis", "commit", "claim", "ckpt", "floor", "tomb"}
+  /\ \A b \in Branches : gEpoch[b] \in Epochs /\ ctl.ep[b] \in Epochs
+  /\ \A w \in Writers : wSt[w] \in {"Idle", "Waiting", "Replied", "Unknown", "Retry"}
+  /\ \A w \in Writers : \A b \in Branches : wEp[w][b] \in Epochs
+  /\ \A x \in net : x.t \in {"put", "casclaim", "casraise"}
+  \* every operation sends at most MaxPuts creates, each at most MaxRetries + 1 times
+  /\ Cardinality(net) <= Cardinality(Writers) * MaxSeq * MaxPuts * (MaxRetries + 1)
+
+\* Model self-check: the store always folds, and the fold is the landed history.
+StoreFoldWellFormed == \A b \in Branches : StoreFold(b).ok
+StoreFoldIsTruth == \A b \in Branches : StoreFold(b).f = truth[b]
+
+\* contract: E4 (an acknowledged commit is stored for good and every later read sees it)
+\* P1 NoLostAck: every acknowledged commit is in the fold a cold reader would
+\* compute from the current store.  (A commit below a retained snapshot counts
+\* as contained: the snapshot record carries the whole history.)
+NoLostAck ==
+  \A a \in acked :
+    LET f == StoreFold(a.br) IN
+      f.ok /\ \E i \in 1..Len(f.f) : f.f[i] = a.id
+
+\* contract: E1, read:2 (a read sees one commit and every commit acknowledged before it)
+\* P2 PrefixMonotonic, in four parts.
+\* (a) a cold reader's returned fold is exactly the landed history up to the
+\*     newest entry it read.
+ColdFoldExact ==
+  \A x \in returned : x[1] <= Len(truth[RB]) /\ x[2] = SubSeq(truth[RB], 1, x[1])
+\* (b) folds computed later (by newest entry) extend folds computed earlier.
+ColdMonotone ==
+  \A x, y \in returned : x[1] <= y[1] => IsPrefix(x[2], y[2])
+\* (c) a refreshing reader's incremental state is a prefix of the landed history,
+\*     hence of any later cold fold.
+RefreshPrefix == \A f \in Refreshers : IsPrefix(fHist[f], truth[RB])
+\* (d) a refreshing reader never applies an entry whose map is older than the
+\*     map it already holds (epoch or head going backward).
+RefreshNoRegress == \A f \in Refreshers : ~fReg[f]
+PrefixMonotonic == ColdFoldExact /\ ColdMonotone /\ RefreshPrefix /\ RefreshNoRegress
+
+\* contract: E4; Boundary, Processes (G2)
+\* P3 FencedNoAck: no acknowledged commit landed after a claim to a higher
+\* epoch had landed (the writer was fenced when its create landed).
+FencedNoAck == \A a \in acked : ~a.late
+
+\* contract: Boundary, Processes (G2)
+\* P4 UniqueEpochOwner: at most one writer is told it holds a given epoch.
+UniqueEpochOwner ==
+  \A x, y \in ackedClaims : (x.br = y.br /\ x.new = y.new) => x = y
+
+\* P5 AppliedOnce: a request is applied at most once: its commit is in the landed history
+\* once, however often its writer prepared it.  contract: E2, E4
+AppliedOnce ==
+  \A b \in Branches : \A i, j \in 1..Len(truth[b]) : truth[b][i] = truth[b][j] => i = j
+
+\* P6 NoFalseConflict: a writer never concludes "another writer won" for a commit of its own
+\* that landed.  This is the step before a duplicate.  contract: E4
+NoFalseConflict == ~falseLost
+
+\* ----- Sanity: each is EXPECTED to be violated, proving the state is reachable.
+SanityNoTakeover      == \A b \in Branches : gEpoch[b] < 1
+SanityNoSecondEpoch   == \A b \in Branches : gEpoch[b] < 2
+SanityNoDelete        == ~deleted
+SanityNoHoleAttempt   == ~holeTry
+SanityNoZombieLanded  == ~zombieLanded
+SanityNoRefusedAck    == refused = 0
+SanityNoColdReturn    == returned = {}
+SanityNoAckAfterTakeoverAndGc == \A a \in acked : ~a.post
+SanityNoHoleAfterTakeoverGc == ~(holeTry /\ deleted /\ \E b \in Branches : gEpoch[b] >= 1)
+
+\* ----- Compact view used by TLC when printing counterexamples (ALIAS in the cfg).
+EStr(e) == <<e.rec.kind, e.rec.id, e.rec.ep, e.rec.prev, e.rec.new, e.rec.upto,
+             e.rec.snap, e.bm[RB].head, e.bm[RB].snap, e.bm[RB].cov, e.bm[RB].ep, e.fl>>
+TraceView ==
+  [ log |-> [k \in DOMAIN log |-> EStr(log[k])],
+    net |-> {<<r.w, r.t, r.key, EStr(r.e), r.ver, r.ep, r.fl>> : r \in net},
+    ctl |-> ctl, clk |-> clk,
+    writer |-> [w \in Writers |-> <<wSt[w], wEp[w][RB], wOp[w].kind, wOp[w].id>>],
+    acked |-> {<<a.id, a.pos, a.ep, a.late, a.valid>> : a \in acked},
+    ackedClaims |-> ackedClaims,
+    gEpoch |-> gEpoch, truth |-> truth, deleted |-> deleted, refused |-> refused,
+    returned |-> returned, cold |-> <<crSt, crCur, crAcc>>,
+    refresh |-> <<fSt, fS, fHist, fReg>>, gc |-> <<gcSt, gcBound>> ]
+
+=======================================================================

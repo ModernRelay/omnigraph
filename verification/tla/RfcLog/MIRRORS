@@ -1,0 +1,4 @@
+# RfcLog.tla describes a design, the RFC "Graph writes through one log"
+# (docs/rfcs/2026-11-26-graph-writes-through-one-log.md, a draft that is not
+# on main yet). No code implements it, so no path is listed. List the
+# implementing files here when they exist.
