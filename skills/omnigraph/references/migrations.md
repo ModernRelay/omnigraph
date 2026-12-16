@@ -6,11 +6,12 @@ performs. A graph in any other storage format is rebuilt by export and load
 with the binary that wrote it; the
 [upgrade guide](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/upgrade.md) owns that procedure.
 
-Current HTTP integrations must use exactly `Omnigraph-Http-Api: 0.14`, including
-the current routes, shapes and credentials. A `0.13` peer is refused before data
-dispatch or graph access. Earlier prerelease 0.14 builds share the header and
-header admission cannot distinguish their older shapes; refresh clients,
-server and integrations together. See [server policy](server-policy.md).
+Upgrade server, CLI and SDKs together to `Omnigraph-Http-Api: 0.15`.
+Clients on contract `0.14` are refused. Always include a mode for loads
+and checks. For the old `merge` behavior use `replace`, which clears
+omitted nullable properties. For partial records use `upsert`. Audit stored
+mutations and agent instructions. A keyed `insert` now fails on conflict.
+Refresh MCP tool schemas after deployment.
 
 `omnigraph version` and `omnigraph-server --version` print the GQ language
 version, `gq-language 3.0`
@@ -22,7 +23,7 @@ the same version and contract numbers.
 
 Check `omnigraph version` and the command's `--help` before using these
 instructions. This skill tracks the current CLI/server contract, including
-`Omnigraph-Http-Api: 0.14`; older HTTP contracts are unsupported, and a
+`Omnigraph-Http-Api: 0.15`; older HTTP contracts are unsupported, and a
 request across contracts is refused with `api_contract_mismatch` before any
 effect. The engine
 reports `internal-schema 20 (serves v14 to v20)`: the storage format of a
@@ -36,7 +37,7 @@ standalone v8, v9 or v13 graph is converted in place by the offline
 Read [migration guidance](migrations.md) before replacing a
 deployed binary.
 
-## Upgrade to the 0.14 HTTP API
+## Earlier changes in the 0.14 HTTP API
 
 Regenerate SDKs from the current OpenAPI document: graph operation IDs lose
 `cluster_`, path arguments become `branch_name`, `query_name` and

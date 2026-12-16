@@ -79,6 +79,7 @@ integer property a float literal is `F64` even when whole: an `I64` holding
 `9007199254740993` equals the literal `9007199254740992.0`. Parameters use their declared type. An `F32` property
 storing `0.1` differs from the literal `0.1`; `0.5` compares exactly. These
 rules hold for list membership and a write's filters, in a scan or in memory.
+Numeric predicates treat both signs of zero as equal. Sorting, grouping and `distinct` distinguish them. With an integer property, `$p.n in [9007199254740993, 2.0]` compares the integer exactly and the float as `F64`. A list parameter uses its declared element type.
 Mixed signed and `U64` values keep integer precision. An integer literal reads from `-9223372036854775808` to `18446744073709551615`, a `U64` above the `I64` range included (`T3` beyond); `-1` and `-0.5` are unary minus over a literal, and a negative number assigned to a property is a literal of its type. A list literal of integers is `[I64]`, or `[U64]` with a member above the `I64` range, and `[F64]` with a float member; a negative member beside one above the `I64` range is `T3`. A number, enum value or date literal its
 property's type cannot hold is `T3` ([checked literals](diagnostics.md#checked-literals)); a String against a number is `T7`.
 
@@ -233,9 +234,9 @@ Order is total under the tie rule: after the written keys (null follows every
 value, so ascending puts nulls last and descending first, as in Cypher and PostgreSQL; `nulls first` or `nulls last` after a key, as in `order { $p.age nulls first }`, places that key's nulls, and is the canonical form of the `is null` key it stands for, `$p.age is null desc, $p.age`; rows whose key is null fall to the later keys), each entity identity in the order the pattern writes it (a
 traversal's destination before its edge; an edge over several types by its type, then its id), then a `from`'s value columns, all
 ascending with nulls last; group rows use their keys, bare nodes (by id) first. Ids are read
-only when they can change the order. A `limit` with no `order` cuts this order
-alone: `limit 2` returns the two smallest ids, not a scan's first rows, and
-reads every match, at the cost of a sorted `limit`. On ungrouped,
+only when they can change the order. A bare `limit` takes the prefix of an ordered input.
+On unordered input, it sorts all matches by the tie rule first. An outer `order`
+breaks ties on the columns the inner read exports. On ungrouped,
 non-DISTINCT rows an order key need not be projected, as in `order { $p.age > 30 }`. A reference key sorts by identity:
 `$p` by `$p.@id`, a multi-type edge by its type, then `@id`, returned whole or not; an identity's type compares by its stable type id, which a rename keeps, so a rename never reorders rows (`order { $e.@type }` orders the name, a `String`). Tie order is the same on the same data and release, but a graph rebuilt by export and load, which numbers its types afresh, or a later change of identity scheme can reorder ties, within one type or across types, and so change which rows a `limit` without `order` keeps. Over grouped rows,
 an aggregated or DISTINCT return, an order key must be a return item or its

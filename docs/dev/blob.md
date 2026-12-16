@@ -57,7 +57,7 @@ Admission is done after last-write-wins coalescing, so superseded external refer
 Storage mode determines ownership:
 
 - full-table overwrite may retain an allowed external descriptor;
-- keyed insert/upsert and row-writing merge materialize selected external bytes into managed values because the keyed Lance writer has no safe external-reference option;
+- incremental writes and row-writing merges materialize supplied external bytes into managed values. An upsert keeps an omitted reference by patching columns or refuses a row rewrite before reading external bytes. A presence mask on matched descriptors excludes explicitly replaced cells from preflight and payload reads;
 - a pointer-only branch adoption keeps the existing dataset version and performs no source-object I/O.
 
 An existing stored external reference remains classifiable even if current ingress policy would reject creating it, and exportable when it names its whole object (below). Omnigraph never deletes the referenced object.

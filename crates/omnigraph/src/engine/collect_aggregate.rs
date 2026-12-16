@@ -211,51 +211,19 @@ impl CollectAccumulator {
     /// The accumulator's result: `collect`'s list, or the value `stddev` or
     /// `percentile` makes of the held values.
     fn finish(&mut self) -> Result<ScalarValue> {
+        use omnigraph_compiler::exact_sum::{interpolated_percentile, sample_stddev};
         Ok(match self.finish {
             Finish::List => return self.list(),
-            Finish::Stddev => ScalarValue::Float64(sample_stddev(&self.sorted_f64()?)),
+            Finish::Stddev => ScalarValue::Float64(
+                sample_stddev(&self.sorted_f64()?)
+                    .map_err(|_| super::exact_aggregate::not_finite("stddev"))?,
+            ),
             Finish::Percentile(bits) => ScalarValue::Float64(interpolated_percentile(
                 &self.sorted_f64()?,
                 f64::from_bits(bits),
             )),
         })
     }
-}
-
-/// The sample standard deviation of `values`, ascending in the fixed value
-/// order: the mean is their sum, added in that order, over n, and the result
-/// the square root of the squared differences from the mean, added in that
-/// order, over n − 1. `None` below two values.
-fn sample_stddev(values: &[f64]) -> Option<f64> {
-    let n = values.len();
-    if n < 2 {
-        return None;
-    }
-    let mean = values.iter().fold(0.0, |sum, v| sum + v) / n as f64;
-    let squares = values.iter().fold(0.0, |sum, v| {
-        let d = v - mean;
-        sum + d * d
-    });
-    Some((squares / (n - 1) as f64).sqrt())
-}
-
-/// The percentile at `p` in [0, 1] of `values`, ascending in the fixed value
-/// order, with linear interpolation: with the index i = p · (n − 1), the
-/// value at ⌊i⌋ when i is whole, otherwise lower + (upper − lower) · (i −
-/// ⌊i⌋). `None` over no value.
-fn interpolated_percentile(values: &[f64], p: f64) -> Option<f64> {
-    let last = values.len().checked_sub(1)?;
-    let index = p * last as f64;
-    let below = index.floor();
-    let fraction = index - below;
-    // `p` lies in [0, 1], so `index` lies in [0, last].
-    let at = (below as usize).min(last);
-    let lower = values[at];
-    if fraction == 0.0 {
-        return Some(lower);
-    }
-    let upper = values[(at + 1).min(last)];
-    Some(lower + (upper - lower) * fraction)
 }
 
 /// `values` sorted in the fixed value order (the total order on floats, so

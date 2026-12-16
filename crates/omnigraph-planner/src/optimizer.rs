@@ -418,7 +418,10 @@ fn resolve_query(
     };
     // A `limit` cuts a total order: with no key written it is the tie
     // rule's alone (RFC, `Cut`), over pattern rows and group rows alike.
-    if ranked || !orderings.is_empty() || limit.is_some() {
+    // Filter and projection preserve an ordered input. A bare cut takes
+    // that prefix. An explicit order always establishes its own tie rule.
+    let inherited = !grouped && crate::read_shape::inherits_order(pipeline);
+    if ranked || !orderings.is_empty() || (limit.is_some() && !inherited) {
         let bound: Vec<IROrdering> = orderings
             .iter()
             .map(|ordering| IROrdering {
@@ -4146,7 +4149,7 @@ impl Lowering<'_> {
     }
 
     /// Pass 9 costs the committed lookup from the accepted node count and
-    /// index metadata when an overwrite replaces the table; append and merge
+    /// index metadata when an overwrite replaces the table. Other load modes
     /// keep it, so their lookups probe only under full index coverage.
     fn validate_access(
         &mut self,

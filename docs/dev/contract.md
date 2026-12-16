@@ -532,13 +532,14 @@ Full rules: [queries](../user/queries/index.md),
    new commit, and leaves every other change in place. It is refused where a
    later commit depends on what it would undo `G8`.
 5. `write:5` A `load` has a mode, named as the keyed writes are. `insert`
-   refuses an id that exists. `upsert` and `replace` apply each record as
-   those writes do, and the last duplicate in the input wins. `overwrite`
-   makes each type in the batch exactly the batch's rows, so it removes the
-   entities the batch omits; types not in the batch are unchanged. The old
-   names `append` and `merge` are refused, with `insert` and `replace` as
-   the fix. `upsert`, `replace` and `overwrite` are safe to send again;
-   `insert` is refused the second time `G16`.
+   refuses an id that exists. A load rejects duplicate declared keys.
+   `upsert` requires a declared key and preserves omitted properties on a
+   match. `replace` writes whole rows. `overwrite` makes each type in the
+   batch exactly the batch's rows and leaves other types unchanged.
+   The old names `append` and `merge` are refused, with `insert` and
+   `replace` as the fix. Repeating a load targets the same entities only
+   with a declared key or stable supplied ids. A generated id is fresh on
+   each submission. Repeating an `insert` with the same id fails `G16`.
 6. `write:6` An edge whose `src` or `dst` does not exist is refused before
    publication, at every door. Deleting a node in a mutation deletes its
    edges in both directions in the same commit. A `load` that would leave a

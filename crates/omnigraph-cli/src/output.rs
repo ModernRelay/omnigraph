@@ -2900,7 +2900,7 @@ mod tests {
             "loaded graph on branch work with insert: 2 entities across 1 node types and 0 edge types\n\
              timings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n\
              branch work created from main\n\
-             Loads do not generate embeddings. Supplied vectors are preserved; omitted vectors follow schema nullability. Supply vectors in the input or prepare them with omnigraph embed.\n",
+             Loads do not generate embeddings. An upsert keeps omitted vectors on existing rows. Otherwise an omitted vector becomes null or fails if required. Supply vectors in the input or prepare them with omnigraph embed.\n",
             |writer| super::write_load_human("graph", &output, writer),
         );
         output.branch_created = false;

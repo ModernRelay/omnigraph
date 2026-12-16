@@ -88,8 +88,8 @@ edge PartOfArtifact: Chunk -> InformationArtifact @card(1..1) {
 An edge may declare `@key(@src, @dst)` (plus additional non-null scalar
 properties) to derive identity from that tuple. Both endpoints are required
 key members. Declare it when creating the type: adding, removing, or changing
-a key on an existing edge type is refused by the planner. Repeated inserts of
-the same key upsert the edge; without a key, repeated endpoint pairs remain
+a key on an existing edge type is refused by the planner. A repeated key fails on `insert`.
+Use `upsert` to edit the edge. Without a key, repeated endpoint pairs remain
 distinct edges. The derived id orders `@src`, `@dst`, then scalar members in
 catalog order (not declaration order), so omit `id` rather than building it by
 hand. `update $k set { … }` changes an edge's properties; its endpoints and

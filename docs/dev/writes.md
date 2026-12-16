@@ -364,19 +364,20 @@ owned) is reclaimed by `cleanup`.
 ## Mutation and Load
 
 A mutation runs its groups in order, one keyed statement per sink
-(`omnigraph-compiler` `shape/write.rs` owns the rule). A group's `match …
-where` selects the rows its statements run over, evaluated once, before the
-group's first statement. When the selection is a scan of the statements'
-target filtered by predicates a staged scan evaluates, and the group's one
-`update` or `delete` is its first statement, that statement takes the
-predicate as its selection, read together with the groups staged before it,
-and an `insert` after it stages one row per row it matched. Every other group with
-a selection, a group of two or more `update` or `delete` statements included,
-runs it as a read that the read planner shapes, against the snapshot the
-write captured: the read returns, per row, the identity of each `update` or
-`delete` variable and the value of each assignment that reads the row, the
-statement then selects exactly those identities, and an `insert` stages one
-row per row. A `delete` evaluates the identities 8,192 at a time
+(`omnigraph-compiler` `shape/write.rs` owns the rule). A group's clauses
+select the rows once, before its first statement. A filtered scan can feed
+its predicate directly to a leading `update` or `delete` when the staged scan
+can evaluate the predicate, no assignment reads the row and all later
+statements are keyed inserts. Each such insert produces the same key and
+values for every match, so it runs once if the first statement matched
+anything, including a row whose values already agreed with the update.
+
+Every other group with a selection runs it as a read against the write's
+snapshot. The read returns the identity of each `update` or `delete`
+variable and the value of each assignment that reads the row. Each statement
+then selects those identities. An unkeyed insert keeps every row. A keyed
+insert coalesces identical assignments to the same key and refuses
+conflicting values. A `delete` evaluates the identities 8,192 at a time
 (`PROBE_CHUNK_KEYS`), one membership predicate per chunk, so no predicate it
 scans grows with the selection. An `update` stages at least one row per
 identity, so one selecting more entities than one table stages (8,192,
@@ -528,7 +529,7 @@ head, so an update or delete reads its rows as they are when it publishes,
 the write a caller resubmitting the request would make. A caller whose write
 must apply to the head it read names it (`--if-commit`), and a moved head is
 then a terminal `PreconditionFailed`. A later attempt of a write that selects
-existing rows (an update, a delete, an overwrite load, a Blob write) that sees
+existing rows (an upsert, an update, a delete, an overwrite load or a Blob write) that sees
 a branch incarnation or accepted schema other than its first attempt saw
 returns `ReadSetChanged` for that member (`WriteAttempt::admit`): the request
 no longer means what it meant. An insert-only mutation and an `insert`, `upsert` or
@@ -791,8 +792,8 @@ Existing-table constructive transactions stage independently with bounded
 concurrency. The `stage_write_concurrency` session setting (`process` scope,
 range `1..=64`; process default `OMNIGRAPH_LOAD_CONCURRENCY`, an invalid or
 `0` value refusing startup instead of running the default) selects that
-width for both Load and
-ordinary insert/update mutations (default 8), and inside one `load csv`
+width for both loads and constructive mutations
+(default 8), and inside one `load csv`
 overwrite the number of Lance writers (`TableStore::stage_overwrite_batches`
 cuts the batches at Lance's file target into contiguous chunks, runs one
 `execute_uncommitted` per chunk with that many in flight, and joins the
@@ -808,8 +809,8 @@ Delete transactions remain serial. The setting changes only
 fragment preparation: every participant still commits detached and crosses
 one graph-manifest publication.
 
-The D2 rule keeps one mutation query constructive (insert/update) or
-destructive (delete), never both. Compose mixed work through separate
+The D2 rule keeps one mutation query constructive (insert, upsert, replace
+or update) or destructive (delete). Compose mixed work through separate
 mutations, or through a branch when a later merge must expose one combined
 result.
 
@@ -854,19 +855,9 @@ exact-`id`, filter-bearing MergeInsert adapter:
   upsert, the ids `insert` staged there (`PendingTable::strict_ids`) are
   probed against the pinned table before staging; `KeyConflict`'s message
   carries `KEY_CONFLICT_FIX`, which names `upsert` and `replace`. `replace`
-  is the whole-row upsert above. `upsert` fills the cells a row omits first
-  (`exec::keep_omitted`): one id scan per run of up to 1,024 rows
-  (`KEEP_OMITTED_RUN_ROWS`) reads only the omitted columns of the keys it
-  matches, from the pinned table and, for a statement, the pending image
-  (`EarlierEffects::Seen`; a load reads committed rows only), refuses a
-  required property still null on a new key, and stages the whole row
-  through the same upsert adapter. Lance 13's partial-schema merge-insert
-  would keep omitted columns unread, but it takes one source schema per call
-  and has no per-row "not supplied" marker, while records may name different
-  properties and the pending image needs whole rows. A row naming every
-  property reads nothing extra; the DST golden's `UpsertKeepScalars` (11
-  gets) against `ReplaceBlob1M` (9) is the scan, and `UpsertKeepBlob1M` (15
-  gets, 8 puts) adds reading and rewriting the omitted 1 MiB Blob;
+  is the whole-row upsert above. For `upsert`, see [keyed input and omitted
+  properties](#keyed-input-and-omitted-properties) and the storage-cost
+  cases in `crates/omnigraph-dst/cost_table.txt`.
 - an `update` stages only the rows whose assigned values differ from the
   matched row under the fixed value order (`rows_that_change`), so one that
   changes nothing stages nothing and publishes no commit; an unchanged
@@ -956,6 +947,23 @@ shape are proven. Branch merge accepts the shortcut only across a complete,
 contiguous, structurally valid history. The certificate is an optimization
 capability, not an authenticity mechanism; unfamiliar or cleaned history falls
 back to the general merge.
+
+### Keyed input and omitted properties
+
+The write contract (`write:1`, `write:2` and `write:5`) distinguishes an
+absent field from an explicit null. The loader and mutation executor record
+presence before normalizing sparse input. `exec::upsert` selects missing
+cells by exact id from the attempt’s pinned table. Ordered statements first
+consult the pending row. A full input avoids this lookup. A statement groups up to
+`KEEP_OMITTED_RUN_ROWS` rows per lookup. A load tracks field presence per
+record so an explicit replacement never reads the Blob it discards. Required fields are checked on the result.
+A whole-row fill refuses a stored external reference before payload I/O.
+
+The final image goes through the ordinary judge and one staged transaction
+per table. Strict inserts check earlier pending rows. When another statement
+makes the table use the upsert adapter, one batched probe of the original
+strict ids checks the pinned base too. A retry recomputes the fill and the
+probes. A single node upsert can use the column patch below on a match.
 
 ### Column-patch updates
 

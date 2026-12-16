@@ -3271,40 +3271,36 @@ query copy_all() {
 /// One-row keyed writes on an indexed table, measured on a reopened handle at
 /// two table sizes: 2 and 16 fragments of 8 people, the id BTREE covering
 /// all of them (one index page at both sizes, so a lookup reads the same
-/// index bytes). A keyed `insert` (`KeyedInsert`), a whole-row `update`
-/// (`KeyedUpdate`) and a `load --mode replace` of one present and one new row
-/// (`MergeLoadPresent`, `MergeLoadNew`) reach their rows through the index:
-/// the update's `<key> = v` match adds the derived id conjunct, and an upsert
-/// whose rows are all new or all present skips Lance's full-table merge
-/// join. Their calls do not follow the fragment count. The rows of the two
-/// sizes differ only in one GET of `KeyedInsert`, the first write after the
-/// reopen, which the forced join paid as well (it read 10 and 25); the
-/// table's manifest at 16 fragments still fits the 4 KiB tail Lance reads
-/// first, since a `@key` alone adds only its BTREE to the index section. The
-/// update's `<key> = v` reads the key's BTREE beside the id BTREE. At 2
-/// fragments the two writes before `MergeLoadPresent` leave as many fragments
-/// uncovered as covered, so it keeps the join; each write after the first
-/// finds the dataset the previous one committed in the handle cache, so that
-/// join reads no more objects than the probe does at 16 fragments.
+/// index bytes). Measure a strict insert, an update and whole replacements
+/// of one present and one new id, then a sparse load and mutation of the
+/// same id. Both sparse writes keep `age` while changing `note` and probe
+/// the pinned image. Earlier writes leave uncovered fragments, so the two
+/// sizes can take different read paths.
 fn keyed_write_table_size_cost_rows(replay: &str) -> String {
-    const SCHEMA: &str = "node Person {\n    slug: String @key\n    age: I32\n}\n";
+    const SCHEMA: &str =
+        "node Person {\n    slug: String @key\n    age: I32\n    note: String?\n}\n";
     const WRITES: &str = r#"
 query insert_one() {
-    replace Person { slug: "new-0", age: 1 }
+    insert Person { slug: "new-0", age: 1 }
+}
+query partial() {
+    upsert Person { slug: "p0005", note: "updated" }
 }
 query update_one() {
     match { $x: Person, $x.slug = "p0003" }
     update $x set { age: 2 }
 }
 "#;
-    const SIZES: [(u32, [&str; 4]); 2] = [
+    const SIZES: [(u32, [&str; 6]); 2] = [
         (
             2,
             [
                 "KeyedInsertFragments2",
                 "KeyedUpdateFragments2",
-                "MergeLoadPresentFragments2",
-                "MergeLoadNewFragments2",
+                "ReplaceLoadPresentFragments2",
+                "ReplaceLoadNewFragments2",
+                "UpsertLoadFragments2",
+                "UpsertStatementFragments2",
             ],
         ),
         (
@@ -3312,15 +3308,17 @@ query update_one() {
             [
                 "KeyedInsertFragments16",
                 "KeyedUpdateFragments16",
-                "MergeLoadPresentFragments16",
-                "MergeLoadNewFragments16",
+                "ReplaceLoadPresentFragments16",
+                "ReplaceLoadNewFragments16",
+                "UpsertLoadFragments16",
+                "UpsertStatementFragments16",
             ],
         ),
     ];
 
     struct KeyedWriteCost {
         fragments: u32,
-        labels: [&'static str; 4],
+        labels: [&'static str; 6],
     }
 
     impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for KeyedWriteCost {
@@ -3382,6 +3380,15 @@ query update_one() {
             )
             .await
             .unwrap();
+            omnigraph_dst::cost::set_label(self.labels[4]);
+            db.load_jsonl(
+                r#"{"type":"Person","data":{"slug":"p0005","note":"load"}}"#,
+                LoadMode::Upsert,
+            )
+            .await
+            .unwrap();
+            omnigraph_dst::cost::set_label(self.labels[5]);
+            db.mutate("main", WRITES, "partial", &params).await.unwrap();
             omnigraph_dst::cost::set_label("_keyed_write_verify");
             assert_eq!(
                 count_rows(&db, "node:Person").await,

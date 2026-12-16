@@ -166,12 +166,19 @@ fn mapped_columns(catalog: &Catalog, stmt: &LoadStmt) -> usize {
 /// A load's checks: its mode says whether the table is replaced; a load
 /// removes no id of its own.
 fn checks(catalog: &Catalog, target: &LoadTarget, mode: LoadStmtMode) -> Vec<LoadCheck> {
-    let delta = match mode {
-        LoadStmtMode::Overwrite => DeltaClass::Replace,
-        LoadStmtMode::Insert => DeltaClass::Insert,
-        LoadStmtMode::Upsert | LoadStmtMode::Replace => DeltaClass::Upsert,
-    };
-    checks_for(catalog, target, delta, false)
+    checks_for(catalog, target, mode.delta(), false)
+}
+
+impl LoadStmtMode {
+    /// How this mode changes the set of stored rows, shared by load planning
+    /// and validation of the staged data.
+    pub fn delta(self) -> DeltaClass {
+        match self {
+            Self::Overwrite => DeltaClass::Replace,
+            Self::Insert => DeltaClass::Insert,
+            Self::Upsert | Self::Replace => DeltaClass::Upsert,
+        }
+    }
 }
 
 /// The constraints a write judges on one table, in evaluation order, which

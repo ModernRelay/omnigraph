@@ -296,7 +296,7 @@ impl Accumulator for ExactAvgAccumulator {
 }
 
 /// A float total that is not a finite `F64` (`E3`).
-fn not_finite(function: &str) -> datafusion::error::DataFusionError {
+pub(super) fn not_finite(function: &str) -> datafusion::error::DataFusionError {
     datafusion::error::DataFusionError::External(Box::new(crate::error::OmniError::Compiler(
         omnigraph_compiler::error::CompilerError::query(
             omnigraph_compiler::query::diagnostic::QueryDiagnostic::execution(

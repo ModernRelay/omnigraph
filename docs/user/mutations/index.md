@@ -79,27 +79,16 @@ Commits, and History](../branching/index.md)).
 
 ## Keys and identity
 
-- `null` clears a property in every statement; only `replace` clears what it omits.
-- Creating without a required property, an `@embed` vector included (no write
-  embeds), is an error (`T12` for `insert` and `replace`, at run time for an
-  `upsert` of a new key); an `upsert` of an existing key needs none.
-- `insert` fails with `key_conflict` on a committed key or one the write
-  staged earlier, naming `upsert` and `replace`. A job that retries after an
-  uncertain outcome uses those two, which are idempotent.
-- A type without `@key` has no key to match: `insert` creates with a generated
-  or supplied id (the same pair twice is two edges); `upsert` or `replace` on
-  it is `T92`, fixed by `insert`.
-- Keys and endpoints are identity: an `update` assigning one is `T93`; move an
-  edge by a delete and an insert, in two writes.
-- `upsert` reads the stored values of the properties a row omits, Blob bytes
-  included; a row naming every property reads nothing more than `replace`.
-- An `update` that changes no stored value publishes no commit and still
-  reports the entities it selected; one assigning a Blob, and an unchanged
-  `upsert` or `replace`, still publish one: proving them unchanged needs a read.
-- `upsert` and `replace` are statement words only where a statement starts.
-
-All declared value, uniqueness, endpoint, and cardinality constraints are
-checked before publication; a node a `@card` minimum needs edges for arrives with them in one query or load ([edge cardinality](../schema/index.md#edge-cardinality)).
+- Supply all required properties when creating a row, including `@embed` vectors. Missing values fail with `T12` for `insert` and `replace`, or at runtime for `upsert` on a new key.
+- `insert` fails with `key_conflict` on a committed key or one staged earlier in the write.
+- Without `@key`, `insert` creates a new entity each time. `upsert` and `replace` require a key (`T92`).
+- Supply both endpoints for an edge. Assigning keys or endpoints in an `update` fails with `T93`. To move an edge, delete and insert it in separate writes.
+- On a match, `upsert` preserves omitted values. `replace` clears omitted nullable properties. An explicit null clears a nullable property, including when you omit a nullable parameter assigned to it.
+- A supplied list replaces the whole list. Incompatible elements fail the mutation.
+- An upsert that rewrites the row reads omitted properties and fails if it would copy a stored external Blob reference. A narrow node patch can leave an omitted Blob or vector unread.
+- An unchanged `update` reports selected rows and publishes no commit unless it assigns a Blob. Repeating an `upsert` or `replace` can publish another commit.
+- `upsert` and `replace` are keywords only at the start of a statement.
+- Value, uniqueness, endpoint and [cardinality](../schema/index.md#edge-cardinality) constraints apply before publication. Include edges needed for a `@card` minimum in the same query or load.
 
 ## Bulk loading
 
@@ -130,15 +119,22 @@ Choose the mode explicitly; each is the statement of its name:
 | `replace` | Writes the whole entity; a property the record omits becomes null | Reload complete records. |
 | `overwrite` | Replaces every node or edge type represented in the batch; types absent from the batch remain unchanged | Rebuild from a complete export or seed. |
 
-Under `upsert` a record's absent property key keeps the stored value and an
-explicit `null` clears it. `append` and `merge` are refused with `insert` and
-`replace`, which mean what they meant. For a keyed edge the existing-id
+A load in `upsert` mode requires `@key`. An absent property keeps the stored
+value and an explicit `null` clears it. For `replace` and `overwrite`, provide
+stable ids on unkeyed types when retrying. A generated id changes on every
+submission, so a repeated `replace` can add a second edge. The old modes
+`append` and `merge` are refused with `insert` and `replace` as fixes.
+For a keyed edge the existing-id
 column applies to its derived id, and a supplied top-level `id` must equal the
 derivation exactly.
 
 ```bash
 omnigraph load --data batch.jsonl --mode replace --target ./graph.omni
 ```
+
+To migrate a `merge` load or old keyed `insert`, use `replace` for the previous whole-row behavior or `upsert` for partial edits.
+Review stored mutations too. JSONL determines omissions per record. CSV treats an absent column as omitted and an empty field as null.
+A load rejects duplicate declared keys. Use successive statements in a mutation to edit a key twice. For repeated explicit IDs of unkeyed edges, `replace` keeps the last record.
 
 One load publishes at most one commit. `--branch <name> --from <base>` creates a missing review branch first.
 Upgrade the CLI and server before using [`--check` remotely](load-check-and-report.md#check-a-load-without-writing). The 0.18.0 and 0.18.1 CLIs can publish the batch on servers older than 0.18.0.
@@ -185,7 +181,7 @@ before conversion: `2024-01-01T02:00:00+05:00` in a `Date` column and
 as they fail a JSONL load, and a numeric offset without a colon, as LDBC
 writes it (`2010-02-14T15:32:10.447+0000`), stores the instant. List, Vector
 and Blob properties have no CSV encoding: a column mapped to one is refused
-with the kind named; an unmapped one stores null when nullable.
+with the kind named. An omitted column keeps its value on an upsert match.
 
 Float values must be finite and representable by their declared `F32` or
 `F64` type; NaN, infinity and overflow refuse the load. Each decoded batch
@@ -241,7 +237,7 @@ as it ran ([explaining a load statement](../queries/explain-load.md)).
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/mutate \
-  -H 'Omnigraph-Http-Api: 0.14' \
+  -H 'Omnigraph-Http-Api: 0.15' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{"query":"load csv \"s3://imports/person.csv\" into node:Person mode insert delimiter \"|\" header","branch":"main"}'
@@ -256,7 +252,7 @@ settles, including when the HTTP caller disconnects.
 
 ## Limits and conflicts
 
-Insert/update mutations and incremental keyed loads are bounded to 8,192
+Constructive mutations and incremental keyed loads are bounded to 8,192
 entities per touched type. The [`write_max_bytes`](../queries/settings.md)
 setting (default 32 MiB) bounds retained row data per type and across all
 touched types. Blob payloads have a separate allowance of the same size,

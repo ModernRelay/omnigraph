@@ -561,18 +561,31 @@ fn local_cli_load_requires_mode_flag() {
         r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#,
     );
 
-    let failure = output_failure(
-        cli()
-            .arg("load")
-            .arg("--data")
-            .arg(&extra)
-            .arg("--target")
-            .arg(graph.path()),
-    );
-    assert!(
-        String::from_utf8_lossy(&failure.stderr).contains("--mode"),
-        "clap should demand the missing --mode flag"
-    );
+    for check in [false, true] {
+        let load = || {
+            let mut command = cli();
+            command
+                .args(["load", "--data"])
+                .arg(&extra)
+                .arg("--target")
+                .arg(graph.path());
+            if check {
+                command.arg("--check");
+            }
+            command
+        };
+        let failure = output_failure(&mut load());
+        assert!(
+            String::from_utf8_lossy(&failure.stderr).contains("--mode"),
+            "clap should demand the missing --mode flag"
+        );
+        let failure = output_failure(load().args(["--mode", "merge"]));
+        let text = String::from_utf8_lossy(&failure.stderr);
+        assert!(
+            text.contains("replace") && text.contains("upsert"),
+            "{text}"
+        );
+    }
 }
 
 #[test]

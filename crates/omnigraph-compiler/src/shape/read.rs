@@ -732,6 +732,8 @@ struct Shaper<'a> {
 /// The pattern facts of one scope, in the order the term states them.
 #[derive(Default, Debug, Clone)]
 struct Facts {
+    /// An enclosing order or cut observes the columns this relation exports.
+    needs_ties: bool,
     bindings: Vec<BindingFact>,
     traversals: Vec<TraversalFact>,
     /// The scope's tests' conjuncts in written order: the steps place each
@@ -864,6 +866,7 @@ impl Facts {
     /// types; the `let` values are already read into them.
     fn segment(&self, from: Marks, to: Marks) -> Facts {
         Facts {
+            needs_ties: self.needs_ties,
             bindings: self.bindings[from.bindings..to.bindings].to_vec(),
             traversals: self.traversals[from.traversals..to.traversals]
                 .iter()
@@ -1002,6 +1005,7 @@ impl Facts {
             optional_names,
             nullable_outer,
             types,
+            needs_ties: _,
             outer_names: _,
             lets: _,
             inlined: _,
@@ -1482,6 +1486,26 @@ fn is_reference(expr: &IRExpr) -> bool {
     )
 }
 
+/// An inner reference has one physical binding. Its first export owns
+/// that binding, including when it keeps its original name. Further exports
+/// and aliases of an outer reference read the same binding.
+fn exported_reference(
+    renames: &mut HashMap<String, String>,
+    outer: &HashSet<String>,
+    variable: &str,
+    column: &str,
+    ty: &ExprType,
+) -> Option<IRExpr> {
+    let owner = if outer.contains(variable) {
+        variable
+    } else {
+        renames
+            .entry(variable.to_owned())
+            .or_insert_with(|| column.to_owned())
+    };
+    (owner != column).then(|| IRExpr::Variable(owner.to_owned(), ty.clone()))
+}
+
 impl<'a> Shaper<'a> {
     fn new(catalog: &'a Catalog, read: &'a CoreRead) -> Self {
         let work = PlanWork::resume(*read.work.0);
@@ -1690,7 +1714,10 @@ impl<'a> Shaper<'a> {
         // The pattern, with every `let` value read where its name is. A
         // fusion's arms are each placed on their own (`fuse_step`).
         let fused = ranking.as_ref().is_some_and(|ranking| ranking.fused);
-        let mut facts = Facts::default();
+        let mut facts = Facts {
+            needs_ties: !order_keys.is_empty() || limit.is_some() || limit_param.is_some(),
+            ..Facts::default()
+        };
         // A population with its own aggregate, `distinct`, `order` or
         // `limit` is a read of its own, drawn as one: its rows are the read's
         // rows, which the ranking ranks as a step over them.
@@ -3314,11 +3341,22 @@ impl<'a> Shaper<'a> {
         // An `optional` or a `union` is placed after its own scope's
         // elements; joined into the outer scope it would be placed after the
         // outer elements too. Such a read is drawn as a read of its own.
-        if groups_or_cuts(input) || self.holds_optional_or_union(input)? {
+        // An outer tie is over the values leaving a projection. Inlining a
+        // scalar would replace that value with its input row's identity.
+        if groups_or_cuts(input)
+            || self.holds_optional_or_union(input)?
+            || (facts.needs_ties
+                && items
+                    .iter()
+                    .any(|(_, e)| !matches!(e.ty(), ExprType::Node { .. } | ExprType::Edge { .. })))
+        {
             return self.correlate_read(input, items, bindings, facts);
         }
         let outer: HashSet<String> = env_columns(input).into_iter().collect();
-        let mut inner = Facts::default();
+        let mut inner = Facts {
+            needs_ties: facts.needs_ties,
+            ..Facts::default()
+        };
         self.facts(input, &mut inner)?;
         let inner_lets = std::mem::take(&mut inner.lets);
         inner.resolve(&inner_lets);
@@ -3336,14 +3374,10 @@ impl<'a> Shaper<'a> {
         for (column, expr) in &items {
             match expr {
                 IRExpr::Variable(variable, ExprType::Node { .. } | ExprType::Edge { .. }) => {
-                    if variable != column {
-                        // An outer variable under another name is that
-                        // variable: the same identity, the same row.
-                        if outer.contains(variable) {
-                            aliases.push((column.clone(), expr.clone()));
-                        } else {
-                            renames.insert(variable.clone(), column.clone());
-                        }
+                    if let Some(alias) =
+                        exported_reference(&mut renames, &outer, variable, column, expr.ty())
+                    {
+                        aliases.push((column.clone(), alias));
                     }
                 }
                 _ => values.push((column.clone(), expr.clone())),
@@ -3546,6 +3580,10 @@ impl<'a> Shaper<'a> {
             term = input;
         }
         let mut inner = Facts {
+            needs_ties: !order_keys.is_empty()
+                || limit.is_some()
+                || limit_param.is_some()
+                || limit_expr.is_some(),
             inlined: facts.inlined,
             ..Facts::default()
         };
@@ -3637,14 +3675,11 @@ impl<'a> Shaper<'a> {
             if let IRExpr::Variable(variable, _) = &expr
                 && is_reference(&expr)
             {
-                // An outer variable under another name is that variable,
-                // which the enclosing rows already carry: the name reads it.
-                if variable != column && outer.contains(variable) {
-                    facts.lets.insert(column.clone(), expr.clone());
+                if let Some(alias) =
+                    exported_reference(&mut renames, &outer, variable, column, expr.ty())
+                {
+                    facts.lets.insert(column.clone(), alias);
                     continue;
-                }
-                if variable != column {
-                    renames.insert(variable.clone(), column.clone());
                 }
                 if let ExprType::Node { type_name, .. } = expr.ty() {
                     facts.types.insert(column.clone(), type_name.clone());

@@ -31,10 +31,10 @@ pub const REPLAY_VERSION: u32 = 1;
 /// the `rank_bm25_scan` rule left with the native ranked `bm25` scan.
 pub const RULES_VERSION: u32 = 3;
 
-/// The compiler and operator semantics a plan was built under. Version 3:
+/// The compiler and operator semantics a plan was built under. Version 5:
 /// the language of `match` and its element list, its core operators and A3's
 /// evaluation order.
-pub const SEMANTICS_VERSION: u32 = 3;
+pub const SEMANTICS_VERSION: u32 = 5;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.
@@ -326,9 +326,19 @@ mod tests {
 
     #[test]
     fn versions_are_checked_before_the_body() {
-        for field in ["replay_version", "rules_version", "semantics_version"] {
+        for (field, unsupported) in [
+            ("replay_version", u32::MAX),
+            ("rules_version", u32::MAX),
+            ("semantics_version", u32::MAX),
+            // A v2 plan may have rounded a list member before narrowing (#1650).
+            ("semantics_version", 2),
+            // A v3 filter could match both signs of zero.
+            ("semantics_version", 3),
+            // v4 distinguished signed zeros in predicates.
+            ("semantics_version", 4),
+        ] {
             let mut value = serde_json::to_value(envelope()).unwrap();
-            value[field] = serde_json::json!(u32::MAX);
+            value[field] = serde_json::json!(unsupported);
             value["plan"] = serde_json::json!("not a plan");
             let refusal = decode_replay(
                 &serde_json::to_vec(&value).unwrap(),

@@ -1,7 +1,7 @@
 {
   "branch-merge-d50-process-cold": {
-    "planned_sha256": "c40d26217e83d53d1feddbe1300b7da27c05842f7bf98fa5dbc7d4e970ff542b",
-    "recipe_sha256": "9edf7f41fc1a47ef623ab4b4dc005aa1ee39c10fdff5f19ba690f478faf96443",
+    "planned_sha256": "f813c3fd582b9561ff197937a4cb25c2b4618396c3b790e19c72a7f02d38fab0",
+    "recipe_sha256": "11da8a009c95ad45dbcf8cc11035351046df5df682b71f1ab5cc7374f6b5c2e6",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -10,7 +10,7 @@
       "program": "none",
       "iterations": 0
     },
-    "workload_sha256": "163e0a4a78cc61c8d65cc11c21e37ac1cb208b3ad7f4157244cbfe02dbfe8ee4",
+    "workload_sha256": "b4c889a1a67ee718e2b13f3efa7960c64918efd205d98864a3137a0c51394b34",
     "measured_step": {
       "ordinal": 1,
       "text": "--- mutate\nbranch merge \"bench-source\" into \"bench-target\"\n"
@@ -30,11 +30,11 @@
       "timer": "monotonic"
     },
     "repetitions": 5,
-    "bound_point_id": "310cf6f85b762d1bfbe65614ef66fdff3183bd5da1b14244f034b78f7f66bfcb"
+    "bound_point_id": "becb72161d21e4ab4967cdf9fe01e733a38ea4d01ffab942a6cd51f1fa0634b9"
   },
   "branch-merge-d50-warm": {
-    "planned_sha256": "e4ba073869a44ee4955d87a1d3561288cf193f8db6131360aa88c7de866398a0",
-    "recipe_sha256": "9edf7f41fc1a47ef623ab4b4dc005aa1ee39c10fdff5f19ba690f478faf96443",
+    "planned_sha256": "59fa119b9ec6d597e1370e8008d357c2c67af332943231ab014401bf93fda9ce",
+    "recipe_sha256": "11da8a009c95ad45dbcf8cc11035351046df5df682b71f1ab5cc7374f6b5c2e6",
     "needs_indices": false,
     "cache_condition": {
       "process": "fresh-per-repetition",
@@ -43,7 +43,7 @@
       "program": "gqt-read-set-v1",
       "iterations": 24
     },
-    "workload_sha256": "8f913342672c654fc45fe87c62d2cb4964db8d57be6b852a212bd9ddbdc8d382",
+    "workload_sha256": "6c2f896aaa125e264ed58e9c3f0db49f936d2f6882add8b00378c4530c340097",
     "measured_step": {
       "ordinal": 25,
       "text": "--- mutate\nbranch merge \"bench-source\" into \"bench-target\"\n"
@@ -63,7 +63,7 @@
       "timer": "monotonic"
     },
     "repetitions": 5,
-    "bound_point_id": "24b6a136a535d8a0719a29512756d938105cd1e994d0271e1073ae301dc0d6c7"
+    "bound_point_id": "0b8b9b2c7f627dfd8fea8e4610522cb69d55d37ab1144acb9adc002a78acbb0d"
   },
   "equal-current-narrow-one-batch": {
     "planned_sha256": "8e365c13936ddf16b67d83851eb8710ca010aef6f7fd3fb0cbb107cb91d692b5",

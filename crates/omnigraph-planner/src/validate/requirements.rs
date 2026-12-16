@@ -497,6 +497,7 @@ pub struct Requirements {
     /// Whether the query writes an `order` clause at all: one whose every
     /// key is a constant still orders its rows by the identity tie-break.
     pub(crate) ordered: bool,
+    pub(crate) inherited: bool,
     pub(crate) limit: Option<u64>,
     /// Whether the rows are groups: an aggregate return or `return distinct`.
     pub(crate) aggregate: bool,
@@ -740,6 +741,50 @@ impl Requirements {
         };
         let mut columns = Vec::new();
         tie_columns(pipeline, &mut columns);
+        // A projection and a sort can agree with a malformed shape and
+        // still read a binding that never leaves its inner scope. Use the
+        // output relation, not the set of scans inside the plan.
+        let mut owners = columns
+            .iter()
+            .map(TieColumn::binding)
+            .collect::<std::collections::BTreeSet<_>>();
+        // Optional joins expose the inner lets, nullable on a miss. A
+        // correlated read only exposes its projected columns above.
+        fn visible_lets<'a>(
+            steps: &'a [PatternStep],
+            owners: &mut std::collections::BTreeSet<&'a str>,
+        ) {
+            for step in steps {
+                match step {
+                    PatternStep::Let { name, .. } => {
+                        owners.insert(name);
+                    }
+                    PatternStep::Optional { inner, .. } => visible_lets(inner, owners),
+                    _ => {}
+                }
+            }
+        }
+        visible_lets(pipeline, &mut owners);
+        for expr in return_exprs
+            .iter()
+            .map(|p| &p.expr)
+            .chain(order_by.iter().map(|k| &k.expr))
+        {
+            let mut missing = None;
+            expr.visit_leaves(|leaf| {
+                if let IRExpr::PropAccess { variable, .. } | IRExpr::Variable(variable, _) = leaf
+                    && !owners.contains(variable.as_str())
+                {
+                    missing = Some(variable.clone());
+                }
+            });
+            if let Some(name) = missing {
+                return Err(ValidationError::violated(
+                    "binding identity",
+                    format!("no output binding for '${name}'"),
+                ));
+            }
+        }
         let mut regions = Vec::new();
         conjunct_regions(pipeline, &[], &mut regions);
         Ok(Self {
@@ -762,6 +807,7 @@ impl Requirements {
             written_search,
             order,
             ordered: !order_by.is_empty(),
+            inherited: !grouped && crate::read_shape::inherits_order(pipeline),
             limit,
             aggregate: grouped,
             window: rank_step.map(|(_, window)| window),

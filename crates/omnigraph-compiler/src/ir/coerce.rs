@@ -400,7 +400,38 @@ pub(crate) fn in_list(list: IRExpr, needle: IRExpr) -> Result<IRExpr> {
         }
         other => other,
     };
-    binary(list, BinaryOp::Compare(CompOp::Contains), needle)
+    // Integer members must compare like the corresponding scalar equalities.
+    // Widening the whole list to F64 can make adjacent I64 or U64 keys equal.
+    // Only a mixed literal retains its members' individual numeric domains.
+    let contains = BinaryOp::Compare(CompOp::Contains);
+    if matches!(
+        domain(needle.ty()),
+        Some(Domain::Scalar(ScalarType::I64 | ScalarType::U64))
+    ) && let IRExpr::Literal(Literal::List(items), ty) = &list
+        && items.iter().any(|i| matches!(i, Literal::Float(_)))
+        && items.iter().any(|i| matches!(i, Literal::Integer(_)))
+    {
+        let (ints, floats): (Vec<_>, Vec<_>) = items
+            .iter()
+            .cloned()
+            .partition(|i| matches!(i, Literal::Integer(_)));
+        let scalar = if ints
+            .iter()
+            .any(|i| matches!(i, Literal::Integer(n) if *n > i128::from(i64::MAX)))
+        {
+            ScalarType::U64
+        } else {
+            ScalarType::I64
+        };
+        let exact = IRExpr::Literal(Literal::List(ints), Domain::Scalar(scalar).ty(true, false));
+        let widened = IRExpr::Literal(Literal::List(floats), ty.clone());
+        return binary(
+            binary(exact, contains, needle.clone())?,
+            BinaryOp::Or,
+            binary(widened, contains, needle)?,
+        );
+    }
+    binary(list, contains, needle)
 }
 
 #[cfg(test)]

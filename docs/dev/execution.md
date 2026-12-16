@@ -341,13 +341,13 @@ arm pipeline of its own (`PatternStep::Fuse`), as fusion keeps only the
 target and the fused score.
 
 A write body checks to `CoreWrite`: groups of clauses and their sinks. The
-engine's `exec/write_plan.rs` lowers each group in one of two forms. A group
-whose clauses are a scan of its statements' target, filtered by predicates a
-staged scan evaluates (no search predicate, arithmetic or registry call), and
-whose assignments read no row lowers to staged statements: an `update` or
-`delete` takes the predicate and reads it together with the statements staged
-before it, an `insert` after one runs once per matched row, and an `insert`
-with no clauses runs once. Every other group lowers its selection to a read
+compiler's `shape/write.rs` selects one of two forms for each group.
+An insert without clauses runs once. A staged scan can feed its predicate
+directly to a leading `update` or `delete` when all later statements are
+keyed inserts, the assignments read no row and the scan can evaluate the
+predicate (no search predicate, arithmetic or registry call). Each such
+insert runs once if the scan matched any rows, as all would produce the
+same key and values. Every other group lowers its selection to a read
 shaped by `read_shape` and run by the engine (`engine::execute_selection`)
 against the write's captured snapshot and catalog, with the `now()` the write
 bound: it returns per row the `@id` of each `update` or `delete` variable and
@@ -1355,7 +1355,11 @@ run-time choice the run makes is data the planner wrote:
 - Every expression stores its declared type; explicit `Cast` nodes carry the
   compiler's numeric comparison conversions. Execution and scan pushdown apply
   those conversions, including declared F32 rounding and the Decimal128 carrier
-  for mixed signed/U64 comparisons. Parameter values cannot select another
+  for mixed signed/U64 comparisons. A narrowing literal cast builds the
+  array directly from the members proved exact at the target type. For a
+  64-bit integer tested against a numeric literal list, lowering keeps exact
+  members together and puts any required floating-point comparisons in a
+  separate membership test. Parameter values cannot select another
   comparison domain. Fresh and replayed plans validate local expression rules
   before empty paths can skip evaluation. The separate final block comparator
   remains the next stage's boundary; its ordinary child expressions are typed.
@@ -1776,11 +1780,11 @@ across retries.
 
 Statement execution accumulates logical changes in `MutationStaging`:
 
-- insert and update append pending row batches;
-- update reads the committed snapshot plus prior pending batches;
-- delete records predicates and stages one deletion transaction at finalize;
-- the D2 rule rejects a query that mixes constructive
-  (insert/update) and destructive (delete) statements.
+- Insert, upsert, replace and update stage pending changes.
+- Upsert and update read the committed snapshot plus prior pending changes.
+- Delete records predicates and stages one deletion transaction at finalize.
+- The D2 rule rejects a query that mixes a delete with any of the
+  constructive statements above.
 
 No statement advances a production table HEAD. After every statement and
 cross-table validation succeeds, finalize stages one bounded transaction per
@@ -1858,7 +1862,7 @@ refusal in a run of several partitions marks the source refused so the loader
 reruns it single-partitioned. Lease metadata and registry growth under a share
 are counted on the pool and never refused.
 
-Mutation insert/update and keyed Load retain the per-table limit of 8,192 rows.
+Constructive mutations and keyed loads retain the per-table limit of 8,192 rows.
 An immutable `WriteBudget` captures the session's `write_max_bytes` (default
 32 MiB) once, including retries. Retained row data has one allowance per table
 and one across tables; logical Blob payloads have a separate allowance.

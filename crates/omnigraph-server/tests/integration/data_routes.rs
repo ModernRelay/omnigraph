@@ -1672,7 +1672,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
         check: None,
         branch: Some("feature-ingest".to_string()),
         from: Some("main".to_string()),
-        mode: Some(LoadMode::Replace),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}
 {"type":"Person","data":{"name":"Bob","age":26}}"#
             .to_string(),
@@ -1728,7 +1728,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
         check: None,
         branch: Some("feature-refused".to_string()),
         from: Some("main".to_string()),
-        mode: Some(LoadMode::Insert),
+        mode: LoadMode::Insert,
         data: r#"{"type":"Person","data":{"name":"Bob","age":26}}"#.to_string(),
     };
     let (status, body) = json_response(
@@ -1802,15 +1802,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
 async fn load_refused_before_its_first_effect_reports_no_effects() {
     let (_temp, app) = app_for_loaded_graph().await;
     let head = main_head_commit_id(&app).await;
-    let ndjson = |query: &str, data: &str| {
-        Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-            .uri(g(&format!("/load/ndjson?{query}")))
-            .method(Method::POST)
-            .header("content-type", "application/x-ndjson")
-            .body(Body::from(data.to_string()))
-            .unwrap()
-    };
+    let ndjson = |query: &str, data: &str| ndjson_post(&format!("/load/ndjson?{query}"), data);
     let refused = [
         ("{not json", "invalid"),
         (r#"{"type":"Nope","data":{}}"#, "unknown node type 'Nope'"),
@@ -1969,7 +1961,7 @@ async fn ingest_existing_branch_skips_branch_create_policy_check() {
         check: None,
         branch: Some("feature".to_string()),
         from: Some("other-base".to_string()),
-        mode: Some(LoadMode::Replace),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#.to_string(),
     };
 
@@ -1999,7 +1991,7 @@ async fn ingest_without_from_returns_404_for_missing_branch_and_creates_nothing(
         check: None,
         branch: Some("feature-typo".to_string()),
         from: None,
-        mode: Some(LoadMode::Replace),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#.to_string(),
     };
 
@@ -2042,7 +2034,7 @@ async fn ingest_without_from_loads_into_existing_branch() {
         check: None,
         branch: Some("feature".to_string()),
         from: None,
-        mode: Some(LoadMode::Replace),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#.to_string(),
     };
 
@@ -2074,7 +2066,7 @@ async fn ingest_denies_missing_branch_without_branch_create_permission() {
         check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
-        mode: Some(LoadMode::Replace),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#.to_string(),
     };
 
@@ -2109,7 +2101,7 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
         check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
-        mode: Some(LoadMode::Replace),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#.to_string(),
     };
 
@@ -2140,7 +2132,7 @@ async fn ingest_rejects_payloads_over_32_mib() {
         check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
-        mode: Some(LoadMode::Replace),
+        mode: LoadMode::Replace,
         data: "x".repeat(33 * 1024 * 1024),
     };
 
@@ -2242,6 +2234,14 @@ async fn branch_merge_conflict_response_includes_structured_conflicts() {
             && conflict.entity_id.as_deref() == Some("Alice")
             && conflict.kind == omnigraph_server::api::MergeConflictKind::DivergentUpdate
     }));
+}
+
+fn ndjson_post(path: &str, body: &str) -> Request<Body> {
+    Request::post(g(path))
+        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from(body.to_owned()))
+        .unwrap()
 }
 
 fn json_post(path: &str, body: &Value) -> Request<Body> {
@@ -2369,7 +2369,7 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
             "/load/ndjson" => Request::builder()
                 .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
                 .method(Method::POST)
-                .uri(g(door))
+                .uri(g("/load/ndjson?mode=insert"))
                 .header("content-type", "application/x-ndjson")
                 .body(Body::from(BATCH))
                 .unwrap(),
@@ -5218,6 +5218,84 @@ async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collect
     }
 }
 
+/// Wire contract: no implicit replacement, even on a check or before a fork.
+// contract: write:2, write:5, write:8
+#[tokio::test(flavor = "multi_thread")]
+async fn load_and_check_require_explicit_write_intent_issue_1278() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let row = r#"{"type":"Person","data":{"name":"Alice"}}"#;
+    for suffix in ["", "/check"] {
+        for (mode, query) in [(None, ""), (Some("merge"), "&mode=merge")] {
+            let mut body = json!({"branch":"probe","from":"main","data":row});
+            if let Some(mode) = mode {
+                body["mode"] = json!(mode);
+            }
+            for request in [
+                json_post(&format!("/load{suffix}"), &body),
+                ndjson_post(
+                    &format!("/load/ndjson{suffix}?branch=probe&from=main{query}"),
+                    row,
+                ),
+            ] {
+                let path = request.uri().to_string();
+                let (status, error) = json_response(&app, request).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {error}");
+                assert_eq!(error["code"], "bad_request", "{path}: {error}");
+                assert_eq!(error["disposition"]["effects"], "none", "{path}: {error}");
+                let message = error["error"].as_str().unwrap();
+                assert!(message.contains("mode"), "{path}: {error}");
+                if mode.is_some() {
+                    assert!(
+                        message.contains("replace") && message.contains("upsert"),
+                        "{path}: {error}"
+                    );
+                }
+            }
+        }
+    }
+    let (_, branches) = get_json(&app, g("/branches")).await;
+    assert_eq!(branches["branches"], json!(["main"]), "{branches}");
+    let (status, conflict) = json_response(
+        &app,
+        json_post(
+            "/mutate",
+            &json!({
+                "query": r#"query add() { insert Person { name: "Alice" } }"#
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "conflict", "{conflict}");
+    assert_eq!(conflict["key_conflict"]["entity_id"], "Alice", "{conflict}");
+    assert_eq!(main_head_commit_id(&app).await, head);
+
+    // Give each route a populated row so either one clearing a value is observable.
+    let bob = r#"{"type":"Person","data":{"name":"Bob"}}"#;
+    for mode in ["upsert", "replace"] {
+        for request in [
+            json_post("/load", &json!({"data":row,"mode":mode})),
+            ndjson_post(&format!("/load/ndjson?mode={mode}"), bob),
+        ] {
+            let (status, report) = json_response(&app, request).await;
+            assert_eq!(status, StatusCode::OK, "{report}");
+            assert_eq!(report["mode"], mode, "{report}");
+        }
+        for (name, age) in [("Alice", 30), ("Bob", 25)] {
+            let query = json!({"query": FIND_PERSON_GQ, "params": {"name": name}});
+            let (status, result) = json_response(&app, json_post("/query", &query)).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            let expected = if mode == "upsert" {
+                json!([{"p.age":age}])
+            } else {
+                json!([{}])
+            };
+            assert_eq!(result["rows"], expected, "{name}: {result}");
+        }
+    }
+}
+
 /// Every JSONL door answers one load report: counts per type, the status and the commit (null for
 /// a check or a load that rejected everything), index states, rejected records and stage timings.
 /// `check` runs the load's validations and writes nothing (the head does not move) at both doors;
@@ -5230,16 +5308,7 @@ async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collect
 async fn load_doors_answer_one_report_with_check_and_skip() {
     let (_temp, app) = app_for_loaded_graph().await;
     let head = main_head_commit_id(&app).await;
-    let raw = |path: &str, body: &str| {
-        Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-            .uri(g(path))
-            .method(Method::POST)
-            .header("content-type", "application/x-ndjson")
-            .body(Body::from(body.to_string()))
-            .unwrap()
-    };
-    let ndjson = |query: &str, body: &str| raw(&format!("/load/ndjson?{query}"), body);
+    let ndjson = |query: &str, body: &str| ndjson_post(&format!("/load/ndjson?{query}"), body);
     let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}"#;
 
     // Strict door, check: no commit, the would-be counts, the report fields.
@@ -5304,21 +5373,21 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
             0,
         ),
         (
-            raw("/load/ndjson/check?mode=overwrite&check=false", edge),
+            ndjson_post("/load/ndjson/check?mode=overwrite&check=false", edge),
             "main",
             0,
         ),
         (
             json_post(
                 "/load/check",
-                &json!({"branch": "planned", "from": "main", "data": valid}),
+                &json!({"branch": "planned", "from": "main", "mode": "upsert", "data": valid}),
             ),
             "planned",
             0,
         ),
         (
-            raw(
-                "/load/ndjson/check?branch=planned&from=main&on_error=skip&max_rejected=1",
+            ndjson_post(
+                "/load/ndjson/check?branch=planned&from=main&mode=upsert&on_error=skip&max_rejected=1",
                 &mixed,
             ),
             "planned",
@@ -5338,9 +5407,12 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
     for request in [
         json_post(
             "/load/check",
-            &json!({"branch": "planned", "from": "main", "data": "not json"}),
+            &json!({"branch": "planned", "from": "main", "mode": "upsert", "data": "not json"}),
         ),
-        raw("/load/ndjson/check?branch=planned&from=main", "not json"),
+        ndjson_post(
+            "/load/ndjson/check?branch=planned&from=main&mode=upsert",
+            "not json",
+        ),
     ] {
         let (status, error) = json_response(&app, request).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
@@ -5974,7 +6046,7 @@ async fn load_endpoint_loads_into_existing_branch() {
         check: None,
         branch: Some("main".to_string()),
         from: None,
-        mode: Some(LoadMode::Replace),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Loaded","age":7}}"#.to_string(),
     };
     let response = app
@@ -6379,7 +6451,10 @@ async fn invalid_raw_graph_batch_has_no_effect() {
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_graph_batch_requires_ndjson_and_enforces_body_cap() {
     let (_temp, app) = app_for_loaded_graph().await;
-    for path in ["/load/ndjson?branch=main", "/load/ndjson/check?branch=main"] {
+    for path in [
+        "/load/ndjson?branch=main&mode=insert",
+        "/load/ndjson/check?branch=main&mode=insert",
+    ] {
         let post = || Request::post(g(path)).header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT);
         let wrong_type = post()
             .header("content-type", "application/json")
@@ -6407,7 +6482,10 @@ async fn raw_graph_batch_policy_refusal_does_not_poll_body() {
         INGEST_CREATE_ONLY_POLICY_YAML,
     )
     .await;
-    for path in ["/load/ndjson?branch=main", "/load/ndjson/check?branch=main"] {
+    for path in [
+        "/load/ndjson?branch=main&mode=insert",
+        "/load/ndjson/check?branch=main&mode=insert",
+    ] {
         let polled = Arc::new(AtomicBool::new(false));
         let body_polled = Arc::clone(&polled);
         let body = Body::from_stream(futures::stream::once(async move {
@@ -7979,7 +8057,7 @@ async fn ingest_per_actor_admission_cap_returns_429() {
                 ),
                 branch: Some("main".to_string()),
                 from: Some("main".to_string()),
-                mode: Some(omnigraph::loader::LoadMode::Replace),
+                mode: omnigraph::loader::LoadMode::Replace,
             })
             .unwrap();
             let req = Request::builder()
@@ -8739,11 +8817,17 @@ async fn misspelled_or_misplaced_branch_options_have_no_effect_issue_528() {
             "/branches",
             &json!({"name": "child", "fromBranch": "probe"}),
         ),
-        json_post("/load", &json!({"data": row, "branchh": "probe"})),
-        json_post("/load?branch=probe", &json!({"data": row})),
+        json_post(
+            "/load",
+            &json!({"data": row, "mode": "insert", "branchh": "probe"}),
+        ),
+        json_post(
+            "/load?branch=probe",
+            &json!({"data": row, "mode": "insert"}),
+        ),
         Request::builder()
             .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-            .uri(g("/load/ndjson?branchh=probe"))
+            .uri(g("/load/ndjson?branchh=probe&mode=insert"))
             .method(Method::POST)
             .header("content-type", "application/x-ndjson")
             .body(Body::from(row))
@@ -8857,7 +8941,7 @@ async fn load_commit(app: &axum::Router, ndjson: &str) -> String {
         check: None,
         branch: Some("main".to_string()),
         from: None,
-        mode: Some(LoadMode::Replace),
+        mode: LoadMode::Replace,
         data: ndjson.to_string(),
     };
     let (status, body) = json_response(

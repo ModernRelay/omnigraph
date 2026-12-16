@@ -1,5 +1,6 @@
 # issue: none
-# notes: Generated append and keyed merge loads preserve values and branch isolation across restart.
+# notes: Generated append and keyed replace loads preserve values and branch isolation across restart.
+# notes: A sparse write keeps the branch value across a second restart (issue 1278).
 
 --- runner
 timeout_ms: 10000

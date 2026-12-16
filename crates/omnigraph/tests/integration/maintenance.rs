@@ -3852,11 +3852,11 @@ async fn cleanup_retains_the_commit_a_branch_starts_at() {
         &db,
         MUTATION_QUERIES,
         "insert_person",
-        &mixed_params(&[("$name", "Eve")], &[("$age", 40)]),
+        &mixed_params(&[("$name", "Ian")], &[("$age", 40)]),
     )
     .await
     .unwrap();
-    let eve = db.list_commits(Some("main")).await.unwrap()[0]
+    let ian = db.list_commits(Some("main")).await.unwrap()[0]
         .graph_commit_id
         .clone();
     add_person_fragments(&db).await;
@@ -3883,15 +3883,15 @@ async fn cleanup_retains_the_commit_a_branch_starts_at() {
         .expect("a commit a live branch starts at stays retained");
 
     let refused = db
-        .branch_create_from(at(&eve), "at-eve")
+        .branch_create_from(at(&ian), "at-ian")
         .await
-        .expect_err("cleanup reclaimed the Person version Eve's commit pins")
+        .expect_err("cleanup reclaimed the Person version Ian's commit pins")
         .into_completion_evidence()
         .0;
     assert!(
         matches!(
             &refused,
-            OmniError::SnapshotReleased { graph_commit_id } if graph_commit_id == &eve
+            OmniError::SnapshotReleased { graph_commit_id } if graph_commit_id == &ian
         ),
         "{refused:?}"
     );
@@ -3900,7 +3900,7 @@ async fn cleanup_retains_the_commit_a_branch_starts_at() {
             .await
             .unwrap()
             .iter()
-            .any(|branch| branch == "at-eve")
+            .any(|branch| branch == "at-ian")
     );
 }
 

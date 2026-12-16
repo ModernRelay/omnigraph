@@ -4,11 +4,9 @@
 //! A group's clauses select the rows its statements run over, evaluated
 //! once, before its first statement, in one of two forms. When they are a
 //! scan of the statements' target filtered by predicates a staged scan
-//! evaluates, and the group's one `update` or `delete` is its first
-//! statement, the group lowers to staged statements directly: the `update`
-//! or `delete` takes the predicate as its selection, read together with the
-//! groups staged before it, and an `insert` after it runs once per row it
-//! matched. Every other group with clauses lowers
+//! evaluates, and the first statement updates or deletes that variable,
+//! it can take the predicate directly if any remaining statements only
+//! need to know whether it matched. Every other group with clauses lowers
 //! its selection to a read that the read planner shapes ([`ReadShape`]) and
 //! the engine runs against the snapshot the write captured. The read returns,
 //! per row, the identity of each `update` or `delete` variable and the value
@@ -121,8 +119,9 @@ pub struct SelectedRows {
 pub enum InsertRows {
     /// A group with no clauses: once.
     Once,
-    /// A staged group: once per row the group's earlier statement matched.
-    Matched,
+    /// A keyed insert independent of the row, once if the group's leading
+    /// staged update or delete matched any rows.
+    IfMatched,
     /// Once per row of the group's selection read.
     Selected(SelectedRows),
 }
@@ -209,7 +208,7 @@ impl WriteShape {
             )));
         }
         for (g, group) in write.groups.iter().enumerate() {
-            match staged(group) {
+            match staged(group, catalog) {
                 Some(selection) => lower_staged(name, g, group, selection, &mut ops)?,
                 None => {
                     let index = selections.len();
@@ -258,14 +257,13 @@ enum Staged {
 /// the group needs a selection read: its clauses are more than a filtered
 /// scan, a filter holds a term a staged scan does not evaluate (a search
 /// predicate, arithmetic, a registry call), a statement names another
-/// variable, an assignment reads the row, an `insert` comes before the
-/// statement whose rows it would count, or more than one statement selects
-/// rows. Either form evaluates the selection once, before the group's first
+/// variable, an assignment reads the row, or a later statement needs more
+/// than the existence of a match. Either form evaluates the selection once before the first
 /// statement. A group whose selection reads a table an earlier group changes
 /// never reaches either form (`T91`), so the staged scan, which reads the
 /// rows staged before it, and the selection read, which reads the snapshot,
 /// select the same rows.
-fn staged(group: &WriteGroup) -> Option<Staged> {
+fn staged(group: &WriteGroup, catalog: &Catalog) -> Option<Staged> {
     let mut conjuncts = Vec::new();
     let mut term = &group.input;
     let (var, conjuncts) = loop {
@@ -289,45 +287,33 @@ fn staged(group: &WriteGroup) -> Option<Staged> {
     if cols.iter().any(|c| c != var) || conjuncts.iter().any(|c| !stageable(c)) {
         return None;
     }
-    // A group's selection is evaluated once, before its first statement. A
-    // staged statement evaluates its predicate against the rows staged
-    // before it, so only a group whose one `update` or `delete` comes first
-    // is staged; with a second, the later one would select again, after the
-    // first's effects, and the selection read evaluates it once instead.
-    let selecting = group
-        .sinks
-        .iter()
-        .filter(|s| matches!(s, Sink::Update { .. } | Sink::Delete { .. }))
-        .count();
-    if selecting > 1 {
-        return None;
+    let (first, rest) = group.sinks.split_first()?;
+    match first {
+        Sink::Update {
+            var: target,
+            assignments,
+            ..
+        } if target == var && !assignments.iter().any(|(_, value)| reads_row(value)) => {}
+        Sink::Delete { var: target, .. } if target == var => {}
+        _ => return None,
     }
-    let mut matched = false;
-    for sink in &group.sinks {
-        let assignments = match sink {
-            Sink::Insert { assignments, .. } => {
-                if !matched {
-                    return None;
-                }
-                assignments.as_slice()
+    // Equal rows with one key coalesce to one insert. An unkeyed insert
+    // needs every row, even when all its assignments are constant.
+    for sink in rest {
+        let Sink::Insert {
+            target,
+            assignments,
+            ..
+        } = sink
+        else {
+            return None;
+        };
+        match target {
+            MutationTarget::Node { type_name } => {
+                catalog.node_types.get(type_name)?.key.as_ref()?
             }
-            Sink::Update {
-                var: target,
-                assignments,
-                ..
-            } => {
-                matched = true;
-                if target != var {
-                    return None;
-                }
-                assignments.as_slice()
-            }
-            Sink::Delete { var: target, .. } => {
-                matched = true;
-                if target != var {
-                    return None;
-                }
-                &[]
+            MutationTarget::Edge { type_name } => {
+                catalog.edge_types.get(type_name)?.key.as_ref()?
             }
         };
         if assignments.iter().any(|(_, value)| reads_row(value)) {
@@ -350,7 +336,8 @@ fn staged(group: &WriteGroup) -> Option<Staged> {
 /// call.
 fn stageable(e: &IRExpr) -> bool {
     crate::stack::deep(|| match e {
-        IRExpr::Neg { .. }
+        IRExpr::Variable(..)
+        | IRExpr::Neg { .. }
         | IRExpr::Call { .. }
         | IRExpr::Binary {
             op: BinaryOp::Arith(_),
@@ -385,14 +372,14 @@ fn lower_staged(
                     target,
                     assignments,
                 },
-                _,
+                selection,
             ) => WriteOp::Insert {
                 mode: *mode,
                 target: target.clone(),
                 assignments: constants(assignments),
                 rows: match selection {
                     Staged::Unit => InsertRows::Once,
-                    Staged::Scan { .. } => InsertRows::Matched,
+                    Staged::Scan { .. } => InsertRows::IfMatched,
                 },
             },
             (

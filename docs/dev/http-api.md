@@ -97,10 +97,10 @@ Stored invocations also check `params` against the selected declaration.
 The server rejects misplaced URL parameters before it dispatches a JSON
 operation. See [request fields](../user/operations/server.md#request-fields).
 
-This validation keeps HTTP 0.14. Every documented request retains its
-meaning and defaults, and there is no new option for an older peer to
-honor. Clients that sent extra keys must remove them. The header alone
-does not certify that a server rejects malformed requests.
+HTTP 0.15 requires an explicit load mode and makes keyed `insert` create-only.
+An older server could silently replace an existing row. Upgrade both peers
+together. See [keyed write migration](../../changelog.d/explicit-keyed-writes.breaking.md).
+Clients that sent extra keys must also remove them.
 
 An older server can ignore a new request field under the same HTTP contract.
 When ignoring it would turn validation into a write, use a separate route

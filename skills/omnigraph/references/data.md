@@ -177,7 +177,8 @@ in the file are preserved:
 - **`replace`** (whole row) — creates, or replaces a matched row whole: a
   property the record omits becomes null, Blob and vector included.
 
-A job that retries a load uses `upsert` or `replace`. `append` and `merge`,
+A load rejects duplicate declared keys. `upsert` requires `@key`. When
+retrying `replace` or `overwrite` on unkeyed types, supply stable ids. `append` and `merge`,
 the earlier names, are refused with `insert` and `replace` as the fixes (under
 `--json`, a `bad_request` error whose `diagnostic` is `Q004` with the fix). An
 unkeyed edge without a supplied `id` never matches an existing row, so re-running

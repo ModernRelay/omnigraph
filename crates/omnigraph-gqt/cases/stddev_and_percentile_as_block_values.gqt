@@ -114,3 +114,24 @@ query median_above($m: F64) {
 
 --- expect shape
 name: String
+
+--- mutate
+query large_sales() {
+    insert Sale { id: "x", amount: 1.0e308 }
+    insert Sale { id: "y", amount: 1.0e308 }
+    insert Sells { @src: "e", @dst: "x" }
+    insert Sells { @src: "e", @dst: "y" }
+}
+--- expect affected: nodes=2 edges=2
+
+--- query
+query equal_large_values() {
+    match { $h: Shop, $h.name = "e" }
+    return { stddev($s.amount) { $s: Sale, $h sells $s } as $sd }
+}
+
+--- expect unordered
+{"sd":0}
+
+--- expect shape
+sd: F64?

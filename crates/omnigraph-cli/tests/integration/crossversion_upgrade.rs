@@ -967,7 +967,7 @@ query edges() {
     match { $a: Doc $a $c:cites $b }
     return { $a.slug, $b.slug, $c.note }
 }
-query terms($term: String, mode: all) {
+query terms($term: String) {
     match { $d: Doc search($d.title, $term) }
     return { $d.slug }
     order { $d.slug }
@@ -1789,7 +1789,7 @@ query title_contains_case() {
 }
 "#;
     let predecessor_added_queries = r#"
-query terms($term: String, mode: all) {
+query terms($term: String) {
     match { $d: Doc search($d.title, $term) }
     return { $d.slug }
     order { $d.slug }

@@ -216,6 +216,9 @@ fn typed_list_literal_to_array(
     item_type: &DataType,
     num_rows: usize,
 ) -> Result<ArrayRef> {
+    // A numeric parameter may have a different element type from its
+    // destination. Only an actual null may become a null element.
+    let wrong_item = || OmniError::manifest(format!("list element does not match {item_type:?}"));
     match item_type {
         DataType::Utf8 => {
             let mut builder = ListBuilder::new(StringBuilder::new());
@@ -223,7 +226,8 @@ fn typed_list_literal_to_array(
                 for item in items {
                     match item {
                         Literal::String(value) => builder.values().append_value(value),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -236,7 +240,8 @@ fn typed_list_literal_to_array(
                 for item in items {
                     match item {
                         Literal::Bool(value) => builder.values().append_value(*value),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -257,7 +262,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -278,7 +284,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -299,7 +306,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -320,7 +328,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -338,7 +347,8 @@ fn typed_list_literal_to_array(
                         Literal::Float(value) => builder
                             .values()
                             .append_value(checked_f32(*value, "list value")?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -354,7 +364,8 @@ fn typed_list_literal_to_array(
                         Literal::Float(value) => builder
                             .values()
                             .append_value(checked_f64(*value, "list value")?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -369,7 +380,8 @@ fn typed_list_literal_to_array(
                         Literal::Date(value) => builder
                             .values()
                             .append_value(crate::loader::parse_date32_literal(value)?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -384,7 +396,8 @@ fn typed_list_literal_to_array(
                         Literal::DateTime(value) => builder
                             .values()
                             .append_value(crate::loader::parse_date64_literal(value)?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -545,22 +558,22 @@ fn insert_omitted_cells(
     schema: &SchemaRef,
     assignments: &HashMap<String, Literal>,
     system_columns: SystemColumns,
-) -> super::keep_omitted::OmittedCells {
-    let mut omitted = super::keep_omitted::OmittedCells::default();
+) -> HashSet<String> {
+    let mut omitted = HashSet::<String>::default();
     for field in schema.fields() {
         let name = field.name().as_str();
         if name == system_columns.id || name == system_columns.src || name == system_columns.dst {
             continue;
         }
         if !assignments.contains_key(name) {
-            omitted.push(name, vec![true]);
+            omitted.insert(name.to_owned());
         }
     }
     omitted
 }
 
 /// Build a single-row RecordBatch from resolved assignments. With
-/// `omitted`, an `upsert` row on [`super::keep_omitted::relaxed_schema`]: a
+/// `omitted`, an `upsert` row on a schema permitting omitted fields: a
 /// property the statement does not name is a null placeholder the fill
 /// replaces from the stored row, or refuses when the key is new and the
 /// property required; without it, the row on `schema`, a missing required
@@ -572,13 +585,41 @@ fn build_insert_batch(
     blob_properties: &HashSet<String>,
     system_columns: SystemColumns,
     write_budget: WriteBudget,
-    omitted: Option<&super::keep_omitted::OmittedCells>,
+    omitted: Option<&HashSet<String>>,
 ) -> Result<RecordBatch> {
     preflight_blob_assignments(assignments, blob_properties, 1, write_budget)?;
     let schema = &match omitted {
-        Some(omitted) => super::keep_omitted::relaxed_schema(schema, omitted),
+        Some(omitted) => {
+            let fields = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    if omitted.contains(field.name()) && !field.is_nullable() {
+                        Arc::new(field.as_ref().clone().with_nullable(true))
+                    } else {
+                        field.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+        }
         None => schema.clone(),
     };
+    // A null FixedSizeList still allocates its full child array. Bound all
+    // placeholders together before building any, including required vectors
+    // temporarily made nullable for a sparse upsert.
+    let mut vector_bytes = 0_u64;
+    for field in schema.fields() {
+        if field.is_nullable()
+            && let Some(width) = crate::table_store::fixed_width_row_bytes(field.data_type())
+            && matches!(assignments.get(field.name()), None | Some(Literal::Null))
+        {
+            vector_bytes = vector_bytes.checked_add(width).ok_or_else(|| {
+                OmniError::manifest_internal("vector placeholder byte count overflow")
+            })?;
+        }
+    }
+    write_budget.check("vector placeholder bytes", vector_bytes)?;
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
 
     for field in schema.fields() {
@@ -911,16 +952,16 @@ pub(crate) struct SelectionReader<'a> {
 async fn selection_rows<'s>(
     ir: &super::write_plan::WritePlan,
     read: usize,
-    selected: &'s mut [Option<crate::engine::SelectionRead>],
+    selected: &'s mut Option<(usize, crate::engine::SelectionRead)>,
     params: &ParamMap,
     txn: &crate::db::WriteTxn,
     reader: &SelectionReader<'_>,
 ) -> Result<&'s crate::engine::SelectionRead> {
-    let slot = selected.get_mut(read).ok_or_else(|| {
-        OmniError::manifest_internal(format!("write '{}' has no selection {read}", ir.name))
-    })?;
-    if slot.is_none() {
-        let query = &ir.selections[read];
+    if selected.as_ref().is_none_or(|(index, _)| *index != read) {
+        *selected = None;
+        let query = ir.selections.get(read).ok_or_else(|| {
+            OmniError::manifest_internal(format!("write '{}' has no selection {read}", ir.name))
+        })?;
         // The write bound `now()` once before its first attempt; the
         // selection reads that instant through the read's own binding.
         let now = params.get(NOW_PARAM_NAME).cloned().ok_or_else(|| {
@@ -952,9 +993,9 @@ async fn selection_rows<'s>(
             reader.settings,
         )
         .await?;
-        *slot = Some(result);
+        *selected = Some((read, result));
     }
-    Ok(slot.as_ref().expect("the selection was just read"))
+    Ok(&selected.as_ref().expect("the selection was just read").1)
 }
 
 fn traverses(step: &omnigraph_planner::PatternStep) -> bool {
@@ -2206,16 +2247,23 @@ impl Omnigraph {
         // Lower + validate up front so the touched-dataset set is known before
         // execution. A lowering/validation error returns exactly as it did
         // when this happened inside execute_named_mutation.
-        // An update or delete selects existing rows; an insert-only mutation
-        // only adds them (`WriteAttempt::admit`). A query that no longer
-        // lowers is judged as one that selects rows, so a schema changed under
-        // a later attempt is reported as that change.
+        // Updates, deletes and upserts depend on the stored rows. Only
+        // unconditional inserts and whole-row replacements can proceed
+        // across a new branch incarnation or schema (WriteAttempt::admit).
+        // Treat a lowering failure conservatively so a changed schema on
+        // a retry is reported as such.
         let lowered = self.lower_named_mutation(&txn.catalog, query_source, query_name);
         // An insert per row of a selection read selects rows too.
         let selects_rows = lowered.as_ref().map_or(true, |ir| {
-            !ir.ops
-                .iter()
-                .all(|op| matches!(op, WriteOp::Insert { .. }) && !op.reads_a_selection())
+            !ir.ops.iter().all(|op| {
+                matches!(
+                    op,
+                    WriteOp::Insert {
+                        mode: InsertMode::Insert | InsertMode::Replace,
+                        ..
+                    }
+                ) && !op.reads_a_selection()
+            })
         });
         // A write with a `match` reads the branch to select its rows, so it
         // needs `read` there as well as the `change` its route checked,
@@ -2470,16 +2518,11 @@ impl Omnigraph {
                 *writes_per_node_type.entry(type_name.as_str()).or_default() += 1;
             }
         }
-        // The rows the group's last `update` or `delete` matched: an insert
-        // in a staged group with clauses runs once per row.
-        let mut matched = 0u64;
-        // Each group's selection read, run once, at its first statement:
-        // it reads only the captured snapshot, so where among the group's
-        // statements it runs changes nothing.
-        let mut selected: Vec<Option<crate::engine::SelectionRead>> =
-            std::iter::repeat_with(|| None)
-                .take(ir.selections.len())
-                .collect();
+        // Statements of a group are contiguous and share one snapshot read.
+        let mut selected = None;
+        // A staged update or delete counts matching rows, including
+        // unchanged ones. Only its group's constant keyed inserts use this.
+        let mut matched = false;
         for op in &ir.ops {
             let result = match op {
                 WriteOp::Insert {
@@ -2491,14 +2534,10 @@ impl Omnigraph {
                     // A selected insert's maps stay charged until its rows
                     // are staged.
                     let (rows, _charge) = match rows {
-                        InsertRows::Once => {
+                        InsertRows::IfMatched if !matched => continue,
+                        InsertRows::IfMatched | InsertRows::Once => {
                             (vec![evaluate_assignments(assignments, params)?], None)
                         }
-                        InsertRows::Matched if matched > 0 => {
-                            let values = evaluate_assignments(assignments, params)?;
-                            (vec![values; matched as usize], None)
-                        }
-                        InsertRows::Matched => (Vec::new(), None),
                         InsertRows::Selected(rows) => {
                             let read =
                                 selection_rows(ir, rows.read, &mut selected, params, txn, reader)
@@ -2524,7 +2563,12 @@ impl Omnigraph {
                             (rows, Some(charge))
                         }
                     };
-                    self.execute_insert(*mode, target, rows, branch, staging, txn)
+                    let sole_node_write = matches!(
+                        target,
+                        MutationTarget::Node { type_name }
+                            if writes_per_node_type.get(type_name.as_str()) == Some(&1)
+                    ) && rows.len() == 1;
+                    self.execute_insert(*mode, target, rows, branch, staging, txn, sole_node_write)
                         .await?
                 }
                 WriteOp::Update {
@@ -2569,22 +2613,18 @@ impl Omnigraph {
                             );
                             let entities =
                                 selected_entities(&ir.name, target, rows, read, &mut copy).await?;
-                            if entities.ids.is_empty() {
-                                MutationResult::default()
-                            } else {
-                                self.execute_update(
-                                    target,
-                                    assignments,
-                                    UpdateSelection::Entities(&entities),
-                                    params,
-                                    branch,
-                                    staging,
-                                    txn,
-                                    sole_write,
-                                    only_write,
-                                )
-                                .await?
-                            }
+                            self.execute_update(
+                                target,
+                                assignments,
+                                UpdateSelection::Entities(&entities),
+                                params,
+                                branch,
+                                staging,
+                                txn,
+                                sole_write,
+                                only_write,
+                            )
+                            .await?
                         }
                     }
                 }
@@ -2625,7 +2665,7 @@ impl Omnigraph {
                 },
             };
             if !matches!(op, WriteOp::Insert { .. }) {
-                matched = (result.affected_nodes + result.affected_edges) as u64;
+                matched = result.affected_nodes != 0 || result.affected_edges != 0;
             }
             total.affected_nodes += result.affected_nodes;
             total.affected_edges += result.affected_edges;
@@ -2648,7 +2688,8 @@ impl Omnigraph {
     /// ids when another statement made it an upsert. `replace` stages the
     /// whole row, an omitted nullable property null. `upsert` stages the row
     /// with the properties it omits filled from the row its key replaces
-    /// ([`super::keep_omitted`]). A type with no key only creates.
+    /// ([`super::upsert`]). A type with no key only creates.
+    #[allow(clippy::too_many_arguments)]
     async fn execute_insert(
         &self,
         insert_mode: InsertMode,
@@ -2657,36 +2698,14 @@ impl Omnigraph {
         branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
+        sole_node_write: bool,
     ) -> Result<MutationResult> {
         let catalog = &txn.catalog;
-        let (schema, blob_props, has_key, table_key) = match target {
-            MutationTarget::Node { type_name } => {
-                let node_type = catalog.node_types.get(type_name).ok_or_else(|| {
-                    OmniError::manifest_internal(format!(
-                        "checked mutation node type '{type_name}' is missing from catalog"
-                    ))
-                })?;
-                (
-                    node_type.arrow_schema.clone(),
-                    &node_type.blob_properties,
-                    node_type.key.is_some(),
-                    format!("node:{type_name}"),
-                )
-            }
-            MutationTarget::Edge { type_name } => {
-                let edge_type = catalog.edge_types.get(type_name).ok_or_else(|| {
-                    OmniError::manifest_internal(format!(
-                        "checked mutation edge type '{type_name}' is missing from catalog"
-                    ))
-                })?;
-                (
-                    edge_type.arrow_schema.clone(),
-                    &edge_type.blob_properties,
-                    edge_type.key.is_some(),
-                    format!("edge:{type_name}"),
-                )
-            }
-        };
+        let updated_type = UpdatedType::of(catalog, target)?;
+        let schema = updated_type.arrow_schema.clone();
+        let blob_props = updated_type.blob_properties;
+        let has_key = updated_type.key.is_some();
+        let table_key = updated_type.table_key.clone();
         // The type checker refuses `upsert` and `replace` on a type with no
         // key, so a keyless statement is an `insert` and only creates.
         let keyed_mode = has_key.then_some(insert_mode);
@@ -2705,7 +2724,7 @@ impl Omnigraph {
         // run.
         let mut keeping: Vec<RecordBatch> = Vec::new();
         let mut keeping_ids: HashSet<String> = HashSet::new();
-        let mut keeping_omitted = super::keep_omitted::OmittedCells::default();
+        let mut keeping_omitted = HashSet::<String>::default();
         for resolved in rows {
             refuse_null_on_required(target.type_name(), &schema, &resolved)?;
             let id = match target {
@@ -2726,15 +2745,6 @@ impl Omnigraph {
             let omitted = (keyed_mode == Some(InsertMode::Upsert))
                 .then(|| insert_omitted_cells(&schema, &resolved, system_columns))
                 .filter(|omitted| !omitted.is_empty());
-            let batch = build_insert_batch(
-                &schema,
-                &id,
-                &resolved,
-                blob_props,
-                system_columns,
-                staging.write_budget(),
-                omitted.as_ref(),
-            )?;
             if staged == 0 {
                 let (_handle, _full_path, _table_branch) = open_table_for_mutation(
                     self,
@@ -2746,6 +2756,69 @@ impl Omnigraph {
                 )
                 .await?;
             }
+            // A single node can patch its supplied columns on a hit. A miss
+            // creates a complete row, without a second lookup for omissions.
+            let mut omitted = omitted;
+            if sole_node_write
+                && omitted.is_some()
+                && let Some(plan) =
+                    column_patch_plan(&updated_type, &schema, &resolved, system_columns.id, false)?
+            {
+                let path = &staging.paths[&table_key];
+                let pinned = self
+                    .open_pinned_for_write(&path.full_path, &path.entry)
+                    .await?;
+                let budget = PendingScanBudget::new(
+                    &table_key,
+                    staging.pending_resource_usage(&table_key)?,
+                    staging.write_budget(),
+                );
+                let matches = Box::pin(self.storage().scan_update_matches(
+                    &pinned,
+                    &plan.request,
+                    id_in_list_expr(std::slice::from_ref(&id), system_columns.id),
+                    budget,
+                ))
+                .await?;
+                if matches.batches.iter().any(|b| b.num_rows() != 0) {
+                    let patch = matches.mode == crate::table_store::UpdateWriteMode::ColumnPatch;
+                    let carried = if patch { &plan.carried } else { &schema };
+                    let matched = concat_match_batches_to_schema(
+                        carried,
+                        rebind_by_name(carried, matches.batches)?,
+                    )?;
+                    let updated = apply_assignments(
+                        carried,
+                        &matched,
+                        &resolved,
+                        blob_props,
+                        staging.write_budget(),
+                        None,
+                    )?;
+                    if patch {
+                        staging.append_column_patch(&table_key, updated, plan.patch_columns)?;
+                    } else {
+                        staging.append_successors(
+                            &table_key,
+                            schema.clone(),
+                            updated,
+                            system_columns.id,
+                        )?;
+                    }
+                    staged += 1;
+                    continue;
+                }
+                omitted = None;
+            }
+            let batch = build_insert_batch(
+                &schema,
+                &id,
+                &resolved,
+                blob_props,
+                system_columns,
+                staging.write_budget(),
+                omitted.as_ref(),
+            )?;
             staged += 1;
             if let Some(omitted) = omitted {
                 // A run ends before a second row of one key, which must see
@@ -2758,7 +2831,7 @@ impl Omnigraph {
                         &table_key,
                         std::mem::take(&mut keeping),
                         &keeping_omitted,
-                        system_columns.id,
+                        txn,
                         staging,
                     )
                     .await?;
@@ -2775,7 +2848,7 @@ impl Omnigraph {
                         &table_key,
                         std::mem::take(&mut keeping),
                         &keeping_omitted,
-                        system_columns.id,
+                        txn,
                         staging,
                     )
                     .await?;
@@ -2803,7 +2876,7 @@ impl Omnigraph {
                 &table_key,
                 keeping,
                 &keeping_omitted,
-                system_columns.id,
+                txn,
                 staging,
             )
             .await?;
@@ -2834,8 +2907,8 @@ impl Omnigraph {
         schema: &SchemaRef,
         table_key: &str,
         rows: Vec<RecordBatch>,
-        omitted: &super::keep_omitted::OmittedCells,
-        id_column: &str,
+        omitted: &HashSet<String>,
+        txn: &crate::db::WriteTxn,
         staging: &mut MutationStaging,
     ) -> Result<()> {
         let Some(first) = rows.first() else {
@@ -2844,34 +2917,44 @@ impl Omnigraph {
         let run = arrow_select::concat::concat_batches(&first.schema(), &rows)
             .map_err(OmniError::arrow_internal)?;
         drop(rows);
-        let omitted = omitted.repeated(run.num_rows());
-        let type_name = target.type_name().to_string();
-        let filled = super::keep_omitted::keep_omitted_properties(
-            self,
-            staging,
+        let id_column = txn.catalog.system_columns.id;
+        let supplied = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                arrow_array::BooleanArray::from(vec![
+                    !omitted.contains(field.name());
+                    run.num_rows()
+                ])
+            })
+            .collect::<Vec<_>>();
+        let budget = PendingScanBudget::new(
             table_key,
-            schema,
+            staging.pending_resource_usage(table_key)?,
+            staging.write_budget(),
+        );
+        let filled = super::upsert::fill_rows(
+            self,
+            txn,
+            table_key,
             run,
-            &omitted,
-            id_column,
-            super::keep_omitted::EarlierEffects::Seen,
-            &|property, id, _omitted| {
-                OmniError::manifest(format!(
-                    "missing required property '{property}': `upsert` creates {type_name} \
-                     '{id}', which has no stored row to keep it from"
-                ))
-            },
+            &supplied,
+            budget,
+            staging.pending_batches(table_key),
         )
         .await?;
-        for row in 0..filled.num_rows() {
-            staging.append_successors(
-                table_key,
-                schema.clone(),
-                filled.slice(row, 1),
-                id_column,
-            )?;
+        for (field, column) in schema.fields().iter().zip(filled.columns()) {
+            if !field.is_nullable() && column.null_count() > 0 {
+                return Err(OmniError::manifest(format!(
+                    "missing required property '{}': `upsert` creates a new {}",
+                    field.name(),
+                    target.type_name()
+                )));
+            }
         }
-        Ok(())
+        let filled = RecordBatch::try_new(schema.clone(), filled.columns().to_vec())
+            .map_err(OmniError::arrow_internal)?;
+        staging.append_successors(table_key, schema.clone(), filled, id_column)
     }
 
     /// The counts an `update` of `affected` rows reports, on the side its
@@ -2950,6 +3033,9 @@ impl Omnigraph {
         }
         let blob_props = node_type.blob_properties.clone();
         preflight_blob_assignments(&resolved, &blob_props, 1, staging.write_budget())?;
+        if matches!(selection, UpdateSelection::Entities(entities) if entities.ids.is_empty()) {
+            return Ok(MutationResult::default());
+        }
         // Catalog order is kept: `concat_match_batches_to_schema` binds by
         // position. A Blob a row value assigns is left out as a constant's
         // is: its old cell is never read.
@@ -3184,7 +3270,7 @@ impl Omnigraph {
                     pending_schema,
                     Some(pred_expr),
                     Some(catalog.system_columns.id),
-                    &assigned_blobs,
+                    crate::storage_layer::PendingProjection::ReplaceBlobs(&assigned_blobs),
                     scan_budget,
                 )
                 .await?

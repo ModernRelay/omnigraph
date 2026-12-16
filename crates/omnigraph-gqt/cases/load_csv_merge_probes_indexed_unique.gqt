@@ -1,7 +1,7 @@
 # issue: none
 # traversal: auto
-# notes: A CSV node merge checks a non-key integer @unique column whose @index built a BTREE over
-# notes: every fragment by index probe, not by a scan of the table, and the merge adds both new rows.
+# notes: A CSV replacement checks a non-key integer @unique column whose @index built a BTREE over
+# notes: every fragment by index probe, not by a scan of the table, and the load adds both new rows.
 
 --- runner
 timeout_ms: 10000

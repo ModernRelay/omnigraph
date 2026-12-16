@@ -234,7 +234,7 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
         check: None,
         branch: None,
         from: None,
-        mode: Some(LoadMode::Insert),
+        mode: LoadMode::Insert,
         data: json!({
             "type": "Person",
             "data": {
@@ -274,7 +274,7 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
         check: None,
         branch: None,
         from: None,
-        mode: Some(LoadMode::Insert),
+        mode: LoadMode::Insert,
         data: json!({
             "type": "Person",
             "data": {

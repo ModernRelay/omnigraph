@@ -913,23 +913,25 @@ async fn mutation_delete_edge() {
 }
 
 #[tokio::test]
-async fn mutation_insert_duplicate_key_upserts() {
+async fn mutation_insert_refuses_duplicate_key_then_upsert_updates() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
+    let before = version_main(&db).await.unwrap();
+    let values = mixed_params(&[("$name", "Alice")], &[("$age", 99)]);
+    let error = mutate_main(&db, MUTATION_QUERIES, "insert_person", &values)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        OmniError::KeyConflict { type_key, entity_id: Some(id) }
+            if type_key == "node:Person" && id == "Alice"
+    ));
+    assert_eq!(version_main(&db).await.unwrap(), before);
 
-    // Alice already exists with age=30. Insert again with age=99.
-    let result = mutate_main(
-        &db,
-        MUTATION_QUERIES,
-        "insert_person",
-        &mixed_params(&[("$name", "Alice")], &[("$age", 99)]),
-    )
-    .await
-    .unwrap();
-
+    let result = mutate_main(&db, MUTATION_QUERIES, "upsert_person", &values)
+        .await
+        .unwrap();
     assert_eq!(result.affected_nodes, 1);
-
-    // Should still be exactly 1 Alice (upsert, not duplicate)
     let qr = query_main(
         &db,
         TEST_QUERIES,

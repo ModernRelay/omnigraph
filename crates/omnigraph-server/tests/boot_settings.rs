@@ -1001,7 +1001,11 @@ mod multi_graph_startup {
                 "/graphs/alpha/export",
                 Some(r#"{"branch":"main"}"#),
             ),
-            (Method::POST, "/graphs/alpha/load", Some(r#"{"data":""}"#)),
+            (
+                Method::POST,
+                "/graphs/alpha/load",
+                Some(r#"{"mode":"append","data":""}"#),
+            ),
             (
                 Method::POST,
                 "/graphs/alpha/branches/merge",

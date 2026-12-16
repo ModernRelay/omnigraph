@@ -1847,7 +1847,7 @@ fn remote_ingest_reuses_existing_branch_and_merges_updates() {
     );
 
     let temp = tempfile::tempdir().unwrap();
-    let ingest_data = temp.path().join("system-remote-ingest-merge.jsonl");
+    let ingest_data = temp.path().join("system-remote-ingest-upsert.jsonl");
     fs::write(
         &ingest_data,
         r#"{"type":"Person","data":{"name":"Bob","age":26}}

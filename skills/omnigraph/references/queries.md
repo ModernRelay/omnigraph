@@ -22,7 +22,7 @@ Writing `.gq` query files in Omnigraph.
 ## File Organization
 
 - One `.gq` file per primary node type (`signals.gq`, `patterns.gq`, `elements.gq`)
-- One `mutations.gq` file for all insert/update/delete queries
+- One `mutations.gq` file for all mutation queries
 - Put query files in `queries/`, then declare `graphs.<id>.queries: queries/` in
   `cluster.yaml`; cluster mode does not scan an undeclared directory.
 
@@ -119,6 +119,11 @@ exactly the rows the tests written before it keep, as does a `from` or an
 `optional` over one, so it fails (`E1`, `E2`, `E3`, `E5`, `E6`) on rows only a
 later test removes: write that test first, guard it with `if(cond, value, 0)`
 or write it in `return`, which runs after every element.
+Numeric predicates treat `-0.0` and `0.0` as equal. Sorting, grouping and
+`distinct` distinguish them. With an integer property, `$p.n in [9007199254740993, 2.0]`
+compares the integer exactly and the float as `F64`, just like two scalar
+equalities. A list parameter uses its declared element type.
+
 Arithmetic (`+ - * / %`, unary `-`), `if` and `coalesce` widen two numeric
 types to their common one: the wider integer, `I64` for `U32` with a signed
 integer, `F64` for an integer or `F32` with a float. An integer literal,
@@ -787,16 +792,14 @@ Rewrite what it leaves from the fix and this map:
 
 | Older form | Current form | Code |
 |---|---|---|
-| `mutation name(…)` | `query name(…)` | `Q009` |
 | a filter clause in `match` or a block | the clause kept in place as a test, with commas | `Q016` |
 | `$x: T { p: v }` over a list property (earlier releases matched membership) | `$x: T, "v" in $x.p`; braces stay, meaning `$x.p = v`, equality only | `T7` |
 | items separated by whitespace | commas | `Q016` |
 | `not { P }` | `not exists { P }`, a test where it stands; `not { φ }` holding only filters is `not coalesce(φ, false)` | `Q012` |
-| `not exists { $p: Person, φ }` (re-mentions an outer binding) | `not (φ)`, or `not coalesce(φ, false)` when φ can be null; under `count` or an aggregate, the scalar the block folds to over its one row (`if(φ, 1, 0)` for `count`) | `T68` |
+| `not { $p: Person  φ }` (re-mentions an outer binding) | `not (φ)`, or `not coalesce(φ, false)` when φ can be null; under `count` or an aggregate, the scalar the block folds to over its one row (`if(φ, 1, 0)` for `count`) | `Q012`, then `T68` |
 | a block of filters alone, `count { $p.age > 3 } > 0` | unchanged: a block of tests alone tests the row it is written on | none |
 | a block in `match` naming a variable only a later element binds | kept in place as a test, which correlates only on the names bound before it; the new name is bound inside it | `Q016`, `T84` |
 | a block's or `optional`'s triple naming a new variable | bind it inside: `count { $c: Company, $p worksAt $c }` | `T84` |
-| `optional { $f: Person, $p knows $f }, $f worksAt $c` | `optional { $f: Person, $p knows $f, $c: Company, $f worksAt $c }`, or no `optional` for the inner join | `T90` |
 | `$c worksAt $p` against `WorksAt: Person -> Company` | `$p worksAt $c` | `T82` |
 | `$x.t contains "g"`, list `$x.tags contains "r"`, `$x.t starts_with "O"` | `contains($x.t, "g")`, `"r" in $x.tags`, `starts_with($x.t, "O")` | `T7` |
 | `search(f, q)`, `match_text(f, q)`, `fuzzy(f, q[, n])` | `match_terms(f, terms(q, mode: any))`, fuzzy with `max_edits: 2` (or `n`) | `T6` |
@@ -807,12 +810,13 @@ Rewrite what it leaves from the fix and this map:
 | `query count()`, a read named after a function or keyword | renamed for review, `count_2` (callers invoke it by that name) | `T74`, `T69` |
 | unaliased ranking in `return` (column `d._distance`, `d._score`) | `$distance as $_distance`, `$score as $_score` (`bm25` scores are now `F64`) | `T65` |
 
-Moved codes: `T2` (unknown property in a read) and `T11` in a write's filter
-are `T6`; list equality in braces `T3` is `T7`, at the brace item; an aggregate call in a filter
+Moved codes: `T2` (an unknown property in a binding's braces) and `T11` in a
+write's filter are `T6`; list equality in braces `T3` is `T7`, at the brace item; an aggregate call in a filter
 (`T7`, `T44`) is `T8`; a block compared with a value of another type (`T40`)
 is `T7`; a bare edge binding returned (`T23`) runs as its edge object, and a full-text call
 in `return` (`T35`) runs as a Boolean; `T32`/`T33`/`T54` are `T65`; `T58` is `T9`;
-`T59` is `T75`; a bare name (`T45`, `T36`) is `Q024`; `lint` parse refusals
+`T59` is `T75`; a bare name (`T45` in an assignment, `T7` in a read's filter)
+and an alias projected again (`T36`) are `Q024`; `lint` parse refusals
 carry their own `Q…` code instead of `Q000`. A read named after a function
 (`lower`, `length`, `round`, …) or an element keyword is `T74`; the list is
 the functions of Omnigraph 0.19.0 and never grows, so a function added later never refuses an

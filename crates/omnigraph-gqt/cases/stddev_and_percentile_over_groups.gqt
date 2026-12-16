@@ -137,3 +137,37 @@ query widest_regions_first() {
 region: String?
 sd: F64?
 median: F64?
+
+--- mutate
+query extremes() {
+    insert Sale { id: "lo", region: "extreme", amount: -1.0e308 }
+    insert Sale { id: "hi", region: "extreme", amount: 1.0e308 }
+}
+
+--- expect affected: nodes=2 edges=0
+
+--- query
+query extreme_median() {
+    match { $s: Sale, $s.region = "extreme" }
+    return { percentile($s.amount, 0.5) as $median }
+}
+
+--- expect unordered
+{"median":0}
+
+--- expect shape
+median: F64?
+
+--- mutate
+query beyond_range() {
+    insert Sale { id: "negative", region: "overflow", amount: -1.7e308 }
+    insert Sale { id: "positive", region: "overflow", amount: 1.7e308 }
+}
+--- expect affected: nodes=2 edges=0
+
+--- query
+query overflow() {
+    match { $s: Sale, $s.region = "overflow" }
+    return { stddev($s.amount) as $sd }
+}
+--- expect error: E3

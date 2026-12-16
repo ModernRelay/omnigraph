@@ -46,7 +46,11 @@ pub fn full_text_test_schema() -> String {
 
 pub const MUTATION_QUERIES: &str = r#"
 query insert_person($name: String, $age: I32) {
-    replace Person { name: $name, age: $age }
+    insert Person { name: $name, age: $age }
+}
+
+query upsert_person($name: String, $age: I32) {
+    upsert Person { name: $name, age: $age }
 }
 
 query add_friend($from: String, $to: String) {
@@ -580,14 +584,14 @@ pub async fn mutate_branch(
     db.mutate(branch, query_source, query_name, params).await
 }
 
-/// Advance the manifest version `n` times (one commit per insert), building
-/// deep commit history for cost-budget tests (history depth, not row count).
+/// Advance the manifest version `n` times. Repeated calls intentionally reuse
+/// the same keys so cost tests can grow history independently of row count.
 pub async fn commit_many(db: &Session, n: usize) {
     for i in 0..n {
         mutate_main(
             db,
             MUTATION_QUERIES,
-            "insert_person",
+            "upsert_person",
             &mixed_params(&[("$name", &format!("commit_many_{i}"))], &[("$age", 30)]),
         )
         .await
@@ -602,7 +606,7 @@ pub async fn commit_many_as(db: &Session, n: usize, actor: &str) {
         db.mutate_as(
             "main",
             MUTATION_QUERIES,
-            "insert_person",
+            "upsert_person",
             &mixed_params(
                 &[("$name", &format!("commit_many_as_{i}"))],
                 &[("$age", 30)],

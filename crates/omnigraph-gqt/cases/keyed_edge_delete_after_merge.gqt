@@ -1,5 +1,5 @@
 # issue: none
-# notes: Keyed twin of unkeyed_edge_dup_delete_after_merge.gqt: re-insertion upserts.
+# notes: Keyed twin of unkeyed_edge_dup_delete_after_merge.gqt: upsert retains the pair.
 # notes: Both branches stay writable; deleting by source removes each keyed pair across restart.
 
 --- runner

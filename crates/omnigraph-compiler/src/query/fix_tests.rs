@@ -419,3 +419,32 @@ fn a_moved_insert_of_the_selected_type_stops_at_t91() {
     assert_eq!(out.report.unfixed[0].code.as_str(), "T91");
     assert_eq!(codes(&out.report), [("Q008", 1)]);
 }
+
+#[test]
+fn changing_an_assignment_target_or_a_shared_selection_needs_review() {
+    let catalog = catalog();
+    for body in [
+        r#"match { $p: Person, $p $k:Knows $q } update $p set { $q.age: 9 }"#,
+        r#"match { $p: Person, $p $k:Knows $q } update $p set { $k.age: 9 }"#,
+        r#"match { $p: Person } update $p set { age: 9 } where name = "a" insert Person { name: "x" }"#,
+        r#"match { $p: Person } update $p set { age: 9 } update $p set { age: 10 } where name = "a""#,
+    ] {
+        let source = format!("query q() {{ {body} }}");
+        let out = fix_source(&catalog, &source, FixOptions::default());
+        assert_eq!(
+            out.report.status,
+            FixStatus::Unfixed,
+            "{body}: {:?}",
+            out.report
+        );
+        assert!(out.fixed.is_none());
+        let reviewed = fix_source(&catalog, &source, FixOptions { review: true });
+        assert_eq!(
+            reviewed.report.status,
+            FixStatus::Fixed,
+            "{body}: {:?}",
+            reviewed.report
+        );
+        assert!(!reviewed.report.applied_for_review.is_empty());
+    }
+}

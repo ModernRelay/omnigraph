@@ -108,3 +108,61 @@ query values_after_references() {
 --- expect shape
 p.name: String
 c: String
+
+--- query
+query bare_value() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { if($d.city = "a", "z", "a") as $value } } } return { $value } limit 1 }
+
+--- expect unordered
+{"value":"a"}
+
+--- expect shape
+value: String
+
+--- query
+query inherited() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { if($d.city = "a", "z", "a") as $value } order { $d.name } } } return { $value } limit 1 }
+
+--- expect unordered
+{"value":"z"}
+
+--- expect shape
+value: String
+
+--- query
+query two_aliases() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { $d as $a, $d as $b } } } return { $a.city, $b.city } }
+
+--- expect unordered
+{"a.city":"a","b.city":"a"}
+{"a.city":"b","b.city":"b"}
+
+--- expect shape
+a.city: String
+b.city: String
+
+--- query
+query one_alias() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { $d, $d as $b } } } return { $d.city, $b.city } }
+
+--- expect unordered
+{"d.city":"a","b.city":"a"}
+{"d.city":"b","b.city":"b"}
+
+--- expect shape
+d.city: String
+b.city: String
+
+--- query
+query fresh_tie() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { if($d.city = "a", "z", "a") as $value } } } return { $value } order { length($value) } limit 1 }
+
+--- expect unordered
+{"value":"a"}
+
+--- expect shape
+value: String
+
+--- query
+query fresh_tie_over_ordered() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { if($d.city = "a", "z", "a") as $value } order { $d.name } } } return { $value } order { length($value) } limit 1 }
+
+--- expect unordered
+{"value":"a"}
+
+--- expect shape
+value: String

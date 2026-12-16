@@ -554,8 +554,88 @@ fn round(
     Ok(if negative { -magnitude } else { magnitude })
 }
 
+/// Sample deviation of ascending finite values, or null below two values.
+/// Subtract a nearby origin before rounding the mean. Scale the differences
+/// by a power of two before squaring, without rounding the scaled values.
+/// Across zero, zero itself is a safe origin
+/// even when the distance between the endpoints overflows.
+pub fn sample_stddev(values: &[f64]) -> Result<Option<f64>, NotFinite> {
+    let n = values.len();
+    if n < 2 {
+        return Ok(None);
+    }
+    let (lo, hi) = (values[0], values[n - 1]);
+    if lo == hi {
+        return Ok(Some(0.0));
+    }
+    let (origin, range) = if lo < 0.0 && hi > 0.0 {
+        (0.0, hi.max(-lo))
+    } else {
+        (lo, hi - lo)
+    };
+    // Retain just the exponent. The largest magnitude is then below two.
+    // Use the smallest normal power of two for a subnormal range.
+    let scale = f64::from_bits(range.to_bits() & (0x7ff_u64 << 52)).max(f64::MIN_POSITIVE);
+    let normalized = || values.iter().map(|x| (x - origin) / scale);
+    let mut total = ExactSum::new();
+    for x in normalized() {
+        total.add(x);
+    }
+    let mean = total.mean()?.expect("at least two values");
+    let mut squares = ExactSum::new();
+    for x in normalized() {
+        let d = x - mean;
+        squares.add(d * d);
+    }
+    let deviation = scale
+        * squares
+            .ratio((n - 1) as u64)?
+            .expect("at least two values")
+            .sqrt();
+    if deviation.is_finite() {
+        Ok(Some(deviation))
+    } else {
+        Err(NotFinite)
+    }
+}
+
+/// Linear interpolation of ascending finite values at a fraction in [0, 1].
+/// Across zero the weighted terms have opposite signs and cannot overflow.
+pub fn interpolated_percentile(values: &[f64], p: f64) -> Option<f64> {
+    let last = values.len().checked_sub(1)?;
+    let index = p * last as f64;
+    let at = (index.floor() as usize).min(last);
+    let fraction = index.fract();
+    let lower = values[at];
+    if fraction == 0.0 {
+        return Some(lower);
+    }
+    let upper = values[(at + 1).min(last)];
+    Some(if lower < 0.0 && upper > 0.0 {
+        lower * (1.0 - fraction) + upper * fraction
+    } else {
+        lower + (upper - lower) * fraction
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sample_statistics_keep_the_range_and_the_low_bits() {
+        use super::{interpolated_percentile, sample_stddev};
+        assert_eq!(interpolated_percentile(&[-1e308, 1e308], 0.5), Some(0.0));
+        assert_eq!(sample_stddev(&[1e308, 1e308]).unwrap(), Some(0.0));
+        assert!(sample_stddev(&[-f64::MAX, f64::MAX]).is_err());
+        for (pair, expected) in [
+            ([1e-200, 2e-200], 1e-200 * std::f64::consts::FRAC_1_SQRT_2),
+            ([1e16, 1e16 + 2.0], std::f64::consts::SQRT_2),
+            ([-1e308, 1e308], 1e308 * std::f64::consts::SQRT_2),
+        ] {
+            let actual = sample_stddev(&pair).unwrap().unwrap();
+            assert!((actual / expected - 1.0).abs() <= 2.0 * f64::EPSILON);
+        }
+    }
+
     use super::*;
 
     fn sum_of(values: &[f64]) -> Option<f64> {
