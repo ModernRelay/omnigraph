@@ -75,6 +75,12 @@ CONSTANTS FixFloorLog, FixTombstone, FixCas, FixNamespace,
           AckRecheckEpoch, ReaderValidate, RefreshDense,
           LossyAck, GcAtomicOn, GcStaleOn
 CONSTANTS FixAge, AgeD, MaxTick
+\* Probes: keep the ghost state that only the Sanity invariants read (a collector that deleted,
+\* a create below the newest entry, a create that landed out of order, a refused
+\* acknowledgement, and how an acknowledged commit landed).  With FALSE it stays constant and adds
+\* no state; a configuration that sets TRUE shows a Sanity invariant fail, which proves its state
+\* is reachable.
+CONSTANTS Probes
 \* FloorCheckClaims: with FixFloorLog, also apply the post-create floor check to claim records
 \* (FALSE = check commit records only; used to ask whether the claim path needs the check).
 CONSTANTS FloorCheckClaims
@@ -349,14 +355,14 @@ LandPut(req) ==
       free == Lands(log, req)
       valid == free /\ p = nw + 1 /\ NameValid(k)
       late == r.kind = "commit" /\ r.ep < gEpoch[r.br]
-      post == gEpoch[r.br] >= 1 /\ deleted
-      rep == IF free THEN [st |-> "ok", late |-> late, valid |-> valid, post |-> post]
+      post == Probes /\ gEpoch[r.br] >= 1 /\ deleted
+      rep == IF free THEN [st |-> "ok", late |-> late, valid |-> (Probes /\ valid), post |-> post]
              ELSE [NoRep EXCEPT !.st = "exists"]
       waiting == wSt[req.from] = "Waiting" /\ wReq[req.from] = req
   IN
   /\ net' = net \ {req}
   /\ log' = Apply(log, req)
-  /\ landTick' = IF free THEN (k :> clk) @@ landTick ELSE landTick
+  /\ landTick' = IF free /\ FixAge THEN (k :> clk) @@ landTick ELSE landTick
   /\ landInfo' = IF free THEN (k :> rep) @@ landInfo ELSE landInfo
   /\ truth' = IF valid /\ r.kind = "commit"
               THEN [truth EXCEPT ![r.br] = Append(@, r.id)] ELSE truth
@@ -364,8 +370,8 @@ LandPut(req) ==
                THEN [gEpoch EXCEPT ![r.br] = Max({@, r.new})] ELSE gEpoch
   /\ closeAt' = IF valid /\ r.kind = "claim" /\ FixNamespace
                 THEN [closeAt EXCEPT ![r.ep] = p] ELSE closeAt
-  /\ holeTry' = (holeTry \/ p <= nw \/ ~NameValid(k))
-  /\ zombieLanded' = (zombieLanded \/ (free /\ ~valid))
+  /\ holeTry' = (Probes /\ (holeTry \/ p <= nw \/ ~NameValid(k)))
+  /\ zombieLanded' = (Probes /\ (zombieLanded \/ (free /\ ~valid)))
   /\ wSt' = IF waiting THEN [wSt EXCEPT ![req.from] = "Replied"] ELSE wSt
   /\ wRep' = IF waiting THEN [wRep EXCEPT ![req.from] = rep] ELSE wRep
   /\ UNCHANGED <<ctl, clk, acked, ackedClaims, deleted, refused, falseLost, cntV, crV, fV, gcV,
@@ -426,8 +432,9 @@ HandleReply(w) ==
                        wEp, wOp, wReq, wTry, wRetry, wSeq>>
      ELSE IF AckOK(req) THEN
         /\ acked' = IF op.kind = "commit"
-                    THEN acked \cup {[id |-> r.id, br |-> r.br, pos |-> req.name[2],
-                                      ep |-> r.ep, late |-> rep.late,
+                    THEN acked \cup {[id |-> r.id, br |-> r.br,
+                                      pos |-> IF Probes THEN req.name[2] ELSE 0,
+                                      ep |-> IF Probes THEN r.ep ELSE 0, late |-> rep.late,
                                       valid |-> rep.valid, post |-> rep.post]}
                     ELSE acked
         /\ ackedClaims' = IF op.kind = "claim"
@@ -442,7 +449,7 @@ HandleReply(w) ==
                        holeTry, zombieLanded, refused, falseLost, cntV, crV, fV, gcV,
                        wTry, wRetry, wSeq>>
      ELSE
-        /\ refused' = refused + 1
+        /\ refused' = IF Probes THEN refused + 1 ELSE 0
         /\ Abandon(w)
         /\ UNCHANGED <<storeV, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
                        deleted, holeTry, zombieLanded, falseLost, cntV, crV, fV, gcV,
@@ -517,7 +524,7 @@ GcAtomic(g) ==
   /\ GcAtomicOn /\ gcSt[g] = "idle" /\ gcRuns[g] < MaxGcRuns
   /\ DelSet(GcBoundNow) # {}
   /\ log' = ApplyDel(g, DelSet(GcBoundNow))
-  /\ deleted' = TRUE
+  /\ deleted' = Probes
   /\ gcRuns' = [gcRuns EXCEPT ![g] = @ + 1]
   /\ UNCHANGED <<ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
                  holeTry, zombieLanded, falseLost, refused, cntV, wV, crV, fV, gcSt, gcBound>>
@@ -533,7 +540,7 @@ GcDelOne(g, k) ==
   /\ gcSt[g] = "hold"
   /\ k \in DelSet(gcBound[g])
   /\ log' = ApplyDel(g, {k})
-  /\ deleted' = TRUE
+  /\ deleted' = Probes
   /\ UNCHANGED <<ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
                  holeTry, zombieLanded, falseLost, refused, cntV, wV, crV, fV, gcV>>
 
@@ -678,6 +685,25 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 Perms == Permutations(Writers)
+
+\* The state without the requests that can no longer do anything.  A request is inert when its
+\* sender does not wait for it and landing it would only remove it from `net`: a create at a name
+\* that exists, when no name is ever free again (FixTombstone: the collector overwrites an entry
+\* and never deletes its name), or a replacement of `ctl` that expects a value `ctl` has left
+\* (its version only grows).  Two states that differ only in inert requests have the same
+\* futures (landing one changes nothing but `net`; a writer that sends it again adds it again),
+\* so the checker may treat them as one: `VIEW View` in a configuration.  Every property of the
+\* model reads the state, not `net`, except the bound on the size of `net` in TypeOK, which holds
+\* for the reason it states.  Not with Probes: landing a create below the newest entry sets a
+\* probe.  Not together with `SYMMETRY`: everystate and TLC count different numbers of distinct
+\* states then (README.md), so `check.py` refuses the pair.
+Waited(r) == wSt[r.from] = "Waiting" /\ wReq[r.from] = r
+Inert(r) ==
+  /\ ~Probes /\ ~Waited(r)
+  /\ IF r.op = "create" THEN FixTombstone /\ r.name \in DOMAIN log
+     ELSE r.op = "replace" /\ r.old # ctl
+LiveNet == {r \in net : ~Inert(r)}
+View == <<log, ctl, LiveNet, clk, landTick, ghostV, cntV, wV, crV, fV, gcV>>
 
 \* ------------------------------------------------------------ properties
 TypeOK ==

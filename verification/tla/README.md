@@ -107,6 +107,27 @@ TLC 1.7.4 does not read the `ALIAS` line of a configuration (RfcLog's compact
 trace view), so `check.py` gives TLC a copy without it. That changes how a
 counterexample prints, not what is checked.
 
+A configuration has a `VIEW` or a `SYMMETRY`, not both, and `check.py` refuses
+a configuration that has both. This is a difference between the checkers, found
+on `RfcLog_tomb_lossy_digest` at its former bounds (two writers, four
+positions, two commits, two operations each, no takeover):
+
+| Reduction | everystate, distinct states | TLC, distinct states |
+|---|---|---|
+| none | 653,209 | 653,209 |
+| `SYMMETRY` | 326,608 | 326,608 |
+| `VIEW` | 19,457 | 19,457 |
+| `SYMMETRY` and `VIEW` | 10,224 | 10,226 |
+
+The cause is not found. The smaller count could mean that everystate merges two
+states that are not equivalent, so neither number is trusted and a
+configuration uses one reduction. With a `VIEW` the number of generated states
+differs too (99,313 and 103,723 on the same configuration): the state that
+stands for a class of equal views is the first one reached, and the members of
+a class have different successors. So with a `VIEW` only the number of distinct
+states is compared. `RfcLog.tla` defines the one `VIEW` of this directory
+(`View`) and says why it is sound.
+
 A configuration marked `\* tlc: skip <why>` is not run with TLC, and `check.py`
 prints it. A difference is a finding: it is a bug in a checker, in a model
 that the checkers read differently, or in the comparison. It fails the run, and
@@ -129,9 +150,90 @@ Measured on the models of this directory, with the nightly job's four cores
   in 6.1 GB and 408 s on four cores, with 3,242,297 distinct states and
   9,849,016 generated: the number of distinct states everystate reports. So the
   nightly job runs it with `--manual --checker tlc`.
-- The whole `check.sh --full --checker both` takes 3 minutes on four cores.
-  TLC takes up to 3.9 GB (`WriterFence_main`, 36 s).
+- Every `RfcLog` configuration (20) gives the same result in both checkers, and
+  each of the four that pass and enumerate has the same number of distinct
+  states: `tomb` 780,738, `tomb_stale` 3,698,090, `tomb_lossy_digest` 3,170,265 and
+  `tomb_lossy_digest_3commits` 7,272,045 (these two have a `VIEW`, so their
+  generated counts differ, as above). Every failing configuration fails the
+  same property in both. WriterFence and RecordGate give the same counts with
+  the `ObjectStore.tla` of the RFC log model as without it. **The one
+  difference between the checkers found is `SYMMETRY` with a `VIEW`.**
+- `check.sh --full --checker both` takes 3 minutes on `RecordGate` and
+  `WriterFence` and 24 minutes on `RfcLog` (everystate 10 minutes, TLC 14), on
+  four cores; the nightly job stops at 120. TLC takes up to 5.9 GB (`RfcLog_tomb_stale`,
+  190 s) and its slowest run is `tomb_lossy_digest_3commits` (328 s, 4.6 GB).
 
+
+## What a run costs
+
+The sizes in this file are for everystate with four workers on four cores
+(`taskset -c 0-3`), the size of a CI runner. The `RfcLog` configurations of
+the pull-request tier take 166 s together and peak at 5.9 GB (`drafted_cold`).
+Four things decide them.
+
+1. **The number of workers.** everystate searches level by level and holds the
+   new states of a level until it has merged them, so peak memory follows the
+   widest level and the number of workers, not the number of states. A run
+   that stops at its first violation stops with a wide level in memory. The same
+   run, `RfcLog_drafted_cold` at its former bounds (750,555 states): 483 MB with
+   one worker (43 s) and 5,949 MB with four (20 s). `drafted_epoch` (52,034
+   states) takes 533 MB with four workers and 1,114 MB with 32. So "memory per
+   state" has no meaning across worker counts: the 9 KB a state of a failing
+   run seemed to need was this effect, and a machine with more cores needs more
+   memory.
+2. **The size of one state.** The text of a `RfcLog` state in a `tomb` run
+   (45,972 states at small bounds, with `Probes = FALSE`) averages 3.3 KB. The
+   writers' requests are 28% of it, the log 27%, the last reply kept for each
+   name 9%, the writers' replies 7%, the requests in flight 6%, the writers'
+   operations 5% and the acknowledged commits 4%. The branch map copied into
+   each entry is 9% of the text, the history sequences 3%, the counters 3% and
+   the variables of the fix flags that are off (`closeAt`, `landTick`, `ctl`,
+   `clk`) 2%. No part is large enough to give a large saving. Two cuts that the
+   model could make saved 3% (the record of the last reply of each name) and
+   6% (a short value for the request, operation and reply of an idle writer) of
+   the peak of `drafted_cold`, and 9% together (5,949 to 5,427 MB, measured on
+   copies). Neither is worth a harder model. Splitting the variants that only
+   fail (`FixNamespace`, `FixCas`, `FixAge`) out of the module would save under
+   2% and put two copies of one protocol in the tree, so the model keeps them.
+3. **The probes.** `Probes = FALSE` keeps the variables that only a `Sanity`
+   invariant reads (a collector that deleted, a create below the newest entry,
+   a create that landed out of order, a refused acknowledgement, and where an
+   acknowledged commit landed) at their first value. It removes 14% of the
+   states of `tomb_lossy_digest` at its former bounds. A `probe_*`
+   configuration sets `Probes = TRUE` and expects its `Sanity` invariant to
+   fail, which shows that the state it guards is reachable.
+4. **Requests that can no longer land.** When a reply is lost, a writer sends
+   its create again, and every copy stays in flight until it lands. In a
+   configuration with `FixTombstone` no name is ever free again, so a copy at a
+   name that exists, or a replacement of `ctl` that expects a value `ctl` has
+   left, only leaves the set when it lands: it changes nothing else. Two states
+   that differ only in such requests have the same futures, but each
+   combination was a state of its own. `View` in `RfcLog.tla` leaves them out,
+   and the lost-reply configurations name it with `VIEW View`. Checked: with and
+   without the `VIEW`, on two writers, one commit, one operation each, one
+   takeover and three positions, the states projected on every variable except
+   `net` are the same set (1,789 states each).
+
+Same bounds, before and after, for the two lost-reply passes of the earlier
+tables (two writers, two commits, two operations each; everystate, four
+workers):
+
+| Configuration and bounds | Reduction | Distinct states | Peak |
+|---|---|---|---|
+| `tomb_lossy_digest`, four positions, no takeover | none | 653,209 | |
+| | `SYMMETRY` (before) | 377,893 | 0.3 GB |
+| | `SYMMETRY`, `Probes = FALSE` | 326,608 | 0.3 GB |
+| | `VIEW`, `Probes = FALSE` (after) | 19,457 | 0.1 GB |
+| `tomb_lossy_digest_takeover`, three positions, one takeover | `SYMMETRY` (before) | 8,725,900 | 3.9 GB |
+| | `SYMMETRY`, `Probes = FALSE` | 8,151,565 | 5.1 GB |
+| | `VIEW`, `Probes = FALSE` (after) | 116,717 | 0.2 GB |
+
+The `VIEW` replaces the `SYMMETRY` of those configurations because the two do
+not combine ([Two checkers](#two-checkers)). The configurations without lost
+replies keep their `SYMMETRY` and have no `VIEW`: no writer there stops waiting
+for a request, so no request is ever inert and the `VIEW` removes no state of
+`tomb` (780,738 with and without it), while the symmetry of three writers
+removes up to five sixths.
 
 ## Configurations
 
@@ -164,26 +266,28 @@ stops waiting, unless stated.
 | `unfair` | `Progress` fails | with no fairness nothing is promised to happen |
 
 `RfcLog`: three writers (two in the lost-reply configurations), one
-collector and one branch. The names
-say which protocol runs: `drafted` is the RFC as first drafted (the collector
-deletes entries below a watermark), `floor` adds a floor record in the log,
-`names` puts the writer's epoch in the entry name, and `tomb` replaces a
-collected entry with a tombstone at the same name.
+collector and one branch. The names say which protocol runs: `drafted` is the
+RFC as first drafted (the collector deletes entries below a watermark), `floor`
+adds a floor record in the log, `names` puts the writer's epoch in the entry
+name, and `tomb` replaces a collected entry with a tombstone at the same name.
+Sizes are states, time and peak memory of one run (a failing run stops at its
+first violation).
 
-| Configuration | Expect | What it shows |
-|---|---|---|
-| `drafted_lostAck` | `NoLostAck` fails | a late create lands in a collected position and is acknowledged; no reader finds it |
-| `drafted_cold` | `ColdFoldExact` fails | a cold reader that walks back while the collector deletes returns a history that never existed |
-| `drafted_refresh` / `drafted_regress` | `RefreshPrefix` / `RefreshNoRegress` fail | a refreshing reader applies a late entry out of order |
-| `drafted_epoch` / `drafted_fenced` | `UniqueEpochOwner` / `FencedNoAck` fail | a late claim lands in a collected position: two writers hold one epoch, and a fenced writer is acknowledged |
-| `floor_noClaimCheck` | `UniqueEpochOwner` fails | with the floor check on commits only, a late claim still gives two holders of one epoch |
-| `names` | `NoLostAck` fails | epoch in the name alone does not close the lost acknowledgement |
-| `tomb` | pass | never-vacated positions: the three writer properties hold (`NoLostAck`, `FencedNoAck`, `UniqueEpochOwner`), with replies never lost |
-| `tomb_stale` | pass, nightly | `tomb` with a collector that acts on a bound it read earlier |
-| `tomb_lossy_conflict` | `NoFalseConflict` fails | replies may be lost. A writer sends its create again, the first one lands, and "already present" is read as another writer's win |
-| `tomb_lossy_twice` | `AppliedOnce` fails | the same variant one step later: the writer prepares the request again and it lands twice |
-| `tomb_lossy_digest` | pass | the tombstone keeps a digest of the entry it replaced, and a writer compares what is at its position with what it put: every property holds with lost replies, crashes and a collector, with no takeover |
-| `tomb_lossy_digest_takeover` | pass, nightly | `tomb_lossy_digest` with one writer takeover |
+| Configuration | Expect | What it shows | Size |
+|---|---|---|---|
+| `drafted_lostAck` | `NoLostAck` fails | a late create lands in a collected position and is acknowledged; no reader finds it | 11,161, 0 s, 0.2 GB |
+| `drafted_cold` | `ColdFoldExact` fails | a cold reader that walks back while the collector deletes returns a history that never existed | 750,555, 24 s, 5.9 GB |
+| `drafted_refresh` / `drafted_regress` | `RefreshPrefix` / `RefreshNoRegress` fail | a refreshing reader applies a late entry out of order | 68,532 and 123,929, 1 s and 2 s, 0.7 and 1.1 GB |
+| `drafted_epoch` / `drafted_fenced` | `UniqueEpochOwner` / `FencedNoAck` fail | a late claim lands in a collected position: two writers hold one epoch, and a fenced writer is acknowledged | 52,034 and 52,951, 1 s, 0.5 GB |
+| `floor_noClaimCheck` | `UniqueEpochOwner` fails | with the floor check on commits only, a late claim still gives two holders of one epoch | 469,968, 12 s, 3.0 GB |
+| `names` | `NoLostAck` fails | epoch in the name alone does not close the lost acknowledgement | 11,161, 0 s, 0.2 GB |
+| `tomb` | pass | never-vacated positions: the three writer properties hold (`NoLostAck`, `FencedNoAck`, `UniqueEpochOwner`), with replies never lost | 780,738, 35 s, 0.8 GB |
+| `tomb_stale` | pass, nightly | `tomb` with a collector that acts on a bound it read earlier | 3,698,090, 158 s, 2.0 GB |
+| `tomb_lossy_conflict` | `NoFalseConflict` fails | replies may be lost. A writer sends its create again, the first one lands, and "already present" is read as another writer's win | 1,451, under 1 s, 0.1 GB |
+| `tomb_lossy_twice` | `AppliedOnce` fails | the same variant one step later: the writer prepares the request again and it lands twice | 10,648, under 1 s, 0.2 GB |
+| `tomb_lossy_digest` | pass | the tombstone keeps a digest of the entry it replaced, and a writer compares what is at its position with what it put: every property holds with lost replies, crashes, a collector and one writer takeover (two writers, two commits, three operations each, four positions) | 3,170,265, 91 s, 2.2 GB |
+| `tomb_lossy_digest_3commits` | pass, nightly | `tomb_lossy_digest` with three commits | 7,272,045, 220 s, 6.2 GB |
+| `probe_*` (six) | a `Sanity` invariant fails | not promises: each shows that a state the model guards is reachable, with `Probes = TRUE`: a collector deleted (`delete`); a create below the newest entry (`holeAttempt`); a create that landed out of order (`zombie`); a refused acknowledgement (`refusedAck`); a commit acknowledged after a takeover and a collection (`ackAfterGc`); a create below the newest entry after a takeover and a collection (`holeAfterGc`) | under 1 s each, 0.5 GB at most |
 
 ## What the models leave out
 
@@ -203,19 +307,27 @@ requests in flight. The collector's delete, or its overwrite by a tombstone, is
 a request too (`DeleteReq`, added to `ObjectStore.tla` for it: a delete lands
 like any request and frees the name), but it lands in the step the collector
 sends it. A delete that lands late is not modelled: a collector that acts on a
-bound it read earlier (`tomb_stale`) is the nearest case. The digest of an entry is modelled as its request identity, so
-the model assumes two different entries never share a digest. No passing configuration checks the four reader
-properties (`ColdFoldExact`, `RefreshPrefix`, `RefreshNoRegress`, and
-`ColdMonotone`, which no configuration here checks): they are shown failing
-only. The model takes about 9 KB of memory a state, so two failing runs of
-the lab (`ColdMonotone` as drafted, `RefreshPrefix` with the floor record;
-2.9 and 1.9 million states, 22 and 18 GB) are left out: no runner here holds
-them. It leaves out:
-the tables and the flush to them (a checkpoint only moves a bound), the
-request window and request base, the carried limit, more than one branch,
-forks, and the name-probe search (a reader lists names). Its bounds are small:
-at most three commits, five positions and one takeover, and the lost-reply
-configurations at most two commits and four positions (three with a takeover).
+bound it read earlier (`tomb_stale`) is the nearest case. The digest of an
+entry is modelled as its request identity, so the model assumes two different
+entries never share a digest.
+
+No passing configuration checks the four reader properties
+(`ColdFoldExact`, `RefreshPrefix`, `RefreshNoRegress`, and `ColdMonotone`, which
+no configuration here checks): they are shown failing only. Two failing runs of
+the lab (`ColdMonotone` as drafted, `RefreshPrefix` with the floor record; 2.9
+and 1.9 million states, 22 and 18 GB, with 32 workers) are left out: see [What a
+run costs](#what-a-run-costs) for why a peak depends on the workers.
+
+It leaves out: the tables and the flush to them (a checkpoint only moves a
+bound), the request window and request base, the carried limit, more than one
+branch, forks, and the name-probe search (a reader lists names). Its bounds are
+small: at most three commits, five positions and one takeover. The lost-reply
+configurations have two writers and one takeover: two commits and three
+operations each at four positions, and three commits in the nightly
+configuration. At three commits, three variants did not finish and were
+stopped: five positions (9.3 GB after 410 s), two takeovers at five positions,
+and a second retry with a third send (both past 12 GB). A second collector run
+changes nothing at those bounds (the same 7,272,045 states).
 
 `RecordGate` does not use `ObjectStore.tla`. Every step of it is one hold of
 the in-process gate that reads the record and writes it by compare-and-swap,

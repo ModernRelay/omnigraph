@@ -13,7 +13,7 @@ to expect and how to run it:
     \\* unplanted: TypeOK <why>      this property needs no failing configuration
     \\* tlc: skip <why>             TLC does not check this configuration (--checker tlc, both)
 
-Three rules are checked besides the expected results:
+Four rules are checked besides the expected results:
 
 1. Planted failures. Every property a passing configuration of a model
    checks is the named failure of at least one failing configuration of that
@@ -23,6 +23,8 @@ Three rules are checked besides the expected results:
    of both triggers in .github/workflows/tla.yml, so a change to mirrored
    code runs the models.
 3. One fault model. A model that EXTENDS ObjectStore links to the one copy.
+4. One reduction. A configuration has a VIEW or a SYMMETRY, not both: the two
+   checkers count different numbers of distinct states with both (README.md).
 
 A second checker guards against a bug in the first. `--checker both` runs
 each configuration with everystate and with TLC (the reference checker,
@@ -84,9 +86,12 @@ class Config:
                 self.tlc_skip = " ".join(words[1:]) or "no reason given"
         # The properties this configuration checks.
         self.properties, self.temporal, section = [], [], None
+        self.view = self.symmetry = False
         for token in re.sub(r"\\\*.*", "", text).split():
             if token in KEYWORDS:
                 section = token
+                self.view = self.view or token == "VIEW"
+                self.symmetry = self.symmetry or token == "SYMMETRY"
             elif section in ("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"):
                 self.properties.append(token)
                 if section in ("PROPERTY", "PROPERTIES"):
@@ -101,6 +106,9 @@ class Config:
             return [f"expects {self.failure} to fail but does not check it"]
         if self.tlc_skip is not None and self.tlc_skip == "no reason given":
             return ["`\\* tlc: skip` states why TLC does not check it"]
+        if self.view and self.symmetry:
+            return ["VIEW and SYMMETRY together: everystate and TLC count different numbers of "
+                    "distinct states (README.md, Two checkers); use one of them"]
         return []
 
     def run(self):
@@ -253,7 +261,10 @@ def compare(config, es, tlc):
     elif es["kind"] == "ok" and not config.simulate:
         # Exhaustive and passing: both visited every reachable state. (A failing run stops at its
         # first violation, so its counts depend on the search order and are not compared.)
-        for field in ("distinct", "generated"):
+        # With a VIEW, the state that stands for a class of equal views is the first one reached,
+        # and its number of successors is not the same in each class member: the number of generated
+        # states depends on the order of the search, the number of distinct states does not.
+        for field in ("distinct",) if config.view else ("distinct", "generated"):
             if es.get(field) != tlc.get(field):
                 found.append(f"{field} states: everystate {es.get(field)}, TLC {tlc.get(field)}")
     return found
