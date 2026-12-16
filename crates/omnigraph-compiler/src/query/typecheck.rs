@@ -1055,8 +1055,7 @@ fn refuse_rrf_over_one_component(
     ))
 }
 
-/// T42 (RFC 2026-09-24-shared-expression-model, "Order keys bind against the
-/// return list"): a property key has a hidden column only on ungrouped rows;
+/// T42 (RFC 2026-09-24-shared-expression-model): a property key has a hidden column only on ungrouped rows;
 /// the leading rank key is the search node's; others bind to return.
 fn bind_order_key(
     index: usize,

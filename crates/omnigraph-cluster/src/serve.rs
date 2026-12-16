@@ -44,7 +44,7 @@ pub struct ServingBlockedGraph {
     pub root: PathBuf,
 }
 
-/// Everything a server needs to boot from the cluster catalog (RFC-005 §D2).
+/// Everything a server needs to boot from the cluster catalog (RFC 0005).
 #[derive(Debug, Clone)]
 pub struct ServingSnapshot {
     pub graphs: Vec<ServingGraph>,

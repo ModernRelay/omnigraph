@@ -249,8 +249,8 @@ Status never reads source files. `cluster apply --deployment-id ID` without
 `--config` is also source-free: on a direct root it observes the recorded ID,
 and `--writers-stopped` permits reconciliation only with an explicit `--target`.
 For a new source-bearing submission with a caller-chosen ID, provide both
-`--config DIR` and `--deployment-id ID`. The writer attestation cannot accompany
-source input. On a server target, use `cluster status --deployment-id ID` for
+`--config DIR` and `--deployment-id ID`. Build the ID as `<ledger_id>:<next_sequence>:<ULID>`: the first two come from
+`cluster status --json`, and the ULID is new. Nothing is reserved, so an ID is refused once another deployment is accepted. The writer attestation cannot accompany source input. On a server target, use `cluster status --deployment-id ID` for
 observation; an ID-bearing apply requires explicit `--config`.
 
 Status is read-only. `active` is false for an older result after a newer revision

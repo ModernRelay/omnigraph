@@ -9,8 +9,7 @@ Shared cases live directly under `cases/`; v2-specific cases live under
 These directories organize the corpus. Every case runs on engine v2, the one
 engine; a case's `set engine = v2;` line changes nothing, and discovery never
 selects an engine.
-The format contract and future extensions live in
-[RFC 0045](../../docs/rfcs/0045-gq-logic-tests.md).
+The reference for the file format is [FORMAT.md](FORMAT.md).
 
 ## Slow cases
 
@@ -151,7 +150,7 @@ store argument and refuses a file without schema and seed.
 
 One engine instance survives ordinary steps and expected errors. Only
 `--- restart` drops the engine and reopens the same storage. A case owns one
-session ([Session settings](../../docs/rfcs/2026-09-16-session-settings.md)) for
+session ([Session settings](../../docs/user/queries/settings.md)) for
 its lifetime: a `--- mutate` step of only `set` and
 `reset` lines expects `ok` and changes that session for the steps that follow,
 across a restart; a `set` prefix before any other body applies to that step
@@ -283,7 +282,7 @@ edge_ri <edge> <from|to> <Node>: access <delta|probe|scan>`; `load validate
 cardinality <edge> <from|to> <Node>`; `load validate retained_edges <node>
 <edge> <from|to>: access <delta|probe|scan>`; `load validate source_cardinality
 <node> <edge>: access <delta|probe|scan>`; `load write: <overwrite fragments|append strict_insert|
-merge upsert>`; `load executed: partitions <n> rows <m>`. The validate lines
+replace upsert|upsert upsert>`; `load executed: partitions <n> rows <m>`. The validate lines
 are the one `Validate` node's checks. Tables are qualified (`node:Person`, `edge:Knows`);
 an endpoint's referenced type is bare. A served environment refuses the
 section at admission, since the wire answer carries no plan.
@@ -480,7 +479,7 @@ The four fields `at`, `occurrence`, `action` and `scope` are required, and
 `subject` is optional. `at` names a decision seam in the engine's catalog
 (`omnigraph::seams::catalog`, RFC 0066) or a store place in `STORE_PLACES`
 (`omnigraph-dst`); a store place requires `subject`, a glob over the object's
-root-relative name (RFC 0066 §Design Subjects), and a block whose catalog
+root-relative name (`Subject` in `crates/omnigraph-core/src/seams/store.rs`), and a block whose catalog
 entry or row declares no subject refuses it; a decision seam that declares a
 store effect carries its own subject, which a case does not restate. Quote a
 subject that begins with
@@ -527,8 +526,8 @@ with `seam_unobserved`. Text in data or an error cannot satisfy this check.
 There is no `--- fault` section: a fault injected at the object store is a
 `--- seam` naming a store place or a decision seam that declares a store
 effect, and a `--- fault` section is refused with a pointer to `--- seam`.
-The store places, their methods and the actions each honors are RFC 0066's
-table; a place-and-action pair outside it, or listed but not implemented, is
+The store places, their methods and the actions each honors are the
+`STORE_PLACES` table in `crates/omnigraph-dst/src/store_places.rs`; a place-and-action pair outside it, or listed but not implemented, is
 refused at admission naming the table row. An old `--- fault` block
 converts by renaming the section and its `return_error` action to
 `action: fail`; `at`, `occurrence` and `scope` keep their names. The DST runner
@@ -605,8 +604,7 @@ For replay, session observations and result evidence are grouped in declaration
 order. Each session's event order and values are preserved; completion timing
 does not determine report order.
 
-Nothing drives the paused clock while a session waits on the script (RFC
-0045 §Concurrent block says why): the runtime idles and tokio moves the
+Nothing drives the paused clock while a session waits on the script: the runtime idles and tokio moves the
 clock only to the earliest pending timer, never while a task of its own
 blocking pool runs, so a session's work on a foreign thread takes no
 virtual time; Lance's CPU pool is a second runtime the paused clock does

@@ -856,12 +856,20 @@ holds the branch's writer epoch skips the probe on its handle's bound branch, so
 nothing there catches another process's delete of that branch until a publish of
 the holder loads it ([writes](writes.md#writer-epoch)).
 
+Deleting old `__manifest` versions of a live branch would also break the version
+compare-and-swap. A version is committed by creating its file only if it is
+absent. If `cleanup` has deleted that file, a stalled writer can create it again
+and read its own success, although newer versions exist. Such a deletion first
+needs a durable lower limit that every writer checks before it commits
+([#644](https://github.com/ModernRelay/omnigraph/issues/644)).
+
 **Owners:** `omnigraph-catalog`
 `freshness_probe_asks_for_the_next_version_by_name` (V1 and V2 paths on an
 ordered store: HEADs and no listing, the listing past two versions, the
 listing's `NotFound` for a removed `__manifest`); engine
 `lifecycle::write_preparation_manifest_read_failures_carry_before_effect_evidence`
 (a write on a warm handle refuses before effects when `__manifest` is gone)
+
 
 ### Local manifest identity
 

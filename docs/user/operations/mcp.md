@@ -60,8 +60,8 @@ WWW-Authenticate: Bearer resource_metadata="https://graphs.example.com/.well-kno
 
 When a bearer credential was presented and refused (bad signature, expired,
 wrong audience or organization), the challenge also carries
-`error="invalid_token"`, which tells a client to refresh or sign in again.
-Without OIDC the challenge is `Bearer`, which advertises no sign-in flow.
+`error="invalid_token"`, which tells a client to refresh or sign in again. A request with no `Authorization` header, several, another
+scheme or an empty `Bearer` counts as having no credential, so its challenge does not carry that error. Without OIDC the challenge is `Bearer`, which advertises no sign-in flow.
 
 Two refusals of a valid token carry no challenge, because signing in again
 issues a token for the same person and cannot help:

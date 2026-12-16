@@ -37,7 +37,7 @@ export budget and must not share a binary with the other export tests.
 | `omnigraph-dst` | `crates/omnigraph-dst/tests/` (`scenarios.rs`, `integration/lane_b.rs`, `integration/torn_init.rs`) plus in-source proofs | Crate-local fixtures. Deterministic simulation; needs `--cfg tokio_unstable` (the workspace `.cargo/config.toml` sets it for every build; the default workspace gate excludes the crate by name). Run from `crates/omnigraph-dst`: its `[env]`-only `.cargo/config.toml` supplies the pool trio that `require_pool_env` asserts at process start. `#[ignore]`d tests are fleet/hunt instruments driven by the DST workflows |
 | `omnigraph-bench` | In-source configuration tests, the local-route agreement tests (`routes_agree` in `src/gqt_tests.rs`: one scenario on the direct, object-store and read-through routes with the same verification and equal storage calls) and `crates/omnigraph-bench/tests/` | Checked-in cases and suites under `benchmarks/` |
 | `omnigraph-gqt-core` | In-source format, expectation and ordinary execution tests | Shared parser and executor used by the GQT runner and benchmark harness |
-| `omnigraph-gqt` | `tests/gq_logic_tests.rs`, one libtest test per `.gqt` case (`datatest-stable`, `harness = false`), plus runner self-tests and the corpus layout check | The `.gqt` corpus under `crates/omnigraph-gqt/cases/`; author-marked slow cases under `crates/omnigraph-gqt/cases_slow/`, run by the `GQT slow nightly` workflow and never by `cargo test`; format in RFC 0045 |
+| `omnigraph-gqt` | `tests/gq_logic_tests.rs`, one libtest test per `.gqt` case (`datatest-stable`, `harness = false`), plus runner self-tests and the corpus layout check | The `.gqt` corpus under `crates/omnigraph-gqt/cases/`; author-marked slow cases under `crates/omnigraph-gqt/cases_slow/`, run by the `GQT slow nightly` workflow and never by `cargo test`; format in [FORMAT.md](../../crates/omnigraph-gqt/FORMAT.md) |
 
 Do not copy server or CLI process setup into a new suite. Their support modules own hermetic configuration, binary startup, temporary roots, and common assertions.
 
@@ -95,9 +95,7 @@ crosses it, with
 the seam's `site()`, and a hand-written `Seam::decide` is refused); add its
 path to the `catalog!` list in `crates/omnigraph/src/seams/catalog.rs`; call
 `fail`, `skip` or `contention` (imported from `crate::seams`) with it at a
-site between two steps (one declared effect), or `guarded` around the one
-operation it wraps (every outcome that operation can have; a further action
-there is then a case, not an edit). A private module on the path from the
+site between two steps (one declared effect). A private module on the path from the
 crate root to the declaring file becomes `pub(crate)` for the re-export.
 `crates/omnigraph-seams/tests/failpoint_names_guard.rs` checks the index, that no static is left
 in the catalog, under a test module or without `pub`, that a single-effect
@@ -350,7 +348,7 @@ storage-fault paths. CI requires the local journey to execute successfully.
 The ignored `cli_cluster_e2e::native_aws_s3_takeover` owns candidate
 qualification against regional AWS S3 with real server processes and IAM
 roles. The RustFS CI job runs its offline fixture tests. See the
-[native S3 release procedure](../rfcs/2026-11-29-server-state-transitions-and-recovery.md#native-s3-qualification).
+[native S3 release procedure](native-s3-qualification.md#manual-release-qualification).
 
 CLI suites own their named planes: cluster lifecycle, data commands, stored queries, schema/config, cross-version rebuild, embedded/remote parity, and local/remote system journeys. Keep `OMNIGRAPH_HOME` hermetic by using `tests/support::cli()` or `cli_process()`.
 
@@ -572,8 +570,8 @@ lines, in place (local workflow only, never CI). Every rows step carries a `--- 
 section, one `<name>: <type>` line per result column in `.pg` property syntax
 (`p.age: I32?`), checked against the executed result before the rows, and the
 executed schema is also checked against the compiler's inferred schema, so a
-wrongly typed column fails even when every cell is null (RFC 0045
-§Comparison semantics). Every `ok`/`FAIL` line carries the case's elapsed
+wrongly typed column fails even when every cell is null ([how a step is
+checked](../../crates/omnigraph-gqt/FORMAT.md#how-a-step-is-checked)). Every `ok`/`FAIL` line carries the case's elapsed
 time, and a case over budget leaves the corpus: it moves to
 `crates/omnigraph-gqt/cases_slow/`, the nightly slow tier
 ([GQT README](../../crates/omnigraph-gqt/README.md#slow-cases)), when the

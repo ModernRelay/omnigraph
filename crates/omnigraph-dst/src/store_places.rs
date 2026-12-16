@@ -1,7 +1,7 @@
 //! Store places: the storage decoration's adapter calls as seams a logic
 //! test names (`storage.put` and its siblings), the store actions each
 //! honors, and the per-step targeting state the GQT runner installs on the
-//! decoration (RFC 0066 §Design, Store places).
+//! decoration (RFC 0066).
 
 use std::panic::Location;
 use std::sync::Mutex;

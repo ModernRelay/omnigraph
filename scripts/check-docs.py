@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import html
 import re
 import subprocess
@@ -43,6 +44,17 @@ RFC_IMPLEMENTATION = {
     "n/a",
 }
 
+# An archived RFC is a row of the registry's Archive table. The row carries the
+# page's seal, the first 16 hex digits of the SHA-256 of its bytes, so a page
+# cannot change without a visible change to the registry.
+ARCHIVE_ROW = re.compile(
+    r"^\| \[(\d{4}-\d{2}-\d{2}|\d{4})\]\(([^)]+)\) \| (.*?) \| "
+    r"(public|maintainer) \| (accepted|rejected|superseded) \| "
+    r"([^|]+?) \| `([0-9a-f]{16})` \|$",
+    re.MULTILINE,
+)
+ARCHIVE_NOTICE = "> **Archived. Do not edit.**"
+
 # Leftover merge-conflict markers at line start. git always labels them; the
 # `\s|$` arm also catches hand-mangled label-less leftovers. A lone `=======`
 # is excluded (legal setext heading underline). CI's diff-scoped companion
@@ -58,6 +70,7 @@ USER_FORBIDDEN = {
     r"\brecovery-v\d+\b": "recovery protocol versions belong in developer docs",
     r"\bReserveFragments\b": "substrate operations belong in developer docs",
     r"\bRFC[- ]0\d{3}\b": "project design history belongs in RFCs, not user docs",
+    r"\]\([^)]*rfcs/\d[^)]*\)": "a user page states the behavior itself and links to no RFC",
     r"\bPhase \d+[A-Z]?\b": "implementation phases do not belong in user docs",
 }
 
@@ -281,12 +294,53 @@ def valid_date(value: str) -> bool:
     return True
 
 
+def check_archived_rfc(
+    path: Path, number: str, row: tuple[str, ...], errors: list[str]
+) -> None:
+    label, title, implementation, seal = row
+    relative = path.relative_to(ROOT)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest()[:16] != seal:
+        errors.append(
+            f"{relative}: an archived RFC was changed. Restore it: a new decision is a new RFC"
+        )
+    text = data.decode("utf-8")
+    numbered = len(number) == 4
+    heading = f"# RFC {number}: " if numbered else "# RFC: "
+    first = text.split("\n", 1)[0]
+    if not first.startswith(heading) or re.sub(
+        r"[`*_]", "", first[len(heading) :]
+    ).strip() != re.sub(r"[`*_]", "", title).strip():
+        errors.append(
+            f"{relative}: an archived RFC must start with '{heading}' and its registry title"
+        )
+    if label != (number if numbered else number[:10]):
+        errors.append(f"{relative}: registry label {label!r} disagrees with the filename")
+    if implementation.strip() not in RFC_IMPLEMENTATION:
+        errors.append(f"{relative}: invalid implementation state {implementation!r}")
+    if ARCHIVE_NOTICE not in text:
+        errors.append(f"{relative}: an archived RFC must carry '{ARCHIVE_NOTICE}'")
+    for line, raw in local_link_targets(strip_fenced_code(text)):
+        if normalize_link(raw) is not None:
+            errors.append(
+                f"{relative}:{line}: an archived RFC must not link to a repository file, "
+                f"which can move while the page cannot: {raw}"
+            )
+
+
 def check_rfcs(errors: list[str]) -> None:
     readme = RFC_DIR / "README.md"
     registry = readme.read_text(encoding="utf-8") if readme.exists() else ""
     seen: dict[str, Path] = {}
     records: dict[str, tuple[str, str, str, str]] = {}
     references: list[tuple[Path, str, str]] = []
+    archive: dict[str, tuple[str, ...]] = {}
+    archived: set[str] = set()
+    for match in ARCHIVE_ROW.finditer(registry):
+        label, filename, title, _, _, implementation, seal = match.groups()
+        if filename in archive:
+            errors.append(f"docs/rfcs/README.md: duplicate registry row for {filename}")
+        archive[filename] = (label, title, implementation, seal)
 
     for path in sorted(RFC_DIR.glob("*.md")):
         if path.name in {"README.md", "0000-template.md"}:
@@ -301,6 +355,10 @@ def check_rfcs(errors: list[str]) -> None:
                 f"{path.relative_to(ROOT)}: duplicate RFC {number}; also {seen[number].relative_to(ROOT)}"
             )
         seen[number] = path
+        if path.name in archive:
+            check_archived_rfc(path, number, archive.pop(path.name), errors)
+            archived.add(number)
+            continue
 
         text = path.read_text(encoding="utf-8")
         values, body = frontmatter(text, path, errors)
@@ -393,6 +451,13 @@ def check_rfcs(errors: list[str]) -> None:
             implementation.strip(),
         )
     for number, path in seen.items():
+        if number in archived:
+            if path.name in registry_rows:
+                errors.append(
+                    f"docs/rfcs/README.md: archived RFC {number} is also in the active registry"
+                )
+                registry_rows.pop(path.name)
+            continue
         row = registry_rows.pop(path.name, None)
         if row is None:
             errors.append(f"docs/rfcs/README.md: registry row missing RFC {number}")
@@ -415,7 +480,7 @@ def check_rfcs(errors: list[str]) -> None:
             errors.append(
                 f"docs/rfcs/README.md: registry row for RFC {number} disagrees with its file"
             )
-    for filename in registry_rows:
+    for filename in [*registry_rows, *archive]:
         errors.append(f"docs/rfcs/README.md: registry references missing RFC {filename}")
 
 

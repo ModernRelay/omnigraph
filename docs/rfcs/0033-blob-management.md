@@ -1270,12 +1270,11 @@ They exist for three reasons:
 
 A setting cannot raise the ceilings: `write_max_bytes` (§4.3) only lowers them,
 for a session or a process, and 32 MiB is its maximum. The evidence behind the figure is
-[RFC 0023's cost gate](0023-key-conflict-fencing.md#114-cost-gate): paired
-peak-RSS overhead of bounded fenced transactions under the old combined 32 MiB
-accounting, for the workloads that gate names. It is not a workload-independent
+the cost gate of RFC 0023: under the old combined 32 MiB accounting, bounded
+fenced transactions added at most 33 MB of peak memory, at 10K and at 100K rows,
+against a limit of 64 MiB. It is not a workload-independent
 process-memory bound, and it does not qualify the split envelope of §4.3, up to
-32 MiB of payload plus 32 MiB of framing; qualifying that remains open work for
-the same gate. A setting that raised the ceilings without such a measured
+32 MiB of payload plus 32 MiB of framing; qualifying that remains open work. A setting that raised the ceilings without such a measured
 multiplier would promise a bound it cannot keep. Going beyond the ceilings means keeping large data out of
 the write path's memory. There are three separate limits, each with its own dependency
 and trigger:
