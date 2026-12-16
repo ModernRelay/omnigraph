@@ -125,12 +125,21 @@ class Config:
         those, to find which property a liveness failure (which TLC does not name) belongs to."""
         directory = os.path.dirname(self.path)
         with tempfile.TemporaryDirectory() as scratch:
-            path = self.path
-            if properties is not None:
-                path = os.path.join(scratch, "one.cfg")
-                keep = [line for line in open(self.path).read().splitlines()
-                        if not re.match(r"\s*(INVARIANT|INVARIANTS|PROPERTY|PROPERTIES)\b", line)]
-                open(path, "w").write("\n".join(keep + [f"PROPERTY {p}" for p in properties]) + "\n")
+            # TLC 1.7.4 does not read `ALIAS` in a configuration, which only shapes the
+            # printed counterexample, so the copy it reads has no `ALIAS` line.
+            path = os.path.join(scratch, "tlc.cfg")
+            keep, section = [], None
+            for line in open(self.path).read().splitlines():
+                words = re.sub(r"\\\*.*", "", line).split()
+                if words and words[0] in KEYWORDS:
+                    section = words[0]
+                drop = section == "ALIAS" or (
+                    properties is not None
+                    and section in ("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"))
+                if not drop:
+                    keep.append(line)
+            extra = [] if properties is None else [f"PROPERTY {p}" for p in properties]
+            open(path, "w").write("\n".join(keep + extra) + "\n")
             command = ["java", *os.environ.get("TLC_JAVA_OPTS", TLC_JAVA_OPTS).split(),
                        "-cp", jar, "tlc2.TLC", "-metadir", os.path.join(scratch, "states"),
                        "-config", path]

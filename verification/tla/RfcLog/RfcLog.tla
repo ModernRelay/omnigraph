@@ -6,12 +6,18 @@
   no code implements this protocol yet.  ../README.md gives the
   configurations and what each shows.
 
-  Store and failures.  This module keeps its own store (`log`, `ctl`) and
-  its own set of in-flight requests (`net`), written before ObjectStore.tla
-  existed.  They state the same failures: a create is put-if-absent, a
-  request lands at any later time, also after its sender stopped waiting
-  (Timeout) or stopped (Crash), and a read sees every landed write.  Moving
-  it onto ObjectStore.tla is follow-up work (README.md).
+  Store and failures.  The store and its failures are ObjectStore.tla's: a
+  create is put-if-absent, a conditional write compares the value its sender
+  read, a request lands at any later time, also after its sender stopped
+  waiting (Timeout) or stopped (Crash), and a read sees every landed write.
+  This module keeps two stores, `log` (the entries, by key) and `ctl` (the one
+  CAS object of fix 3, named CtlName), and one set of in-flight requests
+  (`net`).  Every create and every conditional write of a writer is an
+  ObjectStore request in `net`; the environment action Land applies it with
+  Lands and Apply.  The collector's delete, or its overwrite by a tombstone,
+  is a request that lands in the step the collector sends it (GcReq): a
+  collector waits for it, so a delete that lands late is not a failure of
+  its own, and a collector that acts on an old bound is GcStaleOn.
 
   What is modelled:
    - A store of entries by key.  A create is put-if-absent.  Delete is allowed.
@@ -60,7 +66,7 @@
    ReaderValidate 5: after folding / applying, re-read the newest map and
                    retry when any position read is below the watermark.
 *)
-EXTENDS Naturals, Sequences, FiniteSets, TLC
+EXTENDS Naturals, Sequences, FiniteSets, TLC, ObjectStore
 
 CONSTANTS Writers, ColdReaders, Refreshers, Gcs, Branches, RB, NoWriter
 CONSTANTS MaxPos, MaxEp, MaxCommits, MaxFlushes, MaxRaises, MaxSeq, MaxPuts,
@@ -119,12 +125,20 @@ TombOf(e) == IF TombPosture = "digest"
              THEN Entry(Rec("tomb", RB, 0, e.rec.id, 0, FALSE, <<>>, 0, 0), GenBM, 0)
              ELSE TombE
 
-NoReq == [w |-> NoWriter, t |-> "none", key |-> <<0, 0>>, e |-> TombE,
-          ver |-> 0, ep |-> 0, fl |-> 0, br |-> RB, bt |-> 0,
-          re |-> 0]   \* re: which sending of the same create this is (0 the first)
-PutReq(w, k, e) == [NoReq EXCEPT !.w = w, !.t = "put", !.key = k, !.e = e, !.bt = clk]
-CasReq(w, t, b, v, ep, fl) ==
-  [NoReq EXCEPT !.w = w, !.t = t, !.br = b, !.ver = v, !.ep = ep, !.fl = fl]
+\* The writer's own label of a request (ObjectStore.tla: the store never reads it).
+\*   t   what the request is: "put" (an entry), "casclaim" or "casraise" (a write of `ctl`)
+\*   bt  the clock when a create was prepared
+\*   re  which sending of the same create this is (0 the first)
+\*   br, ep, fl  the branch, the new epoch and the new floor of a CAS
+NoWhat == [t |-> "none", br |-> RB, ep |-> 0, fl |-> 0, bt |-> 0, re |-> 0]
+NoReq == Req("none", NoWriter, NoWhat, <<0, 0>>, NoOld, NoOld)
+\* A writer creates the entry e at key k.
+LogCreate(w, k, e) == CreateReq(w, [NoWhat EXCEPT !.t = "put", !.bt = clk], k, e)
+\* A writer replaces `ctl` as it read it by `new`.
+CtlName == "ctl"
+CtlObj == (CtlName :> ctl)
+CtlReplace(w, t, b, new, ep, fl) ==
+  ReplaceReq(w, [NoWhat EXCEPT !.t = t, !.br = b, !.ep = ep, !.fl = fl], CtlName, ctl, new)
 NoOp == [kind |-> "none", br |-> RB, id |-> GenId]
 NoRep == [st |-> "none", late |-> FALSE, valid |-> FALSE, post |-> FALSE]
 
@@ -241,33 +255,35 @@ Plan(w, op) ==
                     snap |-> IF isSnap THEN n + 1 ELSE bmb.snap,
                     cov |-> bmb.cov, ep |-> bmb.ep]]
       IN IF room /\ fold.ok
-         THEN Mk(TRUE, FALSE, PutReq(w, <<NS(mine), n + 1>>,
-                                     Entry(rec, nbm, E.fl)))
+         THEN Mk(TRUE, FALSE, LogCreate(w, <<NS(mine), n + 1>>,
+                                        Entry(rec, nbm, E.fl)))
          ELSE NoPlan
   ELSE IF op.kind = "claim" THEN
     IF adm >= MaxEp \/ (mine = adm /\ adm > 0) THEN NoPlan
     ELSE IF FixCas
-         THEN Mk(TRUE, FALSE, CasReq(w, "casclaim", b, ctl.ver, adm + 1, 0))
+         THEN Mk(TRUE, FALSE, CtlReplace(w, "casclaim", b,
+                                         [ctl EXCEPT !.ver = @ + 1, !.ep[b] = adm + 1], adm + 1, 0))
          ELSE LET rec == Rec("claim", b, adm, op.id, 0, FALSE, <<>>, adm + 1, 0)
                   nbm == [E.bm EXCEPT ![b] = [bmb EXCEPT !.ep = adm + 1]]
-              IN IF room THEN Mk(TRUE, FALSE, PutReq(w, <<NS(adm), n + 1>>,
-                                                      Entry(rec, nbm, E.fl)))
+              IN IF room THEN Mk(TRUE, FALSE, LogCreate(w, <<NS(adm), n + 1>>,
+                                                         Entry(rec, nbm, E.fl)))
                  ELSE NoPlan
   ELSE IF op.kind = "flush" THEN
     IF bmb.head > bmb.cov /\ room
     THEN LET rec == Rec("ckpt", b, 0, op.id, 0, FALSE, <<>>, 0, bmb.head)
              nbm == [E.bm EXCEPT ![b] = [bmb EXCEPT !.cov = bmb.head]]
-         IN Mk(TRUE, FALSE, PutReq(w, <<NS(adm), n + 1>>, Entry(rec, nbm, E.fl)))
+         IN Mk(TRUE, FALSE, LogCreate(w, <<NS(adm), n + 1>>, Entry(rec, nbm, E.fl)))
     ELSE NoPlan
   ELSE \* raise
     IF FixCas THEN
       IF BmW(E.bm) > ctl.fl
-      THEN Mk(TRUE, FALSE, CasReq(w, "casraise", b, ctl.ver, 0, BmW(E.bm)))
+      THEN Mk(TRUE, FALSE, CtlReplace(w, "casraise", b,
+                                      [ctl EXCEPT !.ver = @ + 1, !.fl = BmW(E.bm)], 0, BmW(E.bm)))
       ELSE NoPlan
     ELSE IF FixFloorLog /\ BmW(E.bm) > E.fl /\ room
     THEN LET rec == Rec("floor", b, 0, op.id, 0, FALSE, <<>>, 0, BmW(E.bm))
-         IN Mk(TRUE, FALSE, PutReq(w, <<NS(adm), n + 1>>,
-                                   Entry(rec, E.bm, BmW(E.bm))))
+         IN Mk(TRUE, FALSE, LogCreate(w, <<NS(adm), n + 1>>,
+                                      Entry(rec, E.bm, BmW(E.bm))))
     ELSE NoPlan
 
 KindOK(kind) ==
@@ -328,18 +344,18 @@ Retry(w) ==
 
 \* The store processes one in-flight request, whenever it likes.
 LandPut(req) ==
-  LET k == req.key  p == k[2]  e == req.e  r == e.rec
+  LET k == req.name  p == k[2]  e == req.val  r == e.rec
       nw == NewestPos
-      free == k \notin DOMAIN log
+      free == Lands(log, req)
       valid == free /\ p = nw + 1 /\ NameValid(k)
       late == r.kind = "commit" /\ r.ep < gEpoch[r.br]
       post == gEpoch[r.br] >= 1 /\ deleted
       rep == IF free THEN [st |-> "ok", late |-> late, valid |-> valid, post |-> post]
              ELSE [NoRep EXCEPT !.st = "exists"]
-      waiting == wSt[req.w] = "Waiting" /\ wReq[req.w] = req
+      waiting == wSt[req.from] = "Waiting" /\ wReq[req.from] = req
   IN
   /\ net' = net \ {req}
-  /\ log' = IF free THEN log @@ (k :> e) ELSE log
+  /\ log' = Apply(log, req)
   /\ landTick' = IF free THEN (k :> clk) @@ landTick ELSE landTick
   /\ landInfo' = IF free THEN (k :> rep) @@ landInfo ELSE landInfo
   /\ truth' = IF valid /\ r.kind = "commit"
@@ -350,38 +366,35 @@ LandPut(req) ==
                 THEN [closeAt EXCEPT ![r.ep] = p] ELSE closeAt
   /\ holeTry' = (holeTry \/ p <= nw \/ ~NameValid(k))
   /\ zombieLanded' = (zombieLanded \/ (free /\ ~valid))
-  /\ wSt' = IF waiting THEN [wSt EXCEPT ![req.w] = "Replied"] ELSE wSt
-  /\ wRep' = IF waiting THEN [wRep EXCEPT ![req.w] = rep] ELSE wRep
+  /\ wSt' = IF waiting THEN [wSt EXCEPT ![req.from] = "Replied"] ELSE wSt
+  /\ wRep' = IF waiting THEN [wRep EXCEPT ![req.from] = rep] ELSE wRep
   /\ UNCHANGED <<ctl, clk, acked, ackedClaims, deleted, refused, falseLost, cntV, crV, fV, gcV,
                  wEp, wOp, wReq, wTry, wRetry, wSeq>>
 
 LandCas(req) ==
-  LET match == ctl.ver = req.ver
-      claim == req.t = "casclaim"
-      nctl == IF claim
-              THEN [ctl EXCEPT !.ver = @ + 1, !.ep[req.br] = req.ep]
-              ELSE [ctl EXCEPT !.ver = @ + 1, !.fl = req.fl]
+  LET match == Lands(CtlObj, req)
+      claim == req.what.t = "casclaim"
       rep == [st |-> IF match THEN "ok" ELSE "stale", late |-> FALSE,
               valid |-> match, post |-> FALSE]
-      waiting == wSt[req.w] = "Waiting" /\ wReq[req.w] = req
+      waiting == wSt[req.from] = "Waiting" /\ wReq[req.from] = req
   IN
   /\ net' = net \ {req}
-  /\ ctl' = IF match THEN nctl ELSE ctl
-  /\ gEpoch' = IF match /\ claim THEN [gEpoch EXCEPT ![req.br] = req.ep] ELSE gEpoch
-  /\ wSt' = IF waiting THEN [wSt EXCEPT ![req.w] = "Replied"] ELSE wSt
-  /\ wRep' = IF waiting THEN [wRep EXCEPT ![req.w] = rep] ELSE wRep
+  /\ ctl' = Apply(CtlObj, req)[CtlName]
+  /\ gEpoch' = IF match /\ claim THEN [gEpoch EXCEPT ![req.what.br] = req.what.ep] ELSE gEpoch
+  /\ wSt' = IF waiting THEN [wSt EXCEPT ![req.from] = "Replied"] ELSE wSt
+  /\ wRep' = IF waiting THEN [wRep EXCEPT ![req.from] = rep] ELSE wRep
   /\ UNCHANGED <<log, clk, landTick, truth, closeAt, landInfo, acked, ackedClaims, deleted,
                  holeTry, zombieLanded, refused, falseLost, cntV, crV, fV, gcV,
                  wEp, wOp, wReq, wTry, wRetry, wSeq>>
 
 Land(req) == /\ req \in net
-             /\ IF req.t = "put" THEN LandPut(req) ELSE LandCas(req)
+             /\ IF req.op = "create" THEN LandPut(req) ELSE LandCas(req)
 
 \* The checks a writer makes after its create landed and before it acknowledges.
 AckOK(req) ==
-  LET E == NewestE  p == req.key[2]  r == req.e.rec IN
-  IF req.t # "put" THEN TRUE
-  ELSE IF FixAge /\ clk - req.bt < AgeD THEN TRUE   \* fast path: no extra request
+  LET E == NewestE  p == req.name[2]  r == req.val.rec IN
+  IF req.op # "create" THEN TRUE
+  ELSE IF FixAge /\ clk - req.what.bt < AgeD THEN TRUE   \* fast path: no extra request
   ELSE /\ (~FixAge \/ p >= BmW(E.bm))
        /\ (~FixAge \/ r.kind # "commit" \/ E.bm[r.br].ep <= r.ep)
        /\ (~FixAge \/ r.kind # "claim" \/ E.bm[r.br].ep <= r.new)
@@ -393,8 +406,8 @@ AckOK(req) ==
 
 HandleReply(w) ==
   /\ wSt[w] = "Replied"
-  /\ LET rep == wRep[w]  req == wReq[w]  r == req.e.rec  op == wOp[w] IN
-     IF rep.st = "exists" /\ req.t = "put" /\ req.re > 0 /\ TombPosture = "digest" THEN
+  /\ LET rep == wRep[w]  req == wReq[w]  r == req.val.rec  op == wOp[w] IN
+     IF rep.st = "exists" /\ req.op = "create" /\ req.what.re > 0 /\ TombPosture = "digest" THEN
         \* a second put answered "already present": the first may be what is there.  Read it.
         /\ wSt' = [wSt EXCEPT ![w] = "Unknown"]
         /\ wRep' = [wRep EXCEPT ![w] = NoRep]
@@ -413,16 +426,16 @@ HandleReply(w) ==
                        wEp, wOp, wReq, wTry, wRetry, wSeq>>
      ELSE IF AckOK(req) THEN
         /\ acked' = IF op.kind = "commit"
-                    THEN acked \cup {[id |-> r.id, br |-> r.br, pos |-> req.key[2],
+                    THEN acked \cup {[id |-> r.id, br |-> r.br, pos |-> req.name[2],
                                       ep |-> r.ep, late |-> rep.late,
                                       valid |-> rep.valid, post |-> rep.post]}
                     ELSE acked
         /\ ackedClaims' = IF op.kind = "claim"
                           THEN ackedClaims \cup {[br |-> op.br, new |->
-                                  IF req.t = "put" THEN r.new ELSE req.ep, w |-> w]}
+                                  IF req.op = "create" THEN r.new ELSE req.what.ep, w |-> w]}
                           ELSE ackedClaims
         /\ wEp' = IF op.kind = "claim"
-                  THEN [wEp EXCEPT ![w][op.br] = IF req.t = "put" THEN r.new ELSE req.ep]
+                  THEN [wEp EXCEPT ![w][op.br] = IF req.op = "create" THEN r.new ELSE req.what.ep]
                   ELSE wEp
         /\ Abandon(w)
         /\ UNCHANGED <<log, ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, deleted,
@@ -438,7 +451,7 @@ HandleReply(w) ==
 \* Lost acknowledgement / client timeout: the writer stops waiting.
 Timeout(w) ==
   /\ LossyAck
-  /\ wSt[w] \in {"Waiting", "Replied"} /\ wReq[w].t = "put"
+  /\ wSt[w] \in {"Waiting", "Replied"} /\ wReq[w].op = "create"
   /\ wSt' = [wSt EXCEPT ![w] = "Unknown"]
   /\ wRep' = [wRep EXCEPT ![w] = NoRep]
   /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wEp, wOp, wReq, wTry,
@@ -451,10 +464,10 @@ Timeout(w) ==
 \*  - nothing is there: send the same create again, a bounded number of times.
 ReadBack(w) ==
   /\ wSt[w] = "Unknown"
-  /\ LET req == wReq[w]  k == req.key
+  /\ LET req == wReq[w]  k == req.name
          there == k \in DOMAIN log
-         mine == there /\ (log[k] = req.e
-                           \/ (TombPosture = "digest" /\ IsTomb(log[k]) /\ log[k].rec.id = req.e.rec.id))
+         mine == there /\ (log[k] = req.val
+                           \/ (TombPosture = "digest" /\ IsTomb(log[k]) /\ log[k].rec.id = req.val.rec.id))
      IN
      IF mine THEN
         /\ wSt' = [wSt EXCEPT ![w] = "Replied"]
@@ -467,7 +480,7 @@ ReadBack(w) ==
         /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wEp, wOp, wReq, wTry,
                        wRetry, wSeq>>
      ELSE IF wRetry[w] < MaxRetries THEN
-        /\ LET again == [req EXCEPT !.re = wRetry[w] + 1] IN
+        /\ LET again == [req EXCEPT !.what.re = wRetry[w] + 1] IN
            /\ net' = net \cup {again}
            /\ wReq' = [wReq EXCEPT ![w] = again]
         /\ wSt' = [wSt EXCEPT ![w] = "Waiting"]
@@ -488,15 +501,22 @@ Crash(w) ==
 \* ------------------------------------------------------------ GC
 DelSet(B) == {k \in ValidNames : k[2] < B /\ ~IsTomb(log[k])
                    /\ (~FixAge \/ clk - landTick[k] >= AgeD)}
-ApplyDel(D) ==
-  IF FixTombstone
-  THEN [k \in DOMAIN log |-> IF k \in D THEN TombOf(log[k]) ELSE log[k]]
-  ELSE [k \in DOMAIN log \ D |-> log[k]]
+\* The collector's request for the entry at k: an overwrite by its tombstone if the entry is
+\* still the one it read (FixTombstone), else a delete.
+GcReq(g, k) ==
+  LET what == [NoWhat EXCEPT !.t = "gc"] IN
+  IF FixTombstone THEN ReplaceReq(g, what, k, log[k], TombOf(log[k]))
+                  ELSE DeleteReq(g, what, k)
+\* Requests for distinct names land in any order to the same store.
+RECURSIVE ApplyEach(_, _)
+ApplyEach(s, R) == IF R = {} THEN s
+                   ELSE LET r == CHOOSE x \in R : TRUE IN ApplyEach(Apply(s, r), R \ {r})
+ApplyDel(g, D) == ApplyEach(log, {GcReq(g, k) : k \in D})
 
 GcAtomic(g) ==
   /\ GcAtomicOn /\ gcSt[g] = "idle" /\ gcRuns[g] < MaxGcRuns
   /\ DelSet(GcBoundNow) # {}
-  /\ log' = ApplyDel(DelSet(GcBoundNow))
+  /\ log' = ApplyDel(g, DelSet(GcBoundNow))
   /\ deleted' = TRUE
   /\ gcRuns' = [gcRuns EXCEPT ![g] = @ + 1]
   /\ UNCHANGED <<ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
@@ -512,7 +532,7 @@ GcRead(g) ==
 GcDelOne(g, k) ==
   /\ gcSt[g] = "hold"
   /\ k \in DelSet(gcBound[g])
-  /\ log' = ApplyDel({k})
+  /\ log' = ApplyDel(g, {k})
   /\ deleted' = TRUE
   /\ UNCHANGED <<ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
                  holeTry, zombieLanded, falseLost, refused, cntV, wV, crV, fV, gcV>>
@@ -667,7 +687,7 @@ TypeOK ==
   /\ \A b \in Branches : gEpoch[b] \in Epochs /\ ctl.ep[b] \in Epochs
   /\ \A w \in Writers : wSt[w] \in {"Idle", "Waiting", "Replied", "Unknown", "Retry"}
   /\ \A w \in Writers : \A b \in Branches : wEp[w][b] \in Epochs
-  /\ \A x \in net : x.t \in {"put", "casclaim", "casraise"}
+  /\ \A x \in net : x.what.t \in {"put", "casclaim", "casraise"}
   \* every operation sends at most MaxPuts creates, each at most MaxRetries + 1 times
   /\ Cardinality(net) <= Cardinality(Writers) * MaxSeq * MaxPuts * (MaxRetries + 1)
 
@@ -736,7 +756,8 @@ EStr(e) == <<e.rec.kind, e.rec.id, e.rec.ep, e.rec.prev, e.rec.new, e.rec.upto,
              e.rec.snap, e.bm[RB].head, e.bm[RB].snap, e.bm[RB].cov, e.bm[RB].ep, e.fl>>
 TraceView ==
   [ log |-> [k \in DOMAIN log |-> EStr(log[k])],
-    net |-> {<<r.w, r.t, r.key, EStr(r.e), r.ver, r.ep, r.fl>> : r \in net},
+    net |-> {<<r.from, r.what.t, r.name, IF r.op = "create" THEN EStr(r.val) ELSE r.val,
+               r.what.ep, r.what.fl>> : r \in net},
     ctl |-> ctl, clk |-> clk,
     writer |-> [w \in Writers |-> <<wSt[w], wEp[w][RB], wOp[w].kind, wOp[w].id>>],
     acked |-> {<<a.id, a.pos, a.ep, a.late, a.valid>> : a \in acked},

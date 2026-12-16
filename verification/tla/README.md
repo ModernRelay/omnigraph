@@ -103,6 +103,10 @@ What `both` compares:
 | Fails an invariant, an action property or a temporal property | Both fail, and name the same property. TLC does not name a violated temporal property, so `check.py` runs TLC again once for each `PROPERTY` alone and compares the set of those that fail | The counts and the trace: a run stops at its first violation, and which state that is depends on the order of the search |
 | Random simulation | Both pass, or both name the same invariant or action property | Everything else: the two checkers share no random generator, so they walk different behaviours, and a simulation has no state count. A pass only says that neither found a violation in its walks. TLC checks no temporal property in simulation |
 
+TLC 1.7.4 does not read the `ALIAS` line of a configuration (RfcLog's compact
+trace view), so `check.py` gives TLC a copy without it. That changes how a
+counterexample prints, not what is checked.
+
 A configuration marked `\* tlc: skip <why>` is not run with TLC, and `check.py`
 prints it. A difference is a finding: it is a bug in a checker, in a model
 that the checkers read differently, or in the comparison. It fails the run, and
@@ -192,9 +196,14 @@ late create cannot land there. A model that adds `cleanup` of `__manifest`
 versions must check that again.
 
 `RfcLog` describes a design, so it has no `MIRRORS` path and no code to
-compare with. It keeps its own store and in-flight requests, written before
-`ObjectStore.tla`; they state the same failures, and moving it onto the shared
-module is open. The digest of an entry is modelled as its request identity, so
+compare with. It sends every create and every conditional write of a writer as
+an `ObjectStore.tla` request, and keeps two stores (`log`, the entries by key,
+and `ctl`, the one object of the compare-and-swap fix) and one set of
+requests in flight. The collector's delete, or its overwrite by a tombstone, is
+a request too (`DeleteReq`, added to `ObjectStore.tla` for it: a delete lands
+like any request and frees the name), but it lands in the step the collector
+sends it. A delete that lands late is not modelled: a collector that acts on a
+bound it read earlier (`tomb_stale`) is the nearest case. The digest of an entry is modelled as its request identity, so
 the model assumes two different entries never share a digest. No passing configuration checks the four reader
 properties (`ColdFoldExact`, `RefreshPrefix`, `RefreshNoRegress`, and
 `ColdMonotone`, which no configuration here checks): they are shown failing
