@@ -46,16 +46,20 @@ out.
    longer exists. A red run after such a change means the model and the code
    must be compared again; change the model in the same pull request when
    the protocol changes.
-5. **Two tiers.** A pull request runs every configuration except those
-   marked `ci: skip`. The nightly run of `tla.yml` runs all of them
-   (`check.sh --full`). Every planted failure is in the first tier.
+5. **Two tiers, sized to the runner.** A pull request runs every
+   configuration except those marked `ci: skip`. The nightly run of `tla.yml`
+   adds those (`check.sh --full`). Every planted failure is in the first
+   tier. `check.sh` prints each run's peak memory: a CI runner has 16 GB, so
+   a configuration that needs more is marked `ci: manual`, states its
+   measured size, and runs only with `check.sh --manual`.
 
 ## Run
 
 ```sh
 npm install -g everystate@0.4.6
 verification/tla/check.sh                # the pull-request tier
-verification/tla/check.sh --full         # every configuration
+verification/tla/check.sh --full         # adds the nightly configurations
+verification/tla/check.sh --full --manual   # every configuration (needs up to 21 GB)
 verification/tla/check.sh WriterFence    # one model
 cd verification/tla/WriterFence && everystate -workers auto -config WriterFence_main.cfg WriterFence.tla
 ```
@@ -69,6 +73,7 @@ A configuration is `<Model>/<Model>_<name>.cfg`. Its comment lines:
 | `\* expect: 13 Name` | The action or temporal property `Name` fails |
 | `\* run: simulate num=N seed=S depth=D` | Random simulation with that seed, not enumeration |
 | `\* ci: skip <why>` | Left out of the pull-request tier |
+| `\* ci: manual <why>` | Left out of both tiers: it needs more memory than a CI runner has. `check.sh --manual` runs it |
 | `\* unplanted: Name <why>` | `Name` needs no failing configuration |
 
 ## Configurations
@@ -91,9 +96,8 @@ stops waiting, unless stated.
 |---|---|---|
 | `main` | pass | safety with every write landing at any later time |
 | `live` | pass | three processes, four restarts: some process serves again (`Progress`) |
-| `live_late` | pass, nightly | `live` with one sender that stops waiting |
-| `sim` | pass | three processes, 20,000 random behaviours |
-| `3procs` | pass, nightly | three processes, exhaustive |
+| `live_late` | pass, manual | `live` with one sender that stops waiting: 3,242,297 states and 21 GB, more than a CI runner holds |
+| `sim` | pass | three processes, 20,000 random behaviours. Three processes with a late sender were not enumerated: the run passed 45 GB and was stopped |
 | `noClaim` / `sim_noClaim` | `NoInterleave` fails | the world before #1528: no epoch claim, so a deposed writer keeps publishing (A, B, A) |
 | `noEpoch` | `EpochMonotone` fails | publish without `assert_writer_epoch` |
 | `noStamp` | `RowsMonotone` fails | a claim that ignores the admission stamp lets a deposed owner lower the row's admission |

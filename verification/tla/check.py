@@ -9,6 +9,7 @@ to expect and how to run it:
     \\* expect: 13 Progress          this action or temporal property fails
     \\* run: simulate num=N seed=S depth=D   random simulation, not enumeration
     \\* ci: skip <why>               left out unless --full is given
+    \\* ci: manual <why>             left out unless --manual is given (no CI runner holds it)
     \\* unplanted: TypeOK <why>      this property needs no failing configuration
 
 Three rules are checked besides the expected results:
@@ -22,7 +23,7 @@ Three rules are checked besides the expected results:
    code runs the models.
 3. One fault model. A model that EXTENDS ObjectStore links to the one copy.
 
-Usage: check.py [--full] [--list] [Model ...]
+Usage: check.py [--full] [--manual] [--list] [Model ...]
 """
 
 import json
@@ -56,8 +57,8 @@ class Config:
                 self.failure = words[1] if len(words) > 1 else None
             elif key == "run" and words and words[0] == "simulate":
                 self.simulate = dict(word.split("=") for word in words[1:])
-            elif key == "ci" and words and words[0] == "skip":
-                self.skip = True
+            elif key == "ci" and words and words[0] in ("skip", "manual"):
+                self.skip = words[0]
             elif key == "unplanted":
                 self.unplanted.add(words[0])
         # The properties this configuration checks.
@@ -126,6 +127,7 @@ def mirror_problems(model, directory):
 def main(argv):
     sys.stdout.reconfigure(line_buffering=True)  # a run that is killed still shows how far it got
     full = "--full" in argv
+    manual = "--manual" in argv
     listing = "--list" in argv
     chosen = [arg for arg in argv if not arg.startswith("--")]
     models = sorted(name for name in os.listdir(HERE)
@@ -152,8 +154,8 @@ def main(argv):
                 failed = True
             if config.problems():
                 continue
-            if config.skip and not full:
-                print(f"SKIP {config.name} (ci: skip; runs with --full)")
+            if (config.skip == "skip" and not full) or (config.skip == "manual" and not manual):
+                print(f"SKIP {config.name} (ci: {config.skip}; runs with --{'full' if config.skip == 'skip' else 'manual'})")
                 ran_all = ran_all and config.expect == 0
                 continue
             if listing:
