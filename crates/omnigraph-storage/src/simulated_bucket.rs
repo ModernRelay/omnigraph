@@ -21,6 +21,7 @@ use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
@@ -80,6 +81,83 @@ pub struct SimulatedBucket {
     objects: InMemory,
     raw: Mutex<BTreeSet<String>>,
     observe: Option<fn(&'static str, &str)>,
+    log: Option<Arc<WriteLog>>,
+}
+
+/// One write the bucket answered, as the bucket saw it.
+#[derive(Debug, Clone)]
+pub struct LoggedWrite {
+    /// `create` (put if absent), `cas` (replace if the version matches), `put`
+    /// (write whatever is there) or `delete`.
+    pub method: &'static str,
+    pub key: String,
+    /// Whether the bucket took the write: a create of an existing key and a
+    /// replace of a changed one are answered and not applied.
+    pub applied: bool,
+    /// The bytes the request carried, when [`WriteLog::new`]'s filter chose its key.
+    pub body: Option<Bytes>,
+}
+
+/// What a [`WriteLog`] holds, in the order the bucket answered.
+#[derive(Debug, Clone)]
+pub enum Logged {
+    Write(LoggedWrite),
+    /// A line the test put into the order: what its own process did between
+    /// two writes (a crash, a sender that stopped waiting).
+    Note(String),
+}
+
+/// The writes a bucket answered and the notes its test added, in one order: a
+/// recording of the one bucket every process of a test shares. It changes no
+/// answer. The order is the order the bucket answered in, which is the order
+/// the writes took effect in on the single thread a DST universe runs on.
+#[derive(Debug)]
+pub struct WriteLog {
+    entries: Mutex<Vec<Logged>>,
+    keep_body: fn(&str) -> bool,
+}
+
+impl WriteLog {
+    /// A log that keeps the bytes of the writes whose key `keep_body` accepts.
+    pub fn new(keep_body: fn(&str) -> bool) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::default(),
+            keep_body,
+        })
+    }
+
+    /// Put `note` into the order.
+    pub fn note(&self, note: impl Into<String>) {
+        self.push(Logged::Note(note.into()));
+    }
+
+    /// Everything logged so far.
+    pub fn entries(&self) -> Vec<Logged> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn push(&self, entry: Logged) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(entry);
+    }
+
+    fn keeps(&self, key: &str) -> bool {
+        (self.keep_body)(key)
+    }
+
+    fn write(&self, method: &'static str, key: &str, applied: bool, body: Option<Bytes>) {
+        self.push(Logged::Write(LoggedWrite {
+            method,
+            key: key.to_owned(),
+            applied,
+            body,
+        }));
+    }
 }
 
 /// The guard of one [`SimulatedBucket::answer_to`]: dropping it frees the names.
@@ -108,11 +186,26 @@ impl SimulatedBucket {
         provider: Provider,
         observe: Option<fn(&'static str, &str)>,
     ) -> Arc<Self> {
+        Self::build(provider, observe, None)
+    }
+
+    /// A bucket that records each write it answers and whether it applied it
+    /// (see [`WriteLog`]).
+    pub fn with_write_log(provider: Provider, log: Arc<WriteLog>) -> Arc<Self> {
+        Self::build(provider, None, Some(log))
+    }
+
+    fn build(
+        provider: Provider,
+        observe: Option<fn(&'static str, &str)>,
+        log: Option<Arc<WriteLog>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             provider,
             objects: InMemory::new(),
             raw: Mutex::default(),
             observe,
+            log,
         })
     }
 
@@ -317,17 +410,23 @@ impl ObjectStore for SimulatedBucket {
         payload: PutPayload,
         options: PutOptions,
     ) -> Result<PutResult> {
-        self.request(
-            match &options.mode {
-                PutMode::Create => "create",
-                PutMode::Update(_) => "cas",
-                PutMode::Overwrite => "put",
-            },
-            Some(location),
-        );
+        let method = match &options.mode {
+            PutMode::Create => "create",
+            PutMode::Update(_) => "cas",
+            PutMode::Overwrite => "put",
+        };
+        self.request(method, Some(location));
         let options = self.compared(options)?;
-        let result = self.objects.put_opts(location, payload, options).await?;
-        Ok(reported_write(self.provider, result))
+        let body = self
+            .log
+            .as_ref()
+            .filter(|log| log.keeps(location.as_ref()))
+            .map(|_| Bytes::from(payload.clone()));
+        let result = self.objects.put_opts(location, payload, options).await;
+        if let Some(log) = &self.log {
+            log.write(method, location.as_ref(), result.is_ok(), body);
+        }
+        Ok(reported_write(self.provider, result?))
     }
 
     async fn put_multipart_opts(
@@ -359,11 +458,15 @@ impl ObjectStore for SimulatedBucket {
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
         let observe = self.observe;
+        let log = self.log.clone();
         self.objects.delete_stream(
             locations
                 .inspect_ok(move |path| {
                     if let Some(observe) = observe {
                         observe("delete", path.as_ref());
+                    }
+                    if let Some(log) = &log {
+                        log.write("delete", path.as_ref(), true, None);
                     }
                 })
                 .boxed(),
@@ -500,6 +603,68 @@ mod tests {
         );
         drop(names);
         assert!(bucket(Provider::S3, "simulated-names-a").is_none());
+    }
+
+    /// The log holds each write in the order the bucket answered it, whether it applied, the
+    /// bytes of the keys it was asked to keep, and the notes of the test between them.
+    #[tokio::test]
+    async fn a_write_log_records_each_answer_in_order() {
+        let log = WriteLog::new(|key| key.ends_with(".json"));
+        let bucket = SimulatedBucket::with_write_log(Provider::S3, log.clone());
+        let state = Path::from("graph/state.json");
+        let data = Path::from("graph/data.lance");
+
+        bucket
+            .put_opts(&state, PutPayload::from("one"), PutMode::Create.into())
+            .await
+            .unwrap();
+        log.note("between");
+        let refused = bucket
+            .put_opts(&state, PutPayload::from("two"), PutMode::Create.into())
+            .await;
+        assert!(matches!(
+            refused,
+            Err(object_store::Error::AlreadyExists { .. })
+        ));
+        let version = bucket.head(&state).await.unwrap();
+        bucket
+            .put_opts(
+                &state,
+                PutPayload::from("three"),
+                replace(version.e_tag.as_deref(), None),
+            )
+            .await
+            .unwrap();
+        bucket.put(&data, PutPayload::from("bytes")).await.unwrap();
+        bucket.delete(&data).await.unwrap();
+
+        let seen: Vec<String> = log
+            .entries()
+            .into_iter()
+            .map(|entry| match entry {
+                Logged::Write(write) => format!(
+                    "{} {} {} {:?}",
+                    write.method,
+                    write.key,
+                    write.applied,
+                    write
+                        .body
+                        .map(|body| String::from_utf8(body.to_vec()).unwrap()),
+                ),
+                Logged::Note(note) => format!("note {note}"),
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                r#"create graph/state.json true Some("one")"#,
+                "note between",
+                r#"create graph/state.json false Some("two")"#,
+                r#"cas graph/state.json true Some("three")"#,
+                "put graph/data.lance true None",
+                "delete graph/data.lance true None",
+            ]
+        );
     }
 
     fn replace(e_tag: Option<&str>, version: Option<&str>) -> PutOptions {

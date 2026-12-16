@@ -4,3 +4,4 @@
 
 mod lane_b;
 mod torn_init;
+mod writer_fence_trace;

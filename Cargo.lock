@@ -5663,6 +5663,7 @@ dependencies = [
  "bytes",
  "ctor",
  "futures",
+ "lance",
  "lance-io",
  "object_store 0.14.2",
  "omnigraph-cluster",
