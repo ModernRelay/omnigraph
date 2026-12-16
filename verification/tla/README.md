@@ -91,9 +91,9 @@ Measured with a warm build, pinned to 4 cores (`taskset -c 0-3`), on the
 default 16 seeds and 5 directed universes: recording takes 7 s and validating
 takes 53 s (a recording is 0.1 to 10 s, the slowest, seed 7, 53 s and 299 MB:
 the checker keeps every state the unrecorded steps could have reached, and a
-zombie owner that goes on makes many). The 200 seeds from 1000 take 1,176
-CPU-seconds, about 5 minutes on 4 cores, and 202 of their 205 recordings
-conform (the other three are `F1`). `selftest` takes about 2 minutes and each
+zombie owner that goes on makes many). The 200 seeds from 1000 take 1,205
+CPU-seconds, about 5 minutes on 4 cores, and all 205 recordings conform.
+`selftest` takes about 2 minutes and each
 mutant about 2 minutes (a rebuild of the catalog crate and the crates above
 it, 40 s, then the recording and its validation). The cold build of the `dst`
 test graph is the cost that matters in CI (`dst.yml` measures about 30 minutes
@@ -102,8 +102,10 @@ uncached); the workflow caches it.
 Why `trace.py` is beside `check.py`: a configuration of `check.py` is one
 checker run with a fixed expectation. A trace run needs a build of the code,
 a recording per seed and a mapping, and its expectations are about the code
-(a recording that fails today is a [finding](#findings), not a planted
-failure). The two share the model and its `MIRRORS`.
+(a recording of the code that the model rejects is a mismatch to settle, in
+the model or the code, never a planted failure). The two share the model and
+its `MIRRORS`. Every recording of unmodelled code must conform, and an event
+the model has no step for (`Unmodelled` in `map.py`) fails the run.
 
 What the validation of `WriterFence` observes, and what it does not:
 
@@ -129,20 +131,6 @@ its own Init: a ledger generation `g` is `g - G0` and a `__manifest` version
 `v` is `v - V0 + 1`. The lock record in place when serving begins (the
 operator's, released) is the model's process `p0`, which holds the lock at
 version 1 and has crashed.
-
-### Findings
-
-Every mismatch that validation finds is a line of `FINDINGS` in
-[`WriterFence/trace/map.py`](WriterFence/trace/map.py) until the model or the
-code changes. A finding is a shape of recording (a predicate over its notes):
-`trace.py check` expects a recording of that shape to be rejected, and fails
-when one conforms (the finding is gone: delete the line) and when a recording
-of no known shape is rejected (a new mismatch). A recording of a known shape
-is not checked for a second mismatch, because the checker reports the first.
-
-| Finding | Shape | Which side differs |
-|---|---|---|
-| `F1` | an owner that never claimed claims `main` after a later owner took the lease and stamped the ledger, and before that owner claims (directed universe `late-claim`; 3 of 205 recordings of the 200-seed fleet) | The code lets the claim land: `assert_writer_epoch` compares the manifest's admission row with the claimer's, and nothing in `claim_writer_epoch` reads the cluster ledger (`guard_stamp` in `prepare_claim` checks the storage-format stamp of `__manifest`, not the ledger's). The model's `ClaimRead` requires `ledgerGen = adm[p]`, with the comment "guard_stamp (the stamp is still mine)", so it forbids the claim: the model is stricter than the code, and its comment names the wrong check. With that conjunct removed, `WriterFence_main.cfg` still passes (1,831,472 states, every property), so the code's behaviour is safe at the model's bounds: the later owner's claim fences the deposed one. The model's `noStamp` variant drops both conjuncts, so it also drops the admission comparison the code has. The change that closes it is the model's: drop the conjunct (and re-plant `noStamp` on the admission comparison alone), or add the ledger read to the claim if the stricter rule is wanted |
 
 ### Proof that it can fail
 
@@ -225,7 +213,7 @@ Measured on the models of this directory, with the nightly job's four cores
 - Every configuration that both checkers enumerate and that passes has the same
   number of distinct states and of generated states: `RecordGate_post`,
   `RecordGate_post_live`, `RecordGate_unfair` (221), `WriterFence_live`
-  (52,094), `WriterFence_unfair` (52,094) and `WriterFence_main` (1,781,062).
+  (52,094), `WriterFence_unfair` (52,094) and `WriterFence_main` (1,831,472).
   Every failing configuration fails in both checkers with the same property.
   `WriterFence_sim` passes and `WriterFence_sim_noClaim` fails
   `NoInterleave` in both. The counts of a failing run differ, as stated above;
@@ -264,7 +252,7 @@ stops waiting, unless stated.
 | `sim` | pass | three processes, 20,000 random behaviours. Three processes with a late sender were not enumerated: the run passed 45 GB and was stopped |
 | `noClaim` / `sim_noClaim` | `NoInterleave` fails | the world before #1528: no epoch claim, so a deposed writer keeps publishing (A, B, A) |
 | `noEpoch` | `EpochMonotone` fails | publish without `assert_writer_epoch` |
-| `noStamp` | `RowsMonotone` fails | a claim that ignores the admission stamp lets a deposed owner lower the row's admission |
+| `noStamp` | `RowsMonotone` fails | a claim that ignores the admission the manifest records lets a deposed owner lower the row's admission |
 | `leaseOnly` | `UniqueVersions` fails | fencing by the lease alone (blind puts): heartbeat is not a fence |
 | `leaseOnly_holder` | `SingleEpochHolder` fails | the same variant: two processes claim one epoch |
 | `unheard` | `NothingLandsUnheard` fails | not a promise: shows the model reaches a write that takes effect after its sender crashed or stopped waiting |
@@ -278,7 +266,22 @@ release, branches other than `main`, table-data writes, and every delete:
 `cleanup` and branch-tombstone deletes are documented unfenced windows. With
 no delete, a `__manifest` version name is never free again, which is why a
 late create cannot land there. A model that adds `cleanup` of `__manifest`
-versions must check that again.
+versions must check that again. It also leaves out two things the code
+allows and the trace validation has to avoid: a claim by a process that
+already claimed (every claim is a takeover; here a process claims once, from
+`bound`, and a fenced process cannot claim again) and a publish by a process
+that never claimed (allowed on a branch no one claimed; a serving process
+claims first). A mutant whose effect needs either is therefore rejected by
+every variant, and `trace.py mutants` asks only that the variant allow one of
+the rejected recordings.
+
+A claim is checked against the row's admission alone: nothing in the claim
+reads the cluster ledger. Trace validation found that the first version of
+`ClaimRead` also required the ledger stamp to be the claimer's, which the code
+never checks (`guard_stamp` is the storage-format stamp of `__manifest`). The
+model was stricter than the code; the conjunct is gone, every property still
+holds, and a deposed owner whose successor has stamped and not yet claimed can
+claim, as it can in the code.
 
 `RecordGate` does not use `ObjectStore.tla`. Every step of it is one hold of
 the in-process gate that reads the record and writes it by compare-and-swap,

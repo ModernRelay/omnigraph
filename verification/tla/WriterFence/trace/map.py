@@ -263,26 +263,3 @@ MUTATIONS = [
     ("admission-lowers", _admission_lowers, None),
 ]
 
-
-# Findings: (name, what the recording does, text). A recording that has the shape and is rejected is
-# the finding reproduced; one that has the shape and conforms means the model or the code changed and
-# the finding is gone; one that is rejected and has no shape is new. The shape is checked on the
-# recording's notes, not on the checker's verdict. A recording with the shape of a finding is not
-# checked for other mismatches, because the checker reports the first.
-
-def _late_claim(lines):
-    """F1: an owner that never claimed claims after a later owner took the lease and stamped the
-    ledger, before that owner claims."""
-    stamped, claimed = [], set()
-    for line in lines:
-        note = line.get("note", {})
-        if note.get("event") == "lease_held":
-            stamped.append(note["who"])
-        elif note.get("event") == "claim_end" and note["ok"] and note["who"] not in claimed:
-            if any(later not in claimed for later in stamped[stamped.index(note["who"]) + 1:]):
-                return True
-            claimed.add(note["who"])
-    return False
-
-
-FINDINGS = [("F1", _late_claim)]

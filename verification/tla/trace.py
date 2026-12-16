@@ -11,7 +11,6 @@ supports it has a directory `<Model>/trace/` with:
   map.py            the event mapping: `observations(lines) -> (observations, constants)`, MODULE,
                     SPEC, HIDDEN and the hand-mutated recordings MUTATIONS
   <MODULE>.tla      the trace spec, beside links to the model and ObjectStore.tla
-  (map.py FINDINGS) the mismatches that are open: a recording of the shape of one must be rejected
   mutants/*.patch   optional: changes to the code that the model has a variant for (see `mutants`)
 
 Usage: trace.py check   <Model> [--seeds N] [--first-seed S] [--raw DIR] [--keep DIR]
@@ -56,7 +55,6 @@ class Model:
             if ":" in line:
                 key, value = line.split(":", 1)
                 self.source.setdefault(key.strip(), []).append(value.strip())
-        self.findings = getattr(self.map, "FINDINGS", [])
 
 
 def record(model, directory, seeds, first):
@@ -121,22 +119,13 @@ def validate(model, directory, variant=None, jobs=None):
     return dict(sorted(results.items(), key=lambda item: natural(item[0])))
 
 
-def finding(model, path):
-    """The open finding whose shape the recording at `path` has, if any."""
-    lines = [json.loads(line) for line in open(path)]
-    return next((name for name, shape in model.findings if shape(lines)), None)
-
-
 def report(model, results, show=True):
-    """Print each verdict; -> the recordings whose verdict is not the expected one. A recording that
-    has the shape of an open finding is expected to be rejected, any other to conform."""
+    """Print each verdict; -> the recordings that do not conform: the code is the truth, so a
+    recording of the code that the model rejects is a mismatch to settle, not to list."""
     unexpected = []
     for seed, (verdict, seconds, detail, path) in results.items():
-        known = finding(model, path)
-        want = "rejected" if known else "conforms"
-        good = verdict == want
-        print(f"{'ok  ' if good else 'FAIL'} {seed} {verdict} {seconds:.1f}s {detail.splitlines()[0] if verdict == 'conforms' else ''}"
-              + (f"  (finding {known}: rejected as expected)" if known and good else ""))
+        good = verdict == "conforms"
+        print(f"{'ok  ' if good else 'FAIL'} {seed} {verdict} {seconds:.1f}s {detail.splitlines()[0] if verdict == 'conforms' else ''}")
         if not good:
             unexpected.append(seed)
             if show:
@@ -241,8 +230,6 @@ def mutants(model, args):
             results = validate(model, directory, jobs=args.jobs)
         finally:
             git("apply", "-R", patch)
-        # A recording with the shape of an open finding is rejected without the change: it says nothing about it.
-        results = {seed: r for seed, r in results.items() if not finding(model, r[3])}
         rejected = {seed: r for seed, r in results.items() if r[0] == "rejected"}
         other = {seed: r for seed, r in results.items() if r[0] not in ("conforms", "rejected")}
         print(f"  {len(rejected)} of {len(results)} recordings rejected by `main`; seeds {sorted(rejected)}")
