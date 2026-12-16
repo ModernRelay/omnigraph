@@ -776,6 +776,14 @@ SanityNoRefusedAck    == refused = 0
 SanityNoColdReturn    == returned = {}
 SanityNoAckAfterTakeoverAndGc == \A a \in acked : ~a.post
 SanityNoHoleAfterTakeoverGc == ~(holeTry /\ deleted /\ \E b \in Branches : gEpoch[b] >= 1)
+\* The reader paths that a passing configuration under FixTombstone relies on: a cold reader that
+\* returns a fold, a cold reader about to read a tombstone, a refreshing reader that applied an
+\* entry, and a refreshing reader about to apply a tombstone.  Without them a pass could mean
+\* only that the reader never got anywhere.
+AtTomb(p) == \E k \in DOMAIN log : k[2] = p /\ IsTomb(log[k])
+SanityNoColdAtTomb == \A r \in ColdReaders : ~(crSt[r] = "chase" /\ AtTomb(crCur[r]))
+SanityNoRefreshApplied == \A f \in Refreshers : fS[f] = 1
+SanityNoRefreshAtTomb == \A f \in Refreshers : ~(fSt[f] = "apply" /\ fList[f] # {} /\ AtTomb(Min(fList[f])))
 
 \* ----- Compact view used by TLC when printing counterexamples (ALIAS in the cfg).
 EStr(e) == <<e.rec.kind, e.rec.id, e.rec.ep, e.rec.prev, e.rec.new, e.rec.upto,
