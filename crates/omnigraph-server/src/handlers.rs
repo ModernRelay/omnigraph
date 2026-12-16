@@ -950,9 +950,9 @@ pub(crate) async fn server_index_status(
 )]
 /// Read the current snapshot of a branch.
 ///
-/// Returns the graph-manifest version plus per-dataset metadata (path,
-/// published dataset version, entity count) for every backing dataset on the
-/// branch. Defaults to `main` when `branch` is omitted. Read-only.
+/// Returns the effective graph commit, manifest version, and per-dataset
+/// metadata (path, published dataset version, entity count) from one pinned
+/// branch snapshot. Defaults to `main` when `branch` is omitted. Read-only.
 pub(crate) async fn server_snapshot(
     Extension(handle): Extension<GraphRequest>,
     actor: Option<Extension<AuthenticatedActor>>,
@@ -968,21 +968,16 @@ pub(crate) async fn server_snapshot(
             target_branch: None,
         },
     )?;
-    // One resolution: the stamp is read from the snapshot's own manifest
-    // version, so both halves of the response describe one graph version.
-    let (snapshot, internal_schema_version) = {
-        let db = &handle.engine;
-        let snapshot = db
-            .snapshot_of(ReadTarget::branch(branch.as_str()))
-            .await
-            .map_err(ApiError::from_omni)?;
-        let internal_schema_version = db
-            .internal_schema_version_at(&snapshot)
-            .await
-            .map_err(ApiError::from_omni)?;
-        (snapshot, internal_schema_version)
-    };
-    let output = snapshot_payload(&branch, &snapshot, internal_schema_version)
+    let db = &handle.engine;
+    let resolved = db
+        .resolved_target(ReadTarget::branch(branch.as_str()))
+        .await
+        .map_err(ApiError::from_omni)?;
+    let internal_schema_version = db
+        .internal_schema_version_at(&resolved.snapshot)
+        .await
+        .map_err(ApiError::from_omni)?;
+    let output = snapshot_payload(&branch, resolved, internal_schema_version)
         .map_err(|error| ApiError::internal(error.to_string()))?;
     Ok(Json(output))
 }

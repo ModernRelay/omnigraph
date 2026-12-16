@@ -4,7 +4,7 @@
 //! types; no transport, no server internals.
 
 use omnigraph::db::{
-    GraphCommit, GraphCommitKind, MergeOutcome, ReadTarget, SchemaApplyResult, Snapshot,
+    GraphCommit, GraphCommitKind, MergeOutcome, ReadTarget, ResolvedTarget, SchemaApplyResult,
 };
 use omnigraph::error::{MergeConflict, MergeConflictKind as EngineMergeConflictKind};
 use omnigraph::loader::{LoadExecuted, LoadMode, LoadOperatorExecuted, LoadOutcome, LoadResult};
@@ -458,6 +458,11 @@ pub struct SnapshotDatasetOutput {
 pub struct SnapshotOutput {
     pub graph_branch: String,
     pub graph_manifest_version: u64,
+    /// Effective graph head commit id from the same pinned manifest as the
+    /// datasets. A fresh branch reports its inherited commit. Omitted when
+    /// the snapshot has no graph commit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph_commit_id: Option<String>,
     /// The on-disk internal-schema (storage-format) version this graph's branch
     /// is stamped at. It may be below the version the binary writes (the
     /// `internal_schema_version` of `GET /healthz`): normal open serves a range
@@ -3481,9 +3486,14 @@ impl ErrorOutput {
 
 pub fn snapshot_payload(
     branch: &str,
-    snapshot: &Snapshot,
+    resolved: ResolvedTarget,
     internal_schema_version: u32,
 ) -> Result<SnapshotOutput, EntityTypeMappingError> {
+    let ResolvedTarget {
+        snapshot,
+        graph_commit_id,
+        ..
+    } = resolved;
     let mut entries: Vec<_> = snapshot.datasets().cloned().collect();
     entries.sort_by(|a, b| a.type_key.cmp(&b.type_key));
     let datasets = entries
@@ -3503,6 +3513,7 @@ pub fn snapshot_payload(
     Ok(SnapshotOutput {
         graph_branch: branch.to_string(),
         graph_manifest_version: snapshot.graph_manifest_version(),
+        graph_commit_id,
         internal_schema_version,
         datasets,
     })

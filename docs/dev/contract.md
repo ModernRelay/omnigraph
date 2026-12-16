@@ -454,6 +454,9 @@ the guide has the full rules and this page keeps the promise.
     from the view its first page fixed, whatever its branches did since. A
     page whose history was reclaimed is refused, never answered from
     another view.
+13. `read:13` `snapshot` reports the effective graph commit id, when present,
+    from the same pinned manifest as its dataset versions and entity counts.
+    A fresh branch reports the commit it inherited at the fork.
 
 Full rules: [queries](../user/queries/index.md),
 [traversal](../user/queries/traversal.md),

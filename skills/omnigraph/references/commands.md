@@ -34,7 +34,7 @@ prints the exact flags of the installed binary.
 | `alias` | — | Invoke an operator alias's stored read query |
 | `load` | — | Bulk-load JSONL; `--mode` is required. CSV loads are `load csv` statements run through `mutate` |
 | `branch` | `create` `list` `delete` `merge` `diff` `merge-base` | Manage graph branches; `diff` reviews what a branch changed since its merge base, `merge-base` prints that base |
-| `snapshot` | — | Show one branch's types, entity counts and dataset versions |
+| `snapshot` | — | Show one branch's graph commit, types, entity counts and dataset versions |
 | `export` | — | Stream a branch as JSONL, for backup or moving a graph |
 | `diff` | — | Net entity changes between two read targets (branch heads or graph commit ids) |
 | `blob` | `get` `stat` `put` `clear` | Read, inspect, replace or clear one Blob cell |
@@ -91,8 +91,10 @@ configuration and needs no graph, server or network.
 omnigraph snapshot --target $REPO --branch main --json
 ```
 
-Returns every node/edge type with entity counts and published dataset versions.
-Use it to verify a load or inspect the graph shape.
+Returns every node and edge type with entity counts and published dataset versions.
+Use `graph_commit_id` to identify the commit those counts reflect. A fresh
+branch reports the commit it inherited at the fork. JSON omits the field
+when the snapshot has no graph commit.
 
 ### `export` — full JSONL copy
 
