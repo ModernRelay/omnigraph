@@ -20,7 +20,8 @@ A record is `docs/decisions/<id>.md`, at most 5,000 bytes, in this shape:
 
 **Decides:** the choice, in one sentence.
 **Contract:** keeps E2, write:3; closes G2
-**Code:** `crates/omnigraph/src/exec/merge.rs`, `crates/omnigraph-catalog`
+**Code:** `crates/omnigraph/src/exec/merge.rs::MergeValidationBudget`, `crates/omnigraph-catalog`
+**Held by:** `crates/omnigraph/tests/integration/merge_truth_table.rs`
 **Cited as:** RFC 0067
 
 ## Context
@@ -44,8 +45,12 @@ observe, and what made the obvious design wrong.
 - **Decides** is one sentence a reader can act on without the rest.
 - **Contract** is a [contract line](../dev/contract.md#citing). A decision
   that no caller can observe says `none` and names the invariant it serves.
-- **Code** names the crates, modules or tests that own the decision. Every
-  path exists.
+- **Code** names the crates, modules or items that own the decision, as
+  [references](../dev/documentation.md#writing-a-page) the checker resolves.
+  Name the item where one type or function carries the decision.
+- **Held by** names the tests that fail when the decision is broken: a test
+  file, a `.gqt` case, or `path::test_name`. It is present when such a test
+  exists, and no test is named on the **Code** line.
 - **Cited as** is present only when code comments cite the decision by an
   older label, such as `RFC 0067`.
 - **Rejected** is the part no other document holds. Each item is an

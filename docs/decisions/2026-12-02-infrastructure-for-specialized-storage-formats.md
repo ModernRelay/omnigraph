@@ -2,7 +2,8 @@
 
 **Decides:** a storage change the one catalog writer cannot carry as data is built as a second `ManifestBatchPublisher` beside the first, chosen at one registered place, proven by a second corpus run, and kept out of the first's files.
 **Contract:** keeps E2, E4, E7
-**Code:** `crates/omnigraph-catalog/src/publisher_seam.rs`, `crates/omnigraph-catalog/src/lib.rs`, `crates/omnigraph/src/publisher_seam.rs`, `crates/omnigraph/tests/forbidden_apis.rs`, `crates/omnigraph-gqt/src/dst_runner.rs`, `.github/workflows/gq-logic-tests.yml`
+**Code:** `crates/omnigraph-catalog/src/publisher_seam.rs`, `crates/omnigraph-catalog/src/lib.rs`, `crates/omnigraph/src/publisher_seam.rs`, `crates/omnigraph-gqt/src/dst_runner.rs`, `.github/workflows/gq-logic-tests.yml`
+**Held by:** `crates/omnigraph/tests/forbidden_apis.rs`
 
 ## Context
 

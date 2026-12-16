@@ -2,7 +2,7 @@
 
 **Decides:** a `load csv` statement lowers to a physical plan (source, validation, fragment write) that the engine's executor runs and `explain` prints, with each validation check's access path chosen by cost and the whole statement's tracked memory bounded by `query_memory_bytes`.
 **Contract:** keeps E2, E3, E5, write:5, write:6
-**Code:** `crates/omnigraph-compiler/src/ir/load.rs`, `crates/omnigraph/src/loader/mod.rs` (`plan_load`, `load_csv_overwrite_plan`), `crates/omnigraph/src/engine/operators/csv_source.rs`, `crates/omnigraph/src/engine/operators/validate.rs`, `crates/omnigraph/src/engine/operators/fragment_sink.rs`, `crates/omnigraph/src/validate/plan.rs`, `crates/omnigraph/src/loader/read_reuse.rs`, `docs/user/queries/explain-load.md`
+**Code:** `crates/omnigraph-compiler/src/ir/load.rs`, `crates/omnigraph/src/loader/mod.rs::plan_load`, `crates/omnigraph/src/loader/mod.rs::load_csv_overwrite_plan`, `crates/omnigraph/src/engine/operators/csv_source.rs`, `crates/omnigraph/src/engine/operators/validate.rs`, `crates/omnigraph/src/engine/operators/fragment_sink.rs`, `crates/omnigraph/src/validate/plan.rs`, `crates/omnigraph/src/loader/read_reuse.rs`, `docs/user/queries/explain-load.md`
 
 ## Context
 

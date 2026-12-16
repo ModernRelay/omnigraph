@@ -71,7 +71,11 @@ request as the statement it summarizes.
 - State what is true now, in the present tense. A statement about the code
   is checked against the code before it is written.
 - Name a thing by what it is. A file path, a type or a test name is better
-  than a description of it.
+  than a description of it. Write a path from the repository root, in
+  backticks, and an item of a Rust file or crate as `path::item`:
+  `scripts/check-docs.py` fails a path that does not exist and an item its
+  source does not define, so a rename or a removal changes the page in the
+  same pull request.
 - Cite [the contract](contract.md#citing) by address (`E2`, `write:3`,
   `G2`) wherever a page relies on a promise. Do not restate the promise.
 - Do not cite a pull request, an issue, a date or a person as the reason for
@@ -330,12 +334,12 @@ not above the latest stable release ([release workflows](ci.md#release-workflows
 
 ### Release overviews
 
-The full changelog lives in the tagged `docs/releases/vX.Y.Z.md` snapshot.
+The full changelog lives in the tagged `docs/releases/v<version>.md` snapshot.
 Keep its source notes and snapshot intact. Resolve superseded advice against
 the tagged code when preparing the following copy for readers.
 
 - **GitHub release page.** Maintain the reading copy in
-  `docs/releases/vX.Y.Z-overview.md`. Open with a brief user benefit. Follow
+  `docs/releases/v<version>-overview.md`. Open with a brief user benefit. Follow
   with highlights and the breaking changes that need action. Name the affected
   users, what they should do and any consequence that matters before cutover.
   Link the readable tagged changelog and the relevant upgrade guides.

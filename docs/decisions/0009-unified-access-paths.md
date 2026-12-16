@@ -2,7 +2,8 @@
 
 **Decides:** CLI graph commands run through one `GraphClient` with an embedded and a remote variant, over wire types shared with the server in `omnigraph-api-types`, and an embedded-versus-remote parity matrix referees the two.
 **Contract:** keeps E6
-**Code:** `crates/omnigraph-cli/src/client.rs`, `crates/omnigraph-api-types`, `crates/omnigraph-server/src/api.rs`, `crates/omnigraph-cli/tests/integration/parity_matrix.rs`
+**Code:** `crates/omnigraph-cli/src/client.rs`, `crates/omnigraph-api-types`, `crates/omnigraph-server/src/api.rs`
+**Held by:** `crates/omnigraph-cli/tests/integration/parity_matrix.rs`
 **Cited as:** RFC 0009
 
 ## Context

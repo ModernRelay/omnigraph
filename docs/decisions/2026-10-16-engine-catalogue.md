@@ -2,7 +2,8 @@
 
 **Decides:** the engine describes its own operators, passes, settings, format versions and logical plan kinds as five read-only `@` node types, derived at query time from the values the binary executes with and queryable in GQ beside a graph's types or alone under the reserved scope `og_catalog`.
 **Contract:** keeps E6, E7; serves invariants 9 and 12
-**Code:** `crates/omnigraph/src/engine/catalogue.rs`, `crates/omnigraph-compiler/src/catalog/catalogue.rs`, `crates/omnigraph-planner/src/physical.rs`, `crates/omnigraph-planner/src/logical.rs`, `crates/omnigraph-planner/src/passes.rs`, `crates/omnigraph-planner/src/operation.rs`, `crates/omnigraph-planner/src/validate/source.rs`, `crates/omnigraph/tests/integration/catalogue.rs`, `crates/omnigraph-server/tests/integration/catalogue_routes.rs`, `crates/omnigraph-gqt/cases/catalogue`, `scripts/check-catalogue-docs.py`
+**Code:** `crates/omnigraph/src/engine/catalogue.rs`, `crates/omnigraph-compiler/src/catalog/catalogue.rs`, `crates/omnigraph-planner/src/physical.rs`, `crates/omnigraph-planner/src/logical.rs`, `crates/omnigraph-planner/src/passes.rs`, `crates/omnigraph-planner/src/operation.rs`, `crates/omnigraph-planner/src/validate/source.rs`, `crates/omnigraph-gqt/cases/catalogue`, `scripts/check-catalogue-docs.py`
+**Held by:** `crates/omnigraph/tests/integration/catalogue.rs`, `crates/omnigraph-server/tests/integration/catalogue_routes.rs`
 
 ## Context
 

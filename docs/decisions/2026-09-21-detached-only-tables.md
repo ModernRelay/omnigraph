@@ -2,7 +2,8 @@
 
 **Decides:** a pin's detached version is the table's version for its whole life: nothing promotes it onto linear history, and `cleanup` is Omnigraph's own tracing collector over `__manifest` pins.
 **Contract:** keeps E7, read:5, reclaim:1, reclaim:4, maintain:3
-**Code:** `crates/omnigraph/src/db/omnigraph/collector.rs`, `crates/omnigraph/src/db/omnigraph/optimize.rs`, `crates/omnigraph/src/db/omnigraph/promotion.rs`, `crates/omnigraph/src/changes/candidate_scan.rs`, `crates/omnigraph-core/src/staging.rs`, `crates/omnigraph-core/src/metadata.rs`, `crates/omnigraph/tests/integration/maintenance.rs`
+**Code:** `crates/omnigraph/src/db/omnigraph/collector.rs`, `crates/omnigraph/src/db/omnigraph/optimize.rs`, `crates/omnigraph/src/db/omnigraph/promotion.rs`, `crates/omnigraph/src/changes/candidate_scan.rs`, `crates/omnigraph-core/src/staging.rs`, `crates/omnigraph-core/src/metadata.rs`
+**Held by:** `crates/omnigraph/tests/integration/maintenance.rs`
 
 ## Context
 

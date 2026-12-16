@@ -2,7 +2,8 @@
 
 **Decides:** every graph write prepares against one captured branch authority without writer gates, revalidates that whole authority under ordered gates, and becomes visible through one `__manifest` publication, or prepares again.
 **Contract:** keeps E1, E2, E3, E5, write:3
-**Code:** `crates/omnigraph/src/db/omnigraph.rs` (`WriteTxn`, `WriteAuthorityToken`), `crates/omnigraph/src/db/reprepare.rs`, `crates/omnigraph/src/db/write_queue.rs`, `crates/omnigraph-catalog/src/publisher.rs`, `crates/omnigraph/tests/forbidden_apis.rs`
+**Code:** `crates/omnigraph/src/db/omnigraph.rs::WriteTxn`, `crates/omnigraph/src/db/omnigraph.rs::WriteAuthorityToken`, `crates/omnigraph/src/db/reprepare.rs`, `crates/omnigraph/src/db/write_queue.rs`, `crates/omnigraph-catalog/src/publisher.rs`
+**Held by:** `crates/omnigraph/tests/forbidden_apis.rs`
 **Cited as:** RFC 0022
 
 ## Context

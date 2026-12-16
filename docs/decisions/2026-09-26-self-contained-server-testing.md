@@ -2,7 +2,8 @@
 
 **Decides:** a GQT case that declares the `omnigraph-server` environment runs through a real HTTP server the harness provisions itself, under the case's own expectations, and its served verdict must equal its in-process verdict.
 **Contract:** none; serves invariant 13
-**Code:** `crates/omnigraph-gqt-core/src/runner_config.rs`, `crates/omnigraph-gqt/src/dst_runner.rs`, `crates/omnigraph-gqt-served/tests/gqt_served_conformance.rs`, `crates/omnigraph-gqt-served/tests/gqt_served_count.rs`, `crates/omnigraph-server/tests`
+**Code:** `crates/omnigraph-gqt-core/src/runner_config.rs`, `crates/omnigraph-gqt/src/dst_runner.rs`
+**Held by:** `crates/omnigraph-gqt-served/tests/gqt_served_conformance.rs`, `crates/omnigraph-gqt-served/tests/gqt_served_count.rs`, `crates/omnigraph-server/tests`
 
 ## Context
 

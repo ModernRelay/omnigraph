@@ -2,7 +2,8 @@
 
 **Decides:** every insertion into a keyed graph table carries Lance's exact-id key-existence filter, so two concurrent writes that insert one id cannot both commit.
 **Contract:** keeps E3, E4, E5, write:2, write:5
-**Code:** `crates/omnigraph/src/table_store.rs` (`stage_keyed_write`, `INSERT_ABSENCE_PROPERTY`), `crates/omnigraph/src/storage_layer.rs`, `crates/omnigraph/src/exec/staging.rs`, `crates/omnigraph/src/exec/merge.rs`, `crates/omnigraph-catalog/src/lib.rs`, `crates/omnigraph/tests/forbidden_apis.rs`, `crates/omnigraph/tests/lance_surface_guards.rs`
+**Code:** `crates/omnigraph/src/table_store.rs::stage_keyed_write`, `crates/omnigraph/src/table_store.rs::INSERT_ABSENCE_PROPERTY`, `crates/omnigraph/src/storage_layer.rs`, `crates/omnigraph/src/exec/staging.rs`, `crates/omnigraph/src/exec/merge.rs`, `crates/omnigraph-catalog/src/lib.rs`
+**Held by:** `crates/omnigraph/tests/forbidden_apis.rs`, `crates/omnigraph/tests/lance_surface_guards.rs`
 **Cited as:** RFC 0023
 
 ## Context

@@ -2,7 +2,8 @@
 
 **Decides:** a graph shallow clone is an object store below Lance that answers from a clone root and falls through to an unchanged base, with deletes of base objects recorded as durable whiteouts in a reserved `__clone` directory.
 **Contract:** keeps E1, E2, E4
-**Code:** `crates/omnigraph-storage/src/read_through.rs`, `crates/omnigraph-storage/src/read_through_contract.rs`, `crates/omnigraph-core/src/lance_access/read_through.rs`, `crates/omnigraph-cli/src/admission.rs`, `crates/omnigraph-cluster/src/store.rs`, `crates/omnigraph-server/src/main.rs`, `crates/omnigraph/tests/integration/shallow_clone.rs`, `crates/omnigraph-gqt/tests/fixtures/runner/clone`, `crates/omnigraph-bench/src/gqt_tests.rs`
+**Code:** `crates/omnigraph-storage/src/read_through.rs`, `crates/omnigraph-storage/src/read_through_contract.rs`, `crates/omnigraph-core/src/lance_access/read_through.rs`, `crates/omnigraph-cli/src/admission.rs`, `crates/omnigraph-cluster/src/store.rs`, `crates/omnigraph-server/src/main.rs`, `crates/omnigraph-bench/src/gqt_tests.rs`
+**Held by:** `crates/omnigraph/tests/integration/shallow_clone.rs`, `crates/omnigraph-gqt/tests/fixtures/runner/clone`
 
 ## Context
 

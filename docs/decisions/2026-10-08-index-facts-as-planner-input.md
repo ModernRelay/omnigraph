@@ -2,7 +2,8 @@
 
 **Decides:** the v2 planner reads the scalar index facts of every table a query reads from the pinned Lance manifest, records each root scan's access path as Lance's own plan-time answer, and execution replays that choice instead of re-deciding it.
 **Contract:** keeps E1, E7, read:11
-**Code:** `crates/omnigraph-planner/src/source.rs`, `crates/omnigraph-planner/src/scan_access.rs`, `crates/omnigraph-planner/src/logical.rs`, `crates/omnigraph-planner/src/cost.rs`, `crates/omnigraph/src/engine/plan_source.rs`, `crates/omnigraph/src/engine/plan_source/scan_access`, `crates/omnigraph/src/engine/graph.rs`, `crates/omnigraph-gqt/cases/v2/planner/issue_854_key_index_probe.gqt`
+**Code:** `crates/omnigraph-planner/src/source.rs`, `crates/omnigraph-planner/src/scan_access.rs`, `crates/omnigraph-planner/src/logical.rs`, `crates/omnigraph-planner/src/cost.rs`, `crates/omnigraph/src/engine/plan_source.rs`, `crates/omnigraph/src/engine/plan_source/scan_access`, `crates/omnigraph/src/engine/graph.rs`
+**Held by:** `crates/omnigraph-gqt/cases/v2/planner/issue_854_key_index_probe.gqt`
 
 ## Context
 

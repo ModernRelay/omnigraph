@@ -2,7 +2,8 @@
 
 **Decides:** a query returns only after the graph workers it registered have finished, a multi-table write refuses before any table effect when it passes an operation-wide byte allowance, and the engine is never disposed or reused while native work it cannot prove settled may remain.
 **Contract:** keeps E5
-**Code:** `crates/omnigraph/src/engine/context.rs`, `crates/omnigraph/src/engine/operators/memory.rs`, `crates/omnigraph/src/storage_layer.rs`, `crates/omnigraph-server/src/operations.rs`, `crates/omnigraph/tests/lance_surface_guards.rs`
+**Code:** `crates/omnigraph/src/engine/context.rs`, `crates/omnigraph/src/engine/operators/memory.rs`, `crates/omnigraph/src/storage_layer.rs`, `crates/omnigraph-server/src/operations.rs`
+**Held by:** `crates/omnigraph/tests/lance_surface_guards.rs`
 
 ## Context
 

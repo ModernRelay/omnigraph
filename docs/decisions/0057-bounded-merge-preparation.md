@@ -2,7 +2,7 @@
 
 **Decides:** a merge opens each existing target table from the source and target captures its attempt already accepted, and may prepare up to four non-Blob tables at once before effects, while validation, table effects and the one graph publication stay serial.
 **Contract:** keeps E1, E2, E5, merge:2, merge:3
-**Code:** `crates/omnigraph/src/exec/merge.rs` (`prepare_existing_merge_target`, `PreparedExistingMergeTarget`, `MergeValidationBudget`)
+**Code:** `crates/omnigraph/src/exec/merge.rs::prepare_existing_merge_target`, `crates/omnigraph/src/exec/merge.rs::PreparedExistingMergeTarget`, `crates/omnigraph/src/exec/merge.rs::MergeValidationBudget`
 **Cited as:** RFC 0057
 
 ## Context

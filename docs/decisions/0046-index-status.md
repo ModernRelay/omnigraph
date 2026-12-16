@@ -2,7 +2,8 @@
 
 **Decides:** index state is a read, derived from published state alone, that classifies every declared index into one of six states and never builds anything.
 **Contract:** keeps E6, E7, maintain:1, maintain:4
-**Code:** `crates/omnigraph/src/db/omnigraph/table_ops.rs`, `crates/omnigraph-api-types/src/lib.rs`, `crates/omnigraph-server/src/index_coverage.rs`, `crates/omnigraph-cli/src/commands/maintenance/mod.rs`, `crates/omnigraph-cli/src/upgrade.rs`, `crates/omnigraph/tests/integration/scalar_indexes.rs`
+**Code:** `crates/omnigraph/src/db/omnigraph/table_ops.rs`, `crates/omnigraph-api-types/src/lib.rs`, `crates/omnigraph-server/src/index_coverage.rs`, `crates/omnigraph-cli/src/commands/maintenance/mod.rs`, `crates/omnigraph-cli/src/upgrade.rs`
+**Held by:** `crates/omnigraph/tests/integration/scalar_indexes.rs`
 **Cited as:** RFC 0046
 
 ## Context

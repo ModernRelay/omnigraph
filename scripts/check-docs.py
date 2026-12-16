@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import html
 import re
 import subprocess
@@ -36,6 +37,7 @@ DECISION_BUDGET = 5_000
 
 DECISION_FILENAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.md")
 DECISION_FIELDS = ("Decides", "Contract", "Code")
+DECISION_OPTIONAL_FIELDS = ("Held by",)
 DECISION_SECTIONS = ("Context", "Decision", "Rejected")
 DECISION_FORBIDDEN = {
     r"(?<![\w/])#\d{2,}\b": "a decision record gives the reason, not an issue or pull request number",
@@ -43,6 +45,23 @@ DECISION_FORBIDDEN = {
     r"\b20\d\d-\d\d-\d\d(?![\w-])": "a decision record holds no dates; history is git",
     r"\bOmniGraph\b": "spell the product Omnigraph",
 }
+
+# A backticked `path` or `path::symbol` whose first component is a directory
+# of the repository is a reference, and it must resolve.
+REFERENCE = re.compile(r"`([^`\n]+)`")
+# A pattern or a placeholder names no single path.
+REFERENCE_PATTERN = re.compile(r"[*<>{}\[\]|$\s…]|\.\.\.")
+# Pages that name paths as they were.
+PAST_PATH_PAGES = ("docs/releases/", "changelog.d/", "benchmarks/deferred/")
+# Backticked text shaped like a repository path that is not one.
+NOT_REFERENCES = {
+    "tools/list": "an MCP method",
+    "docs/rfcs/": "the directory this checker refuses",
+}
+RUST_ITEM = (
+    r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern \"C\")\s+)*"
+    r"(?:fn|struct|enum|trait|type|const|static|mod|union|macro_rules!)\s+{}\b"
+)
 CONTRACT_KINDS = ("read", "write", "merge", "schema", "branch", "maintain", "reclaim")
 CONTRACT_COLUMNS = ("sees", "changes", "refuses", "cost")
 
@@ -245,12 +264,13 @@ def check_decisions(errors: list[str]) -> None:
         if not lines or not lines[0].startswith("# ") or lines[0].startswith("# RFC"):
             errors.append(f"{relative}: must open with '# Title', a noun phrase")
         fields: dict[str, str] = {}
-        for label in DECISION_FIELDS:
+        for label in (*DECISION_FIELDS, *DECISION_OPTIONAL_FIELDS):
             match = re.search(
                 rf"(?ms)^\*\*{label}:\*\* (.+?)(?=^\*\*[A-Z][a-z ]+:\*\* |^\s*$)", text
             )
             if match is None:
-                errors.append(f"{relative}: missing the '**{label}:**' line")
+                if label in DECISION_FIELDS:
+                    errors.append(f"{relative}: missing the '**{label}:**' line")
             else:
                 fields[label] = " ".join(match.group(1).split())
         for heading in DECISION_SECTIONS:
@@ -273,10 +293,17 @@ def check_decisions(errors: list[str]) -> None:
                 f"{relative}: Contract line cites no address; write 'none' and the invariant it serves"
             )
 
-        for raw in re.findall(r"`([^`]+)`", fields.get("Code", "")):
-            target = raw.split("::", 1)[0]
-            if "/" in target and not (ROOT / target).exists():
-                errors.append(f"{relative}: Code line names {raw}, which does not exist")
+        code = REFERENCE.findall(fields.get("Code", ""))
+        if "Code" in fields and not any(split_reference(raw) for raw in code):
+            errors.append(f"{relative}: Code line names no path in the repository")
+        for raw in code:
+            if is_test_reference(raw):
+                errors.append(
+                    f"{relative}: Code line names the test `{raw}`; a test goes on the '**Held by:**' line"
+                )
+        for raw in REFERENCE.findall(fields.get("Held by", "")):
+            if not is_test_reference(raw):
+                errors.append(f"{relative}: Held by line names `{raw}`, which is not a test")
 
         clean = strip_fenced_code(text)
         for pattern, reason in DECISION_FORBIDDEN.items():
@@ -284,6 +311,73 @@ def check_decisions(errors: list[str]) -> None:
             if match:
                 line = clean.count("\n", 0, match.start()) + 1
                 errors.append(f"{relative}:{line}: {reason}")
+
+
+@functools.cache
+def rust_sources(path: Path) -> tuple[str, ...]:
+    files = [path] if path.is_file() else sorted(path.rglob("*.rs"))
+    return tuple(file.read_text(encoding="utf-8") for file in files)
+
+
+def split_reference(raw: str) -> tuple[str, list[str]] | None:
+    """The path and symbol segments of a reference, or None for other text."""
+    path, _, symbol = raw.partition("::")
+    first = path.split("/", 1)[0]
+    if (
+        "/" not in path
+        or first in ("", ".", "..")
+        or raw in NOT_REFERENCES
+        or REFERENCE_PATTERN.search(raw)
+        or not (ROOT / first).is_dir()
+    ):
+        return None
+    return path, symbol.split("::") if symbol else []
+
+
+def reference_error(raw: str) -> str | None:
+    parts = split_reference(raw)
+    if parts is None:
+        return None
+    path, symbols = parts
+    target = ROOT / path
+    if not target.exists():
+        return f"names `{raw}`, which does not exist"
+    if not symbols:
+        return None
+    if target.is_file() and target.suffix != ".rs":
+        return f"names `{raw}`; a symbol resolves only in Rust source"
+    for symbol in symbols:
+        item = re.compile(RUST_ITEM.format(re.escape(symbol)))
+        if not any(item.search(source) for source in rust_sources(target)):
+            return f"names `{raw}`, but {path} defines no item `{symbol}`"
+    return None
+
+
+def is_test_reference(raw: str) -> bool:
+    parts = split_reference(raw)
+    if parts is None:
+        return False
+    path, symbols = parts
+    components = Path(path).parts
+    return (
+        "tests" in components
+        or components[-1] == "tests.rs"
+        or path.endswith(".gqt")
+        or "tests" in symbols
+    )
+
+
+def check_references(files: list[Path], errors: list[str]) -> None:
+    for path in files:
+        relative = path.relative_to(ROOT).as_posix()
+        if relative.startswith(PAST_PATH_PAGES):
+            continue
+        text = strip_fenced_code(path.read_text(encoding="utf-8"))
+        for match in REFERENCE.finditer(text):
+            error = reference_error(match.group(1))
+            if error:
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{relative}:{line}: {error}")
 
 
 def check_locations(files: list[Path], errors: list[str]) -> None:
@@ -406,6 +500,7 @@ def main() -> int:
     ]
     check_links(link_files, errors)
     check_decisions(errors)
+    check_references(files, errors)
     check_budgets(files, errors)
     check_conflict_markers(files, errors)
     check_user_boundary(files, errors)

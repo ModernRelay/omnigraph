@@ -2,7 +2,8 @@
 
 **Decides:** every graph-content table effect is a Lance detached commit staged from its manifest pin, and only the one `__manifest` publication that names it makes it visible.
 **Contract:** keeps E2, E4, E5
-**Code:** `crates/omnigraph-core/src/metadata.rs`, `crates/omnigraph-core/src/staging.rs`, `crates/omnigraph-core/src/instrumentation.rs` (`open_pinned_dataset`), `crates/omnigraph/src/table_store.rs`, `crates/omnigraph/src/db/legacy_sidecars.rs`, `crates/omnigraph/tests/detached_commit_matrix.rs`, `crates/omnigraph/tests/lance_surface_guards.rs`
+**Code:** `crates/omnigraph-core/src/metadata.rs`, `crates/omnigraph-core/src/staging.rs`, `crates/omnigraph-core/src/instrumentation.rs::open_pinned_dataset`, `crates/omnigraph/src/table_store.rs`, `crates/omnigraph/src/db/legacy_sidecars.rs`
+**Held by:** `crates/omnigraph/tests/detached_commit_matrix.rs`, `crates/omnigraph/tests/lance_surface_guards.rs`
 **Cited as:** RFC 0067
 
 ## Context

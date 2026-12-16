@@ -2,7 +2,8 @@
 
 **Decides:** `omnigraph-server` is the one MCP implementation: a stateless `/mcp` endpoint whose every tool calls the HTTP handler of its route, under the same actor and Cedar action, so policy alone decides what a credential can do.
 **Contract:** keeps E4, E5, E6, write:3
-**Code:** `crates/omnigraph-mcp`, `crates/omnigraph-server/src/mcp.rs`, `crates/omnigraph-server/src/challenge.rs`, `crates/omnigraph-server/tests/integration/mcp.rs`
+**Code:** `crates/omnigraph-mcp`, `crates/omnigraph-server/src/mcp.rs`, `crates/omnigraph-server/src/challenge.rs`
+**Held by:** `crates/omnigraph-server/tests/integration/mcp.rs`
 **Cited as:** RFC 0003
 
 ## Context

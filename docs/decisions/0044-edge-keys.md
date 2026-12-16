@@ -2,7 +2,8 @@
 
 **Decides:** an edge type may declare `@key(@src, @dst, ...)`, and a keyed edge's id is the canonical encoding of its key, so the same logical edge written on two branches is one entity that the merge converges or conflicts on.
 **Contract:** keeps E3, write:2, write:5, merge:1, merge:2, schema:3
-**Code:** `crates/omnigraph-compiler/src/schema/parser.rs`, `crates/omnigraph-compiler/src/catalog/schema_ir.rs`, `crates/omnigraph-compiler/src/catalog/schema_plan.rs`, `crates/omnigraph/src/exec/mutation.rs`, `crates/omnigraph/src/loader/mod.rs`, `crates/omnigraph/tests/integration/branching.rs`, `crates/omnigraph/tests/integration/validators.rs`, `crates/omnigraph/tests/integration/merge_truth_table.rs`
+**Code:** `crates/omnigraph-compiler/src/schema/parser.rs`, `crates/omnigraph-compiler/src/catalog/schema_ir.rs`, `crates/omnigraph-compiler/src/catalog/schema_plan.rs`, `crates/omnigraph/src/exec/mutation.rs`, `crates/omnigraph/src/loader/mod.rs`
+**Held by:** `crates/omnigraph/tests/integration/branching.rs`, `crates/omnigraph/tests/integration/validators.rs`, `crates/omnigraph/tests/integration/merge_truth_table.rs`
 **Cited as:** RFC 0044
 
 ## Context

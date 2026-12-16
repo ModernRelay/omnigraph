@@ -2,7 +2,8 @@
 
 **Decides:** a GQ traversal can select several edge types, by name (`(knows | likes)`) or by wildcard (`*`), and searches their combined neighbors as one traversal, with omitted hop bounds meaning exactly `{1,1}` and a shared finite traversal-work budget.
 **Contract:** keeps E1, E5, E7, read:1, read:3
-**Code:** `crates/omnigraph-compiler/src/traversal.rs`, `crates/omnigraph-compiler/src/ir/untyped.rs`, `crates/omnigraph-planner/tests/query_plan/edge_selections.rs`, `crates/omnigraph/src/engine/plan_source.rs`, `crates/omnigraph/src/engine/operators`, `crates/omnigraph-gqt/cases/issue_659_edge_selection_semantics.gqt`
+**Code:** `crates/omnigraph-compiler/src/traversal.rs`, `crates/omnigraph-compiler/src/ir/untyped.rs`, `crates/omnigraph/src/engine/plan_source.rs`, `crates/omnigraph/src/engine/operators`
+**Held by:** `crates/omnigraph-planner/tests/query_plan/edge_selections.rs`, `crates/omnigraph-gqt/cases/issue_659_edge_selection_semantics.gqt`
 
 ## Context
 

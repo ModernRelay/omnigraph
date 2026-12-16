@@ -2,7 +2,8 @@
 
 **Decides:** the HTTP API follows one written style, a table in [the HTTP API guide](../dev/http-api.md) that a test checks against the generated `openapi.json`, and every deviation is a named row, so an unlisted one fails CI.
 **Contract:** keeps E4, E6, write:3
-**Code:** `crates/omnigraph-server/tests/integration/openapi/conventions.rs`, `crates/omnigraph-api-types/src/operations.rs`, `crates/omnigraph-server/src/http_contract.rs`, `crates/omnigraph-server/src/handlers.rs`
+**Code:** `crates/omnigraph-api-types/src/operations.rs`, `crates/omnigraph-server/src/http_contract.rs`, `crates/omnigraph-server/src/handlers.rs`
+**Held by:** `crates/omnigraph-server/tests/integration/openapi/conventions.rs`
 
 ## Context
 

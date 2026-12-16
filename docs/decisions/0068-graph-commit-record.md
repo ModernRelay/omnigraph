@@ -2,7 +2,8 @@
 
 **Decides:** the offline storage upgrade writes every pre-upgrade graph commit once into immutable Lance files under `__history/legacy/`, found through flat digest-checked locator objects, so every old commit id stays addressable.
 **Contract:** keeps E7
-**Code:** `crates/omnigraph-catalog/src/history.rs`, `crates/omnigraph/src/db/upgrade.rs`, `crates/omnigraph/src/db/upgrade/tests.rs`, `crates/omnigraph-cli/tests/integration/crossversion_upgrade.rs`
+**Code:** `crates/omnigraph-catalog/src/history.rs`, `crates/omnigraph/src/db/upgrade.rs`
+**Held by:** `crates/omnigraph/src/db/upgrade/tests.rs`, `crates/omnigraph-cli/tests/integration/crossversion_upgrade.rs`
 **Cited as:** RFC 0068
 
 ## Context

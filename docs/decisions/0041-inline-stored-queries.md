@@ -2,7 +2,8 @@
 
 **Decides:** a graph serves both inline `.gq` source and named stored queries through the same engine path, and gates them by different Cedar actions, so policy can confine an agent to a reviewed set of stored queries.
 **Contract:** keeps E6, write:3
-**Code:** `crates/omnigraph-server/src/queries.rs`, `crates/omnigraph-server/src/handlers.rs`, `crates/omnigraph-policy/src/lib.rs`, `crates/omnigraph-server/tests/integration/stored_queries.rs`
+**Code:** `crates/omnigraph-server/src/queries.rs`, `crates/omnigraph-server/src/handlers.rs`, `crates/omnigraph-policy/src/lib.rs`
+**Held by:** `crates/omnigraph-server/tests/integration/stored_queries.rs`
 **Cited as:** RFC 0041
 
 ## Context

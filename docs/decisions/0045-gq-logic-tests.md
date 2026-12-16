@@ -2,7 +2,8 @@
 
 **Decides:** query behavior is tested by self-contained `.gqt` files run by a private test package, every fix carries a regression that CI checks for, and engine v2 is compared against a frozen engine v1.
 **Contract:** none; serves invariant 13
-**Code:** `crates/omnigraph-gqt`, `crates/omnigraph-gqt-core`, `crates/omnigraph-gqt-served`, `crates/omnigraph-reference-engine/tests/frozen.rs`, `scripts/check-fix-regression.py`, `.github/workflows/fix-regression-gate.yml`, `.github/workflows/gq-logic-tests.yml`
+**Code:** `crates/omnigraph-gqt`, `crates/omnigraph-gqt-core`, `crates/omnigraph-gqt-served`, `scripts/check-fix-regression.py`, `.github/workflows/fix-regression-gate.yml`, `.github/workflows/gq-logic-tests.yml`
+**Held by:** `crates/omnigraph-reference-engine/tests/frozen.rs`
 **Cited as:** RFC 0045
 
 ## Context

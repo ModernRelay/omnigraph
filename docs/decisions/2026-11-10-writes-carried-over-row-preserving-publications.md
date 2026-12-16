@@ -2,7 +2,8 @@
 
 **Decides:** a write whose branch moved only by commits that change no row (Lance `Rewrite` and `CreateIndex`) is re-anchored on the current head and rebased by Lance's own conflict resolver before its first effect, and any write sent back prepares again once under the branch's writer gates.
 **Contract:** keeps E1, E5, E7, write:3, maintain.changes
-**Code:** `crates/omnigraph/src/db/omnigraph.rs` (`revalidate_write_txn_carrying`, `row_preserving_tables`), `crates/omnigraph/src/table_store.rs` (`row_preserving_chain`, `rebase_staged_write`), `crates/omnigraph/src/db/reprepare.rs`, `crates/omnigraph/tests/failpoints.rs` (`issue_1331` tests), `crates/omnigraph/tests/lance_surface_guards.rs`
+**Code:** `crates/omnigraph/src/db/omnigraph.rs::revalidate_write_txn_carrying`, `crates/omnigraph/src/db/omnigraph.rs::row_preserving_tables`, `crates/omnigraph/src/table_store.rs::row_preserving_chain`, `crates/omnigraph/src/table_store.rs::rebase_staged_write`, `crates/omnigraph/src/db/reprepare.rs`
+**Held by:** `crates/omnigraph/tests/failpoints.rs::insert_overlapping_an_optimize_publication_does_not_reprepare_issue_1331`, `crates/omnigraph/tests/failpoints.rs::update_of_a_fragment_optimize_rewrote_meanwhile_prepares_again_under_the_gates_issue_1331`, `crates/omnigraph/tests/lance_surface_guards.rs`
 
 ## Context
 

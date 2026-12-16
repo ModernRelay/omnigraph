@@ -2,7 +2,8 @@
 
 **Decides:** a full-text index is used for search only when its own immutable artifact carries a certificate naming the supported analyzer generation, and an explicit branch-scoped rebuild is the only way to earn one for an old index.
 **Contract:** keeps E5, E7, read:4, read.refuses, maintain.changes, maintain:1
-**Code:** `crates/omnigraph-core/src/fts_compat.rs`, `crates/omnigraph-core/src/dataset_index.rs`, `crates/omnigraph/src/db/omnigraph/table_ops.rs`, `crates/omnigraph/src/table_store.rs`, `crates/omnigraph-cli/src/commands/maintenance/mod.rs`, `crates/omnigraph/tests/search.rs`, `crates/omnigraph/src/core_tests.rs`
+**Code:** `crates/omnigraph-core/src/fts_compat.rs`, `crates/omnigraph-core/src/dataset_index.rs`, `crates/omnigraph/src/db/omnigraph/table_ops.rs`, `crates/omnigraph/src/table_store.rs`, `crates/omnigraph-cli/src/commands/maintenance/mod.rs`, `crates/omnigraph/src/core_tests.rs`
+**Held by:** `crates/omnigraph/tests/search.rs`
 **Cited as:** RFC 0043
 
 ## Context

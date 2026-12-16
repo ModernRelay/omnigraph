@@ -2,7 +2,7 @@
 
 **Decides:** a publishing merge returns the commit its own publication produced, carried from the publisher to the caller, and never a commit re-read from history or the target head.
 **Contract:** keeps E4, merge.changes
-**Code:** `crates/omnigraph/src/db/omnigraph.rs` (`MergeResult`), `crates/omnigraph/src/exec/merge.rs`, `crates/omnigraph-api-types/src/lib.rs`, `crates/omnigraph-server/src/handlers.rs`, `crates/omnigraph-cli/src/client.rs`
+**Code:** `crates/omnigraph/src/db/omnigraph.rs::MergeResult`, `crates/omnigraph/src/exec/merge.rs`, `crates/omnigraph-api-types/src/lib.rs`, `crates/omnigraph-server/src/handlers.rs`, `crates/omnigraph-cli/src/client.rs`
 
 ## Context
 

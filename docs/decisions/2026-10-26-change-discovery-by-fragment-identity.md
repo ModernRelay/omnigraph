@@ -2,7 +2,8 @@
 
 **Decides:** a change read over a window with no adjacency proof skips identical fragments, pairs the remaining live rows by `_rowid` and skips those with equal update stamps, then runs the exact ordered merge over the candidates alone, but only where `from` is on `to`'s first-parent chain with no merge commit after it.
 **Contract:** keeps read:5, read:6, read:12
-**Code:** `crates/omnigraph/src/changes/row_identity.rs`, `crates/omnigraph/src/changes/candidate_scan.rs`, `crates/omnigraph-compiler/src/settings.rs`, `crates/omnigraph/tests/integration/changes_cost.rs`, `crates/omnigraph/tests/lance_surface_guards.rs`
+**Code:** `crates/omnigraph/src/changes/row_identity.rs`, `crates/omnigraph/src/changes/candidate_scan.rs`, `crates/omnigraph-compiler/src/settings.rs`
+**Held by:** `crates/omnigraph/tests/integration/changes_cost.rs`, `crates/omnigraph/tests/lance_surface_guards.rs`
 
 ## Context
 

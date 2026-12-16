@@ -2,7 +2,8 @@
 
 **Decides:** entity changes are derived on read from two pinned graph snapshots, in graph vocabulary, through one enumerator that the commit diff, the change feed, the baseline and the graph diff share, with a caller-owned cursor and no persisted change log.
 **Contract:** keeps E1, E5, read:5, read:6, read:7, read:12, E7
-**Code:** `crates/omnigraph/src/changes`, `crates/omnigraph/src/exec/merge.rs`, `crates/omnigraph/tests/integration/changes.rs`, `crates/omnigraph/tests/integration/changes_cost.rs`
+**Code:** `crates/omnigraph/src/changes`, `crates/omnigraph/src/exec/merge.rs`
+**Held by:** `crates/omnigraph/tests/integration/changes.rs`, `crates/omnigraph/tests/integration/changes_cost.rs`
 **Cited as:** RFC 0030
 
 ## Context

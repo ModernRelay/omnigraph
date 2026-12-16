@@ -2,7 +2,8 @@
 
 **Decides:** `omnigraph organization m2m-applications` administers the client applications that unattended workloads sign in as, and a disclosed client secret reaches exactly one place, a named owner-only file.
 **Contract:** keeps E6
-**Code:** `crates/omnigraph-cli/src/managed/organization/m2m_applications.rs`, `crates/omnigraph-cli/src/managed/organization/custody.rs`, `crates/omnigraph-cli/src/credential_sources/oauth.rs`, `crates/omnigraph-cli/tests/integration/cli_cluster.rs`
+**Code:** `crates/omnigraph-cli/src/managed/organization/m2m_applications.rs`, `crates/omnigraph-cli/src/managed/organization/custody.rs`, `crates/omnigraph-cli/src/credential_sources/oauth.rs`
+**Held by:** `crates/omnigraph-cli/tests/integration/cli_cluster.rs`
 
 ## Context
 
