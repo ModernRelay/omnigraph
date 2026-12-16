@@ -4,7 +4,7 @@
 //! means what the hand rewrite in this tree means.
 //!
 //! It reads the tree of the pinned GQ 2 commit
-//! (`GQ_2_SOURCE_COMMIT` in `ci.yml`) under `OMNIGRAPH_GQ_2_TREE`:
+//! (`gq-2` in `.github/predecessors.toml`) under `OMNIGRAPH_GQ_2_TREE`:
 //! every `.gqt` case of the GQT corpus and of the benchmark catalog (a
 //! workload with the schema of the fixture `benchmarks.yaml` pairs it with)
 //! and every `.gq` file beside a `.pg` of the same stem. Each query step
@@ -303,49 +303,6 @@ fn catalog_of(schema: &str) -> Option<Catalog> {
     build_catalog(&parse_schema(schema).ok()?).ok()
 }
 
-/// `source` with section 6's keyed-insert row applied: each `insert T { … }`
-/// over a type with `@key` written `replace T { … }`, which means what
-/// GQ 2's keyed `insert` meant. No refusal prints this fix, since
-/// `insert` is GQ 3 text too (a strict insert that fails with
-/// `key_conflict` on an existing key), so `lint --fix` leaves it; the test
-/// applies the row to tell that difference from any other.
-fn keyed_insert_as_replace(catalog: &Catalog, source: &str) -> Option<String> {
-    let keyed = |name: &str| {
-        catalog
-            .node_types
-            .get(name)
-            .is_some_and(|t| t.key.is_some())
-            || catalog
-                .edge_types
-                .get(name)
-                .is_some_and(|t| t.key.is_some())
-    };
-    let mut out = String::with_capacity(source.len());
-    let mut rest = source;
-    let mut changed = false;
-    while let Some(at) = rest.find("insert") {
-        let before = rest[..at].chars().next_back();
-        let after = &rest[at + "insert".len()..];
-        let name_start = after.len() - after.trim_start().len();
-        let name: String = after[name_start..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let statement = before.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-            && name_start > 0
-            && keyed(&name)
-            && after[name_start + name.len()..]
-                .trim_start()
-                .starts_with('{');
-        out.push_str(&rest[..at]);
-        out.push_str(if statement { "replace" } else { "insert" });
-        changed |= statement;
-        rest = after;
-    }
-    out.push_str(rest);
-    changed.then_some(out)
-}
-
 /// Each declaration of `source` that compiles, by name, in source order.
 fn typed(catalog: &Catalog, source: &str) -> Vec<(String, Result<CoreDecl, String>)> {
     match check_source(catalog, source) {
@@ -516,7 +473,6 @@ struct Counts {
     declarations: usize,
     no_counterpart: usize,
     ir_equal: usize,
-    keyed_insert: usize,
     listed: usize,
     commented: usize,
 }
@@ -664,18 +620,7 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
                     counts.ir_equal += 1;
                     continue;
                 }
-                Ok(hand) => {
-                    // Section 6's keyed-insert row, which no refusal prints.
-                    let replaced = keyed_insert_as_replace(&catalog, &text)
-                        .map(|t| typed(&catalog, &t))
-                        .and_then(|t| t.into_iter().find(|(n, _)| *n == name))
-                        .and_then(|(_, ir)| ir.ok());
-                    if replaced.as_ref() == Some(hand) {
-                        counts.keyed_insert += 1;
-                        continue;
-                    }
-                    "ir"
-                }
+                Ok(_) => "ir",
                 Err(_) => "counterpart-refused",
             };
             let key = Key {
@@ -736,12 +681,8 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
         counts.does_not_converge.len(),
     );
     println!(
-        "declarations compiled: {}; IR equal to the hand rewrite: {}; keyed `insert` left as $written (the hand rewrite's `replace`): {}; listed differences: {}; no counterpart: {}",
-        counts.declarations,
-        counts.ir_equal,
-        counts.keyed_insert,
-        counts.listed,
-        counts.no_counterpart
+        "declarations compiled: {}; IR equal to the hand rewrite: {}; listed differences: {}; no counterpart: {}",
+        counts.declarations, counts.ir_equal, counts.listed, counts.no_counterpart
     );
     for warning in &warnings {
         println!("warning: a difference no RFC rule sanctions: {warning}");

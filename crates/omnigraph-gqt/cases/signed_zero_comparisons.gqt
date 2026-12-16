@@ -139,8 +139,8 @@ p.slug: String
 
 --- mutate
 query mark_positive() {
-    match { $p: P, $p.f > -0.0 and $p.f <= 0.0 }
-    update $p set { tag: "positive" }
+    match { $x: P, $x.f > -0.0 and $x.f <= 0.0 }
+    update $x set { tag: "positive" }
 }
 
 --- expect affected: nodes=0 edges=0
@@ -154,7 +154,7 @@ query delete_integer_zero() {
 
 --- mutate
 query delete_negative_and_one() {
-    match { $p: P, $p.f in [-0.0, 1.0] } delete $p
+    match { $x: P, $x.f in [-0.0, 1.0] } delete $x
 }
 
 --- expect affected: nodes=1 edges=0

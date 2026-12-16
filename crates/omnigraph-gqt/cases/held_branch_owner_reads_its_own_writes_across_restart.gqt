@@ -36,7 +36,7 @@ p.name: String
 
 --- mutate
 query add_bob() {
-    replace Person { name: "bob", age: 40 }
+    insert Person { name: "bob", age: 40 }
 }
 
 --- expect affected: nodes=1 edges=0
@@ -71,7 +71,7 @@ p.name: String
 
 --- mutate
 query add_carol() {
-    replace Person { name: "carol", age: 50 }
+    insert Person { name: "carol", age: 50 }
 }
 
 --- expect affected: nodes=1 edges=0

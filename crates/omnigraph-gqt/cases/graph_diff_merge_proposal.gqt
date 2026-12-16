@@ -39,14 +39,14 @@ query age_alice() {
 
 --- mutate branch: feature
 query insert_carol() {
-    replace Person { name: "carol", age: 22 }
+    insert Person { name: "carol", age: 22 }
 }
 
 --- expect affected: nodes=1 edges=0
 
 --- mutate
 query insert_dave() {
-    replace Person { name: "dave", age: 50 }
+    insert Person { name: "dave", age: 50 }
 }
 
 --- expect affected: nodes=1 edges=0

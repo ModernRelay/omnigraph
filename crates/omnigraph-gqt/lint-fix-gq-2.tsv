@@ -1,7 +1,6 @@
 # GQ 2 declarations whose text `lint --fix` respells into a typed IR other than the hand rewrite's in this tree.
 # case<TAB>declaration<TAB>occurrence<TAB>aspect<TAB>reason<TAB>why; see crates/omnigraph-gqt/tests/integration/fix_gq_2.rs.
 # A reason starting with `open:` names a difference no RFC rule sanctions; the test prints it as a warning.
-# A keyed `insert` left as written, where the hand rewrite wrote section 6's `replace`, is recognized by the test and not listed.
 crates/omnigraph-gqt/cases/anti_join_negation_forms_agree.gqt	no_nonacme_employer	1	ir	map.not-coalesce	The fix writes `not coalesce($c.name = "Acme", false)`; the hand rewrite `not ($c.name = "Acme")`, the key `name` being non-null.
 crates/omnigraph-gqt/cases/bench_results_graph_queries.gqt	point_levels	1	ir	map.test-kept-where-written	The fix keeps the brace's test after its binding, where the hand rewrite wrote it later; the two plan alike.
 crates/omnigraph-gqt/cases/bench_results_graph_queries.gqt	points_at	1	ir	map.test-kept-where-written	The fix keeps the brace's test after its binding, where the hand rewrite wrote it later; the two plan alike.

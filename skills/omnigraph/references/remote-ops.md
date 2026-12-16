@@ -63,12 +63,12 @@ omnigraph export --target production --graph knowledge \
 ```
 
 For `load --from <base> --branch <review>`, inspect the review branch rather
-than assuming branch creation means the load landed. Strict inserts of unkeyed
-nodes and edges can duplicate on a blind retry. Mutation `insert` and
-`load --mode replace` upsert keyed nodes and keyed edges (`@key(@src, @dst, …)`)
-by their derived logical IDs;
-`load --mode insert` remains strict and reports an ID collision. Verification
-is still safer when the requested value matters.
+than assuming branch creation means the load landed. A repeated mutation
+`insert` or `load --mode insert` fails if the ID already exists. With a
+generated ID, a blind retry can create a duplicate. Verify the outcome
+before retrying. On a declared key, use `upsert` to preserve omitted
+properties or `replace` to write the whole row. A `replace` load on an
+unkeyed type needs a stable supplied ID to target the same row again.
 
 ## Conditional mutations
 

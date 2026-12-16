@@ -675,7 +675,7 @@ CI owner enrolls the complete corpus.
 GQ 3 replaced the query language in one break, and the corpus was respelled
 with it. `scripts/cross-version.py` makes "the respelled corpus answers as
 GQ 2 did" a check: for every `.gqt` case present at the pinned GQ 2
-commit (`GQ_2_SOURCE_COMMIT` in `ci.yml`, the merge base with `main`) and
+commit (`gq-2` in `.github/predecessors.toml`, the merge base with `main`) and
 in this tree, under the same path or one git's rename detection pairs, it runs
 the commit's text of the case with that commit's `omnigraph-gqt` and this
 tree's text with this tree's runner. GQ 2 text found after that commit,
@@ -705,11 +705,12 @@ the same message under the simulation is a warning, its later steps
 uncompared; any other run failure is an error.
 
 ```bash
-git worktree add --detach /tmp/gq2 <GQ_2_SOURCE_COMMIT>
+GQ_2_SOURCE_COMMIT="$(python3 scripts/predecessors.py commit gq-2)"
+git worktree add --detach /tmp/gq2 "$GQ_2_SOURCE_COMMIT"
 (cd /tmp/gq2 && cargo build --locked -p omnigraph-gqt --bin omnigraph-gqt --target-dir /tmp/gq2-target)
 cargo build --locked -p omnigraph-gqt --bin omnigraph-gqt
 python3 scripts/cross-version.py run --gq-2-runner /tmp/gq2-target/debug/omnigraph-gqt \
-  --current-runner target/debug/omnigraph-gqt --base-ref <GQ_2_SOURCE_COMMIT> --work /tmp/cross-version
+  --current-runner target/debug/omnigraph-gqt --base-ref "$GQ_2_SOURCE_COMMIT" --work /tmp/cross-version
 ```
 
 With `--measure`, each side also runs under `--measure`, and an aligned
@@ -737,8 +738,9 @@ this tree. A difference passes as a row of
 the test; an `open:` reason prints a warning, and a
 `map.test-kept-where-written` row is held to its claim: both texts are
 explained on an empty graph of the case's schema and their plans must be
-equal), and a row that matches nothing fails; a keyed `insert` the fix leaves, where the hand rewrite wrote the
-respelling map's `replace`, is recognized by applying that row. The in-tree
+equal). A row that matches nothing fails. The pinned commit already
+enforces create-only `insert`, so changing it to `replace` changes the IR
+and fails the comparison. The in-tree
 cases run on every run; without the pinned tree it skips that corpus and says
 so, and `OMNIGRAPH_REQUIRE_GQ_2=1` fails instead.
 

@@ -86,6 +86,42 @@ p.id: I64
 p.name: String
 p.age: I32?
 
+--- csv partial.csv
+id,age
+1,
+2,42
+
+--- mutate
+load csv "partial.csv" into node:Person mode upsert header
+
+--- expect ok
+
+--- csv short.csv
+id,name
+3,new
+
+--- mutate
+load csv "short.csv" into node:Person mode replace header
+
+--- expect ok
+
+--- query
+query partial() {
+    match { $p: Person }
+    return { $p.id, $p.name, $p.age }
+}
+
+--- expect unordered
+{"p.id": 1, "p.name": "alice"}
+{"p.id": 2, "p.name": "bob", "p.age": 42}
+{"p.id": 3, "p.name": "new"}
+{"p.id": 4, "p.name": "dave"}
+
+--- expect shape
+p.id: I64
+p.name: String
+p.age: I32?
+
 --- csv replace.csv
 id;name;age
 9;zed;1
@@ -16536,51 +16572,3 @@ query unchanged_after_cross_batch_edge_duplicate() {
 
 --- expect shape
 n: I64
-
---- csv partial_seed.csv
-id,name,age
-1,alice,31
-2,bob,41
-3,carol,52
-4,dave,
-
---- mutate
-load csv "partial_seed.csv" into node:Person mode overwrite header
-
---- expect ok
-
---- csv partial.csv
-id,age
-1,
-2,42
-
---- mutate
-load csv "partial.csv" into node:Person mode upsert header
-
---- expect ok
-
---- csv short.csv
-id,name
-3,new
-
---- mutate
-load csv "short.csv" into node:Person mode replace header
-
---- expect ok
-
---- query
-query partial() {
-    match { $p: Person }
-    return { $p.id, $p.name, $p.age }
-}
-
---- expect unordered
-{"p.id": 1, "p.name": "alice"}
-{"p.id": 2, "p.name": "bob", "p.age": 42}
-{"p.id": 3, "p.name": "new"}
-{"p.id": 4, "p.name": "dave"}
-
---- expect shape
-p.id: I64
-p.name: String
-p.age: I32?

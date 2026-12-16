@@ -52,7 +52,7 @@ query touch_p_twice() {
 
 --- mutate branch: b
 query insert_w() {
-    replace Person { name: "w", age: 0 }
+    insert Person { name: "w", age: 0 }
 }
 
 --- expect affected: nodes=1 edges=0

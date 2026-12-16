@@ -26,7 +26,7 @@ branch create feature
 
 --- mutate branch: feature
 query root_bob() as unattached branch {
-    replace Person { name: "bob", age: 41 }
+    insert Person { name: "bob", age: 41 }
 }
 
 --- expect affected: nodes=1 edges=0
@@ -53,7 +53,7 @@ query names_at_retired_root() {
 
 --- mutate
 query child_of_retired() as unattached branch on "${r}" {
-    replace Person { name: "carol", age: 52 }
+    insert Person { name: "carol", age: 52 }
 }
 
 --- expect error: not found: it expired

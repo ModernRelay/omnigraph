@@ -29,14 +29,14 @@ node Person {
 
 --- mutate
 query add_alice() {
-    replace Person { name: "alice", age: 30 }
+    insert Person { name: "alice", age: 30 }
 }
 
 --- expect affected: nodes=1 edges=0
 
 --- mutate
 query propose_bob() as commit {
-    replace Person { name: "bob", age: 41 }
+    insert Person { name: "bob", age: 41 }
 }
 
 --- expect affected: nodes=1 edges=0

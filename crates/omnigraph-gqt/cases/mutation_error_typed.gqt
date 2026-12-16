@@ -21,7 +21,7 @@ node Person {
 
 --- mutate
 query insert_missing_key($age: I32) {
-    replace Person { age: $age }
+    insert Person { age: $age }
 }
 
 --- params

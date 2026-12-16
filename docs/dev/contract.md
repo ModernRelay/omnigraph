@@ -515,7 +515,7 @@ Full rules: [queries](../user/queries/index.md),
    refused with `key_conflict` when the key exists; it never becomes
    another mode. `upsert` creates, or sets the properties it names and
    keeps the rest. `replace` creates, or writes the whole row, a nullable
-   property it omits becoming null. Both are refused on a type with no
+   property it omits becoming null. Both statements are refused on a type with no
    `@key`. A key or an endpoint cannot be updated (a type error): changing
    one deletes one entity and inserts another `G16`.
 3. `write:3` A write with a named head applies only if that commit is still
@@ -534,8 +534,9 @@ Full rules: [queries](../user/queries/index.md),
 5. `write:5` A `load` has a mode, named as the keyed writes are. `insert`
    refuses an id that exists. A load rejects duplicate declared keys.
    `upsert` requires a declared key and preserves omitted properties on a
-   match. `replace` writes whole rows. `overwrite` makes each type in the
-   batch exactly the batch's rows and leaves other types unchanged.
+   match. A `replace` load writes whole rows by id, even on an unkeyed type.
+   `overwrite` makes each type in the batch exactly the batch's rows and
+   leaves other types unchanged.
    The old names `append` and `merge` are refused, with `insert` and
    `replace` as the fix. Repeating a load targets the same entities only
    with a declared key or stable supplied ids. A generated id is fresh on
@@ -555,14 +556,14 @@ Full rules: [queries](../user/queries/index.md),
    route refuses the check. A check reports the same errors as a load for
    the steps it runs. It cannot predict staging or publication errors or
    a commit that lands between the check and the load. A load can set aside
-   the faults one record carries
-   (a line that does not parse; an unknown type or property; a missing
-   required property or key, except that under `upsert` an omitted property
-   of a new key refuses the load, since whether the stored entity keeps it
-   depends on the stored row; a value its type, `@range`, `@check` or an enum
-   refuses), and each edge to a node it set aside, up to a bound, and still
-   publish one commit of the accepted records; a load that sets aside every
-   record publishes none and says so. With more rejects than the bound, or with
+   faults confined to a record, including invalid syntax, unknown types or
+   properties, missing keys or required values, and violations of a type,
+   `@range`, `@check` or enum. An `upsert` can omit a required property
+   when a stored row supplies it. With `skip`, a new row missing that value
+   is rejected. Each rejected record and each edge to any rejected node
+   count separately against the bound.
+   The load publishes the accepted records in one commit. If none remain,
+   it publishes nothing and says so. With more rejects than the bound, or with
    any fault of the set as a whole (a duplicate key, an edge whose endpoint
    exists nowhere, a cardinality), it refuses and publishes nothing. It is
    refused with `overwrite`. Every JSONL door answers one report: how the load
@@ -752,7 +753,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | `G14` | `read:1`, `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
-| `G16` | `read:1`, `read:3`, `read:4`, `read:10`, `read.refuses`, `write:1`, `write:2`, `write:5`, `E6` | The engine serves GQ 2. A keyed `insert` replaces the whole row, and there is no `upsert` or `replace`; load modes are `append`, `merge` (whole-row) and `overwrite`. An assigned value is a constant (a literal, a parameter or `now()`), so an increment is a read followed by a write with a named head, and a write is a list of statements with no groups. Null sorts first ascending and last descending. Sorted rows tie by binding ids only, and groups that tie come back in no stated order. A hop range returns its start through its own self-loop. A float `sum` or `avg` adds in `F64` in the order rows arrive, and a grouped `min` or `max` over both zeros returns the one it met first. A past read is refused when a property it asks for was added or renamed since. A full-text search on a property that is not yet searchable is refused. There are no `nulls first` or `nulls last` options, and `= null` is a parse error. A write with a `match` needs only `change` | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
+| `G16` | `read:1`, `read:3`, `read:4`, `read:10`, `read.refuses`, `write:1`, `write:2`, `write:5`, `E6` | In the last release before the keyed write changes, a keyed `insert` replaces the whole row, and there is no `upsert` or `replace`; load modes are `append`, `merge` (whole-row) and `overwrite`. An assigned value is a constant (a literal, a parameter or `now()`), so an increment is a read followed by a write with a named head, and a write is a list of statements with no groups. Null sorts first ascending and last descending. Sorted rows tie by binding ids only, and groups that tie come back in no stated order. A hop range returns its start through its own self-loop. A float `sum` or `avg` adds in `F64` in the order rows arrive, and a grouped `min` or `max` over both zeros returns the one it met first. A past read is refused when a property it asks for was added or renamed since. A full-text search on a property that is not yet searchable is refused. There are no `nulls first` or `nulls last` options, and `= null` is a parse error. A write with a `match` needs only `change` | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 
 ## Decisions
 

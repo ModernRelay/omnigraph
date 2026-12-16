@@ -2,7 +2,7 @@
 """Compare every GQT case the GQ 2 merge base and this tree share.
 
 The GQ 2 side is the `omnigraph-gqt` runner built from the pinned merge
-base with main (`GQ_2_SOURCE_COMMIT` in `.github/workflows/ci.yml`); it
+base with main (`gq-2` in `.github/predecessors.toml`); it
 links that commit's engine, so it answers every case exactly as main did. The
 current side is this tree's runner. For each case path present at both
 commits, each side runs its own text of the case: the merge base's case with
@@ -81,6 +81,7 @@ BULLETS = {
     "results.full-text-index-required": "Results: a read that GQ 2 refused with `FullTextIndexRequired` returns rows.",
     "results.fusion-window": "Results: fusion rows change where an arm's window differs from today's `limit`-sized one, and a fusion result loses the fan-out rows and population columns today's carries.",
     "results.limit-tie-rule": "Results: a read with `limit` and no `order` returns the first rows under the tie rule rather than the first rows a scan yields.",
+    "results.signed-zero": "Results: numeric predicates treat the two signs of zero as equal, including membership tests and write selections (read:10).",
     "results.integer-float-comparison": "Results: an integer property compared with a whole-number float literal compares as `F64`.",
     "results.distance-rename": "Language (respelling map): an unaliased `nearest` column `d._distance` becomes `_distance`, the one rename the fixed map carries.",
     "results.null-order": "Results: an `order` key without `nulls` over an expression that can be null puts nulls last ascending and first descending, the reverse of GQ 2, so such a read returns its null rows at the other end.",
@@ -99,6 +100,7 @@ BULLETS = {
 COSTS = {
     "cost.exact-lexical-scan": "RFC section 4: the exact lexical scan answers every `match_terms` and `bm25`, and no query reads a full-text index, so a lexical read reads its text column's data files.",
     "cost.key-string-btree": "RFC section 4, Scalar indexes: a String with `@key` and no `@index` gets a BTREE only, where GQ 2 built it a full-text index, so maintenance that catches a lagging index up rebuilds that BTREE whole too, reading the key column and writing the BTREE's files.",
+    "cost.signed-zero": "Results: a delete that now matches zero publishes a change and the next write reads its deletion file.",
     "cost.accepted-refusal": "Compatibility, Language: a text GQ 2 refused is accepted, so the step runs a read where GQ 2 refused before reading.",
 }
 
@@ -120,8 +122,8 @@ OPEN = {
 }
 
 # A failed step's label is its kind followed by a prefix of its text, cut at
-# a fixed length, and the respelling changes the text (GQ 2's keyed
-# `insert` is `replace`), so two failures are the same when their messages
+# a fixed length, and the respelling changes the text (for example,
+# `delete T where` now starts with `match`), so two failures are the same when their messages
 # are equal and their steps are of one kind.
 def same_failure(old: tuple[str, str] | None, new: tuple[str, str] | None) -> bool:
     if not old or not new:
@@ -955,13 +957,18 @@ class SelfTest(unittest.TestCase):
     def test_checked_in_table_reads(self):
         read_table(TABLE)
 
-    def test_every_workflow_pins_one_gq_2_commit(self):
-        pins = {}
-        for workflow in sorted((ROOT / ".github/workflows").glob("*.yml")):
-            for found in re.findall(r"GQ_2_SOURCE_COMMIT: ([0-9a-f]{40})", workflow.read_text()):
-                pins.setdefault(found, []).append(workflow.name)
-        self.assertEqual(len(pins), 1, pins)
-        self.assertIn("ci.yml", next(iter(pins.values())))
+    def test_workflows_build_the_registered_predecessor(self):
+        command = ["scripts/predecessors.py", "commit", "gq-2"]
+        commit = subprocess.check_output([sys.executable, *command], cwd=ROOT, text=True).strip()
+        self.assertRegex(commit, r"^[0-9a-f]{40}$")
+        expected = f'GQ_2_SOURCE_COMMIT="$(python3 {" ".join(command)})"'
+        consumers = set()
+        for workflow in (ROOT / ".github/workflows").glob("*.y*ml"):
+            assignments = re.findall(r"^[ \t]*(GQ_2_SOURCE_COMMIT[:=].*)$", workflow.read_text(), re.M)
+            if assignments:
+                self.assertEqual(assignments, [expected], workflow.name)
+                consumers.add(workflow.name)
+        self.assertTrue({"ci.yml", "gqt-slow-nightly.yml"} <= consumers, consumers)
 
 
 def main() -> int:

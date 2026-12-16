@@ -17,6 +17,20 @@ expression_type_errors.gqt	7	error	language.diagnostic	Both refuse a bare proper
 expression_type_errors.gqt	8	error	results.mutation-where-lexical	GQ 2 refused a search predicate in a write's `where` (T44); GQ 3 accepts the lexical predicate there and the write succeeds.
 expression_type_errors.gqt	9	error	language.diagnostic	Both refuse `count` in an assignment value; GQ 3 names the aggregate rule (T8) where GQ 2 raised T44.
 expression_type_errors.gqt	13	error	language.accepted-item-beside-aggregates	A Boolean return item beside an aggregate, refused by GQ 2 (T9), is accepted.
+issue_1278_keyed_writes.gqt	4	error	language.diagnostic	Both reject a list of F64 values assigned to an I64 list. The type checker now issues T3 before the write runs.
+signed_zero_comparisons.gqt	1	rows	results.signed-zero	Both zero rows now satisfy the projected integer and floating comparisons and membership tests.
+signed_zero_comparisons.gqt	2	rows	results.signed-zero	Integer zero matches the negative floating zero literal on both rows.
+signed_zero_comparisons.gqt	3	rows	results.signed-zero	Negative zero is no longer less than integer zero, so neither zero row survives.
+signed_zero_comparisons.gqt	4	rows	results.signed-zero	A list parameter containing one sign matches both zero rows.
+signed_zero_comparisons.gqt	5	rows	results.signed-zero	The negative zero needle also matches positive zero in the stored list.
+signed_zero_comparisons.gqt	6	rows	results.signed-zero	A negative floating zero is no longer less than the integer zero in the other column.
+signed_zero_comparisons.gqt	7	rows	results.signed-zero	Neither zero survives the inequality against negative zero.
+signed_zero_comparisons.gqt	8	rows	results.signed-zero	Both signs satisfy both equalities, so negating their conjunction leaves only the nonzero value.
+signed_zero_comparisons.gqt	9	affected	results.signed-zero	The interval above negative zero through positive zero is empty. Neither zero is updated.
+signed_zero_comparisons.gqt	10	affected	results.signed-zero	Both rows with integer zero are deleted by the comparison to negative zero.
+signed_zero_comparisons.gqt	11	affected	results.signed-zero	The previous delete removed both zeros. Only the row with value one remains to delete.
+signed_zero_comparisons.gqt	12	rows	results.signed-zero	Both zeros and one have been deleted. Only the row with missing values survives.
+typed_comparison_domains.gqt	14	rows	results.integer-float-comparison	The whole float literal 2^53 in the floating list compares as F64, so the adjacent integer 2^53+1 matches too.
 fix_draws_rrf_with_its_fusion_constant.gqt	2	requests	open:index-probe-where-gq-2-scanned	The rewrite ranks the whole `Doc` type and joins the `About` triple after the fused score, probing indexes the GQ 2 plan did not read: three index reads and the exact lexical scan's one data read exceed GQ 2's 11 requests.
 inline_list_match_by_membership.gqt	3	error	language.diagnostic	Both refuse list equality; the property brace becomes the equality `$x.tags = [...]`, refused by the comparison code T7 where GQ 2's brace raised T3.
 issue_566_order_key_binds_to_return_item.gqt	6	error	language.accepted-order-key-not-returned	An order key that is not a return item, refused by GQ 2 (T42), is accepted.
@@ -79,6 +93,7 @@ detached_abandoned_mixed_write_stays_invisible.gqt	8	requests	open:write-groups-
 expression_type_errors.gqt	8	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 accepts and runs it.
 filtered_nearest_no_match_is_empty.gqt	1	requests	open:concurrent-index-searches-reread-a-page	An index search of this filter rereads a page that its concurrent sub-searches both missed in Lance's cache; GQ 2 read no such index for this text.
 issue_1277_composed_and_wide_predicates_keep_null_rows_out.gqt	6	error	open:write-groups-one-snapshot	GQ 2's text has a later group selecting on a type an earlier group changes, which GQ 3 refuses with T91.
+issue_1278_keyed_writes.gqt	2	requests	open:write-groups-one-snapshot	The group selects the update target before checking the conflicting insert. The predecessor refused the insert before reading the update target. Both leave the graph unchanged.
 issue_1279_negative_literals_in_filters_inserts_and_updates.gqt	6	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
 issue_1279_negative_literals_in_filters_inserts_and_updates.gqt	9	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
 issue_1279_u64_literal_above_the_i64_range.gqt	8	error	open:checked-literal-outside-its-property	GQ 2 compares the U64 property with `-1` and keeps every row; GQ 3 refuses the literal outside the property's range (T3).
@@ -150,6 +165,8 @@ reserved_word_property_in_mutation_predicate.gqt	gq2:3	steps	open:write-groups-o
 rrf_decoy_flood_does_not_flip_the_fused_winner.gqt	3	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 rrf_tied_rows_under_limit.gqt	2	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 rrf_tied_rows_under_limit.gqt	3	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
+signed_zero_comparisons.gqt	10	requests	cost.signed-zero	Deleting two matching rows now publishes a commit. The previous selection matched nothing and did not publish.
+signed_zero_comparisons.gqt	11	requests	cost.signed-zero	The next delete reads the deletion file for the two zeros removed at step 10, adding one GET.
 text_search_fuzzy_and_match_text_filters.gqt	2	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 text_search_fuzzy_and_match_text_filters.gqt	3	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 text_search_fuzzy_and_match_text_filters.gqt	6	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.

@@ -33,7 +33,7 @@ node Doc {
 
 --- mutate
 query put($slug: String, $body: Blob) {
-    replace Doc { slug: $slug, body: $body }
+    insert Doc { slug: $slug, body: $body }
 }
 
 --- params generate: v1 seed: 0

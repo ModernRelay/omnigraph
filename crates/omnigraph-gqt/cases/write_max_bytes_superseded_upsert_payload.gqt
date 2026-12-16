@@ -1,6 +1,6 @@
 # issue: none
 # notes: A later write of a key in the same write replaces its pending version, so a superseded version is not retained and its Blob is not counted.
-# notes: Two replaces of key "same" each carry 15,999 bytes: one version stays, 15,999 bytes fit write_max_bytes = 30000, and the row has the second note; carrying its Blob is refused at 15998 and admitted at 15999, by an update that shares its write with an upsert of another row, so it rewrites whole rows rather than patching the note.
+# notes: Two upserts of key "same" each carry 15,999 bytes: one version stays, 15,999 bytes fit write_max_bytes = 30000, and the row has the second note; carrying its Blob is refused at 15998 and admitted at 15999, by an update that shares its write with an upsert of another row, so it rewrites whole rows rather than patching the note.
 # notes: Two distinct keys each carrying 15,999 bytes keep both versions: 31,998 bytes exceed 30000 and are refused as `decoded blob input bytes per operation`, and neither row is written.
 
 --- runner
@@ -24,8 +24,8 @@ node Doc {
 --- mutate
 set write_max_bytes = 30000;
 query upsert_twice($payload: Blob) {
-    replace Doc { slug: "same", content: $payload, note: "first" }
-    replace Doc { slug: "same", content: $payload, note: "second" }
+    upsert Doc { slug: "same", content: $payload, note: "first" }
+    upsert Doc { slug: "same", content: $payload, note: "second" }
 }
 
 --- params

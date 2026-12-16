@@ -21,7 +21,7 @@ node Doc {
 
 --- mutate
 query seed_doc() {
-    replace Doc { slug: "w", note: "short" }
+    insert Doc { slug: "w", note: "short" }
 }
 
 --- expect affected: nodes=1 edges=0

@@ -1,13 +1,9 @@
 # Upgrading queries
 
-Omnigraph 0.19.0 changes the query language, GQ: some forms that earlier
-releases accepted are removed, and this release parses the current language
-only. A source declares no language version, and there is no older parser. A
-query written before Omnigraph 0.19.0 that uses a removed form fails to
-compile like any other invalid source, and most removed forms print a fix, as text and, where one edit
-set makes the text legal, as byte-range edits ([Diagnostics](diagnostics.md)). `omnigraph lint --fix` applies those fixes
-to a file, a directory or a cluster configuration's stored queries
-([Lint](lint.md#fix)):
+Omnigraph 0.19.0 parses only the current GQ grammar. Sources have no language
+version. Removed forms fail to compile. Most print a fix, with byte ranges
+when one set of edits suffices ([Diagnostics](diagnostics.md)). Preview
+[lint fixes](lint.md#fix) on a file, directory or cluster’s stored queries.
 
 ```bash
 omnigraph lint --fix --query queries/ --schema schema.pg --dry-run --json
@@ -17,6 +13,11 @@ It leaves a file unchanged at a refusal with no fix, and at a fix printed for
 review unless `--review-fixes` is given; finish those from the map below. It
 also leaves a keyed `insert` that the older release meant as `replace`, since
 that text still compiles (the map's `insert` row).
+
+Review literal changes against the intended range. For example, comparing
+an `I64` property with `9223372036854775808` gives `T3`. Its suggested edit
+uses `9223372036854775807`, which can match a stored value. If the original
+intent was to exclude all rows, accepting that edit changes the result.
 
 ## Stored queries at upgrade
 
@@ -265,6 +266,9 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   assigned to an integer property, `n: 100.0`, stored as `100` (it failed at
   run time; a fractional one is still refused), and a float literal with an
   exponent, `4.6e+18` (a parse error).
+- Numeric predicates treat `-0.0` and `0.0` as equal, including membership
+  tests. Check which rows a write selects if it relies on the sign of zero.
+  Ordering, grouping, `distinct`, `min` and `max` distinguish both signs.
 - Rows can change for the same text: a `limit` with no `order` returns the
   first rows under the tie rule, not a scan's first rows; a float `sum` or
   `avg` is the exact total rounded once, where the older release added in
