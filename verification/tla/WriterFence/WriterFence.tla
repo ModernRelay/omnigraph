@@ -34,13 +34,18 @@
 (* takeover earlier or later), clean release, the operation record and     *)
 (* the ledger's other writes, branches other than main (RFC unresolved     *)
 (* question), cleanup/tombstone deletes (documented unfenced windows),     *)
-(* table-data writes (detached, unreachable until published).              *)
+(* table-data writes (detached, unreachable until published), a claim by  *)
+(* a process that already claimed (the code allows it: every claim is a    *)
+(* takeover; a process claims once here), and a publish by a process that  *)
+(* never claimed (the code allows it on a branch no one claimed; a serving *)
+(* process claims first).                                                  *)
 (*                                                                         *)
 (* Variant (constant Variant):                                             *)
 (*   "main"       the code today                                           *)
 (*   "noClaim"    before #1528: a server never claims main's epoch         *)
 (*   "noEpoch"    publish does not assert the epoch                        *)
-(*   "noStamp"    claim ignores whether the admission stamp is still mine  *)
+(*   "noStamp"    claim ignores the admission the manifest records: the    *)
+(*                row's admission may be newer than the claimer's          *)
 (*   "leaseOnly"  fencing by the lease alone: a claim and a publish are    *)
 (*                blind puts                                               *)
 (***************************************************************************)
@@ -162,12 +167,15 @@ Bind(p) ==
   /\ held' = IF ledgerGen = adm[p] /\ Variant = "noClaim" THEN Upd(held, p, epochRow) ELSE held   \* noClaim: adopt whatever epoch is there
   /\ UNCHANGED <<store, net, log, adm, snap, tLock, ppc, wait, crashes, restarts, inc, late, unheard>>
 
-\* prepare_claim: load the latest __manifest version, guard_stamp (the stamp is still mine) and
-\* require_admission_claim (the row's admission is not newer than mine).
+\* prepare_claim: load the latest __manifest version; assert_writer_epoch refuses the claim when the
+\* row's admission is newer than the claimer's.  That row-to-claimer comparison is the whole check:
+\* nothing in the claim reads the cluster ledger (guard_stamp in prepare_claim is the storage-format
+\* stamp of __manifest).  So a deposed owner whose successor has stamped the ledger and not yet
+\* claimed can still claim, and the successor's later claim fences it.
 ClaimRead(p) ==
   /\ alive[p] /\ pc[p] = "bound"
-  /\ \/ /\ Variant = "noStamp"
-     \/ /\ Variant # "noStamp" /\ ledgerGen = adm[p] /\ admRow <= adm[p]
+  /\ \/ Variant = "noStamp"
+     \/ admRow <= adm[p]
   /\ snap' = Upd(snap, p, [ver |-> mver, ep |-> epochRow, ad |-> admRow]) /\ pc' = Upd(pc, p, "claimRead")
   /\ UNCHANGED <<store, net, log, alive, adm, held, tLock, ppc, wait, crashes, restarts, inc, late, unheard>>
 
