@@ -356,13 +356,15 @@ omnigraph index build --target "$REPO" --branch review --json
 
 Builds every declared index a table on the branch lacks (a type whose first rows
 landed there) and rebuilds each BTREE or vector index that leaves the branch's
-rows uncovered, in one graph commit on that branch; a second run is a no-op with
-a null `graph_commit_id`. Read `indexes` (`kind`, `action`: `built` or
-`refreshed`) and `pending_indexes`: full-text coverage stays pending with the
-`index rebuild --kind full-text` remedy, as do vector properties with no vectors.
-Only those are pending: a rebuild that fails for another reason, a storage
-failure for one, fails the command.
-The remedy for `FullTextIndexRequired` on any branch.
+rows uncovered. Like `optimize`, it also resizes undersized vector indexes,
+even with full coverage. This can change [approximate search results](search.md#what-a-ranked-read-reports).
+All changes publish in one graph commit on that branch. A second run
+with no work returns a null `graph_commit_id`. Each `indexes` entry carries a
+`kind` and an `action` of `built` or `refreshed`. Check `pending_indexes`
+for full-text coverage that needs the
+`index rebuild --kind full-text` remedy and vector properties with no vectors.
+The command fails on a storage error. Run `index build` to clear
+`FullTextIndexRequired` on any branch.
 
 ### `index status` - the state of every declared index
 
@@ -384,6 +386,11 @@ which builds missing declared indexes). The same state is reported by a load rec
 counts by state in `index_counts` (no names; a background probe at most about a minute old; alert
 on every count but `unsupported`), and by `upgrade --check` in its `indexes` section, one entry
 per branch.
+
+For a vector index with one segment covering entities, the explicit CLI
+and HTTP reports also give `vector_partitions` and `single_partition`.
+A `current` index with one partition covers the data but cannot skip any
+partition. This is normal for a small collection.
 
 ### `index rebuild` — explicit analyzer upgrade
 

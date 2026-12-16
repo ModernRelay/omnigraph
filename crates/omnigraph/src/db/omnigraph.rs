@@ -4021,7 +4021,8 @@ impl Omnigraph {
     /// Bring the selected branch's declared indexes up to its rows: build
     /// every declared BTREE, full-text and vector index a table lacks, and
     /// rebuild whole every BTREE or vector index that leaves a current
-    /// fragment uncovered. Each table's work stages as one detached
+    /// fragment uncovered or a vector index with too few partitions.
+    /// Each table's work stages as one detached
     /// `CreateIndex` on its pinned version, and every table publishes in one
     /// graph commit on the branch; other branches and historical snapshots
     /// keep their indexes. Idempotent: a branch with nothing to do publishes
@@ -4049,7 +4050,9 @@ impl Omnigraph {
     /// The status of every declared index of `branch`'s types, from one pinned
     /// snapshot: for each, a state (`current`, `missing`, `lagging`,
     /// `incompatible`, `unbuildable` or `unsupported`), a reason, and the
-    /// entities it covers and does not. A read built on the enumeration and
+    /// entities it covers and does not. A vector index with one segment
+    /// covering entities also reports its IVF partition count.
+    /// A read built on the enumeration and
     /// segment rules `index build` plans with, and on the search gate's own
     /// verifier for `incompatible`, so the report and the build agree; it
     /// publishes nothing and starts nothing. A
@@ -4068,7 +4071,7 @@ impl Omnigraph {
             self,
             branch.as_deref(),
             only,
-            table_ops::TrainabilityProbe::Probe,
+            table_ops::VectorProbe::Probe,
         )
         .await
     }
@@ -4090,12 +4093,12 @@ impl Omnigraph {
             branch.as_deref(),
             snapshot,
             only,
-            table_ops::TrainabilityProbe::Skip,
+            table_ops::VectorProbe::Skip,
         )
         .await
     }
 
-    /// [`Self::index_status`] without the trainability probe: a vector
+    /// [`Self::index_status`] without the vector probes. Layout is omitted and a vector
     /// property whose index is absent reports `missing`, never `unbuildable`,
     /// because deciding it scans the column. For the paths that run after every
     /// load and on every readiness refresh, where the report must stay a
@@ -4110,7 +4113,7 @@ impl Omnigraph {
             self,
             branch.as_deref(),
             only,
-            table_ops::TrainabilityProbe::Skip,
+            table_ops::VectorProbe::Skip,
         )
         .await
     }

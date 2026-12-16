@@ -112,12 +112,8 @@ sets `distance_metric`), and it uses a vector index only when every vector index
 on the column ranks exactly by squared L2: IVF_FLAT with the L2 metric, as the
 engine builds it (`plan_source::indexes::vector_indexes_rank_exactly_by_l2`).
 Any other index on disk (quantized, HNSW, another metric, details with fields
-Lance 13 does not know or no details) makes the scan flat, and index facts
-report it `Unknown`; an index whose statistics name no partition count fails the
-fold, except one whose segments cover no fragment (a column patch withdrew them
-all, and Lance reports no statistics for such a segment), which holds no rows
-and is rebuilt with the engine's one partition
-(`TableStore::vector_partition_count`). The same counters decide whether a read
+Lance 15 does not know or no details) makes the scan flat, and index facts
+report it `Unknown`. The same counters decide whether a read
 reports its `nearest` search exhaustive: an attempt that searched every
 partition of such an IVF_FLAT index, or that carries neither counter (Lance's
 flat kNN), ranked exactly; one counter alone does not.
@@ -125,10 +121,7 @@ flat kNN), ranked exactly; one counter alone does not.
 **Owners:** `lance_surface_guards.rs`, `search.rs`
 (`issue_567_flat_scan_returns_the_admitted_rows_in_nearest_order`,
 `nearest_ranks_by_l2_over_a_cosine_index_issue_1297`,
-`nearest_stays_exact_over_a_quantized_index_issue_1297`),
-`integration/maintenance.rs::index_build_and_optimize_rebuild_a_vector_index_a_column_patch_left_empty`,
-`omnigraph-dst` storage-cost rows `VectorIndexRefreshEmptied` beside
-`VectorIndexRefreshLagging` (`scenarios.rs::vector_index_recovery_cost_rows`)
+`nearest_stays_exact_over_a_quantized_index_issue_1297`)
 
 ### Full-text eligibility placement
 
@@ -481,21 +474,53 @@ an index declaration Lance's flat path uses a bare `SimpleTokenizer`.
 `lance_surface_guards.rs::index_delta_segments_mask_obsolete_entries_of_an_updated_row`,
 `lance_surface_guards.rs::fts_untrained_segment_applies_its_analyzer_to_rows_it_does_not_cover`
 
+### Vector index layout
+
+Lance 15's automatic sizing uses the table row count. Omnigraph calls
+`recommended_num_partitions` with the column's non-null vector count and
+`IndexType::IvfFlat.target_partition_size()` (4,096). Integer division
+gives the target, clamped to 1 through 4,096. This keeps sparse columns
+trainable. New indexes and those with no fragments left use that target.
+A fold rebuilds the index whole and keeps a larger existing partition
+count when it can train that many centroids. A complete single segment
+below target also qualifies for repair through `stage_index_fold` or
+`stage_index_reconciliation`.
+
+Read the shape of a covered segment with `Dataset::ivf_partition_shape`
+at the pinned version. Lance caches the result and reads only the index
+file for current IVF layouts. Avoid `index_statistics` in planning and
+status. It can migrate legacy fragment metadata by committing a write.
+
+Above 256 partitions, Lance's hierarchical k-means can reject samples
+with too few distinct vectors. Its specific cluster formation error
+allows one retry at 256, where Lance uses ordinary k-means. Recheck the
+Arrow error message and threshold when upgrading Lance.
+
+Each built segment records the requested count in
+`omnigraph.ivf_training_target`. This lets maintenance skip a nullable
+column recount or a refused split while that segment alone covers every
+fragment. A fold reassesses the target when coverage changes. Only resize
+a complete legacy index if it ranks exactly by squared L2.
+
+To compare candidate layouts on the pinned Lance release, run
+[`uv run scripts/measure-lance-ivf.py`](../../scripts/measure-lance-ivf.py).
+It measures synthetic top-ten lookups against an exact scan. Check recall
+on both weakly and strongly clustered vectors along with bytes read,
+latency, peak memory and build time.
+
+**Owners:**
+`search.rs::nearest_prunes_after_build_and_after_legacy_repair_issue_485`,
+`integration/maintenance.rs::index_build_and_optimize_rebuild_a_vector_index_a_column_patch_left_empty`,
+`omnigraph-dst` storage-cost rows `VectorIndexStatus`, `VectorIndexRefreshEmptied` and
+`VectorIndexRefreshLagging` (`scenarios.rs::vector_index_recovery_cost_rows`)
+
 ### Untrainable vector columns
 
-A fold rebuilds a lagging vector index whole under its partition count
-(`TableStore::stage_index_fold`, and the same rebuild inside
-`stage_index_reconciliation`). It skips the column, as pending index work, only
-when the uncommitted build fails with `lance::Error::Unprocessable`, and treats
-every other failure as an error, so a storage fault during a rebuild is never
-reported as a column that cannot train. Lance 13 raises `Unprocessable` only
-from vector training (`train_kmeans`, the PQ trainers), when the finite,
-non-null vectors are fewer than the centroids to train: a column whose vectors
-are all null or all non-finite has none, and a column with at least one builds
-even with fewer vectors than partitions. The declared-index planner asks the
-same question before it builds, by counting non-null vectors
-(`vector_column_trainable`). Re-derive the skip at the bump that moves the
-variant or the training rule.
+The planner leaves a declared vector index pending when its column has no
+non-null vectors. A fold treats Lance's typed `lance::Error::Unprocessable`
+as pending work if training lacks enough finite, non-null vectors. Storage
+failures remain errors. Recheck this distinction when the Lance training
+rules or error variants change.
 
 **Owners:**
 `lance_surface_guards.rs::vector_index_build_without_trainable_vectors_is_unprocessable_lance_13`,

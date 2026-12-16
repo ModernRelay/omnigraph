@@ -84,7 +84,7 @@ Each operation obeys seven rules:
    answer as the full answer (`E5`).
 6. The server makes sure that the caller has permission (`E6`).
 7. It changes only what its kind of operation can change. Only `cleanup`
-   removes history. An index does not change an answer (`E7`).
+   removes history. An index preserves exact answers (`E7`).
 
 Rules 2, 3 and 4, with the isolation that the list after this paragraph
 describes, are the ACID properties. Atomicity is rule 2. Consistency is
@@ -323,8 +323,9 @@ failure shape; the embedded engine returns its own error type.
 
 **E7. It stays in its kind.** An operation changes only what its kind may
 change. Only `reclaim` removes published commits `D1`. Only `maintain`
-rewrites physical state, and it never changes an answer `G3`: a read says
-what it wants, never how to find it.
+rewrites physical state. It preserves exact answers `G3`. For a search
+that permits approximation, the ranking guarantees of `read:4` hold across
+layouts.
 *Why:* history is the agents' memory, and a search must mean the same
 whatever has been built to speed it up. *Kept by:* invariants 7 and 12.
 *Named:* data independence, in Codd's sense of indexing and ordering
@@ -346,7 +347,7 @@ this page promises.
 | **merge** | two heads and their ancestor | one commit on the target, or none | sides disagree on an entity `D5`; constraint broken | what both sides changed |
 | **schema** | head of `main` at publish | one commit on `main` that changes the schema, or none | stored data breaks a new rule; another branch is live `D6` | types changed |
 | **branch** | a commit to start from | a name, never data `D1` | name taken | not the graph's size |
-| **maintain** | all heads | physical state, never an answer `G3` | graph is held; the branch moved since it began | what is out of shape |
+| **maintain** | all heads | physical state, preserving exact answers `G3` and the ranking guarantees of `read:4` | graph is held; the branch moved since it began | what is out of shape |
 | **reclaim** | all branches | removes commits | consent missing; graph is held | history removed |
 
 Not allowed (`E6`) and over a limit (`E5`) apply to every kind and are not
@@ -407,9 +408,11 @@ the guide has the full rules and this page keeps the promise.
    read is refused when a property it asks for was added, renamed, dropped
    or created again since that commit `D18`.
 4. `read:4` `nearest` applies the query's filters before it ranks, and says
-   whether it searched everything (`exhaustive`); only a result that is not
-   exhaustive can miss a nearer row. Its distance is exact, so it compares
-   across commits. A full-text search is refused when the property is not
+   whether it searched everything (`exhaustive`). Only a non-exhaustive
+   search can miss a nearer row. Rebuilding a vector index can change which
+   rows such a search finds, including in an `rrf` arm. The distance for
+   each returned vector stays exact and comparable across commits.
+   A full-text search is refused when the property is not
    yet searchable `D25`.
 5. `read:5` The change feed follows a branch's first-parent history in order
    from a cursor the caller holds and never skips a commit. This includes
@@ -611,7 +614,10 @@ Full rules: [schema](../user/schema/index.md).
    `unsupported`, with the entities it covers, and a read reports it from one
    commit (`index status`, a `read` gated by `E6` like any other), from the
    list `index build` builds from and, for `incompatible`, by the verifier a
-   search uses. The identity and endpoint indexes every table has are named
+   search uses. For a single vector index segment covering entities,
+   explicit `index status` also reports its partition count and whether
+   it has only one partition. Layout is independent of coverage.
+   The identity and endpoint indexes every table has are named
    `@id`, `@src` and `@dst`. A declaration no index is built for (an edge
    property `@index`, a multi-property `@index`, a property type with no index
    kind) is `unsupported`, a standing fact no command clears; the composite
@@ -683,7 +689,7 @@ under snapshot isolation.
 | Availability | Consistency over availability | `E5` |
 | Time | Commit time only | Definitions, `D22` |
 | Delivery of changes | At least once, in commit order, with no gaps | `read:5`, `read:7` |
-| Data independence | Physical state never changes an answer | `E7`, `G3` |
+| Data independence | Physical state preserves exact answers and the guarantees of approximate search | `E7`, `read:4`, `G3` |
 
 ## Gaps
 

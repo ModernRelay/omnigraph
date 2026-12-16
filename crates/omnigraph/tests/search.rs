@@ -547,8 +547,7 @@ async fn publish_foreign_vector_index(
         .unwrap();
 }
 
-/// An IVF index on fixed centroids (the engine builds one-partition
-/// flat ones), built on the `node:Doc` pin restored onto the linear HEAD and
+/// An IVF index on fixed centroids, built on the `node:Doc` pin restored onto the linear HEAD and
 /// published through the failpoint hook; a delete then tombstones rows under it.
 #[cfg(feature = "failpoints")]
 async fn issue_567_partitioned_docs(uri: &str, partitions: usize) -> Session {
@@ -1463,6 +1462,113 @@ async fn issue_567_line_docs(uri: &str, rows: usize, edge_every: Option<usize>) 
         .unwrap();
     db.ensure_indices_as(None).await.unwrap();
     db
+}
+
+// contract: E7, read:4, maintain:4
+/// The production build, a complete old one-partition index, and its repair.
+/// GQT cannot inspect IVF headers or manufacture a historical layout.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn nearest_prunes_after_build_and_after_legacy_repair_issue_485() {
+    use lance::index::DatasetIndexExt;
+
+    async fn partitions(db: &Session) -> usize {
+        let ds = open_pinned_dataset_for_test(db, "main", "node:Doc").await;
+        let field = ds.schema().field("embedding").unwrap().id;
+        let indices = ds.load_indices().await.unwrap();
+        let segment = indices.iter().find(|i| i.fields == [field]).unwrap();
+        ds.ivf_partition_shape(&segment.uuid).await.unwrap().0
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    // More partitions than the default maximum. Both searches must actually
+    // skip partitions, even though the count and the L2 distances are exact.
+    let db = issue_567_line_docs(uri, 90_112, None).await;
+    let built = partitions(&db).await;
+    assert!(
+        built > 20,
+        "default budget can cover all {built} partitions"
+    );
+    let queries = r#"
+query near($q: Vector(4)) {
+    match { $d: Doc }
+    return { $d.slug }
+    order { nearest($d.embedding, $q) }
+    limit 10
+}
+query fused($q: Vector(4)) {
+    match { $d: Doc }
+    return { $d.slug }
+    order { rrf(nearest($d.embedding, $q), nearest($d.embedding, $q)) }
+    limit 10
+}
+"#;
+    async fn check_queries(db: &Session, queries: &str) {
+        let q = vector_param("$q", &[0.0, 0.0, 0.0, 0.0]);
+        for name in ["near", "fused"] {
+            let result = query_main(db, queries, name, &q).await.unwrap();
+            assert!(!result.ranking().unwrap().exhaustive, "{name}");
+            assert_eq!(
+                result_slugs(&result),
+                (0..10).map(|i| format!("n{i:05}")).collect::<Vec<_>>()
+            );
+        }
+    }
+    check_queries(&db, queries).await;
+
+    publish_foreign_vector_index(
+        &db,
+        uri,
+        "node:Doc",
+        "embedding",
+        &lance::index::vector::VectorIndexParams::ivf_flat(
+            1,
+            lance_linalg::distance::MetricType::L2,
+        ),
+    )
+    .await;
+    assert_eq!(partitions(&db).await, 1);
+    db.optimize_as(None, Default::default()).await.unwrap();
+    assert_eq!(partitions(&db).await, built);
+    check_queries(&db, queries).await;
+    let report = db.index_status("main", None).await.unwrap();
+    let vector = report
+        .indexes
+        .iter()
+        .find(|i| i.property == "embedding")
+        .unwrap();
+    assert_eq!(vector.vector_partitions, Some(built));
+    assert!(
+        db.ensure_indices_on_as("main", None)
+            .await
+            .unwrap()
+            .graph_commit_id
+            .is_none()
+    );
+
+    // The planner bypasses a foreign metric. Maintenance must not silently
+    // replace this complete index and turn an exact search into ANN.
+    publish_foreign_vector_index(
+        &db,
+        uri,
+        "node:Doc",
+        "embedding",
+        &lance::index::vector::VectorIndexParams::ivf_flat(
+            1,
+            lance_linalg::distance::MetricType::Cosine,
+        ),
+    )
+    .await;
+    assert!(
+        db.ensure_indices_on_as("main", None)
+            .await
+            .unwrap()
+            .graph_commit_id
+            .is_none()
+    );
+    assert_eq!(partitions(&db).await, 1);
 }
 
 /// The `total` of a `count($d) as total` result.

@@ -216,6 +216,9 @@ pub struct IndexStatus {
     /// `None` when coverage is unknown or cannot be counted.
     pub entities_indexed: Option<u64>,
     pub entities_unindexed: Option<u64>,
+    /// Physical IVF partition count for a single vector segment covering
+    /// live entities. Only an explicit status read inspects the layout.
+    pub vector_partitions: Option<usize>,
 }
 
 /// The status of every declared index of a branch's types, from one pinned
@@ -468,6 +471,7 @@ fn classify_index(type_key: &str, declared: &DeclaredIndex, facts: &IndexFacts<'
         message,
         entities_indexed: indexed,
         entities_unindexed: unindexed,
+        vector_partitions: None,
     };
     if let Some(unsupported) = declared.unsupported {
         return status(
@@ -623,12 +627,10 @@ fn declared_segments<'a>(
     (field_id, segments)
 }
 
-/// Whether `index status` asks the data whether a vector property has a
-/// vector to train on, when its index is absent. That is a filtered count, a
-/// scan and not a metadata read, so the paths that run after every load and on
-/// every readiness refresh skip it and report `missing`.
+/// Explicit status reads inspect a vector index's layout or, when absent,
+/// count trainable vectors. Load and readiness checks skip both reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrainabilityProbe {
+pub enum VectorProbe {
     Probe,
     Skip,
 }
@@ -638,14 +640,12 @@ pub enum TrainabilityProbe {
 /// ([`crate::dataset_index::verify_full_text_for_fields`]) over the table's
 /// whole inventory, before and independent of any coverage.
 async fn index_facts<'a>(
-    db: &Omnigraph,
-    ds: &SnapshotHandle,
+    dataset: &lance::Dataset,
     declared: &DeclaredIndex,
     total_entities: u64,
     inventory: &'a [IndexMetadata],
-    probe: TrainabilityProbe,
+    probe: VectorProbe,
 ) -> Result<IndexFacts<'a>> {
-    let dataset = ds.dataset();
     let (field_id, segments) = declared_segments(dataset, inventory, declared);
     let mut verification = Ok(());
     if let (Some(field_id), None) = (field_id, declared.unsupported) {
@@ -667,9 +667,9 @@ async fn index_facts<'a>(
         && !index_present(declared.kind, &segments);
     let vector_trainable = needs_training_answer
         && match probe {
-            TrainabilityProbe::Probe => vector_column_trainable(db, ds, &declared.column).await?,
+            VectorProbe::Probe => TableStore::vector_count(dataset, &declared.column).await? > 0,
             // Not asked: report the index as missing, not unbuildable.
-            TrainabilityProbe::Skip => true,
+            VectorProbe::Skip => true,
         };
     Ok(IndexFacts {
         total_entities,
@@ -692,7 +692,7 @@ pub(super) async fn index_status_on_branch(
     db: &Omnigraph,
     branch: Option<&str>,
     only: Option<&std::collections::BTreeSet<String>>,
-    probe: TrainabilityProbe,
+    probe: VectorProbe,
 ) -> Result<IndexStatusReport> {
     let snapshot = db.snapshot_for_branch(branch).await?;
     index_status_on_snapshot(db, branch, snapshot, only, probe).await
@@ -706,7 +706,7 @@ pub(super) async fn index_status_on_snapshot(
     branch: Option<&str>,
     snapshot: crate::db::Snapshot,
     only: Option<&std::collections::BTreeSet<String>>,
-    probe: TrainabilityProbe,
+    probe: VectorProbe,
 ) -> Result<IndexStatusReport> {
     let catalog = db.catalog();
     let mut table_keys: Vec<String> = catalog
@@ -725,14 +725,24 @@ pub(super) async fn index_status_on_snapshot(
         let full_path = format!("{}/{}", db.root_uri, entry.dataset_path);
         let ds = db.open_pinned_for_write(&full_path, entry).await?;
         let total = db.storage().count_rows(&ds, None).await? as u64;
-        let inventory = ds
-            .dataset()
-            .load_indices()
-            .await
-            .map_err(OmniError::storage)?;
+        let dataset = ds.dataset();
+        let inventory = dataset.load_indices().await.map_err(OmniError::storage)?;
         for declared in declared_indexes(&catalog, &table_key) {
-            let facts = index_facts(db, &ds, &declared, total, &inventory, probe).await?;
-            indexes.push(classify_index(&table_key, &declared, &facts));
+            let facts = index_facts(dataset, &declared, total, &inventory, probe).await?;
+            let mut index = classify_index(&table_key, &declared, &facts);
+            // Each segment has its own model. A split index has no single
+            // count, and an emptied segment has no layout for current rows.
+            if probe == VectorProbe::Probe
+                && index.kind == BuiltIndexKind::Vector
+                && index.entities_indexed.is_some_and(|n| n > 0)
+                && let [segment] = facts.segments.as_slice()
+            {
+                index.vector_partitions = Some(
+                    TableStore::vector_partition_count(dataset, &segment.name, &facts.segments)
+                        .await?,
+                );
+            }
+            indexes.push(index);
         }
     }
     Ok(IndexStatusReport {
@@ -1024,7 +1034,7 @@ async fn maintain_indices_for_branch(
             IndexMaintenanceMode::Ensure => {
                 let mut work =
                     plan_index_work_on_dataset_for_catalog(db, &catalog, &table_key, &ds).await?;
-                work.refresh = TableStore::has_foldable_unindexed_fragments(ds.dataset()).await?;
+                work.refresh = TableStore::needs_index_fold(ds.dataset()).await?;
                 let building = full_text_columns(&work.specs);
                 append_deferred_full_text_indexes(
                     &ds,
@@ -1070,7 +1080,7 @@ async fn maintain_indices_for_branch(
             IndexMaintenanceMode::Ensure => {
                 let mut work =
                     plan_index_work_on_dataset_for_catalog(db, &catalog, &table_key, &ds).await?;
-                work.refresh = TableStore::has_foldable_unindexed_fragments(ds.dataset()).await?;
+                work.refresh = TableStore::needs_index_fold(ds.dataset()).await?;
                 work
             }
             IndexMaintenanceMode::RebuildFullText => {
@@ -1369,7 +1379,7 @@ async fn maintain_indices_for_branch(
                     crate::storage_layer::IndexBuildSpec::FullText { column } => {
                         (column, BuiltIndexKind::FullText)
                     }
-                    crate::storage_layer::IndexBuildSpec::Vector { column } => {
+                    crate::storage_layer::IndexBuildSpec::Vector { column, .. } => {
                         (column, BuiltIndexKind::Vector)
                     }
                 };
@@ -1509,26 +1519,6 @@ pub(crate) fn declared_full_text_columns(catalog: &Catalog, table_key: &str) -> 
     columns
 }
 
-/// Whether a vector column currently has at least one non-null vector — the
-/// minimum for Lance IVF k-means to train (the `ivf_flat(1)` index we build
-/// needs >=1 vector). Used identically by index-work status planning (so an
-/// untrainable column is reported as pending instead of planned as a commit
-/// that stages nothing) and by the vector build arm (so
-/// vector staging is only attempted when it can succeed, keeping genuine
-/// build errors fatal instead of swallowed as pending). If index params
-/// become size-aware (dev-graph iss-687), this threshold moves with them.
-async fn vector_column_trainable(
-    db: &Omnigraph,
-    ds: &SnapshotHandle,
-    column: &str,
-) -> Result<bool> {
-    Ok(db
-        .storage()
-        .count_rows(ds, Some(format!("`{column}` IS NOT NULL")))
-        .await?
-        > 0)
-}
-
 /// Describes the index work visible from one already-selected dataset snapshot.
 /// `needs_commit` excludes pending-only work (today an untrainable vector
 /// column): a table with nothing to stage must not become a publication target
@@ -1555,7 +1545,7 @@ pub(super) struct IndexWorkStatus {
 pub(super) struct PlannedIndexWork {
     pub(super) specs: Vec<crate::storage_layer::IndexBuildSpec>,
     pub(super) pending: Vec<PendingIndex>,
-    /// A foldable index leaves a current fragment uncovered, so a branch's
+    /// An index needs coverage or layout repair, so a branch's
     /// index build rebuilds it whole (`TableStore::stage_index_reconciliation`).
     /// Optimize plans its fold separately and leaves this unset.
     pub(super) refresh: bool,
@@ -1697,11 +1687,8 @@ pub(super) async fn plan_index_work_on_dataset_for_catalog(
         return Ok(PlannedIndexWork::default());
     }
     let mut work = PlannedIndexWork::default();
-    let inventory = ds
-        .dataset()
-        .load_indices()
-        .await
-        .map_err(OmniError::storage)?;
+    let dataset = ds.dataset();
+    let inventory = dataset.load_indices().await.map_err(OmniError::storage)?;
     for declared in declared_indexes(catalog, table_key) {
         // Declarations Omnigraph never builds (`index status`: `unsupported`)
         // plan no work.
@@ -1709,7 +1696,7 @@ pub(super) async fn plan_index_work_on_dataset_for_catalog(
             continue;
         }
         // "Built" is `index_present` over the segments `index status` reads.
-        let (_, segments) = declared_segments(ds.dataset(), &inventory, &declared);
+        let (_, segments) = declared_segments(dataset, &inventory, &declared);
         if index_present(declared.kind, &segments) {
             continue;
         }
@@ -1724,9 +1711,11 @@ pub(super) async fn plan_index_work_on_dataset_for_catalog(
                 });
             }
             BuiltIndexKind::Vector => {
-                if vector_column_trainable(db, ds, column).await? {
+                let vectors = TableStore::vector_count(dataset, column).await?;
+                if vectors > 0 {
                     work.push_spec(crate::storage_layer::IndexBuildSpec::Vector {
                         column: column.clone(),
+                        vectors,
                     });
                 } else {
                     work.pending.push(PendingIndex {
@@ -2809,6 +2798,7 @@ mod index_status_tests {
             message: None,
             entities_indexed: None,
             entities_unindexed: None,
+            vector_partitions: None,
         };
         let report = IndexStatusReport {
             graph_branch: "main".into(),

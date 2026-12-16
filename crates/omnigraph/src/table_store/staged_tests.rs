@@ -3469,6 +3469,7 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
                 },
                 IndexBuildSpec::Vector {
                     column: "embedding".to_string(),
+                    vectors: n_rows,
                 },
             ],
             &crate::table_store::MaintenanceBudget::default(),
@@ -3520,7 +3521,7 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
     use lance_index::{IndexParams, IndexType, scalar::ScalarIndexParams};
     let scalar = ScalarIndexParams::default();
     let vector = VectorIndexParams::ivf_flat(
-        super::ENGINE_VECTOR_PARTITIONS,
+        super::vector_partitions(n_rows),
         lance_linalg::distance::MetricType::L2,
     );
     let cases: [(_, _, &dyn IndexParams); 2] = [
@@ -3579,12 +3580,68 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
             "the segments of {column} cover every fragment together"
         );
         assert_eq!(
-            TableStore::has_foldable_unindexed_fragments(&coverage_ds)
-                .await
-                .unwrap(),
+            TableStore::needs_index_fold(&coverage_ds).await.unwrap(),
             kind == IndexType::Vector,
             "scalar union coverage must not suppress the vector segment collapse on {column}"
         );
+    }
+}
+
+/// Exercise the actual hierarchical refusal. A test with only a few
+/// hundred rows never asks Lance for enough centroids to reach that path.
+#[tokio::test]
+async fn vector_training_fallback_converges_on_duplicate_vectors_issue_485() {
+    use arrow_array::{FixedSizeListArray, Float32Array};
+    use lance::index::DatasetIndexExt;
+    use lance_index::IndexType;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let store = TableStore::new(root, test_session());
+    let requested = super::FLAT_KMEANS_LIMIT + 1;
+    let rows = requested * IndexType::IvfFlat.target_partition_size();
+    let values = Float32Array::from(vec![0.5; rows * 2]);
+    let item = Arc::new(Field::new("item", DataType::Float32, true));
+    let vectors = FixedSizeListArray::try_new(item, 2, Arc::new(values), None).unwrap();
+    let batch =
+        RecordBatch::try_from_iter([("embedding", Arc::new(vectors) as arrow_array::ArrayRef)])
+            .unwrap();
+    let ds = TableStore::write_dataset(&format!("{root}/duplicates.lance"), batch)
+        .await
+        .unwrap();
+    let budget = super::MaintenanceBudget::default();
+    let staged = store
+        .stage_create_indices(
+            &ds,
+            &[IndexBuildSpec::Vector {
+                column: "embedding".into(),
+                vectors: rows,
+            }],
+            &budget,
+        )
+        .await
+        .unwrap();
+    let (ds, _) = store
+        .commit_staged_exact(Arc::new(ds), staged)
+        .await
+        .unwrap();
+    let indices = ds.load_indices().await.unwrap();
+    let index = &indices[0];
+    assert_eq!(
+        ds.ivf_partition_shape(&index.uuid).await.unwrap().0,
+        super::FLAT_KMEANS_LIMIT
+    );
+    assert_eq!(
+        index.metadata[super::IVF_TRAINING_TARGET],
+        requested.to_string()
+    );
+    for _ in 0..2 {
+        let fold = store.stage_index_fold(&ds, &budget).await.unwrap();
+        assert!(
+            fold.staged.is_none(),
+            "an unchanged column must not retrain"
+        );
+        assert!(fold.skipped.is_empty());
     }
 }
 
@@ -4602,6 +4659,53 @@ async fn index_fold_skips_only_a_vector_column_that_cannot_train() {
         }
     };
 
+    // More than two partitions' worth of rows, only eight vectors. A
+    // complete sparse index must not be resized again on every pass.
+    let budget = super::MaintenanceBudget::new(1);
+    let (uri, sparse) = lagging("sparse", false).await;
+    let sparse = TableStore::append_or_create_batch(&uri, Some(sparse), batch(12, 10_000, false))
+        .await
+        .unwrap();
+    let fold = store.stage_index_fold(&sparse, &budget).await.unwrap();
+    let (sparse, _) = store
+        .commit_staged_exact(Arc::new(sparse), fold.staged.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        TableStore::vector_count(&sparse, "embedding")
+            .await
+            .unwrap(),
+        8
+    );
+    assert!(!TableStore::needs_index_fold(&sparse).await.unwrap());
+    let inventory = sparse.load_indices().await.unwrap();
+    let vector = inventory
+        .iter()
+        .find(|i| i.name == "embedding_idx")
+        .unwrap();
+    assert_eq!(sparse.ivf_partition_shape(&vector.uuid).await.unwrap().0, 1);
+
+    // Growing the same column changes coverage and re-evaluates its
+    // population. Only now can the vector index use more partitions.
+    let grown = TableStore::append_or_create_batch(&uri, Some(sparse), batch(10_012, 10_000, true))
+        .await
+        .unwrap();
+    let fold = store.stage_index_fold(&grown, &budget).await.unwrap();
+    let (grown, _) = store
+        .commit_staged_exact(Arc::new(grown), fold.staged.unwrap())
+        .await
+        .unwrap();
+    let inventory = grown.load_indices().await.unwrap();
+    let vector = inventory
+        .iter()
+        .find(|i| i.name == "embedding_idx")
+        .unwrap();
+    assert_eq!(
+        grown.ivf_partition_shape(&vector.uuid).await.unwrap().0,
+        super::vector_partitions(10_008)
+    );
+    assert!(!TableStore::needs_index_fold(&grown).await.unwrap());
+
     // The indexed rows are deleted and the appended ones hold no vector: the
     // vector index lags over a column with nothing to train on.
     let (uri, mut untrainable) = lagging("untrainable", false).await;
@@ -4615,7 +4719,6 @@ async fn index_fold_skips_only_a_vector_column_that_cannot_train() {
         .unwrap();
     let untrainable = Dataset::open(&uri).await.unwrap();
     assert_eq!(untrainable.count_rows(None).await.unwrap(), 4);
-    let budget = super::MaintenanceBudget::new(1);
     let reconciliation = store
         .stage_index_reconciliation(&untrainable, &[], &budget)
         .await

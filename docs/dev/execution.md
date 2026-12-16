@@ -1144,8 +1144,13 @@ prefilter admits, so filtering before scoring there would change scores.
 A `nearest` scan carries a probe cap per index delta (the `ann_nprobes`
 session setting, `request` scope, default 20, `0` is no cap; the process
 default is `OMNIGRAPH_ANN_NPROBES`) and the adaptive policy the plan declares
-(`RankedAccess.policy`, `NearestPolicy`). `execute_node_scan` runs a probe
-ladder within it: a capped scan short of `k` with partitions unread reruns at
+(`RankedAccess.policy`, `NearestPolicy`). Lance chooses how many partitions
+to probe up to the cap. Even an uncapped scan can stop early. A change
+in [partition layout](lance-fences.md#vector-index-layout) can therefore
+change the candidates for a standalone `nearest` or a vector arm of `rrf`.
+
+`execute_node_scan` runs a probe ladder. A capped scan short of `k` with
+partitions unread reruns at
 the cap times `probe_factor` (4), repeatedly (20, 80, 320), and uncapped once
 the next cap would cover the ranked partitions. The stop rules
 (`ladder_step`) end the ladder on every other cause of a short scan, read

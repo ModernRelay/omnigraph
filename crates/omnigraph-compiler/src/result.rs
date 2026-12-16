@@ -38,7 +38,7 @@ pub struct Ranking {
     /// row. `bm25` scores every match. A `nearest` search is exhaustive when
     /// its last attempt searched every partition of the vector index,
     /// scored every row flat, or returned every row it admitted, and not
-    /// when a probe cap left partitions unsearched. An `rrf()` is exhaustive
+    /// when the search left partitions unsearched. An `rrf()` is exhaustive
     /// when its `nearest` arms are.
     pub exhaustive: bool,
     /// The returned columns that hold the ranking's own score, in return

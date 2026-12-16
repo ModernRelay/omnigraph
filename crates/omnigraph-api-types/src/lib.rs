@@ -769,7 +769,7 @@ pub struct RankingOutput {
     /// returned one. `bm25` scores every match, so it is always exhaustive.
     /// `nearest` is exhaustive when the run searched every partition of the
     /// vector index, scored every row flat or returned every row it
-    /// admitted, and `false` when a probe cap left partitions unsearched, so
+    /// admitted, and `false` when the search left partitions unsearched, so
     /// a nearer row may exist. `rrf` is exhaustive when its `nearest` arms
     /// are.
     pub exhaustive: bool,
@@ -981,6 +981,14 @@ pub struct IndexStatusOutput {
     /// Entities the index does not cover; absent when coverage is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entities_unindexed: Option<u64>,
+    /// IVF partition count from a single vector segment covering entities.
+    /// Only explicit index status reports include layout information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_partitions: Option<usize>,
+    /// True when the index has only one partition, so a search cannot skip
+    /// any partitions. Even a fully covered index can have this layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_partition: Option<bool>,
 }
 
 /// The status of every declared index of a branch, from one pinned snapshot
@@ -1038,6 +1046,8 @@ pub fn index_status_output(index: &omnigraph::db::IndexStatus) -> IndexStatusOut
         message: index.message.clone(),
         entities_indexed: index.entities_indexed,
         entities_unindexed: index.entities_unindexed,
+        vector_partitions: index.vector_partitions,
+        single_partition: index.vector_partitions.map(|count| count == 1),
     }
 }
 

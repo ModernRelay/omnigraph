@@ -9267,7 +9267,7 @@
           "indexes"
         ],
         "summary": "Report the state of every declared index of a branch.",
-        "description": "Each index is `current`, `missing`, `lagging`, `incompatible` or\n`unbuildable`, with a reason and the entities it covers and does not, read\nfrom one pinned snapshot. A load builds no index, so a freshly loaded type\nreports `missing` until `index build` or a served `optimize` runs. A read:\nit builds nothing, and is gated like every graph read. Defaults to `main`.",
+        "description": "Each index is `current`, `missing`, `lagging`, `incompatible`, `unbuildable`\nor `unsupported`. The report includes coverage and, for a vector index with\none segment covering entities, the partition count from the same snapshot.\nA load builds no index, so a freshly loaded type\nreports `missing` until `index build` or a served `optimize` runs. A read:\nit builds nothing, and is gated like every graph read. Defaults to `main`.",
         "operationId": "indexStatus",
         "parameters": [
           {
@@ -17261,12 +17261,27 @@
             ],
             "description": "What clears the state, as a closed token: `index_build`,\n`full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no\ncommand repairs it yet). Absent for `current`. A key's full-text index\nreads `lagging` with `full_text_rebuild` after every later load, because\nan ordinary build never folds full-text: that is its steady state."
           },
+          "single_partition": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "True when the index has only one partition, so a search cannot skip\nany partitions. Even a fully covered index can have this layout."
+          },
           "state": {
             "$ref": "#/components/schemas/IndexState"
           },
           "type_key": {
             "type": "string",
             "description": "The type: `node:<Type>` or `edge:<Type>`."
+          },
+          "vector_partitions": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "IVF partition count from a single vector segment covering entities.\nOnly explicit index status reports include layout information.",
+            "minimum": 0
           }
         }
       },
@@ -18112,7 +18127,7 @@
           },
           "exhaustive": {
             "type": "boolean",
-            "description": "Whether no row the search admitted and did not return outranks a\nreturned one. `bm25` scores every match, so it is always exhaustive.\n`nearest` is exhaustive when the run searched every partition of the\nvector index, scored every row flat or returned every row it\nadmitted, and `false` when a probe cap left partitions unsearched, so\na nearer row may exist. `rrf` is exhaustive when its `nearest` arms\nare."
+            "description": "Whether no row the search admitted and did not return outranks a\nreturned one. `bm25` scores every match, so it is always exhaustive.\n`nearest` is exhaustive when the run searched every partition of the\nvector index, scored every row flat or returned every row it\nadmitted, and `false` when the search left partitions unsearched, so\na nearer row may exist. `rrf` is exhaustive when its `nearest` arms\nare."
           },
           "order": {
             "$ref": "#/components/schemas/RankOrder",
