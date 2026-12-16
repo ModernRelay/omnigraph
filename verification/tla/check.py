@@ -30,6 +30,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -83,13 +84,22 @@ class Config:
             command += ["-simulate", "num=" + sim["num"], "-seed", sim["seed"], "-depth", sim["depth"]]
         else:
             command += ["-workers", "auto"]
-        done = subprocess.run(command + [self.model + ".tla"], cwd=os.path.dirname(self.path),
-                              capture_output=True, text=True)
+        # wait4 gives the peak memory of this run alone (the checker and its children).
+        with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+            child = subprocess.Popen(command + [self.model + ".tla"], cwd=os.path.dirname(self.path),
+                                     stdout=out, stderr=err)
+            _, status, usage = os.wait4(child.pid, 0)
+            child.returncode = os.waitstatus_to_exitcode(status)
+            out.seek(0)
+            err.seek(0)
+            stdout, stderr = out.read(), err.read()
         try:
-            result = json.loads(done.stdout)
+            result = json.loads(stdout)
         except ValueError:
-            result = {"status": "unreadable", "output": (done.stdout + done.stderr)[-2000:]}
-        return done.returncode, result
+            result = {"status": "unreadable", "output": (stdout + stderr)[-2000:]}
+        # ru_maxrss is bytes on macOS and kilobytes on Linux.
+        result["peak_mb"] = usage.ru_maxrss // (1 << 20 if sys.platform == "darwin" else 1 << 10)
+        return child.returncode, result
 
 
 def mirror_problems(model, directory):
@@ -114,6 +124,7 @@ def mirror_problems(model, directory):
 
 
 def main(argv):
+    sys.stdout.reconfigure(line_buffering=True)  # a run that is killed still shows how far it got
     full = "--full" in argv
     listing = "--list" in argv
     chosen = [arg for arg in argv if not arg.startswith("--")]
@@ -153,7 +164,7 @@ def main(argv):
             seconds = int(time.time() - start)
             name = result.get("name")
             summary = f"{result.get('status')} {name or ''} generated={result.get('generated')} " \
-                      f"distinct={result.get('distinct')} depth={result.get('depth')}"
+                      f"distinct={result.get('distinct')} depth={result.get('depth')} peak={result.get('peak_mb')}MB"
             good = code == config.expect and (config.expect == 0 or name == config.failure)
             if good:
                 print(f"ok   {config.name} exit={code} {seconds}s {summary}")
