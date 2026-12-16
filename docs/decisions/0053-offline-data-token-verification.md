@@ -33,7 +33,7 @@ format instead of an incidental authentication branch.
 - Verification does no network I/O and keeps no token database. `jti` is
   provenance, not a replay ledger.
 - A configured static token is matched first, by constant-time hash. An
-  unmatched token goes to the signed verifier. A failure never re-enters
+  unmatched token goes to the signed verifier, and one it refuses to the offline OIDC identity verifier when that trust is configured. A failure never re-enters
   static matching and never becomes anonymous.
 - Validity is checked at admission; expiry does not cancel an admitted
   request. There is no online revocation. Keys rotate by restarting with

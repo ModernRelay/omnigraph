@@ -14,7 +14,7 @@ Lance numbers a branch's versions on from its fork point, so main and a branch f
 - Every pin carries `manifest_version`, the `__manifest` version its publish lands at. The latest publish on the branch is the current pin; a greater Lance number never outranks a later publish.
 - Within one branch's view the manifest version is unique per publish and increases in publish order. It is not compared across branches; a merge writes its pin on the target at the target's next version.
 - The pinned Lance version keeps only its physical meaning: with `table_branch` it opens the dataset.
-- A merge whose target table equals the base adopts the source's exact pin, whatever its Lance number relative to the target's.
+- A merge whose target table equals the base adopts the source's exact pin on a named target, whatever its Lance number relative to the target's. A merge into `main` from a table on a branch ref writes the source's changes onto `main`'s lineage instead.
 - `TableVersionExpectation` carries `NativeRefPin`: `Exact(ref)` for a producer that read a registration, `Unchecked` for one that pinned a bare version. An `Exact` pin whose winner sits on another ref is refused as `ReadSetChanged` (`native_ref:<table>`).
 - One publish carries at most one change per table identity. A dropped identity is never registered again; re-adding a type mints a new incarnation.
 

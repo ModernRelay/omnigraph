@@ -15,7 +15,7 @@ Clients and servers from different builds disagree about request and response sh
 - Every ordinary response carries the header, refusals and streams included. `/healthz`, `/readyz` and `/openapi.json` do not require it. MCP and OAuth metadata use their own standard protocols and are outside it.
 - Before each graph or registry request the CLI sends an unauthenticated `HEAD /healthz` with a five second bound and requires the exact header. A failed probe sends no data request and says so.
 - The CLI checks the response header before decoding any body. A missing or wrong header after dispatch is a protocol failure with effects unknown, never a proof of non-execution.
-- Graph HTTP clients follow no redirects and retry nothing automatically.
+- Graph HTTP clients follow no redirects and retry nothing on their own; the one resend is a managed load the server refused with 408 `request_timeout` before admission, at most twice within its deadline.
 - A configured server URL is the service root, including any proxy prefix. The CLI never guesses a root by stripping a `/graphs` segment.
 - The header is a protocol discriminator, never authentication or permission.
 

@@ -18,7 +18,7 @@ A bulk load was one fixed pipeline that parsed and validated on one core, and it
 - A partitioned run that refuses reruns as one partition, so the reported refusal is the one source order selects, whatever the worker timing.
 - Validation settles before the staged transaction commits. The load publishes once, through the ordinary publisher, in one `__manifest` publication.
 - `query_memory_bytes` is the allowance of one statement's tracked memory: retained source, decoding, typed batches, validation state and the sink's chunks. Read-reuse caches (a statement-scoped session, held handles and a range memo) are admitted against a share of it, and the statement reads uncached when the share is refused.
-- Append and merge keep their fenced keyed adapters and their existing bounds, and take their checks and access paths from the accepted plan. The source is probed once per statement, and append and merge capture its bytes once and reuse them on every reprepare.
+- Append, upsert and replace keep their fenced keyed adapters and their existing bounds, and take their checks and access paths from the accepted plan. The source is probed once per statement, and these modes capture its bytes once and reuse them on every reprepare.
 
 ## Rejected
 
@@ -29,4 +29,4 @@ A bulk load was one fixed pipeline that parsed and validated on one core, and it
 
 ## Not built
 
-- Append and merge do not execute as the operator tree: their source is parsed in one stream outside it.
+- Append, upsert and replace do not execute as the operator tree: their source is parsed in one stream outside it.

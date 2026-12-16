@@ -58,3 +58,4 @@ data or schema.
   grant itself the permission it needs.
 - **Each caller evaluating policy itself:** duplicates the semantics, which
   then drift.
+- **Accepting version-1 tokens beside version 2:** keeps a second parser and the token's grant list as a live permission source for as long as old tokens circulate.

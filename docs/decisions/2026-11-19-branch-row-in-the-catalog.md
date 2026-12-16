@@ -30,3 +30,4 @@ Every operation opens main's catalog, but branch existence lived in Lance's ref 
 - **Tree then row:** a tree with no row would be either a create in flight or an orphan, and the collector would need an age to tell them apart.
 - **The retired row alone, no tombstone:** a branch publisher reads its own chain, not main, so its publish could land on a tree nothing resolves.
 - **Clearing caches on lifecycle events instead of the ULID suffix:** a clear cannot reach other handles, other processes or a loader in flight.
+- **The branch's head inside the row:** every publish on every branch would contend on `main`'s version, so the store commits one publication per round trip.

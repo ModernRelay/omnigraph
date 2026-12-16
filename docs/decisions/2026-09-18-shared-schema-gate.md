@@ -21,11 +21,11 @@ not correctness, and can be shared where sharing is safe.
   the table and branch queues, with typed `SchemaSharedPermit` and
   `SchemaExclusivePermit`.
 - Shared: write finalization (`commit_all`), the conditional-mutation
-  check, merge, index maintenance, optimize, cleanup, repair, branch delete,
+  check, merge, publishing and dropping a proposal, index maintenance, optimize, cleanup, branch delete,
   the pending-recovery probe, read-view captures and the system-column
   upgrade's check mode.
 - Exclusive: schema apply, the system-column upgrade, open, `refresh`,
-  `sync_branch`, branch create and create-from. Branch create is exclusive
+  `sync_branch`, branch create and create-from, and the branch writer claim. Branch create is exclusive
   because its ref inventory has no compare-and-swap over it. Read-only open
   is exclusive by conservatism, not by the rule.
 - Write capture takes no permit. It captures contract and table

@@ -62,6 +62,8 @@ only the choices behind it.
 - A corpus case runs within ten seconds of wall time. A slower case lives
   under `cases_slow/`, which only a nightly workflow runs and the gate does
   not count.
+- A step that expects rows also states the type of each returned column, so
+  a result whose column types change fails the case.
 
 ## Rejected
 

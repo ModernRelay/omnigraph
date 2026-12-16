@@ -1,6 +1,6 @@
 # Accepted-context reuse and bounded merge preparation
 
-**Decides:** a merge opens each existing target table from the source and target captures its attempt already accepted, and may prepare up to four non-Blob tables at once before effects, while validation, table effects and the one graph publication stay serial.
+**Decides:** a merge opens each existing target table from the source and target captures its attempt already accepted, and prepares up to four non-Blob tables at once only when the measured gain passes its activation gate; until then preparation, validation, table effects and the one graph publication are serial.
 **Contract:** keeps E1, E2, E5, merge:2, merge:3
 **Code:** `crates/omnigraph/src/exec/merge.rs::prepare_existing_merge_target`, `crates/omnigraph/src/exec/merge.rs::PreparedExistingMergeTarget`, `crates/omnigraph/src/exec/merge.rs::MergeValidationBudget`
 **Cited as:** RFC 0057
@@ -25,7 +25,7 @@ A merge's existing-target preflight called the generic mutation opener, which re
 
 ## Not built
 
-- Concurrent preparation of up to four eligible non-Blob tables, in fixed ordered windows whose results join in canonical table order, with Blob preflight and source-state adoption as serial barriers. Every table is prepared serially.
+- Concurrent preparation of up to four eligible non-Blob tables, in fixed ordered windows whose results join in canonical table order, with Blob preflight and source-state adoption as serial barriers. Every table is prepared serially, and the concurrent form is enabled only when its measured gain passes the activation gate.
 - Workers that write only their own scratch staging and settle before release on error or cancellation; the validation budget shared, never split per worker.
 - A parallel retained-bytes allowance whose pressure retries a window at width two, then one, with width one keeping the serial limits.
 - A hard width of one at the HTTP entry until a request-independent owner can drain on disconnect.

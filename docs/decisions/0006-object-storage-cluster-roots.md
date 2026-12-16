@@ -23,6 +23,6 @@ Graph datasets can live on object storage. If the cluster's control state stayed
 ## Rejected
 
 - **Keep control state local while graphs are remote:** two authorities, and no configuration-free serving.
-- **A state backend unrelated to graph storage:** adds bootstrap, credential, failure and recovery surfaces with no requirement for them.
+- **A state backend unrelated to graph storage:** not taken while nothing requires it; it adds bootstrap, credential, failure and recovery surfaces.
 - **Infer a cluster root from any graph URI:** only the ledger establishes which root a declaration names. A standalone graph must not trigger storage probes or silent retargeting.
 - **Derive each graph root from its id alone:** a graph declared again reused every object name of the removed one, so a late write or delete from the old graph could reach the new one.

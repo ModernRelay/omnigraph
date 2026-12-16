@@ -25,8 +25,7 @@ declare identity, so the duplicate was a structural outcome, not a merge bug.
   (`canonical_key_id`): a JSON array of per-column canonical strings,
   endpoints first, then scalar members by stable property identity. Ids
   derive from values, never from property names, so a rename keeps them.
-- Every id source derives. A mutation insert into a keyed edge type stages
-  an upsert; a load derives the id after endpoint resolution and refuses a
+- Every id source derives. A mutation `insert` into a keyed edge type refuses a key that exists, as a keyed node insert does, and `upsert` edits the edge; a load derives the id after endpoint resolution and refuses a
   supplied id unless it equals the derivation exactly. A null key column is
   refused.
 - The merge is unchanged: identical rows under one derived id converge,

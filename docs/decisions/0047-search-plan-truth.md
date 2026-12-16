@@ -68,7 +68,9 @@ order key, the plan stays well typed and still answers wrongly.
   filter can still be structurally valid and ordered.
 - **Per-producer `retrievals` and `metrics` with a `recall` label:** a read
   has one ranking, and a label fixed per function says nothing the run did.
+- **General query equivalence for every shape:** approximate search, fusion, traversal and aggregation each need their own semantics and rewrite rules, so they get invariant checks while the rewrite checker covers the exact subset.
 
 ## Not built
 
 - The served read's per-phase `usage` object.
+- Reversing a ranked component when selectivity admits it. It needs its own validation rule first.

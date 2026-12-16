@@ -16,7 +16,7 @@ A control plane that manages many clusters needs a drift signal while a server o
 - Graph ids and per-graph availability stay behind authenticated `GET /graphs` under `graph_list`, as one registry-derived list with `state`, `read_available`, `write_available`, a sanitized `failure` and an `action`.
 - Readiness and inventory derive from the serving registry, never from the boot witness, so no phantom entry appears. Status reads registry snapshots with no graph or storage I/O.
 - Readiness is 503 while any startup open is loading, even if a sibling serves. After startup, a nonempty inventory is ready while any graph is ready (`degraded` if some are blocked). A valid empty inventory is ready.
-- A known unavailable graph answers 503 only to a caller allowed `read` on `main` or `graph_list`; to anyone else it is 404. MCP uses the same resolution.
+- A known unavailable graph answers 503 to an admitted identity, to a holder of any grant on that graph and to a holder of `graph_list`; to anyone else it is 404. A graph blocked by an invalid policy grants nothing through that policy. MCP uses the same resolution.
 - `/healthz` stays liveness only and answers 200 while draining.
 - `--shutdown-grace-seconds` (environment `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, default 25, zero cuts off at once) bounds shutdown from the signal. The signal listener is installed before any graph opens. At the deadline an operating-system thread exits the process with status 2, whatever the async runtime is doing. A cutoff never claims success and repairs nothing.
 

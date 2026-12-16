@@ -10,9 +10,9 @@ A deployment changes schemas, stored queries, policies, bindings and the graph i
 
 ## Decision
 
-- `__cluster/state.json` is the only operational ledger. There is no import, refresh, approval or sweep executor. A version 1 ledger is read only by stopped-writer conversion (`cluster upgrade-ledger --writers-stopped`), which preserves graphs and resources and fabricates no receipts.
-- One exclusive admission covers the whole canonical root: the server for its lifetime, or one direct operation. Every supported writer, writable opener, cleanup and native control acquires it before opening a graph. Lock age or a timeout never grants takeover; an operator unlocks an exact lock id after quiescence. The S3 serving lease is [a separate decision](2026-10-19-storage-outcomes-and-restartable-ownership.md).
-- One deployment is outstanding per cluster. A competing id refuses; there is no queue or supersession.
+- `__cluster/state.json` is the only operational ledger. There is no import, refresh, approval or sweep executor. A version 1 ledger is read only by stopped-writer conversion (`cluster upgrade-ledger --writers-stopped`), which fabricates no receipts; its result is [for inspection only](2026-11-29-server-state-transitions-and-recovery.md).
+- One exclusive admission covers the whole canonical root: the server for its lifetime, or one direct operation. Every supported writer, writable opener, cleanup and native control acquires it before opening a graph. Outside [the S3 serving lease](2026-10-19-storage-outcomes-and-restartable-ownership.md), lock age or a timeout never grants takeover; an operator unlocks an exact lock id after quiescence.
+- One deployment is outstanding per cluster. A competing id refuses.
 - A deployment id is `<ledger_id>:<sequence>:<nonce>`. Acceptance consumes exactly the next sequence. Resubmitting a full id with the same input returns the original record; another input refuses. A consumed sequence never runs again; an evicted result is `result_expired`, outcome unknown.
 - Before the first effect, every schema intent is prepared, every query validated, and completion capacity reserved within fixed limits.
 - Each graph advances `NotStarted`, `Started`, `Settled`. `Started` is durable before invocation. A schema intent may publish only manifest version `M + 1`; an uncertain intent is reconciled from evidence (committed, no-op, not published, or unknown) and never invoked again. A neutral lineage fence at `M + 1` can prove non-publication.

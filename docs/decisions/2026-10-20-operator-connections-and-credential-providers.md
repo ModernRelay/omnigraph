@@ -2,7 +2,7 @@
 
 **Decides:** the operator file holds `profiles` for managed service and organization access and `targets` for resource access, and each managed profile and each server target owns exactly one authentication provider and one identity.
 **Contract:** keeps E6
-**Code:** `crates/omnigraph-cli/src/operator_schema.rs`, `crates/omnigraph-cli/src/operator_routing.rs`, `crates/omnigraph-cli/src/credential_sources.rs`, `crates/omnigraph-cli/src/operator_transport.rs`, `crates/omnigraph-cli/src/commands/targets`
+**Code:** `crates/omnigraph-config`, `crates/omnigraph-cli/src/operator_schema.rs`, `crates/omnigraph-cli/src/operator_routing.rs`, `crates/omnigraph-cli/src/credential_sources.rs`, `crates/omnigraph-cli/src/operator_transport.rs`, `crates/omnigraph-cli/src/commands/targets`
 
 ## Context
 
@@ -20,8 +20,7 @@ that nothing ambient can change.
   `OMNIGRAPH_HOME`, with `version: 1`. `--operator-config FILE` replaces it for
   one run. Files are never merged, included or found by searching parent
   directories.
-- The whole document is validated offline: unknown fields and versions,
-  duplicate keys, YAML tags, anchors, aliases and merge keys refuse. Credentials,
+- The whole document is validated offline. `version` is the file's compatibility contract: a reader refuses a version it does not read and ignores fields it does not know, while `config validate` and every command that rewrites the file refuse unknown fields. Duplicate keys, YAML tags, anchors, aliases and merge keys refuse. Credentials,
   helpers and CA files are checked only for the selected operation.
 - A profile has `api`, `organization_id` and one `auth`. A managed target pins a
   profile, `cluster_id` and `cluster_incarnation`; without `endpoint` it is

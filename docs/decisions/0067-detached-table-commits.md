@@ -59,5 +59,6 @@ is the use Lance's detached commit was made for.
 - **Private native branches per merge:** covers merge only, and keeps native
   ref create and delete, which are not compare-and-swap.
 - **One Lance dataset per graph:** rewrites the authority model, needs a
-  format reached only by export and rebuild, and has no scaling evidence for
-  wide schemas or per-type compaction.
+  format reached only by export and rebuild, its scaling is measured locally only, and it requires a per-type compaction planner that does not exist.
+- **Wait for Lance multi-table transactions:** no upstream movement, and they would not replace the graph's own publication.
+- **A write-ahead log in front of the tables:** it acknowledges before the graph shows the write, so it still needs the fold and one cross-table publication; one was built on MemWAL and removed.

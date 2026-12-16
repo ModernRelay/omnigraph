@@ -58,9 +58,7 @@ beside `__manifest` lineage.
 
 ## Rejected
 
-- **A persisted change log or delete tombstones:** a second record beside the
-  rows, changing every write path and the format, for what pinned snapshots
-  already answer.
+- **A persisted change log, or delete tombstones as the authority:** a second record beside the rows for what pinned snapshots already answer. A delete commit does record the ids it removed in its own transaction; that record only spares the comparison for that commit, and a missing or oversized one falls to the exact comparison.
 - **Lance stamps or deletion vectors as authority:** overwrite and restore make
   a reused `id` look new, and deletion vectors omit compacted and whole-fragment
   deletes.

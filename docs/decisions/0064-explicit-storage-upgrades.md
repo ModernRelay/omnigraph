@@ -22,8 +22,7 @@ recovery.
   upgrade intent.
 - The binary registers compiled routes and selects one from the source
   stamp: a history conversion for the standalone stamps in
-  `UPGRADE_SOURCE_FORMATS`, and a stamp-only route for a served graph with a
-  live branch below `IN_PLACE_UPGRADE_TARGET`. Both end at that target, and
+  `UPGRADE_SOURCE_FORMATS`, and a stamp-only route for a graph whose format normal open already serves, with a live branch below `IN_PLACE_UPGRADE_TARGET`. Both end at that target, and
   a graph already at the binary's stamp is `already_current`. Any other
   stamp refuses before effects and names export and load. An ordinary
   publish raises a served branch only as far as `stamp_after_publish` says.
@@ -66,10 +65,10 @@ recovery.
   and hides the order of prerequisites.
 - **A generic migration ledger or scheduler:** resumable chains become a
   second authority, where each handler's own intent and receipts suffice.
-- **Converting into a separate destination root:** adds relocation, storage
-  and cutover cost, and shared files must outlive the source.
+- **Converting into a separate destination root by default:** adds relocation, storage and cutover cost, and shared files must outlive the source. It stays the fallback for a conversion that cannot be done in place.
 
 ## Not built
 
 - An upgrade of a graph inside a cluster; the CLI refuses one and names a
   qualified cluster operation.
+- Qualification of the routes on object-store roots. The tests that hold them run on local roots, and the command does not refuse an object-store root.

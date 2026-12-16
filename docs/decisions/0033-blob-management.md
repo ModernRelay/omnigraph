@@ -74,7 +74,6 @@ publication.
 
 ## Not built
 
-- Keeping an external reference through a keyed write or a sibling carry,
-  which needs a Lance merge-insert that accepts write parameters.
+- Keeping a source-supplied external reference through a keyed write, or a stored one through a write that rewrites the row whole: both need a Lance merge-insert that accepts write parameters. A write that omits the Blob column keeps the stored reference.
 - Managed values above 32 MiB.
 - Delivery telemetry by classification, range and time to first byte.

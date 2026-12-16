@@ -49,7 +49,7 @@ indexes the table really has.
   and keeps the written equality. Numeric, temporal, float and composite
   keys are not narrowed, since their historical ids may differ from the
   current renderer, and a cast can merge keys a derived id would split.
-- A missing, partial or unusable index never refuses a query and never
+- A missing, partial or unusable scalar index never refuses a query and never
   changes rows. There is no probe-versus-scan cost comparison.
 
 ## Rejected

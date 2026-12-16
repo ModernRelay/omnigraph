@@ -21,7 +21,7 @@ have made a fifth.
   `BinaryOp` of `Compare`, `And`, `Or`), `Not` and `IsNull`. The separate
   filter, match-value and mutation-predicate types are gone.
 - Precedence, loosest first: `or`, `and`, `not`, comparison. A comparison is
-  non-associative. `is null` and `is not null` sit at comparison level.
+  non-associative. `is null`, `is not null` and `in` sit at comparison level.
   `and`, `or`, `not`, `is` and `null` are reserved in operand and alias
   position; `$p.and` after a dot stays legal.
 - Three-valued logic: a comparison with a null operand is null, Kleene

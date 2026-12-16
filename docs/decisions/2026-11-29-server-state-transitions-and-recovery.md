@@ -32,9 +32,9 @@ An object store checks no owner on a request, so a successor cannot prove that t
 - **Validate before each delete without publishing:** the validation is stale when the delete is sent.
 - **Rely on the store to refuse a delete:** support differs by backend and is absent on local roots.
 - **Refuse to declare a removed graph ID again, or mark the old root:** the refusal makes a name permanent, and a late delete can remove the marker.
+- **The owner's generation in every object key:** Lance names its own files.
 
 ## Not built
 
 - Nothing claims a branch other than `main` after a restart, so a takeover is complete on `main` only until an explicit claim.
 - A branch delete publishes its tombstone before the retired row, so a delete an earlier owner began can finish after the successor's claim.
-- The sweep of files no manifest names still rests on a bound on the collector's clock offset.

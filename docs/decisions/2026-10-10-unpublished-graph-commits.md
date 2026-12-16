@@ -26,3 +26,4 @@ An agent wants to submit one write for inspection, then publish or discard it, w
 - **Publish, then reset:** readers can observe the intermediate write.
 - **A linear catalog version marked unpublished:** every branch reader would skip versions, and sequence and history code would gain exceptions.
 - **Durable dropped markers:** a revocation authority and a reclamation protocol of their own.
+- **Keep a proposal after its target's head moves:** it supports longer review, but needs retention that does not rest on publication authority.

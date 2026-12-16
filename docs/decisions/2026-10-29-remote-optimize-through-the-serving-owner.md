@@ -28,4 +28,4 @@ A direct `optimize` takes the cluster lock, so while a server runs nothing remov
 - **A section in `__cluster/state.json`:** older binaries refuse the ledger, which denies unknown fields.
 - **Server-assigned ids:** a lost acceptance response would leave nothing to look up.
 - **A general job registry with JSON specs and pause:** it carries semantics as strings and its job knows nothing of the graph commit it produced.
-
+- **A separate `optimize` policy action:** `maintain` already keeps expensive maintenance apart from `admin`, and an action per verb adds a name for every later kind.

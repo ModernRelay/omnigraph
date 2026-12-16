@@ -26,8 +26,7 @@ survive the move.
   the statement head, `branch`, `merge` and `list` stay ordinary identifiers.
   A name outside the identifier alphabet is quoted.
 - Classification picks the door. Control writes go to `POST /mutate` and
-  `omnigraph mutate`; control reads (`branch list`, and the branch diff and
-  merge-base reads) to `POST /query` and `omnigraph query`. A statement at
+  `omnigraph mutate`; control reads (`branch list`, the branch diff and merge-base reads, and a merge's `dry run`) to `POST /query` and `omnigraph query`. A statement at
   the wrong door is a 400 naming the right one.
 - A statement names its branches itself. A request branch, snapshot, query
   name, parameters or commit precondition beside one is refused, so no
@@ -67,3 +66,4 @@ survive the move.
 - **An optional statement field on the file type:** a consumer can ignore a
   field, not a variant.
 - **Reserve the keywords:** breaks existing property names for nothing.
+- **One door for every statement kind:** a proxy that routes by path must still send every write to the writer, and merging the doors costs a deprecation window for two routes and two verbs. The rules here hold if the doors merge later.

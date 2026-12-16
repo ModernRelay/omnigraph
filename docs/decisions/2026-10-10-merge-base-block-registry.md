@@ -25,3 +25,4 @@
 - **Every registry row in the hot fragment:** every publish rewrites the growing registry.
 - **One registry object per block under a sibling namespace:** one read per block crossed again, plus a second namespace to enumerate and clean.
 - **A recorded merge base on the merge commit:** the exact pair of heads never recurs once the merge commit exists, and it cannot prune the walk.
+- **Bounded JSON pages under a separate namespace, rooted in `__manifest` schema metadata:** a second namespace and metadata root, and small pages can take more reads than the history blocks they replace.

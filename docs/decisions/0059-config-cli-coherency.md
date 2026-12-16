@@ -1,6 +1,6 @@
 # Named targets and CLI destination selection
 
-**Decides:** every CLI operation that reaches a backend resolves exactly one destination, `--target NAME|ADDRESS` or else `defaults.target`, into an immutable binding before credentials or effects, and refuses rather than falls back.
+**Decides:** every CLI operation on a graph or a cluster resolves exactly one destination, `--target NAME|ADDRESS` or else `defaults.target`, into an immutable binding before credentials or effects, and refuses rather than falls back; an account operation selects a profile the same way, `--profile NAME` or else `defaults.profile`, and never a target.
 **Contract:** keeps E4, E6
 **Code:** `crates/omnigraph-cli/src/scope.rs`, `crates/omnigraph-cli/src/planes.rs`, `crates/omnigraph-cli/src/targets.rs`, `crates/omnigraph-cli/src/invocation.rs`, `crates/omnigraph-cli/src/helpers.rs`
 **Cited as:** RFC 0059
@@ -24,9 +24,7 @@ and never guessed.
 - Selection is `--target` then `defaults.target`; otherwise `target_required`.
   An empty, unknown or invalid explicit target errors and never falls through
   to the default. Defaults and aliases take registered names only.
-- `--target` also takes an inline address: a local path, a `file://` URI, or an
-  `s3://` cluster root for deployment, recovery, maintenance and clone
-  commands. A value containing `/` or `:` is an address; a bare word is a name.
+- `--target` also takes an inline address: a local path, a `file://` URI, or an `s3://` address. An inline `s3://` address is a cluster root for deployment, recovery, maintenance and clone commands, and a graph for direct reads, `init`, `schema apply` and `load`; every other write to cloud storage goes through a server. A value containing `/` or `:` is an address; a bare word is a name.
   Remote endpoints have no inline form. `init URI` is the positional inline
   form and conflicts with `--target`.
 - The command line alone decides direct graph versus root scope; nothing probes
@@ -48,8 +46,8 @@ and never guessed.
   never selects a mode. A managed apply runs the exact preview it names; it
   never replans or pushes.
 - Retired selectors (`--server`, `--store`, `--cluster`, `--managed`,
-  `--direct`, `--uri`, `--quiet`, `use`, `profile`) refuse at parse time, with
-  no compatibility adapter.
+  `--direct`, `--uri`, `--quiet`) and the retired `use` and `profile` commands
+  refuse at parse time, with no compatibility adapter.
 
 ## Rejected
 
