@@ -490,22 +490,15 @@ step pins the index probe),
 
 ### Signed zero in pushed comparisons
 
-Lance 15 treats both signs of zero as equal. Its planner can remove an
-integer-to-float cast before `signed_zero` rewrites a comparison. It also
-expands a zero in an `IN` list or an `array_has` probe to both signs. Even
-without those rewrites, DataFusion 55's `apply_cmp` normalizes both zeros.
-GQ uses Arrow's ordering. In GQ, `-0.0 < 0.0` and integer zero widens to `0.0`.
+Lance 15 treats both signs of zero as equal in predicates. This agrees
+with [`read:10`](contract.md), including membership and write selection.
+Keep the sign when reading a value for projection, grouping or ordering.
+The pinned GQ 2 predecessor distinguishes the signs even in predicates.
+The two-version law spells out both signs there when the generated
+predicate includes numeric zero.
 
-For a floating comparison where both operands can be zero, the scanner calls
-the projection comparator on the typed operands. A literal equality or
-inclusive range can still narrow the candidates through a scalar index.
-For `!=` the entire equality is negated. A constant list with just one sign
-keeps its `IN` probe and excludes the other sign with one comparison.
-Drop the guard when Lance supports Arrow ordering throughout cast removal,
-filter preparation and index lookup.
-
-**Owners:** `engine::scan::lance_filter_support::lance_prepares_both_signs_for_one_float_zero`,
-`cases/signed_zero_comparisons.gqt`
+**Owners:** `cases/signed_zero_comparisons.gqt`,
+`integration/law_two_versions.rs`
 
 ## Blob and hydration reads
 

@@ -8,12 +8,10 @@
 //! count grouped by a key, and `order` over every returned column with an
 //! optional `limit`. Two test-only printers write the same tree as
 //! GQ 2 text (the clause list inside `match`, `not { }` with the
-//! fresh name only in its triple) and as GQ 3 text (`match { … }`,
-//! `where … and …`, `not exists { $z: T, … }`, and each order key with GQ
-//! 2's null placement written, since GQ 3 puts null after every value).
-//! Nothing here reads user
-//! text: the printers start from generated trees, and they exist only in
-//! this test.
+//! fresh name only in its triple) and as GQ 3 text (comma-separated
+//! tests and `not exists { $z: T, … }`). To express the same read the GQ 2
+//! printer writes GQ 3's numeric equality at zero, and the GQ 3 printer
+//! writes GQ 2's null placement. Both printers exist only in this test.
 //!
 //! The law: the GQ 2 binary (`OMNIGRAPH_GQ_2_BIN`, the `omnigraph`
 //! CLI of the pinned merge base, `gq-2` in `.github/predecessors.toml`) and
@@ -326,6 +324,34 @@ fn filter_text(f: &Filter) -> String {
     }
 }
 
+/// The predecessor orders -0.0 immediately before 0.0 in predicates.
+/// A numeric zero therefore covers that entire interval. Keep the two
+/// stored values distinct for projection, grouping and ordering.
+fn gq_2_filter(f: &Filter) -> String {
+    match f {
+        Filter::Cmp { var, prop, op, lit } if matches!(lit.as_str(), "-0.0" | "0.0") => {
+            let field = format!("{var}.{prop}");
+            match *op {
+                "=" => format!("{field} in [-0.0, 0.0]"),
+                "!=" => format!("not ({field} in [-0.0, 0.0])"),
+                "<" | ">=" => format!("{field} {op} -0.0"),
+                ">" | "<=" => format!("{field} {op} 0.0"),
+                _ => unreachable!("generated comparison {op}"),
+            }
+        }
+        Filter::In { var, prop, list } => {
+            let minus = list.iter().any(|v| v == "-0.0");
+            let plus = list.iter().any(|v| v == "0.0");
+            if minus == plus {
+                return filter_text(f);
+            }
+            let other = if minus { "0.0" } else { "-0.0" };
+            format!("{var}.{prop} in [{}, {other}]", list.join(", "))
+        }
+        _ => filter_text(f),
+    }
+}
+
 fn triple_text(schema: &GenSchema, t: &Triple) -> String {
     let hops = t
         .hops
@@ -405,7 +431,7 @@ fn gq_2(schema: &GenSchema, read: &Read) -> String {
         .map(|b| format!("{}: {}", b.var, schema.nodes[b.ty].name))
         .collect();
     clauses.extend(read.triples.iter().map(|t| triple_text(schema, t)));
-    clauses.extend(read.filters.iter().map(filter_text));
+    clauses.extend(read.filters.iter().map(gq_2_filter));
     if let Some(n) = &read.negation {
         clauses.push(format!(
             "not {{ {} {} {} }}",
@@ -729,6 +755,65 @@ fn run_law(cases: u32) {
 #[test]
 fn gq_2_and_gq_3_answer_generated_reads_alike() {
     run_law(CASES);
+}
+
+/// Check the predecessor printer against exact identities, including the
+/// missing value under negation. A shared refusal cannot pass this check.
+#[test]
+fn gq_2_filters_cover_the_whole_numeric_zero_interval() {
+    let Some(binary) = gq_2_binary() else {
+        return;
+    };
+    let graph = Gq2::new(
+        &binary,
+        "node A { k: String @key f: F64? }",
+        r#"{"type":"A","data":{"k":"a","f":-1.0}}
+{"type":"A","data":{"k":"b","f":-0.0}}
+{"type":"A","data":{"k":"c","f":0.0}}
+{"type":"A","data":{"k":"d","f":1.0}}
+{"type":"A","data":{"k":"e"}}
+"#,
+    )
+    .unwrap();
+    let check = |filter, keys: &str| {
+        let predicate = gq_2_filter(&filter);
+        let query = format!(
+            "query q() {{ match {{ $x: A {predicate} }} return {{ $x.k }} order {{ $x.k }} }}"
+        );
+        let expected: Vec<_> = keys
+            .chars()
+            .map(|k| serde_json::json!({"x.k": k}))
+            .collect();
+        assert_eq!(graph.query(&query).unwrap(), expected, "{query}");
+    };
+    for zero in ["-0.0", "0.0"] {
+        for (op, keys) in [
+            ("=", "bc"),
+            ("!=", "ad"),
+            ("<", "a"),
+            ("<=", "abc"),
+            (">", "d"),
+            (">=", "bcd"),
+        ] {
+            check(
+                Filter::Cmp {
+                    var: "$x".into(),
+                    prop: "f".into(),
+                    op,
+                    lit: zero.into(),
+                },
+                keys,
+            );
+        }
+        check(
+            Filter::In {
+                var: "$x".into(),
+                prop: "f".into(),
+                list: vec![zero.into(), "1.0".into()],
+            },
+            "bcd",
+        );
+    }
 }
 
 #[test]
