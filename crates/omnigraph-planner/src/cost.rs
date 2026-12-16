@@ -668,7 +668,7 @@ impl ValidateAccess {
 /// ids absent from the delta: one projected scan of the committed id column,
 /// or none, when no planned check consumes them. An empty committed table
 /// removes nothing, so its retained-edge checks are not planned and the scan
-/// is not either; append and merge remove nothing by definition.
+/// is not either. No other load mode removes ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidateRemoval {
@@ -830,7 +830,7 @@ pub fn choose_validate_access(check: &ValidateCheck, inputs: ValidateCostInputs)
 }
 
 /// The access of a committed lookup when the write keeps the consulted table
-/// (append, merge): `Probe` only under full BTREE coverage, where the index
+/// (append, replace, upsert): `Probe` only under full BTREE coverage, where the index
 /// answers the key list and no fragment reads a filter. Lance hands an
 /// unindexed or partly covered table one copy of the whole key list per
 /// uncovered fragment, and its probe reads the id column whole anyway, so

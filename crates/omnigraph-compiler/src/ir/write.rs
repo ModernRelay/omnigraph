@@ -38,7 +38,7 @@ impl WriteKind {
 pub enum DeltaClass {
     /// Rows the table has not held: a strict insert, an append.
     Insert,
-    /// Rows present or absent before: a keyed upsert, a merge load, a staged
+    /// Rows present or absent before: an upsert, a row replacement, a staged
     /// mutation, a branch merge's effects on its target.
     Upsert,
     /// The table's whole new image; no committed row survives.

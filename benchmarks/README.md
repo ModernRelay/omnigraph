@@ -701,7 +701,7 @@ target/release/omnigraph-bench projection list-points \
 
 The same schema fills a graph of your own: `projection schema` prints it,
 `projection export --store <store> --catalog <dir>` emits the store's records
-and the catalogs' declarations as graph JSONL for `omnigraph load --mode merge`,
+and the catalogs' declarations as graph JSONL for `omnigraph load --mode replace`,
 and the stored queries under `crates/omnigraph-bench/projection/queries/`
 read it (the harness README, §The results graph).
 

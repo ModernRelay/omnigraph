@@ -89,6 +89,22 @@ does not require the HTTP contract header. See the
 [client migration](../../changelog.d/http-contract-014.breaking.md) and
 [MCP guide](../user/operations/mcp.md).
 
+Graph request bodies and branch selectors reject unknown fields. Close
+JSON request types and URL selector types with Serde's `deny_unknown_fields`.
+Stored invocations also check `params` against the selected declaration.
+The server rejects misplaced URL parameters before it dispatches a JSON
+operation. See [request fields](../user/operations/server.md#request-fields).
+
+HTTP 0.15 requires an explicit load mode and makes keyed `insert` create-only.
+An older server could silently replace an existing row. Upgrade both peers
+together. See [keyed write migration](../../changelog.d/explicit-keyed-writes.breaking.md).
+Clients that sent extra keys must also remove them.
+
+An older server can ignore a new request field under the same HTTP contract.
+When ignoring it would turn validation into a write, use a separate route
+that the older server refuses. The [load check routes](ingestion.md#load-checks)
+enforce validation independently of the legacy `check` flag.
+
 On fresh v20 graphs, a fork or merge that needs a released historical snapshot returns HTTP 410 with `code: snapshot_released` and `action: fix`. Other commit-specific branch-start refusals return HTTP 409 with their structured reason. A missing pin alone cannot prove a release.
 
 The specification includes graph, graph-management, deployment, probe and

@@ -29,11 +29,11 @@ pub use omnigraph_compiler::settings;
 
 pub mod operations;
 
-/// The single request/response discriminator for the v0.14 HTTP contract.
+/// The single request/response discriminator for the v0.15 HTTP contract.
 /// This is independent of the package version and graph-storage stamp.
 pub const HTTP_API_CONTRACT_HEADER: &str = "omnigraph-http-api";
 /// Exact header value; consumers must reject missing or repeated values.
-pub const HTTP_API_CONTRACT: &str = "0.14";
+pub const HTTP_API_CONTRACT: &str = "0.15";
 /// An optional request header naming the actor the caller expects its
 /// credential to resolve to. The server refuses a mismatch with
 /// [`ErrorCode::ActorMismatch`] before graph lookup or effects; a matching
@@ -385,9 +385,12 @@ enum LoadModeSchema {
     /// Append to existing data.
     #[schema(rename = "append")]
     Append,
-    /// Merge by id key (upsert).
-    #[schema(rename = "merge")]
-    Merge,
+    /// Insert or replace each row by id, clearing omitted nullable properties.
+    #[schema(rename = "replace")]
+    Replace,
+    /// Insert or update each row by id, preserving omitted properties on a match.
+    #[schema(rename = "upsert")]
+    Upsert,
 }
 
 /// Logical graph entity namespace.
@@ -468,6 +471,7 @@ pub struct SnapshotOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BranchCreateRequest {
     /// Parent branch to fork from; the new branch starts at its head.
     /// Mutually exclusive with `from_commit`. Defaults to `main`.
@@ -495,6 +499,7 @@ pub struct BranchCreateOutput {
 /// Query parameters for listing branches.
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct BranchListQuery {
     /// `true` adds `details`: each branch's head, the branch and commit it
     /// started from, when it was created, and when it last moved. Defaults
@@ -572,6 +577,7 @@ pub struct BranchDeleteOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BranchMergeRequest {
     /// Source branch whose commits will be merged.
     pub source: String,
@@ -885,7 +891,7 @@ pub struct ChangeOutput {
 #[serde(rename_all = "snake_case")]
 pub enum LoadEmbeddingGeneration {
     /// Loads never generate vectors, including with a configured provider.
-    /// Supplied vectors are preserved; omissions follow schema nullability.
+    /// An upsert keeps omitted vectors on existing rows. Other omissions follow schema nullability.
     Unsupported,
 }
 
@@ -906,7 +912,7 @@ impl LoadEmbeddingGeneration {
     pub const fn message(self) -> &'static str {
         match self {
             Self::Unsupported => {
-                "Loads do not generate embeddings. Supplied vectors are preserved; omitted vectors follow schema nullability. Supply vectors in the input or prepare them with omnigraph embed."
+                "Loads do not generate embeddings. An upsert keeps omitted vectors on existing rows. Otherwise an omitted vector becomes null or fails if required. Supply vectors in the input or prepare them with omnigraph embed."
             }
         }
     }
@@ -1095,8 +1101,8 @@ pub enum LoadStatus {
     NothingPublished,
 }
 
-/// The one report every load door answers (the CLI's `--json`, `POST /load`,
-/// `POST /load/ndjson` and the MCP `load` tool), built from the engine's
+/// The shared report for the CLI, HTTP load and check routes, and MCP
+/// `load` tool, built from the engine's
 /// outcome by [`load_report`]: the counts per type, the commit, the index
 /// states, the records a `skip` load rejected and the stage timings.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1220,8 +1226,8 @@ pub fn load_report(
 
 /// What a `load csv` statement's plan measured as it ran, beside the
 /// statement's [`ChangeOutput`]: the source partitions and bytes it read, the
-/// count its sink staged, and what each operator did. Absent for an append
-/// or merge load, which the keyed adapters run, and for every other change.
+/// count its sink staged, and what each operator did. Only an overwrite
+/// load reports this plan. The keyed adapters run append, replace and upsert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct LoadExecutedOutput {
     /// Source partitions the plan read.
@@ -1705,6 +1711,7 @@ pub struct ChangeFeedQuery {
 
 /// Body for the change baseline handshake.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ChangeBaselineRequest {
     /// Branch to capture. Defaults to `main`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1781,9 +1788,8 @@ pub struct ChangeErrorOutput {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRequest {
-    /// GQ read-query source. May declare one or more named queries; pick one
-    /// with `name` when more than one is declared. Mutations
-    /// (`insert`/`update`/`delete`) get 400 — use `POST /mutate` instead. May be the branch
+    /// GQ read-query source. If it declares several queries, pick one with
+    /// `name`. Mutations get 400. Use `POST /mutate` for writes. May be the branch
     /// statement `branch list` or a branch control read (`branch diff …`,
     /// `branch merge-base …`, `branch merge … dry run`), sent with no `name`,
     /// `params`, `branch`, or `snapshot`; or one `explain` statement (`explain query …`), which
@@ -1817,6 +1823,7 @@ pub struct QueryRequest {
 /// Query parameters shared by `GET` and `HEAD /graphs/{graph_id}/blob`.
 #[derive(Debug, Clone, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct BlobReadQuery {
     /// Select a logical node or edge cell.
     pub entity: EntityKind,
@@ -2118,7 +2125,11 @@ pub fn parse_blob_if_match<'a>(
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeRequest {
-    /// GQ mutation source containing `insert`, `update`, or `delete` statements.
+    /// GQ mutation source. `insert` creates only. On a type with `@key`,
+    /// `upsert` and `replace` create a node or edge when no key matches.
+    /// On a match, `upsert` keeps omitted properties and `replace` clears
+    /// omitted nullable properties. Use `update` to change selected nodes
+    /// or `delete` to remove nodes or edges.
     /// May declare multiple named mutations; pick one with `name`. May instead
     /// be one branch statement (grammar: `BranchStmt` in `omnigraph-compiler`),
     /// sent with no `name`, `params`, or `branch`.
@@ -2144,8 +2155,10 @@ pub struct ChangeRequest {
 /// named in the path. The query source and name come from the registry,
 /// never the body; only the runtime inputs are supplied here.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct InvokeStoredQueryRequest {
-    /// JSON object whose keys match the stored query's declared parameters.
+    /// JSON object keyed by declared parameter name. Unknown names are
+    /// rejected even when the omitted parameter is nullable.
     #[serde(default)]
     pub params: Option<Value>,
     /// Branch to run against. Defaults to `main`; for a stored mutation the
@@ -2339,6 +2352,7 @@ impl From<omnigraph_compiler::SystemColumns> for SystemColumnsOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IngestRequest {
     /// Target branch. Defaults to `main`. Without `from`, the branch must
     /// already exist — a missing branch is a 404, never an implicit fork.
@@ -2347,41 +2361,50 @@ pub struct IngestRequest {
     /// creation is opt-in by presence of this field; omit it to require an
     /// existing branch.
     pub from: Option<String>,
-    /// How existing entities are handled. Defaults to `merge`.
-    #[schema(value_type = Option<LoadModeSchema>)]
-    pub mode: Option<LoadMode>,
+    /// Required, including on checks. `append` refuses existing ids.
+    /// `replace` writes each node or edge in full, clearing omitted nullable
+    /// properties. `upsert` requires `@key` and keeps omitted properties on a
+    /// match. `overwrite` replaces every type represented in the batch.
+    #[schema(value_type = LoadModeSchema)]
+    pub mode: LoadMode,
     /// NDJSON payload: one record per line, each shaped
     /// `{"type": "<TypeName>", "data": {...}}`.
     #[schema(
         example = "{\"type\": \"Person\", \"data\": {\"name\": \"Alice\", \"age\": 30}}\n{\"type\": \"Person\", \"data\": {\"name\": \"Bob\", \"age\": 25}}"
     )]
     pub data: String,
-    /// Run every validation and resolution the load would, write nothing, and
-    /// report what it would load (`check: true` in the report, no commit).
-    /// Defaults to `false`.
+    /// On `POST /load`, `true` asks for validation only (default `false`).
+    /// Older servers can ignore this flag and publish. Use `POST /load/check`,
+    /// which always validates without writing, regardless of this field.
     #[serde(default)]
     pub check: Option<bool>,
 }
 
-/// Query parameters for `POST /load/ndjson`.
+/// Query parameters for `POST /load/ndjson` and `POST /load/ndjson/check`.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct GraphBatchLoadQuery {
     /// Target branch. Defaults to `main`. Without `from`, it must exist.
     pub branch: Option<String>,
     /// Parent branch used to create a missing target branch.
     pub from: Option<String>,
-    /// How existing entities are handled. Defaults to `merge`.
-    #[param(value_type = Option<LoadModeSchema>)]
-    pub mode: Option<LoadMode>,
-    /// Run every validation and resolution the load would, write nothing, and
-    /// report what it would load. Defaults to `false`.
+    /// Required, including on checks. `append` refuses existing ids.
+    /// `replace` writes each node or edge in full, clearing omitted nullable
+    /// properties. `upsert` requires `@key` and keeps omitted properties on a
+    /// match. `overwrite` replaces every type represented in the batch.
+    #[param(value_type = LoadModeSchema)]
+    pub mode: LoadMode,
+    /// On `POST /load/ndjson`, `true` asks for validation only (default `false`).
+    /// Older servers can ignore this flag and publish. Use `POST /load/ndjson/check`,
+    /// which always validates without writing, regardless of this parameter.
     #[serde(default)]
     pub check: Option<bool>,
     /// What a faulty record does: `fail` (the default) refuses the whole load,
     /// `skip` rejects record-level faults (an unparseable line, an unknown
-    /// type, a value of the wrong type), loads the rest as one atomic commit,
-    /// and lists the rejected records. A fault of the set as a whole (a
+    /// type, a value of the wrong type) and lists the rejected records.
+    /// A load commits the rest atomically. A check only reports what it
+    /// would load. A fault of the set as a whole (a
     /// duplicate key, an edge with no endpoint) is never skipped. `skip` is
     /// refused with `mode=overwrite`.
     #[serde(default)]
@@ -2417,6 +2440,7 @@ pub struct ExportRequest {
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotQuery {
     /// Branch whose snapshot to read. Defaults to `main`.
     pub branch: Option<String>,
@@ -2674,8 +2698,9 @@ impl<'de> Deserialize<'de> for CommitListQuery {
     {
         // Retired selectors are recognized only to refuse them. Keeping this
         // helper private excludes them from IntoParams and the public query
-        // type, while unrelated unknown parameters retain their old behavior.
+        // type while retaining the migration hint for these two keys.
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Raw {
             branch: Option<String>,
             #[serde(default)]
@@ -4157,7 +4182,7 @@ mod tests {
                 Some("graph"),
                 &outcome,
                 &catalog,
-                LoadMode::Merge,
+                LoadMode::Replace,
                 Some("actor".to_string()),
             );
             assert_eq!(report.status, status);

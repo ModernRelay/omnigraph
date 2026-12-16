@@ -524,7 +524,8 @@ fn guide_links_name_the_build_revision_and_pages_that_exist_there() {
     };
     assert!(text("query").contains("in GQ, the Omnigraph query language, or a stored read"));
     assert!(
-        text("mutate").starts_with("Run a mutation in GQ, the Omnigraph query language: `insert`")
+        text("mutate")
+            .starts_with("Run a mutation in GQ, the Omnigraph query language on `branch`")
     );
     for revision in [Some(tag), Some(commit), None] {
         for (name, description) in described(revision) {

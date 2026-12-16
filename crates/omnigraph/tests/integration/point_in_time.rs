@@ -305,7 +305,7 @@ async fn historical_query_resolves_rename_by_identity_but_rejects_reincarnation(
     db.load(
         "main",
         r#"{"type":"Person","data":{"name":"Alice"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -425,7 +425,7 @@ async fn historical_query_binds_properties_by_identity_not_name() {
             "\n",
             r#"{"edge":"Knows","from":"Alice","to":"Bob","data":{"since":2020}}"#,
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();

@@ -220,7 +220,9 @@ const EXPECTED_PATHS: &[&str] = &[
     "/graphs/{graph_id}/queries/{query_name}/if-graph-commit",
     "/graphs/{graph_id}/schema",
     "/graphs/{graph_id}/load",
+    "/graphs/{graph_id}/load/check",
     "/graphs/{graph_id}/load/ndjson",
+    "/graphs/{graph_id}/load/ndjson/check",
     "/graphs/{graph_id}/branches",
     "/graphs/{graph_id}/branches/{branch_name}",
     "/graphs/{graph_id}/branches/merge",
@@ -919,19 +921,26 @@ fn openapi_load_is_not_deprecated() {
 #[test]
 fn openapi_raw_graph_batch_has_ndjson_body_and_logical_result() {
     let doc = openapi_json();
-    let operation = &doc["paths"]["/graphs/{graph_id}/load/ndjson"]["post"];
-    assert!(operation.is_object());
-    assert!(operation["requestBody"]["content"]["application/x-ndjson"].is_object());
-    assert_eq!(
-        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/LoadReportOutput"
-    );
-    let parameters = operation["parameters"].as_array().unwrap();
-    for name in ["branch", "from", "mode"] {
-        assert!(
-            parameters.iter().any(|parameter| parameter["name"] == name),
-            "raw graph-batch endpoint must document query parameter {name}"
+    for path in [
+        "/graphs/{graph_id}/load/ndjson",
+        "/graphs/{graph_id}/load/ndjson/check",
+    ] {
+        let operation = &doc["paths"][path]["post"];
+        assert!(operation.is_object());
+        assert!(operation["requestBody"]["content"]["application/x-ndjson"].is_object());
+        assert_eq!(
+            operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/LoadReportOutput"
         );
+        let parameters = operation["parameters"].as_array().unwrap();
+        let mode = parameters.iter().find(|p| p["name"] == "mode").unwrap();
+        assert_eq!(mode["required"], true, "{path}: {mode}");
+        for name in ["branch", "from", "check", "on_error", "max_rejected"] {
+            assert!(
+                parameters.iter().any(|parameter| parameter["name"] == name),
+                "raw graph-batch endpoint must document query parameter {name}"
+            );
+        }
     }
 
     let props = doc["components"]["schemas"]["LoadReportOutput"]["properties"]
@@ -1368,15 +1377,21 @@ fn ingest_request_schema_has_expected_fields() {
     assert!(props.contains_key("branch"));
     assert!(props.contains_key("from"));
     assert!(props.contains_key("mode"));
+    assert!(props.contains_key("check"));
     assert!(props.contains_key("data"));
 }
 
 #[test]
-fn load_report_schema_has_expected_fields_and_is_the_answer_of_both_load_routes() {
+fn load_report_schema_has_expected_fields_and_is_the_answer_of_all_load_routes() {
     let doc = openapi_json();
     // One type answers both JSONL doors (and the MCP `load` tool), so their
     // fields agree by construction.
-    for route in ["/graphs/{graph_id}/load", "/graphs/{graph_id}/load/ndjson"] {
+    for route in [
+        "/graphs/{graph_id}/load",
+        "/graphs/{graph_id}/load/check",
+        "/graphs/{graph_id}/load/ndjson",
+        "/graphs/{graph_id}/load/ndjson/check",
+    ] {
         assert_eq!(
             doc["paths"][route]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
                 ["$ref"],
@@ -1786,15 +1801,19 @@ fn entity_kind_output_schema_has_node_and_edge_variants() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn load_mode_schema_has_three_variants() {
+fn load_mode_schema_has_four_variants_and_no_default_issue_1278() {
     let doc = openapi_json();
     let schema = &doc["components"]["schemas"]["LoadMode"];
     let variants = schema["enum"].as_array().unwrap();
-    assert_eq!(variants.len(), 3);
     let values: HashSet<&str> = variants.iter().map(|v| v.as_str().unwrap()).collect();
-    assert!(values.contains("overwrite"));
-    assert!(values.contains("append"));
-    assert!(values.contains("merge"));
+    assert_eq!(
+        values,
+        HashSet::from(["append", "overwrite", "replace", "upsert"])
+    );
+    let required = doc["components"]["schemas"]["IngestRequest"]["required"]
+        .as_array()
+        .unwrap();
+    assert!(required.iter().any(|field| field == "mode"));
 }
 
 #[test]
@@ -1883,7 +1902,9 @@ fn external_blob_source_error_is_structured_and_declared_on_source_probe_routes(
         "/graphs/{graph_id}/queries/{query_name}",
         "/graphs/{graph_id}/queries/{query_name}/if-graph-commit",
         "/graphs/{graph_id}/load",
+        "/graphs/{graph_id}/load/check",
         "/graphs/{graph_id}/load/ndjson",
+        "/graphs/{graph_id}/load/ndjson/check",
         "/graphs/{graph_id}/branches/merge",
     ] {
         assert_eq!(
@@ -1974,7 +1995,9 @@ fn protected_endpoints_reference_bearer_token_security() {
             "post",
         ),
         ("/graphs/{graph_id}/load", "post"),
+        ("/graphs/{graph_id}/load/check", "post"),
         ("/graphs/{graph_id}/load/ndjson", "post"),
+        ("/graphs/{graph_id}/load/ndjson/check", "post"),
         ("/graphs/{graph_id}/export", "post"),
         ("/graphs/{graph_id}/snapshot", "get"),
         ("/graphs/{graph_id}/branches", "get"),
@@ -2162,7 +2185,9 @@ fn recovery_barrier_write_endpoints_document_recovery_required() {
             "post",
         ),
         ("/graphs/{graph_id}/load", "post"),
+        ("/graphs/{graph_id}/load/check", "post"),
         ("/graphs/{graph_id}/load/ndjson", "post"),
+        ("/graphs/{graph_id}/load/ndjson/check", "post"),
         ("/graphs/{graph_id}/branches", "post"),
         ("/graphs/{graph_id}/branches/{branch_name}", "delete"),
         ("/graphs/{graph_id}/branches/merge", "post"),
@@ -2192,7 +2217,9 @@ fn bounded_keyed_write_endpoints_document_resource_limit() {
             "post",
         ),
         ("/graphs/{graph_id}/load", "post"),
+        ("/graphs/{graph_id}/load/check", "post"),
         ("/graphs/{graph_id}/load/ndjson", "post"),
+        ("/graphs/{graph_id}/load/ndjson/check", "post"),
         ("/graphs/{graph_id}/branches/merge", "post"),
     ] {
         let response = &doc["paths"][path][method]["responses"]["413"];
@@ -2219,9 +2246,14 @@ fn post_endpoints_have_request_body() {
         ("/graphs/{graph_id}/query", "QueryRequest"),
         ("/graphs/{graph_id}/mutate", "ChangeRequest"),
         ("/graphs/{graph_id}/load", "IngestRequest"),
+        ("/graphs/{graph_id}/load/check", "IngestRequest"),
         ("/graphs/{graph_id}/export", "ExportRequest"),
         ("/graphs/{graph_id}/branches", "BranchCreateRequest"),
         ("/graphs/{graph_id}/branches/merge", "BranchMergeRequest"),
+        (
+            "/graphs/{graph_id}/changes/baseline",
+            "ChangeBaselineRequest",
+        ),
     ];
 
     for (path, expected_schema) in post_paths {
@@ -2235,6 +2267,10 @@ fn post_endpoints_have_request_body() {
         assert!(
             ref_path.contains(expected_schema),
             "POST {path} requestBody should reference {expected_schema}, got {ref_path}"
+        );
+        assert_eq!(
+            doc["components"]["schemas"][expected_schema]["additionalProperties"], false,
+            "POST {path} must reject unknown fields"
         );
     }
 }
@@ -2264,6 +2300,10 @@ fn invoke_stored_query_request_body_is_optional() {
     assert!(
         ref_path.contains("InvokeStoredQueryRequest"),
         "POST /queries/{{query_name}} requestBody should reference InvokeStoredQueryRequest, got {ref_path}"
+    );
+    assert_eq!(
+        doc["components"]["schemas"]["InvokeStoredQueryRequest"]["additionalProperties"], false,
+        "a stored query must reject unknown fields even though its body is optional"
     );
 }
 
@@ -2444,7 +2484,9 @@ const EXPECTED_CLUSTER_PATHS: &[&str] = &[
     "/graphs/{graph_id}/schema",
     "/graphs/{graph_id}/queries/{query_name}/if-graph-commit",
     "/graphs/{graph_id}/load",
+    "/graphs/{graph_id}/load/check",
     "/graphs/{graph_id}/load/ndjson",
+    "/graphs/{graph_id}/load/ndjson/check",
     "/graphs/{graph_id}/branches",
     "/graphs/{graph_id}/branches/{branch_name}",
     "/graphs/{graph_id}/branches/merge",
@@ -2526,7 +2568,9 @@ async fn multi_mode_openapi_drops_flat_protected_paths() {
         "/export",
         "/schema",
         "/load",
+        "/load/check",
         "/load/ndjson",
+        "/load/ndjson/check",
         "/branches",
         "/branches/{branch_name}",
         "/branches/merge",
@@ -2733,7 +2777,9 @@ async fn served_spec_always_nests_under_cluster_prefix() {
         "/queries/{query_name}/if-graph-commit",
         "/schema",
         "/load",
+        "/load/check",
         "/load/ndjson",
+        "/load/ndjson/check",
         "/branches",
         "/branches/{branch_name}",
         "/branches/merge",

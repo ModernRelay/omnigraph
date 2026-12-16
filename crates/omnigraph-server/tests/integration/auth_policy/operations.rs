@@ -214,7 +214,7 @@ fn names(response: &Value) -> Vec<&str> {
 }
 
 fn load() -> Value {
-    json!({"branch":"loaded","from":"main", "mode":"merge",
+    json!({"branch":"loaded","from":"main", "mode":"replace",
         "data": r#"{"type":"Person","data":{"name":"Loaded","age":31}}"#})
 }
 
@@ -293,6 +293,13 @@ pub(super) async fn transfers() {
     // the fixture supplies a destination. A post-fork row failure (D14)
     // has separate assertions in data_routes.
     let change = Case::open("change", POLICY_YAML).await;
+    // contract: E6, write:8. Checking the proposed fork needs the same
+    // branch_create grant. It cannot create the destination.
+    let before = branch_heads(&change.fixture).await;
+    let (status, body) =
+        json_response(&change.app, Case::post("act-bruno", "/load/check", load())).await;
+    assert_forbidden(status, body, "check fork without branch_create");
+    assert_eq!(before, branch_heads(&change.fixture).await);
     change
         .check("act-bruno", "fork-load", "/load", load(), Forbidden)
         .await;

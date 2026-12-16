@@ -281,11 +281,10 @@ own admission. Branch create and delete are fenced through `main`'s epoch at
 or above format 18: the branch row and the retired row are publications on
 `main`, and the tombstone on the branch's chain asserts no epoch.
 
-Cleanup checks `main` before it sweeps. Each delete and the removal of a
-retired row's entry carry no epoch assertion, so a later takeover can overlap
-the sweep. At format 20 cleanup commits its retention decision before it
-deletes historical versions, and a new fork or merge cannot use a snapshot
-that decision released.
+Cleanup checks `main` before it sweeps; its deletes carry no epoch
+assertion, so a later takeover can overlap the sweep. At format 20 cleanup
+commits its retention decision before it deletes, and no new fork or merge
+can use a snapshot it released.
 
 Not fenced: `optimize`'s configuration commit, the stamp-only route of
 `omnigraph upgrade`, and below format 18 the ref metadata and ref deletes.
@@ -514,8 +513,8 @@ Existing-table constructive transactions stage independently with bounded
 concurrency. The `stage_write_concurrency` session setting (`process` scope,
 range `1..=64`; process default `OMNIGRAPH_LOAD_CONCURRENCY`, an invalid or
 `0` value refusing startup instead of running the default) selects that
-width for both Load and
-ordinary insert/update mutations (default 8), and inside one `load csv`
+width for both loads and constructive mutations
+(default 8), and inside one `load csv`
 overwrite the number of Lance writers (`TableStore::stage_overwrite_batches`
 cuts the batches at Lance's file target into contiguous chunks, runs one
 `execute_uncommitted` per chunk with that many in flight, and joins the
@@ -531,7 +530,7 @@ Delete transactions remain serial. The setting changes only
 fragment preparation: every participant still commits detached and crosses
 one graph-manifest publication.
 
-The mutation-mode rule (`write:1`) keeps one mutation query constructive (insert/update) or
+The mutation-mode rule (`write:1`) keeps one mutation query constructive (insert, upsert, replace or update) or
 destructive (delete), never both. Compose mixed work through separate
 mutations, or through a branch when a later merge must expose one combined
 result.
@@ -570,7 +569,7 @@ exact-`id`, filter-bearing MergeInsert adapter:
 - one table's keyed input is bounded to 8,192 rows and the effective
   `write_max_bytes` (default 32 MiB) before its data is staged.
 
-Insert/update mutations and keyed Append/Merge loads also cap the sum of
+Constructive mutations and incremental loads also cap the sum of
 retained row data across tables at `write_max_bytes`
 (`retained keyed batch bytes per operation`). Admission starts with
 `get_array_memory_size`, subtracting only typed logical Blob payload buffer
@@ -644,6 +643,23 @@ completed earlier schema work and a load may already have created its branch.
 An insertion-only transaction may carry the internal
 `omnigraph.insert_absence = "v1"` certificate; what branch merge accepts it
 for is in [merge](merge.md#proven-insertion-route).
+
+### Keyed input and omitted properties
+
+The write contract (`write:1`, `write:2` and `write:5`) distinguishes an
+absent field from an explicit null. The loader and mutation executor record
+presence before normalizing sparse input. `exec::upsert` selects missing
+cells by exact id from the attempt’s pinned table. Ordered statements first
+consult the pending row. A full input avoids this lookup. Load records share
+a probe unless they replace different sets of Blob columns, so a replacement
+never reads the Blob it discards. Required fields are checked on the result.
+A whole-row fill refuses a stored external reference before payload I/O.
+
+The final image goes through the ordinary judge and one staged transaction
+per table. Strict inserts check earlier pending rows. When another statement
+makes the table use the upsert adapter, one batched probe of the original
+strict ids checks the pinned base too. A retry recomputes the fill and the
+probes. A single node upsert can use the column patch below on a match.
 
 ### Column-patch updates
 

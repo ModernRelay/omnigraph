@@ -2789,6 +2789,100 @@ fn merge_history_cost_rows(replay: &str) -> String {
     rows
 }
 
+/// Keep the same sparse delta and vary the extent of its one parent fragment.
+fn commit_changes_cost_rows(replay: &str) -> String {
+    use omnigraph::changes::{ChangeFeedScope, ChangeOpKind};
+
+    struct CommitChangesCost {
+        extent: usize,
+        label: &'static str,
+        continuation: &'static str,
+    }
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for CommitChangesCost {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            omnigraph_dst::cost::set_label("_changes_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    "node Person {\n    name: String @key\n    age: I32?\n}\n",
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let person = |index: usize, age: u32| {
+                format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":{age}}}}}"#)
+            };
+            let rows: Vec<_> = (0..self.extent).map(|index| person(index, 0)).collect();
+            db.load("main", &rows.join("\n"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let updates = [0, 128].map(|index| person(index, 1));
+            let updated = db
+                .load_with_receipt("main", &updates.join("\n"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let detached = db.detach();
+            let db = detached.attach(Arc::new(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            ));
+            let page = async |token: Option<String>| {
+                db.commit_changes_page(
+                    &updated.commit.graph_commit_id,
+                    &ChangeFeedScope::default(),
+                    token.as_deref(),
+                    Some(1),
+                    None,
+                )
+                .await
+                .unwrap()
+            };
+            omnigraph_dst::cost::set_label(self.label);
+            let first = page(None).await;
+            omnigraph_dst::cost::set_label(self.continuation);
+            let next = page(Some(first.next_page_token.unwrap())).await;
+            omnigraph_dst::cost::set_label("_changes_verify");
+            assert!(next.next_page_token.is_none());
+            for (block, id) in [(first.block, "p000000"), (next.block, "p000128")] {
+                assert_eq!(block.changes.len(), 1);
+                assert_eq!(block.changes[0].id, id);
+                assert_eq!(block.changes[0].op, ChangeOpKind::Update);
+            }
+        }
+    }
+
+    let mut rows = String::new();
+    for (extent, label, continuation) in [
+        (512, "CommitChangesPage512", "CommitChangesContinuation512"),
+        (
+            8_192,
+            "CommitChangesPage8192",
+            "CommitChangesContinuation8192",
+        ),
+    ] {
+        rows.push_str(&labeled_cost_rows_of(
+            format!("shared-memory://dst-changes-cost-{replay}-{label}"),
+            &CommitChangesCost {
+                extent,
+                label,
+                continuation,
+            },
+            &[label, continuation],
+        ));
+    }
+    rows
+}
+
 /// The cost of a one-row update after `commits` one-row inserts, each on a
 /// reopened handle, before and after `optimize`. Every insert lands as its
 /// own fragment; the update's key filter reads every fragment until
@@ -3039,36 +3133,36 @@ query widen($title: String) {
 /// One-row keyed writes on an indexed table, measured on a reopened handle at
 /// two table sizes: 2 and 16 fragments of 8 people, the id BTREE covering
 /// all of them (one index page at both sizes, so a lookup reads the same
-/// index bytes). A keyed `insert` (`KeyedInsert`), a whole-row `update`
-/// (`KeyedUpdate`) and a `load --mode merge` of one present and one new row
-/// (`MergeLoadPresent`, `MergeLoadNew`) reach their rows through the index:
-/// the update's `<key> = v` match adds the derived id conjunct, and an upsert
-/// whose rows are all new or all present skips Lance's full-table merge
-/// join. Their calls do not follow the fragment count. The rows of the two
-/// sizes differ only in one GET of `KeyedInsert`, the first write after the
-/// reopen, which the forced join paid as well (it read 10 and 25). At 2
-/// fragments the two writes before `MergeLoadPresent` leave as many fragments
-/// uncovered as covered, so it keeps the join; each write after the first
-/// finds the dataset the previous one committed in the handle cache, so that
-/// join reads no more objects than the probe does at 16 fragments.
+/// index bytes). Measure the strict insert, update and whole replacements
+/// of one present and one new id, then a sparse load and mutation of the
+/// same id. Both sparse writes keep `age` while changing `note` and probe
+/// the pinned image. The earlier writes leave uncovered fragments, so the
+/// two sizes can take different read paths. The call counts must stay
+/// bounded even when the fragment count grows eightfold.
 fn keyed_write_table_size_cost_rows(replay: &str) -> String {
-    const SCHEMA: &str = "node Person {\n    slug: String @key\n    age: I32\n}\n";
+    const SCHEMA: &str =
+        "node Person {\n    slug: String @key\n    age: I32\n    note: String?\n}\n";
     const WRITES: &str = r#"
 query insert_one() {
     insert Person { slug: "new-0", age: 1 }
+}
+query partial() {
+    upsert Person { slug: "p0005", note: "updated" }
 }
 query update_one() {
     update Person set { age: 2 } where slug = "p0003"
 }
 "#;
-    const SIZES: [(u32, [&str; 4]); 2] = [
+    const SIZES: [(u32, [&str; 6]); 2] = [
         (
             2,
             [
                 "KeyedInsertFragments2",
                 "KeyedUpdateFragments2",
-                "MergeLoadPresentFragments2",
-                "MergeLoadNewFragments2",
+                "ReplaceLoadPresentFragments2",
+                "ReplaceLoadNewFragments2",
+                "UpsertLoadFragments2",
+                "UpsertStatementFragments2",
             ],
         ),
         (
@@ -3076,15 +3170,17 @@ query update_one() {
             [
                 "KeyedInsertFragments16",
                 "KeyedUpdateFragments16",
-                "MergeLoadPresentFragments16",
-                "MergeLoadNewFragments16",
+                "ReplaceLoadPresentFragments16",
+                "ReplaceLoadNewFragments16",
+                "UpsertLoadFragments16",
+                "UpsertStatementFragments16",
             ],
         ),
     ];
 
     struct KeyedWriteCost {
         fragments: u32,
-        labels: [&'static str; 4],
+        labels: [&'static str; 6],
     }
 
     impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for KeyedWriteCost {
@@ -3135,17 +3231,26 @@ query update_one() {
             omnigraph_dst::cost::set_label(self.labels[2]);
             db.load_jsonl(
                 r#"{"type":"Person","data":{"slug":"p0005","age":50}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
             omnigraph_dst::cost::set_label(self.labels[3]);
             db.load_jsonl(
                 r#"{"type":"Person","data":{"slug":"new-1","age":51}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
+            omnigraph_dst::cost::set_label(self.labels[4]);
+            db.load_jsonl(
+                r#"{"type":"Person","data":{"slug":"p0005","note":"load"}}"#,
+                LoadMode::Upsert,
+            )
+            .await
+            .unwrap();
+            omnigraph_dst::cost::set_label(self.labels[5]);
+            db.mutate("main", WRITES, "partial", &params).await.unwrap();
             omnigraph_dst::cost::set_label("_keyed_write_verify");
             assert_eq!(
                 count_rows(&db, "node:Person").await,
@@ -3872,7 +3977,7 @@ query patch($v: Vector(4)) {
                     "\n",
                     r#"{"type":"D","data":{"slug":"k5","v":[1.0,-2.0,-2.0,-1.0]}}"#,
                 ),
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
@@ -5406,6 +5511,7 @@ fn dst_bench_cost_count_golden() {
     let full = ledger.render();
     omnigraph_dst::cost::disarm();
     table.push_str(&merge_history_cost_rows("a"));
+    table.push_str(&commit_changes_cost_rows("a"));
     table.push_str(&branch_write_cost_rows("a"));
     table.push_str(&diff_cost_rows("a"));
     table.push_str(&commit_list_cost_rows("a"));
@@ -5429,6 +5535,7 @@ fn dst_bench_cost_count_golden() {
     let mut table2 = ledger2.render_calls();
     omnigraph_dst::cost::disarm();
     table2.push_str(&merge_history_cost_rows("b"));
+    table2.push_str(&commit_changes_cost_rows("b"));
     table2.push_str(&branch_write_cost_rows("b"));
     table2.push_str(&diff_cost_rows("b"));
     table2.push_str(&commit_list_cost_rows("b"));

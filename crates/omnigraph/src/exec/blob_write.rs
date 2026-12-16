@@ -311,7 +311,7 @@ impl Omnigraph {
                 None,
                 Some(col(id_column).eq(lit(cell.id.clone()))),
                 Some(id_column),
-                &[cell.property.as_str()],
+                crate::storage_layer::PendingProjection::ReplaceBlobs(&[cell.property.as_str()]),
                 budget,
             )
             .await?;

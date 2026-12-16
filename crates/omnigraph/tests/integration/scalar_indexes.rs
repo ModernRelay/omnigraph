@@ -357,7 +357,7 @@ async fn index_status_reports_each_state_issue_1607() {
         .load_with_receipt(
             "main",
             r#"{"type":"Item","data":{"slug":"d","status":"active","published":"2025-03-03T00:00:00Z","rank":4,"title":"delta","note":"n4"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();

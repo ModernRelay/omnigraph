@@ -2836,7 +2836,7 @@ async fn full_text_analyzer_holds_after_first_rows_and_overwrites_issue_904() {
         }
     };
 
-    db.load("main", &rows("Doc", "d"), LoadMode::Merge)
+    db.load("main", &rows("Doc", "d"), LoadMode::Replace)
         .await
         .unwrap();
     assert_eq!(hits("main", "docs").await, ["d1", "d2"], "first rows");
@@ -2848,7 +2848,7 @@ async fn full_text_analyzer_holds_after_first_rows_and_overwrites_issue_904() {
     assert_eq!(hits("main", "docs").await, ["d1", "d2"], "overwrite");
 
     db.branch_create("feature").await.unwrap();
-    db.load("feature", &rows("Note", "n"), LoadMode::Merge)
+    db.load("feature", &rows("Note", "n"), LoadMode::Replace)
         .await
         .unwrap();
     assert_eq!(

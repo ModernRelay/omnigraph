@@ -81,9 +81,8 @@ tables are scanned once and not once per query; a miss on one scope also
 waits for a build of another. A build that fails caches nothing and the next
 waiter builds. A historical read (`run_query_at`) takes its index from the
 same cache as a live read. Its key includes every requested edge name, even
-when the table is absent at that snapshot. Nothing bounds the
-bytes the cache retains or a build's peak memory
-([contract](contract.md#gaps) `G15`).
+when the table is absent at that snapshot. Its retained and peak bytes have no bound
+(`G15`, [contract](contract.md#gaps)).
 
 An explicitly bound edge must scan its edge table because topology alone does
 not contain edge properties. Every edge probe (`scan_edges_stream` and
@@ -305,8 +304,8 @@ and the engine read both. The engine's lowering checks the fact at `built`,
 where every node meets its operator: a node whose operator's emission
 disagrees with its cut is refused. The engine makes the shape a consequence of
 construction (`engine/operators/shape.rs`), so no operator declares an
-emission beside the stream it builds; DataFusion's own `AggregateExec` is
-built through no shape and meets the same check.
+emission beside the stream it builds; DataFusion's `AggregateExec` meets
+the same check.
 
 Node scans, indexed traversal scans, edge-property reads and destination
 hydration build Lance plans through `TableStore::scan_plan_with` and execute
@@ -449,7 +448,11 @@ run-time choice the run makes is data the planner wrote:
 - Every expression stores its declared type; explicit `Cast` nodes carry the
   compiler's numeric comparison conversions. Execution and scan pushdown apply
   those conversions, including declared F32 rounding and the Decimal128 carrier
-  for mixed signed/U64 comparisons. Parameter values cannot select another
+  for mixed signed/U64 comparisons. A narrowing literal cast builds the
+  array directly from the members proved exact at the target type. For a
+  64-bit integer tested against a numeric literal list, lowering keeps exact
+  members together and puts any required floating-point comparisons in a
+  separate membership test. Parameter values cannot select another
   comparison domain. Fresh and replayed plans validate local expression rules
   before empty paths can skip evaluation. The separate final block comparator
   remains the next stage's boundary; its ordinary child expressions are typed.
@@ -616,7 +619,7 @@ A query's cost pass decides through a function of named inputs in
 `choose_materialization`, `choose_anti_join_strategy`) and pushes a
 `CostDecision` (`decision.rs`) where it decides: the pass, the choice, the
 inputs, and `rows_of`, the physical node whose output rows its row estimate
-stands for. A rule that was not asked, or that did not decide, leaves none.
+stands for.
 The records are `Optimized::decisions` and the explain document's
 `decisions`; the bound plan does not carry them, so a replay has none.
 `Executed::profile` asks each record's function again
@@ -628,9 +631,7 @@ join rule of a diff or merge plan (`late_materialization_wins`) and a load's
 every inspected query to the document's own physical plan
 (`validate_decisions`), so a lowering arm that builds a `HashJoin`, a costed
 `Expand`, a `HydrateColumns` binding or a `key_set` block without its record
-fails every case that reaches it. The second arm of an `rrf` plan is a copy
-of the first (`PhysicalPlan::duplicate`), so its nodes stand on the first
-arm's records. A new cost pass takes the same steps: a
+fails every case that reaches it. A new cost pass takes the same steps: a
 `choose_*` function with no input beside its arguments, a record at the
 decision, a row in the
 [cost decisions guide](../user/queries/cost-decisions.md), and its node in
@@ -851,9 +852,9 @@ them `judged`; then the checks are judged in refusal order against the
 committed image under each check's access) and DataFusion's `DataSinkExec`
 over `LanceFragmentSink`, which stages the fragments through the mutation
 staging and never commits. The attempt then commits the staged transaction
-detached and publishes once, the epilogue every write shares. Append, merge
-and JSONL loads keep the keyed path below; the source is the one wide load
-operator, the validation and the sink run one stream each.
+detached and publishes once, the epilogue every write shares. Only the
+source runs in parallel. Validation and the sink each run one stream.
+Append, replace and upsert use the keyed path for both CSV and JSONL.
 
 Integer endpoint sets admit their input capacity, directory, retained keys,
 build offsets and parsed probe buffer to `query_memory_bytes` before allocation.
@@ -910,7 +911,7 @@ edge (`evaluate_replaced_cardinality`), and memory stays with the delta. A
 `load csv` plan names that scan as the `cardinality` check's `scan` access and
 the node-side count as the typed `source_cardinality` check; the overwrite
 judge (`validate/load.rs`) refuses a plan whose minimum lacks the scan, and
-append and merge reach the evaluator.
+append, upsert and replace reach the evaluator.
 
 Validation completes before any table effect (`E3`). For selected
 external Blob inputs, policy and retained-metadata accounting complete before

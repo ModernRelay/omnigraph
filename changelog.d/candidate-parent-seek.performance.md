@@ -1,1 +1,1 @@
-- A commit's changes, and a change-feed page, read only the updated rows of the fragments a commit touched, so a one-row update costs the same in a large table as in a small one.
+- When a commit updates a few rows in a large fragment, commit changes and change-feed pages scan the parent keys and fetch full parent rows only for matching update candidates.

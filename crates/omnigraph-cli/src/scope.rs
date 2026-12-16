@@ -925,7 +925,7 @@ defaults: {target: local, profile: work}
             vec![
                 "load",
                 "--mode",
-                "merge",
+                "replace",
                 "--data",
                 "rows.jsonl",
                 "--target",
@@ -996,7 +996,7 @@ defaults: {target: local, profile: work}
             vec![
                 "load",
                 "--mode",
-                "merge",
+                "replace",
                 "--data",
                 "rows.jsonl",
                 "--target",

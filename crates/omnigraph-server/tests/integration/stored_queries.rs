@@ -625,10 +625,14 @@ async fn invoke_with_matching_expected_kind_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invoke_stored_read_accepts_absent_or_empty_body() {
+async fn invoke_stored_read_distinguishes_omission_from_unknown_fields_issue_528() {
     let no_param_query = "query list_people() { match { $p: Person } return { $p.name } }";
+    let optional = "query opt_person($name: String?) { match { $p: Person { name: $name } } return { $p.name } }";
     let (_temp, app) = app_with_stored_queries(
-        &[("list_people", no_param_query, false)],
+        &[
+            ("list_people", no_param_query, false),
+            ("opt_person", optional, false),
+        ],
         &[("act-invoke", "t-invoke")],
         INVOKE_POLICY_YAML,
     )
@@ -684,6 +688,29 @@ async fn invoke_stored_read_accepts_absent_or_empty_body() {
             .contains("invalid stored-query invocation body"),
         "malformed JSON should be rejected as bad request; body: {body}"
     );
+
+    // Omission binds null. A typo must not silently do the same or select main.
+    let alice = json!({ "params": { "name": "Alice" } });
+    for (input, count) in [(json!({}), 0), (alice.clone(), 1)] {
+        let (status, body) =
+            json_response(&app, invoke_request("opt_person", "t-invoke", input)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["row_count"], count, "{body}");
+    }
+    for (name, input) in [
+        (
+            "opt_person",
+            json!({ "branchh": "probe", "params": { "name": "Alice" } }),
+        ),
+        ("opt_person", json!({ "paramz": { "name": "Alice" } })),
+        ("opt_person", json!({ "params": { "nmae": "Alice" } })),
+        ("opt_person?branch=probe", alice),
+    ] {
+        let (status, body) =
+            json_response(&app, invoke_request(name, "t-invoke", input.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name} {input}: {body}");
+        assert_eq!(body["code"], "bad_request", "{body}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -775,7 +802,13 @@ async fn invoke_stored_query_bad_param_is_400() {
         "400 should name the offending param; body: {body}"
     );
 
-    for params in [json!({}), json!({ "nmae": "Alice" })] {
+    for (params, error) in [
+        (json!({}), "parameter 'name' not provided"),
+        (
+            json!({ "nmae": "Alice" }),
+            "unknown stored query parameter 'nmae'",
+        ),
+    ] {
         let (status, body) = json_response(
             &app,
             invoke_request("find_person", "t-invoke", json!({ "params": params })),
@@ -783,10 +816,7 @@ async fn invoke_stored_query_bad_param_is_400() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         assert_eq!(body["code"], "bad_request", "body: {body}");
-        assert_eq!(
-            body["error"], "parameter 'name' not provided",
-            "body: {body}"
-        );
+        assert_eq!(body["error"], error, "body: {body}");
     }
 
     // The invocation's branch is used as written: a padded spelling of main
@@ -1066,16 +1096,40 @@ async fn invoke_stored_mutation_graph_commit_precondition_issue_365() {
             .unwrap()
     }
 
-    let specs: &[(&str, &str, bool)] = &[(
-        "add_person",
-        "query add_person($name: String) { insert Person { name: $name } }",
-        false,
-    )];
+    let specs: &[(&str, &str, bool)] = &[
+        ("find_person", FIND_PERSON_GQ, false),
+        (
+            "add_person",
+            "query add_person($name: String) { insert Person { name: $name } }",
+            false,
+        ),
+    ];
     let (_temp, app) =
         app_with_stored_queries(specs, &[("act-full", "t-full")], INVOKE_POLICY_YAML).await;
     let stale_head = head_commit_id(&app).await;
 
     let conditional_body = json!({ "params": { "name": "Refused" } });
+    // A matching head would allow this write on main if the server ignored
+    // the misspelled branch or the caller's assertion that it expects a read.
+    for input in [
+        json!({ "branchh": "probe", "params": { "name": "Refused" } }),
+        json!({ "expect_mutaton": false, "params": { "name": "Refused" } }),
+    ] {
+        let request = invoke_with_graph_commit_precondition("add_person", input, &stale_head);
+        let (status, error) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["code"], "bad_request", "{error}");
+        assert_eq!(error["disposition"]["effects"], "none", "{error}");
+    }
+    let (status, rows) = json_response(
+        &app,
+        invoke_request("find_person", "t-full", conditional_body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    assert_eq!(rows["graph_commit_id"], stale_head, "{rows}");
+    assert_eq!(rows["row_count"], 0, "{rows}");
+
     let request = axum::http::Request::builder()
         .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
         .uri(g("/queries/add_person/if-graph-commit"))

@@ -561,7 +561,7 @@ fn load_refuses_a_file_over_load_source_max_bytes_before_reading_it_issue_1612()
         cli()
             .env("OMNIGRAPH_LOAD_SOURCE_MAX_BYTES", "64")
             .arg("load")
-            .args(["--mode", "merge", "--json"])
+            .args(["--mode", "replace", "--json"])
             .arg("--data")
             .arg(&data)
             .arg("--target")
@@ -612,7 +612,7 @@ fn load_check_and_on_error_skip_report_what_they_did() {
     let load = |extra: &[&str]| {
         let mut command = cli();
         command
-            .args(["load", "--mode", "merge", "--json", "--data"])
+            .args(["load", "--mode", "replace", "--json", "--data"])
             .arg(&data)
             .args(extra)
             .arg("--target")
@@ -656,7 +656,7 @@ fn load_check_and_on_error_skip_report_what_they_did() {
             .args([
                 "load",
                 "--mode",
-                "merge",
+                "replace",
                 "--check",
                 "--on-error",
                 "skip",
@@ -723,7 +723,7 @@ fn blob_get_honors_branch_and_immutable_snapshot_targets() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--branch")
             .arg("feature")
             .arg("--data")
@@ -741,7 +741,7 @@ fn blob_get_honors_branch_and_immutable_snapshot_targets() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&main_data)
             .arg("--target")
@@ -1634,7 +1634,7 @@ fn direct_writer_claim_ends_with_its_command_issue_1528() {
         let mut command = cli();
         command
             .args([
-                "load", "--mode", "merge", "--branch", "forked", "--from", "main",
+                "load", "--mode", "replace", "--branch", "forked", "--from", "main",
             ])
             .args(claim)
             .arg("--json")
@@ -1754,7 +1754,7 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     .unwrap();
     output_success(
         cli()
-            .args(["load", "--mode", "merge", "--branch", "feature", "--data"])
+            .args(["load", "--mode", "replace", "--branch", "feature", "--data"])
             .arg(&rows)
             .arg("--target")
             .arg(&graph),
@@ -2590,7 +2590,7 @@ fn load_json_outputs_summary_for_main_branch() {
 }
 
 #[test]
-fn load_into_feature_branch_with_merge_mode_succeeds() {
+fn load_into_feature_branch_with_replace_mode_succeeds() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
     init_graph(&graph);
@@ -2621,14 +2621,14 @@ fn load_into_feature_branch_with_merge_mode_succeeds() {
             .arg("--branch")
             .arg("feature")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .arg(&graph),
     );
     let stdout = stdout_string(&output);
 
     assert!(stdout.contains("branch feature"));
-    assert!(stdout.contains("with merge"));
+    assert!(stdout.contains("with replace"));
     assert!(stdout.contains("1 entities across 1 node types and 0 edge types"));
 }
 
@@ -3430,7 +3430,7 @@ fn csv_query_output_round_trips_through_load_csv() {
             .arg("--data")
             .arg(&rows)
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .arg(&source),
     );
@@ -4539,7 +4539,7 @@ fn data_write_outcomes_and_retry_permission_issue_466_issue_976() {
         vec!["commit", "drop", "proposal", "--yes"],
         vec!["load", "--data", data, "--mode", "append"],
         vec![
-            "load", "--data", data, "--mode", "merge", "--branch", "review", "--from", "main",
+            "load", "--data", data, "--mode", "replace", "--branch", "review", "--from", "main",
         ],
         vec![
             "blob", "put", "node", "Document", "readme", "content", "--file", data,
@@ -6088,6 +6088,88 @@ fn overwrite_load_against_non_local_scope_refuses_without_yes() {
         "consent must precede storage access"
     );
     bucket.assert_complete();
+}
+
+// write:8 and E4. An older server can accept the same HTTP contract and
+// ignore an unknown check flag on a publishing route, even for overwrite.
+#[test]
+fn remote_load_check_never_posts_to_a_write_route() {
+    use crate::support::managed_http::{IntentApiFixture, IntentReply};
+
+    let check = |reply| {
+        let server = IntentApiFixture::graph(vec![reply]);
+        let output = output_failure(
+            cli()
+                .args(["load", "--mode", "overwrite", "--check", "--data"])
+                .arg(fixture("test.jsonl"))
+                .arg("--target")
+                .fixture_target(&server.origin)
+                .args(["--graph", "knowledge", "--json"]),
+        );
+        let requests = server.workflow_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(
+            requests[0].path,
+            "/graphs/knowledge/load/ndjson/check?branch=main&mode=overwrite"
+        );
+        server.assert_complete();
+        parse_stdout_json(&output)
+    };
+
+    let refused = check(IntentReply::json(
+        404,
+        json!({
+            "error":"no route matches the request path", "code":"not_found",
+            "disposition":{"effects":"none","action":"fix"}
+        }),
+    ));
+    assert_eq!(refused["code"], "not_found", "{refused}");
+    assert_eq!(refused["http_status"], 404);
+    assert_eq!(refused["disposition"]["effects"], "none");
+
+    // Refuse to report a successful check when the reply indicates effects
+    // or describes a different load.
+    let checked = json!({
+        "branch":"main", "base_branch":null, "branch_created":false,
+        "mode":"overwrite", "nodes":[], "edges":[], "total_entities":0,
+        "embedding_generation":null, "status":"checked", "commit":null
+    });
+    for (field, value) in [
+        ("status", json!("published")),
+        ("status", json!("nothing_published")),
+        ("branch_created", json!(true)),
+        ("indexes_not_current", json!([])),
+        ("index_check_error", json!("load published")),
+        ("branch", json!("other")),
+        ("base_branch", json!("other")),
+        ("mode", json!("replace")),
+        (
+            "commit",
+            json!({
+                "graph_commit_id":"head-load", "graph_branch":"main",
+                "graph_manifest_version":7, "parent_commit_id":"before",
+                "merged_parent_commit_id":null, "actor_id":"principal:alice",
+                "created_at":12345, "published":true, "kind":"published", "root_commit_id":null
+            }),
+        ),
+    ] {
+        let mut report = checked.clone();
+        report[field] = value;
+        let refused = check(IntentReply::json(200, report));
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid load check response"),
+            "{field}: {refused}"
+        );
+        assert_eq!(
+            refused["disposition"],
+            json!({"effects":"unknown", "action":"reconcile"}),
+            "{field}: {refused}"
+        );
+    }
 }
 
 #[test]
@@ -8154,7 +8236,7 @@ fn managed_access_uses_the_selected_identity_and_preserves_branch_scope() {
             .headers
             .get("omnigraph-http-api")
             .map(String::as_str),
-        Some("0.14")
+        Some(omnigraph_api_types::HTTP_API_CONTRACT)
     );
     assert!(!stdout_string(&output).contains(&tokens[0]));
     api.assert_complete();
@@ -8214,7 +8296,7 @@ fn changes_baseline_succeeds_and_prints_the_paired_cursor() {
             .arg("--data")
             .arg(&data)
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .arg(&graph),
     );

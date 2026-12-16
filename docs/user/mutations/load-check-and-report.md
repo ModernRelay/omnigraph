@@ -9,24 +9,44 @@ report every door answers in the same shape.
 
 ## Check a load without writing
 
-> **Remote checks require a server that supports them.** Check the server
-> version with `GET /healthz` first. Omnigraph added load checks in 0.18.0.
-> Older servers can accept HTTP contract `0.14`, ignore the check flag and
-> **write the data**. If you cannot confirm support on every backend, do
-> not send the request.
+> **Upgrade every server first, then the CLI, before remote checks.** The
+> 0.18.0 and 0.18.1 CLIs send a flag to a write route. Servers before 0.18.0 can
+> ignore the flag and **publish the batch**. HTTP contract `0.14` and a
+> successful `GET /healthz` cannot prevent this. A different backend can
+> receive the load.
+
+Use `--check` with the same mode and input as the intended load. The second
+example uses a [registered server target](../cli/targets.md) named `standalone`.
 
 ```bash
-omnigraph load --mode merge --check --data people.jsonl --target ./graph.omni
-omnigraph load --mode merge --check --json --data people.jsonl --target http://localhost:8080 --graph knowledge
-curl -X POST "$SERVER/graphs/knowledge/load/ndjson?mode=merge&check=true" --data-binary @people.jsonl ...
+omnigraph load --mode replace --check --data people.jsonl --target ./graph.omni
+omnigraph load --mode replace --check --json --data people.jsonl --target standalone --graph knowledge
 ```
 
-`--check` (`"check": true` in the JSON body of `POST /load`,
-`check=true` in the query string of `POST /load/ndjson`, or `check` in the MCP `load` tool)
-runs every step a load would run before it stages a file: it parses the
-source, types each record, resolves every key and edge endpoint against the
-branch, and judges the whole set against the schema (`@key`, `@unique`, enums,
-cardinality, endpoints). It then stops. Nothing is staged and no commit is
+For remote checks the updated CLI sends raw NDJSON to
+`POST /graphs/{graph_id}/load/ndjson/check`. For a JSON body with the NDJSON
+in its `data` field, use `POST /graphs/{graph_id}/load/check`. Both routes
+only validate. Omit `check` here. Even `false` cannot enable writes, and
+the server refuses a malformed boolean. Servers through 0.18.1 lack these
+routes and refuse the request. The CLI never falls back to a write route.
+
+```bash
+curl -fsS "$SERVER/graphs/knowledge/load/ndjson/check?mode=replace" \
+  -H 'Omnigraph-Http-Api: 0.15' \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/x-ndjson' \
+  --data-binary @people.jsonl
+```
+
+For compatibility with older clients, servers since 0.18.0 still honor
+`check=true` in the query string of `POST /load/ndjson` and `"check": true`
+in the JSON body of `POST /load`. Never retry a check on either write route.
+
+In the MCP `load` tool, pass `check: true`.
+
+A check parses the source, types each record, resolves every key and edge
+endpoint against the branch, and judges the whole set against the schema
+(`@key`, `@unique`, enums, cardinality, endpoints). Nothing is staged and no commit is
 made, so the branch head does not move; a missing target branch is not
 created (the check reads the branch it would fork from). The report says
 `status: checked`, has `commit: null`, and its counts are what the load would
@@ -50,8 +70,9 @@ recovery that an earlier interrupted write left pending.
 ## Set bad records aside, bounded
 
 By default a load is all-or-nothing: the first faulty record refuses the whole
-load. `--on-error skip` (`on_error=skip` on `POST /load/ndjson`) changes that
-for the **faults one record carries**, whichever step of the load notices them:
+load. `--on-error skip` (`on_error=skip` on `POST /load/ndjson` or
+`POST /load/ndjson/check`) changes that for the **faults one record carries**,
+whichever step of the load notices them:
 
 - a line that is not valid JSON, or not one record of the strict envelope;
 - a record that names an unknown type or edge, or an unknown property;
@@ -86,20 +107,19 @@ still refuses entirely, as it does without `skip`.
 
 `skip` is refused with `--mode overwrite`. Overwrite makes each type exactly the
 batch's rows, so a rejected record would delete the stored entity it was meant
-to replace. It is offered at the strict NDJSON door (`omnigraph load`,
-`POST /load/ndjson`); the ordinary JSON door (`POST /load`, the MCP `load`
-tool) reads one stream of values it cannot resynchronize after a fault, and
-offers `check` only. Typing each record alone costs more than typing a batch,
+to replace. Only `omnigraph load` and the strict NDJSON routes support
+`skip`. The JSON routes and the MCP `load` tool can check a batch but cannot
+resume parsing after a fault. Typing each record alone costs more than typing a batch,
 so `skip` is slower than a load that finds no fault.
 
 ## The load report
 
-Every JSONL door (the CLI with `--json`, `POST /load`, `POST /load/ndjson`, the
-MCP `load` tool) answers one report:
+The CLI with `--json`, the HTTP load and check routes, and the MCP `load`
+tool return the same report.
 
 | Field | Meaning |
 |---|---|
-| `uri` | the graph, echoed by `POST /load` only |
+| `uri` | the graph URI for the JSON routes (`/load` and `/load/check`) and the MCP `load` tool |
 | `branch`, `base_branch`, `branch_created`, `mode` | where the load went |
 | `nodes`, `edges`, `total_entities` | entities loaded per type (what would load, for a check) |
 | `status` | `published`, `checked` (nothing written) or `nothing_published` (every record rejected, no commit) |

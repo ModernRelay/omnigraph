@@ -64,8 +64,8 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `init` | Create an empty graph from a `.pg` schema | direct |
 | `catalogue` | Query this binary's engine registries with `-e` or `--query`; optional `--json` | local, no operator config or graph storage |
 | `query` | Run a read query, or a branch read (`branch list`, `diff`, `merge-base`, `merge … dry run`), `show`, or `explain` statement | direct or served |
-| `mutate` | Run an insert/update/delete query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create` (refused with `branch_exists` when a branch holds the name), `branch delete` (also removes a [not-ready branch](../branching/index.md#branch-workflow) and finishes a pending retirement), `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |
-| `load` | Load graph JSONL in `overwrite`, `append`, or `merge` mode | direct or served |
+| `mutate` | Run a mutation query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create` (refused with `branch_exists` when a branch holds the name), `branch delete` (also removes a [not-ready branch](../branching/index.md#branch-workflow) and finishes a pending retirement), `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |
+| `load` | Load graph JSONL in `overwrite`, `append`, `upsert` or `replace` mode | direct or served |
 | `blob get/stat/put/clear` | Read, inspect, replace or clear one Blob cell | direct or served |
 | `branch create/list/delete/merge/diff/merge-base` | Manage graph branches; `create --from-commit` starts a branch at a commit, `list --detailed` adds each branch's head, start, times, writer epoch and whether the process holds it, `merge --as-commit` leaves the merge unpublished, `merge --dry-run` reports the outcome or conflicts and writes nothing, `diff` reviews what a branch changed since its merge base, `merge-base` prints that base | direct or served |
 | `snapshot` | Show a branch snapshot: `internal_schema_version`, `graph_manifest_version`, and the datasets of one captured graph version | direct or served |
@@ -180,11 +180,11 @@ rows share one pinned snapshot; use that id for a later conditional mutation. A 
 returns `ranking` on that document, and in the `--format jsonl` metadata line too
 ([what a ranked read reports](../search/index.md#what-a-ranked-read-reports)).
 
-Successful `mutate --json` and `load --json` responses include `commit`, the exact commit published by
-that attempt: `graph_commit_id`, optional `graph_branch`, `graph_manifest_version`, optional parent and
-merged-parent ids, optional `actor_id`, and `created_at` in Unix microseconds. A successful mutation
-that changes no entities returns `"commit": null`. On every target `load --json` prints the body of
-`POST /graphs/{id}/load/ndjson`, with the write's `actor_id` and a `base_branch` that is `null` without `--from`.
+For `mutate --json` and `load --json`, a published `commit` includes `graph_commit_id`,
+`graph_manifest_version`, `created_at` in Unix microseconds and optional `graph_branch`,
+parent and merged-parent ids and `actor_id`. No-op mutations, checks and loads that reject
+every record return `"commit": null`. The [load report](../mutations/load-check-and-report.md#the-load-report)
+includes `actor_id` and `base_branch` (`null` without `--from`) on all targets.
 
 `--json`, read `--format json`, and read `--format toon` preserve structured errors on stdout. `--format toon` encodes the same error document as `--format json`. Data-write and read failures
 report [whole-command outcomes and exits](../operations/troubleshooting.md#failed-data-write-commands); a refused command line exits 64.
@@ -229,24 +229,24 @@ address. See [storage upgrade](../operations/upgrade.md#storage-upgrade).
 
 ## Load modes
 
-`load --mode` is required:
-
 | Mode | Existing entities | Typical use |
 |---|---|---|
 | `overwrite` | Each node or edge type represented in the batch is replaced; other types remain | Initial load or import of a complete export |
 | `append` | Kept; duplicate IDs fail | Strict batch insertion |
-| `merge` | Updated by ID | Idempotent synchronization |
+| `upsert` | Only supplied properties change | Partial keyed edits |
+| `replace` | Omitted nullable properties become null | Complete row replay by id |
 
-`--branch <NAME>` selects an existing branch. Add `--from <BASE>` to create a
-missing branch from an explicit base. Overwrite is destructive and may require
-`--yes` for non-local storage.
+`--branch <NAME>` selects a branch. Add `--from <BASE>` to create it if missing.
+Overwrite is destructive and may require `--yes` for non-local storage.
 
-For a managed cluster target, `load --target NAME --graph <ID>` uses the separate
-cached data credential. It requires `change`, plus `branch_create` when
-`--from` is present. Managed loads bound input to 32 MiB, responses to 8 MiB,
-and one request to 300 seconds; uncertain writes are never automatically
-retried. See [managed bulk loading](managed-data.md#bulk-loading) for limits,
-permissions, ordinary addressing, and reconciliation.
+**Upgrade the CLI and server before [checking a remote load](../mutations/load-check-and-report.md#check-a-load-without-writing).**
+The 0.18.0 and 0.18.1 CLIs can publish the batch on servers older than 0.18.0.
+The updated CLI sends remote `--check` requests only to `POST /graphs/{graph_id}/load/ndjson/check`.
+Servers through 0.18.1 refuse this route without writing.
+
+[Managed loads](managed-data.md#bulk-loading) use the cached data credential and require
+`change`, plus `branch_create` when `--from` would create a branch. Limits are 32 MiB of
+input, 8 MiB of response and 300 seconds per request. The CLI never retries uncertain writes.
 
 Diffs, branch review and change feeds: [Changes, Diffs and Change Feeds](../branching/changes.md).
 

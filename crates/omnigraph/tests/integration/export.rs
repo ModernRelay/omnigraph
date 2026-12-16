@@ -104,7 +104,7 @@ edge Related: Membership -> Membership
 
 const COMPOSITE_KEY_MUTATION: &str = r#"
 query put_membership($tenant: String, $slot: U32, $label: String) {
-    insert Membership { tenant: $tenant, slot: $slot, label: $label }
+    upsert Membership { tenant: $tenant, slot: $slot, label: $label }
 }
 
 query move_membership($tenant: String, $next_slot: U32) {

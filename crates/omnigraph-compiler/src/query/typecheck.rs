@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use crate::catalog::schema_ir::{SYSTEM_COLUMNS_META, SystemFieldRole};
-use crate::catalog::{Catalog, EdgeType};
+use crate::catalog::{Catalog, EdgeType, EmbedSource};
 use crate::error::{CompilerError, Result};
 use crate::traversal::{EDGE_TYPE_META, EdgeMember, EdgeSelection, common_edge_property};
 use crate::types::{
@@ -216,6 +216,7 @@ pub struct CheckedMutationQuery {
 #[derive(Debug, Clone)]
 pub(crate) enum CheckedMutationOp {
     Insert {
+        mode: InsertMode,
         target: MutationTarget,
         assignments: Vec<CheckedAssignment>,
     },
@@ -1118,11 +1119,14 @@ fn typecheck_mutation(
             if insert.assignments.is_empty() {
                 return Err(CompilerError::typed(
                     T10,
-                    "insert mutation requires at least one assignment".to_string(),
+                    format!(
+                        "{} mutation requires at least one assignment",
+                        insert.mode.as_str()
+                    ),
                 ));
             }
 
-            ensure_no_duplicate_assignment_names(&insert.assignments)?;
+            let assigned = assignment_names(&insert.assignments)?;
 
             if let Some(node_type) = catalog.node_types.get(&insert.type_name) {
                 let mut assignments = Vec::with_capacity(insert.assignments.len());
@@ -1151,41 +1155,15 @@ fn typecheck_mutation(
                     )?);
                 }
 
-                let assigned_props: HashSet<&str> = insert
-                    .assignments
-                    .iter()
-                    .map(|assignment| assignment.property.as_str())
-                    .collect();
-                for (prop_name, prop_type) in &node_type.properties {
-                    if prop_type.nullable {
-                        continue;
-                    }
-                    if assigned_props.contains(prop_name.as_str()) {
-                        continue;
-                    }
-
-                    if let Some(embed) = node_type.embed_sources.get(prop_name) {
-                        if assigned_props.contains(embed.source.as_str()) {
-                            continue;
-                        }
-                        return Err(CompilerError::typed(
-                            T12,
-                            format!(
-                                "insert for `{}` must provide non-nullable property `{}` or @embed source `{}`",
-                                insert.type_name, prop_name, embed.source
-                            ),
-                        ));
-                    }
-
-                    return Err(CompilerError::typed(
-                        T12,
-                        format!(
-                            "insert for `{}` must provide non-nullable property `{}`",
-                            insert.type_name, prop_name
-                        ),
-                    ));
-                }
+                check_insert_properties(
+                    insert,
+                    &assigned,
+                    node_type.key.as_deref(),
+                    &node_type.properties,
+                    Some(&node_type.embed_sources),
+                )?;
                 return Ok(CheckedMutationOp::Insert {
+                    mode: insert.mode,
                     target: MutationTarget::Node {
                         type_name: insert.type_name.clone(),
                     },
@@ -1194,20 +1172,11 @@ fn typecheck_mutation(
             }
 
             if let Some(edge_type) = catalog.edge_types.get(&insert.type_name) {
-                let mut has_from = false;
-                let mut has_to = false;
                 let mut assignments = Vec::with_capacity(insert.assignments.len());
 
                 for assignment in &insert.assignments {
                     let prop_type = match assignment.property.as_str() {
-                        "from" => {
-                            has_from = true;
-                            meta_field_type()
-                        }
-                        "to" => {
-                            has_to = true;
-                            meta_field_type()
-                        }
+                        "from" | "to" => meta_field_type(),
                         _ => edge_type
                             .properties
                             .get(&assignment.property)
@@ -1233,40 +1202,28 @@ fn typecheck_mutation(
                     )?);
                 }
 
-                if !has_from {
-                    return Err(CompilerError::typed(
-                        T12,
-                        format!(
-                            "insert for `{}` must provide required endpoint `from`",
-                            insert.type_name
-                        ),
-                    ));
-                }
-                if !has_to {
-                    return Err(CompilerError::typed(
-                        T12,
-                        format!(
-                            "insert for `{}` must provide required endpoint `to`",
-                            insert.type_name
-                        ),
-                    ));
-                }
-
-                for (prop_name, prop_type) in &edge_type.properties {
-                    if prop_type.nullable {
-                        continue;
-                    }
-                    if !insert.assignments.iter().any(|a| &a.property == prop_name) {
+                for endpoint in ["from", "to"] {
+                    if !assigned.contains(endpoint) {
                         return Err(CompilerError::typed(
                             T12,
                             format!(
-                                "insert for `{}` must provide non-nullable property `{}`",
-                                insert.type_name, prop_name
+                                "{} for `{}` must provide required endpoint `{endpoint}`",
+                                insert.mode.as_str(),
+                                insert.type_name
                             ),
                         ));
                     }
                 }
+
+                check_insert_properties(
+                    insert,
+                    &assigned,
+                    edge_type.key.as_deref(),
+                    &edge_type.properties,
+                    None,
+                )?;
                 return Ok(CheckedMutationOp::Insert {
+                    mode: insert.mode,
                     target: MutationTarget::Edge {
                         type_name: insert.type_name.clone(),
                     },
@@ -1303,7 +1260,7 @@ fn typecheck_mutation(
                     "update mutation requires at least one assignment".to_string(),
                 ));
             }
-            ensure_no_duplicate_assignment_names(&update.assignments)?;
+            assignment_names(&update.assignments)?;
 
             let mut assignments = Vec::with_capacity(update.assignments.len());
             for assignment in &update.assignments {
@@ -1364,10 +1321,54 @@ fn typecheck_mutation(
     }
 }
 
-fn ensure_no_duplicate_assignment_names(assignments: &[MutationAssignment]) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
+/// Every key member must be known before a lookup. Only an upsert may
+/// inherit other required properties, and only execution can see a miss.
+fn check_insert_properties(
+    insert: &InsertMutation,
+    assigned: &HashSet<&str>,
+    key: Option<&[String]>,
+    properties: &HashMap<String, PropType>,
+    embeds: Option<&HashMap<String, EmbedSource>>,
+) -> Result<()> {
+    let mode = insert.mode.as_str();
+    let target = &insert.type_name;
+    if insert.mode != InsertMode::Insert && key.is_none() {
+        return Err(CompilerError::typed(
+            T60,
+            format!("{mode} requires an `@key` on `{target}`"),
+        ));
+    }
+    for (name, ty) in properties {
+        if ty.nullable || assigned.contains(name.as_str()) {
+            continue;
+        }
+        if insert.mode == InsertMode::Upsert && !key.is_some_and(|members| members.contains(name)) {
+            continue;
+        }
+        if let Some(embed) = embeds.and_then(|sources| sources.get(name)) {
+            if assigned.contains(embed.source.as_str()) {
+                continue;
+            }
+            return Err(CompilerError::typed(
+                T12,
+                format!(
+                    "{mode} for `{target}` must provide non-nullable property `{name}` or @embed source `{}`",
+                    embed.source
+                ),
+            ));
+        }
+        return Err(CompilerError::typed(
+            T12,
+            format!("{mode} for `{target}` must provide non-nullable property `{name}`"),
+        ));
+    }
+    Ok(())
+}
+
+fn assignment_names(assignments: &[MutationAssignment]) -> Result<HashSet<&str>> {
+    let mut seen = HashSet::with_capacity(assignments.len());
     for assignment in assignments {
-        if !seen.insert(&assignment.property) {
+        if !seen.insert(assignment.property.as_str()) {
             return Err(CompilerError::typed(
                 T13,
                 format!(
@@ -1377,7 +1378,7 @@ fn ensure_no_duplicate_assignment_names(assignments: &[MutationAssignment]) -> R
             ));
         }
     }
-    Ok(())
+    Ok(seen)
 }
 
 enum MetaField {

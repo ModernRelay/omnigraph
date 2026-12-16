@@ -422,9 +422,9 @@ async fn signed_identities_obey_current_policy_and_attribute_writes() {
 
 fn signed_load_request(token: &str, fork: bool) -> Request<Body> {
     let path = if fork {
-        "/load/ndjson?branch=load_review&from=main&mode=merge"
+        "/load/ndjson?branch=load_review&from=main&mode=replace"
     } else {
-        "/load/ndjson?branch=load_review&mode=merge"
+        "/load/ndjson?branch=load_review&mode=replace"
     };
     Request::builder()
         .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
@@ -552,7 +552,9 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
         (Method::POST, "/queries/find_person/if-graph-commit"),
         (Method::GET, "/schema"),
         (Method::POST, "/load"),
+        (Method::POST, "/load/check"),
         (Method::POST, "/load/ndjson"),
+        (Method::POST, "/load/ndjson/check"),
         (Method::GET, "/branches"),
         (Method::POST, "/branches"),
         (Method::DELETE, "/branches/feature"),
@@ -758,7 +760,8 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
         vec![HeaderValue::from_static("0.11")],
         vec![HeaderValue::from_static("0.12")],
         vec![HeaderValue::from_static("0.13")],
-        vec![HeaderValue::from_static("0.15")],
+        vec![HeaderValue::from_static("0.14")],
+        vec![HeaderValue::from_static("0.16")],
         vec![HeaderValue::from_str(&format!("{HTTP_API_CONTRACT}, {HTTP_API_CONTRACT}")).unwrap()],
         vec![
             HeaderValue::from_static(HTTP_API_CONTRACT),
@@ -2280,7 +2283,7 @@ async fn policy_commit_diff_forbidden_is_indistinguishable_from_unknown() {
         .load_with_receipt(
             "feature",
             r#"{"type":"Person","data":{"name":"feature-only","age":40}}"#,
-            omnigraph::loader::LoadMode::Merge,
+            omnigraph::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2293,7 +2296,7 @@ async fn policy_commit_diff_forbidden_is_indistinguishable_from_unknown() {
         .load_with_receipt(
             "gone",
             r#"{"type":"Person","data":{"name":"gone-only","age":41}}"#,
-            omnigraph::loader::LoadMode::Merge,
+            omnigraph::loader::LoadMode::Replace,
         )
         .await
         .unwrap()
@@ -2472,7 +2475,7 @@ async fn policy_commit_diff_forbidden_is_indistinguishable_from_unknown() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"later","age":42}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2521,7 +2524,7 @@ async fn policy_merge_dry_run_needs_read_and_not_branch_merge() {
     db.load_with_receipt(
         "feature",
         r#"{"type":"Person","data":{"name":"feature-only","age":40}}"#,
-        omnigraph::loader::LoadMode::Merge,
+        omnigraph::loader::LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2643,7 +2646,7 @@ async fn change_feed_checks_read_on_the_branch_that_wrote_each_commit() {
             .map(|name| json!({"type":"Person","data":{"name":name}}).to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        db.load_with_receipt(branch, &rows, LoadMode::Merge)
+        db.load_with_receipt(branch, &rows, LoadMode::Replace)
             .await
             .unwrap();
         created.from_commit_id
@@ -2821,7 +2824,7 @@ async fn policy_branch_review_needs_read_on_the_target() {
             "\n",
             r#"{"type":"Person","data":{"name":"feature-two","age":41}}"#,
         ),
-        omnigraph::loader::LoadMode::Merge,
+        omnigraph::loader::LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2829,7 +2832,7 @@ async fn policy_branch_review_needs_read_on_the_target() {
         .load_with_receipt(
             "private",
             r#"{"type":"Person","data":{"name":"private-only","age":42}}"#,
-            omnigraph::loader::LoadMode::Merge,
+            omnigraph::loader::LoadMode::Replace,
         )
         .await
         .unwrap()
@@ -2990,7 +2993,7 @@ async fn policy_diff_continuation_follows_a_moved_inherited_head() {
             "\n",
             r#"{"type":"Person","data":{"name":"other-two","age":41}}"#,
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -3040,7 +3043,7 @@ async fn policy_diff_continuation_follows_a_moved_inherited_head() {
         .load_with_receipt(
             "fresh",
             r#"{"type":"Person","data":{"name":"fresh-one","age":42}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -4257,13 +4260,16 @@ rules:
             ("POST /mutate", post("/mutate", mutate(main))),
             (
                 "POST /load",
-                post("/load", json!({"branch": main, "data": person})),
+                post(
+                    "/load",
+                    json!({"branch": main, "mode": "append", "data": person}),
+                ),
             ),
             (
                 "POST /load from",
                 post(
                     "/load",
-                    json!({"branch": "fresh", "from": main, "data": person}),
+                    json!({"branch": "fresh", "from": main, "mode": "append", "data": person}),
                 ),
             ),
             (
@@ -4369,12 +4375,16 @@ async fn policy_commit_list_continuation_stays_on_a_readable_branch() {
         format!(r#"{{"type":"Person","data":{{"name":"{name}","age":{age}}}}}"#)
     };
     for i in 0..24 {
-        db.load_with_receipt("secret", &person(format!("secret-{i}"), i), LoadMode::Merge)
-            .await
-            .unwrap();
+        db.load_with_receipt(
+            "secret",
+            &person(format!("secret-{i}"), i),
+            LoadMode::Replace,
+        )
+        .await
+        .unwrap();
     }
     for i in 0..4 {
-        db.load_with_receipt("main", &person(format!("main-{i}"), i), LoadMode::Merge)
+        db.load_with_receipt("main", &person(format!("main-{i}"), i), LoadMode::Replace)
             .await
             .unwrap();
     }

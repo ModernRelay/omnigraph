@@ -1611,12 +1611,30 @@ async fn mcp_write_tools_are_conditional_and_policy_gated() {
         after_first
     );
 
+    let retired = call(
+        &app,
+        "secret",
+        "load",
+        json!({"graph":"default","mode":"merge","data":r#"{"type":"Person","data":{"name":"Eve"}}"#}),
+    ).await;
+    let refusal = &retired["result"]["structuredContent"];
+    assert_eq!(refusal["status"], 400, "{retired}");
+    let message = refusal["error"]["error"].as_str().unwrap();
+    assert!(
+        message.contains("replace") && message.contains("upsert"),
+        "{retired}"
+    );
+    assert_eq!(
+        manifest_dataset_version(&graph_path(temp.path())).await,
+        after_first
+    );
+
     // Load, then a branch round trip: create, write, merge, delete.
     let loaded = call(
         &app,
         "secret",
         "load",
-        json!({"graph":"default","mode":"merge","data":"{\"type\":\"Person\",\"data\":{\"name\":\"Gina\",\"age\":50}}"}),
+        json!({"graph":"default","mode":"replace","data":"{\"type\":\"Person\",\"data\":{\"name\":\"Gina\",\"age\":50}}"}),
     )
     .await;
     assert_eq!(loaded["result"]["isError"], false, "{loaded}");
@@ -1627,7 +1645,7 @@ async fn mcp_write_tools_are_conditional_and_policy_gated() {
         &app,
         "secret",
         "load",
-        json!({"graph":"default","mode":"merge","check":true,"data":"{\"type\":\"Person\",\"data\":{\"name\":\"Zara\",\"age\":61}}"}),
+        json!({"graph":"default","mode":"upsert","check":true,"data":"{\"type\":\"Person\",\"data\":{\"name\":\"Zara\",\"age\":61}}"}),
     )
     .await;
     assert_eq!(checked["result"]["isError"], false, "{checked}");

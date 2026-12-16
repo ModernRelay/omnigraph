@@ -303,7 +303,7 @@ An ordinary `--- seed` contains JSONL and loads with overwrite semantics.
 one table batch per commit in recipe order. Later steps reuse that recipe:
 
 ```yaml
---- load generate: v1 seed: 42 mode: merge branch: work
+--- load generate: v1 seed: 42 mode: replace branch: work
 tables:
   - kind: node
     name: Person
@@ -319,8 +319,8 @@ tables:
 --- expect ok
 ```
 
-The schema declares the types and keys. A load requires `mode: append` or
-`mode: merge`; `branch:` defaults to `main` and must already exist. Its expect
+The schema declares the types and keys. A load requires `mode: append`, `mode: upsert` or
+`mode: replace`; `branch:` defaults to `main` and must already exist. Its expect
 is `ok` or `error: <substring>`, with no params, affected-count, row or shape
 section. Table batches publish independently; a later failure does not undo
 earlier batches. A node batch therefore carries no edges, and a node type that
@@ -562,7 +562,7 @@ r1: ok
 A session is `<label>[ x<n>][ on <branch>]: <statement>` at column 0,
 continued on the lines that follow: one query or mutation declaration with
 no parameters, a `branch merge <source> into <target>`, or a `load
-generate: v1 seed: <u64> mode: <append|merge>` recipe on the indented lines
+generate: v1 seed: <u64> mode: <append|replace|upsert>` recipe on the indented lines
 after it, on `main` unless `on <branch>` says otherwise. A block declares
 at most four labels. `x<n>` declares `n` workers `<label>.0` to
 `<label>.<n-1>` with the same statement (a scripted host admits at most 8
@@ -963,7 +963,7 @@ load validate source_cardinality <node-table> <edge-table>: access delta|probe|s
 load validate removal <table>: scan|none
 load write: overwrite fragments
 load write: append strict_insert
-load write: merge upsert
+load write: replace upsert
 load pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ partitions <n>][ after <n>[, <m>]]
 load executed: partitions <n> rows <m>
 load executed <Node>: rows <m>
@@ -982,7 +982,7 @@ one `I32`, `I64` or `U32` `@key`; `judged`, after the drain, otherwise.
 `load validate removal` claims the node's `removal`: `scan` when the plan
 finds the committed ids an overwrite removes, `none` when no planned check
 reads them (an empty committed table, a node target no edge type references,
-an edge target, append and merge).
+an edge target, append, upsert or replace).
 `load write` claims the `FragmentWrite` node's mode and adapter.
 `load pipeline` claims one entry of the document's `pipelines` by position:
 its source node, its streaming operators in run order, the sink it drains
