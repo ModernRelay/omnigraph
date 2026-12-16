@@ -10,6 +10,7 @@ use omnigraph_core::dataset_index::SegmentCoverage;
 use omnigraph_planner::{FragmentCoverage, IndexFact, IndexKind};
 
 use crate::error::{OmniError, Result};
+use crate::table_store::vector_index_ranks_exactly_by_l2;
 
 pub(super) async fn gather(dataset: &Dataset) -> Result<Vec<IndexFact>> {
     let indices = dataset.load_indices().await.map_err(OmniError::storage)?;
@@ -75,40 +76,6 @@ fn kind(index: &IndexMetadata) -> IndexKind {
     } else {
         IndexKind::Unknown
     }
-}
-
-/// Whether a vector index segment scores every row of each partition it
-/// searches exactly by squared L2, the metric `nearest` promises: IVF with
-/// unquantized vectors (IVF_FLAT) and the L2 metric, the only vector index
-/// the engine builds. A segment with quantized vectors (PQ, SQ, RQ), an HNSW
-/// graph or another metric approximates or ranks differently, and so does
-/// one whose details are empty: Lance infers missing details when it loads
-/// indices, and an empty value left after that is unknown, not the proto
-/// defaults (L2, no compression) it would decode to. Details carrying a
-/// field this Lance does not know are not exact either: the decoder drops
-/// the field, which may be a newer sub-index (an IVF_VAMANA_FLAT index adds
-/// `vamana_index_config`, lance#10318), so the re-encoded details must be as
-/// long as the stored ones.
-pub(crate) fn vector_index_ranks_exactly_by_l2(index: &IndexMetadata) -> bool {
-    use lance_index::pb::{
-        VectorIndexDetails, VectorMetricType, vector_index_details::Compression,
-    };
-    let Some(details) = &index.index_details else {
-        return false;
-    };
-    if details.value.is_empty() || !IndexDetails(details.clone()).is_vector() {
-        return false;
-    }
-    let Ok(decoded) = details.to_msg::<VectorIndexDetails>() else {
-        return false;
-    };
-    if prost::Message::encoded_len(&decoded) != details.value.len() {
-        return false;
-    }
-    let details = decoded;
-    VectorMetricType::try_from(details.metric_type) == Ok(VectorMetricType::L2)
-        && details.hnsw_index_config.is_none()
-        && matches!(details.compression, None | Some(Compression::Flat(_)))
 }
 
 /// Whether every vector index segment keyed on `column` of `dataset` ranks

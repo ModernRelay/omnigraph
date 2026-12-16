@@ -9514,8 +9514,8 @@ async fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607()
     const SEARCH: &str =
         "query q($q: String) { match { $d: Doc search($d.body, $q) } return { $d.slug } }";
     let temp = init_graph_with_schema_and_data(
-        "node Doc { slug: String @key body: String @index }",
-        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+        "node Doc { slug: String @key body: String @index embedding: Vector(4) @index }",
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world","embedding":[0.1,0.2,0.3,0.4]}}"#,
     )
     .await;
     let graph = graph_path(temp.path());
@@ -9538,9 +9538,15 @@ async fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607()
     let app = build_app(AppState::open(uri.clone()).await.unwrap());
     let (status, report) = get_json(&app, g("/index-status")).await;
     assert_eq!(status, StatusCode::OK, "{report}");
-    let incompatible: Vec<&Value> = report["indexes"]
-        .as_array()
-        .unwrap()
+    let indexes = report["indexes"].as_array().unwrap();
+    let vector = indexes
+        .iter()
+        .find(|index| index["kind"] == "vector")
+        .unwrap();
+    assert_eq!(vector["state"], "current");
+    assert_eq!(vector["vector_partitions"], 1);
+    assert_eq!(vector["single_partition"], true);
+    let incompatible: Vec<&Value> = indexes
         .iter()
         .filter(|index| index["state"] == "incompatible")
         .collect();

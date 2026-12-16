@@ -15,7 +15,7 @@ builds on a freshly loaded graph is what the status calls `missing`.
 
 | State | Meaning | Cost to a read | Remedy |
 |---|---|---|---|
-| `current` | Built, and covers every entity | none | none |
+| `current` | Built, and covers every entity | no scan of uncovered rows | check [vector layout](#vector-layout) if search is slow |
 | `missing` | Declared, never built | a scan | `index build` (a served cluster: the `optimize` operation) |
 | `lagging` | Built, but entities written since are not covered, a vector index is split into segments, or the index records no coverage | a scan of the uncovered entities | `index build` or `optimize` for a BTREE or vector index; `index rebuild --kind full-text` for a full-text index. Unknown coverage (`coverage_unknown`, legacy metadata) is cleared only by `index rebuild --kind full-text`: `index build` skips it, and no command repairs a BTREE or vector index yet |
 | `incompatible` | Built or declared, and must be rebuilt before it serves: a full-text index whose analyzer does not match this binary. Decided by the verifier a search uses, before any coverage or emptiness rule, so an empty type or an untrained declaration segment is `incompatible` too | a full-text search is refused | `index rebuild --kind full-text` |
@@ -28,10 +28,10 @@ counted apart. A load receipt does not list it, and `/readyz` reports it in its
 own count, which an alert should leave out. Every other non-`current` state is
 one a command or the data clears.
 
-Answers are the same in every state; only cost differs, except that an
-`incompatible` full-text index refuses the search. Each row names the index by its logical property: a declared property, or `@id`,
-`@src` and `@dst` for the identity and endpoint indexes every table has, never a
-physical column. Each row carries a `reason`
+Coverage determines how much data a read must scan. An `incompatible`
+full-text index refuses the search. Each row names the index by its
+declared property, or by `@id`, `@src` and `@dst` for the identity and
+endpoint indexes every table has. Each row carries a `reason`
 token (an open set: `not_built`, `uncovered_entities`, `coverage_unknown`,
 `multiple_segments`, `full_text_index_rebuild_required`, `no_trainable_vectors`,
 `composite_unsupported`, `type_unindexable`, `edge_index_unsupported`), a
@@ -45,6 +45,26 @@ full-text index, so after the first build every later load leaves it
 `lagging` with remedy `full_text_rebuild`, until `index rebuild --kind full-text`
 runs. That is its steady state, not a fault, and answers are unchanged.
 
+## Vector layout
+
+If vector search is slow, run `omnigraph index status --target ./graph.omni --json`
+or request `GET /graphs/{graph_id}/index-status`. For a vector index with
+one segment covering entities, `vector_partitions` gives its partition
+count and `single_partition` says whether that count is one. These fields
+appear only in explicit status reports.
+
+A `current` index with `"single_partition": true` covers every entity but
+cannot skip any partition. A new index with fewer than 8,192 non-null
+vectors has this layout. For a larger collection, run
+[`optimize` on `main` or `index build` on any branch](maintenance.md#build-indexes)
+to resize an undersized index. Check
+[the ranking report](../search/index.md#what-a-ranked-read-reports)
+to see whether a particular search was exhaustive.
+
+In Rust, set `vector_partitions` on `IndexStatus` and `IndexStatusOutput`
+and `single_partition` on `IndexStatusOutput`. Use `None` for unavailable
+layout information and `..` when matching only the other fields.
+
 ## Where it is reported
 
 - `omnigraph index status [--branch <b>] [--json]` reports every declared
@@ -54,7 +74,7 @@ runs. That is its steady state, not a fault, and answers are unchanged.
   by the `read` action on the branch like every graph read.
 - A load receipt lists `indexes_not_current`: the declared indexes of the types
   the load touched whose state asks for action (not `current`, not
-  `unsupported`). An empty list means every index is in order. The check
+  `unsupported`). An empty list means coverage needs no action. The check
   reads the load's own commit, not whatever head a later commit left, and is a
   metadata read: it does not ask the data whether a vector property can be
   trained, so an absent vector index reads `missing` there and `unbuildable` only

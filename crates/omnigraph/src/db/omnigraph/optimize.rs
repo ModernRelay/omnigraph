@@ -1638,7 +1638,7 @@ async fn prepare_optimize_table(
     let options = CompactionOptions::default();
     let plan = TableStore::plan_table_compaction(snapshot.dataset(), &options).await?;
     let will_compact = plan.num_tasks() > 0;
-    let needs_reindex = TableStore::has_foldable_unindexed_fragments(snapshot.dataset()).await?;
+    let needs_reindex = TableStore::needs_index_fold(snapshot.dataset()).await?;
     let index_work = super::table_ops::index_work_status_on_dataset_for_catalog(
         db,
         catalog,

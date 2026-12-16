@@ -907,9 +907,10 @@ pub(crate) fn authorize_request(
 )]
 /// Report the state of every declared index of a branch.
 ///
-/// Each index is `current`, `missing`, `lagging`, `incompatible` or
-/// `unbuildable`, with a reason and the entities it covers and does not, read
-/// from one pinned snapshot. A load builds no index, so a freshly loaded type
+/// Each index is `current`, `missing`, `lagging`, `incompatible`, `unbuildable`
+/// or `unsupported`. The report includes coverage and, for a vector index with
+/// one segment covering entities, the partition count from the same snapshot.
+/// A load builds no index, so a freshly loaded type
 /// reports `missing` until `index build` or a served `optimize` runs. A read:
 /// it builds nothing, and is gated like every graph read. Defaults to `main`.
 pub(crate) async fn server_index_status(

@@ -635,7 +635,20 @@ async fn index_status_agrees_with_index_build_issue_1607() {
     );
 
     let report = db.index_status("main", None).await.unwrap();
+    let unprobed = db.index_status_unprobed("main", None).await.unwrap();
+    assert_eq!(unprobed.counts(), report.counts());
+    assert!(
+        unprobed
+            .indexes
+            .iter()
+            .all(|i| i.vector_partitions.is_none())
+    );
     for index in &report.indexes {
+        assert_eq!(
+            index.vector_partitions,
+            (index.property == "embedding").then_some(1),
+            "{index:?}"
+        );
         let expected = if index.reason.is_some_and(|reason| {
             [
                 "composite_unsupported",

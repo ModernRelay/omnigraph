@@ -1008,7 +1008,8 @@ gateway_surfaces! {
         "prepare_keyed_write_batch", "validate_keyed_write_batch", "first_existing_id",
         "predicted_materialized_blob_batch_bytes",
         "materialize_blob_batch_bounded_with_preflight_cache", "managed_blob_payloads",
-        "can_fold_index", "has_foldable_unindexed_fragments", "index_is_vector",
+        "can_fold_index", "needs_index_fold", "index_is_vector",
+        "vector_count", "vector_partition_count",
         "plan_table_compaction", "compaction_remaps_index", "managed_blob_bytes",
     ],
     "table_store.rs" => "TableStore" => GatewayDisposition::StageOnly => [
@@ -1200,8 +1201,8 @@ durable_calls! {
     ("table_store.rs", "InsertBuilder::new(", 4, WriteProtocol::Composed("staged insert primitive, and the branch-merge scratch append of `append_or_create_batch`, written uncommitted and committed through `commit_builder` so the scratch commit carries the same timeout policy")),
     ("table_store.rs", "MergeInsertBuilder::try_new(", 1, WriteProtocol::Composed("staged merge primitive")),
     ("table_store.rs", "commit_builder(", 4, WriteProtocol::Composed("staged commit primitive, and the branch-merge scratch append's commit")),
-    ("table_store.rs", ".create_index_builder(", 6, WriteProtocol::Composed("staged index primitive, RFC 0067 whole-rebuild fold and untrained full-text declaration")),
-    ("table_store.rs", ".execute_uncommitted(", 12, WriteProtocol::Composed("staged physical primitive, and the branch-merge scratch append's write")),
+    ("table_store.rs", ".create_index_builder(", 5, WriteProtocol::Composed("staged index primitive, RFC 0067 whole-rebuild fold and untrained full-text declaration")),
+    ("table_store.rs", ".execute_uncommitted(", 11, WriteProtocol::Composed("staged physical primitive, and the branch-merge scratch append's write")),
     ("table_store.rs", ".delete(", 1, WriteProtocol::Composed("discard of a refused overwrite's own uncommitted fragment files under the dataset's `data/`, named by the finished writers' transactions and referenced by no manifest; a file that stays is logged and left to cleanup, the refusal still wins")),
     ("db/omnigraph/system_column_upgrade.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("RFC 0067 detached rename-only system-column effect")),
     ("db/omnigraph/system_column_upgrade.rs", ".commit_changes_with_intent_and_expected(", 1, SYSTEM_COLUMNS_V9),
@@ -1265,7 +1266,7 @@ durable_calls! {
     ("exec/merge.rs", "TableStore::append_or_create_batch(", 1, WriteProtocol::EphemeralScratch),
     // Index metadata reads: the full-text rebuild's inventory, node and edge
     // coverage lag, and deferred full-text coverage.
-    ("db/omnigraph/table_ops.rs", ".dataset()", 8, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/table_ops.rs", ".dataset()", 6, WriteProtocol::ReadOnlyAccess),
     // Two pinned entity row scans and one schema read for system-role resolution.
     ("db/omnigraph/export.rs", ".dataset()", 3, WriteProtocol::ReadOnlyAccess),
     // Blob live-branch recheck: lists the table's refs to prove a vanished
@@ -4688,7 +4689,7 @@ fn vector_indexes_are_ivf_flat() {
     sites.sort();
     assert_eq!(
         sites,
-        vec![("ivf_flat", "table_store.rs".to_string(), 2)],
+        vec![("ivf_flat", "table_store.rs".to_string(), 1)],
         "the engine's vector index constructors changed: every vector index \
          is IVF_FLAT, which a read's exhaustive report depends on"
     );

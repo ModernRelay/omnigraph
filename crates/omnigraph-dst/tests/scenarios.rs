@@ -3902,9 +3902,9 @@ query nearest_docs($q: Vector(2)) {
 /// vector index alone, with the engine's own partition count and without a
 /// statistics read (before, that read named no count and the build failed on
 /// every run). `VectorIndexRefreshLagging`, for comparison: a load appended a
-/// second fragment, so the build reads the index's statistics to keep its
-/// partition count and rebuilds it over both fragments, and also refreshes
-/// the id BTREE, which the append left lagging too. The setup is the one of
+/// second fragment, so the build reads the IVF header, sizes the index over
+/// both fragments and refreshes the id BTREE. `VectorIndexStatus` reads
+/// the repaired layout on a reopened handle. The setup is the one of
 /// the engine test
 /// `index_build_and_optimize_rebuild_a_vector_index_a_column_patch_left_empty`,
 /// whose carried columns make the patch cheaper than a row rewrite.
@@ -3915,6 +3915,7 @@ query patch($v: Vector(4)) {
     update D set { v: $v } where slug in ["k2", "k5"]
 }
 "#;
+    const STATUS: &str = "VectorIndexStatus";
     const LABELS: [&str; 2] = ["VectorIndexRefreshLagging", "VectorIndexRefreshEmptied"];
 
     struct VectorIndexRecoveryCost {
@@ -4041,16 +4042,36 @@ query patch($v: Vector(4)) {
                 "{label}: the rebuilt vector index covers every fragment: {:?}",
                 again.indexes
             );
+            if !self.emptied {
+                drop(db);
+                let reopened =
+                    Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                        .await
+                        .unwrap();
+                omnigraph_dst::cost::set_label(STATUS);
+                let report = reopened.index_status("main", None).await.unwrap();
+                omnigraph_dst::cost::set_label("_vector_recovery_verify");
+                let vector = report
+                    .indexes
+                    .iter()
+                    .find(|index| index.property == "v")
+                    .unwrap();
+                assert_eq!(vector.vector_partitions, Some(1));
+            }
         }
     }
 
     let mut rows = String::new();
     for emptied in [false, true] {
         let label = LABELS[usize::from(emptied)];
-        rows.push_str(&labeled_cost_rows(
+        let mut labels = vec![label];
+        if !emptied {
+            labels.push(STATUS);
+        }
+        rows.push_str(&labeled_cost_rows_of(
             format!("shared-memory://dst-vector-index-recovery-cost-{replay}-{label}"),
             &VectorIndexRecoveryCost { emptied },
-            label,
+            &labels,
         ));
     }
     rows

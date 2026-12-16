@@ -334,13 +334,28 @@ fn blob_get_rejects_zero_overflow_and_out_of_bounds_ranges() {
 /// `omnigraph index status` reports each declared index's state, as a read: a loaded graph's
 /// indexes are `missing` (the load receipt says so too), `index build` makes them `current`, and
 /// the report publishes nothing. Human and `--json` output both name the type by its logical name.
+/// Even a current vector index can have just one partition, leaving nothing to prune.
 // contract: E7, maintain:4
 #[test]
-fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
+fn index_status_reports_missing_then_current_around_index_build_issue_1607_issue_486() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
-    init_graph(&graph);
-    let data = fixture("test.jsonl");
+    let schema = temp.path().join("schema.pg");
+    fs::write(
+        &schema,
+        fs::read_to_string(fixture("test.pg")).unwrap()
+            + "\nnode Doc { slug: String @key embedding: Vector(4) @index }\n",
+    )
+    .unwrap();
+    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
+    let data = temp.path().join("data.jsonl");
+    fs::write(
+        &data,
+        fs::read_to_string(fixture("test.jsonl")).unwrap()
+            + "\n"
+            + r#"{"type":"Doc","data":{"slug":"a","embedding":[0.1,0.2,0.3,0.4]}}"#,
+    )
+    .unwrap();
     let loaded = parse_stdout_json(&output_success(
         cli()
             .args(["load", "--mode", "overwrite", "--json", "--data"])
@@ -372,6 +387,10 @@ fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
     assert_eq!(report["graph_branch"], "main");
     let indexes = report["indexes"].as_array().unwrap();
     assert!(!indexes.is_empty() && indexes.iter().all(|index| index["state"] == "missing"));
+    let no_layout = |index: &Value| {
+        index.get("vector_partitions").is_none() && index.get("single_partition").is_none()
+    };
+    assert!(indexes.iter().all(no_layout), "{report}");
     assert_eq!(
         resolved_snapshot_id(&graph, "main"),
         head,
@@ -386,17 +405,35 @@ fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
     assert!(!human.contains("node:Person"), "{human}");
 
     output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let head = resolved_snapshot_id(&graph, "main");
     let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    let indexes = report["indexes"].as_array().unwrap();
     assert!(
-        report["indexes"]
-            .as_array()
-            .unwrap()
+        indexes.iter().all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    let vector = indexes
+        .iter()
+        .find(|index| index["kind"] == "vector")
+        .unwrap();
+    assert_eq!(vector["entities_indexed"], 1);
+    assert_eq!(vector["entities_unindexed"], 0);
+    assert_eq!(vector["vector_partitions"], 1, "{report}");
+    assert_eq!(vector["single_partition"], true);
+    assert!(
+        indexes
             .iter()
-            .all(|index| index["state"] == "current"),
+            .filter(|i| i["kind"] != "vector")
+            .all(no_layout),
         "{report}"
     );
     let human = stdout_string(&output_success(&mut status(&[])));
     assert!(human.contains("0 of"), "{human}");
+    assert!(
+        human.contains("1 IVF partition (no partition pruning)"),
+        "{human}"
+    );
+    assert_eq!(resolved_snapshot_id(&graph, "main"), head);
 }
 
 /// `upgrade --check --json` also reads the graph's indexes through this binary and reports their

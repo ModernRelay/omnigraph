@@ -110,10 +110,56 @@ pub(crate) const INSERT_ABSENCE_PROPERTY: &str = "omnigraph.insert_absence";
 pub(crate) const INSERT_ABSENCE_V1: &str = "v1";
 
 const EXTERNAL_BLOB_PROBE_CONCURRENCY: usize = 8;
-/// The IVF partition count the engine builds a declared vector index with.
-/// A fold keeps an index's own count, except for an index that holds no
-/// rows (`TableStore::vector_partition_count`).
-const ENGINE_VECTOR_PARTITIONS: usize = 1;
+/// Above this count Lance 15 trains hierarchical k-means, which can
+/// refuse a low-diversity column even with enough non-null vectors.
+const FLAT_KMEANS_LIMIT: usize = 256;
+/// Remember sizing on the immutable segment. A complete segment need not
+/// recount nullable vectors or retry a refused split on every maintenance
+/// pass. The actual partition count always comes from the IVF header.
+const IVF_TRAINING_TARGET: &str = "omnigraph.ivf_training_target";
+
+/// Whether a vector index segment scores every row of each partition it
+/// searches exactly by squared L2, the metric `nearest` promises: IVF with
+/// unquantized vectors (IVF_FLAT) and the L2 metric, the only vector index
+/// the engine builds. A segment with quantized vectors (PQ, SQ, RQ), an HNSW
+/// graph or another metric approximates or ranks differently, and so does
+/// one whose details are empty: Lance infers missing details when it loads
+/// indices, and an empty value left after that is unknown, not the proto
+/// defaults (L2, no compression) it would decode to. Details carrying a
+/// field this Lance does not know are not exact either: the decoder drops
+/// the field, which may be a newer sub-index (an IVF_VAMANA_FLAT index adds
+/// `vamana_index_config`, lance#10318), so the re-encoded details must be as
+/// long as the stored ones.
+pub(crate) fn vector_index_ranks_exactly_by_l2(index: &IndexMetadata) -> bool {
+    use lance::index::scalar::IndexDetails;
+    use lance_index::pb::{
+        VectorIndexDetails, VectorMetricType, vector_index_details::Compression,
+    };
+    let Some(details) = &index.index_details else {
+        return false;
+    };
+    if details.value.is_empty() || !IndexDetails(details.clone()).is_vector() {
+        return false;
+    }
+    let Ok(decoded) = details.to_msg::<VectorIndexDetails>() else {
+        return false;
+    };
+    if prost::Message::encoded_len(&decoded) != details.value.len() {
+        return false;
+    }
+    let details = decoded;
+    VectorMetricType::try_from(details.metric_type) == Ok(VectorMetricType::L2)
+        && details.hnsw_index_config.is_none()
+        && matches!(details.compression, None | Some(Compression::Flat(_)))
+}
+
+fn vector_partitions(vectors: usize) -> usize {
+    lance_index::vector::ivf::builder::recommended_num_partitions(
+        vectors,
+        IndexType::IvfFlat.target_partition_size(),
+    )
+}
+
 const EXTERNAL_BLOB_REFERENCE_RESOURCE: &str = "external Blob reference cells";
 const EXTERNAL_BLOB_URI_METADATA_RESOURCE: &str = "external Blob URI metadata bytes";
 
@@ -1063,11 +1109,13 @@ pub struct TableState {
 // Sealed storage surface: `new_fragments`/`removed_fragment_ids` record the
 // read-your-writes fragment delta of a staged effect.
 #[allow(dead_code)]
-/// One foldable index whose segments leave fragments uncovered.
-struct IndexLag {
+/// An index with a coverage gap, a split vector layout, or a legacy
+/// vector layout whose size still needs checking.
+struct FoldCandidate<'a> {
     name: String,
-    fields: Vec<i32>,
-    vector: bool,
+    column: String,
+    segments: Vec<&'a IndexMetadata>,
+    complete: bool,
 }
 
 /// How many BTREE index builds may run at once in one maintenance pass
@@ -3465,13 +3513,23 @@ impl TableStore {
         crate::dataset_index::is_vector_index(index)
     }
 
-    /// Coverage candidates for ordinary optimize: foldable index names whose
-    /// segments, taken together, leave a fragment uncovered, plus vector
-    /// indexes split into more than one segment (each segment costs a nearest
-    /// scan its own probe set). RFC 0067 folds a lagging index by rebuilding
-    /// it whole (`stage_index_fold`), which leaves one segment either way.
-    pub(crate) async fn has_foldable_unindexed_fragments(ds: &Dataset) -> Result<bool> {
-        Ok(!Self::foldable_index_lag(ds).await?.is_empty())
+    /// Explicit maintenance rebuilds uncovered indexes, split vector
+    /// indexes and complete vector indexes with too few partitions.
+    pub(crate) async fn needs_index_fold(ds: &Dataset) -> Result<bool> {
+        let indices = ds.load_indices().await.map_err(OmniError::storage)?;
+        for index in Self::fold_candidates(ds, &indices) {
+            // Coverage alone proves work. Defer counting nullable vectors
+            // until after optimize checks the table's resource ceilings.
+            if !index.complete
+                || index.segments.len() > 1
+                || Self::vector_fold_partitions(ds, &index.column, &index.segments, true)
+                    .await?
+                    .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether Lance will remap any address-domain segment covered by the
@@ -3499,54 +3557,127 @@ impl TableStore {
             }))
     }
 
-    /// The partition count a fold keeps for a vector index: the count Lance
-    /// reports for the index's segments. For an index that holds rows, a
-    /// statistics read that fails or names no positive count is an error,
-    /// not a silent rebuild with one partition. An index none of whose
-    /// `segments` covers a fragment holds no rows, and Lance reports no
-    /// statistics for it (an empty object per segment): a column patch of
-    /// the indexed column withdraws every fragment it touches. Its former
-    /// shape is not in its metadata, so it is rebuilt as a new declared
-    /// vector index is built, with [`ENGINE_VECTOR_PARTITIONS`].
-    async fn vector_partition_count(
+    /// Count the population IVF trains on. Null vectors do not contribute a
+    /// centroid, even on a table that already has millions of rows.
+    pub(crate) async fn vector_count(ds: &Dataset, column: &str) -> Result<usize> {
+        if ds.schema().field(column).is_some_and(|f| !f.nullable) {
+            return ds.count_rows(None).await.map_err(OmniError::storage);
+        }
+        let mut scan = ds.scan();
+        scan.filter_expr(Expr::Column(datafusion::common::Column::from_name(column)).is_not_null())
+            .project::<String>(&[])
+            .map_err(OmniError::storage)?
+            .with_row_id();
+        Ok(scan.count_rows().await.map_err(OmniError::storage)? as usize)
+    }
+
+    /// Read the physical shape from the index header. Lance's aggregate
+    /// index_statistics may commit a metadata migration, even on a read.
+    pub(crate) async fn vector_partition_count(
         ds: &Dataset,
         name: &str,
         segments: &[&IndexMetadata],
     ) -> Result<usize> {
-        if !segments.is_empty()
-            && segments
-                .iter()
-                .all(|segment| crate::dataset_index::covers_no_fragment(segment))
-        {
-            return Ok(ENGINE_VECTOR_PARTITIONS);
-        }
-        fn first_num_partitions(value: &serde_json::Value) -> Option<u64> {
-            match value {
-                serde_json::Value::Object(map) => map
-                    .get("num_partitions")
-                    .and_then(|v| v.as_u64())
-                    .or_else(|| map.values().find_map(first_num_partitions)),
-                serde_json::Value::Array(items) => items.iter().find_map(first_num_partitions),
-                _ => None,
+        for segment in segments {
+            if crate::dataset_index::covers_no_fragment(segment) {
+                continue;
             }
+            let (partitions, _) = ds
+                .ivf_partition_shape(&segment.uuid)
+                .await
+                .map_err(|error| {
+                    OmniError::storage_context(format!("IVF shape of '{name}'"), error)
+                })?;
+            if partitions > 0 {
+                return Ok(partitions);
+            }
+            break;
         }
-        let stats = ds.index_statistics(name).await.map_err(|error| {
-            OmniError::storage_context(format!("index statistics of '{name}'"), error)
-        })?;
-        serde_json::from_str::<serde_json::Value>(&stats)
-            .ok()
-            .and_then(|stats| first_num_partitions(&stats))
-            .filter(|partitions| *partitions >= 1)
-            .and_then(|partitions| usize::try_from(partitions).ok())
-            .ok_or_else(|| {
-                OmniError::manifest_internal(format!(
-                    "the statistics of vector index '{name}' name no partition count"
-                ))
-            })
+        Err(OmniError::manifest_internal(format!(
+            "vector index '{name}' has no partition count"
+        )))
     }
 
-    async fn foldable_index_lag(ds: &Dataset) -> Result<Vec<IndexLag>> {
-        let indices = ds.load_indices().await.map_err(OmniError::storage)?;
+    /// A single complete segment can still be the old one-partition layout.
+    /// Skip the column scan if even a dense column would fit. Changed vector
+    /// inputs withdraw coverage, so the next fold always reconsiders sizing.
+    async fn vector_fold_partitions(
+        ds: &Dataset,
+        column: &str,
+        segments: &[&IndexMetadata],
+        complete: bool,
+    ) -> Result<Option<usize>> {
+        let first = segments[0];
+        let covered = complete && segments.len() == 1;
+        // Only resize complete indexes the engine would actually use.
+        if covered
+            && (first.metadata.contains_key(IVF_TRAINING_TARGET)
+                || !vector_index_ranks_exactly_by_l2(first))
+        {
+            return Ok(None);
+        }
+        let upper = ds.count_rows(None).await.map_err(OmniError::storage)?;
+        let maximum = vector_partitions(upper);
+        if covered && maximum == 1 {
+            return Ok(None);
+        }
+        let previous = if segments
+            .iter()
+            .all(|s| crate::dataset_index::covers_no_fragment(s))
+        {
+            1
+        } else {
+            Self::vector_partition_count(ds, &first.name, segments).await?
+        };
+        if maximum <= previous && (covered || previous <= FLAT_KMEANS_LIMIT) {
+            // Lance caps an explicit IVF_FLAT request at the available
+            // vectors. For hierarchical training we must know the effective
+            // count ourselves so we can recognize a refused split.
+            return Ok((!covered).then_some(previous));
+        }
+        let vectors = Self::vector_count(ds, column).await?;
+        let target = vector_partitions(vectors);
+        let requested = previous.max(target).min(vectors.max(1));
+        Ok((!covered || previous < target).then_some(requested))
+    }
+
+    /// Stage under the same name and pin for both creation and refresh.
+    /// Lance 15 reports unsplittable hierarchical k-means as an Arrow
+    /// invalid argument. Retry only that refusal, once, with flat k-means.
+    async fn build_vector_index(
+        ds: &mut Dataset,
+        column: &str,
+        name: Option<&str>,
+        requested: usize,
+    ) -> lance::Result<IndexMetadata> {
+        let mut partitions = requested;
+        loop {
+            let params =
+                lance::index::vector::VectorIndexParams::ivf_flat(partitions, MetricType::L2);
+            let columns = [column];
+            let mut builder = ds.create_index_builder(&columns, IndexType::Vector, &params);
+            if let Some(name) = name {
+                builder = builder.name(name.to_owned());
+            }
+            match builder.replace(true).execute_uncommitted().await {
+                Err(lance::Error::Arrow { message, .. })
+                    if partitions > FLAT_KMEANS_LIMIT && message.starts_with(&format!(
+                        "Invalid argument error: Cannot create {partitions} IVF partitions: k-means could only form "
+                    )) =>
+                {
+                    tracing::warn!(column, partitions, "too few distinct clusters, retrying with flat k-means");
+                    partitions = FLAT_KMEANS_LIMIT;
+                }
+                Ok(mut segment) => {
+                    segment.metadata.insert(IVF_TRAINING_TARGET.to_owned(), requested.to_string());
+                    return Ok(segment);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn fold_candidates<'a>(ds: &Dataset, indices: &'a [IndexMetadata]) -> Vec<FoldCandidate<'a>> {
         let mut by_name = std::collections::BTreeMap::<String, Vec<&IndexMetadata>>::new();
         for index in indices.iter().filter(|index| Self::can_fold_index(index)) {
             by_name.entry(index.name.clone()).or_default().push(index);
@@ -3561,25 +3692,29 @@ impl TableStore {
             if !coverage.known {
                 continue;
             }
-            let vector = Self::index_is_vector(segments[0]);
+            let Some(field) = segments[0]
+                .fields
+                .first()
+                .and_then(|id| ds.schema().field_by_id(*id))
+            else {
+                continue;
+            };
             let complete = coverage.covers_every(&current);
-            // A scalar index whose segments together cover every fragment
-            // is current. A vector index split into segments (Lance's own
-            // fold left deltas, or a partial rebuild) is collapsed into one.
-            if complete && !(vector && segments.len() > 1) {
+            if complete && !Self::index_is_vector(segments[0]) {
                 continue;
             }
-            lag.push(IndexLag {
+            lag.push(FoldCandidate {
                 name,
-                fields: segments[0].fields.clone(),
-                vector,
+                column: field.name.clone(),
+                segments,
+                complete,
             });
         }
-        Ok(lag)
+        lag
     }
 
     /// RFC 0067: stage one `CreateIndex` that folds every lagging foldable
-    /// index, ready to commit detached. Lance 13's own fold
+    /// index, ready to commit detached. Lance's own fold
     /// (`optimize_indices`) merges the delta and previous segments through a
     /// crate-private module (`index::append`) and commits linearly
     /// (`apply_commit`); this rebuilds each lagging index whole under its
@@ -3641,51 +3776,46 @@ impl TableStore {
         ds: &Dataset,
         limit: &MaintenanceBudget,
     ) -> Result<(IndexBatch, Vec<RefreshedIndex>, Vec<(String, String)>)> {
-        let lag = Self::foldable_index_lag(ds).await?;
+        let existing = ds.load_indices().await.map_err(OmniError::storage)?;
+        let mut lag = Vec::new();
+        for index in Self::fold_candidates(ds, &existing) {
+            let partitions = if Self::index_is_vector(index.segments[0]) {
+                let Some(count) = Self::vector_fold_partitions(
+                    ds,
+                    &index.column,
+                    &index.segments,
+                    index.complete,
+                )
+                .await?
+                else {
+                    continue;
+                };
+                Some(count)
+            } else {
+                None
+            };
+            lag.push((index, partitions));
+        }
         if lag.is_empty() {
             return Ok((IndexBatch::default(), Vec::new(), Vec::new()));
         }
-        let existing = ds.load_indices().await.map_err(OmniError::storage)?;
         let read_version = ds.manifest.version;
-        let items: Vec<_> = lag
-            .into_iter()
-            .filter_map(|item| {
-                let column = item
-                    .fields
-                    .first()
-                    .and_then(|id| ds.schema().field_by_id(*id))
-                    .map(|field| field.name.clone())?;
-                let segments = existing
-                    .iter()
-                    .filter(|index| index.name == item.name)
-                    .collect::<Vec<_>>();
-                Some((item, column, segments))
-            })
-            .collect();
         // Only Lance's typed vector training refusal is a pending column.
         // Return any other failure through the stream so observing it in lag
         // order drops outstanding builds before the batch can be staged.
-        let builds = items.iter().map(|(item, column, segments)| async move {
+        let builds = lag.iter().map(|(item, partitions)| async move {
+            let column = &item.column;
             let mut ds_clone = ds.clone();
-            let columns = [column.as_str()];
-            let kind = if item.vector {
+            let kind = if partitions.is_some() {
                 IndexType::Vector
             } else {
                 IndexType::BTree
             };
             let _permit = limit.permit_for(kind).await?;
-            let built = if item.vector {
-                // Keep the index's partition count across folds.
-                let partitions = Self::vector_partition_count(ds, &item.name, segments).await?;
-                let params =
-                    lance::index::vector::VectorIndexParams::ivf_flat(partitions, MetricType::L2);
-                ds_clone
-                    .create_index_builder(&columns, kind, &params)
-                    .name(item.name.clone())
-                    .replace(true)
-                    .execute_uncommitted()
-                    .await
+            let built = if let Some(partitions) = *partitions {
+                Self::build_vector_index(&mut ds_clone, column, Some(&item.name), partitions).await
             } else {
+                let columns = [column.as_str()];
                 let params = ScalarIndexParams::default();
                 let _probe = crate::instrumentation::enter_index_build_probe().await;
                 ds_clone
@@ -3697,7 +3827,7 @@ impl TableStore {
             };
             match built {
                 Ok(index) => Ok(Ok(index)),
-                Err(error @ lance::Error::Unprocessable { .. }) if item.vector => {
+                Err(error @ lance::Error::Unprocessable { .. }) if partitions.is_some() => {
                     Ok(Err(error.to_string()))
                 }
                 Err(error) => Err(OmniError::storage_context(
@@ -3715,7 +3845,9 @@ impl TableStore {
         let mut removed_indices = Vec::new();
         let mut refreshed = Vec::new();
         let mut skipped = Vec::new();
-        for ((item, column, segments), built) in items.into_iter().zip(built) {
+        for ((item, partitions), built) in lag.into_iter().zip(built) {
+            let column = item.column;
+            let vector = partitions.is_some();
             let new_idx = match built {
                 Ok(index) => index,
                 Err(reason) => {
@@ -3735,14 +3867,11 @@ impl TableStore {
                     new_idx.name, new_idx.dataset_version, read_version
                 )));
             }
-            removed_indices.extend(segments.into_iter().cloned());
-            if item.vector {
+            removed_indices.extend(item.segments.into_iter().cloned());
+            if vector {
                 crate::instrumentation::record_stage_vector_index();
             }
-            refreshed.push(RefreshedIndex {
-                column,
-                vector: item.vector,
-            });
+            refreshed.push(RefreshedIndex { column, vector });
             new_indices.push(new_idx);
         }
         Ok((
@@ -6439,16 +6568,14 @@ impl TableStore {
                         .execute_uncommitted()
                         .await
                 }
-                IndexBuildSpec::Vector { column } => {
-                    let params = lance::index::vector::VectorIndexParams::ivf_flat(
-                        ENGINE_VECTOR_PARTITIONS,
-                        MetricType::L2,
-                    );
-                    ds_clone
-                        .create_index_builder(&[column.as_str()], IndexType::Vector, &params)
-                        .replace(true)
-                        .execute_uncommitted()
-                        .await
+                IndexBuildSpec::Vector { column, vectors } => {
+                    Self::build_vector_index(
+                        &mut ds_clone,
+                        column,
+                        None,
+                        vector_partitions(*vectors),
+                    )
+                    .await
                 }
             };
             built.map_err(|error| {
@@ -9725,8 +9852,8 @@ mod tests {
         RecordBatch::try_new(schema, vec![col]).unwrap()
     }
 
-    /// Issue #1297: a fold keeps a vector index's partition count, and a
-    /// statistics read that names none is an error, not one partition.
+    /// A fold preserves a larger partition count. Failure to read the
+    /// shape of a segment that covers rows must stop the fold.
     #[tokio::test]
     async fn vector_partition_count_reads_the_index_or_refuses_issue_1297() {
         use arrow_array::{FixedSizeListArray, Float32Array};
@@ -9766,18 +9893,30 @@ mod tests {
             TableStore::vector_partition_count(&ds, "missing_idx", &[])
                 .await
                 .is_err(),
-            "a failed statistics read must not fold the index with one partition"
+            "a missing segment must not imply one partition"
         );
-        // A segment that covers no fragment holds no rows and has no
-        // statistics; an index of only such segments is rebuilt as the
-        // engine builds a new one.
+        assert_eq!(
+            TableStore::vector_fold_partitions(&ds, "embedding", &segments, false)
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        let mut missing = indices[0].clone();
+        missing.uuid = Default::default();
+        assert!(
+            TableStore::vector_fold_partitions(&ds, "embedding", &[&missing], false)
+                .await
+                .is_err(),
+            "a failed IVF header read must stop the fold"
+        );
+        // If no segment covers a fragment, size the index as a new build.
         let mut emptied = indices[0].clone();
         emptied.fragment_bitmap.as_mut().unwrap().clear();
         assert_eq!(
-            TableStore::vector_partition_count(&ds, "embedding_idx", &[&emptied])
+            TableStore::vector_fold_partitions(&ds, "embedding", &[&emptied], false)
                 .await
                 .unwrap(),
-            ENGINE_VECTOR_PARTITIONS
+            Some(vector_partitions(32))
         );
         assert_eq!(
             TableStore::vector_partition_count(&ds, "embedding_idx", &[&emptied, &indices[0]])

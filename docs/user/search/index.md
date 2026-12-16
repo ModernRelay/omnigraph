@@ -76,11 +76,18 @@ written another way, for example by another tool (another metric, quantized
 vectors or HNSW), is not used: the scan ranks every row flat, which is exact
 and reads the whole column.
 
-IVF vector searches keep Lance's adaptive one-partition minimum and cap the
-partitions a `nearest` scan reads at 20 per index delta by default. The cap
-prevents Lance's centroid-distance heuristic from expanding a small search
-across the entire index; larger values can improve recall at the cost of
-latency and object-store I/O.
+A search cannot skip partitions in a [single-partition index](../operations/index-status.md#vector-layout).
+After [index maintenance](../operations/maintenance.md#build-indexes)
+divides a large collection into more partitions, `nearest` can skip some
+of them. This can change which matches you get, including the vector
+contribution to `rrf`. Each returned vector's L2 distance remains exact.
+
+Lance chooses how many partitions to search, starting with a minimum of
+one. By default, `ann_nprobes` caps the first attempt at 20 per index
+delta. Raising the cap can improve recall at the cost of latency and
+object-store I/O. Setting it to `0` removes the cap. Lance can still
+stop early, so check [`ranking.exhaustive`](#what-a-ranked-read-reports)
+on the result.
 
 A capped scan that returns fewer candidates than requested with partitions
 left unread is rerun with the cap raised four-fold, then without a cap, until
@@ -230,9 +237,9 @@ larger is more relevant.
 admitted and did not return ranks above a returned row. `bm25` scores every
 match, so it is always exhaustive. A `nearest` search is exhaustive when it
 searched every partition of the vector index, scored every row without one,
-or returned every row it admitted. It is `false` when the `ann_nprobes` cap
-left partitions unsearched, so a nearer row may exist; raising the cap
-searches more. An `rrf(...)` is exhaustive when its `nearest` arm is.
+or returned every row it admitted. When `exhaustive` is `false`, a
+partition the search skipped may contain a nearer row. An `rrf(...)`
+is exhaustive when every `nearest` arm is.
 
 `score_columns` lists the returned columns that hold the ranking's own
 score, in return order. Two columns that return one score both appear; a

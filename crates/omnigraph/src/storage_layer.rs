@@ -254,6 +254,8 @@ pub enum IndexBuildSpec {
     },
     Vector {
         column: String,
+        /// Non-null population counted by the planner at this same pin.
+        vectors: usize,
     },
 }
 
@@ -263,7 +265,7 @@ impl IndexBuildSpec {
         match self {
             Self::BTree { column, .. } => (column, "BTREE"),
             Self::FullText { column } => (column, "FTS"),
-            Self::Vector { column } => (column, "Vector"),
+            Self::Vector { column, .. } => (column, "Vector"),
         }
     }
 

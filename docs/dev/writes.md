@@ -441,9 +441,10 @@ Lance's size and deletion heuristics select. It stages the rewrite detached
 with fragment ids above the base's high-water mark, so it needs no
 `ReserveFragments`; a lagging scalar or vector index is rebuilt whole as a
 detached commit chained on the rewrite under its name (Lance 13 folds only
-through a linear commit). A vector index keeps its partition count unless its
-segments cover no fragments, in which case it uses one partition, as a new
-declared index does. A declared index the table lacks is built as a third
+through a linear commit). The same step repairs an undersized vector index
+even with full coverage. New and rebuilt indexes share the
+[vector partition sizing rule](lance-fences.md#vector-index-layout).
+A declared index the table lacks is built as a third
 link. A definite index failure leaves completed links eligible for the batch
 publication, including an index build whose final coverage read failed. The
 table reports `optimized` with reason `index_failed` when it has a committed
@@ -580,7 +581,8 @@ opens each productive table at its pin, stages the complete BTREE/FTS/vector
 batch before the gates, commits every batch as a detached version of the pin
 and publishes the pins once. For `ensure_indices` one table's batch holds the
 declared indexes the table lacks and a whole rebuild of each BTREE or vector
-index whose coverage lags (`TableStore::stage_index_reconciliation`), the two
+index whose coverage lags or whose vector layout needs repair
+(`TableStore::stage_index_reconciliation`), the two
 index links optimize chains after its compaction; full-text coverage stays
 with the explicit rebuild. The tables stage concurrently and share one
 budget (`MaintenanceBudget`): a BTREE build holds `ceil(width / 4)` permits,

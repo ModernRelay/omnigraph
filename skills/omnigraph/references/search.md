@@ -160,8 +160,8 @@ line, `POST /query`, stored-query calls):
 ```
 
 `order` is `ascending` for a `nearest` distance and `descending` for a `bm25`
-or fused score. `exhaustive: false` means the `ann_nprobes` cap left
-partitions unsearched, so a nearer row may exist (raise `ann_nprobes`); `bm25`
+or fused score. With `exhaustive: false`, the search may have missed a
+nearer row in a partition it skipped. `bm25`
 is always exhaustive, and `rrf` is when every `nearest` arm is. `score_columns`
 lists the returned columns that hold the ranking's own score. A read whose
 order is no search has no `ranking`.
@@ -232,9 +232,12 @@ A `nearest` scan uses only the IVF_FLAT, L2 vector index Omnigraph builds; an
 index written another way (another metric, quantized vectors, HNSW) is
 skipped and every row is ranked flat.
 
-An indexed `nearest` scan reads a bounded number of partitions per index delta
-(`OMNIGRAPH_ANN_NPROBES`, default 20; `0` removes the cap) and widens only to
-fill the limit, so a filled limit does not make the ANN ranking exact. A scoped
+An indexed `nearest` scan adaptively selects partitions, initially up to
+20 per index delta by default. Raising `ann_nprobes` may improve recall.
+`0` removes the cap, but the scan can still stop early. Check
+`ranking.exhaustive` even when the result fills the limit. Resizing an
+index can change approximate matches for `nearest` and `rrf` while
+preserving each returned vector's L2 distance. A scoped
 `nearest` whose survivors are always fewer than `limit` pays an exact
 whole-type pass on every execution. `OMNIGRAPH_RRF_GATE_RATIO` and
 `OMNIGRAPH_RRF_GATE_MAX_IDS` tune the prefilter that a selective traversal

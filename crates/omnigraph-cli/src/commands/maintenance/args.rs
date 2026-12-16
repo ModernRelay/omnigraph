@@ -4,16 +4,16 @@ use clap::{Args, Subcommand, ValueEnum};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum IndexCommand {
-    /// Build the declared indexes a branch lacks and rebuild any BTREE or
-    /// vector index that leaves its rows uncovered
+    /// Build missing indexes, refresh lagging BTREE and vector indexes,
+    /// and resize undersized vector indexes on a branch
     ///
     /// Full-text coverage and vector properties without vectors stay pending;
     /// `index rebuild --kind full-text` refreshes full-text coverage.
     Build(IndexBuildArgs),
-    /// Report each declared index's state (current, missing, lagging,
-    /// incompatible or unbuildable) and the entities it covers
+    /// Report each declared index's state, entity coverage and vector partition count
     ///
-    /// A read: it builds nothing. A load builds no index, so loaded types
+    /// This read builds nothing. Even a current vector index can have just
+    /// one partition, leaving none to skip. A load builds no index, so loaded types
     /// report `missing` until `index build` (a served cluster: its `optimize`
     /// operation) runs. An incompatible full-text index needs
     /// `index rebuild --kind full-text`. Works against a server.

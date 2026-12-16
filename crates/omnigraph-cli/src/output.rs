@@ -809,6 +809,11 @@ fn write_index_status_line(
         }
         _ => write!(writer, ", coverage unknown")?,
     }
+    match index.vector_partitions {
+        Some(1) => write!(writer, ", 1 IVF partition (no partition pruning)")?,
+        Some(count) => write!(writer, ", {count} IVF partitions")?,
+        None => {}
+    }
     if let Some(message) = &index.message {
         write!(writer, " - {message}")?;
     }
@@ -2703,6 +2708,8 @@ mod tests {
             message: None,
             entities_indexed: Some(0),
             entities_unindexed: Some(2),
+            vector_partitions: None,
+            single_partition: None,
         }]);
         assert_human_format(
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
