@@ -3640,7 +3640,7 @@ fn genuine_gq_2_storage_upgrade_full_text_rebuild_is_undone_by_the_predecessor()
                     "--data",
                     file.to_str().unwrap(),
                     "--mode",
-                    "merge",
+                    "replace",
                     "--target",
                     g,
                 ],
