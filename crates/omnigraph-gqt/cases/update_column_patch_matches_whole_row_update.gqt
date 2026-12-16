@@ -50,7 +50,7 @@ tables:
 
 --- mutate
 query mark() {
-    replace Marker { name: "seeded" }
+    insert Marker { name: "seeded" }
 }
 
 --- expect affected: nodes=1 edges=0

@@ -537,6 +537,8 @@ def main() -> int:
     provisioning.add_argument("rows", nargs="*")
     keying = commands.add_parser("cache-key")
     keying.add_argument("rows", nargs="+")
+    commit = commands.add_parser("commit", help="print the pinned source commit of one predecessor")
+    commit.add_argument("row")
     commands.add_parser("check")
     args = parser.parse_args()
     if args.self_test:
@@ -555,6 +557,11 @@ def main() -> int:
             print(provision(names, args.store.resolve(), args.require, registry))
         elif args.command == "cache-key":
             print(cache_key(load_registry(), args.rows, platform_asset()))
+        elif args.command == "commit":
+            row = load_registry()["predecessors"].get(args.row)
+            if not row or "commit" not in row:
+                raise RegistryError(f"{args.row} has no pinned source commit")
+            print(row["commit"])
         elif args.command == "check":
             failures = check(load_registry())
             for failure in failures:

@@ -114,14 +114,13 @@ routes: [branch-protection.md](branch-protection.md), CI Gate.
 `Storage Upgrade Compatibility` (`storage_upgrade_compatibility` in `ci.yml`)
 runs on every change and in the merge queue. It provisions five rows of the
 [predecessor registry](testing.md#predecessor-binaries) with the
-`./.github/actions/predecessors` action and `require: true`: `stamp-13` and
-`lance-11`, each built from its pinned commit in its own checkout and target
-directory, and the releases `release-0.10.0`, `release-0.11.0` and
-`gq-2`, installed by `scripts/install.sh` against their pinned archive
-digests, three attempts each. 0.11.0 writes stamp 9, and 0.10.0 followed by
+`./.github/actions/predecessors` action and `require: true`. It builds `stamp-13`,
+`lance-11` and `gq-2` from pinned commits in separate checkouts and target
+directories. For `release-0.10.0` and `release-0.11.0`, `scripts/install.sh`
+checks the pinned archive digests, with three attempts each. 0.11.0 writes stamp 9, and 0.10.0 followed by
 the 0.11.0 `upgrade` gives the stamp-8 source (`--to-format 8`) and the
-stamp-9 source its default target leaves. `gq-2` is the published main
-build before the GQ 3 break, which the one-way journeys read back with. The action caches the provisioned rows under a key of what they are
+stamp-9 source its default target leaves. The one-way journeys use the
+`gq-2` build of the merge base to read back the graph. The action caches the provisioned rows under a key of what they are
 made from, so a cold source build runs only when a row, the provisioner or
 the installer changes. With `require`, a missing row fails the eight genuine
 journeys (`genuine_v13_storage_upgrade_preserves_history`,
@@ -175,7 +174,7 @@ build three times over.
 
 `Cross-Version Comparison` (`cross_version` in `ci.yml`) runs wherever
 `run_gqt` is true and blocks `main` through `CI Gate`. It builds the GQT runner
-of `GQ_2_SOURCE_COMMIT`, the merge base with `main` that the GQ 3 break
+of the registry’s `gq-2` commit, the merge base with `main` that the GQ 3 break
 was measured against, in a detached worktree into the job's target directory
 (inside that checkout, so its `tokio_unstable` cfg applies), copies the binary
 and the commit's `omnigraph` CLI out, cleans the path-package artifacts

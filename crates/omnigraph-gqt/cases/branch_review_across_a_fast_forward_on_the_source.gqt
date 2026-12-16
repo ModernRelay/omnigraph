@@ -41,14 +41,14 @@ branch create sub
 
 --- mutate branch: feature
 query x_on_feature() {
-    replace Person { name: "x", age: 1 }
+    insert Person { name: "x", age: 1 }
 }
 
 --- expect affected: nodes=1 edges=0
 
 --- mutate branch: sub
 query y_on_sub() {
-    replace Person { name: "y", age: 2 }
+    insert Person { name: "y", age: 2 }
 }
 
 --- expect affected: nodes=1 edges=0

@@ -33,7 +33,7 @@ branch create source;
 
 --- mutate branch: source
 query insert_source($payload: Blob) {
-    replace Doc { slug: "source", content: $payload, note: "source" }
+    insert Doc { slug: "source", content: $payload, note: "source" }
 }
 
 --- params
@@ -43,7 +43,7 @@ query insert_source($payload: Blob) {
 
 --- mutate
 query insert_target() {
-    replace Doc { slug: "target", note: "target" }
+    insert Doc { slug: "target", note: "target" }
 }
 
 --- expect affected: nodes=1 edges=0

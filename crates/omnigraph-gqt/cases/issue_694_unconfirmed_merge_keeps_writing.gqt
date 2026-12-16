@@ -31,14 +31,14 @@ branch create source
 
 --- mutate branch: source
 query add_source_row() {
-    replace Person { name: "bob" }
+    insert Person { name: "bob" }
 }
 
 --- expect affected: nodes=1 edges=0
 
 --- mutate
 query advance_target() {
-    replace Person { name: "carol" }
+    insert Person { name: "carol" }
 }
 
 --- expect affected: nodes=1 edges=0
@@ -69,7 +69,7 @@ p.name: String
 
 --- mutate branch: main
 query unrelated_write() {
-    replace Marker { name: "after_failure" }
+    insert Marker { name: "after_failure" }
 }
 
 --- expect affected: nodes=1 edges=0

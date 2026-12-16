@@ -30,7 +30,7 @@ scope: next_step
 
 --- mutate
 query add_row() {
-    replace Person { name: "bob" }
+    insert Person { name: "bob" }
 }
 
 --- expect affected: nodes=1 edges=0
@@ -51,7 +51,7 @@ p.name: String
 
 --- mutate
 query add_another() {
-    replace Person { name: "carol" }
+    insert Person { name: "carol" }
 }
 
 --- expect affected: nodes=1 edges=0

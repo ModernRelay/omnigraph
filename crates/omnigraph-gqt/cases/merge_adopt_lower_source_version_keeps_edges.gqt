@@ -86,7 +86,7 @@ y.name: String
 
 --- mutate branch: feature
 query add_d_on_feature() {
-    replace Person { name: "d" }
+    insert Person { name: "d" }
 }
 
 --- expect affected: nodes=1 edges=0

@@ -76,10 +76,10 @@ whichever step of the load notices them:
 
 - a line that is not valid JSON, or not one record of the strict envelope;
 - a record that names an unknown type or edge, or an unknown property;
-- a record that lacks a required property or its `@key`. Under `upsert` a
-  record may omit a property its stored entity keeps, so the check needs the
-  stored row: a new key that omits a required property refuses the load
-  instead, since typing one record alone reads no stored row;
+- a record that lacks its `@key` or a required property. An `upsert` can
+  omit a required property if a stored row supplies it. For a new key,
+  `skip` rejects the incomplete record at its original line number.
+  Without `skip`, the load fails.
 - a record whose values its type refuses (a string for an `I32`), or that breaks
   a constraint on its own values: `@range`, `@check` or an enum;
 - an edge whose endpoint node was rejected. It is rejected with the reason

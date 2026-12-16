@@ -71,7 +71,7 @@ p.age: I32
 
 --- mutate branch: child
 query child_first_write() {
-    replace Person { name: "bob", age: 40 }
+    insert Person { name: "bob", age: 40 }
 }
 
 --- expect affected: nodes=1 edges=0

@@ -79,7 +79,7 @@ p.name: String
 p.age: I64
 
 --- mutate
-query add_dave() { replace Person { name: "dave", age: 60 } }
+query add_dave() { insert Person { name: "dave", age: 60 } }
 --- expect affected: nodes=1 edges=0
 
 --- query branch: main

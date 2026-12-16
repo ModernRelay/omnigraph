@@ -37,7 +37,7 @@ query delete_bob() { match { $x: Person, $x.name = "bob" }  delete $x }
 --- expect affected: nodes=1 edges=2
 
 --- mutate
-query advance() { replace Person { name: "erin", age: 70 } }
+query advance() { insert Person { name: "erin", age: 70 } }
 --- expect affected: nodes=1 edges=0
 
 --- seam

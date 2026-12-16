@@ -930,7 +930,7 @@ jobs:
       # release-0.11.0 writes stamp 9 and converts a release-0.10.0 graph to
       # stamp 8; stamp-13 is the last main commit that wrote stamp 13;
       # lance-11 is the same graph format on a genuinely older substrate;
-      # gq-2 is the published main build before the GQ 3 break, the
+      # gq-2 is the pinned merge base before the GQ 3 break, the
       # binary the one-way journeys read back with.
       # `require` fails a journey whose row is missing instead of skipping
       # it: this context is required on every change.
@@ -1105,10 +1105,9 @@ jobs:
       # would compare GQ 3 with itself (docs/dev/test-ownership.md, Cross-version
       # comparison).
       - name: Build the GQ 2 GQT runner and CLI
-        env:
-          GQ_2_SOURCE_COMMIT: e94ac5fc96076709f66de190e34514f6015c098e
         run: |
           set -euo pipefail
+          GQ_2_SOURCE_COMMIT="$(python3 scripts/predecessors.py commit gq-2)"
           gq2_source="$RUNNER_TEMP/omnigraph-gq-2"
           gq2_bin="$RUNNER_TEMP/omnigraph-gqt-gq-2"
           gq2_cli="$RUNNER_TEMP/omnigraph-gq-2-cli"

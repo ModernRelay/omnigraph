@@ -27,7 +27,7 @@ node Person {
 
 --- mutate
 query mark() {
-    replace Person { name: "start", age: 0 }
+    insert Person { name: "start", age: 0 }
 }
 
 --- expect affected: nodes=1 edges=0
@@ -52,7 +52,7 @@ query alice_reverts() {
 
 --- mutate
 query gina_arrives() {
-    replace Person { name: "gina", age: 50 }
+    insert Person { name: "gina", age: 50 }
 }
 
 --- expect affected: nodes=1 edges=0
@@ -75,7 +75,7 @@ query hank_leaves() {
 
 --- mutate
 query hank_returns() {
-    replace Person { name: "hank", age: 40 }
+    insert Person { name: "hank", age: 40 }
 }
 
 --- expect affected: nodes=1 edges=0
@@ -90,14 +90,14 @@ query ivan_leaves() {
 
 --- mutate
 query ivan_returns_older() {
-    replace Person { name: "ivan", age: 21 }
+    insert Person { name: "ivan", age: 21 }
 }
 
 --- expect affected: nodes=1 edges=0
 
 --- mutate
 query jill_arrives() {
-    replace Person { name: "jill", age: 18 }
+    insert Person { name: "jill", age: 18 }
 }
 
 --- expect affected: nodes=1 edges=0

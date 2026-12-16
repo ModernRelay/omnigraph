@@ -36,14 +36,14 @@ query sparse() {
 --- mutate
 set write_max_bytes = 1;
 query add_first() {
-    replace Doc { slug: "first" }
+    insert Doc { slug: "first" }
 }
 
 --- expect error: resource limit exceeded
 
 --- mutate
 query retry_first() {
-    replace Doc { slug: "first" }
+    insert Doc { slug: "first" }
 }
 
 --- expect affected: nodes=1 edges=0
@@ -57,7 +57,7 @@ set write_max_bytes = 1;
 
 --- mutate
 query add_second() {
-    replace Doc { slug: "second" }
+    insert Doc { slug: "second" }
 }
 
 --- expect error: resource limit exceeded
@@ -81,7 +81,7 @@ reset write_max_bytes;
 
 --- mutate
 query retry_second() {
-    replace Doc { slug: "second" }
+    insert Doc { slug: "second" }
 }
 
 --- expect affected: nodes=1 edges=0
