@@ -11,6 +11,7 @@ to expect and how to run it:
     \\* ci: skip <why>               left out unless --full is given
     \\* ci: manual <why>             left out unless --manual is given (no CI runner holds it)
     \\* unplanted: TypeOK <why>      this property needs no failing configuration
+    \\* tlc: skip <why>             TLC does not check this configuration (--checker tlc, both)
 
 Three rules are checked besides the expected results:
 
@@ -23,16 +24,25 @@ Three rules are checked besides the expected results:
    code runs the models.
 3. One fault model. A model that EXTENDS ObjectStore links to the one copy.
 
-Usage: check.py [--full] [--manual] [--list] [Model ...]
+A second checker guards against a bug in the first. `--checker both` runs
+each configuration with everystate and with TLC (the reference checker,
+tla2tools.jar, pinned below and verified by SHA256) and fails on any
+difference in the result or, for a passing exhaustive run, in the number of
+distinct states. README.md says what is compared and what is left out.
+
+Usage: check.py [--full] [--manual] [--list] [--checker everystate|tlc|both] [Model ...]
 """
 
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -43,13 +53,22 @@ KEYWORDS = {
     "CONSTRAINT", "CONSTRAINTS", "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS", "POSTCONDITION",
 }
 
+# The second checker: one pinned release of TLC. A new version is a new pair,
+# so a run never uses a jar nobody verified.
+TLC_VERSION = "v1.7.4"
+TLC_URL = f"https://github.com/tlaplus/tlaplus/releases/download/{TLC_VERSION}/tla2tools.jar"
+TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+# JVM options of a TLC run. A CI runner has 16 GB; `TLC_JAVA_OPTS` replaces these.
+TLC_JAVA_OPTS = "-XX:+UseParallelGC -Xmx10g"
+
 
 class Config:
     def __init__(self, model, path):
         self.model, self.path, self.name = model, path, os.path.basename(path)[: -len(".cfg")]
         text = open(path).read()
-        notes = re.findall(r"^\\\*\s*(expect|run|ci|unplanted):\s*(.*)$", text, re.M)
+        notes = re.findall(r"^\\\*\s*(expect|run|ci|unplanted|tlc):\s*(.*)$", text, re.M)
         self.expect, self.failure, self.simulate, self.skip, self.unplanted = None, None, None, False, set()
+        self.tlc_skip = None
         for key, value in notes:
             words = value.split()
             if key == "expect":
@@ -61,13 +80,17 @@ class Config:
                 self.skip = words[0]
             elif key == "unplanted":
                 self.unplanted.add(words[0])
+            elif key == "tlc" and words and words[0] == "skip":
+                self.tlc_skip = " ".join(words[1:]) or "no reason given"
         # The properties this configuration checks.
-        self.properties, section = [], None
+        self.properties, self.temporal, section = [], [], None
         for token in re.sub(r"\\\*.*", "", text).split():
             if token in KEYWORDS:
                 section = token
             elif section in ("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"):
                 self.properties.append(token)
+                if section in ("PROPERTY", "PROPERTIES"):
+                    self.temporal.append(token)
 
     def problems(self):
         if self.expect is None:
@@ -76,6 +99,8 @@ class Config:
             return ["a failing configuration names the property that fails: `\\* expect: 12 Name`"]
         if self.expect != 0 and self.failure not in self.properties:
             return [f"expects {self.failure} to fail but does not check it"]
+        if self.tlc_skip is not None and self.tlc_skip == "no reason given":
+            return ["`\\* tlc: skip` states why TLC does not check it"]
         return []
 
     def run(self):
@@ -85,22 +110,144 @@ class Config:
             command += ["-simulate", "num=" + sim["num"], "-seed", sim["seed"], "-depth", sim["depth"]]
         else:
             command += ["-workers", "auto"]
-        # wait4 gives the peak memory of this run alone (the checker and its children).
-        with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
-            child = subprocess.Popen(command + [self.model + ".tla"], cwd=os.path.dirname(self.path),
-                                     stdout=out, stderr=err)
-            _, status, usage = os.wait4(child.pid, 0)
-            child.returncode = os.waitstatus_to_exitcode(status)
-            out.seek(0)
-            err.seek(0)
-            stdout, stderr = out.read(), err.read()
+        code, stdout, stderr, peak = run_measured(command + [self.model + ".tla"], os.path.dirname(self.path))
         try:
             result = json.loads(stdout)
         except ValueError:
             result = {"status": "unreadable", "output": (stdout + stderr)[-2000:]}
-        # ru_maxrss is bytes on macOS and kilobytes on Linux.
-        result["peak_mb"] = usage.ru_maxrss // (1 << 20 if sys.platform == "darwin" else 1 << 10)
-        return child.returncode, result
+        result["peak_mb"] = peak
+        # One shape for both checkers: kind is ok, invariant, action-property, liveness or something else.
+        result["kind"] = result.get("status")
+        return code, result
+
+    def run_tlc(self, jar, cfg=None, properties=None):
+        """Run TLC on this configuration. `properties` replaces its invariants and properties by
+        those, to find which property a liveness failure (which TLC does not name) belongs to."""
+        directory = os.path.dirname(self.path)
+        with tempfile.TemporaryDirectory() as scratch:
+            path = self.path
+            if properties is not None:
+                path = os.path.join(scratch, "one.cfg")
+                keep = [line for line in open(self.path).read().splitlines()
+                        if not re.match(r"\s*(INVARIANT|INVARIANTS|PROPERTY|PROPERTIES)\b", line)]
+                open(path, "w").write("\n".join(keep + [f"PROPERTY {p}" for p in properties]) + "\n")
+            command = ["java", *os.environ.get("TLC_JAVA_OPTS", TLC_JAVA_OPTS).split(),
+                       "-cp", jar, "tlc2.TLC", "-metadir", os.path.join(scratch, "states"),
+                       "-config", path]
+            if self.simulate:
+                sim = self.simulate
+                command += ["-simulate", "num=" + sim["num"], "-seed", sim["seed"], "-depth", sim["depth"]]
+            else:
+                command += ["-workers", "auto"]
+            code, stdout, stderr, peak = run_measured(command + [self.model + ".tla"], directory)
+        text = stdout + stderr
+        result = {"peak_mb": peak, "output": text[-2000:]}
+        counts = re.search(r"^([\d,]+) states generated, ([\d,]+) distinct states found", text, re.M)
+        if counts:
+            result["generated"], result["distinct"] = (int(n.replace(",", "")) for n in counts.groups())
+        if self.simulate:
+            result["distinct"] = -1  # a random walk has no state count
+        depth = re.search(r"depth of the complete state graph search is (\d+)", text)
+        result["depth"] = int(depth.group(1)) if depth else None
+        if code == 0 and "Error:" not in text and (
+                "Model checking completed. No error has been found." in text
+                or self.simulate and re.search(r"^Finished in ", text, re.M)):
+            result["kind"] = "ok"
+        elif (m := re.search(r"^Error: Invariant (\w+) is violated", text, re.M)):
+            result["kind"], result["name"] = "invariant", m.group(1)
+        elif (m := re.search(r"^Error: Action property (\w+) is violated", text, re.M)):
+            result["kind"], result["name"] = "action-property", m.group(1)
+        elif "Error: Temporal properties were violated" in text:
+            result["kind"] = "liveness"  # TLC does not say which: the caller asks property by property
+        else:
+            result["kind"] = "unreadable"
+        return code, result
+
+    def tlc_liveness_failures(self, jar):
+        """The temporal properties TLC finds violated, each checked alone (TLC does not name them)."""
+        return sorted(p for p in self.temporal
+                      if self.run_tlc(jar, properties=[p])[1]["kind"] == "liveness")
+
+
+def run_measured(command, cwd):
+    """Run a command; return its exit code, stdout, stderr and the peak memory of it alone."""
+    # wait4 gives the peak memory of this run alone (the checker and its children).
+    with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+        child = subprocess.Popen(command, cwd=cwd, stdout=out, stderr=err)
+        _, status, usage = os.wait4(child.pid, 0)
+        code = os.waitstatus_to_exitcode(status)
+        out.seek(0)
+        err.seek(0)
+        stdout, stderr = out.read(), err.read()
+    # ru_maxrss is bytes on macOS and kilobytes on Linux.
+    return code, stdout, stderr, usage.ru_maxrss // (1 << 20 if sys.platform == "darwin" else 1 << 10)
+
+
+def tlc_jar():
+    """The pinned tla2tools.jar: `$TLC_JAR`, else a cached download. Its SHA256 must match the pin."""
+    path = os.environ.get("TLC_JAR") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+        "omnigraph-tla", f"tla2tools-{TLC_VERSION}.jar")
+    if not os.path.exists(path):
+        if os.environ.get("TLC_JAR"):
+            sys.exit(f"TLC_JAR={path} does not exist")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with urllib.request.urlopen(TLC_URL) as response, tempfile.NamedTemporaryFile(
+                dir=os.path.dirname(path), delete=False) as partial:
+            shutil.copyfileobj(response, partial)
+        os.replace(partial.name, path)
+    digest = hashlib.sha256(open(path, "rb").read()).hexdigest()
+    if digest != TLC_SHA256:
+        sys.exit(f"{path}: SHA256 {digest} is not the pinned {TLC_SHA256} ({TLC_URL}); "
+                 "delete it, or update the pin on purpose")
+    if shutil.which("java") is None:
+        sys.exit("TLC needs java on the PATH")
+    return path
+
+
+def settle(config, checker, jar):
+    """Run a configuration with the chosen checker(s). Return the lines to print, the results by
+    checker and the problems found."""
+    results, problems = {}, []
+    if checker in ("everystate", "both"):
+        start = time.time()
+        code, result = config.run()
+        result["seconds"] = int(time.time() - start)
+        results["everystate"] = (code, result)
+    if checker in ("tlc", "both") and config.tlc_skip is None:
+        start = time.time()
+        code, result = config.run_tlc(jar)
+        if result["kind"] == "liveness":
+            failing = config.tlc_liveness_failures(jar)
+            result["name"] = ",".join(failing)  # a set: TLC checks every property in one run
+        result["seconds"] = int(time.time() - start)
+        results["tlc"] = (code, result)
+    for checker_name, (code, result) in results.items():
+        name = result.get("name")
+        good = code == config.expect and (config.expect == 0 or name == config.failure)
+        if not good:
+            want = f"{config.expect} {config.failure or ''}".strip()
+            problems.append(f"{checker_name} exit={code} {result['kind']} {name or ''} expected={want}\n"
+                            + result.get("output", ""))
+    if len(results) == 2:
+        problems += compare(config, results["everystate"][1], results["tlc"][1])
+    return results, problems
+
+
+def compare(config, es, tlc):
+    """The differences between the two checkers on one configuration."""
+    found = []
+    if es["kind"] != tlc["kind"]:
+        found.append(f"everystate: {es['kind']}, TLC: {tlc['kind']}")
+    elif es["kind"] != "ok" and es.get("name") != tlc.get("name"):
+        found.append(f"everystate names {es.get('name')}, TLC names {tlc.get('name')}")
+    elif es["kind"] == "ok" and not config.simulate:
+        # Exhaustive and passing: both visited every reachable state. (A failing run stops at its
+        # first violation, so its counts depend on the search order and are not compared.)
+        for field in ("distinct", "generated"):
+            if es.get(field) != tlc.get(field):
+                found.append(f"{field} states: everystate {es.get(field)}, TLC {tlc.get(field)}")
+    return found
 
 
 def mirror_problems(model, directory):
@@ -129,7 +276,15 @@ def main(argv):
     full = "--full" in argv
     manual = "--manual" in argv
     listing = "--list" in argv
+    checker = "everystate"
+    if "--checker" in argv:
+        at = argv.index("--checker")
+        checker = argv[at + 1] if at + 1 < len(argv) else ""
+        argv = argv[:at] + argv[at + 2:]
+        if checker not in ("everystate", "tlc", "both"):
+            sys.exit("--checker takes everystate, tlc or both")
     chosen = [arg for arg in argv if not arg.startswith("--")]
+    jar = tlc_jar() if checker != "everystate" and not listing else None
     models = sorted(name for name in os.listdir(HERE)
                     if os.path.exists(os.path.join(HERE, name, name + ".tla")))
     failed = False
@@ -159,23 +314,30 @@ def main(argv):
                 ran_all = ran_all and config.expect == 0
                 continue
             if listing:
-                print(f"     {config.name} expect={config.expect} {config.failure or ''}")
+                print(f"     {config.name} expect={config.expect} {config.failure or ''}"
+                      + (f" (no TLC: {config.tlc_skip})" if config.tlc_skip else ""))
                 continue
-            start = time.time()
-            code, result = config.run()
-            seconds = int(time.time() - start)
-            name = result.get("name")
-            summary = f"{result.get('status')} {name or ''} generated={result.get('generated')} " \
-                      f"distinct={result.get('distinct')} depth={result.get('depth')} peak={result.get('peak_mb')}MB"
-            good = code == config.expect and (config.expect == 0 or name == config.failure)
-            if good:
-                print(f"ok   {config.name} exit={code} {seconds}s {summary}")
+            if checker == "tlc" and config.tlc_skip is not None:
+                print(f"SKIP {config.name} (tlc: skip {config.tlc_skip})")
+                continue
+            if checker == "both" and config.tlc_skip is not None:
+                print(f"note {config.name}: TLC does not check it ({config.tlc_skip})")
+            results, problems = settle(config, checker, jar)
+            summaries = []
+            for checker_name, (code, result) in results.items():
+                summaries.append(
+                    f"[{checker_name}] {result['kind']} {result.get('name') or ''} "
+                    f"generated={result.get('generated')} distinct={result.get('distinct')} "
+                    f"depth={result.get('depth')} {result['seconds']}s peak={result.get('peak_mb')}MB")
+            if not problems:
+                code = next(iter(results.values()))[0]
+                print(f"ok   {config.name} exit={code} " + " ".join(summaries))
                 if config.expect != 0:
-                    planted.add(name)
+                    planted.add(config.failure)
             else:
-                want = f"{config.expect} {config.failure or ''}".strip()
-                print(f"FAIL {config.name} exit={code} {name or ''} expected={want} {seconds}s {summary}")
-                print(result.get("output", ""))
+                print(f"FAIL {config.name} " + " ".join(summaries))
+                for problem in problems:
+                    print("  " + problem.replace("\n", "\n  "))
                 failed = True
         if listing:
             continue

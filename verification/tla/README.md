@@ -53,6 +53,11 @@ out.
    a configuration that needs more is marked `ci: manual`, states its
    measured size, and runs only with `check.sh --manual`.
 
+6. **Two checkers.** A pass from one checker is only as good as that
+   checker. The nightly run checks every configuration a second time with
+   TLC, the reference checker, and fails on any difference ([Two
+   checkers](#two-checkers)).
+
 ## Run
 
 ```sh
@@ -60,6 +65,7 @@ npm install -g everystate@0.4.6
 verification/tla/check.sh                # the pull-request tier
 verification/tla/check.sh --full         # adds the nightly configurations
 verification/tla/check.sh --full --manual   # every configuration (needs up to 21 GB)
+verification/tla/check.sh --checker both    # each result checked again with TLC (needs java)
 verification/tla/check.sh WriterFence    # one model
 cd verification/tla/WriterFence && everystate -workers auto -config WriterFence_main.cfg WriterFence.tla
 ```
@@ -75,6 +81,52 @@ A configuration is `<Model>/<Model>_<name>.cfg`. Its comment lines:
 | `\* ci: skip <why>` | Left out of the pull-request tier |
 | `\* ci: manual <why>` | Left out of both tiers: it needs more memory than a CI runner has. `check.sh --manual` runs it |
 | `\* unplanted: Name <why>` | `Name` needs no failing configuration |
+| `\* tlc: skip <why>` | TLC does not check it, for the stated reason |
+
+## Two checkers
+
+`check.sh --checker everystate` (the default) runs everystate only.
+`--checker tlc` runs TLC only, with the same expectations. `--checker both`
+runs each configuration with both and compares. TLC is the pinned
+`tla2tools.jar` of TLA+ tools 1.7.4: `check.py` holds the URL and the SHA256,
+downloads it to `~/.cache/omnigraph-tla` (or uses the file in `$TLC_JAR`) and
+refuses a jar with another SHA256. TLC needs `java` (the nightly job installs
+Temurin 21). `$TLC_JAVA_OPTS` replaces its JVM options (`-XX:+UseParallelGC
+-Xmx10g`).
+
+What `both` compares:
+
+| Run | Compared | Not compared |
+|---|---|---|
+| Passes, enumerates every state | Both pass. The number of distinct states and the number of generated states are equal | Depth, time, memory |
+| Fails an invariant, an action property or a temporal property | Both fail, and name the same property. TLC does not name a violated temporal property, so `check.py` runs TLC again once for each `PROPERTY` alone and compares the set of those that fail | The counts and the trace: a run stops at its first violation, and which state that is depends on the order of the search |
+| Random simulation | Both pass, or both name the same invariant or action property | Everything else: the two checkers share no random generator, so they walk different behaviours, and a simulation has no state count. A pass only says that neither found a violation in its walks. TLC checks no temporal property in simulation |
+
+A configuration marked `\* tlc: skip <why>` is not run with TLC, and `check.py`
+prints it. A difference is a finding: it is a bug in a checker, in a model
+that the checkers read differently, or in the comparison. It fails the run, and
+the cause is stated here, never hidden by loosening the comparison.
+
+Measured on the models of this directory, with the nightly job's four cores
+(`taskset -c 0-3`), TLA+ tools 1.7.4, everystate 0.4.6:
+
+- Every configuration that both checkers enumerate and that passes has the same
+  number of distinct states and of generated states: `RecordGate_post`,
+  `RecordGate_post_live`, `RecordGate_unfair` (221), `WriterFence_live`
+  (52,094), `WriterFence_unfair` (52,094) and `WriterFence_main` (1,781,062).
+  Every failing configuration fails in both checkers with the same property.
+  `WriterFence_sim` passes and `WriterFence_sim_noClaim` fails
+  `NoInterleave` in both. The counts of a failing run differ, as stated above;
+  on `unheard`, `noClaim`, `noEpoch` and `leaseOnly` TLC with one worker prints a
+  counterexample of the same length as everystate (4, 24, 26 and 18 states),
+  so both find a shortest one. **No difference between the checkers was found.**
+- `WriterFence_live_late` (`ci: manual`) needs 21 GB with everystate. TLC checks it
+  in 6.1 GB and 408 s on four cores, with 3,242,297 distinct states and
+  9,849,016 generated: the number of distinct states everystate reports. So the
+  nightly job runs it with `--manual --checker tlc`.
+- The whole `check.sh --full --checker both` takes 3 minutes on four cores.
+  TLC takes up to 3.9 GB (`WriterFence_main`, 36 s).
+
 
 ## Configurations
 
@@ -96,7 +148,7 @@ stops waiting, unless stated.
 |---|---|---|
 | `main` | pass | safety with every write landing at any later time |
 | `live` | pass | three processes, four restarts: some process serves again (`Progress`) |
-| `live_late` | pass, manual | `live` with one sender that stops waiting: 3,242,297 states and 21 GB, more than a CI runner holds |
+| `live_late` | pass, manual | `live` with one sender that stops waiting: 3,242,297 states and 21 GB with everystate, more than a CI runner holds. The nightly job checks it with TLC (6.1 GB) |
 | `sim` | pass | three processes, 20,000 random behaviours. Three processes with a late sender were not enumerated: the run passed 45 GB and was stopped |
 | `noClaim` / `sim_noClaim` | `NoInterleave` fails | the world before #1528: no epoch claim, so a deposed writer keeps publishing (A, B, A) |
 | `noEpoch` | `EpochMonotone` fails | publish without `assert_writer_epoch` |

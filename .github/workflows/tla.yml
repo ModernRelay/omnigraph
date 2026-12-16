@@ -4,7 +4,8 @@ name: TLA+ models
 # result with what its .cfg expects (verification/tla/README.md). The planted
 # failures must keep failing: they show the checker still finds the bugs the
 # models were written for. A pull request runs the quick configurations; the
-# nightly run adds the ones marked `ci: skip` (`check.sh --full`).
+# nightly run adds the ones marked `ci: skip` (`check.sh --full`) and checks
+# every result a second time with TLC (`--checker both`).
 on:
   pull_request:
     paths:
@@ -70,5 +71,17 @@ jobs:
         run: |
           npm install --prefix "$RUNNER_TEMP/everystate" everystate@0.4.6
           echo "$RUNNER_TEMP/everystate/node_modules/.bin" >> "$GITHUB_PATH"
-      - name: Check every configuration
-        run: verification/tla/check.sh --full
+      # The second checker (verification/tla/README.md, "Two checkers"): a bug in
+      # everystate must not give a false pass, so every configuration also runs
+      # with TLC, and the two results are compared.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Check every configuration with both checkers
+        run: verification/tla/check.sh --full --checker both
+      # A configuration marked `ci: manual` needs more memory than a runner
+      # holds with everystate. TLC keeps its states on disk, so it checks
+      # those here (the README states each size).
+      - name: Check the manual configurations with TLC
+        run: verification/tla/check.sh --manual --checker tlc
