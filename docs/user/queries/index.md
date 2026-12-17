@@ -327,7 +327,7 @@ A refused file reports its refusal's code at `line <n>, column <c>`: a
 [branch statement](../branching/index.md) where declarations were expected is
 `Q004`, a refused [settings line](#session-settings) `Q003`, and `T83` too. A
 refused query reports every refusal with its code and line, and exits nonzero
-on an error; [Lint](lint.md) lists the findings, canonical forms included, and `omnigraph lint --fix` applies the printed fixes.
+on an error. [Lint](lint.md) suggests edits and canonical forms without changing the file.
 
 For every query that compiles successfully, JSON output includes an
 `operation` descriptor:

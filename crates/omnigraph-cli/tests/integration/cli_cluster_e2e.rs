@@ -861,19 +861,17 @@ fn cluster_e2e_apply_schema_query_and_noop_each_have_exact_receipts() {
     );
 }
 
-/// A stored query in GQ 2 text is refused at deployment; `lint --fix
-/// --config` respells the configuration directory's query files against
-/// each graph's schema, and `cluster apply` through the running server, the
-/// route a user registers a stored query by, registers and serves it.
+/// A deployment refuses an obsolete stored query. The caller reviews the
+/// lint suggestion, edits the file and explicitly deploys the new source.
 #[test]
-fn cluster_e2e_lint_fix_respells_a_stored_query_that_apply_then_serves() {
+fn cluster_e2e_lint_leaves_a_stored_query_unchanged_until_edited() {
     let temp = tempdir().unwrap();
     write_cluster_config_fixture(temp.path());
     fs::write(temp.path().join("live.policy.yaml"), "version: 1\ngroups:\n  operators: [act-live]\nrules:\n  - id: operator\n    allow:\n      actors: { group: operators }\n      actions: [config_manage]\n").unwrap();
     fs::write(temp.path().join("graph.policy.yaml"), "version: 1\ngroups:\n  operators: [act-live]\nrules:\n  - id: operator\n    allow:\n      actors: { group: operators }\n      actions: [schema_apply, read, change, invoke_query]\n").unwrap();
     fs::write(
         temp.path().join("cluster.yaml"),
-        "version: 1\nmetadata:\n  name: lint-fix\nstate:\n  backend: cluster\n  lock: true\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries: [./people.gq, ./reports/]\npolicies:\n  operators:\n    file: ./live.policy.yaml\n    applies_to: [cluster]\n  graph_operators:\n    file: ./graph.policy.yaml\n    applies_to: [knowledge]\n",
+        "version: 1\nmetadata:\n  name: lint\nstate:\n  backend: cluster\n  lock: true\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries: [./people.gq, ./reports/]\npolicies:\n  operators:\n    file: ./live.policy.yaml\n    applies_to: [cluster]\n  graph_operators:\n    file: ./graph.policy.yaml\n    applies_to: [knowledge]\n",
     )
     .unwrap();
     fs::create_dir(temp.path().join("reports")).unwrap();
@@ -929,34 +927,31 @@ fn cluster_e2e_lint_fix_respells_a_stored_query_that_apply_then_serves() {
         "{refused}"
     );
 
-    let fixed = parse_stdout_json(&output_success(
+    let path = temp.path().join("people.gq");
+    let report = parse_stdout_json(&output_failure(
         cli()
-            .args(["lint", "--fix", "--config"])
-            .arg(temp.path())
-            .arg("--json"),
+            .args(["lint", "--json", "--query"])
+            .arg(&path)
+            .arg("--schema")
+            .arg(temp.path().join("people.pg")),
     ));
-    assert_eq!(fixed["status"], "ok", "{fixed}");
-    assert_eq!(
-        (&fixed["fixed"], &fixed["unchanged"]),
-        (&1.into(), &1.into())
-    );
-    let files = fixed["files"].as_array().unwrap();
-    let people = files
+    assert_eq!(fs::read_to_string(&path).unwrap(), gq_2);
+    let finding = report["findings"]
+        .as_array()
+        .unwrap()
         .iter()
-        .find(|f| f["query_path"].as_str().unwrap().ends_with("people.gq"))
-        .unwrap();
-    assert_eq!(people["fix"]["graphs"], serde_json::json!(["knowledge"]));
-    assert_eq!(people["fix"]["written"], true);
-    assert_eq!(
-        people["fix"]["applied"],
-        serde_json::json!({"Q016": 1}),
-        "{people}"
+        .find(|f| f["code"] == "Q016")
+        .unwrap_or_else(|| panic!("{report}"));
+    let edits = finding["suggestion"]["edits"].as_array().unwrap();
+    assert_eq!(edits.len(), 1);
+    let edit = &edits[0];
+    let mut revised = gq_2.to_string();
+    revised.replace_range(
+        edit["start"].as_u64().unwrap() as usize..edit["end"].as_u64().unwrap() as usize,
+        edit["replacement"].as_str().unwrap(),
     );
-    // The property braces are GQ 3's too: the fix leaves them as written.
-    assert_eq!(
-        fs::read_to_string(temp.path().join("people.gq")).unwrap(),
-        "query find_person($name: String) {\n  match { $p: Person { name: $name } }\n  return { $p.name, $p.age }\n}\n"
-    );
+    assert_eq!(revised, gq_2.replace("$p.name $p.age", "$p.name, $p.age"));
+    fs::write(&path, revised).unwrap();
 
     live_apply(temp.path(), &server, "live-deployment-token");
     assert_live_person_query(&server);

@@ -1,4 +1,4 @@
-//! `omnigraph lint --fix` over the GQ 2 corpus: the printed fixes alone
+//! Replay compiler suggestions on the GQ 2 corpus. The printed fixes alone
 //! respell GQ 2 text into GQ 3 (the GQ 3 RFC, section 6, "The
 //! respelling map" and "Stored sources at upgrade"), and the respelled text
 //! means what the hand rewrite in this tree means.
@@ -9,8 +9,8 @@
 //! workload with the schema of the fixture `benchmarks.yaml` pairs it with)
 //! and every `.gq` file beside a `.pg` of the same stem. Each query step
 //! GQ 2 ran (not one it refused) is one text, given to
-//! [`fix_source`] with its case's schema and review fixes applied, as
-//! `lint --fix --review-fixes` would. A text whose refusals all print fixes
+//! [`fix_source`] with its case's schema and review fixes applied
+//! in memory. A text whose refusals all print fixes
 //! must converge to a compiling text; one stuck at a refusal with no fix is
 //! counted by code.
 //!
@@ -38,8 +38,8 @@ use std::path::{Path, PathBuf};
 use omnigraph_compiler::catalog::{Catalog, build_catalog};
 use omnigraph_compiler::ir::core::CoreDecl;
 use omnigraph_compiler::query::check::{check_source, check_source_all};
+use omnigraph_compiler::query::fix::{FixOptions, FixStatus, fix_source};
 use omnigraph_compiler::schema::parser::parse_schema;
-use omnigraph_compiler::{FixOptions, FixStatus, fix_source};
 
 /// Why a respelled declaration may compile to another typed IR than its
 /// hand rewrite, each naming the RFC rule or the edit behind it. A key

@@ -308,7 +308,7 @@ fn a_suggestion_without_edits_is_no_fix() {
 
 /// GQ 2 texts whose printed fixes once looped, multiplied a statement
 /// or stopped: each converges to a compiling text, and the fixed text is a
-/// fixed point (`lint --fix` on its own output changes nothing).
+/// fixed point (replaying the suggestions changes nothing).
 #[test]
 fn gq_2_shapes_converge_to_a_fixed_point() {
     let schema = "node Doc { name: String @key\n n: I32? }\nnode Note { text: String }\nedge Cites: Doc -> Note\n";

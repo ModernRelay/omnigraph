@@ -164,7 +164,7 @@ through both manifests as the storage job does, builds the current runner,
 runs `scripts/cross-version.py run` over every case both commits hold, once
 for rows and once under `--measure` for store requests, then
 runs the two-version generated law (`law_two_versions`) with the GQ 2
-CLI and `OMNIGRAPH_REQUIRE_GQ_2=1`, and the `lint --fix` corpus proof
+CLI and `OMNIGRAPH_REQUIRE_GQ_2=1`, and the migration test for suggested edits
 (`fix_gq_2`) over the commit's worktree (`OMNIGRAPH_GQ_2_TREE`). A
 missing runner, CLI or tree fails the job; nothing skips. `GQT slow nightly` builds the same commit's CLI for the
 law's nightly breadth; the self-test holds the two pins equal. The comparison, the table it reads and what passes are in

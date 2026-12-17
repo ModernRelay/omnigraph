@@ -1,4 +1,4 @@
-# GQ 2 declarations whose text `lint --fix` respells into a typed IR other than the hand rewrite's in this tree.
+# GQ 2 declarations whose suggested edits compile into a typed IR other than the hand rewrite's in this tree.
 # case<TAB>declaration<TAB>occurrence<TAB>aspect<TAB>reason<TAB>why; see crates/omnigraph-gqt/tests/integration/fix_gq_2.rs.
 # A reason starting with `open:` names a difference no RFC rule sanctions; the test prints it as a warning.
 crates/omnigraph-gqt/cases/anti_join_negation_forms_agree.gqt	no_nonacme_employer	1	ir	map.not-coalesce	The fix writes `not coalesce($c.name = "Acme", false)`; the hand rewrite `not ($c.name = "Acme")`, the key `name` being non-null.

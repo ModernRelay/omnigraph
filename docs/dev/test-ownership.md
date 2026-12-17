@@ -682,8 +682,8 @@ tree's text with this tree's runner. GQ 2 text found after that commit,
 such as a repro of a respelling defect, lives in this tree under
 `crates/omnigraph-gqt/gq-2/`: each case there is the GQ 2 side of the
 case of the same path under `cases/`, its hand rewrite, and a case there with
-no hand rewrite fails the script. Write the hand rewrite as the text `lint
---fix --review-fixes` writes for each step, with the GQ 2 case's
+no hand rewrite fails the script. Check each hand rewrite against the suggested edits,
+including those requiring review, with the GQ 2 case's
 expectations, which the GQ 2 runner blesses (`OMNIGRAPH_GQ_BLESS=1`). Both texts get one rewrite, the same on
 both sides: the `--- runner` section becomes a single deterministic-simulation
 environment (in-memory store, seed 0), because only that environment's trace
@@ -726,11 +726,11 @@ every changed step's requests and class deltas under `costs`.
 earlier run left under `--work`.
 
 `fix_gq_2::printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite`
-in `omnigraph-gqt`'s `integration` binary is the gate for `omnigraph lint
---fix`: it gives every query step GQ 2 ran in the commit's tree
+in `omnigraph-gqt`'s `integration` binary tests compiler suggestions. It gives every query step GQ 2 ran in the commit's tree
 (`OMNIGRAPH_GQ_2_TREE`; the GQT and benchmark corpora and the `.gq`
 files beside a `.pg`), and every case under `crates/omnigraph-gqt/gq-2/`,
-to the fix loop with review fixes applied, requires
+to a test-only loop that applies suggested edits in memory, including those
+requiring review. It requires
 every one whose refusals print fixes to converge, and compares each
 declaration's typed IR with the hand rewrite of the same case and name in
 this tree. A difference passes as a row of

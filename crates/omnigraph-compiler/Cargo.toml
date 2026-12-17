@@ -28,8 +28,8 @@ ulid = { workspace = true }
 proptest = { version = "1", optional = true }
 
 [features]
-# Exposes `omnigraph_compiler::arbitrary` to dependents' test builds;
-# enabled only through dev-dependencies (forbidden_apis.rs pins this).
+# Exposes law generators and suggestion replay to test builds.
+# Enabled only through dev-dependencies (forbidden_apis.rs pins this).
 test-util = ["dep:proptest"]
 
 [dev-dependencies]

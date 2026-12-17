@@ -149,10 +149,10 @@ expected format instead, without an edit.
   [HTTP errors](../operations/troubleshooting.md#http-errors).
 - **`omnigraph lint`**: a parse refusal is a finding with its own code
   (`Q001` and up) whose message is the expectation at `line <n>, column <c>`; `T83` (two declarations of one name) is a finding
-  for the whole file at each later declaration's `line <n>, column <c>`. A
-  refused query prints every refusal of its pass, each at its position with
-  its fix, and `--json` lists them, each with the `fix` and `suggestion.edits`
-  `lint --fix` applies, in `diagnostics`. See [Linting](index.md#linting).
+  for the whole file at each later declaration's `line <n>, column <c>`.
+  In `--json`, check `findings[]` for file issues and canonical forms and
+  `results[].diagnostics[]` for query errors. Both can include `fix` and
+  `suggestion.edits` against the original source. See [Linting](index.md#linting).
 - **`queries validate --json` and `cluster plan --json`**: each breakage or
   query parse/typecheck failure carries the same diagnostic information as
   `diagnostic` or `detail`, so a stored query the next release would refuse
@@ -197,7 +197,7 @@ expected format instead, without an edit.
 | `Q020` | A read body's parts are missing, misplaced or unbraced. |
 | `Q023` | A named argument written `name = value`, `@budget(plan = 100)`; the fix is `name: value`, as in calls and schemas. |
 | `Q024` | A bare name where a value is read, `order` included: a property is `$x.name`, a parameter or a return alias `$name`, a string `"name"`; the fix is `$name` where a name the query binds bears it, however its declaration is spelled: a return alias (also `as n` or `as "n"`), a parameter, a binding, a triple's end, `let` or `from … as`. |
-| `Q025` | A `where`, after `match { }` or inside a scope's braces; the fix moves its expression into the `match` list as the last element, the same term, and `lint --fix` applies it. |
+| `Q025` | A `where`, after `match { }` or inside a scope's braces; the fix moves its expression into the `match` list as the last element, the same term. |
 | `Q026` | An alias written bare after `as`, `return { $p.name as n }` or `from … as dist`; the fix is `as $n`. The result column keeps the name without `$`. |
 | `Q027` | A binding's braces hold something other than `property: value` equalities (`$d: Doc { year >= 2025 }`, `{}`, `{ @id: … }`), or an element starts with braces; the fix is the binding and the test after it, `$d: Doc, $d.year >= 2025`. |
 

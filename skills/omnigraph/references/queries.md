@@ -44,15 +44,12 @@ With `--json`, lint returns:
 - `"warnings": N` — count of per-query warnings in `results[].warnings` (such as a mutation that declares no params) plus `L201` findings in `findings` (a nullable property that no update query sets)
 - `"infos": N` — count of info findings: the canonical forms, each finding with its `fix`: `L203` (`count { } > 0` → `exists`), `L206` (nested `union` → flat), `L207` (`<e>` ends and alternation members in name order), `L208` (drop `asc`), `L209` (drop an alias equal to its column), `L210` (options in registry order, defaults dropped), `L211` (`bm25` over `terms(q, mode: any)` → the String), `L212` (`case … end` → nested `if`), `L217` (`$x is null desc, $x` → `$x nulls first`), `L218` (`knows{1,1}` → `knows`); warnings `L219` (a read shadows a registry row added later) and `L220` (two triples over one edge type that may match one edge: add `$b != $c`); `L204`/`L205` (`count { } >= 1` / `= 0`: same rows as `exists` / `not exists`, your choice). Write the canonical form
 
-Every refusal and canonical form in `--json` carries its `fix` and, when it
-is machine-applicable, `suggestion.edits`: the byte-range edits `--fix`
-writes.
+Lint reads one file and leaves it unchanged. In `--json`, check both
+`findings[]` and `results[].diagnostics[]` for `fix` and `suggestion.edits`. Byte ranges
+refer to the checked source. Check `needs_review` edits against the intended
+rows before using them.
 
 Run lint after every `.gq` or `.pg` edit. Wire into precommit.
-`omnigraph lint --fix --query queries/ --schema schema.pg` writes the printed
-fixes and canonical forms into the files (`--dry-run` to preview, `--config
-<dir>` for a cluster's stored queries); it leaves a refusal with no fix, and
-a `needs_review` fix unless `--review-fixes` is given.
 
 ## Parameterization
 
@@ -789,11 +786,9 @@ Outcome and receipt semantics differ from data mutations; see
 Omnigraph 0.19.0 removes older query forms. A stored query that no longer compiles is
 unavailable while the rest of its graph serves, and the boot log, `queries
 validate --json` and `cluster plan --json` give its code, position, fix and
-byte edits. `omnigraph lint --fix` applies those fixes to files, a directory
-or `--config <dir>`; it leaves a refusal with no fix, a `needs_review` fix
-(unless `--review-fixes`) and a keyed `insert` an older release meant as
-`replace` (it compiles, and fails with `key_conflict` on an existing key).
-Rewrite what it leaves from the fix and this map:
+byte edits. Review the suggestions and edit the source. Check every keyed
+`insert` that an older release meant as `replace`. It compiles and fails
+with `key_conflict` on an existing key. Use this map when rewriting queries.
 
 | Older form | Current form | Code |
 |---|---|---|
@@ -826,7 +821,7 @@ carry their own `Q…` code instead of `Q000`. A read named after a function
 (`lower`, `length`, `round`, …) or an element keyword is `T74`; the list is
 the functions of Omnigraph 0.19.0 and never grows, so a function added later never refuses an
 existing read's name; over grouped rows every order key must be returned
-(`T42`). With no edit for `lint --fix` to apply (`T91` prints a
+(`T42`). With no suggested edit (`T91` prints a
 prose fix): a later `update`/`delete … where` reading a type an
 earlier statement of the write changed (`T91`: split the write), including
 `update Doc … where …` then `insert Doc { … }`, whose `Q008` fix writes the
@@ -869,7 +864,7 @@ The non-obvious facts that bite, then the full grammar:
 - **Result column names must be distinct** (`T25`): alias projections that would collide.
 - **Stored-query metadata**: `@description("…")` / `@instruction("…")` may follow the param list.
 - **Casing**: type names uppercase-initial (`Signal`); idents/edges lowercase-initial (`formsPattern`); variables `$`-prefixed. `//` and `/* */` comments only.
-- **Write the canonical spelling**: lowercase keywords and function names, double-quoted strings, `!=`, `concat(a, b)`, `if(c, a, b)`, named arguments `name: value` (`@budget(plan: 100)`; `=` is `Q023`). `WHERE`, `'x'`, `<>`, `a || b`, `==`, `&&` and `!` are refused (`Q014`) with the GQ form as the fix; `case when … end` is the one other spelling that parses, as nested `if` (`L212`). `omnigraph lint --fix` applies the printed fixes, to queries written before Omnigraph 0.19.0 too.
+- **Write the canonical spelling**: lowercase keywords and function names, double-quoted strings, `!=`, `concat(a, b)`, `if(c, a, b)`, named arguments `name: value` (`@budget(plan: 100)`; `=` is `Q023`). `WHERE`, `'x'`, `<>`, `a || b`, `==`, `&&` and `!` are refused (`Q014`) with the GQ form as the fix; `case when … end` is the one other spelling that parses, as nested `if` (`L212`).
 
 The compiler grammar in `crates/omnigraph-compiler/src/query/syntax/grammar.pest` is the
 single source of truth.

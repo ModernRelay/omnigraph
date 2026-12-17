@@ -770,10 +770,9 @@ query none() {
 /// Every diagnostic `lint` reports carries its fix and, where the fix is
 /// machine-applicable, its byte-range edits: a parse refusal of a GQ 2
 /// form, a type refusal of a removed call and a canonical form alike. The
-/// edits are exactly what `lint --fix` (`fix_source`) applies: applying the
-/// reported edits gives the text `fix_source` writes.
+/// reported edits produce the same text as the migration test.
 #[test]
-fn every_reported_fix_carries_the_edits_lint_fix_applies() {
+fn reported_edits_match_the_migration_test() {
     use crate::query::diagnostic::TextEdit;
     use crate::query::fix::{FixOptions, fix_source};
     let catalog = catalog("node Person { name: String @key\n age: I32? }\n");
