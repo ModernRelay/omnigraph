@@ -223,10 +223,11 @@ submitted again. Use `cluster operation ID` to observe; supplying the retained
 key explicitly resubmits only that same idempotent request.
 
 Keep pending and accepted lifecycle evidence with the CLI that recorded it.
-Reconcile old folder records with that build, the original verified principal
-and idempotency key before [moving operator homes](targets.md#upgrade-from-the-old-format).
-The CLI cannot import those records. Never delete uncertain evidence to force
-a new submission.
+Verify the operation ID or original idempotency key with that build and the
+original principal before [moving operator homes](targets.md#upgrade-from-the-old-format).
+The CLI cannot import those records. Retained accepted history from an old
+migration requires an explicit `--idempotency-key`, including on retries.
+Never delete uncertain evidence to force a new submission.
 
 JSON output is one response on stdout; progress and idempotency information use
 stderr. A local deadline exits 5 and retains the latest operation response.

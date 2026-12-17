@@ -15827,7 +15827,6 @@
         "description": "Why a branch could not start at the graph commit `from_commit` named.",
         "enum": [
           "schema_changed",
-          "earlier_storage_format",
           "branch_deleted",
           "unpublished_commit",
           "unattached_snapshot",

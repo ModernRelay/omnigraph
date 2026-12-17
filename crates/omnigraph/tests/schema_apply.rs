@@ -1141,7 +1141,6 @@ fn prepared_schema_sample<T: serde::Serialize + serde::de::DeserializeOwned>(
         "body.json",
         &bytes,
         specimen::Description {
-            writer: "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef",
             input: "Load test.pg and test data, then prepare optional Person.nickname as deployer and settlement as recovery",
             expected: "The settlement binds the exact intent and inspection finds no publication",
             varying: &varying.join(", "),

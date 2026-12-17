@@ -319,18 +319,31 @@ Update the CLI or remove the fields. Retired fields always refuse: `operator`, `
 
 ## Upgrade from the old format
 
-Keep the original configuration, operator home, credentials, keys and journals
-together. Resolve uncertain writes and pending lifecycle requests with the CLI
-that recorded them. Use that build to complete interrupted renames. Never
-discard local evidence to make a request run again.
+**Everyone with saved version 1 credential bindings needs a fresh operator home.** Omnigraph 0.18.1
+saved these on first use even for server tokens from environment variables. The CLI now requires
+version 2 bindings under `$OMNIGRAPH_HOME/auth-state/`. The YAML still uses `version: 1`.
+`config validate` can succeed even when credential resolution refuses the saved bindings.
 
-The current CLI refuses adjacent `.bindings.json` files and requires version 2
-for its private authentication bindings. It does not import old folder contexts
-or lifecycle journals. If the CLI reports `legacy_lifecycle_custody`, stop and
-reconcile the retained records with the original build and identity.
+Keep the original home, configuration, credentials, keys and journals together. Use the original CLI
+to finish renames and verify uncertain writes with the original principal. For managed operations,
+check `cluster operation ID --profile NAME` or recover the original idempotency key. If the outcome
+is unclear, stop. Never discard evidence, switch homes or submit a new request to bypass uncertainty.
 
-Set up a fresh operator home with a version-1 configuration. Profiles select
-managed sign-in settings and targets select resources. Use one inline `auth`
-provider per profile or server target. Run `login --create-profile NAME` for
-managed setup or `credentials set --target NAME --stdin` to install a server
-token. Check `config validate` and `target inspect NAME` before issuing writes.
+The current CLI does not import old folder contexts or lifecycle journals. An earlier
+`config recover-operations` could leave files in the project and original operator home.
+
+- `legacy_lifecycle_custody` blocks submissions even with an explicit key. After verifying the final
+  outcome of each request, move the corresponding `.omnigraph/pending-lifecycle.json`,
+  `.omnigraph/last-lifecycle.json` or `.omnigraph/pending-lifecycle.json.retired` intact to a private
+  archive outside the project. A retired request can still be pending in another home. Leave
+  `.omnigraph/target-custody-migrated.json` in place. It does not prove the operation finished.
+- Keep `.omnigraph/last-lifecycle.json.retired` and `$OMNIGRAPH_HOME/lifecycle/<account-hash>/legacy-accepted.json`
+  intact. If either is present, `cluster create`, `cluster delete` and `cluster undo-delete` require
+  `--idempotency-key`. Use the original key for an exact retry and a new key only for a distinct request.
+
+Set `OMNIGRAPH_HOME` to an unused private directory, for example `export OMNIGRAPH_HOME="$HOME/.omnigraph-current"`.
+Copy only the operator YAML to `$OMNIGRAPH_HOME/config.yaml` and check its paths. Alternatively, pass
+`--operator-config FILE` if that file has no adjacent `.bindings.json`. Run `omnigraph config validate`.
+For managed sign-in run `omnigraph login --profile NAME`. For stored server tokens use
+`omnigraph credentials set --target NAME --stdin`. Restore external token sources or helpers.
+Check the target and [credential status](#manage-credentials) before issuing writes.

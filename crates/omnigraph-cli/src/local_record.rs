@@ -88,7 +88,6 @@ pub(crate) fn sample(
         "body.json",
         bytes,
         specimen::Description {
-            writer: "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef",
             input,
             expected,
             varying,

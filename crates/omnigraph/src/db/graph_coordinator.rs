@@ -1273,6 +1273,7 @@ impl GraphCoordinator {
     /// publication carries the actual addressed graph commit ID.
     /// The parent is NOT chosen here — the publisher resolves it per attempt
     /// against the manifest it commits against.
+    #[cfg(any(test, feature = "failpoints"))]
     pub(crate) fn new_lineage_intent(
         &self,
         actor_id: Option<&str>,

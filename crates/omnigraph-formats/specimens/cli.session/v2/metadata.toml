@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Save a fake org_test session to an empty memory store"
 expected = "Restore principal_one and its expired fake tokens"
 varying = "none"

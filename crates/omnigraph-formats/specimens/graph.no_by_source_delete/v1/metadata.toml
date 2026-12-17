@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Update alice from age 30 to 31 by keyed upsert."
 expected = "The persisted property key and value identify a merge without a delete-by-source arm."
 varying = "none"

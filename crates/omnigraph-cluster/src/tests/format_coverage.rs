@@ -16,7 +16,6 @@ use std::sync::Arc;
 mod specimen;
 use specimen::{Description, specimen};
 
-const WRITER: &str = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef";
 const LEDGER_ID: &str = "01JBQZ0000000000000000ABCD";
 const LOCK_ID: &str = "01JBQZ0000000000000000ABCE";
 
@@ -130,7 +129,6 @@ fn check_lock(body: &str, version: u32, operation: &str) {
         "body.json",
         body.as_bytes(),
         Description {
-            writer: WRITER,
             input: if version == lock::LEASED {
                 "S3 serve after clean release"
             } else {
@@ -257,7 +255,6 @@ async fn first_ledger_and_empty_operation_record_match_their_writers() {
             "body.json",
             &bytes,
             Description {
-                writer: WRITER,
                 input: "ledger_id 01JBQZ0000000000000000ABCD and initial lock_id 01JBQZ0000000000000000ABCE",
                 expected,
                 varying: "none",

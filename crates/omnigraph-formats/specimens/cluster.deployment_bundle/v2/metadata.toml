@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "management policy for principal:owner, fresh s3://bootstrap-tests/root"
 expected = "Captured immutable policy bundle and config semantics"
 varying = "none"

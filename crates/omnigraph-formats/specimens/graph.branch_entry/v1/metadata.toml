@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "agent-7 forked from main at version 3. The JSON array groups three exact config key/value pairs for the fixture."
 expected = "Main registers the live branch, the branch records its tombstone, then main remembers retirement."
 varying = "none"

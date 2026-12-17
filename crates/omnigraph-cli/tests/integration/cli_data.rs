@@ -2607,6 +2607,55 @@ fn read_named_and_default_targets_match_the_inline_target() {
     assert_eq!(via_default["rows"], baseline["rows"]);
 }
 
+// A graph made by the released writer exercises the complete on-disk layout.
+// Only its current encoding is in scope. See tests/fixtures/catalog-v20.
+#[test]
+fn released_catalog_v20_preserves_branch_exports_and_shared_history() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/catalog-v20");
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    copy_dir(&fixture.join("root"), &graph);
+    let read = |args: &[&str]| output_success(cli().args(args).arg("--target").arg(&graph));
+    let base = "hb1.01MA30THEB8WNQCBA2SEC4FWBX.1.01MA30THEB8WNQCBA2SEC4FWBX";
+    for (branch, tip) in [
+        (
+            "main",
+            "hb1.01MA30THEB8WNQCBA2SEC4FWBX.2.01MA30THHTX1GZS46TN631AJ6N",
+        ),
+        (
+            "draft",
+            "hb1.01MA30THGZDD0NXXQD23QQG1AP.2.01MA30THGZDD0NXXQD23QQG1AP",
+        ),
+    ] {
+        let export = read(&["export", "--branch", branch]);
+        assert_eq!(
+            stdout_string(&export),
+            fs::read_to_string(fixture.join(format!("{branch}.jsonl"))).unwrap()
+        );
+        let history = parse_stdout_json(&read(&["commit", "list", "--branch", branch, "--json"]));
+        let commits = history["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(commits[0]["graph_commit_id"], tip);
+        assert_eq!(commits[0]["parent_commit_id"], base);
+        assert_eq!(commits[1]["graph_commit_id"], base);
+    }
+    let shared = parse_stdout_json(&read(&[
+        "query",
+        "--snapshot",
+        base,
+        "-e",
+        "query notes() { match { $n: Note } return { $n.text } }",
+        "--json",
+    ]));
+    assert_eq!(shared["graph_commit_id"], base);
+    assert_eq!(shared["rows"], json!([{"n.text":"shared"}]));
+    assert!(
+        tree_bytes(&graph) == tree_bytes(&fixture.join("root")),
+        "reads changed the graph"
+    );
+}
+
 #[test]
 fn export_jsonl_outputs_source_rows_for_selected_branch_and_type() {
     let temp = tempdir().unwrap();

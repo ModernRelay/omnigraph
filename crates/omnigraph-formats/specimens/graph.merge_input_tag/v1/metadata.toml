@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Incarnation digest of 32 ab bytes, head 01ARZ3NDEKTSV4RRFFQ69G5FAV and nonce 01ARZ3NDEKTSV4RRFFQ69G5FAW."
 expected = "Retention recovers the exact incarnation digest and graph head."
 varying = "none"

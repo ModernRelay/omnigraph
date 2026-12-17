@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Load test.pg and test data, then prepare optional Person.nickname as deployer and settlement as recovery"
 expected = "The settlement binds the exact intent and inspection finds no publication"
 varying = "/root, /authority/head_commit_id, /base_contract/schema_identity_domain, /base_contract/schema_ir_hash, /desired_contract/schema_identity_domain, /desired_contract/schema_ir_hash, /lineage/graph_commit_id, /lineage/created_at"

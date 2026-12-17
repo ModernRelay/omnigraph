@@ -747,11 +747,7 @@ fn effect(change: &PlanChange) -> AuthorizedEffect {
 }
 
 pub(crate) async fn refuse_pending_recovery(backend: &ClusterStore) -> Result<(), Diagnostic> {
-    let mut diagnostics = Vec::new();
-    let pending = backend
-        .list_recovery_sidecar_locations(&mut diagnostics)
-        .await;
-    if !pending.is_empty() || !diagnostics.is_empty() {
+    if !backend.list_recovery_sidecar_locations().await?.is_empty() {
         return Err(refusal(
             "policy_recovery_required",
             CLUSTER_RECOVERIES_DIR,

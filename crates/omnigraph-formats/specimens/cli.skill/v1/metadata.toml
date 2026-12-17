@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Export the bundled skill to an empty directory"
 expected = "Recognize the skill and verify the structure of its path and digest map"
 varying = "skill_version, cli_version, http_contract and files track the bundled release"

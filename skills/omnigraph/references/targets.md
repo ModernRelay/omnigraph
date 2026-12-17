@@ -48,7 +48,13 @@ with `--no-wait`. A timeout cancels nothing and submits nothing new: resume
 by repeating `plan` with the same `--rev` and the printed `--idempotency-key`. Creation
 returns identity; it does not select a new target or bind a folder. Providers never
 fall back to each other. Preserve unresolved folder lifecycle evidence and
-reconcile it with the CLI that recorded it, using the original principal and key.
+reconcile it with the CLI that recorded it, using the original principal and
+operation ID or idempotency key.
+Even a retired pending file can represent unresolved work. Only after confirming
+the final outcome, move the records named by `legacy_lifecycle_custody` intact to
+a private archive outside the project. Retain accepted history. When it requires
+`--idempotency-key` for managed create, delete or undo-delete, use the original
+key for an exact retry and a new key only for a distinct request.
 
 For direct recovery, `cluster apply --target ROOT --deployment-id ID
 --writers-stopped` has no `--config`: it reconciles an existing attempt. A fresh
@@ -108,6 +114,12 @@ The operator owns the `version: 1` document at `~/.omnigraph/config.yaml`.
 selects one replacement file without merging. `--config DIR` is deployment source.
 The primary [operator reference](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md) owns the complete
 schema, providers, transport, defaults and upgrade procedure.
+
+All operators with version 1 credential bindings, including those using environment
+tokens, need a fresh `OMNIGRAPH_HOME`. Resolve old work and interrupted renames
+with the original CLI first. Preserve the old home, copy only the operator YAML,
+then sign in again or restore the token source. `config validate` checks the YAML
+and can pass even when version 2 bindings are required for credential resolution.
 
 Profiles pin API/organization and own one auth provider for one identity. Managed targets
 reference a profile and pin cluster ID/incarnation; standalone server targets
