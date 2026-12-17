@@ -14,6 +14,9 @@ on:
     paths:
       - "verification/tla/**"
       - ".github/workflows/tla.yml"
+      # The statements the models cite (check.py refuses an address the
+      # contract no longer defines).
+      - "docs/dev/contract.md"
       # What makes the recordings of trace validation (each model's
       # trace/SOURCE `files:`; trace.py lint refuses a path missing here).
       - "crates/omnigraph-dst/src/lance_faults.rs"
@@ -33,6 +36,9 @@ on:
     paths:
       - "verification/tla/**"
       - ".github/workflows/tla.yml"
+      # The statements the models cite (check.py refuses an address the
+      # contract no longer defines).
+      - "docs/dev/contract.md"
       # What makes the recordings of trace validation (each model's
       # trace/SOURCE `files:`; trace.py lint refuses a path missing here).
       - "crates/omnigraph-dst/src/lance_faults.rs"

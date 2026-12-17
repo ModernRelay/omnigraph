@@ -169,6 +169,7 @@ SpecUnfair == Init /\ [][Next]_vars
 
 \* --- properties ----------------------------------------------------------
 
+\* contract: none.  The variables' ranges: a check of the model, not a promise.
 TypeOK ==
   /\ rec \in Terminal \cup Active
   /\ recCancel \in BOOLEAN /\ note \in BOOLEAN /\ flag \in BOOLEAN
@@ -178,13 +179,14 @@ TypeOK ==
 
 TraceOnRecord == recCancel \/ rec = "cancelled" \/ note
 
-\* The promise (E4): a cancel answered 202 appears on the terminal record.
+\* contract: E4.  A cancel answered 202 appears on the terminal record.
 CancelKept == (answered # {} /\ rec \in Terminal) => TraceOnRecord
 
-\* What the post-#1605 doc says: the request is on the record before the answer.
+\* contract: E4.  What the post-#1605 doc says: the request is on the record before the
+\* answer.
 AnsweredIsRecorded == answered # {} => recCancel
 
-\* Liveness (fairness: run steps, interrupt and settle are weakly fair; Displace is not):
-\* the operation always ends.
+\* contract: E5 (liveness).  The operation always ends.  Fairness: run steps, interrupt and
+\* settle are weakly fair; Displace is not.
 EventuallyEnds == <> (rec \in Terminal)
 =============================================================================
