@@ -5948,6 +5948,122 @@ edge WorksAt: Person -> Company
         );
     }
 
+    fn check_creation_specimens(prepared: &PreparedGraphCreate, standalone: &str, held: &str) {
+        use omnigraph_formats::{Purpose, cluster::prepared_create, engine::schema_identity};
+
+        let sample = |id: &str, version: u32, bytes: &[u8], expected: &str, varying: &[&str]| {
+            let varying_names = varying.join(", ");
+            let original = crate::specimen::specimen(
+                id,
+                version,
+                "body.json",
+                bytes,
+                crate::specimen::Description {
+                    input: "Omnigraph initialization with TEST_SCHEMA, standalone and with a prepared creation token",
+                    expected,
+                    varying: if varying_names.is_empty() {
+                        "none"
+                    } else {
+                        &varying_names
+                    },
+                },
+            );
+            let stable = |data: &[u8]| {
+                let mut body: Value = serde_json::from_slice(data).unwrap();
+                for &path in varying {
+                    let field = body.pointer_mut(path).unwrap();
+                    match path {
+                        "/attempt_id" => {
+                            let id = field.as_str().unwrap();
+                            assert_eq!(id.parse::<ulid::Ulid>().unwrap().to_string(), id);
+                        }
+                        "/genesis/lineage/created_at" => assert!(field.as_i64().unwrap() > 0),
+                        _ => assert!(!field.as_str().unwrap().is_empty(), "{id} {path}"),
+                    }
+                    *field = Value::Null;
+                }
+                body
+            };
+            assert_eq!(stable(bytes), stable(&original), "{id} stable fields");
+            original
+        };
+
+        let token = sample(
+            prepared_create::FORMAT.id,
+            prepared_create::V1,
+            &serde_json::to_vec(prepared).unwrap(),
+            "The token validates against its source, schema identity and genesis attempt",
+            &[
+                "/root",
+                "/contract/schema_identity_domain",
+                "/contract/schema_ir_hash",
+                "/genesis/lineage/graph_commit_id",
+                "/genesis/lineage/created_at",
+            ],
+        );
+        let saved: PreparedGraphCreate = serde_json::from_slice(&token).unwrap();
+        assert_eq!(serde_json::to_vec(&saved).unwrap(), token);
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap()["version"],
+            prepared_create::V1
+        );
+        let ir = saved.validated_schema_ir(Purpose("validate")).unwrap();
+
+        // Reuse the captured domain to make the catalog metadata deterministic.
+        let mut contract = render_schema_contract(&ir, saved.source()).unwrap();
+        assert_eq!(contract.head.schema_identity_version, schema_identity::V2);
+        let head = serde_json::to_vec(&contract.head).unwrap();
+        let identity = sample(
+            schema_identity::FORMAT.id,
+            schema_identity::V2,
+            &head,
+            "The schema contract head validates against the captured creation token",
+            &[],
+        );
+        assert_eq!(identity, head);
+        contract.head = serde_json::from_slice(&identity).unwrap();
+        assert_eq!(serde_json::to_vec(&contract.head).unwrap(), identity);
+        assert_eq!(validate_schema_contract_row(&contract).unwrap().0, ir);
+
+        // The two records are written through create-if-absent. Only the one
+        // bound to the exact stored token can establish ownership for cleanup.
+        for (version, claim, expected, varying) in [
+            (
+                init_claim::STANDALONE,
+                standalone,
+                "A standalone claim cannot authorize prepared cleanup",
+                &["/attempt_id"][..],
+            ),
+            (
+                init_claim::PREPARED,
+                held,
+                "Only the captured creation token owns this claim",
+                &[
+                    "/attempt_id",
+                    "/root",
+                    "/graph_commit_id",
+                    "/prepared_digest",
+                ][..],
+            ),
+        ] {
+            let original = sample(
+                init_claim::FORMAT.id,
+                version,
+                claim.as_bytes(),
+                expected,
+                varying,
+            );
+            let value: Value = serde_json::from_slice(&original).unwrap();
+            assert_eq!(value["version"], version);
+            assert_eq!(serde_json::to_vec(&value).unwrap(), original);
+            let text = std::str::from_utf8(&original).unwrap();
+            assert_eq!(
+                saved.holds_claim(text).unwrap(),
+                version == init_claim::PREPARED
+            );
+        }
+    }
+
     /// The adapter reads a create's conflict back by the stored bytes, so each apply's
     /// claim must name the apply. Only an attempt-bearing claim for the exact token
     /// authorizes cleanup, including after the caller restarts.
@@ -5966,6 +6082,13 @@ edge WorksAt: Person -> Company
             ..Default::default()
         };
 
+        let standalone = acquire_init_claim(prepared.root(), &storage, None)
+            .await
+            .unwrap();
+        let standalone_text = storage.read_text(&standalone.uri).await.unwrap();
+        assert!(!prepared.holds_claim(&standalone_text).unwrap());
+        best_effort_release_init_claim(&standalone, &storage).await;
+
         let _claim = acquire_init_claim(prepared.root(), &storage, Some(&prepared))
             .await
             .unwrap();
@@ -5979,6 +6102,7 @@ edge WorksAt: Person -> Company
 
         let held = std::fs::read_to_string(dir.path().join(INIT_CLAIM_FILENAME)).unwrap();
         assert!(prepared.holds_claim(&held).unwrap());
+        check_creation_specimens(&prepared, &standalone_text, &held);
         let another_apply = prepared.claim_payload().unwrap();
         assert_ne!(another_apply, held, "each apply writes its own claim");
         assert!(prepared.holds_claim(&another_apply).unwrap());

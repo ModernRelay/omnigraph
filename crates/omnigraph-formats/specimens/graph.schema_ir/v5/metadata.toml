@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Schema identity domain 01ARZ3NDEKTSV4RRFFQ69G5FAV with source node P { n: String } edge E: P -> P { @key(@src, @dst) }"
+expected = "The catalog contains P and the edge E keyed by both system endpoints"
+varying = "none"
+
+[files]
+"body.json" = "38e19fc98b151da968c56e989e88742bfcd10fa74416c22a1675e7463c2cdf4c"

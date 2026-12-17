@@ -17,7 +17,7 @@ version axes. Never derive one axis from another.
 
 The [generated inventory](../../crates/omnigraph-formats/README.md) lists
 the versions each operation reads and writes, their locations, owners and
-evidence gaps. A supported version must describe a current use, including
+writer specimens. A supported version must describe a current use, including
 independently versioned records nested inside an accepted object. Three lock
 numbers encode the current held, released and leased states.
 

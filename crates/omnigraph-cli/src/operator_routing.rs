@@ -1266,6 +1266,51 @@ pub(crate) fn recover_rename(input: &crate::operator::InvocationConfig) -> Resul
     )
 }
 
+/// Fixed owner/profile UUIDs give the two organization journals stable custody.
+#[cfg(test)]
+pub(crate) fn specimen_profile(
+    input: &crate::operator::InvocationConfig,
+    origin: &str,
+) -> std::sync::Arc<Authentication> {
+    let owner_id = "11111111-1111-4111-8111-111111111111";
+    let profile_id = "22222222-2222-4222-8222-222222222222";
+    let state = BindingState {
+        version: omnigraph_formats::cli::binding::V2,
+        owners: BTreeMap::from([(
+            "profile:work".into(),
+            OwnerRecord {
+                id: owner_id.into(),
+                profiles: BTreeMap::from([(
+                    "auth".into(),
+                    ProfileRecord {
+                        id: profile_id.into(),
+                        epoch: 0,
+                    },
+                )]),
+            },
+        )]),
+    };
+    std::fs::write(input.config_path().unwrap(),
+        format!("version: 1\nprofiles:\n  work:\n    api: {origin}\n    organization_id: org_test\n    auth: {{provider: omnigraph}}\n")).unwrap();
+    let path = input.auth_state_path().unwrap();
+    {
+        let _lock = lock_auth_state(input).unwrap();
+        crate::targets::replace_file(&path, &encode_binding(&state, "bind").unwrap()).unwrap();
+    }
+    crate::local_record::restore_file(
+        &path,
+        "cli.binding",
+        2,
+        "Bind one work profile with fixed owner and auth UUIDs",
+        "Resolve the original owner, profile and generation",
+    );
+    let auth = registration_auth(input, "work", origin).unwrap();
+    assert_eq!(auth.ids.owner, owner_id);
+    assert_eq!(auth.ids.profile, profile_id);
+    assert_eq!(auth.ids.epoch, 0);
+    auth
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

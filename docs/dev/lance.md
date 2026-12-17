@@ -174,6 +174,8 @@ its test owners. The rules an unrelated change breaks most easily:
    [release-profile guards](test-ownership.md#lance-compatibility). Check that
    [current formats](test-ownership.md#internal-formats) round-trip and that
    unsupported stamps are refused before recovery or publication.
+   Run [the release-written v20 case](testing.md#internal-format-tests)
+   to check branch exports and retained history with the new dependency.
 7. Update the pinned version and only the affected entries in
    [Lance compatibility fences](lance-fences.md).
 8. Record bump evidence in the release note or owning RFC. Git history is the

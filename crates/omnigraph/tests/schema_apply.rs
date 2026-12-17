@@ -1,5 +1,8 @@
 mod helpers;
 
+#[path = "../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
+
 use base64::Engine;
 use lance::index::DatasetIndexExt;
 use std::collections::HashMap;
@@ -16,6 +19,7 @@ use omnigraph::{BlobContent, ExternalBlobBase, ExternalBlobExecutionScope, Exter
 use omnigraph_compiler::schema::ast::Cardinality;
 use omnigraph_compiler::{SchemaMigrationStep, SchemaTypeKind};
 use omnigraph_core::graph_commit_id::intent_nonce;
+use omnigraph_formats::cluster::{prepared_schema_apply, prepared_schema_settlement};
 use sha2::{Digest, Sha256};
 
 use helpers::*;
@@ -1122,6 +1126,51 @@ async fn prepared_schema_reconciliation_distinguishes_unpublished_effects_from_l
     }
 }
 
+// Decode and re-encode the untouched record first. Only the temporary root
+// and generated fields are rebound for inspection on this run's graph.
+fn prepared_schema_sample<T: serde::Serialize + serde::de::DeserializeOwned>(
+    id: &str,
+    version: u32,
+    issued: &T,
+    varying: &[&str],
+) -> (T, T) {
+    let bytes = serde_json::to_vec(issued).unwrap();
+    let original = specimen::specimen(
+        id,
+        version,
+        "body.json",
+        &bytes,
+        specimen::Description {
+            input: "Load test.pg and test data, then prepare optional Person.nickname as deployer and settlement as recovery",
+            expected: "The settlement binds the exact intent and inspection finds no publication",
+            varying: &varying.join(", "),
+        },
+    );
+    let captured: T = serde_json::from_slice(&original).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&captured).unwrap(),
+        original,
+        "{id} encoding"
+    );
+    let current = serde_json::to_value(issued).unwrap();
+    assert_eq!(current["version"], version);
+    let mut rebound = serde_json::to_value(&captured).unwrap();
+    for &path in varying {
+        let old = rebound.pointer_mut(path).unwrap();
+        let fresh = current.pointer(path).unwrap();
+        for value in [&*old, fresh] {
+            if path == "/lineage/created_at" {
+                assert!(value.as_i64().unwrap() > 0);
+            } else {
+                assert!(!value.as_str().unwrap().is_empty(), "{id} {path}");
+            }
+        }
+        *old = fresh.clone();
+    }
+    assert_eq!(rebound, current, "{id} stable fields");
+    (captured, serde_json::from_value(rebound).unwrap())
+}
+
 #[tokio::test]
 #[cfg_attr(feature = "failpoints", serial_test::parallel)]
 async fn prepared_schema_rejects_malformed_serialized_intents_before_effects() {
@@ -1132,6 +1181,25 @@ async fn prepared_schema_rejects_malformed_serialized_intents_before_effects() {
         .prepare_schema_apply_as(&desired, Some("deployer"))
         .await
         .unwrap();
+    let (saved_intent, prepared) = prepared_schema_sample(
+        prepared_schema_apply::FORMAT.id,
+        prepared_schema_apply::V2,
+        &prepared,
+        &[
+            "/root",
+            "/authority/head_commit_id",
+            "/base_contract/schema_identity_domain",
+            "/base_contract/schema_ir_hash",
+            "/desired_contract/schema_identity_domain",
+            "/desired_contract/schema_ir_hash",
+            "/lineage/graph_commit_id",
+            "/lineage/created_at",
+        ],
+    );
+    assert_eq!(
+        saved_intent.base_contract().schema_identity_domain,
+        saved_intent.desired_contract().schema_identity_domain
+    );
     let before = schema_storage_bytes(dir.path());
     let commits = db.list_commits(None).await.unwrap();
     assert!(commits.len() >= 2);
@@ -1194,6 +1262,28 @@ async fn prepared_schema_rejects_malformed_serialized_intents_before_effects() {
         .prepare_schema_settlement_as(&prepared, Some("recovery"))
         .await
         .unwrap();
+    let (saved_fence, fence) = prepared_schema_sample(
+        prepared_schema_settlement::FORMAT.id,
+        prepared_schema_settlement::V2,
+        &fence,
+        &[
+            "/original_digest",
+            "/lineage/graph_commit_id",
+            "/lineage/created_at",
+        ],
+    );
+    let digest = Sha256::digest(serde_json::to_vec(&saved_intent).unwrap());
+    assert_eq!(
+        serde_json::to_value(&saved_fence).unwrap()["original_digest"],
+        format!("{digest:x}")
+    );
+    assert_eq!(
+        db.inspect_prepared_schema_settlement_as(&prepared, &fence, Some("recovery"))
+            .await
+            .unwrap(),
+        SchemaApplySettlement::Unknown
+    );
+    assert_eq!(schema_storage_bytes(dir.path()), before);
     for (pointer, replacement) in [
         ("/version", serde_json::json!(1)),
         ("/original_digest", serde_json::json!("00".repeat(32))),

@@ -3,6 +3,9 @@
 //! (cluster.yaml/JSON bodies) are content, not formatting.
 #![allow(clippy::all)]
 
+#[path = "tests/format_coverage.rs"]
+mod format_coverage;
+
 use std::fs;
 use std::path::Path;
 

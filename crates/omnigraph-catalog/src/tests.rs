@@ -387,6 +387,29 @@ async fn manifest_object_ids(dataset: &Dataset) -> HashSet<String> {
         .collect()
 }
 
+pub(super) fn current_specimen(
+    format: &'static omnigraph_formats::Format,
+    version: u32,
+    filename: &str,
+    emitted: &[u8],
+    input: &str,
+    expected: &str,
+) -> Vec<u8> {
+    let original = crate::specimen::specimen(
+        format.id,
+        version,
+        filename,
+        emitted,
+        crate::specimen::Description {
+            input,
+            expected,
+            varying: "none",
+        },
+    );
+    assert_eq!(original, emitted, "{} v{version} changed", format.id);
+    original
+}
+
 fn test_schema_source() -> &'static str {
     r#"
 node Person {
@@ -2709,6 +2732,20 @@ async fn test_init_stamps_internal_schema_version() {
         super::migrations::read_stamp(&genesis),
         Some(super::migrations::INTERNAL_MANIFEST_SCHEMA_VERSION),
         "the stamp must land in the same Lance commit that creates __manifest",
+    );
+    let key = omnigraph_formats::catalog::STAMP_KEY;
+    let stamp = current_specimen(
+        &omnigraph_formats::catalog::manifest::FORMAT,
+        INTERNAL_MANIFEST_SCHEMA_VERSION,
+        "stamp.txt",
+        genesis.schema().metadata[key].as_bytes(),
+        "ManifestCoordinator::init with Person, Company, Knows and WorksAt. Capture only the Omnigraph schema stamp in the Create commit.",
+        "The manifest metadata admits version 20.",
+    );
+    let metadata = HashMap::from([(key.to_owned(), String::from_utf8(stamp).unwrap())]);
+    assert_eq!(
+        super::migrations::guard_metadata(&metadata).unwrap(),
+        INTERNAL_MANIFEST_SCHEMA_VERSION
     );
 }
 
@@ -11111,7 +11148,15 @@ async fn missing_or_inconsistent_archived_schema_content_fails_closed() {
     let mc = ManifestCoordinator::init(&uri, &catalog).await.unwrap();
     let digest = mc.head().schema_content_hash.clone().unwrap();
     let path = schema_object_path(dir.path(), &digest);
-    let intact = std::fs::read(&path).unwrap();
+    let intact = current_specimen(
+        &omnigraph_formats::catalog::schema_archive::FORMAT,
+        omnigraph_formats::catalog::schema_archive::V1,
+        "contract.schema",
+        &std::fs::read(&path).unwrap(),
+        "Catalog test schema with Person, Company, Knows and WorksAt, domain 01ARZ3NDEKTSV4RRFFQ69G5FAV and empty source.",
+        "Both direct archive lookup and the genesis snapshot recover the identical head, source and bound schema IR.",
+    );
+    std::fs::write(&path, &intact).unwrap();
     let snapshot = mc
         .head_record()
         .snapshot(&uri, &mc.control_session())

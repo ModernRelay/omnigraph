@@ -1754,6 +1754,10 @@ fn invalid_ir<T>(message: String) -> Result<T> {
 }
 
 #[cfg(test)]
+#[path = "../../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::catalog::schema_shape::compile_schema_shape;
@@ -2032,6 +2036,36 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
 
     fn features(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn stored_writer_specimens() {
+        let source = "node P { n: String } edge E: P -> P { @key(@src, @dst) }";
+        let ir = initialize(source);
+        let current = schema_ir_pretty_json(&ir).unwrap();
+        let original = specimen::specimen(
+            schema_ir::FORMAT.id,
+            ir.ir_version,
+            "body.json",
+            current.as_bytes(),
+            specimen::Description {
+                input: &format!(
+                    "Schema identity domain {} with source {source}",
+                    domain().as_str()
+                ),
+                expected: "The catalog contains P and the edge E keyed by both system endpoints",
+                varying: "none",
+            },
+        );
+        assert_eq!(current.as_bytes(), original, "schema IR writer changed");
+        let captured: SchemaIR = serde_json::from_slice(&original).unwrap();
+        validate_schema_ir(&captured).unwrap();
+        assert_eq!(captured, ir);
+        let catalog = build_catalog_from_ir(&captured).unwrap();
+        assert_eq!(
+            catalog.edge_types["E"].key.as_deref(),
+            Some(&["__src".to_string(), "__dst".to_string()][..])
+        );
     }
 
     #[test]

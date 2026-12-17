@@ -12810,18 +12810,36 @@ async fn branch_merge_in_doubt_keeps_input_tags_until_cleanup() {
         "unknown publication remains an internal outcome: {error:?}"
     );
     assert!(error.to_string().contains("outcome is in doubt"), "{error}");
+    // Census the pins while held. The normal CLI journey can see only the
+    // post-merge tree, after these transient objects have been released.
+    let format = &omnigraph_formats::catalog::merge_input_tag::FORMAT;
+    let omnigraph_formats::Location::Graph(template) = format.location else {
+        panic!("merge pins must have a graph location");
+    };
     let protected = native.tags().list().await.unwrap();
+    let pins: Vec<_> = protected
+        .keys()
+        .filter(|name| name.starts_with(omnigraph_formats::catalog::MERGE_INPUT_PREFIX))
+        .map(|name| {
+            assert!(
+                omnigraph_core::branch_names::merge_input_owner(name)
+                    .unwrap()
+                    .is_some()
+            );
+            let path = dir.path().join(template.replace("<name>", name));
+            assert!(path.is_file(), "missing {} at {path:?}", format.id);
+            path
+        })
+        .collect();
     assert_eq!(
-        protected
-            .keys()
-            .filter(|name| name.starts_with("__omnigraph_merge_input_v1_"))
-            .count(),
+        pins.len(),
         2,
         "the acknowledged source and target guards must survive an in-doubt fast-forward"
     );
 
     let rows = db.cleanup_as(keep_one(), None).await.unwrap();
     assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    assert!(pins.iter().all(|path| !path.exists()));
     assert!(
         !native
             .tags()
@@ -12829,7 +12847,7 @@ async fn branch_merge_in_doubt_keeps_input_tags_until_cleanup() {
             .await
             .unwrap()
             .keys()
-            .any(|name| name.starts_with("__omnigraph_merge_input_v1_")),
+            .any(|name| name.starts_with(omnigraph_formats::catalog::MERGE_INPUT_PREFIX)),
         "cleanup observes the landed publication and releases its expired input guards"
     );
     let reopened = helpers::session(Omnigraph::open(uri).await.unwrap());

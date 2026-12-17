@@ -544,7 +544,7 @@ mod tests {
 
     fn commit_page_token() -> CommitPageTokenV1 {
         CommitPageTokenV1 {
-            version: TOKEN_VERSION,
+            version: output_version(KIND_COMMIT_PAGE).unwrap(),
             kind: KIND_COMMIT_PAGE.to_string(),
             graph_identity: hashed_identity("graph"),
             commit_id: "commit".to_string(),
@@ -564,7 +564,7 @@ mod tests {
 
     fn feed_cursor() -> FeedCursorV1 {
         FeedCursorV1 {
-            version: TOKEN_VERSION,
+            version: output_version(KIND_FEED_CURSOR).unwrap(),
             kind: KIND_FEED_CURSOR.to_string(),
             graph_identity: hashed_identity("graph"),
             genesis_commit_id: "genesis".to_string(),
@@ -579,7 +579,7 @@ mod tests {
     fn feed_page_token() -> FeedPageTokenV1 {
         let cursor = feed_cursor();
         FeedPageTokenV1 {
-            version: TOKEN_VERSION,
+            version: output_version(KIND_FEED_PAGE).unwrap(),
             kind: KIND_FEED_PAGE.to_string(),
             graph_identity: cursor.graph_identity,
             genesis_commit_id: cursor.genesis_commit_id,
@@ -605,7 +605,7 @@ mod tests {
 
     fn diff_page_token() -> DiffPageTokenV1 {
         DiffPageTokenV1 {
-            version: TOKEN_VERSION,
+            version: output_version(KIND_DIFF_PAGE).unwrap(),
             kind: KIND_DIFF_PAGE.to_string(),
             graph_identity: hashed_identity("graph"),
             sides: sides_digest(&crate::changes::model::GraphDiffSides::Branch {
@@ -631,30 +631,43 @@ mod tests {
 
     #[test]
     fn tokens_round_trip() {
-        let token = commit_page_token();
-        let decoded = decode_commit_page_token(&encode_token(&token).unwrap()).unwrap();
-        assert_eq!(decoded, token);
-
+        let commit = commit_page_token();
         let diff = diff_page_token();
-        let decoded = decode_diff_page_token(&encode_token(&diff).unwrap()).unwrap();
-        assert_eq!(decoded, diff);
-
-        let cursor = feed_cursor();
-        let decoded = decode_feed_cursor(&encode_token(&cursor).unwrap()).unwrap();
-        assert_eq!(decoded, cursor);
-
-        let page = feed_page_token();
-        let decoded = decode_feed_page_token(&encode_token(&page).unwrap()).unwrap();
-        assert_eq!(decoded, page);
-
         let list = commit_list_page_token();
-        let decoded = decode_commit_list_page_token(&encode_token(&list).unwrap()).unwrap();
-        assert_eq!(decoded, list);
+        let cursor = feed_cursor();
+        let page = feed_page_token();
+        let tokens = [
+            encode_token(&commit).unwrap(),
+            encode_token(&diff).unwrap(),
+            encode_token(&list).unwrap(),
+            encode_token(&cursor).unwrap(),
+            encode_token(&page).unwrap(),
+        ];
+        let emitted = serde_json::to_vec(&tokens).unwrap();
+        let original = crate::specimen::specimen(
+            omnigraph_formats::engine::token::FORMAT.id,
+            u32::from(TOKEN_VERSION),
+            "tokens.json",
+            &emitted,
+            crate::specimen::Description {
+                input: "Graph named 'graph' with default filters, row alice in table 3:7, a diff from feature to main, a feature commit list and a main feed.",
+                expected: "The fixture array holds the exact commit page, diff page, commit list page, feed cursor and feed page continuations in that order. Each resumes its original position.",
+                varying: "none",
+            },
+        );
+        assert_eq!(original, emitted);
+        let [commit_text, diff_text, list_text, cursor_text, page_text]: [&str; 5] =
+            serde_json::from_slice(&original).unwrap();
+        assert_eq!(decode_commit_page_token(commit_text).unwrap(), commit);
+        assert_eq!(decode_diff_page_token(diff_text).unwrap(), diff);
+        assert_eq!(decode_commit_list_page_token(list_text).unwrap(), list);
+        assert_eq!(decode_feed_cursor(cursor_text).unwrap(), cursor);
+        assert_eq!(decode_feed_page_token(page_text).unwrap(), page);
     }
 
     fn commit_list_page_token() -> CommitListPageTokenV1 {
         CommitListPageTokenV1 {
-            version: TOKEN_VERSION,
+            version: output_version(KIND_COMMIT_LIST_PAGE).unwrap(),
             kind: KIND_COMMIT_LIST_PAGE.to_string(),
             graph_identity: hashed_identity("graph"),
             branch: BranchScopeV1::for_branch(Some("feature")),

@@ -902,7 +902,19 @@ mod tests {
     #[test]
     fn artifact_round_trips_binary() {
         let index = sample_index();
-        let bytes = serialize(&index, vec![sample_stamp()]).unwrap();
+        let emitted = serialize(&index, vec![sample_stamp()]).unwrap();
+        let bytes = crate::specimen::specimen(
+            omnigraph_formats::engine::traversal_index::FORMAT.id,
+            FORMAT_VERSION,
+            "csr-current.bin",
+            &emitted,
+            crate::specimen::Description {
+                input: "Person nodes a, b and c. Knows edges a to b, b to c and a to c. Table 1:2 at version 7 with a staged pin and etag-1.",
+                expected: "The stamped Knows adjacency contains b and c as neighbors of a, and a and b as predecessors of c.",
+                varying: "none",
+            },
+        );
+        assert_eq!(emitted, bytes);
         assert_eq!(&bytes[..8], MAGIC);
         assert_eq!(probe_version(&bytes).unwrap().number(), FORMAT_VERSION);
         for size in 0..12 {
@@ -925,6 +937,12 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(payload)),
             header.payload_sha256_b64,
         );
+
+        let decoded = decode_body(&header, payload).unwrap();
+        verify_stamped_adjacencies(&header, &decoded).unwrap();
+        assert_eq!(decoded.type_index("Person").unwrap().ids(), ["a", "b", "c"]);
+        assert_eq!(decoded.csr("Knows").unwrap().neighbors(0), [1, 2]);
+        assert_eq!(decoded.csc("Knows").unwrap().neighbors(2), [1, 0]);
 
         // Rebuild through the section walk (bypassing the snapshot-stamp
         // check, which needs a live snapshot).
