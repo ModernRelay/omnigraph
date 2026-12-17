@@ -2049,7 +2049,6 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
             "body.json",
             current.as_bytes(),
             specimen::Description {
-                writer: "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef",
                 input: &format!(
                     "Schema identity domain {} with source {source}",
                     domain().as_str()

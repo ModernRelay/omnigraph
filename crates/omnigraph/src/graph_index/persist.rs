@@ -909,7 +909,6 @@ mod tests {
             "csr-current.bin",
             &emitted,
             crate::specimen::Description {
-                writer: "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef",
                 input: "Person nodes a, b and c. Knows edges a to b, b to c and a to c. Table 1:2 at version 7 with a staged pin and etag-1.",
                 expected: "The stamped Knows adjacency contains b and c as neighbors of a, and a and b as predecessors of c.",
                 varying: "none",

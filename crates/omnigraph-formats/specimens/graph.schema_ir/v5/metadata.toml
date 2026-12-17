@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Schema identity domain 01ARZ3NDEKTSV4RRFFQ69G5FAV with source node P { n: String } edge E: P -> P { @key(@src, @dst) }"
 expected = "The catalog contains P and the edge E keyed by both system endpoints"
 varying = "none"

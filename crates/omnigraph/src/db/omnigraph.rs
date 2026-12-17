@@ -5959,7 +5959,6 @@ edge WorksAt: Person -> Company
                 "body.json",
                 bytes,
                 crate::specimen::Description {
-                    writer: "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef",
                     input: "Omnigraph initialization with TEST_SCHEMA, standalone and with a prepared creation token",
                     expected,
                     varying: if varying_names.is_empty() {

@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "S3 serve after clean release"
 expected = "Held serving lock with a lease"
 varying = "lock_id, created_at, pid, lease_seconds"

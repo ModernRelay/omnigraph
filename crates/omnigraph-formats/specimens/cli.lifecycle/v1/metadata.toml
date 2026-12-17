@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Prepare a create request with key-one in an empty directory"
 expected = "Resume the pending request under the same principal and key"
 varying = "none"

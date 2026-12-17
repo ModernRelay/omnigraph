@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Omnigraph initialization with TEST_SCHEMA, standalone and with a prepared creation token"
 expected = "The token validates against its source, schema identity and genesis attempt"
 varying = "/root, /contract/schema_identity_domain, /contract/schema_ir_hash, /genesis/lineage/graph_commit_id, /genesis/lineage/created_at"

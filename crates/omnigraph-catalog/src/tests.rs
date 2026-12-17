@@ -401,7 +401,6 @@ pub(super) fn current_specimen(
         filename,
         emitted,
         crate::specimen::Description {
-            writer: "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef",
             input,
             expected,
             varying: "none",

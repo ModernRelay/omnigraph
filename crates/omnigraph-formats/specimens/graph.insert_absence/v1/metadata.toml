@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Insert bob, age 25, by keyed upsert into a table containing only alice, age 30."
 expected = "The persisted property key and value certify that the inserted id was absent in the parent."
 varying = "none"

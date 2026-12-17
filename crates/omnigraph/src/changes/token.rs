@@ -650,7 +650,6 @@ mod tests {
             "tokens.json",
             &emitted,
             crate::specimen::Description {
-                writer: "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef",
                 input: "Graph named 'graph' with default filters, row alice in table 3:7, a diff from feature to main, a feature commit list and a main feed.",
                 expected: "The fixture array holds the exact commit page, diff page, commit list page, feed cursor and feed page continuations in that order. Each resumes its original position.",
                 varying: "none",
