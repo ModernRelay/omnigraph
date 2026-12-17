@@ -1919,7 +1919,7 @@ impl ManagedBlobPayloads<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ExternalBlobRangeRequest {
     uri: String,
     offset: u64,
@@ -1928,7 +1928,7 @@ struct ExternalBlobRangeRequest {
 
 /// The persisted Blob cells a branch merge will carry, counted from descriptors alone.
 /// It never retains source rows or payloads.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct PersistedBlobSelection {
     managed_payload_bytes: u64,
     external: Vec<ExternalBlobRangeRequest>,
@@ -1938,6 +1938,16 @@ pub(crate) struct PersistedBlobSelection {
 impl PersistedBlobSelection {
     pub(crate) fn include_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         append_persisted_blob_selection(self, batch)
+    }
+
+    /// Add another selection's cells to this one, charging them against this
+    /// selection's bounds as if they had been included here.
+    pub(crate) fn absorb(&mut self, other: PersistedBlobSelection) -> Result<()> {
+        self.add_managed_payload(other.managed_payload_bytes)?;
+        for request in other.external {
+            self.push_external(request.uri, request.offset, request.length)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn external_cell_count(&self) -> usize {

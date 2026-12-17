@@ -139,6 +139,16 @@ fragments the filter may still scan data when a usable ID index is absent. A
 proof or budget miss falls back to the ordered walk. `off` uses that walk directly; `verify` executes both classifiers and
 compares their results.
 
+A table with a Blob column takes the same gate. Its cells are descriptors in
+the fragment's data files, naming immutable payload objects, so an identical
+fragment holds identical Blob cells. Before staging, a three-way Blob table
+selects the cells its delta will copy, for the operation-wide payload
+preflight. At `on` the table is planned once, selected over its candidate
+chunks, and staged from that plan; a gate miss selects and stages by the walk.
+`verify` selects both ways and fails the merge on any difference in the
+conflicts or the selected cells, then stages by both classifiers as for any
+other table, so a debug build materializes a Blob table's payloads twice.
+
 The same setting selects how an adopt (a table the target left at the base
 while the source changed it, so a fast forward too) computes the validation
 delta a proven pure-insert history does not discharge. At `on` the plan's

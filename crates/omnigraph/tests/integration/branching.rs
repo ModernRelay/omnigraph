@@ -1776,12 +1776,19 @@ async fn branch_merge_with_external_blob_uri_materializes_payload_body() {
     );
 
     drop(main);
-    let main = helpers::session(
-        Omnigraph::open(uri)
-            .await
-            .unwrap()
-            .with_external_blob_policy(policy.clone())
-            .unwrap(),
+    // The payload counts below are one staging pass's. A debug build's
+    // `verify` stages a three-way table twice, by walk and by lineage, to
+    // compare them, so count on the release route.
+    let main = with_setting(
+        &helpers::session(
+            Omnigraph::open(uri)
+                .await
+                .unwrap()
+                .with_external_blob_policy(policy.clone())
+                .unwrap(),
+        ),
+        "merge_lineage",
+        "on",
     );
     let probes = MergeWriteProbes::default();
     let outcome = with_merge_write_probes(probes.clone(), main.branch_merge("feature", "main"))
