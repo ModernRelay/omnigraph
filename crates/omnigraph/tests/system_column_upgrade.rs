@@ -724,7 +724,6 @@ async fn system_column_upgrade_retries_on_the_same_handle_after_a_crash() {
     assert_upgraded(&db, &dir, &export_before).await;
 }
 
-/// A panicking writer releases its process gate without publishing.
 #[tokio::test]
 async fn system_column_upgrade_crashed_writer_releases_process_gate() {
     let _scenario = FailScenario::setup();

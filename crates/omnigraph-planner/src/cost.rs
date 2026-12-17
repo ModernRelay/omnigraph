@@ -54,7 +54,6 @@ pub enum ExpandPolicy {
 }
 
 impl ExpandPolicy {
-    /// The modes the run may switch to from `mode`.
     pub fn alternatives(&self, mode: ExpandMode) -> Vec<ExpandMode> {
         match self {
             Self::Pinned | Self::Uncosted | Self::Budgeted => Vec::new(),
@@ -65,7 +64,6 @@ impl ExpandPolicy {
         }
     }
 
-    /// The cost inputs of a `Costed` policy.
     pub fn cost(&self) -> Option<&ExpandCostInputs> {
         match self {
             Self::Costed { inputs } => Some(inputs),

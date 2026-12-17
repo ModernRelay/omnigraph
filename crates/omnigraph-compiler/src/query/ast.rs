@@ -754,7 +754,6 @@ pub enum Expr {
 }
 
 impl Expr {
-    /// `left <op> right` as one comparison node.
     pub fn comparison(left: Expr, op: CompOp, right: Expr) -> Self {
         Expr::Binary {
             left: Box::new(left),

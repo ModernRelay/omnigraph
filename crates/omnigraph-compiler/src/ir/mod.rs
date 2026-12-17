@@ -667,7 +667,6 @@ impl IRExpr {
         Ok(())
     }
 
-    /// `left <op> right` as one comparison node.
     pub fn comparison(left: IRExpr, op: CompOp, right: IRExpr) -> Self {
         IRExpr::binary(left, BinaryOp::Compare(op), right)
     }

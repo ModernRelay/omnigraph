@@ -430,7 +430,6 @@ impl Operator for HydrateByAddress {
     }
 }
 
-/// The hydrated rows in key order as one batch.
 fn take_in_order(chunk: &HydratedChunk) -> Result<RecordBatch> {
     if chunk.batches.len() == 1 {
         let indices: UInt32Array = chunk.order.iter().map(|(_, row)| *row as u32).collect();

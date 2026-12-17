@@ -2069,8 +2069,6 @@ rules:
         assert_eq!(reasons(2), [create, see[0], see[1]]);
     }
 
-    // ─── MR-668 — server-scoped action (graph_list) ─
-
     #[test]
     fn graph_list_action_authorizes_against_server_resource() {
         let policy: PolicyConfig = yaml_serde::from_str(

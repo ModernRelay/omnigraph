@@ -379,7 +379,6 @@ async fn a_branch_keeps_every_file_under_a_root_whose_name_a_url_would_escape_is
     }
 }
 
-/// The newest commit `list_commits` reports for `branch`.
 async fn newest_commit(db: &Omnigraph, branch: &str) -> GraphCommit {
     db.list_commits(Some(branch)).await.unwrap().remove(0)
 }

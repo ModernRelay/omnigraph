@@ -849,7 +849,6 @@ fn typecheck_read_query(catalog: &Catalog, query: &QueryDecl) -> Result<CheckedR
 
     refuse_reserved_variable_names(&query.match_clause)?;
 
-    // Typecheck match clauses
     let clauses = typecheck_clauses(
         catalog,
         &query.match_clause,

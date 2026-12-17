@@ -1271,7 +1271,6 @@ mod multi_graph_startup {
         );
     }
 
-    /// `GET /graphs` requires bearer auth when tokens are configured.
     #[tokio::test(flavor = "multi_thread")]
     async fn get_graphs_requires_bearer_auth_when_configured() {
         use omnigraph_server::{GraphHandle, GraphId, GraphKey};
@@ -1417,7 +1416,6 @@ rules:
         );
         assert_eq!(graphs[1]["graph_id"].as_str().unwrap(), "beta");
 
-        // Viewer → 403
         let resp_viewer = app
             .oneshot(
                 Request::builder()

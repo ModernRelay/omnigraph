@@ -20,7 +20,6 @@ use crate::machine::MachineIdentityV1;
 use crate::reset::{MetadataDigest, PhysicalDigest};
 use crate::runner::{EffectiveEnvironmentValue, RepObservation};
 
-/// The only worker protocol understood by this build.
 pub const WORKER_PROTOCOL_VERSION: u32 = 3;
 
 /// Maximum compact JSON payload bytes in one frame, excluding its newline.

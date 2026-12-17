@@ -3036,7 +3036,6 @@ mod tests {
         assert!(parse_plan_body(&[(0, "validation scope everything")]).is_err());
     }
 
-    /// The eligibility claim reads the ranked scan's declared placement.
     #[test]
     fn eligibility_claims_read_the_ranked_scans_placement() {
         let explain = json!({"physical_plan": {"node": "Scan", "table": "node:Doc", "binding": "d",
