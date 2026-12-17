@@ -7,11 +7,16 @@ Plan to move the CLI, server and integrations together.
 
 ## Storage upgrade
 
-This build requires **graph storage v20, schema IR v5 and cluster ledger
-v5**. A graph needs both the current storage stamp and the current schema
-representation. A cluster also needs a current ledger, deployment records
-and operation records. A matching HTTP contract alone says nothing about
-these records.
+**Only graphs created fresh at format v20 can open.** Omnigraph 0.18.0
+and 0.18.1 created new graphs at v20, but their `omnigraph upgrade`
+command converted older standalone graphs to **v19**. Even if the command
+succeeded, use the original build to [export and rebuild](#rebuild).
+Export each branch you need separately. Each import starts a new graph
+without the original commits, snapshots or shared branch ancestry.
+
+A v20 graph must also have schema IR v5 with the current system columns.
+A cluster needs ledger v5 and current deployment and operation records.
+A matching HTTP contract alone says nothing about these records.
 
 There is no in-place conversion, including offline conversion. On a format
 refusal, leave the source intact. Use the build that wrote it to export the
@@ -81,8 +86,11 @@ main branch in a new graph; shared ancestry is not reconstructed.
 
 ## Choose the export binary
 
-Use the original release or exact development build for each source graph.
-Consult its own help for the target syntax, branch selection and authentication.
+For a known older format the refusal names a release or development build
+to look for. A stamp can persist across releases, so prefer the executable
+that last wrote the graph. For a graph converted to v19 by Omnigraph
+0.18.1, use 0.18.1 to export it.
+Consult that build’s help for target syntax, branch selection and authentication.
 If an older binary refuses newer data, use the build that wrote the newer data.
 Keep its private credentials and outstanding requests with that build.
 
@@ -95,10 +103,15 @@ data. Check properties starting with `_` against the [reserved names](../schema/
 
 ## Rebuild
 
-Export the schema and JSON Lines data for each branch you need with its source
-binary. Keep all writers stopped, including embedded and direct CLI writers.
-The following example assumes a standalone export saved as `schema.pg` and
-`graph.jsonl`.
+Stop all writers, including embedded and direct CLI writers. Export the schema
+and the JSON Lines data for each branch you need with the source binary.
+For example, if `./old/omnigraph` is the 0.18.1 executable that converted a
+local graph to v19, export its main branch with these commands.
+
+```bash
+./old/omnigraph schema show --target ./graph-old.omni > schema.pg
+./old/omnigraph export --target ./graph-old.omni --branch main > graph.jsonl
+```
 
 Check where the source export stores identity. If it uses `data.id` for
 identity, move that field to the top level. Only run this rewrite for such

@@ -169,6 +169,8 @@ There is no in-place conversion. Use a fresh root for a new deployment.
 Retired `__cluster/recoveries/*.json` evidence blocks serving and writer admission
 for the whole cluster. Resolve it with the original build. Never remove evidence
 to force startup.
+On `recovery_sidecar_read_error`, restore access to list `__cluster/recoveries/`
+and check again. Whether any records exist is still unknown.
 The current release stamps
 `state.json` for every writer admission and `operations.json` before serving.
 Managed graphs require storage v20 and schema IR v5. The serving admission

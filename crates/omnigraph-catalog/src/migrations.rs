@@ -49,8 +49,12 @@ pub(crate) fn guard_metadata(metadata: &std::collections::HashMap<String, String
     // trying to parse an intent or receipt from an obsolete protocol.
     for key in [catalog::UPGRADE_PENDING_KEY, catalog::UPGRADE_RECEIPT_KEY] {
         if metadata.contains_key(key) {
+            let stamp = metadata
+                .get(INTERNAL_SCHEMA_VERSION_KEY)
+                .and_then(|s| s.parse().ok());
             return Err(OmniError::manifest(format!(
-                "__manifest carries unsupported storage metadata '{key}'. Preserve the graph and use a compatible Omnigraph build."
+                "__manifest carries unsupported storage metadata '{key}'. Resolve any pending work with the build that started it. {}",
+                export_guidance(stamp)
             )));
         }
     }
@@ -83,7 +87,7 @@ pub(crate) fn stamp_after_publish(loaded: u32) -> Result<u32> {
     let input = manifest::FORMAT
         .admit(Purpose("publish"), loaded)
         .map_err(|error| {
-            OmniError::manifest(format!("{error}. Use a compatible Omnigraph build."))
+            OmniError::manifest(format!("{error}. {}", export_guidance(Some(loaded))))
         })?;
     manifest::FORMAT
         .select(Purpose("publish"), input.number())
@@ -114,10 +118,56 @@ pub fn is_served_stamp(stamp: u32) -> bool {
 }
 
 pub fn refuse_if_stamp_unsupported(stamp: u32) -> Result<()> {
-    manifest::FORMAT.admit(Purpose("open"), stamp).map(|_| ()).map_err(|error|
-        OmniError::manifest(format!(
-            "__manifest is stamped at internal schema v{stamp}, but this binary reads only v{INTERNAL_MANIFEST_SCHEMA_VERSION}. {error}. Preserve the graph and use a compatible Omnigraph build to read or export it."
-        )))
+    manifest::FORMAT
+        .admit(Purpose("open"), stamp)
+        .map(|_| ())
+        .map_err(|error| {
+            OmniError::manifest(format!(
+                "__manifest is stamped at internal schema v{stamp}, but this binary reads only v{INTERNAL_MANIFEST_SCHEMA_VERSION}. {error}. {}",
+                export_guidance(Some(stamp))
+            ))
+        })
+}
+
+/// Diagnostic hints only. Several builds can write the same stamp, and a
+/// branch can keep its stamp across releases. Only the registry admits reads.
+fn export_guidance(stamp: Option<u32>) -> String {
+    const GUIDE: &str = "https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/upgrade.md#rebuild";
+    const EXPORT_BUILDS: &[(u32, &str)] = &[
+        (1, "Omnigraph 0.3.1 or earlier"),
+        (2, "Omnigraph 0.4.1 to 0.6.1"),
+        (3, "Omnigraph 0.6.2 to 0.7.2"),
+        (4, "Omnigraph 0.8.x"),
+        (
+            5,
+            "the development build at 46b6d9084fb629b88d4ac9e8c546e0a30d213d19",
+        ),
+        (6, "Omnigraph 0.9.x or 0.10.x"),
+        (7, "the unreleased v7 development build"),
+        (8, "Omnigraph 0.11.x with legacy system columns"),
+        (9, "Omnigraph 0.11.x"),
+        (10, "a development build from 2026-09-21 to 2026-09-25"),
+        (11, "a development build from 2026-09-25 to 2026-09-28"),
+        (12, "a development build from 2026-09-28 to 2026-10-01"),
+        (13, "a development build from 2026-10-01 to 2026-10-04"),
+        (14, "Omnigraph 0.12.0 or 0.13.0"),
+        (15, "a development build from 2026-10-11 to 2026-10-12"),
+        (16, "Omnigraph 0.14.0 or 0.15.0"),
+        (17, "Omnigraph 0.16.0"),
+        (18, "Omnigraph 0.17.0 or 0.17.1"),
+        (19, "Omnigraph 0.18.0 or 0.18.1 after in-place conversion"),
+    ];
+    let hint = stamp.and_then(|number| EXPORT_BUILDS.iter().find(|(n, _)| *n == number));
+    let Some((number, build)) = hint else {
+        return format!(
+            "Preserve the graph and use a compatible Omnigraph build to read or export it. See {GUIDE}"
+        );
+    };
+    format!(
+        "Preserve the source root. For v{number}, look for {build}. Use the build that wrote the graph \
+         to export each branch you need. Rebuild each at a fresh root. Commit history and shared branch \
+         ancestry do not transfer. See {GUIDE}"
+    )
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -173,17 +223,60 @@ mod tests {
         assert!(stamp_for_system_columns(omnigraph_compiler::SYSTEM_COLUMNS_LEGACY).is_err());
         assert!(stamp_for_system_columns(omnigraph_compiler::SYSTEM_COLUMNS_META).is_err());
         assert_eq!(stamp_for_system_columns(SYSTEM_COLUMNS_V3).unwrap(), 20);
+        for (stamp, release) in [
+            (2, "0.4.1 to 0.6.1"),
+            (5, "46b6d908"),
+            (9, "0.11.x"),
+            (13, "2026-10-01"),
+            (14, "0.12.0 or 0.13.0"),
+            (16, "0.14.0 or 0.15.0"),
+            (17, "0.16.0"),
+            (18, "0.17.0 or 0.17.1"),
+            (19, "0.18.0 or 0.18.1"),
+        ] {
+            let refusal = refuse_if_stamp_unsupported(stamp).unwrap_err();
+            assert!(refusal.to_string().contains(release), "{refusal}");
+        }
+        // A completed conversion can leave its receipt beside the v19 stamp.
+        // The hint must survive this earlier refusal, even with unreadable metadata.
+        for key in [catalog::UPGRADE_RECEIPT_KEY, catalog::UPGRADE_PENDING_KEY] {
+            let metadata = std::collections::HashMap::from([
+                stamp_entry(19),
+                (key.to_owned(), "unreadable".to_owned()),
+            ]);
+            let refusal = guard_metadata(&metadata).unwrap_err().to_string();
+            assert!(
+                refusal.contains(key) && refusal.contains("0.18.1"),
+                "{refusal}"
+            );
+        }
         for stamp in (0..=21).chain([u32::MAX]) {
             assert_eq!(is_served_stamp(stamp), stamp == 20);
             if stamp == 20 {
                 assert_eq!(stamp_after_publish(stamp).unwrap(), stamp);
             } else {
-                assert!(stamp_after_publish(stamp).is_err());
-                let message = refuse_if_stamp_unsupported(stamp).unwrap_err().to_string();
-                assert!(
-                    message.contains("graph.catalog") && message.contains("reads only v20"),
-                    "{message}"
-                );
+                let open = refuse_if_stamp_unsupported(stamp).unwrap_err();
+                assert!(open.to_string().contains("reads only v20"), "{open}");
+                for error in [open, stamp_after_publish(stamp).unwrap_err()] {
+                    let message = error.to_string();
+                    assert!(message.contains("graph.catalog"), "{message}");
+                    assert!(
+                        message.contains("docs/user/operations/upgrade.md#rebuild"),
+                        "{message}"
+                    );
+                    assert!(!message.contains("omnigraph upgrade"), "{message}");
+                    if (1..20).contains(&stamp) {
+                        assert!(
+                            message.contains(&format!("For v{stamp}, look for ")),
+                            "{message}"
+                        );
+                        assert!(message.contains("export each branch"), "{message}");
+                        assert!(message.contains("Commit history"), "{message}");
+                    } else {
+                        assert!(message.contains("compatible Omnigraph build"), "{message}");
+                        assert!(!message.contains("look for"), "{message}");
+                    }
+                }
             }
         }
     }

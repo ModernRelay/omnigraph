@@ -1538,7 +1538,6 @@ fn error_output_schema_has_expected_fields() {
         doc["components"]["schemas"]["BranchStartRefusalReason"]["enum"],
         serde_json::json!([
             "schema_changed",
-            "earlier_storage_format",
             "branch_deleted",
             "unpublished_commit",
             "unattached_snapshot",

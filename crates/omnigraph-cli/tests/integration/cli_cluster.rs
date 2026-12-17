@@ -168,6 +168,54 @@ fn core_remote_status_uses_only_the_selected_target_credential() {
             requests[0].headers.get("authorization").map(String::as_str),
             (mode != "named_anonymous").then_some("Bearer keyed-status-token")
         );
+        if mode == "named" {
+            // Even an environment token left a v1 binding on first use. A
+            // valid operator document does not guarantee usable bindings.
+            let path = fs::read_dir(operator.home().join("auth-state"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .unwrap();
+            let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            saved["version"] = 1.into();
+            saved["legacy_sha256"] = Value::Null;
+            let old = serde_json::to_vec(&saved).unwrap();
+            fs::write(&path, &old).unwrap();
+            output_success(
+                cli()
+                    .envs(operator.env("unused"))
+                    .args(["config", "validate"]),
+            );
+            let credentials = |home: &std::path::Path| {
+                let mut command = cli();
+                command
+                    .envs(operator.env("must-not-leak"))
+                    .env("OMNIGRAPH_HOME", home)
+                    .arg("--operator-config")
+                    .arg(operator.home().join("config.yaml"))
+                    .args([
+                        "credentials",
+                        "status",
+                        "--target",
+                        KEYED_SERVER_NAME,
+                        "--json",
+                    ]);
+                command
+            };
+            let refusal = output_failure(&mut credentials(operator.home()));
+            let message = String::from_utf8_lossy(&refusal.stderr);
+            for expected in [
+                "cli.binding version 1",
+                "OMNIGRAPH_HOME",
+                "fresh",
+                "sign in again",
+            ] {
+                assert!(message.contains(expected), "{refusal:?}");
+            }
+            assert!(!message.contains("must-not-leak"));
+            output_success(&mut credentials(tempdir().unwrap().path()));
+            assert_eq!(fs::read(path).unwrap(), old);
+        }
         assert_no_core_effects(operator.home());
         api.assert_complete();
     }
@@ -903,16 +951,32 @@ fn managed_lifecycle_delete_and_undo_send_exact_authority_targets() {
         )]);
         write_managed_target(temp.path(), &api.origin);
         let before = fs::read(managed_home(temp.path()).join("config.yaml")).unwrap();
-        let output = output_success(
-            managed_fixture_command(temp.path(), &api.origin, "managed-test")
-                .current_dir(temp.path())
-                .env("OMNIGRAPH_CONTROL_TOKEN", "og_fixture_control")
-                .env("OMNIGRAPH_CONTROL_API", &api.origin)
+        // A completed migration can leave accepted history in both locations.
+        // Never read it or silently generate a new key for this submission.
+        let project = temp.path().join(".omnigraph");
+        let accepted = lifecycle_record(temp.path(), &api.origin, "legacy-accepted.json");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(accepted.parent().unwrap()).unwrap();
+        fs::write(project.join("target-custody-migrated.json"), "marker").unwrap();
+        fs::write(project.join("last-lifecycle.json.retired"), "archive").unwrap();
+        fs::write(&accepted, "retained").unwrap();
+        let submission = || {
+            let mut command = managed_fixture_command(temp.path(), &api.origin, "managed-test");
+            command
                 .arg("cluster")
-                .args(args)
-                .args(["--no-wait", "--idempotency-key", "exact-intent", "--json"]),
+                .args(&args)
+                .args(["--no-wait", "--json"]);
+            command
+        };
+        let refusal = output_failure(&mut submission());
+        assert_eq!(
+            parse_stdout_json(&refusal)["type"],
+            "accepted_lifecycle_requires_key"
         );
+        assert!(api.requests().is_empty());
+        let output = output_success(submission().args(["--idempotency-key", "exact-intent"]));
         assert_eq!(parse_stdout_json(&output)["data"]["kind"], kind);
+        assert_eq!(fs::read_to_string(accepted).unwrap(), "retained");
         assert_control_request(
             &api.workflow_requests()[0],
             "POST",

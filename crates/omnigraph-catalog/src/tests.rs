@@ -4028,7 +4028,7 @@ async fn obsolete_stamps_and_upgrade_metadata_are_refused_by_open_read_and_publi
             let message = error.to_string();
             assert!(
                 message.contains(&expected)
-                    && message.contains("compatible Omnigraph build")
+                    && message.contains("docs/user/operations/upgrade.md#rebuild")
                     && !message.contains("omnigraph upgrade"),
                 "{what} of a manifest with {expected}: {message}"
             );

@@ -684,33 +684,27 @@ impl ClusterStore {
         }
     }
 
-    // The retired format has no reader. Its flat keys identify operations,
-    // never graphs. Inspect only the directory to preserve unknown evidence.
-
-    pub(crate) async fn list_recovery_sidecar_locations(
-        &self,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) -> Vec<String> {
+    /// The retired format has no reader. Its flat keys identify operations,
+    /// never graphs. Inspect only the directory to preserve unknown evidence.
+    pub(crate) async fn list_recovery_sidecar_locations(&self) -> Result<Vec<String>, Diagnostic> {
         let dir_uri = self.uri(CLUSTER_RECOVERIES_DIR);
-        let mut uris = match self.adapter.list_dir(&dir_uri).await {
-            Ok(uris) => uris,
-            Err(err) => {
-                diagnostics.push(Diagnostic::warning(
-                    "recovery_sidecar_read_error",
-                    CLUSTER_RECOVERIES_DIR,
-                    format!("could not list '{CLUSTER_RECOVERIES_DIR}': {err}"),
-                ));
-                return Vec::new();
-            }
-        };
+        let mut uris = self.adapter.list_dir(&dir_uri).await.map_err(|err| {
+            Diagnostic::error(
+                "recovery_sidecar_read_error",
+                CLUSTER_RECOVERIES_DIR,
+                format!("could not list '{CLUSTER_RECOVERIES_DIR}': {err}"),
+            )
+            .with_storage_failure(&err)
+        })?;
         uris.retain(|uri| uri.ends_with(".json"));
         uris.sort();
-        uris.into_iter()
+        Ok(uris
+            .into_iter()
             .map(|uri| {
                 let name = uri.rsplit_once('/').map_or(uri.as_str(), |(_, name)| name);
                 format!("{}/{name}", self.display(CLUSTER_RECOVERIES_DIR))
             })
-            .collect()
+            .collect())
     }
 
     // ---- catalog payloads ----

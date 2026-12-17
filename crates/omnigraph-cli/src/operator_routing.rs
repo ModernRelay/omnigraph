@@ -938,20 +938,22 @@ fn encode_binding(state: &BindingState, purpose: &'static str) -> Result<String>
     Ok(serde_json::to_string(state)?)
 }
 
+const BINDING_RECOVERY: &str = "Preserve the old home and resolve pending operations with the original CLI. Set OMNIGRAPH_HOME to a fresh directory, configure your profiles and targets there, then sign in again or restore your token source.";
+
 fn parse_binding_state(text: &str, purpose: &'static str) -> Result<BindingState> {
     crate::local_record::check(
         text.as_bytes(),
         &omnigraph_formats::cli::binding::FORMAT,
         purpose,
     )
-    .map_err(|detail| eyre!(detail))?;
+    .map_err(|detail| eyre!("{detail} {BINDING_RECOVERY}"))?;
     Ok(serde_json::from_str(text)?)
 }
 
 fn refuse_legacy_bindings(config: &Path) -> Result<()> {
     if adjacent(config, ".bindings.json").try_exists()? {
         bail!(
-            "Unsupported legacy credential bindings. Preserve them and resolve credentials with the originating CLI."
+            "Unsupported legacy credential bindings next to the operator configuration. {BINDING_RECOVERY} Use a separate copy of the YAML without adjacent bindings."
         );
     }
     Ok(())
