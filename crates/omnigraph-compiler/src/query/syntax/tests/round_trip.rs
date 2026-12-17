@@ -1253,7 +1253,7 @@ fn a_keyword_is_never_a_call_name() {
     let d = parse_source("query q() { match { $p: Person, and($p.a, $p.b) } return { $p } }")
         .expect_err("refused");
     let edits = &d.suggestion.as_ref().expect("a machine fix").edits;
-    assert_eq!(edits[0].replacement, "$p.a and $p.b", "{d}");
+    assert_eq!(edits[0].replacement, "(($p.a) and ($p.b))", "{d}");
 }
 
 /// Section 7: an annotation without arguments takes no parentheses. The

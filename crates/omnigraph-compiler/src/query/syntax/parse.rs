@@ -5012,7 +5012,7 @@ fn operand(pair: Pair<Rule>) -> R<Expr> {
                         vec![edit(
                             span.0,
                             span.1,
-                            format!("{} is not null", token_text(&args[0]).trim()),
+                            format!("(({}) is not null)", token_text(&args[0]).trim()),
                         )],
                         MACHINE,
                     ));
@@ -5022,7 +5022,8 @@ fn operand(pair: Pair<Rule>) -> R<Expr> {
                     .filter(|a| a.as_rule() == Rule::positional)
                     .map(|a| token_text(a).trim())
                     .collect();
-                // An infix operator written as a call: the fix writes it infix.
+                // A call binds as one expression. Preserve both that boundary
+                // and each argument's boundary across the change of precedence.
                 if matches!(word, "and" | "or" | "in")
                     && let [left, right] = positional.as_slice()
                     && args.len() == 2
@@ -5034,7 +5035,7 @@ fn operand(pair: Pair<Rule>) -> R<Expr> {
                             "`{word}` is a reserved word, and a call is never named one; `{word}` is written between its operands"
                         ),
                         span,
-                        vec![edit(span.0, span.1, format!("{left} {word} {right}"))],
+                        vec![edit(span.0, span.1, format!("(({left}) {word} ({right}))"))],
                         MACHINE,
                     ));
                 }

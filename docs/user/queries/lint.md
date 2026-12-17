@@ -83,6 +83,11 @@ stored-query files each graph declares against that graph's schema file;
 register them with `omnigraph cluster apply --target <cluster> --config
 <dir>`, as any edit to them. `--dry-run` writes nothing.
 
+A successful fix means the edited text compiles. Check the selected rows
+before running a repaired write. For example, `and($a or $b, $c)` becomes
+`(($a or $b) and ($c))`, so both alternatives still require `$c`. A suggestion
+that replaces an out-of-range literal with a different value needs review.
+
 Each pass compiles the text and applies the edits of every refusal's
 suggestion; once the text compiles, a pass applies the canonical forms above.
 Of two suggestions whose edits overlap, the first in the text applies and the

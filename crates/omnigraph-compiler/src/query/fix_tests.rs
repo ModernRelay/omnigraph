@@ -448,3 +448,42 @@ fn changing_an_assignment_target_or_a_shared_selection_needs_review() {
         assert!(!reviewed.report.applied_for_review.is_empty());
     }
 }
+
+/// The repair is a change of notation. Check the same typed selection for
+/// reads and deletes, including calls repaired over more than one pass.
+#[test]
+fn keyword_call_fixes_preserve_operand_and_result_boundaries() {
+    let catalog = catalog();
+    let core = |text: &str| {
+        crate::query::check::check_source(&catalog, text)
+            .unwrap()
+            .remove(0)
+            .1
+            .unwrap()
+            .core
+    };
+    for sink in ["return { $p.name }", "delete $p"] {
+        let q = |test: &str| format!("query q() {{ match {{ $p: Person, {test} }} {sink} }}");
+        for (input, intended) in [
+            (
+                r#"and($p.name = "A" or $p.name = "B", $p.age > 1)"#,
+                r#"($p.name = "A" or $p.name = "B") and $p.age > 1"#,
+            ),
+            ("not and(false, false)", "not (false and false)"),
+            (
+                "exists($p.age > 0 or false)",
+                "($p.age > 0 or false) is not null",
+            ),
+            (
+                r#"not or(in($p.name, ["A", "B"]), false)"#,
+                r#"not ($p.name in ["A", "B"] or false)"#,
+            ),
+        ] {
+            let out = fix_source(&catalog, &q(input), FixOptions::default());
+            let fixed = out
+                .fixed
+                .unwrap_or_else(|| panic!("{input}: {:?}", out.report));
+            assert_eq!(core(&fixed), core(&q(intended)), "{input} became {fixed}");
+        }
+    }
+}
