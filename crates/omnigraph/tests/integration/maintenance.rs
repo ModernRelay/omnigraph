@@ -1298,7 +1298,7 @@ async fn optimize_preserves_manifest_registry_fragments() {
         !stats
             .iter()
             .any(|s| s.type_key == "_graph_commits" || s.type_key == "_graph_commit_actors"),
-        "no commit-graph datasets exist after Phase B — optimize must not report them"
+        "no commit-graph datasets exist — optimize must not report them"
     );
 
     let recovery_dir = dir.path().join("__recovery");
@@ -5145,7 +5145,7 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
     assert!(Dataset::open(&replacement_uri).await.is_ok());
 }
 
-// Regression (iss-848): a table with rows but NULL vectors (the load-before-
+// A table with rows but NULL vectors (the load-before-
 // embed window) must remain writable and reconcilable. RFC-022-enrolled writes
 // publish only their logical data effect; physical indexes are derived work.
 // The vector (IVF) index cannot train on 0 vectors, so the index chokepoint must
@@ -5210,12 +5210,11 @@ async fn index_build_tolerates_null_vector_rows() {
     assert!(!ds.has_vector_index("embedding").await.unwrap());
 }
 
-// iss-848: `optimize` converges declared-but-unbuilt indexes. After an @index is
+// `optimize` converges declared-but-unbuilt indexes. After an @index is
 // added post-data (a metadata-only apply that defers the physical build), the
 // column is unindexed and reads scan. `optimize` — the operator's reconciler,
 // run on a cron — must materialize it, by composing the ensure_indices
-// reconciler after the compaction sweep. Pre-iss-848 optimize only maintained
-// coverage of EXISTING indexes (optimize_indices) and never created missing ones.
+// reconciler after the compaction sweep.
 #[tokio::test]
 async fn optimize_materializes_index_declared_but_unbuilt() {
     let dir = tempfile::tempdir().unwrap();
@@ -5231,7 +5230,7 @@ async fn optimize_materializes_index_declared_but_unbuilt() {
     .unwrap();
 
     // Add @index on `rank` after data exists: a metadata-only apply that defers
-    // the physical build (iss-848), so the column is declared-indexed but unbuilt.
+    // the physical build, so the column is declared-indexed but unbuilt.
     let v2 = "node Doc {\n    slug: String @key\n    rank: I32 @index\n}\n";
     db.apply_schema(v2).await.expect("index-only apply");
 
@@ -5265,7 +5264,7 @@ async fn optimize_materializes_index_declared_but_unbuilt() {
     );
 }
 
-// iss-848 (PR review): the rename path also defers index building. A RenameType
+// The rename path also defers index building. A RenameType
 // migration writes the renamed table as a new dataset with the existing rows
 // but no indexes (its inline build was removed). optimize must then materialize
 // the declared index on the renamed table.

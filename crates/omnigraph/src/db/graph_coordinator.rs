@@ -179,7 +179,7 @@ impl GraphCoordinator {
         let root = normalize_root_uri(root_uri)?;
         // The genesis graph commit is folded into the manifest init write, so
         // `__manifest` is the single source of graph lineage from version one
-        // (RFC-013 Phase 7).
+        // (RFC-013).
         ManifestCoordinator::init_commit(&root, catalog, contract, control_session, attempt).await
     }
 
@@ -1071,7 +1071,7 @@ impl GraphCoordinator {
     }
 
     /// Publish `changes` and record one graph commit in the SAME manifest CAS
-    /// (RFC-013 Phase 7). The lineage intent (a freshly minted commit id, the
+    /// (RFC-013). The lineage intent (a freshly minted commit id, the
     /// branch, the actor) rides the publish so the `graph_commit` + `graph_head`
     /// rows land atomically with the table-version rows — one manifest version,
     /// no separate write, no `commit_graph.refresh()` to pick a parent (the

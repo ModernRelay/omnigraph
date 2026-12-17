@@ -63,7 +63,7 @@
 //! exposes only staged primitives + reads and there is no separate inline
 //! residual surface. Vector index creation uses pinned Lance's full-table
 //! `execute_uncommitted` path inside `stage_create_indices`; `delete` likewise
-//! migrated to `stage_delete` in MR-A (Lance 7.0 #6658).
+//! goes through `stage_delete`.
 //! The dead legacy methods
 //! (trait `append_batch` / `merge_insert_batches`, inherent
 //! `merge_insert_batch{,es}`, `create_{btree,inverted}_index`) were
@@ -104,8 +104,8 @@ const FORBIDDEN_PATTERNS: &[&str] = &[
     "Dataset::truncate_table",
     "Dataset::restore",
     // Raw dataset OPENS — all reads must route through
-    // `Snapshot::open_lance_dataset` (the held-handle cache + shared Session,
-    // Fix 3). Only the instrumented opener
+    // `Snapshot::open_lance_dataset` (the held-handle cache and the shared Session).
+    // Only the instrumented opener
     // (`omnigraph-core/instrumentation.rs`) and the storage/manifest layers (allow-listed below)
     // open datasets directly; forbidding these in the read/exec layer keeps a
     // future read from silently bypassing the cache.

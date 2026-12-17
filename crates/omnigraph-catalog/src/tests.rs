@@ -2951,7 +2951,7 @@ fn manifest_column_helpers_return_error_for_bad_schema() {
     assert!(err.to_string().contains("table_key"));
 }
 
-// ── RFC-013 Phase 7 / step 5: the `graph_head` concurrency gate ──────────────
+// ── The `graph_head` concurrency gate (RFC-013) ──────────────────────────────
 //
 // Two (or N) writers committing DISJOINT tables on the same branch still share
 // one mutable `graph_head:main` row (one `object_id`, `WhenMatched::UpdateAll`).

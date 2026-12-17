@@ -899,7 +899,7 @@ fn openapi_mutate_is_not_deprecated() {
 
 #[test]
 fn openapi_load_is_not_deprecated() {
-    // RFC-009 Phase 5: /load is the canonical bulk-load endpoint.
+    // /load is the canonical bulk-load endpoint (RFC-009).
     let doc = openapi_json();
     assert!(doc["paths"]["/graphs/{graph_id}/load"]["post"].is_object());
     let deprecated = doc["paths"]["/graphs/{graph_id}/load"]["post"]
@@ -2458,7 +2458,7 @@ fn openapi_spec_is_up_to_date() {
 }
 
 // ---------------------------------------------------------------------------
-// MR-668 — multi-mode OpenAPI cluster filter
+// Multi-mode OpenAPI cluster filter
 // ---------------------------------------------------------------------------
 //
 // In multi-graph mode, `/openapi.json` reports cluster routes

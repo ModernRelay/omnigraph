@@ -486,7 +486,7 @@ impl From<ExternalBlobScopeConfig> for omnigraph::ExternalBlobExecutionScope {
     }
 }
 
-/// A named cluster embedding provider profile (RFC-012 Phase 5). `kind`/`base_url`/
+/// A named cluster embedding provider profile (RFC-012). `kind`/`base_url`/
 /// `model` default exactly as the engine's `EmbeddingConfig::from_env` does.
 /// `api_key`, when required, must be a `${NAME}` env reference resolved at
 /// serving boot, never an inline secret.

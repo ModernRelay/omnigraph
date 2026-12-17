@@ -754,7 +754,7 @@ async fn append_load_rejects_orphan_edge() {
     );
 }
 
-/// Finding 1: overwriting a NODE table can strand a retained edge in a
+/// Overwriting a NODE table can strand a retained edge in a
 /// non-overwritten table. Seed Alice, Bob + Knows(Alice->Bob); Overwrite-load
 /// node:Person with only Alice (Bob removed), leaving edge:Knows untouched ->
 /// Knows(Alice->Bob) is now an orphan and must be rejected. The overwrite-removed
@@ -877,7 +877,7 @@ async fn overwrite_finds_a_retained_orphan_past_the_first_removed_id_chunk_issue
     assert_eq!(count_rows(&db, "node:Person").await, removed + 1);
 }
 
-/// Finding 2: uniqueness must evaluate the final coalesced image per id, not
+/// Uniqueness must evaluate the final coalesced image per id, not
 /// accumulate superseded keys. One mutation updates Alice.email temp -> final,
 /// then inserts Carol.email = temp. The final state (Alice=final, Carol=temp) is
 /// valid, but the validator retains the stale Alice->temp and false-rejects Carol.
@@ -987,9 +987,8 @@ async fn cardinality_rejected_for_stale_handle_after_concurrent_edge_commit() {
 
 #[tokio::test]
 async fn cardinality_rejected_on_jsonl_load() {
-    // Already covered by existing loader Phase 3 logic but assert the
-    // same error surface as the mutation path so a regression is caught
-    // even if only one path changes.
+    // Assert the same error surface as the mutation path, so a regression is
+    // caught even if only one path changes.
     let (_dir, db) = init_with(CARDINALITY_SCHEMA, CARDINALITY_SEED).await;
     let bad = r#"{"edge":"WorksAt","from":"Alice","to":"Acme"}
 {"edge":"WorksAt","from":"Alice","to":"Beta"}"#;

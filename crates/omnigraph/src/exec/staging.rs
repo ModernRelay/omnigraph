@@ -653,7 +653,7 @@ impl MutationStaging {
     /// End-of-query: for each pending table, concat batches and stage
     /// uncommitted fragments for every table in `pending`. No Lance commit,
     /// no manifest publish. Returns a [`StagedMutation`] carrying the
-    /// staged transactions so a future MR-686 queue acquisition step can
+    /// staged transactions so that the queue acquisition can
     /// run between staging (slow S3 PUTs, no queue) and commit (fast,
     /// under per-`(table_key, branch)` queue).
     ///
@@ -1269,7 +1269,7 @@ impl StagedMutation {
 }
 
 /// Per-table state from `stage_all` for `commit_all`: the opened snapshot and
-/// its staged Lance transaction, both opaque storage handles (MR-793 §III.9).
+/// its staged Lance transaction, both opaque storage handles.
 struct StagedTableEntry {
     table_key: String,
     path: StagedTablePath,
@@ -1378,7 +1378,7 @@ impl StagedMutation {
         let table_guards = db.write_queue().acquire_many(&queue_keys).await?;
         let gates = branch_gates.with_tables(table_guards);
 
-        // Re-capture manifest pins under the queue (PR 2 / MR-686).
+        // Re-capture manifest pins under the queue.
         //
         // expected_versions was captured when the mutation first opened
         // each table for mutation (the query's read-time pin). Any writer may

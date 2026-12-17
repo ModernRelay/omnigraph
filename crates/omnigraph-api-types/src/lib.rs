@@ -1,6 +1,5 @@
-//! Shared HTTP wire DTOs (RFC-009 Phase 2) — moved from
-//! omnigraph-server's api module so server and CLI share one definition
-//! and one engine-result -> DTO mapping per verb. Plain serde/utoipa
+//! Shared HTTP wire DTOs (RFC-009), so that the server and the CLI share one
+//! definition and one engine-result -> DTO mapping per verb. Plain serde/utoipa
 //! types; no transport, no server internals.
 
 use omnigraph::db::{
@@ -4045,7 +4044,7 @@ pub fn read_target_output(target: &ReadTarget) -> ReadTargetOutput {
     }
 }
 
-// ─── MR-668 — management endpoint shapes ──────────────────────────────────
+// ─── Management endpoint shapes ───────────────────────────────────────────
 
 /// One entry in the response from `GET /graphs`. Cluster operators
 /// consume this list to discover which graphs the server is currently

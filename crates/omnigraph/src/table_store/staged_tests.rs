@@ -95,9 +95,7 @@ fn person_pk_schema() -> Arc<Schema> {
 }
 
 /// Test-only helper: raw `Dataset::append` to advance Lance HEAD without
-/// going through the manifest. Mirrors `TableStore::append_batch`'s body
-/// (which is `pub(crate)` after MR-854) — kept local so these
-/// drift-simulation tests don't depend on the demoted crate-internal API.
+/// going through the manifest, for these drift-simulation tests.
 async fn lance_append_inline_local(ds: &mut Dataset, batch: RecordBatch) {
     use lance::dataset::{WriteMode, WriteParams};
     let schema = batch.schema();

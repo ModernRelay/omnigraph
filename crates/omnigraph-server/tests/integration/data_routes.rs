@@ -1223,7 +1223,7 @@ async fn export_route_returns_jsonl_for_branch_snapshot() {
         .unwrap();
     drop(db);
 
-    // MR-723: tokens-without-policy is now default-deny. Install a
+    // Tokens without a policy are denied by default. Install a
     // permit-all policy alongside the bearer token so /export
     // (action=Export) passes Cedar evaluation. The test is exercising
     // export semantics, not policy — the policy is just enough to clear
@@ -5809,8 +5809,7 @@ async fn mutate_endpoint_runs_inline_mutation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn load_endpoint_loads_into_existing_branch() {
-    // Canonical bulk-load endpoint (RFC-009 Phase 5). Same wire shape as
-    // /load, no deprecation signal.
+    // The canonical bulk-load endpoint (RFC-009), with no deprecation signal.
     let (_temp, app) = app_for_loaded_graph().await;
     let request = IngestRequest {
         check: None,
@@ -7786,7 +7785,7 @@ async fn ingest_per_actor_admission_cap_returns_429() {
         1,             // per-actor in-flight cap (the fixture under test)
         1_000_000_000, // per-actor byte budget — large so it never bottlenecks
     );
-    // MR-723: install a permit-all policy alongside the bearer token so
+    // Install a permit-all policy alongside the bearer token so
     // /load (action=Change) passes Cedar evaluation. The test is
     // exercising the admission cap, not policy — the policy is just
     // enough to clear the State 3 path so the test reaches workload.

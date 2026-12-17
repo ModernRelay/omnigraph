@@ -1,4 +1,4 @@
-//! RFC-009 Phase 1 — the embedded/remote parity referee.
+//! The embedded/remote parity referee (RFC-009).
 //!
 //! For every CLI verb with an `is_remote` fork, run the identical
 //! invocation against (a) the local graph directly and (b) a spawned
@@ -11,8 +11,7 @@
 //!
 //! This test PINS behavior; it does not idealize it. Genuine divergences
 //! discovered here are recorded in `KNOWN_DIVERGENCES` below (and filed),
-//! never silently repaired — repairs are Phase 3's job, gated by this
-//! referee staying green through the refactor.
+//! never silently repaired.
 
 use tempfile::TempDir;
 
@@ -1682,12 +1681,12 @@ fn parity_errors_share_exit_codes() {
     );
 }
 
-// ---- documented exclusions (not bugs; the Phase 4 capability table) ----
+// ---- documented exclusions (not bugs) ----
 //
 // - `graphs list`: server-only today; becomes Both-capability when the
 //   embedded arm enumerates the cluster catalog (RFC-009 open Q3, answered).
 // - `init`, `optimize`, `cleanup`, `cluster *`: storage-plane by
-//   design (must work with the server down); Phase 4 declares this.
+//   design (must work with the server down).
 #[allow(dead_code)]
 const EXCLUSIONS_DOCUMENTED: () = ();
 
