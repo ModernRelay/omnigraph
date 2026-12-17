@@ -1913,9 +1913,6 @@ impl ApiError {
                     BranchStartRefusal::SchemaChanged => {
                         (api::BranchStartRefusalReason::SchemaChanged, None)
                     }
-                    BranchStartRefusal::EarlierStorageFormat => {
-                        (api::BranchStartRefusalReason::EarlierStorageFormat, None)
-                    }
                     BranchStartRefusal::BranchDeleted { branch } => {
                         (api::BranchStartRefusalReason::BranchDeleted, Some(branch))
                     }
@@ -3174,10 +3171,6 @@ mod api_error_tests {
             (
                 BranchStartRefusal::SchemaChanged,
                 api::BranchStartRefusalReason::SchemaChanged,
-            ),
-            (
-                BranchStartRefusal::EarlierStorageFormat,
-                api::BranchStartRefusalReason::EarlierStorageFormat,
             ),
             (
                 BranchStartRefusal::BranchDeleted {

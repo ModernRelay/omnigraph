@@ -277,6 +277,10 @@ between graph roots.
 - Retired `__cluster/recoveries/*.json` evidence blocks serving and writer
   admission for the entire cluster. Keep the root intact. Use the original
   build to reconcile interrupted operations before [cutover](upgrade.md#cluster-cutover).
+- `recovery_sidecar_read_error` means Omnigraph could not list
+  `__cluster/recoveries/`. Serving and writer admission stay blocked until
+  Omnigraph can check for evidence. Follow the reported storage error to
+  restore access, then check again.
 - By default one graph that cannot open is quarantined while healthy graphs
   serve. Use `--require-all-graphs` when partial startup is unacceptable.
 - `external_blob_base_overlaps_storage_root`: an `external_blobs` base lies

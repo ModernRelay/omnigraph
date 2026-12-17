@@ -199,6 +199,9 @@ available under the graph's current schema. A commit outside the completed clean
 | An [unpublished commit](#unpublished-commits) | `409` | `unpublished_commit`; publish it, then start at the published commit |
 | An [unattached snapshot](#unattached-branches) | `409` | `unattached_snapshot`; it never becomes branch history |
 
+An unsupported [storage format](../operations/upgrade.md#storage-upgrade) prevents the graph from
+opening. The branch API no longer returns `earlier_storage_format`.
+
 While the new branch lives, `cleanup` keeps the commit's table versions, so a
 later start at the same commit succeeds too.
 

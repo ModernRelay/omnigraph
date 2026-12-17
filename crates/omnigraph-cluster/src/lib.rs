@@ -767,7 +767,17 @@ async fn observe_desired(
 }
 
 async fn warn_pending_recovery_sidecars(backend: &ClusterStore, diagnostics: &mut Vec<Diagnostic>) {
-    for location in backend.list_recovery_sidecar_locations(diagnostics).await {
+    let locations = match backend.list_recovery_sidecar_locations().await {
+        Ok(locations) => locations,
+        Err(error) => {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                ..error
+            });
+            return;
+        }
+    };
+    for location in locations {
         diagnostics.push(Diagnostic::warning(
             "legacy_recovery_pending",
             location,

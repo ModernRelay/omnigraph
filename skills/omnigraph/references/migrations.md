@@ -18,8 +18,14 @@ graph storage v20 and schema IR v5 with `system-columns`. Cluster inspection,
 deployment and serving require ledger v5. Other records, including outstanding
 deployment authorizations, must also be current.
 
-On a format refusal, leave the source root intact. There is no in-place
-conversion, including offline conversion.
+Only graphs created fresh at v20 can open. Omnigraph 0.18.1’s
+`omnigraph upgrade` converted older graphs to v19. Even a successful
+conversion requires an export and rebuild with separate roots for each
+branch. Original commit history and shared branch ancestry stay behind.
+
+On a format refusal, leave the source root intact. Use the release hint in
+the error to locate the build that last wrote the graph. This binary has
+no in-place conversion, including offline conversion.
 
 1. Reconcile uncertain writes and deployments with the originating build.
    Stop all writers and verify a backup of the entire root.
