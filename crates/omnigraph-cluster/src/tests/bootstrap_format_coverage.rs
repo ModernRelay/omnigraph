@@ -9,8 +9,6 @@ use omnigraph_formats::cluster::{deployment_bundle, plan_authorization};
 mod specimen;
 use specimen::{Description, specimen};
 
-const WRITER: &str = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef";
-
 fn original(id: &str, version: u32, bytes: &[u8], expected: &str, varying: &str) -> Vec<u8> {
     specimen(
         id,
@@ -18,7 +16,6 @@ fn original(id: &str, version: u32, bytes: &[u8], expected: &str, varying: &str)
         "body.json",
         bytes,
         Description {
-            writer: WRITER,
             input: "management policy for principal:owner, fresh s3://bootstrap-tests/root",
             expected,
             varying,

@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Record deletion progress for one fake application under the work profile"
 expected = "Resume remove-one for client_one without retaining a secret"
 varying = "none"

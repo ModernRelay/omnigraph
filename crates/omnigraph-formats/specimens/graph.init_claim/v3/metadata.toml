@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Omnigraph initialization with TEST_SCHEMA, standalone and with a prepared creation token"
 expected = "Only the captured creation token owns this claim"
 varying = "/attempt_id, /root, /graph_commit_id, /prepared_digest"

@@ -100,15 +100,26 @@ fn ensure_directory(path: &Path) -> Result<()> {
 pub(super) fn directory(
     input: &crate::operator::InvocationConfig,
     binding: &Binding,
+    explicit_key: Option<&str>,
 ) -> Result<PathBuf> {
     let cwd = std::env::current_dir().map_err(|_| failure())?;
-    directory_at(input, binding, &cwd)
+    directory_at(input, binding, &cwd, explicit_key)
+}
+
+// Presence only. Never open an old record or follow a link to its contents.
+fn evidence_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(failure()),
+    }
 }
 
 fn directory_at(
     input: &crate::operator::InvocationConfig,
     binding: &Binding,
     cwd: &Path,
+    explicit_key: Option<&str>,
 ) -> Result<PathBuf> {
     let home = input.directory().ok_or_else(|| {
         Failure::refused(
@@ -117,26 +128,33 @@ fn directory_at(
         )
     })?;
     let dir = account_directory(home, &binding.api, binding.organization()?)?;
-    // A selected target cannot bypass an old uncertain submission in this checkout.
     let local = cwd.join(".omnigraph");
-    for evidence in [
-        local.join(PENDING),
-        local.join("last-lifecycle.json"),
-        local.join("pending-lifecycle.json.retired"),
-        local.join("last-lifecycle.json.retired"),
-        local.join("target-custody-migrated.json"),
-        dir.join("legacy-accepted.json"),
+    // A migration marker proves neither acceptance nor resolution. A pending
+    // record can have been copied to a different home before it was retired.
+    for name in [
+        PENDING,
+        "last-lifecycle.json",
+        "pending-lifecycle.json.retired",
     ] {
-        match std::fs::symlink_metadata(&evidence) {
-            Ok(_) => {
-                return Err(Failure::refused(
-                    "legacy_lifecycle_custody",
-                    "Unsupported lifecycle evidence. Preserve this directory and resolve pending submissions with the originating CLI.",
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(failure()),
+        if evidence_exists(&local.join(name))? {
+            return Err(Failure::refused(
+                "legacy_lifecycle_custody",
+                &format!(
+                    "Preserve .omnigraph/{name} and the original operator home. Use the original CLI and principal to verify the final outcome by operation ID or original idempotency key. Only then move the record intact to a private archive outside the project. Do not resubmit an uncertain request."
+                ),
+            ));
         }
+    }
+    // Accepted history is not a pending operation. It still rules out a
+    // silently generated key that could duplicate a prior submission.
+    if explicit_key.is_none()
+        && (evidence_exists(&local.join("last-lifecycle.json.retired"))?
+            || evidence_exists(&dir.join("legacy-accepted.json"))?)
+    {
+        return Err(Failure::refused(
+            "accepted_lifecycle_requires_key",
+            "Retained lifecycle history exists. Check the original operation before submitting. Supply --idempotency-key explicitly, using the original key for a retry and a new key only for a distinct request.",
+        ));
     }
     ensure_directory(&dir)?;
     Ok(dir)
@@ -456,20 +474,41 @@ mod tests {
         let input = crate::operator::InvocationConfig::at(Some(home.path().to_owned()), None);
         let original = source.path().join(".omnigraph");
         std::fs::create_dir(&original).unwrap();
+        let marker = original.join("target-custody-migrated.json");
+        std::fs::write(&marker, "unread marker").unwrap();
         for name in [
             PENDING,
             "last-lifecycle.json",
             "pending-lifecycle.json.retired",
-            "last-lifecycle.json.retired",
-            "target-custody-migrated.json",
         ] {
             let path = original.join(name);
             std::fs::write(&path, "foreign evidence").unwrap();
-            let error = directory_at(&input, &binding(), source.path()).unwrap_err();
-            assert_eq!(error.body["type"], "legacy_lifecycle_custody");
+            for key in [None, Some("explicit")] {
+                let error = directory_at(&input, &binding(), source.path(), key).unwrap_err();
+                assert_eq!(error.body["type"], "legacy_lifecycle_custody");
+                let detail = error.body["detail"].as_str().unwrap();
+                assert!(detail.contains(name) && detail.contains("private archive"));
+            }
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "foreign evidence");
             assert!(!home.path().join("lifecycle").exists());
             std::fs::remove_file(path).unwrap();
+        }
+        let dir = directory_at(&input, &binding(), source.path(), None).unwrap();
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "unread marker");
+        for archive in [
+            original.join("last-lifecycle.json.retired"),
+            dir.join("legacy-accepted.json"),
+        ] {
+            std::fs::write(&archive, "unread history").unwrap();
+            let error = directory_at(&input, &binding(), source.path(), None).unwrap_err();
+            assert_eq!(error.body["type"], "accepted_lifecycle_requires_key");
+            assert_eq!(
+                directory_at(&input, &binding(), source.path(), Some("distinct")).unwrap(),
+                dir
+            );
+            assert_eq!(std::fs::read_to_string(&archive).unwrap(), "unread history");
+            assert!(!dir.join(PENDING).exists() && !dir.join(ACCEPTED).exists());
+            std::fs::remove_file(archive).unwrap();
         }
     }
 }

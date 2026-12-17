@@ -4,7 +4,6 @@ use std::{fs, io::Write, path::Path};
 use sha2::{Digest, Sha256};
 
 pub struct Description<'a> {
-    pub writer: &'a str,
     pub input: &'a str,
     pub expected: &'a str,
     pub varying: &'a str,
@@ -29,10 +28,14 @@ pub fn specimen(
     if !dir.try_exists().unwrap()
         && std::env::var("OMNIGRAPH_UPDATE_SPECIMENS").as_deref() == Ok("1")
     {
+        // The capture identifies the writer once. Later runs must read the
+        // saved bytes without claiming the current code originally wrote them.
+        let writer = std::env::var("OMNIGRAPH_SPECIMEN_WRITER")
+            .expect("set OMNIGRAPH_SPECIMEN_WRITER to the writer commit, release or PR key");
+        assert!(!writer.trim().is_empty(), "missing specimen writer");
         fs::create_dir_all(&base).unwrap();
         fs::create_dir(&dir).unwrap();
         let Description {
-            writer,
             input,
             expected,
             varying,
@@ -52,7 +55,7 @@ pub fn specimen(
     }
     let original = fs::read(&path).unwrap_or_else(|error| {
         panic!(
-            "{}: {error}. Capture missing specimens with OMNIGRAPH_UPDATE_SPECIMENS=1",
+            "{}: {error}. Capture missing specimens with OMNIGRAPH_UPDATE_SPECIMENS=1 and OMNIGRAPH_SPECIMEN_WRITER set to the source commit, release or PR key",
             path.display()
         )
     });

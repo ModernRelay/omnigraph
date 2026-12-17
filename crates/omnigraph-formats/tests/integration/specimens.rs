@@ -32,7 +32,13 @@ fn files(dir: &Path) -> BTreeSet<String> {
 #[test]
 fn every_capture_is_registered_and_every_registered_byte_is_intact() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("specimens");
-    let mut expected = BTreeSet::new();
+    let mut expected = BTreeSet::from(["writers.toml".to_owned()]);
+    let writers = fs::read_to_string(root.join("writers.toml"))
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    let mut used = BTreeSet::new();
+    let is_commit = |s: &str| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit());
     for row in all() {
         for version in row.versions {
             if !version.evidence.contains(&Evidence::Specimen) {
@@ -56,10 +62,22 @@ fn every_capture_is_registered_and_every_registered_byte_is_intact() {
             let release = writer.strip_prefix('v').is_some_and(|tag| {
                 tag.split('.').count() == 3 && tag.split('.').all(|n| n.parse::<u32>().is_ok())
             });
-            assert!(
-                release || (writer.len() == 40 && writer.bytes().all(|c| c.is_ascii_hexdigit())),
-                "{relative} needs a writer commit or tag"
-            );
+            if let Some(pr) = writer.strip_prefix("pr-") {
+                assert!(pr.parse::<u64>().is_ok_and(|number| number > 0));
+                assert!(
+                    writers
+                        .get(writer)
+                        .and_then(toml::Value::as_str)
+                        .is_some_and(is_commit),
+                    "{relative} needs a writer commit for {writer} in writers.toml"
+                );
+                used.insert(writer.to_owned());
+            } else {
+                assert!(
+                    release || is_commit(writer),
+                    "{relative} needs a writer commit or tag"
+                );
+            }
             let digests = manifest["files"].as_table().unwrap();
             assert!(!digests.is_empty(), "{relative} has no sample");
             let actual = files(&dir);
@@ -83,5 +101,10 @@ fn every_capture_is_registered_and_every_registered_byte_is_intact() {
             expected.extend(actual.into_iter().map(|name| format!("{relative}/{name}")));
         }
     }
+    assert_eq!(
+        used,
+        writers.keys().cloned().collect(),
+        "unused specimen writer"
+    );
     assert_eq!(files(&root), expected, "unregistered specimen");
 }

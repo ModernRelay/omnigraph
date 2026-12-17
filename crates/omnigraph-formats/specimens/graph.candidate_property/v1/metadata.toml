@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Main proposal at manifest version 4, parent 01ARZ3NDEKTSV4RRFFQ69G5FAV, no table changes, timestamp 7."
 expected = "A publishable proposal for slot 3 of its history block."
 varying = "none"

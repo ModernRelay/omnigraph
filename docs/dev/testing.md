@@ -68,11 +68,22 @@ describe any variable values and verify the saved output through the reader.
 For a credential, use test data. Check refused versions with an incompatible
 body and verify that a refusal leaves stored state unchanged.
 
-Set `OMNIGRAPH_UPDATE_SPECIMENS=1` for the focused owner test to add a new
-version. The [capture helper](../../crates/omnigraph-formats/tests/specimen/mod.rs)
-creates a missing directory once and never replaces existing evidence. Supply
-the writer commit or release, input, expected result and variable fields.
-Inspect the bytes and hashes, then repeat the test without the variable.
+To capture a new version, set `OMNIGRAPH_UPDATE_SPECIMENS=1` and
+`OMNIGRAPH_SPECIMEN_WRITER` for the focused owner test. Identify the writer
+by release tag, full commit ID or a key in [writers.toml](../../crates/omnigraph-formats/specimens/writers.toml).
+For a writer on a pull request, record its exact commit once under
+`pr-<number>`. After a squash, fetch that commit by ID from the upstream
+repository or fetch `refs/pull/<number>/head` and check out the recorded ID.
+The [capture helper](../../crates/omnigraph-formats/tests/specimen/mod.rs)
+creates a missing directory once. Supply the input, expected result and
+variable fields. Inspect the bytes and hashes, then repeat the test without
+either variable.
+
+The CLI's `released_catalog_v20_preserves_branch_exports_and_shared_history`
+opens a [fresh format 20 graph](../../crates/omnigraph-cli/tests/fixtures/catalog-v20/README.md)
+created by the released 0.18.1 binary. It checks both exports, commit
+parents, a retained snapshot and file contents after reads. Run it as part
+of the [Lance dependency checks](lance.md#dependency-bump-checklist).
 
 Run `cargo test --locked -p omnigraph-formats` to check all hashes, file
 membership and stored declarations. The [declaration inventory](../../crates/omnigraph-formats/tests/integration/declarations/inventory.txt)

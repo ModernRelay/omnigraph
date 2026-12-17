@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Omnigraph initialization with TEST_SCHEMA, standalone and with a prepared creation token"
 expected = "The schema contract head validates against the captured creation token"
 varying = "none"

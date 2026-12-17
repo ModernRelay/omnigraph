@@ -498,7 +498,6 @@ mod tests {
             "certificate.json",
             &emitted,
             crate::specimen::Description {
-                writer: "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef",
                 input: "Index body_fts with UUID 11111111-1111-4111-8111-111111111111, part_0_tokens.lance (256 bytes) and metadata.lance (128 bytes).",
                 expected: "The current analyzer accepts precisely this index UUID and artifact digest.",
                 varying: "none",

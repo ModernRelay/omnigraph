@@ -68,7 +68,7 @@ pub(super) async fn dispatch(
                 ));
             }
             binding.account()?;
-            let recovery = pending::directory(input, binding)?;
+            let recovery = pending::directory(input, binding, run.idempotency_key.as_deref())?;
             let body = json!({"name":name});
             submit(
                 &binding.client().await?,
@@ -100,7 +100,7 @@ pub(super) async fn dispatch(
                     "--incarnation must equal the selected target's cluster_incarnation",
                 ));
             }
-            let recovery = pending::directory(input, binding)?;
+            let recovery = pending::directory(input, binding, run.idempotency_key.as_deref())?;
             let (kind, body, tombstone) = match command {
                 ClusterCommand::Delete {
                     retention_seconds, ..

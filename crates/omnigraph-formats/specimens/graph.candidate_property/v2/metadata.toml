@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "Root of an unattached chain on feature with actor alice and timestamp 7."
 expected = "An unattached root with parent equal to the captured head."
 varying = "none"

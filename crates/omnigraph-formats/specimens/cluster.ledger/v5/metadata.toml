@@ -1,4 +1,4 @@
-writer = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+writer = "pr-1735"
 input = "ledger_id 01JBQZ0000000000000000ABCD and initial lock_id 01JBQZ0000000000000000ABCE"
 expected = "First stamped ledger at revision 1 with no deployments"
 varying = "none"
