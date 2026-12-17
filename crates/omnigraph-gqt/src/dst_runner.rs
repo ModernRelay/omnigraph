@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::runner_config::{Environment, Execution};
 use crate::{CaseOutcome, SecondPublisher, ServerTarget, admit_served, parse_case, stem_of};
 
+mod build_identity;
 pub(crate) mod seams;
 mod settings;
 mod slots;
@@ -705,23 +706,6 @@ fn digest(bytes: &[u8]) -> String {
 /// session order, so dispatch and replay both grant the pass count's worth.
 fn case_budget(case: &omnigraph_gqt_core::Case) -> Duration {
     Duration::from_millis(case.runner.timeout_ms) * case.plain_passes() as u32
-}
-
-fn executable_digest(path: &Path) -> Result<String, String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| format!("environment_changed: open executable: {e}"))?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let n = file
-            .read(&mut buffer)
-            .map_err(|e| format!("environment_changed: hash executable: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
@@ -1831,7 +1815,7 @@ fn run_invocation(
     {
         return Err("invalid_case: bless requires exactly one direct engine environment".into());
     }
-    let build = executable_digest(executable)?;
+    let build = build_identity::digest_of(executable)?;
     summary.executable_digest = Some(build.clone());
     let budget = case_budget(&case);
     let remaining = || {
@@ -2118,6 +2102,9 @@ fn dispatch(
     }
     if let Some(dir) = documents {
         cmd.env(WORKER_DOCUMENTS, dir);
+    }
+    if let Some(file) = build_identity::hashed_file(&input.executable_digest) {
+        cmd.env(build_identity::WORKER_EXECUTABLE, file);
     }
     input.effective_settings.configure(&mut cmd);
     for store in input.store.iter().chain(&input.base) {
@@ -2416,7 +2403,8 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     }
     let executable = std::env::current_exe()
         .map_err(|e| format!("environment_changed: locate executable: {e}"))?;
-    if executable_digest(&executable)? != input.executable_digest {
+    let hashed = std::env::var(build_identity::WORKER_EXECUTABLE).ok();
+    if !build_identity::is_build(&executable, &input.executable_digest, hashed.as_deref())? {
         return Err("environment_changed: worker executable digest differs".into());
     }
     let mut case = parse_case(&input.stem, &input.text)?;
@@ -2876,7 +2864,7 @@ fn replay_attempts(
     }
     let plan_digest = digest(&json(&summary.planned)?);
     let started = Instant::now();
-    let build = executable_digest(executable)?;
+    let build = build_identity::digest_of(executable)?;
     let mut failures = Vec::new();
     let mut budget = None;
     for attempt in &summary.attempts {
