@@ -3561,7 +3561,7 @@ async fn cross_handle_branch_gate_serializes_post_effect_publish() {
 
     // B prepares first but pauses before effects. A then commits its Person
     // table effect and pauses before visibility. Releasing B makes it contend
-    // for the shared branch gate, which A still holds through Phase D.
+    // for the shared branch gate, which A still holds until it has published.
     let before_effect =
         helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
     let after_effect =
@@ -4910,7 +4910,7 @@ async fn ensure_indices_stage_btree_failure_leaves_existing_tables_writable() {
     .expect("seed Person");
 
     // Add `@index` on `age`: schema apply records the intent but defers the
-    // physical build (iss-848), so the BTREE on `age` is unbuilt.
+    // physical build, so the BTREE on `age` is unbuilt.
     let indexed_schema = helpers::TEST_SCHEMA.replace("age: I32?", "age: I32? @index");
     db.apply_schema(&indexed_schema)
         .await
@@ -5006,7 +5006,7 @@ fn schema_with_person_city() -> String {
 }
 
 // =====================================================================
-// Per-writer Phase B → Phase C recovery integration
+// A writer that fails between its table effects and its publication
 // =====================================================================
 
 #[tokio::test]
@@ -5650,11 +5650,7 @@ async fn schema_apply_loses_the_manifest_cas_to_a_concurrent_publication_without
     );
 }
 
-/// `optimize` Phase B → Phase C residual: `compact_files` advanced the Lance
-/// HEAD but the manifest publish hasn't run. The `Optimize` recovery sidecar
-/// (loose-match, like SchemaApply/EnsureIndices) must roll the compacted version
-/// forward on next open so the manifest tracks the Lance HEAD — and the healed
-/// table must then accept a schema apply (the original bug's victim).
+/// Two node tables with enough small commits that `optimize` compacts both.
 async fn seed_two_productive_optimize_tables(uri: &str) {
     let db = helpers::session(Omnigraph::init(uri, helpers::TEST_SCHEMA).await.unwrap());
     for (name, age) in [("alice", 30), ("bob", 31), ("carol", 32), ("dave", 33)] {

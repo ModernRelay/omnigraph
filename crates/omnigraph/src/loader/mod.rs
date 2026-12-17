@@ -792,7 +792,7 @@ impl Omnigraph {
         write_budget: WriteBudget,
         query_memory_bytes: u64,
     ) -> Result<LoadOutcome> {
-        // Engine-layer policy gate (MR-722 fan-out / PR #3). Scope is
+        // Engine-layer policy gate. Scope is
         // `Branch(branch)` to match the HTTP-layer Change convention.
         // When a fork happens below, `branch_create_from_as` additionally
         // checks `BranchCreate` — both authorities are genuinely needed

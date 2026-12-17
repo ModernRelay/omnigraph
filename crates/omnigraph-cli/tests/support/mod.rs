@@ -1347,7 +1347,7 @@ pub fn queries_test_config(graph_uri: &str, entry: &str, gq_file: &str) -> Strin
     )
 }
 
-// ---- RFC-009 Phase 1: parity-matrix harness ----
+// ---- parity-matrix harness (RFC-009) ----
 
 pub fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
@@ -1593,7 +1593,7 @@ policies:
     (cluster_dir, canonical_external_uri)
 }
 
-/// Scrub declared-volatile fields (RFC-009 Phase 1 allowlist) so the rest
+/// Scrub declared-volatile fields (the RFC-009 allowlist) so the rest
 /// of the JSON must match exactly. Key-based, recursive; both arms get the
 /// same placeholders. Everything NOT listed here is contract.
 pub fn scrub_volatile(value: &mut serde_json::Value) {

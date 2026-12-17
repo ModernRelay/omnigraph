@@ -18,7 +18,7 @@ use super::operators::{
 use super::*;
 
 /// Bundles the per-handle embedding client cell with the optional injected
-/// config (RFC-012 Phase 5) so the lazy init uses the injected config when
+/// config (RFC-012) so the lazy init uses the injected config when
 /// present, else `EmbeddingClient::from_env()`. Threaded through the query path
 /// in place of the bare cell, preserving laziness (a graph that never embeds
 /// builds no client and needs no key).

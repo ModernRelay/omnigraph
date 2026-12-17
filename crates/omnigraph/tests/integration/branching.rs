@@ -2973,7 +2973,7 @@ async fn branch_merge_records_single_latest_commit_with_two_parents() {
 // true current head. These two tests are RED before that fix, GREEN after.
 
 /// Non-strict insert: the fork is pre-existing (commit_all rebases the manifest
-/// regardless of the stale head), independent of Fix 1.
+/// regardless of the stale head).
 #[tokio::test]
 async fn same_branch_insert_after_external_commit_is_linear() {
     let dir = tempfile::tempdir().unwrap();
@@ -4328,7 +4328,7 @@ async fn branch_merge_reports_unique_violation_conflict() {
     }
 }
 
-/// Regression for the MR-983 follow-up: branch merge must enforce an edge
+/// Branch merge must enforce an edge
 /// composite `@unique(@src, @dst)` as a true composite key, like intake, so two
 /// branches inserting the same `(__src, __dst)` pair conflict on merge.
 #[tokio::test]

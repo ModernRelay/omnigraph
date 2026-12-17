@@ -2090,7 +2090,7 @@ async fn nearest_string_errors_when_query_model_differs_from_recorded_model() {
 async fn injected_embedding_config_is_used_instead_of_env() {
     // No mock flag and no provider keys in env, so `from_env()` would error.
     // Injecting a Mock config proves the resolver uses the injected config
-    // (RFC-012 Phase 5), and its model satisfies the recorded same-space check.
+    // (RFC-012), and its model satisfies the recorded same-space check.
     let _guard = EnvGuard::set(&[
         ("OMNIGRAPH_EMBEDDINGS_MOCK", None),
         ("OMNIGRAPH_EMBED_PROVIDER", None),

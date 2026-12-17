@@ -58,7 +58,7 @@ struct Cli {
     /// resource are fixed at boot; keys/admissions refresh from this local file.
     #[arg(long)]
     oidc_identity_trust: Option<PathBuf>,
-    /// Run without credential sources and without a policy file (MR-723).
+    /// Run without credential sources and without a policy file.
     /// Required when no static tokens, signed-token trust, or policy is
     /// configured — otherwise startup refuses to prevent an unprotected deployment.
     /// Equivalent to setting `OMNIGRAPH_UNAUTHENTICATED=1`.

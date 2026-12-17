@@ -1,10 +1,7 @@
-// Both the read namespace (BranchManifestNamespace) and the write namespace
-// (StagedTableNamespace) are now test-only contract validation. Reads open
-// sub-tables directly by location+version (DatasetEntry::open, Fix 2), and
-// writes open the table head directly by URI (TableStore::open_dataset_head,
-// RFC-013 step 3a), so nothing in production routes through the Lance namespace
-// anymore. These impls are retained only to validate the LanceNamespace
-// contract in unit tests.
+// The read namespace (BranchManifestNamespace) and the write namespace
+// (StagedTableNamespace) only check the LanceNamespace contract in unit tests. In
+// production, reads open a table by location and version (DatasetEntry::open) and
+// writes open it by URI (TableStore::open_dataset_head).
 use std::sync::Arc;
 
 use async_trait::async_trait;

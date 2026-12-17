@@ -130,7 +130,7 @@ impl PolicyAction {
     /// Per-graph actions (Read, Change, …) apply to `Omnigraph::Graph::"<id>"`.
     /// Server-scoped management actions (GraphList) apply to
     /// `Omnigraph::Server::"root"`. `Admin` is reserved without a current
-    /// call site; classified as per-graph until MR-724 picks a shape.
+    /// call site, and is classified as per-graph.
     pub fn resource_kind(self) -> PolicyResourceKind {
         match self {
             Self::GraphList => PolicyResourceKind::Server,
@@ -500,7 +500,7 @@ impl PolicyConfig {
                     }
                 }
             }
-            // MR-668: server-scoped actions have no branch context and
+            // Server-scoped actions have no branch context and
             // must not be mixed with per-graph actions in the same
             // rule (each rule generates one Cedar `permit` referencing
             // a specific resource kind).
@@ -993,7 +993,7 @@ fn compile_entities(
     entities.extend(actor_entities);
     entities.push(graph_entity);
 
-    // MR-668: include the `Omnigraph::Server::"root"` entity
+    // Include the `Omnigraph::Server::"root"` entity
     // whenever any rule references a server-scoped action. Cedar's
     // schema validator will otherwise reject the policy. Keeping this
     // conditional (rather than always-on) avoids polluting test
@@ -1074,7 +1074,7 @@ fn compile_policy_source(rule: &PolicyRule, action: &PolicyAction, graph_id: &st
         format!("\nwhen {{ {} }}", conditions.join(" && "))
     };
 
-    // MR-668: emit the resource literal that matches the action's
+    // Emit the resource literal that matches the action's
     // `resource_kind`. Per-graph actions reference the engine's
     // `Omnigraph::Graph::"<graph_label>"` instance; server-scoped
     // actions reference the singleton `Omnigraph::Server::"root"`.
@@ -1128,7 +1128,7 @@ fn target_branch_scope_condition(scope: PolicyBranchScope) -> String {
 }
 
 fn policy_schema_source() -> &'static str {
-    // MR-668: `entity Server;` plus the `graph_list` action that
+    // `entity Server;` plus the `graph_list` action that
     // binds to it. Per-graph actions stay bound to `Graph`.
     // The Cedar schema string lives here (not on a fixture file) so any
     // omnigraph-policy build picks up the new vocabulary in lock-step
@@ -1205,7 +1205,7 @@ impl PolicyRequest {
     }
 }
 
-// ─── PolicyChecker trait + ResourceScope (MR-722 chassis core) ───────────────
+// ─── PolicyChecker trait + ResourceScope ─────────────────────────────────────
 //
 // The trait below is the engine-layer integration point for policy
 // enforcement. `Omnigraph::enforce()` calls `check()` at the head of
@@ -1217,20 +1217,18 @@ impl PolicyRequest {
 //
 // * **Engine-layer (this trait — `check`)** — coarse gate at operation
 //   entry. Answers "can this actor invoke this action on this scope at all?"
-// * **Query-layer (MR-725 — will add `predicate_for`)** — fine gate
+// * **Query-layer (not built; would add `predicate_for`)** — fine gate
 //   inside the query planner. Answers "for the rows/types touched, which
 //   can the actor see/modify?" Cedar predicates compile to DataFusion
 //   `Expr` and push into the scan.
 //
 // The two layers have non-overlapping responsibilities and must not
 // drift. `ResourceScope` deliberately stays at branch granularity;
-// per-type and per-row scope live in MR-725 via the (future)
-// `predicate_for` method. Do not add `Type(TypeRef)` or `Row(predicate)`
-// variants to `ResourceScope` — that's the boundary the chassis design
-// pins (see MR-722 design refinements comment, 2026-05-17).
+// per-type and per-row scope belong to `predicate_for`. Do not add `Type(TypeRef)`
+// or `Row(predicate)` variants to `ResourceScope`.
 
 /// Resource scope for a policy decision. Branch-grained on purpose —
-/// per-type / per-entity granularity is owned by the query-layer (MR-725).
+/// per-type / per-entity granularity belongs to the query layer.
 ///
 /// The variants map to today's `(branch, target_branch)` pair convention
 /// in [`PolicyRequest`]. Each writer in the engine picks the variant
@@ -1304,7 +1302,7 @@ impl std::error::Error for PolicyError {}
 /// Engine-layer policy enforcement trait. Implemented by `PolicyEngine`
 /// (Cedar-backed) and any mock checker used in tests.
 ///
-/// MR-725 will extend this trait with a query-layer pushdown method —
+/// A query-layer pushdown would extend this trait with a method —
 /// roughly `fn predicate_for(&self, type_ref: &TypeRef, actor: &str) ->
 /// Option<DataFusionExpr>`. Engine and query-layer enforcement back to
 /// the same Cedar policies but consume different methods. Don't conflate
@@ -2280,7 +2278,7 @@ rules:
         assert_eq!(allow.matched_rule_id.as_deref(), Some("team-read"));
     }
 
-    // ─── MR-668 follow-up — load_graph / load_server kind alignment ─
+    // ─── load_graph / load_server kind alignment ────────────────────
 
     /// A per-graph policy file containing a `graph_list` rule fails
     /// at load time. Pre-fix, the file compiled cleanly and the rule

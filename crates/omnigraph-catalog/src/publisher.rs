@@ -69,7 +69,7 @@ use crate::seams::{contention, decide_seam, fail};
 const PUBLISHER_RETRY_BUDGET: u32 = 5;
 
 /// The graph-lineage commit to record atomically with a manifest publish
-/// (RFC-013 Phase 7). One logical intent per publish: its nonce is minted once
+/// (RFC-013). One logical intent per publish: its nonce is minted once
 /// by the caller. The physical commit ID is allocated against each CAS attempt's
 /// captured head and returned by publication. [`PublishPrecondition::Any`] publishes re-resolve the parent
 /// per attempt. An exact-head publish instead rejects a retry once that authority

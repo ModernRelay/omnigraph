@@ -231,7 +231,7 @@ pub struct ServerConfig {
     /// routes.
     pub mode: ServerConfigMode,
     pub bind: String,
-    /// Operator opt-in for fully-unauthenticated dev mode (MR-723).
+    /// Operator opt-in for fully-unauthenticated dev mode.
     /// When no static tokens, signed-token trust, or policy are configured,
     /// `serve()` refuses to start unless this is true (set via
     /// `--unauthenticated` or `OMNIGRAPH_UNAUTHENTICATED=1`). The
@@ -444,8 +444,7 @@ pub struct AppState {
     /// Middleware injects an admitted `serving::GraphRequest` or refuses a blocked
     /// graph before collecting its request body.
     routing: GraphRouting,
-    /// Per-actor admission control. Process-wide (not per-graph) —
-    /// see MR-668 decision Q6.
+    /// Per-actor admission control. Process-wide, not per graph.
     workload: Arc<workload::WorkloadController>,
     operations: operations::OperationRuntime,
     bearer_tokens: Arc<[(BearerTokenHash, Arc<str>)]>,
@@ -846,7 +845,7 @@ impl AppState {
     /// wraps the bare engine + per-graph policy in a `GraphHandle` keyed
     /// by `default`, then builds a one-graph registry so the deployment
     /// serves the same `/graphs/{graph_id}/...` cluster routes as any
-    /// other. Per-graph policy enforcement on the engine (MR-722) is
+    /// other. Per-graph policy enforcement on the engine is
     /// re-applied via `Omnigraph::with_policy` so HTTP and engine layers
     /// can never diverge.
     fn build_single_mode(
@@ -857,7 +856,7 @@ impl AppState {
         workload: Arc<workload::WorkloadController>,
         queries: Option<Arc<QueryRegistry>>,
     ) -> Self {
-        // Engine-layer policy gate (MR-722). With a per-graph policy
+        // Engine-layer policy gate. With a per-graph policy
         // installed, every `_as` writer on `Omnigraph` calls into the
         // PolicyChecker. Handlers retain an HTTP-layer first gate so served
         // requests fail before their write bodies are interpreted; the engine
@@ -2005,7 +2004,7 @@ impl ApiError {
                 Self::conflict(format!("retryable storage commit conflict: {message}"))
             }
             OmniError::Io(err) => Self::internal(format!("io: {err}")),
-            // Engine-layer policy enforcement (MR-722). Authentication
+            // Engine-layer policy enforcement. Authentication
             // middleware has already distinguished a missing/invalid bearer
             // (401); policy denials and evaluation failures surface as 403.
             // Most handlers also perform an HTTP-layer policy check. Clients

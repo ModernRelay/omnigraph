@@ -1621,8 +1621,7 @@ node Account @rename_from("User") {
     #[test]
     fn plan_emits_drop_for_removed_nullable_property() {
         // Removing a property from the desired schema emits
-        // DropProperty (schema-lint v1 chassis commit #3,
-        // MR-694). The plan is `supported = true` — the apply path
+        // DropProperty. The plan is `supported = true` — the apply path
         // drops the column by a metadata-only commit. Verified at the
         // integration level by
         // `apply_schema_drops_a_nullable_property_and_preserves_prior_version`
@@ -1778,8 +1777,7 @@ node Person {
     #[test]
     fn plan_emits_drops_for_removed_node_and_edge_types() {
         // Removing a node type + the edge type that references it
-        // emits two DropType steps (chassis v1 commit #4,
-        // MR-694). The plan is `supported = true` — apply tombstones
+        // emits two DropType steps. The plan is `supported = true` — apply tombstones
         // both manifest entries. Time-travel reversibility is verified
         // at the integration level by
         // `apply_schema_drops_node_and_referencing_edge`
