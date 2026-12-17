@@ -13,7 +13,7 @@ to expect and how to run it:
     \\* unplanted: TypeOK <why>      this property needs no failing configuration
     \\* tlc: skip <why>             TLC does not check this configuration (--checker tlc, both)
 
-Three rules are checked besides the expected results:
+Rules checked besides the expected results:
 
 1. Planted failures. Every property a passing configuration of a model
    checks is the named failure of at least one failing configuration of that
