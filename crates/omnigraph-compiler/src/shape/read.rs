@@ -1677,8 +1677,26 @@ impl<'a> Shaper<'a> {
                     keys,
                     aggs: grouped,
                 } => {
-                    items.extend(extended.iter().cloned());
                     items.extend(keys.iter().cloned());
+                    // The planner groups into the projected columns. Bind
+                    // references in the post-group expressions to those
+                    // columns, including keys projected after their use.
+                    // Aggregate leaves still refer to the group's aggs.
+                    let mut owners = HashMap::new();
+                    for (column, expr) in finals {
+                        if let IRExpr::AliasRef(hidden, ty) | IRExpr::Variable(hidden, ty) = expr
+                            && items.contains_key(hidden)
+                        {
+                            owners.insert(
+                                hidden.clone(),
+                                IRExpr::AliasRef(column.clone(), ty.clone()),
+                            );
+                        }
+                    }
+                    for (name, mut expr) in extended.iter().cloned() {
+                        resolve(&mut expr, &owners);
+                        items.insert(name, expr);
+                    }
                     aggs.extend(grouped.iter().cloned());
                     input.as_ref()
                 }
