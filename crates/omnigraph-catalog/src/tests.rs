@@ -5415,7 +5415,7 @@ async fn branch_delete_appends_the_commits_the_branch_wrote() {
     assert_ne!(buffered[1].tables, head.tables);
     let control = main.open_branch_control_dataset().await.unwrap();
     let native = feature_manifest.manifest().branch.clone().unwrap();
-    main.settle_head_of(&control, &native, "feature")
+    main.settle_head_of(&control, &native, "feature", None)
         .await
         .unwrap();
     assert_eq!(buffered[0].commit, main.head().clone());
@@ -18263,7 +18263,9 @@ async fn v18_a_row_asserts_mains_epoch_and_a_tombstone_asserts_none() {
         .clone()
         .expect("the claimed chain's native name");
     let ended = deleter
-        .publish_rows(&super::publisher::RowIntent::tombstone(&chain, &tombstone))
+        .publish_rows(&super::publisher::RowIntent::tombstone(
+            &chain, None, &tombstone,
+        ))
         .await
         .unwrap();
     assert_eq!(ended.dataset.version().version, chain_version + 1);
@@ -18285,6 +18287,7 @@ async fn v18_a_row_asserts_mains_epoch_and_a_tombstone_asserts_none() {
     let again = publisher_in(uri, Some("claimed"), &Arc::default())
         .publish_rows(&super::publisher::RowIntent::tombstone(
             &chain,
+            None,
             &other_tombstone,
         ))
         .await
@@ -18294,6 +18297,109 @@ async fn v18_a_row_asserts_mains_epoch_and_a_tombstone_asserts_none() {
         ended.dataset.version().version
     );
     assert_eq!(again.branch_rows.tombstone(), Some(&tombstone));
+}
+
+/// A delete that names the head it may drop keeps a branch with a later commit, below
+/// the branch-row stamp too, and settles nothing in history for it.
+#[tokio::test]
+async fn a_delete_naming_its_head_keeps_a_branch_with_a_later_commit_issue_1723() {
+    for stamp in [17, super::INTERNAL_MANIFEST_SCHEMA_VERSION] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        ManifestCoordinator::init(uri, &build_test_catalog())
+            .await
+            .unwrap();
+        let mut dataset = open_manifest_dataset(uri, None).await.unwrap();
+        super::migrations::set_stamp_for_test(&mut dataset, stamp)
+            .await
+            .unwrap();
+        let mut main = ManifestCoordinator::open(uri).await.unwrap();
+        main.create_branch("feature", None).await.unwrap();
+        let writer = publisher_in(uri, Some("feature"), &Arc::default());
+        let first = publish_a_commit(&writer, Some("feature")).await.unwrap();
+        let second = publish_a_commit(&writer, Some("feature")).await.unwrap();
+        let (first, second) = (
+            first.head.graph_commit_id.clone(),
+            second.head.graph_commit_id.clone(),
+        );
+        let identifier = live_identifier(uri, Some("feature")).await;
+        let settled = history_records(uri).await;
+
+        let refused = main
+            .delete_branch_with_expected("feature", &identifier, Some(&first))
+            .await
+            .expect_err("a delete dropped a commit its caller never saw");
+        assert_eq!(
+            refused.completion_evidence(),
+            Some(crate::error::CompletionEvidence::BeforeEffect),
+            "stamp {stamp}: {refused:?}"
+        );
+        let (refused, _) = refused.into_completion_evidence();
+        assert!(
+            matches!(&refused, OmniError::PreconditionFailed { branch, expected, actual }
+                if branch == "feature" && *expected == first && actual.as_ref() == Some(&second)),
+            "stamp {stamp}: {refused:?}"
+        );
+        assert_eq!(
+            read_manifest_rows(&open_manifest_dataset(uri, Some("feature")).await.unwrap())
+                .await
+                .unwrap()
+                .head
+                .graph_commit_id,
+            second,
+            "stamp {stamp}: the branch still reads its later commit"
+        );
+        assert_eq!(history_records(uri).await, settled, "stamp {stamp}");
+
+        main.delete_branch_with_expected("feature", &identifier, Some(&second))
+            .await
+            .unwrap();
+        assert_eq!(main.list_graph_branches().await.unwrap(), vec!["main"]);
+    }
+}
+
+/// The head is checked on every attempt, so a commit that lands between a delete's
+/// checks and its tombstone is kept.
+#[tokio::test]
+async fn v18_a_tombstone_naming_its_head_loses_to_a_racing_commit_issue_1723() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let mut main = ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    main.create_branch("feature", None).await.unwrap();
+    let native = live_native(uri, "feature").await;
+    let deleter = publisher_in(uri, Some("feature"), &Arc::default());
+    let writer = publisher_in(uri, Some("feature"), &Arc::default());
+    let captured = publish_a_commit(&writer, Some("feature")).await.unwrap();
+    let head = captured.head.graph_commit_id.clone();
+    let tombstone = super::TombstoneRow {
+        attempt_id: "01BX5ZZKBKACTAV9WEVGEMMVRZ".to_string(),
+        deleted_at: 1_763_600_100,
+    };
+    let racing = std::sync::Mutex::new(None);
+
+    let refused = deleter
+        .publish_rows_interleaved(
+            &super::publisher::RowIntent::tombstone(&native, Some(&head), &tombstone),
+            async {
+                let late = publish_a_commit(&writer, Some("feature")).await.unwrap();
+                *racing.lock().unwrap() = Some(late.head.graph_commit_id.clone());
+            },
+        )
+        .await
+        .expect_err("the tombstone ended a chain with a commit the delete never saw");
+    let (refused, _) = refused.into_completion_evidence();
+    let racing = racing.into_inner().unwrap();
+    assert!(
+        matches!(&refused, OmniError::PreconditionFailed { actual, .. } if *actual == racing),
+        "{refused:?}"
+    );
+    let rows = read_manifest_rows(&open_manifest_dataset(uri, Some("feature")).await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(Some(rows.head.graph_commit_id.clone()), racing);
+    assert_eq!(rows.branch_rows.tombstone(), None);
 }
 
 /// A row whose put lost its version to a late publication reloads and lands

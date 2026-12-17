@@ -276,7 +276,7 @@ write_surfaces! {
     "db/omnigraph.rs" => WriteProtocol::TestOnly => ["failpoint_publish_table_head_without_index_rebuild_for_test", "init_with_legacy_system_columns_for_tests"],
     "db/omnigraph.rs" => OPTIMIZE_V9 => ["optimize_as"],
     "db/omnigraph.rs" => WriteProtocol::PhysicalOnly => ["cleanup_as"],
-    "db/omnigraph.rs" => WriteProtocol::NativeRefControl => ["branch_create", "branch_create_as", "branch_create_from", "branch_create_from_as", "branch_delete", "branch_delete_as"],
+    "db/omnigraph.rs" => WriteProtocol::NativeRefControl => ["branch_create", "branch_create_as", "branch_create_from", "branch_create_from_as", "branch_delete", "branch_delete_as", "branch_delete_merged_as"],
 }
 
 // Every public async inherent Omnigraph or Session method (wherever its impl
@@ -4120,7 +4120,7 @@ fn native_branch_controls_use_post_gate_captures_not_handle_refreshes() {
     for function_name in [
         "branch_create_as",
         "branch_create_from_impl",
-        "branch_delete_as",
+        "branch_delete_impl",
         "delete_captured_branch_storage",
     ] {
         let function = functions
@@ -4136,7 +4136,7 @@ fn native_branch_controls_use_post_gate_captures_not_handle_refreshes() {
     for (function_name, capture_method) in [
         ("branch_create_as", "capture_branch_control_source"),
         ("branch_create_from_impl", "capture_branch_control_source"),
-        ("branch_delete_as", "open_coordinator_for_branch"),
+        ("branch_delete_impl", "open_coordinator_for_branch"),
     ] {
         let function = functions
             .get(function_name)
@@ -4192,7 +4192,7 @@ fn native_branch_controls_use_post_gate_captures_not_handle_refreshes() {
     for function_name in [
         "branch_create_as",
         "branch_create_from_impl",
-        "branch_delete_as",
+        "branch_delete_impl",
         "delete_captured_branch_storage",
     ] {
         let function = functions

@@ -1,6 +1,7 @@
 use super::*;
 use crate::changes::row_compare::{RawRow, rows_equal};
 use crate::db::manifest::HistoryReleaseBytes;
+use crate::db::omnigraph::MergedSource;
 use crate::ordered_cursor::{
     HYDRATION_SCAN_BATCH_BYTES, KeyFilter, KeyOrder, OrderedRowCursor, WalkSubject,
 };
@@ -5248,6 +5249,11 @@ impl Omnigraph {
             .effective_graph_head
             .clone()
             .ok_or_else(|| OmniError::manifest("target branch has no head commit".to_string()))?;
+        let merged_source = (mode == MergeMode::Publish).then(|| MergedSource {
+            branch: source_branch.clone(),
+            identifier: source_txn.authority.branch_identifier.clone(),
+            head_commit_id: source_head_commit_id.clone(),
+        });
         let base_commit = Self::resolve_merge_base(
             &source_commits.graph,
             &target_commits.graph,
@@ -5264,6 +5270,7 @@ impl Omnigraph {
                 outcome: MergeOutcome::AlreadyUpToDate,
                 commit: None,
                 plans: Vec::new(),
+                merged_source,
             });
         }
         let head_is_base = base_commit.graph_commit_id == target_head_commit_id;
@@ -5431,7 +5438,10 @@ impl Omnigraph {
 
         outer_restore_timing.finish();
 
-        merge_result
+        merge_result.map(|result| MergeResult {
+            merged_source,
+            ..result
+        })
     }
 
     async fn branch_merge_on_captured_target(
@@ -5788,6 +5798,7 @@ impl Omnigraph {
                 },
                 commit: None,
                 plans,
+                merged_source: None,
             });
         }
 
@@ -6103,6 +6114,7 @@ impl Omnigraph {
             },
             commit: Some(commit),
             plans,
+            merged_source: None,
         })
     }
 

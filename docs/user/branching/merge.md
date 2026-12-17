@@ -87,7 +87,10 @@ omnigraph branch merge review/2026-04-25 --into main --delete-branch \
 ```
 
 Deletion happens after a successful merge and has its own authorization check.
-If deletion is denied or the source still has descendants, the merge remains
+It applies only while the source's head is the commit that was merged. A write
+to the source during the merge is not in the merge, so the branch stays and the
+answer says `precondition_failed`. Merge again to take the write, then delete.
+If deletion is refused or denied, the merge remains
 successful and durable. The CLI exits 0 and warns in human output; HTTP and CLI
 JSON preserve `commit`, report `branch_deleted: false` and include the structured
 `branch_delete_error_details` (`error`, plus typed `code` and details where available).

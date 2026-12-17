@@ -147,7 +147,9 @@ omnigraph branch delete <branch-name> --target $REPO
 
 All support `--json`. `--from` and `--into` default to `main`. `branch create
 --from-commit <commit-id>` starts the branch at a published commit instead.
-`--delete-branch` removes the source only after a successful merge publication.
+`--delete-branch` removes the source only after a successful merge publication,
+and only if the source took no write since the merge read it. Otherwise the
+merge stands and the branch stays: merge again to take the write.
 `branch merge --dry-run` reports the outcome or conflicts and writes nothing;
 `--as-commit` leaves the merge unpublished until `commit publish`. Neither
 combines with `--delete-branch`.
