@@ -36,8 +36,7 @@ effect has post-publication work. A lost acknowledgement is resolved
 by re-issuing the identical manifest request and reading the attempted
 version back; unavailable readback stays indeterminate.
 No writer arms a recovery record, and no write replans around a partial state, because
-no partial state is ever visible. Schema apply and the system-column upgrade
-include the replacement schema-contract row in the same publication as their
+no partial state is ever visible. Schema apply includes the replacement schema-contract row in the same publication as its
 table references. A later `RecoveryRequired` outcome can identify a committed
 publication; it does not leave durable contract files to install.
 
@@ -184,8 +183,7 @@ entry points).
 Finalization acquires the root-shared gate order:
 
 1. the schema gate — a shared permit for ordinary writers (only a
-   contract-lifecycle pass such as schema apply or the system-column
-   upgrade, and branch create, whose namespace inventory no CAS covers,
+   contract-lifecycle pass such as schema apply, and branch create, whose namespace inventory no CAS covers,
    take it exclusively, so cross-branch writers do not serialize on it; see
    [RFC 2026-09-18-shared-schema-gate](../rfcs/2026-09-18-shared-schema-gate.md));
 2. target branch;
@@ -318,10 +316,8 @@ digest before relying on either decision.
 Detached candidate versions (an unpublished commit or an unattached snapshot
 before publication) carry the row and assert nothing. Other writes outside
 the publisher also carry no epoch assertion. These include `optimize`'s
-configuration commit, the stamp-only upgrade route (whose stamp commit on
-`main` carries the branch rows), and Lance ref metadata and ref deletes
-below format 18.
-Branch control at or above format 18 is three publications (RFC 2026-11-19,
+configuration commit.
+Branch control is three publications (RFC 2026-11-19,
 "Branch existence in the catalog"): the branch row a create publishes on
 `main` and the retired row a delete publishes there assert `main`'s epoch, so
 `branch create` and `branch delete` are refused `writer_fenced` beside a
@@ -510,7 +506,7 @@ by the publisher's CAS and prepares the write again, within
 The gated attempt costs other writers more than its own branch. Writers on the
 branch wait for its one preparation. The shared schema permit it holds also
 makes every request for the exclusive side wait (a branch create, a schema
-apply and a system-column upgrade among them), and the schema gate is fair: while such a
+apply among them), and the schema gate is fair: while such a
 request waits, new shared requests wait behind it, so writers on every branch
 wait too. Each wait lasts one preparation, as a branch merge's planning under
 the same permit already does. For a large keyed load on object storage that
@@ -628,8 +624,7 @@ metadata, so the check adds no storage request. Schema apply declares a
 full-text `@index` it adds to a table it does not evolve the same way, beside
 the contract. The index writer builds postings where no segment covers a
 fragment, and the branch-merge insertion proof steps over a declaration link,
-which moves no row. The system-column upgrade keeps every index and declares
-none.
+which moves no row.
 
 Schema apply changes an existing table's columns by metadata-only Lance
 commits (`TableStore::stage_schema_evolution`). Renamed and dropped columns
@@ -672,8 +667,7 @@ and replacement contract row. A competing stale attempt cannot delete an
 existing table path; the final CAS decides publication. A pre-publication
 failure leaves the previous contract and graph visible. After publication,
 both are complete and only the disposable in-memory view may need refresh.
-The system-column upgrade uses the same publication
-boundary. See [Schema contract in the manifest](../rfcs/2026-09-30-schema-contract-in-manifest.md).
+See [Schema contract in the manifest](../rfcs/2026-09-30-schema-contract-in-manifest.md).
 
 `prepare_schema_apply_as` binds the canonical root and schema identity domain,
 exact main-branch authority, numeric manifest base, desired contract, actor and
@@ -1061,7 +1055,7 @@ carried stored external reference the policy refuses fails as
 | Mutation, load, Blob write, merge or optimize fails before publication, after detached effects | Typed error; no graph movement; the detached staging is unpublished and the collector reclaims it once its recorded authority is gone. The table store marks an opaque error (storage, I/O, internal) of a staged write or a detached commit `CompletionEvidence::Unpublished` at the source, and the mutation, load, Blob, merge and optimize writers mark the steps between (an optimize table's own failure, `BeforeEffect` in planning and `Unpublished` in staging, fails only that table), so a server does not treat that logical error as uncertain; native storage settlement is checked independently, and a typed refusal keeps its shape |
 | A manifest request no re-issue settles | The write is reported in doubt and nothing records it. The version is created only if absent, so the request lands before the branch's next publication or never: that publication either loads it as the head and builds on it, or takes the version first, after which the late request fails its precondition (a race between the two is the ordinary version-CAS retry). The attempt's detached effects stay unreachable unless it lands, and the collector keeps them while their recorded publication authority is current |
 | The publisher fails | Every publisher failure carries its evidence. Its reads, preparation and history archiving, and a manifest request that was never sent (a failed transaction-file put precedes it) or that the store refused outright, are `Unpublished`. A manifest request with an ambiguous answer is re-issued unchanged by the dataset's commit handler until the store answers it; Lance reads a held version back by its transaction. Lance deletes the attempt's transaction file only on a missing version the commit's own request record calls definitive, so a request that may still land keeps the file its manifest would name. A version that may hold the commit after that is read back, and only an outcome the read-back cannot settle is reported in doubt |
-| Schema apply or the system-column upgrade reports an error after proven publication | `RecoveryRequired` can name the committed outcome; its tables and contract are durable, and refresh/reopen rebuilds only the in-memory view |
+| Schema apply reports an error after proven publication | `RecoveryRequired` can name the committed outcome; its tables and contract are durable, and refresh/reopen rebuilds only the in-memory view |
 | A foreign linear commit lands above a table's `omnigraph.last_linear_version` | No read or write resolves it and nothing adopts the commit; the collector deletes neither its manifest nor its files and lists it under `foreign_versions`, which `cleanup` reports per table |
 | A sidecar from a build that predates detached commits is present | A read-write open refuses until that build has resolved it |
 | `commit publish` of an unpublished commit whose target head moved past its captured parent, or whose target incarnation is retired | `PreconditionFailed` naming the captured parent and the current head, or not found; the proposal stays retained until `cleanup` releases its expired tag |

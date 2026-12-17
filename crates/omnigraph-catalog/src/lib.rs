@@ -27,7 +27,6 @@ pub use schema_publication::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::branch_control::list_live_manifest_branch_contents;
 use crate::commit_graph::{CommitGraph, HistoryCache};
 use crate::error::{OmniError, Result, missing_graph_type_at_snapshot};
 use crate::handle_cache::TableHandleCache;
@@ -41,14 +40,12 @@ use lance::index::DatasetIndexExt;
 use lance_namespace::models::CreateTableVersionRequest;
 use lance_table::format::IndexMetadata;
 use omnigraph_compiler::catalog::Catalog;
-use omnigraph_compiler::{SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_V3, SystemColumns};
+use omnigraph_compiler::{SYSTEM_COLUMNS_V3, SystemColumns};
 use omnigraph_core::graph_commit_id::commit_id_answers;
 
 pub mod graph;
 pub mod history;
 pub mod layout;
-#[doc(hidden)]
-pub mod legacy;
 pub mod migrations;
 // Test-only: production reads and writes bypass the Lance namespace. The impls check
 // the `LanceNamespace` contract in tests.
@@ -69,10 +66,6 @@ pub use branch_detail::{
 };
 pub use branch_names::is_merge_input_tag;
 pub use branch_rows::{BranchRow, BranchRows, TombstoneRow};
-pub use migrations::{
-    UNATTACHED_BRANCHES_STAMP, UNPUBLISHED_COMMITS_STAMP, require_unattached_branches,
-    require_unpublished_commits, supports_unattached_branches, supports_unpublished_commits,
-};
 pub use unattached::{
     CandidateProperty, UNATTACHED_PROPERTY_VERSION, UNATTACHED_TAG_PREFIX, UnattachedCommit,
     UnattachedCommitProperty, UnattachedExpiry, UnattachedInventoryReader, UnattachedLifetime,
@@ -86,18 +79,18 @@ pub use unpublished::{
 
 pub use graph::{GenesisManifestAttempt, ManifestInitError};
 use graph::{
-    OpenedManifest, VersionState, init_manifest_graph, load_initial_manifest_state,
-    open_exact_genesis_manifest, open_manifest_graph, snapshot_state_at,
+    OpenedManifest, init_manifest_graph, load_initial_manifest_state, open_exact_genesis_manifest,
+    open_manifest_graph, snapshot_state_at,
 };
 pub use history::HistoryRecord;
 #[cfg(test)]
 use layout::open_manifest_dataset;
+pub use layout::{history_uri, manifest_uri};
 use layout::{
-    branch_ref_error, open_manifest_branch_with_identifier,
-    open_manifest_dataset_native_at_with_session, open_manifest_dataset_native_with_session,
-    open_manifest_dataset_with_session, resolve_native_manifest_branch, table_uri_for_path,
+    open_manifest_branch_with_identifier, open_manifest_dataset_native_at_with_session,
+    open_manifest_dataset_native_with_session, open_manifest_dataset_with_session,
+    resolve_native_manifest_branch, table_uri_for_path,
 };
-pub use layout::{has_branch_rows, history_uri, manifest_uri};
 pub use metadata::TableVersionMetadata;
 #[cfg(test)]
 use metadata::{
@@ -310,14 +303,12 @@ pub fn is_edge_table_key(table_key: &str) -> bool {
 }
 
 fn vintage_of_identity_spelling(id: &str, table_key: &str) -> Result<SystemColumns> {
-    if id == SYSTEM_COLUMNS_LEGACY.id {
-        Ok(SYSTEM_COLUMNS_LEGACY)
-    } else if id == SYSTEM_COLUMNS_V3.id {
+    if id == SYSTEM_COLUMNS_V3.id {
         Ok(SYSTEM_COLUMNS_V3)
     } else {
         Err(OmniError::manifest_internal(format!(
-            "table '{table_key}': its system identity column is spelled '{id}', which is \
-             neither 'id' nor '__id'"
+            "table '{table_key}': its system identity column is spelled '{id}', expected '{}'",
+            SYSTEM_COLUMNS_V3.id
         )))
     }
 }
@@ -607,8 +598,7 @@ impl Snapshot {
         self.graph_heads.get(branch_key).map(String::as_str)
     }
 
-    /// `None` only for a version written before the contract lived in `__manifest`
-    /// (stamp 13) or a directly built test snapshot.
+    /// Directly constructed test snapshots can lack a contract.
     pub fn schema_contract(&self) -> Option<&SchemaContractHead> {
         self.schema_contract.as_ref()
     }
@@ -969,8 +959,7 @@ async fn latest_attached_version(dataset: &Dataset) -> lance::Result<u64> {
 
 /// The latest incarnation of `dataset`'s branch. Main cannot be deleted and recreated,
 /// so its version number is enough. A named branch pairs its chain version with its
-/// lifetime: the identifier of its row when `main` is held at or above the branch-row
-/// stamp, else the ref's.
+/// lifetime from the row on main.
 async fn probe_dataset_latest_incarnation(
     dataset: &Dataset,
     active_branch: Option<&str>,
@@ -987,51 +976,9 @@ async fn probe_dataset_latest_incarnation(
         });
     }
     let branch = active_branch.expect("named-branch arm checked above");
-    if let Some(main) = main
-        && migrations::supports_branch_rows(migrations::guard_stamp(main)?)
-    {
-        return probe_latest_incarnation_by_rows(dataset, branch, main).await;
-    }
-    // Read the version before the identifier. A branch recreated between the two reads
-    // then yields the new identifier, never a false match with the held lifetime.
-    let held = async {
-        let version = latest_attached_version(dataset)
-            .await
-            .map_err(|error| branch_ref_error(error, branch))?;
-        let native = dataset.manifest().branch.as_deref().ok_or_else(|| {
-            OmniError::manifest_internal("named coordinator has no native manifest ref")
-        })?;
-        let branch_identifier =
-            crate::branch_control::get_live_manifest_branch_contents(dataset, native)
-                .await?
-                .identifier;
-        Ok::<_, OmniError>(ManifestIncarnation {
-            version,
-            e_tag: None,
-            timestamp_nanos: None,
-            branch_identifier,
-        })
-    }
-    .await;
-    match held {
-        Ok(incarnation) => return Ok(incarnation),
-        Err(OmniError::BranchNotFound { .. } | OmniError::Storage(_)) => {}
-        Err(error) => return Err(error),
-    }
-    let native = resolve_native_manifest_branch(dataset, branch).await?;
-    let replacement = dataset
-        .checkout_branch(&native)
-        .await
-        .map_err(|error| branch_ref_error(error, branch))?;
-    let branch_identifier = crate::branch_control::dataset_branch_identifier(&replacement)
-        .await
-        .map_err(|error| branch_ref_error(error, branch))?;
-    Ok(ManifestIncarnation {
-        version: replacement.version().version,
-        e_tag: None,
-        timestamp_nanos: None,
-        branch_identifier,
-    })
+    let main =
+        main.ok_or_else(|| OmniError::manifest_internal("named coordinator has no main manifest"))?;
+    probe_latest_incarnation_by_rows(dataset, branch, main).await
 }
 
 /// The row arm of [`probe_dataset_latest_incarnation`]. A held chain that cannot be
@@ -1177,23 +1124,15 @@ impl CollectorBranch {
         &self.identifier
     }
 
-    /// Read afresh, because the held dataset caches neither main's rows nor, below the
-    /// branch-row stamp, the refs.
+    /// Read identifiers afresh from main.
     pub async fn live_identifiers(&self) -> Result<Vec<lance::dataset::refs::BranchIdentifier>> {
         let main =
             open_manifest_dataset_with_session(&self.root_uri, None, &self.dataset.session())
                 .await?;
-        let mut identifiers = match layout::has_branch_rows(&main) {
-            true => BranchRows::decode(main.manifest())?
-                .live()
-                .map(|row| row.identifier.clone())
-                .collect::<Vec<_>>(),
-            false => crate::branch_control::list_live_manifest_branch_contents(&self.dataset)
-                .await?
-                .into_values()
-                .map(|contents| contents.identifier)
-                .collect(),
-        };
+        let mut identifiers = BranchRows::decode(main.manifest())?
+            .live()
+            .map(|row| row.identifier.clone())
+            .collect::<Vec<_>>();
         identifiers.push(lance::dataset::refs::BranchIdentifier::main());
         Ok(identifiers)
     }
@@ -1277,14 +1216,8 @@ impl CollectorBranch {
         Ok(snapshot)
     }
 
-    /// The snapshot at a retained `version`, as
-    /// [`ManifestCoordinator::snapshot_at_in_with_session`] serves it. `None` for a
-    /// version below the genesis commit, which holds no table to protect.
-    pub async fn snapshot_at(
-        &self,
-        version: u64,
-        history: &crate::commit_graph::HistoryCache,
-    ) -> Result<Option<Snapshot>> {
+    /// The snapshot at a retained version of this incarnation.
+    pub async fn snapshot_at(&self, version: u64) -> Result<Snapshot> {
         let branch = self.branch.as_deref();
         // Checked out from the opened branch, not reopened from the root: the version
         // then belongs to the incarnation this run holds.
@@ -1294,14 +1227,13 @@ impl CollectorBranch {
             version,
         )
         .await?;
-        let state = graph::version_state(
+        let state = read_manifest_state(&dataset).await?;
+        Ok(ManifestCoordinator::version_snapshot(
             &self.root_uri,
-            &dataset,
-            history.objects(),
-            &self.dataset.session(),
-        )
-        .await?;
-        ManifestCoordinator::version_snapshot(&self.root_uri, branch, version, dataset, state)
+            branch,
+            dataset,
+            state,
+        ))
     }
 }
 
@@ -1436,10 +1368,8 @@ pub struct ManifestCoordinator {
     dataset: Dataset,
     pub known_state: ManifestState,
     active_branch: Option<String>,
-    /// The native Lance ref `active_branch` resolved to at open:
-    /// `{logical}.{incarnation}`, or the bare name of a legacy ref. `None` on main. A
-    /// fork copies this exact name, so a recreated branch never shares a physical path
-    /// with a dead incarnation.
+    /// The native incarnation captured at open. Main has no native ref.
+    /// A fork copies this name so recreated branches have distinct paths.
     native_branch: Option<String>,
     /// The lifetime captured with `dataset` and `known_state`. It survives ordinary
     /// commits and changes when a named branch is deleted and recreated, which the
@@ -1507,9 +1437,8 @@ decide_seam! {
 }
 
 decide_seam! {
-    /// Before a delete's first effect at or above the branch-row stamp, the
-    /// tombstone, once the row resolved, the fence was read and the tree's
-    /// readiness is known: a failure here leaves the branch as it was.
+    /// Before publishing the tombstone, once the row and fence have been read
+    /// and the tree's readiness is known. A failure leaves the branch as it was.
     pub static BRANCH_DELETE_PRE_TOMBSTONE = ("branch_delete.pre_tombstone", BranchDelete, [Fail]);
 }
 
@@ -1873,7 +1802,7 @@ impl ManifestCoordinator {
             ));
         }
         let dataset = Self::snapshot_manifest_dataset(root_uri, snapshot, "stamp").await?;
-        Ok(migrations::read_stamp(&dataset))
+        migrations::guard_stamp(&dataset).map(Some)
     }
 
     /// The `__manifest` at the exact native branch and version a live snapshot
@@ -1920,7 +1849,7 @@ impl ManifestCoordinator {
     }
 
     pub fn validate_serving_format(&self) -> Result<()> {
-        migrations::refuse_if_stamp_unsupported(migrations::guard_stamp(&self.dataset)?)
+        migrations::guard_stamp(&self.dataset).map(|_| ())
     }
 
     pub async fn prepare_open_with_contract(
@@ -1929,7 +1858,7 @@ impl ManifestCoordinator {
     ) -> Result<PreparedManifestOpen> {
         let root = root_uri.trim_end_matches('/');
         let dataset = layout::open_main_manifest_of_graph(root, control_session).await?;
-        migrations::refuse_if_stamp_unsupported(migrations::guard_stamp(&dataset)?)?;
+        migrations::guard_stamp(&dataset)?;
         Ok(PreparedManifestOpen {
             root_uri: root.to_string(),
             dataset,
@@ -1973,7 +1902,7 @@ impl ManifestCoordinator {
                 {
                     return Err(error);
                 }
-                migrations::refuse_if_stamp_unsupported(migrations::guard_stamp(&current)?)?;
+                migrations::guard_stamp(&current)?;
                 Box::pin(Self::project_opened_with_lineage(
                     root,
                     None,
@@ -2126,84 +2055,41 @@ impl ManifestCoordinator {
         branch: Option<&str>,
         version: u64,
     ) -> Result<Snapshot> {
-        Self::snapshot_at_in(root_uri, branch, version, &HistoryCache::default()).await
-    }
-
-    #[cfg(any(test, feature = "test-util"))]
-    pub async fn snapshot_at_in(
-        root_uri: &str,
-        branch: Option<&str>,
-        version: u64,
-        history: &HistoryCache,
-    ) -> Result<Snapshot> {
-        Self::snapshot_at_in_with_session(
+        Self::snapshot_at_with_session(
             root_uri,
             branch,
             version,
-            history,
             &crate::lance_access::control_session(),
         )
         .await
     }
 
+    /// Read the rows of the exact version after checking its stamp.
     pub async fn snapshot_at_with_session(
         root_uri: &str,
         branch: Option<&str>,
         version: u64,
         session: &Arc<lance::session::Session>,
     ) -> Result<Snapshot> {
-        Self::snapshot_at_in_with_session(
-            root_uri,
-            branch,
-            version,
-            &HistoryCache::default(),
-            session,
-        )
-        .await
-    }
-
-    /// The snapshot at `version`. A version of an upgraded root written before the
-    /// storage upgrade is served from the legacy history: the record of its commit, or
-    /// of the nearest commit at or below it.
-    pub async fn snapshot_at_in_with_session(
-        root_uri: &str,
-        branch: Option<&str>,
-        version: u64,
-        history: &HistoryCache,
-        session: &Arc<lance::session::Session>,
-    ) -> Result<Snapshot> {
         let root = root_uri.trim_end_matches('/');
-        let (dataset, state) =
-            snapshot_state_at(root, branch, version, history.objects(), session).await?;
-        let native = dataset.manifest().branch.clone();
-        Self::version_snapshot(root, branch, version, dataset, state)?
-            .ok_or_else(|| crate::legacy::pre_genesis(native.as_deref(), version))
+        let (dataset, state) = snapshot_state_at(root, branch, version, session).await?;
+        Ok(Self::version_snapshot(root, branch, dataset, state))
     }
 
-    /// `None` for a version below the genesis commit, which holds no table.
     fn version_snapshot(
         root: &str,
         branch: Option<&str>,
-        version: u64,
         dataset: Dataset,
-        state: VersionState,
-    ) -> Result<Option<Snapshot>> {
-        use crate::legacy::LegacyAt;
+        state: ManifestState,
+    ) -> Snapshot {
         let native = dataset.manifest().branch.clone();
-        let session = dataset.session();
-        let mut snapshot = match state {
-            VersionState::Rows(state) => Self::snapshot_from_state(root, state, session),
-            VersionState::Legacy(LegacyAt::PreGenesis) => return Ok(None),
-            VersionState::Legacy(LegacyAt::Exact(record) | LegacyAt::Nearest(record)) => {
-                record.snapshot_as(root, version, native.as_deref(), &session)?
-            }
-        };
+        let mut snapshot = Self::snapshot_from_state(root, state, dataset.session());
         snapshot.native_branch = native;
         snapshot.manifest_dataset = Some(Arc::new(dataset));
         snapshot.graph_branch = branch
             .filter(|branch| *branch != "main")
             .map(str::to_string);
-        Ok(Some(snapshot))
+        snapshot
     }
 
     pub async fn collector_branch_under_control_gates(
@@ -2268,15 +2154,12 @@ impl ManifestCoordinator {
     }
 
     /// The identifier of `branch`'s live row on the held main. `None` when no row is
-    /// live, and below the branch-row stamp.
+    /// live.
     pub fn live_row_identifier(
         &self,
         branch: &str,
     ) -> Result<Option<lance::dataset::refs::BranchIdentifier>> {
         let main = self.main_manifest();
-        if !layout::has_branch_rows(main) {
-            return Ok(None);
-        }
         Ok(BranchRows::decode(main.manifest())?
             .by_logical(branch)
             .map(|row| row.identifier.clone()))
@@ -2306,7 +2189,6 @@ impl ManifestCoordinator {
     /// asserts, and the process's last publication there is installed.
     fn holds_current_main_rows(&self) -> bool {
         self.active_branch.is_none()
-            && layout::has_branch_rows(self.main_manifest())
             && self
                 .held_writer_version()
                 .is_some_and(|landed| self.version() >= landed)
@@ -2782,17 +2664,10 @@ impl ManifestCoordinator {
     ) -> Result<Option<(HistoryRecord, CommitBuffer)>> {
         let session = self.dataset.session();
         let main = open_manifest_dataset_with_session(&self.root_uri, None, &session).await?;
-        let lifetimes: Vec<(String, u64)> = match layout::has_branch_rows(&main) {
-            true => BranchRows::decode(main.manifest())?
-                .live()
-                .map(|row| (row.native.clone(), row.created_at))
-                .collect(),
-            false => list_live_manifest_branch_contents(&main)
-                .await?
-                .into_iter()
-                .map(|(native, contents)| (native, contents.create_at))
-                .collect(),
-        };
+        let lifetimes: Vec<(String, u64)> = BranchRows::decode(main.manifest())?
+            .live()
+            .map(|row| (row.native.clone(), row.created_at))
+            .collect();
         let mut others: Vec<(u64, Option<String>, String)> = lifetimes
             .into_iter()
             .filter(|(native, _)| native != "main" && Some(native) != self.native_branch.as_ref())
@@ -2910,7 +2785,7 @@ impl ManifestCoordinator {
         let branch = commit.graph_branch.clone().unwrap_or_default();
         let main = open_manifest_dataset_with_session(root_uri, None, control_session).await?;
         // A deleted name is `BranchNotFound`; a recreated one is a mismatch.
-        resolve_native_manifest_branch(&main, &branch).await?;
+        resolve_native_manifest_branch(&main, &branch)?;
         Err(OmniError::manifest(format!(
             "commit '{}' has no persisted native-branch incarnation witness: branch \
              '{branch}' was deleted and recreated after the commit was written",
@@ -2939,7 +2814,7 @@ impl ManifestCoordinator {
         native: &str,
     ) -> Result<bool> {
         let main = open_manifest_dataset_with_session(root_uri, None, control_session).await?;
-        match resolve_native_manifest_branch(&main, branch).await {
+        match resolve_native_manifest_branch(&main, branch) {
             Ok(live) => Ok(live == native),
             Err(OmniError::BranchNotFound { .. }) => Ok(false),
             Err(error) => Err(error),
@@ -2954,18 +2829,12 @@ impl ManifestCoordinator {
         branch: &str,
     ) -> Result<lance::dataset::refs::BranchIdentifier> {
         let main = open_manifest_dataset_with_session(root_uri, None, control_session).await?;
-        if migrations::supports_branch_rows(migrations::guard_stamp(&main)?) {
-            return BranchRows::decode(main.manifest())?
-                .by_logical(branch)
-                .map(|row| row.identifier.clone())
-                .ok_or_else(|| OmniError::BranchNotFound {
-                    branch: branch.to_string(),
-                });
-        }
-        let native = resolve_native_manifest_branch(&main, branch).await?;
-        crate::branch_control::get_branch_identifier(&main, &native)
-            .await
-            .map_err(|error| layout::branch_ref_error(error, branch))
+        BranchRows::decode(main.manifest())?
+            .by_logical(branch)
+            .map(|row| row.identifier.clone())
+            .ok_or_else(|| OmniError::BranchNotFound {
+                branch: branch.to_string(),
+            })
     }
 
     /// Open the exact manifest a commit of a retired incarnation names, through its
@@ -3036,8 +2905,7 @@ impl ManifestCoordinator {
 
     /// Create the logical branch `name` as a fresh native incarnation, `{name}.{ulid}`.
     ///
-    /// The existence check runs on logical names, so a live legacy ref named exactly
-    /// `name` also counts. `binding` is the captured storage destination of the handle
+    /// The binding is the captured storage destination of the handle
     /// creating the branch, if any; the native create reaches only that destination.
     #[doc(hidden)]
     pub async fn create_branch(
@@ -3047,19 +2915,16 @@ impl ManifestCoordinator {
     ) -> Result<()> {
         crate::branch_names::ensure_new_branch_name(name).map_err(OmniError::before_effect)?;
         let version = self.version();
-        if layout::has_branch_rows(self.main_manifest()) {
-            let source = self.dataset.clone();
-            let fork = match self.active_branch {
-                None => ForkPoint::MainAtAttempt,
-                Some(_) => ForkPoint::Fixed {
-                    version,
-                    contract: self.known_state.schema_contract.clone(),
-                    snapshot: cleanup_release::ReleaseSnapshot::from_lineage(self.head())?,
-                },
-            };
-            return self.create_branch_by_row(source, fork, name, binding).await;
-        }
-        Self::create_branch_from(self.dataset.clone(), name, version, binding).await
+        let source = self.dataset.clone();
+        let fork = match self.active_branch {
+            None => ForkPoint::MainAtAttempt,
+            Some(_) => ForkPoint::Fixed {
+                version,
+                contract: self.known_state.schema_contract.clone(),
+                snapshot: cleanup_release::ReleaseSnapshot::from_lineage(self.head())?,
+            },
+        };
+        self.create_branch_by_row(source, fork, name, binding).await
     }
 
     /// Create the logical branch `name` as it would be had it been created while
@@ -3084,13 +2949,6 @@ impl ManifestCoordinator {
                 .await
                 .map_err(|error| OmniError::storage(error).before_effect())?
         };
-        if crate::legacy::legacy_version(&dataset).is_some() {
-            return Err(OmniError::branch_start_refused(
-                graph_commit_id,
-                crate::error::BranchStartRefusal::EarlierStorageFormat,
-            )
-            .before_effect());
-        }
         let rows = state::read_manifest_rows_projected(&dataset)
             .await
             .map_err(OmniError::before_effect)?;
@@ -3103,17 +2961,13 @@ impl ManifestCoordinator {
             ))
             .before_effect());
         }
-        if layout::has_branch_rows(self.main_manifest()) {
-            let fork = ForkPoint::Fixed {
-                version,
-                contract: rows.schema_contract_head.clone(),
-                snapshot: cleanup_release::ReleaseSnapshot::from_lineage(&rows.head)?,
-            };
-            return self
-                .create_branch_by_row(dataset, fork, name, binding)
-                .await;
-        }
-        Self::create_branch_from(dataset, name, version, binding).await
+        let fork = ForkPoint::Fixed {
+            version,
+            contract: rows.schema_contract_head.clone(),
+            snapshot: cleanup_release::ReleaseSnapshot::from_lineage(&rows.head)?,
+        };
+        self.create_branch_by_row(dataset, fork, name, binding)
+            .await
     }
 
     /// RFC "Branch existence in the catalog" §Create: the row on main, with every check
@@ -3218,74 +3072,7 @@ impl ManifestCoordinator {
         Ok(())
     }
 
-    async fn create_branch_from(
-        mut ds: Dataset,
-        name: &str,
-        version: u64,
-        binding: Option<&crate::storage::CapturedStorageBinding>,
-    ) -> Result<()> {
-        crate::branch_control::ensure_manifest_branch_create_namespace(&ds, name)
-            .await
-            .map_err(OmniError::before_effect)?;
-        let native =
-            crate::branch_names::native_branch_name(name, &crate::branch_names::mint_incarnation());
-        match crate::branch_control::create_branch_recoverably(&mut ds, &native, version, binding)
-            .await?
-        {
-            crate::branch_control::BranchCreateOutcome::Created => Ok(()),
-            crate::branch_control::BranchCreateOutcome::RefAlreadyExists => Err(
-                OmniError::manifest_conflict(format!("branch '{}' already exists", name)),
-            ),
-        }
-    }
-
-    /// Main's latest `__manifest`, read through this coordinator's control session: the
-    /// identifier a branch delete compares must come from the destination this
-    /// coordinator is bound to.
-    async fn open_branch_control_dataset(&self) -> Result<Dataset> {
-        let uri = manifest_uri(&self.root_uri);
-        crate::instrumentation::open_dataset(
-            &uri,
-            crate::instrumentation::VersionResolution::Latest,
-            Some(&self.dataset.session()),
-            crate::instrumentation::manifest_wrapper(),
-        )
-        .await
-    }
-
-    /// Append the commits the branch `native` itself wrote, buffered or head, to
-    /// `__history` in one Append, before its ref is retired. The commits it inherited
-    /// stay with the branch that wrote them. A retry appends copies.
-    ///
-    /// With `expected_head`, refuse before the Append when the branch has another head.
-    async fn settle_head_of(
-        &self,
-        control: &Dataset,
-        native: &str,
-        logical: &str,
-        expected_head: Option<&str>,
-    ) -> Result<()> {
-        let records = match self.native_branch.as_deref() == Some(native) {
-            true => self.branch_records(),
-            false => {
-                let branch = control
-                    .checkout_branch(native)
-                    .await
-                    .map_err(|error| branch_ref_error(error, logical))?;
-                state::read_manifest_rows_projected(&branch)
-                    .await?
-                    .records()
-            }
-        };
-        refuse_moved_head(
-            logical,
-            expected_head,
-            Some(&records.head.commit.graph_commit_id),
-        )?;
-        self.settle_records(records, native).await
-    }
-
-    /// [`Self::settle_head_of`] from records the caller already holds.
+    /// Settle the commits this branch wrote before retiring its row.
     async fn settle_records(&self, records: BranchRecords, native: &str) -> Result<()> {
         let mut closed = history::ClosedBlocks::default();
         history::closed_blocks(records.commits(), &mut closed)?;
@@ -3302,73 +3089,13 @@ impl ManifestCoordinator {
 
     #[doc(hidden)]
     pub async fn delete_branch(&mut self, name: &str) -> Result<()> {
-        if layout::has_branch_rows(self.main_manifest()) {
-            return self
-                .delete_branch_by_row(name, None, None, None)
-                .await
-                .map_err(OmniError::without_pre_effect_evidence);
-        }
-        let ds = self.open_branch_control_dataset().await?;
-        let branches = list_live_manifest_branch_contents(&ds).await?;
-        let native =
-            crate::branch_names::resolve_native_branch(branches.keys().map(String::as_str), name)?
-                .ok_or_else(|| {
-                    OmniError::manifest_not_found(format!("branch '{}' not found", name))
-                })?;
-        let expected_identifier = branches
-            .get(&native)
-            .ok_or_else(|| OmniError::manifest_not_found(format!("branch '{}' not found", name)))?
-            .identifier
-            .clone();
-        self.settle_head_of(&ds, &native, name, None).await?;
-        self.retire_held_branch(&ds, name, &native, &expected_identifier)
+        self.delete_branch_by_row(name, None, None, None)
             .await
-            // The legacy control also finishes a schema apply, whose caller may already
-            // have effects. An inner refusal cannot certify the whole operation as
-            // effect-free.
-            .map_err(OmniError::without_pre_effect_evidence)?;
-        Ok(())
+            .map_err(OmniError::without_pre_effect_evidence)
     }
 
-    /// What this process holds on the incarnation `native` of `branch` is withdrawn
-    /// before the retire's first request and dropped once the retire has landed, so a
-    /// handle bound to the branch probes from here on.
-    async fn retire_held_branch(
-        &self,
-        control: &Dataset,
-        branch: &str,
-        native: &str,
-        expected_identifier: &lance::dataset::refs::BranchIdentifier,
-    ) -> Result<()> {
-        self.publisher.withdraw_held_version(branch, native);
-        crate::branch_control::retire_branch_recoverably(control, native, expected_identifier)
-            .await?;
-        self.publisher.release_writer_epoch(branch, native);
-        Ok(())
-    }
-
-    /// Delete `name` only if its live identifier is still the one the caller captured
-    /// after taking its gates and, with `expected_head`, only while that commit is its
-    /// head ([`OmniError::PreconditionFailed`] otherwise).
-    ///
-    /// The coordinator may itself be bound to `name`. It is not refreshed here: the
-    /// caller discards it after the delete, and a refresh of a just-deleted ref would
-    /// be an error.
-    #[doc(hidden)]
-    pub async fn delete_branch_with_expected(
-        &mut self,
-        name: &str,
-        expected_identifier: &lance::dataset::refs::BranchIdentifier,
-        expected_head: Option<&str>,
-    ) -> Result<()> {
-        self.delete_branch_through(name, expected_identifier, expected_head, None)
-            .await
-    }
-
-    /// [`Self::delete_branch_with_expected`] with `chain`, the publisher of a
-    /// coordinator this process holds on the branch. At or above the branch-row stamp
-    /// it publishes the tombstone from its acknowledged image; with `None` the chain is
-    /// opened.
+    /// Delete only the captured live incarnation and, if specified, its captured head.
+    /// Use a held publisher for the tombstone when available.
     #[doc(hidden)]
     pub async fn delete_branch_through(
         &mut self,
@@ -3377,21 +3104,7 @@ impl ManifestCoordinator {
         expected_head: Option<&str>,
         chain: Option<Arc<dyn ManifestBatchPublisher>>,
     ) -> Result<()> {
-        if layout::has_branch_rows(self.main_manifest()) {
-            return self
-                .delete_branch_by_row(name, Some(expected_identifier), expected_head, chain)
-                .await;
-        }
-        let ds = self
-            .open_branch_control_dataset()
-            .await
-            .map_err(OmniError::before_effect)?;
-        let native = resolve_native_manifest_branch(&ds, name)
-            .await
-            .map_err(OmniError::before_effect)?;
-        self.settle_head_of(&ds, &native, name, expected_head)
-            .await?;
-        self.retire_held_branch(&ds, name, &native, expected_identifier)
+        self.delete_branch_by_row(name, Some(expected_identifier), expected_head, chain)
             .await
     }
 
@@ -3501,7 +3214,7 @@ impl ManifestCoordinator {
         } else {
             self.latest_main().await?
         };
-        let named = branch_detail::live_named_branches(&main).await?;
+        let named = branch_detail::live_named_branches(&main)?;
         Ok(std::iter::once("main".to_string())
             .chain(named.into_iter().map(|branch| branch.name))
             .collect())

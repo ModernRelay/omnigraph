@@ -260,10 +260,8 @@ With the [readers policy](#bind-a-policy), `act-alice` gets:
 - With `branch`, `actions` lists the actions allowed on it: `read`, `export`,
   `change` and `maintain` (served optimize asks it on `main`), and
   `branch_delete`, `commit_publish`, `commit_drop` and `schema_apply` with that
-  branch as their target. Schema apply and the
-  system-column upgrade target `main` only, and a storage upgrade authorizes
-  each live branch, so `schema_apply` on another branch does not make schema
-  apply possible there. The direct CLI also checks `branch_claim` for an
+  branch as their target. Schema apply targets `main` only, so `schema_apply` on
+  another branch does not make schema apply possible there. The direct CLI also checks `branch_claim` for an
   explicit `--claim`. The access report omits that direct action.
 - With `target_branch` as well, `actions` also lists `branch_create` from
   `branch` into the target and `branch_merge` of `branch` into it.

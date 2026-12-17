@@ -148,7 +148,7 @@ route.
   writes refuse until `branch delete` removes it; a new `branch create` then
   starts the name again.
 - `recovery_required` (HTTP `503` with `recovery_required.operation_id`):
-  when it identifies an already published schema apply or system-column upgrade,
+  when it identifies an already published schema apply,
   the table pins and accepted schema contract are durable together; only the
   process view may still need refresh. Reopen the graph read-write or restart
   its server rather than replaying the change. Follow the error message's

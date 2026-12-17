@@ -6,7 +6,7 @@ use super::*;
 use crate::db::manifest::{LineageIntent, PublishPrecondition};
 use omnigraph_catalog::SchemaPublicationCandidate;
 use omnigraph_core::graph_commit_id::commit_id_answers;
-use omnigraph_formats::cluster::prepared_schema_settlement;
+use omnigraph_formats::{Purpose, cluster::prepared_schema_settlement};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -28,9 +28,15 @@ impl PreparedSchemaSettlement {
             .map(|intent| intent.graph_commit_id.as_str())
     }
 
-    fn validate(&self, original: &PreparedSchemaApply) -> Result<()> {
-        if self.version != prepared_schema_settlement::V2
-            || self.original_digest != intent_digest(original)?
+    fn validate(&self, original: &PreparedSchemaApply, purpose: Purpose) -> Result<()> {
+        prepared_schema_settlement::FORMAT
+            .admit(purpose, self.version)
+            .map_err(|error| {
+                OmniError::manifest_conflict(format!(
+                    "invalid schema settlement binding: {error}; use a compatible engine"
+                ))
+            })?;
+        if self.original_digest != intent_digest(original)?
             || self.lineage.is_none() != original.is_noop()
         {
             return Err(OmniError::manifest_conflict(
@@ -109,9 +115,12 @@ pub(in crate::db::omnigraph) async fn prepare_schema_settlement(
     actor: Option<&str>,
 ) -> Result<PreparedSchemaSettlement> {
     prepared::authorize(db, actor)?;
-    original.validate_structure(db)?;
+    original.validate_structure(db, Purpose("validate"))?;
     Ok(PreparedSchemaSettlement {
-        version: prepared_schema_settlement::V2,
+        version: prepared_schema_settlement::FORMAT
+            .select(Purpose("prepare"), prepared_schema_settlement::V2)
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?
+            .number(),
         original_digest: intent_digest(original)?,
         lineage: if original.is_noop() {
             None
@@ -280,8 +289,11 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
     publish_fence: bool,
 ) -> Result<SchemaApplySettlement> {
     prepared::authorize(db, actor)?;
-    original.validate_structure(db)?;
-    settlement.validate(original)?;
+    original.validate_structure(db, Purpose("settle"))?;
+    settlement.validate(
+        original,
+        Purpose(if publish_fence { "settle" } else { "inspect" }),
+    )?;
     let _schema_gate = db.write_queue().acquire_schema_exclusive().await?;
     if original.is_noop() {
         return Ok(if live_base(db, original).await?.is_some() {

@@ -65,7 +65,10 @@ pub async fn write_certificate(dataset: &Dataset, index: &mut IndexMetadata) -> 
         ));
     }
     let certificate = Certificate {
-        format_version: FORMAT_VERSION,
+        format_version: omnigraph_formats::catalog::fts_compat::FORMAT
+            .select(omnigraph_formats::Purpose("build"), FORMAT_VERSION)
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?
+            .number(),
         index_uuid: index.uuid.to_string(),
         analyzer_generation: ANALYZER_GENERATION.to_owned(),
         artifact_digest: artifact_digest(index, &files)?,
@@ -243,14 +246,21 @@ fn certificate_read_error(index: &IndexMetadata, error: lance::Error) -> OmniErr
 }
 
 fn verify_payload(index: &IndexMetadata, payload: &str, digest: &str) -> Result<()> {
-    let certificate: Certificate = serde_json::from_str(payload)
-        .map_err(|_| rebuild_required(index, "analyzer certificate payload is malformed"))?;
-    if certificate.format_version != FORMAT_VERSION {
-        return Err(rebuild_required(
-            index,
-            "analyzer certificate format is unsupported",
-        ));
+    #[derive(Deserialize)]
+    struct CertificateVersion {
+        format_version: u32,
     }
+    let malformed = |_| rebuild_required(index, "analyzer certificate payload is malformed");
+    let version: CertificateVersion = serde_json::from_str(payload).map_err(malformed)?;
+    omnigraph_formats::catalog::fts_compat::FORMAT
+        .admit(omnigraph_formats::Purpose("verify"), version.format_version)
+        .map_err(|error| {
+            rebuild_required(
+                index,
+                &format!("analyzer certificate format is unsupported: {error}"),
+            )
+        })?;
+    let certificate: Certificate = serde_json::from_str(payload).map_err(malformed)?;
     if certificate.index_uuid != index.uuid.to_string() {
         return Err(rebuild_required(
             index,
@@ -501,7 +511,19 @@ mod tests {
                 "accepted changed {key}"
             );
         }
-        for malformed in ["{", "null", "{}"] {
+        for future in [
+            r#"{"format_version":9,"index_uuid":[]}"#,
+            r#"{"new":true,"format_version":9}"#,
+        ] {
+            let error = verify_payload(&index, future, &digest).unwrap_err();
+            assert!(error.to_string().contains("graph.fts_compat"), "{error}");
+        }
+        for malformed in [
+            "{",
+            "null",
+            "{}",
+            r#"{"format_version":9,"format_version":1}"#,
+        ] {
             assert!(matches!(
                 verify_payload(&index, malformed, &digest),
                 Err(OmniError::FullTextIndexRebuildRequired { .. })

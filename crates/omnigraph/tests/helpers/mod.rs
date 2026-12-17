@@ -261,74 +261,30 @@ pub fn is_incarnation_of(name: &str, logical: &str) -> bool {
         })
 }
 
-/// The rows of main's latest version of the `__manifest` `ds` is a handle of,
-/// at or above the branch-row stamp.
+/// Live branch registrations on the latest main manifest.
 pub async fn branch_rows(ds: &lance::Dataset) -> omnigraph_catalog::BranchRows {
-    assert!(
-        omnigraph_catalog::has_branch_rows(ds),
-        "branch rows are read at or above the branch-row stamp"
-    );
     let latest = ds.latest_version_id().await.unwrap();
     let main = ds.checkout_version(latest).await.unwrap();
     omnigraph_catalog::BranchRows::decode(main.manifest()).unwrap()
 }
 
-/// The lifetime identifier of the live LOGICAL branch: from its row at or
-/// above the branch-row stamp, from its native ref below it; `None` when the
-/// branch is not live.
+/// The lifetime identifier of the live logical branch.
 pub async fn branch_identifier_for(
     ds: &lance::Dataset,
     logical: &str,
 ) -> Option<lance::dataset::refs::BranchIdentifier> {
-    if omnigraph_catalog::has_branch_rows(ds) {
-        return branch_rows(ds)
-            .await
-            .by_logical(logical)
-            .map(|row| row.identifier.clone());
-    }
-    let native = native_ref_for(ds, logical).await?;
-    Some(ds.branches().get(&native).await.unwrap().identifier)
+    branch_rows(ds)
+        .await
+        .by_logical(logical)
+        .map(|row| row.identifier.clone())
 }
 
-/// The live native name of the LOGICAL branch on the `__manifest` `ds` is a
-/// handle of: at or above the branch-row stamp the live row of main's latest
-/// version, below it the ULID-suffixed native ref when one exists, else the
-/// bare (legacy) name if present; `None` when the branch is not live. More
-/// than one listed incarnation is a fixture bug — fail loudly rather than
-/// pick one.
+/// The native name registered for the live logical branch.
 pub async fn native_ref_for(ds: &lance::Dataset, logical: &str) -> Option<String> {
-    if omnigraph_catalog::has_branch_rows(ds) {
-        let latest = ds.latest_version_id().await.unwrap();
-        let main = ds.checkout_version(latest).await.unwrap();
-        return omnigraph_catalog::BranchRows::decode(main.manifest())
-            .unwrap()
-            .by_logical(logical)
-            .map(|row| row.native.clone());
-    }
-    let branches = ds.list_branches().await.unwrap();
-    let mut lives = Vec::new();
-    for (name, contents) in branches {
-        if let Some(marker) = contents.metadata.get("omnigraph.retired_manifest_branch") {
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Retirement {
-                version: u32,
-                native_branch: String,
-                identifier: lance::dataset::refs::BranchIdentifier,
-            }
-            let retirement: Retirement = serde_json::from_str(marker).unwrap();
-            assert_eq!(retirement.version, 1);
-            assert_eq!(retirement.native_branch, name);
-            assert_eq!(retirement.identifier, contents.identifier);
-        } else if is_incarnation_of(&name, logical) {
-            lives.push(name);
-        }
-    }
-    assert!(
-        lives.len() <= 1,
-        "ambiguous incarnations for logical branch '{logical}': {lives:?}"
-    );
-    lives.pop()
+    branch_rows(ds)
+        .await
+        .by_logical(logical)
+        .map(|row| row.native.clone())
 }
 
 /// Check the naming shape of an already selected published table ref.

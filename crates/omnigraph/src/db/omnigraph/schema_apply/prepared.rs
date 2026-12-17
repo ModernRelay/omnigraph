@@ -1,6 +1,6 @@
 use super::*;
 use crate::db::manifest::{GraphHeadExpectation, LineageIntent};
-use omnigraph_formats::cluster::prepared_schema_apply;
+use omnigraph_formats::{Purpose, cluster::prepared_schema_apply};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -80,8 +80,13 @@ impl PreparedSchemaApply {
         &self.desired_contract
     }
 
-    pub(super) fn validate_envelope(&self, db: &Omnigraph, actor: Option<&str>) -> Result<()> {
-        self.validate_structure(db)?;
+    pub(super) fn validate_envelope(
+        &self,
+        db: &Omnigraph,
+        actor: Option<&str>,
+        purpose: Purpose,
+    ) -> Result<()> {
+        self.validate_structure(db, purpose)?;
         if self.actor.as_deref() != actor {
             return Err(OmniError::manifest_conflict(
                 "schema publication intent actor does not match its executor",
@@ -90,9 +95,15 @@ impl PreparedSchemaApply {
         Ok(())
     }
 
-    pub(super) fn validate_structure(&self, db: &Omnigraph) -> Result<()> {
-        if self.version != prepared_schema_apply::V2
-            || self.root != write_queue_root_identity(&db.root_uri)?
+    pub(super) fn validate_structure(&self, db: &Omnigraph, purpose: Purpose) -> Result<()> {
+        prepared_schema_apply::FORMAT
+            .admit(purpose, self.version)
+            .map_err(|error| {
+                OmniError::manifest_conflict(format!(
+                    "invalid schema publication intent: {error}; use a compatible engine"
+                ))
+            })?;
+        if self.root != write_queue_root_identity(&db.root_uri)?
             || self.authority.branch.is_some()
             || self.authority.branch_identifier != lance::dataset::refs::BranchIdentifier::main()
             || self.base_manifest_version == 0
@@ -131,7 +142,7 @@ impl PreparedSchemaApply {
         actor: Option<&str>,
         captured: &CapturedSchemaApply,
     ) -> Result<()> {
-        self.validate_envelope(db, actor)?;
+        self.validate_envelope(db, actor, Purpose("validate"))?;
         if !self.matches_base(captured) || self.desired_contract != captured.desired_contract {
             return Err(OmniError::manifest_read_set_changed(
                 "prepared_schema_authority",
@@ -195,7 +206,10 @@ impl CapturedSchemaApply {
             )?)
         };
         Ok(PreparedSchemaApply {
-            version: prepared_schema_apply::V2,
+            version: prepared_schema_apply::FORMAT
+                .select(Purpose("prepare"), prepared_schema_apply::V2)
+                .map_err(|error| OmniError::manifest_internal(error.to_string()))?
+                .number(),
             root: write_queue_root_identity(&db.root_uri)?,
             authority: GraphHeadExpectation::new(
                 None,
@@ -294,7 +308,7 @@ pub(in crate::db::omnigraph) async fn reconcile_schema_apply(
     actor: Option<&str>,
 ) -> Result<SchemaApplyReconciliation> {
     authorize(db, actor)?;
-    prepared.validate_envelope(db, actor)?;
+    prepared.validate_envelope(db, actor, Purpose("reconcile"))?;
     if prepared.is_noop() {
         let _schema_gate = db.write_queue().acquire_schema_exclusive().await?;
         db.refresh_coordinator_only().await?;

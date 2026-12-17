@@ -405,6 +405,12 @@ async fn issue_for_principal(
     {
         return Err(Failure::protocol());
     }
+    omnigraph_formats::cli::credential::FORMAT
+        .select(
+            omnigraph_formats::Purpose("cache"),
+            u32::from(credential.version),
+        )
+        .map_err(|_| invalid())?;
     let saved = serde_json::to_string(&credential).map_err(|_| invalid())?;
     if saved.len() > MAX_CREDENTIAL {
         return Err(invalid());
@@ -477,6 +483,16 @@ async fn token_with_store(
     mint(store, context, &api, ttl.unwrap_or(3600)).await
 }
 
+fn decode_credential(raw: &str) -> Result<Credential> {
+    crate::local_record::check(
+        raw.as_bytes(),
+        &omnigraph_formats::cli::credential::FORMAT,
+        "lookup",
+    )
+    .map_err(|detail| Failure::refused("data_credential_invalid", &detail))?;
+    serde_json::from_str(raw).map_err(|_| invalid())
+}
+
 fn load_credential(store: &impl Store, context: &Context) -> Result<Credential> {
     let raw = store.get(&key(context))?.ok_or_else(|| {
         Failure::refused(
@@ -487,7 +503,7 @@ fn load_credential(store: &impl Store, context: &Context) -> Result<Credential> 
     if raw.len() > MAX_CREDENTIAL {
         return Err(invalid());
     }
-    let credential: Credential = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let credential: Credential = decode_credential(&raw)?;
     credential.validate(context)?;
     Ok(credential)
 }
@@ -684,7 +700,7 @@ async fn acquire_resource(
                 if raw.len() > MAX_CREDENTIAL {
                     return Err(invalid());
                 }
-                let saved: Credential = serde_json::from_str(&raw).map_err(|_| invalid())?;
+                let saved: Credential = decode_credential(&raw)?;
                 match saved.validate(context) {
                     Ok(()) => {
                         if expected
@@ -790,7 +806,7 @@ fn remove_refused(store: &impl Store, context: &Context, refused_token: &str) ->
         if raw.len() > MAX_CREDENTIAL {
             return Err(invalid());
         }
-        let credential: Credential = serde_json::from_str(&raw).map_err(|_| invalid())?;
+        let credential: Credential = decode_credential(&raw)?;
         if credential.token == refused_token {
             store.remove(&key(context))?;
         }

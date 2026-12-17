@@ -171,13 +171,13 @@ different:
   durable graph visibility;
 - maintained parallel truth or cold full-history reconstruction per request.
 
-Cases an RFC has argued: the flat locator objects and legacy data files under
-`__history/legacy/`, written once by the storage upgrade (from stamp 8, 9 or 13), in the
-[RFC 0068 amendment](../rfcs/0068-graph-commit-record.md#why-this-is-not-a-deny-list-shape).
-
 ## Current support boundaries
 
-- The server is cluster-only. Serving and writing require ledger v5, which
+- All reads and writes require the current internal format for their
+  operation. Refuse obsolete inputs before interpreting their bodies or
+  attempting recovery. Preserve the original bytes for the owning build.
+
+- The server is cluster-only. All ledger access requires v5, which
   records each writer admission's lock ID and generation and the name of each
   applied graph's root. A new creation of the same graph ID gets a fresh root.
   Server-owned apply activates schemas, queries, policies, provider/Blob bindings
@@ -210,13 +210,11 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
   admission generation fences a delayed claim from an earlier owner.
   Direct publishers can explicitly claim under their own admission.
   Branch create and delete are fenced through `main`'s
-  epoch at or above format 18: the branch row and the retired row are
+  epoch. the branch row and the retired row are
   publications on `main`, and the tombstone on the branch's chain asserts no
   epoch. Cleanup checks `main` before it sweeps. Each delete and the removal
   of a retired row's entry carry no epoch assertion, so a later takeover
-  can overlap the sweep. At format 20 cleanup commits its retention decision before deleting historical versions. A new fork or merge cannot use a snapshot that decision released. `optimize`'s configuration commit, the stamp-only
-  route of `omnigraph upgrade`, and below format 18 the ref metadata and ref
-  deletes are not fenced. The process that holds its handle's bound branch
+  can overlap the sweep. At format 20 cleanup commits its retention decision before deleting historical versions. A new fork or merge cannot use a snapshot that decision released. `optimize`'s configuration commit is not fenced. The process that holds its handle's bound branch
   reads it, and opens and revalidates its writes on
   it, with no head probe ([writes](writes.md#writer-epoch) lists the sites and
   the captures that still probe), so the reads of an owner another process

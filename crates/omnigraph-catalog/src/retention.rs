@@ -4,12 +4,12 @@
 //! the target publication witness, so a crashed attempt remains protected
 //! until the target moves or retires. No table version or graph head changes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
-use lance::dataset::refs::{BranchContents, Ref, TagContents};
+use lance::dataset::refs::{Ref, TagContents};
 use sha2::{Digest, Sha256};
 
 use super::{CapturedManifestProbe, ManifestCoordinator, Snapshot};
@@ -18,26 +18,16 @@ pub use crate::branch_names::{MergeInputOwner, merge_input_owner};
 use crate::cleanup_release::{CleanupRelease, ReleaseSnapshot};
 use crate::commit_graph::{CommitGraph, GraphCommit, HistoryCache};
 use crate::error::{OmniError, Result};
-use crate::history::{ExtentCache, HistoryRecord};
-use crate::legacy::{LegacyAt, RetiredHead};
 use crate::staging::StagingWitness;
 
 pub fn incarnation_digest(incarnation: &str) -> String {
     format!("{:x}", Sha256::digest(incarnation.as_bytes()))
 }
 
-/// Where the head of a pinned manifest version is read: the rows of the
-/// version, or the record the legacy history of an upgraded root holds for it.
-enum PinnedHead {
-    Manifest,
-    Legacy(Box<HistoryRecord>),
-}
-
 /// Exact native manifest coordinates and their reduced graph snapshot.
 pub struct PinnedGraphManifest {
     pub dataset: Dataset,
     pub snapshot: Snapshot,
-    head: PinnedHead,
 }
 
 impl PinnedGraphManifest {
@@ -48,70 +38,31 @@ impl PinnedGraphManifest {
         root_uri: &str,
         history: &HistoryCache,
     ) -> Result<CommitGraph> {
-        let (head, buffer, registry) = match &self.head {
-            PinnedHead::Manifest => {
-                let rows = crate::state::read_manifest_rows_projected(&self.dataset).await?;
-                (rows.head, rows.buffer, Some(rows.registry))
-            }
-            PinnedHead::Legacy(record) => (record.commit.clone(), Default::default(), None),
-        };
+        let rows = crate::state::read_manifest_rows_projected(&self.dataset).await?;
         let graph = CommitGraph::from_head(
             root_uri,
             self.dataset.session(),
-            head,
-            buffer.commits(),
+            rows.head,
+            rows.buffer.commits(),
             history.clone(),
         );
-        Ok(match registry {
-            Some(registry) => graph.with_registry(Arc::new(registry), &self.dataset),
-            None => graph,
-        })
+        Ok(graph.with_registry(Arc::new(rows.registry), &self.dataset))
     }
 
     /// Open graph contents from an exact native dataset version already captured.
     pub async fn from_dataset(root_uri: &str, dataset: Dataset) -> Result<Self> {
-        let located = crate::legacy::at_version(
+        let native = dataset.manifest().branch.clone();
+        let mut snapshot = ManifestCoordinator::snapshot_from_state(
             root_uri,
-            &dataset.session(),
-            &ExtentCache::default(),
-            &dataset,
-        )
-        .await?;
-        let Some(located) = located else {
-            let native = dataset.manifest().branch.clone();
-            let mut snapshot = ManifestCoordinator::snapshot_from_state(
-                root_uri,
-                super::read_manifest_state(&dataset).await?,
-                dataset.session(),
-            );
-            snapshot.graph_branch = native
-                .as_deref()
-                .map(crate::branch_names::logical_branch_name)
-                .map(str::to_string);
-            snapshot.native_branch = native;
-            return Ok(Self {
-                dataset,
-                snapshot,
-                head: PinnedHead::Manifest,
-            });
-        };
-        let version = dataset.version().version;
-        let record = located.served(dataset.manifest().branch.as_deref(), version)?;
-        Self::legacy(root_uri, dataset, record)
-    }
-
-    fn legacy(root_uri: &str, dataset: Dataset, record: HistoryRecord) -> Result<Self> {
-        let snapshot = record.snapshot_as(
-            root_uri,
-            dataset.version().version,
-            dataset.manifest().branch.as_deref(),
-            &dataset.session(),
-        )?;
-        Ok(Self {
-            dataset,
-            snapshot,
-            head: PinnedHead::Legacy(Box::new(record)),
-        })
+            super::read_manifest_state(&dataset).await?,
+            dataset.session(),
+        );
+        snapshot.graph_branch = native
+            .as_deref()
+            .map(crate::branch_names::logical_branch_name)
+            .map(str::to_string);
+        snapshot.native_branch = native;
+        Ok(Self { dataset, snapshot })
     }
 }
 
@@ -153,6 +104,12 @@ impl MergeInputGuard {
     }
 
     pub async fn pin(&mut self, snapshot: &ReleaseSnapshot) -> Result<()> {
+        omnigraph_formats::catalog::merge_input_tag::FORMAT
+            .select(
+                omnigraph_formats::Purpose("merge"),
+                omnigraph_formats::catalog::merge_input_tag::V1,
+            )
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
         let name = format!(
             "{MERGE_INPUT_PREFIX}{}_{}_{}",
             self.owner.incarnation_digest,
@@ -255,15 +212,7 @@ pub async fn read_native_tag(dataset: &Dataset, name: &str) -> Result<Option<Tag
 /// names and stored bytes while listing, before opening any body. Reading
 /// exactly the listed ranges also bounds a read racing a replaced user tag.
 async fn manifest_tag_contents(dataset: &Dataset) -> Result<BTreeMap<String, TagContents>> {
-    if crate::migrations::guard_stamp(dataset)? < crate::migrations::CLEANUP_RELEASE_STAMP {
-        return Ok(dataset
-            .tags()
-            .list()
-            .await
-            .map_err(OmniError::storage)?
-            .into_iter()
-            .collect());
-    }
+    crate::migrations::guard_stamp(dataset)?;
     let root = dataset
         .branch_location()
         .find_main()
@@ -340,6 +289,7 @@ pub async fn open_exact_manifest_version(
             "__manifest version {version} holds a manifest of version {body}"
         )));
     }
+    crate::migrations::guard_stamp(&dataset)?;
     Ok(dataset)
 }
 
@@ -396,59 +346,12 @@ impl ManifestTagInventory {
     }
 }
 
-/// Retired lifetimes known from the native marker or its immutable archive.
-/// A converter also needs a native address to open each historical tree.
-pub struct RetiredManifestBranches {
-    pub contents: HashMap<String, BranchContents>,
-    pub first_archive_without_ref: Option<String>,
-}
-
-pub async fn retired_manifest_branch_inventory(
-    dataset: &Dataset,
-) -> Result<RetiredManifestBranches> {
-    let mut contents =
-        crate::branch_control::list_retired_manifest_branch_contents(dataset).await?;
-    let mut first_archive_without_ref = None;
-    for (name, archive) in crate::branch_control::list_archived_manifest_branches(dataset).await? {
-        if let Some(active) = contents.get(&name) {
-            if !crate::branch_control::same_branch_contents(active, &archive) {
-                return Err(OmniError::manifest_conflict(format!(
-                    "retired ref and archive disagree for '{name}'"
-                )));
-            }
-        } else {
-            if first_archive_without_ref
-                .as_ref()
-                .is_none_or(|first| &name < first)
-            {
-                first_archive_without_ref = Some(name.clone());
-            }
-            contents.insert(name, archive);
-        }
-    }
-    Ok(RetiredManifestBranches {
-        contents,
-        first_archive_without_ref,
-    })
-}
-
-pub async fn retired_manifest_branches(
-    dataset: &Dataset,
-) -> Result<HashMap<String, BranchContents>> {
-    Ok(retired_manifest_branch_inventory(dataset).await?.contents)
-}
-
-/// The native names of the retired lifetimes whose trees `main` still names:
-/// its retired rows at or above the branch-row stamp, the retired refs and
-/// archives below it.
+/// Native names of the retired lifetimes main still names.
 pub async fn retired_native_names(main: &Dataset) -> Result<Vec<String>> {
-    if crate::layout::has_branch_rows(main) {
-        return Ok(crate::BranchRows::decode(main.manifest())?
-            .retired()
-            .map(str::to_string)
-            .collect());
-    }
-    Ok(retired_manifest_branches(main).await?.into_keys().collect())
+    Ok(crate::BranchRows::decode(main.manifest())?
+        .retired()
+        .map(str::to_string)
+        .collect())
 }
 
 impl ManifestCoordinator {
@@ -474,6 +377,7 @@ impl ManifestCoordinator {
     ) -> Result<PinnedGraphManifest> {
         let main =
             super::open_manifest_dataset_native_with_session(root_uri, None, session).await?;
+        crate::migrations::guard_stamp(&main)?;
         let missing = || {
             OmniError::manifest_not_found(format!(
                 "commit '{}' has no matching retained native manifest at version {}",
@@ -491,29 +395,13 @@ impl ManifestCoordinator {
                     OmniError::storage(error)
                 }
             })?;
-        let located = crate::legacy::at_version(
-            root_uri,
-            &dataset.session(),
-            &ExtentCache::default(),
-            &dataset,
-        )
-        .await?;
-        let head = match &located {
-            None => {
-                crate::state::read_manifest_rows_projected(&dataset)
-                    .await?
-                    .head
-            }
-            Some(LegacyAt::Exact(record)) => record.commit.clone(),
-            Some(LegacyAt::Nearest(_) | LegacyAt::PreGenesis) => return Err(missing()),
-        };
+        let head = crate::state::read_manifest_rows_projected(&dataset)
+            .await?
+            .head;
         if crate::commit_graph::graph_commit_from_manifest_row(head) != *commit {
             return Err(missing());
         }
-        match located {
-            Some(LegacyAt::Exact(record)) => PinnedGraphManifest::legacy(root_uri, dataset, record),
-            _ => PinnedGraphManifest::from_dataset(root_uri, dataset).await,
-        }
+        PinnedGraphManifest::from_dataset(root_uri, dataset).await
     }
 
     /// The commit graph of every retired branch incarnation by native ref,
@@ -558,24 +446,15 @@ impl ManifestCoordinator {
                 Err(error) if crate::layout::tree_has_no_head(&error) => continue,
                 Err(error) => return Err(OmniError::storage(error)),
             };
-            let session = dataset.session();
-            let (head, buffer, registry) =
-                match crate::legacy::retired_head(root_uri, &session, history.objects(), &dataset)
-                    .await?
-                {
-                    RetiredHead::Rows => {
-                        let rows = crate::state::read_manifest_rows_projected(&dataset).await?;
-                        (rows.head, rows.buffer, Some(rows.registry))
-                    }
-                    RetiredHead::Commit(head) => (*head, Default::default(), None),
-                    RetiredHead::Commitless => continue,
-                };
-            let graph =
-                CommitGraph::from_head(root_uri, session, head, buffer.commits(), history.clone());
-            let graph = match registry {
-                Some(registry) => graph.with_registry(Arc::new(registry), &dataset),
-                None => graph,
-            };
+            let rows = crate::state::read_manifest_rows_projected(&dataset).await?;
+            let graph = CommitGraph::from_head(
+                root_uri,
+                dataset.session(),
+                rows.head,
+                rows.buffer.commits(),
+                history.clone(),
+            )
+            .with_registry(Arc::new(rows.registry), &dataset);
             graphs.push((native, graph));
         }
         Ok(graphs)

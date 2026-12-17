@@ -33,13 +33,9 @@ pub enum Lifetime {
     Derived,
 }
 
-/// A predecessor names its row in .github/predecessors.toml and the test
-/// in the CLI cross-version suite that exercises it. Synthetic fixtures
-/// establish routing or an isolated check. They cannot prove compatibility
-/// with the original writer.
+/// Evidence for the current writer or its refusal paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Evidence {
-    Predecessor(&'static str, &'static str),
     Synthetic(&'static str),
     Gap(&'static str),
 }
@@ -121,6 +117,9 @@ macro_rules! formats {
         pub(crate) static ALL: &[&crate::Format] = &[$(&$module::FORMAT),+];
     };
 }
+
+mod gate;
+pub use gate::{Access, FormatVersion, OutputVersion, Reason, Refusal};
 
 pub mod catalog;
 pub mod cli;

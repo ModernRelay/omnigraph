@@ -16,7 +16,7 @@ backend. `--config DIR` is source input only.
 - Direct cluster root: `--target ./cluster --graph knowledge`; registered root targets can set `default_graph`.
 - Server: `--target production --graph knowledge`; the registered target owns endpoint and one auth provider.
 - Managed: `--profile work` for account operations; a managed target references that profile and pins cluster ID/incarnation. Graph operations need its endpoint and `--graph` or `default_graph`.
-- Direct targets support local files, plus an inline `s3://` cluster root for `cluster plan/apply/status/force-unlock/upgrade-ledger` and `optimize`/`index build`/`index rebuild`/`cleanup --graph` while the server is stopped. Each direct writer on the root takes the admission lock. A converged local or S3 `cluster apply` releases it after its writes settle. Maintenance and an unconverged writable apply retain admission. If release is unconfirmed, compare the apply's admission ID with the current `lock_id` in `cluster status --json`. Only force-unlock a matching lock after its writer has stopped and its I/O has settled. An inline `s3://` graph (no `--graph`) also serves the direct reads (`query`, `export`, `snapshot`, `diff`, `schema show`, `branch list|diff|merge-base`, `commit list|show|changes`, `blob get|stat`) and the writes that create and fill a graph nobody serves (`init`, `schema apply`, `load`); `mutate`, `branch create|delete|merge`, `commit publish|drop`, `blob put|clear` and `changes` on cloud storage go through a server. Other cloud-direct, catalogue and Unix socket targets are unsupported. Remote inline URLs must be registered.
+- Direct targets support local files, plus an inline `s3://` cluster root for `cluster plan/apply/status/force-unlock` and `optimize`/`index build`/`index rebuild`/`cleanup --graph` while the server is stopped. Each direct writer on the root takes the admission lock. A converged local or S3 `cluster apply` releases it after its writes settle. Maintenance and an unconverged writable apply retain admission. If release is unconfirmed, compare the apply's admission ID with the current `lock_id` in `cluster status --json`. Only force-unlock a matching lock after its writer has stopped and its I/O has settled. An inline `s3://` graph (no `--graph`) also serves the direct reads (`query`, `export`, `snapshot`, `diff`, `schema show`, `branch list|diff|merge-base`, `commit list|show|changes`, `blob get|stat`) and the writes that create and fill a graph nobody serves (`init`, `schema apply`, `load`); `mutate`, `branch create|delete|merge`, `commit publish|drop`, `blob put|clear` and `changes` on cloud storage go through a server. Other cloud-direct, catalogue and Unix socket targets are unsupported. Remote inline URLs must be registered.
 
 Bare target names resolve from the operator file; use `./` for relative inline
 paths. `init --schema schema.pg ./graph.omni` is the sole positional backend
@@ -48,7 +48,7 @@ with `--no-wait`. A timeout cancels nothing and submits nothing new: resume
 by repeating `plan` with the same `--rev` and the printed `--idempotency-key`. Creation
 returns identity; it does not select a new target or bind a folder. Providers never
 fall back to each other. Preserve unresolved folder lifecycle evidence and
-reconcile it through explicit `config recover-operations --source DIR --profile NAME`.
+reconcile it with the CLI that recorded it, using the original principal and key.
 
 For direct recovery, `cluster apply --target ROOT --deployment-id ID
 --writers-stopped` has no `--config`: it reconciles an existing attempt. A fresh
@@ -66,7 +66,7 @@ A graph's bytes live in one of four URI families, two of them previews:
 - **Google Cloud Storage preview** — `gs://bucket/prefix`, through the embedded Rust API only: cluster roots, CLI targets and servers refuse it. Configure with `GOOGLE_*` variables only; an unprefixed Google option name such as `BEARER_TOKEN` or `SERVICE_ACCOUNT` is refused.
 
 Direct CLI targets are local, with two exceptions: a stopped S3 cluster accepts
-an inline `s3://` cluster root for `cluster plan/apply/status/force-unlock/upgrade-ledger`
+an inline `s3://` cluster root for `cluster plan/apply/status/force-unlock`
 and the maintenance commands with `--graph`, and a graph nobody serves accepts
 an inline `s3://` graph for the direct reads and for `init`, `schema apply` and
 `load` (see [S3 cluster roots](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/s3-cluster-roots.md)); the CLI

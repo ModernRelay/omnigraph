@@ -335,11 +335,33 @@ fn serialize(index: &GraphIndex, tables: Vec<TableStamp>) -> Result<Vec<u8>> {
 
     let mut out = Vec::with_capacity(MAGIC.len() + 4 + 8 + header.len() + payload.len());
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    let version = omnigraph_formats::engine::traversal_index::FORMAT
+        .select(omnigraph_formats::Purpose("optimize"), FORMAT_VERSION)
+        .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
+    out.extend_from_slice(&version.number().to_le_bytes());
     out.extend_from_slice(&(header.len() as u64).to_le_bytes());
     out.extend_from_slice(&header);
     out.extend_from_slice(&payload);
     Ok(out)
+}
+
+fn probe_version(bytes: &[u8]) -> Result<omnigraph_formats::FormatVersion> {
+    let prefix = bytes
+        .strip_prefix(MAGIC)
+        .ok_or_else(|| OmniError::manifest("graph index artifact magic mismatch".to_string()))?;
+    let number = prefix
+        .first_chunk::<4>()
+        .ok_or_else(|| OmniError::manifest("missing graph index artifact format".to_string()))?;
+    omnigraph_formats::engine::traversal_index::FORMAT
+        .admit(
+            omnigraph_formats::Purpose("load"),
+            u32::from_le_bytes(*number),
+        )
+        .map_err(|error| {
+            OmniError::manifest(format!(
+                "{error}; run optimize to rebuild the traversal index"
+            ))
+        })
 }
 
 /// Parse the artifact, verify the payload digest, verify every REQUESTED edge
@@ -352,16 +374,11 @@ fn deserialize_verified(
     edge_types: &HashMap<String, (String, String)>,
 ) -> Result<(GraphIndex, Vec<TableStamp>)> {
     let fixed = MAGIC.len() + 4 + 8;
-    if bytes.len() < fixed || &bytes[..MAGIC.len()] != MAGIC {
+    probe_version(bytes)?;
+    if bytes.len() < fixed {
         return Err(OmniError::manifest(
-            "graph index artifact magic mismatch".to_string(),
+            "truncated graph index artifact header".to_string(),
         ));
-    }
-    let version = u32::from_le_bytes(bytes[8..12].try_into().expect("fixed slice"));
-    if version != FORMAT_VERSION {
-        return Err(OmniError::manifest(format!(
-            "graph index artifact format {version} != supported {FORMAT_VERSION}"
-        )));
     }
     let header_len = u64::from_le_bytes(bytes[12..20].try_into().expect("fixed slice"));
     if header_len > MAX_HEADER_BYTES {
@@ -887,6 +904,18 @@ mod tests {
         let index = sample_index();
         let bytes = serialize(&index, vec![sample_stamp()]).unwrap();
         assert_eq!(&bytes[..8], MAGIC);
+        assert_eq!(probe_version(&bytes).unwrap().number(), FORMAT_VERSION);
+        for size in 0..12 {
+            assert!(probe_version(&bytes[..size]).is_err());
+        }
+        let mut future = bytes[..12].to_vec();
+        future[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(
+            probe_version(&future)
+                .unwrap_err()
+                .to_string()
+                .contains("graph.traversal_index")
+        );
 
         let fixed = MAGIC.len() + 4 + 8;
         let header_len = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;

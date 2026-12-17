@@ -13,7 +13,7 @@ omnigraph-formats = { path = "../omnigraph-formats", version = "0.18.2" }
 omnigraph-compiler = { path = "../omnigraph-compiler", version = "0.18.2" }
 arrow-schema = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 tempfile = { workspace = true }
 

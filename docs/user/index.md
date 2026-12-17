@@ -61,13 +61,12 @@ deployment.
 - [Recorded operations](operations/recorded-operations.md): optimize through the serving owner, looked up by id
 - [S3 cluster roots](operations/s3-cluster-roots.md): deployment, recovery and maintenance with the server stopped
 - [Serve a graph shallow clone](operations/shallow-clone-server.md): a server on an empty root over another cluster root, with `--base`
-- [Upgrade from 0.13 to 0.14](operations/upgrade-0.14.md): checklist, YAML and CLI replacements
-- [Storage-format upgrades](operations/upgrade.md)
+- [Storage requirements, rebuild and cluster cutover](operations/upgrade.md)
 
 ## Releases and internals
 
-For safer server replacement, crash recovery and the steps to move a cluster,
-see the [0.18.0 highlights and upgrade steps](../releases/v0.18.0-overview.md).
+- [Archived 0.13 to 0.14 checklist](operations/upgrade-0.14.md)
+
 The [November 20–December 4 changelog](../releases/2026-11-20-to-2026-12-04.md)
 covers all four stable releases in that period. Browse the [release notes](../releases/)
 for other versions.

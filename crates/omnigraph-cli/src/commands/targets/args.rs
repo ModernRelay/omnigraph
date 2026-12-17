@@ -68,13 +68,6 @@ pub(crate) enum ConfigCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Preserve matching unfinished managed operations from an old deployment folder.
-    RecoverOperations {
-        #[arg(long)]
-        source: std::path::PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
 }
 
 #[derive(Debug, Subcommand)]

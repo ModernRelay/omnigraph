@@ -90,6 +90,11 @@ exits 2. Their effects are not scoped to one write's storage keys.
 
 ## Restart after a failure
 
+If inspection reports `unsupported_state_lock_version`, keep the lock in
+place and use a build that reads its version. A missing, malformed or
+duplicate version, or a malformed record at a supported version, gives
+`invalid_state_lock`. Neither diagnostic proves the owner stopped.
+
 On S3 roots a server's cluster lock carries a lease, so an orchestrator can
 restart a failed server with no operator step. Set its restart policy to
 restart on failure (Railway `ON_FAILURE`, Kubernetes `restartPolicy: Always`).

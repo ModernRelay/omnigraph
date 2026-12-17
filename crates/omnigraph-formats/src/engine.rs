@@ -3,16 +3,11 @@
 pub const TRAVERSAL_MAGIC: &[u8; 8] = b"OGCSRIDX";
 
 formats! {
-    schema_ir("graph.schema_ir", "omnigraph-compiler", Nested("schema contract IR or _schema.ir.json"), Json("ir_version"), Immutable) {
-        V2 = 2 => ["validate"], ["accept without features"], [Gap("writer specimen")];
-        V4 = 4 => ["validate"], [], [Synthetic("merged_edge_key_number_is_accepted_on_load_and_never_emitted"), Gap("original keyed schema")];
+    schema_ir("graph.schema_ir", "omnigraph-compiler", Nested("schema contract IR"), Json("ir_version"), Immutable) {
         V5 = 5 => ["validate"], ["accept with features"], [Gap("writer specimen")];
     }
     schema_identity("graph.schema_identity", "omnigraph-engine", Nested("schema contract identity"), Custom("schema_identity_version"), Immutable) {
         V2 = 2 => ["validate"], ["accept"], [Gap("writer specimen")];
-    }
-    schema_state("graph.schema_state", "omnigraph-engine", Graph("__schema_state.json"), Json("format_version"), Immutable) {
-        V2 = 2 => ["convert"], [], [Predecessor("release-0.11.0", "genuine_v0_11_0_storage_upgrade_preserves_history")];
     }
     traversal_index("graph.traversal_index", "omnigraph-engine", Graph("__graph_index/csr-current.bin"), MagicU32(super::TRAVERSAL_MAGIC), Derived) {
         V3 = 3 => ["load"], ["optimize"], [Gap("writer specimen")];

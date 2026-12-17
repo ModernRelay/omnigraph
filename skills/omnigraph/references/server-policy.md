@@ -96,7 +96,7 @@ create`, `branch delete`, `branch merge`, `commit publish` and `commit drop`
 with no request target, name or params, and `load csv` with the request
 `branch` as its target. Branch and commit statements return branch outcomes, not ordinary data-mutation receipts; see
 [branch statements](changes.md#branch-statements). `/schema` reports the graph's
-physical `system_columns`; GQ uses `@id`/`@src`/`@dst` on either storage vintage.
+physical `system_columns`; GQ uses `@id`/`@src`/`@dst`.
 
 `/readyz` is unauthenticated and contains no graph names. It identifies the
 applied revision this process booted from, reports `ready: false`/HTTP 503 while

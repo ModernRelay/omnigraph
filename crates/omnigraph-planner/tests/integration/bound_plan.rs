@@ -163,6 +163,7 @@ fn saved_plan_version_refuses_both_legacy_and_future_readers() {
     for version in [BOUND_PLAN_VERSION - 1, BOUND_PLAN_VERSION + 1] {
         let mut other = encoded.clone();
         other["bound_plan_version"] = serde_json::json!(version);
+        other["body"] = serde_json::json!({"unfamiliar": true});
         let error = serde_json::from_value::<BoundPlan>(other).unwrap_err();
         assert!(
             error
@@ -171,6 +172,11 @@ fn saved_plan_version_refuses_both_legacy_and_future_readers() {
             "{error}"
         );
     }
+    let duplicate = format!(
+        r#"{{"bound_plan_version":0,"bound_plan_version":{BOUND_PLAN_VERSION},"body":{{}}}}"#
+    );
+    let error = serde_json::from_str::<BoundPlan>(&duplicate).unwrap_err();
+    assert!(error.to_string().contains("duplicate field"), "{error}");
     let mut missing_distinct = encoded.clone();
     let aggregate = missing_distinct["body"]["plan"]["slots"]
         .as_array_mut()

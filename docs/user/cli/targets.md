@@ -319,32 +319,18 @@ Update the CLI or remove the fields. Retired fields always refuse: `operator`, `
 
 ## Upgrade from the old format
 
-For released **0.13 → 0.14**, follow the [upgrade checklist](../operations/upgrade-0.14.md)
-with paired YAML and commands. Old resource-binding `profiles` become `targets`;
-new profiles hold managed sign-in settings. There is no config importer.
+Keep the original configuration, operator home, credentials, keys and journals
+together. Resolve uncertain writes and pending lifecycle requests with the CLI
+that recorded them. Use that build to complete interrupted renames. Never
+discard local evidence to make a request run again.
 
-For intermediate 0.14 formats, replace `connections`/account targets with profiles,
-target `connection` with `profile`, and `defaults.connection` with `defaults.profile`.
-Flatten each `auth` to one provider and remove `default_auth`. Split identities into
-separate profiles or server targets; reinstall stored server tokens with
-`credentials set --target NAME --stdin`. Use `login --create-profile NAME` for setup.
-Old `--connection`, `--auth`, `config rename-auth`, `target register` and
-`login --register` refuse. Remove alias `args`/`format`; use explicit `--as` for direct actors.
+The current CLI refuses adjacent `.bindings.json` files and requires version 2
+for its private authentication bindings. It does not import old folder contexts
+or lifecycle journals. If the CLI reports `legacy_lifecycle_custody`, stop and
+reconcile the retained records with the original build and identity.
 
-Preserve old homes and journals; config replacement changes no graph data. Finish
-interrupted old server renames with the previous CLI's `config recover-rename`.
-The new CLI refuses incompatible journals; compatible profile renames can recover.
-
-For version-2 folder contexts carrying an organization ID, recover lifecycle evidence:
-```bash
-omnigraph config recover-operations --source /path/to/old-workspace --profile work --json
-```
-
-It verifies API/organization against `.omnigraph` evidence, durably copies matching
-pending/accepted records, then retires originals. Conflicts refuse; preserve both
-copies. It neither converts config nor submits operations. Resume with the original
-verified principal/key; observe accepted IDs. Exclude older CLIs after migration.
-
-The version-1 context shipped in 0.13 lacks an organization ID and is unsupported.
-Settle its pending/accepted work with the originating build before cutover; preserve
-identity, keys and journals. Never edit versions or invent identity fields to import.
+Set up a fresh operator home with a version-1 configuration. Profiles select
+managed sign-in settings and targets select resources. Use one inline `auth`
+provider per profile or server target. Run `login --create-profile NAME` for
+managed setup or `credentials set --target NAME --stdin` to install a server
+token. Check `config validate` and `target inspect NAME` before issuing writes.

@@ -1,4 +1,4 @@
-//! Public output/diagnostic types and internal state/sidecar/approval
+//! Public output/diagnostic types and internal state/approval
 //! models (moved verbatim from lib.rs in the modularization).
 
 use super::*;
@@ -625,7 +625,6 @@ impl AdmissionStamp {
     }
 }
 
-// Historical audit sections survive explicit v1 conversion as data only.
 // No approval or recovery sidecar authorizes a deployment operation.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -722,42 +721,6 @@ impl ClusterState {
     pub(crate) fn outstanding_deployment_id(&self) -> Option<&str> {
         self.outstanding.as_ref().map(|pending| pending.id.as_str())
     }
-}
-
-/// Recovery-intent record for a graph-moving apply operation (RFC 0004).
-/// Written under the state lock before the engine call that can create or
-/// move a graph manifest; deleted only after the cluster state CAS that
-/// records the outcome lands. The sweep (§D3) classifies survivors.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RecoverySidecar {
-    pub(crate) schema_version: u32,
-    pub(crate) operation_id: String,
-    pub(crate) started_at: String,
-    #[serde(default)]
-    pub(crate) actor: Option<String>,
-    pub(crate) kind: RecoverySidecarKind,
-    pub(crate) graph_id: String,
-    pub(crate) graph_uri: String,
-    #[serde(default)]
-    pub(crate) observed_manifest_version: Option<u64>,
-    #[serde(default)]
-    pub(crate) expected_manifest_version: Option<u64>,
-    pub(crate) desired_schema_digest: String,
-    #[serde(default)]
-    pub(crate) state_cas_base: Option<String>,
-    /// For graph_delete: the approval this operation consumes; lets a sweep
-    /// roll-forward consume it too.
-    #[serde(default)]
-    pub(crate) approval_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RecoverySidecarKind {
-    GraphCreate,
-    SchemaApply,
-    GraphDelete,
 }
 
 #[cfg(test)]

@@ -197,26 +197,10 @@ pub fn plan_schema_migration(
         .into());
     }
     validate_evolution_identity(accepted, desired)?;
-    let system_columns = accepted.system_columns();
-    if desired.system_columns() != system_columns {
-        return Err(crate::error::SchemaIdentityError::Resolution(format!(
-            "migration planning requires matching system column spellings (accepted {}, desired {}); \
-             the vintage never changes under evolution",
-            system_columns.id,
-            desired.system_columns().id
-        ))
-        .into());
-    }
     let mut steps = Vec::new();
     plan_interfaces(&accepted.interfaces, &desired.interfaces, &mut steps);
-    plan_nodes(&accepted.nodes, &desired.nodes, &mut steps, system_columns);
-    plan_edges(
-        &accepted.nodes,
-        &accepted.edges,
-        &desired.edges,
-        &mut steps,
-        system_columns,
-    );
+    plan_nodes(&accepted.nodes, &desired.nodes, &mut steps);
+    plan_edges(&accepted.nodes, &accepted.edges, &desired.edges, &mut steps);
 
     if steps.is_empty() && accepted != desired {
         steps.push(SchemaMigrationStep::UnsupportedChange {
@@ -426,12 +410,7 @@ fn plan_interfaces(
     }
 }
 
-fn plan_nodes(
-    accepted: &[NodeIR],
-    desired: &[NodeIR],
-    steps: &mut Vec<SchemaMigrationStep>,
-    system_columns: super::schema_ir::SystemColumns,
-) {
+fn plan_nodes(accepted: &[NodeIR], desired: &[NodeIR], steps: &mut Vec<SchemaMigrationStep>) {
     let accepted_by_id = accepted
         .iter()
         .map(|node| (node.type_id, node))
@@ -498,7 +477,6 @@ fn plan_nodes(
             &node.constraints,
             &dropped,
             steps,
-            system_columns,
         );
     }
 
@@ -521,7 +499,6 @@ fn plan_edges(
     accepted: &[EdgeIR],
     desired: &[EdgeIR],
     steps: &mut Vec<SchemaMigrationStep>,
-    system_columns: super::schema_ir::SystemColumns,
 ) {
     let accepted_by_id = accepted
         .iter()
@@ -619,7 +596,6 @@ fn plan_edges(
             &edge.constraints,
             &dropped,
             steps,
-            system_columns,
         );
     }
 
@@ -906,7 +882,6 @@ fn plan_constraints(
     desired: &[ConstraintIR],
     dropped: &HashSet<StablePropertyId>,
     steps: &mut Vec<SchemaMigrationStep>,
-    system_columns: super::schema_ir::SystemColumns,
 ) {
     let desired_map = desired
         .iter()
@@ -946,7 +921,7 @@ fn plan_constraints(
                 let step = SchemaMigrationStep::AddConstraint {
                     type_kind,
                     type_name: type_name.to_string(),
-                    constraint: constraint_from_ir(&constraint, system_columns),
+                    constraint: constraint_from_ir(&constraint),
                 };
                 if !steps.contains(&step) {
                     steps.push(step);
@@ -957,7 +932,7 @@ fn plan_constraints(
                 let step = SchemaMigrationStep::AddConstraint {
                     type_kind,
                     type_name: type_name.to_string(),
-                    constraint: constraint_from_ir(&constraint, system_columns),
+                    constraint: constraint_from_ir(&constraint),
                 };
                 if !steps.contains(&step) {
                     steps.push(step);
@@ -967,7 +942,7 @@ fn plan_constraints(
                 entity: format!("{}:{}", schema_type_kind_key(type_kind), type_name),
                 reason: format!(
                     "adding constraint '{}' to '{}' is not supported in schema migration v1",
-                    constraint_from_ir(&constraint, system_columns),
+                    constraint_from_ir(&constraint),
                     type_name
                 ),
                 code: None,
@@ -1340,91 +1315,27 @@ node Ticket {
         );
     }
 
-    /// A legacy-vintage accepted IR, built the way `Omnigraph::init` builds
-    /// one: an empty accept stripped of `system-columns`, then resolved.
-    fn legacy_ir(source: &str) -> crate::catalog::schema_ir::SchemaIR {
-        let empty = compile_schema_shape(&parse_schema("").unwrap()).unwrap();
-        let accepted = crate::catalog::schema_ir::into_legacy_vintage(
-            initialize_schema_ir(
-                SchemaIdentityDomain::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap(),
-                &empty,
-            )
-            .unwrap()
-            .schema_ir,
-        );
-        evolve(&accepted, source)
-    }
-
-    const LEGACY_KEYED: &str = r#"
-node Person { name: String @key }
-edge Knows: Person -> Person {
-    @key(@src, @dst)
-}
-"#;
-
-    /// Legacy graphs keyed on main carry ir_version 4 and no names; evolution
-    /// re-stamps them 5 + `edge-keys`, and gaining or losing edge keys moves
-    /// 2 ↔ 5 within one vintage.
     #[test]
-    fn plan_evolves_legacy_graphs_across_the_feature_number() {
-        let mut accepted = legacy_ir(LEGACY_KEYED);
-        accepted.features.clear();
-        accepted.ir_version = crate::catalog::schema_ir::SCHEMA_IR_VERSION_EDGE_KEYS;
-        validate_schema_ir(&accepted).unwrap();
-        let desired = evolve(
-            &accepted,
+    fn plan_preserves_system_columns_when_adding_or_removing_a_keyed_edge() {
+        let source = "node Person { name: String @key }";
+        let unkeyed = ir(source);
+        let keyed = evolve(
+            &unkeyed,
             r#"
-node Person { name: String @key extra: String? }
+node Person { name: String @key }
 edge Knows: Person -> Person {
     @key(@src, @dst)
 }
 "#,
         );
-        assert_eq!(
-            desired.ir_version,
-            crate::catalog::schema_ir::SCHEMA_IR_VERSION_FEATURES
-        );
-        assert_eq!(desired.system_columns(), accepted.system_columns());
-        let plan = plan_schema_migration(&accepted, &desired).unwrap();
-        assert!(plan.supported, "{plan:?}");
-        assert!(plan.steps.iter().any(|step| matches!(
-            step,
-            AddProperty { property_name, .. } if property_name == "extra"
-        )));
-
-        let unkeyed = legacy_ir("node Person { name: String @key }\n");
-        assert_eq!(
-            unkeyed.ir_version,
-            crate::catalog::schema_ir::SCHEMA_IR_VERSION
-        );
-        let keyed = evolve(&unkeyed, LEGACY_KEYED);
-        assert_eq!(
-            keyed.ir_version,
-            crate::catalog::schema_ir::SCHEMA_IR_VERSION_FEATURES
-        );
         let gained = plan_schema_migration(&unkeyed, &keyed).unwrap();
         assert!(gained.supported, "{gained:?}");
-        let unkeyed_again = evolve(&keyed, "node Person { name: String @key }\n");
-        assert_eq!(
-            unkeyed_again.ir_version,
-            crate::catalog::schema_ir::SCHEMA_IR_VERSION
-        );
+        let unkeyed_again = evolve(&keyed, source);
         let lost = plan_schema_migration(&keyed, &unkeyed_again).unwrap();
         assert!(lost.supported, "{lost:?}");
-    }
-
-    #[test]
-    fn plan_refuses_a_vintage_change() {
-        let accepted = legacy_ir("node Person { name: String @key }\n");
-        let desired = ir("node Person { name: String @key }\n");
-        assert_ne!(desired.system_columns(), accepted.system_columns());
-        let error = plan_schema_migration(&accepted, &desired)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("matching system column spellings"),
-            "{error}"
-        );
+        assert_eq!(keyed.ir_version, unkeyed.ir_version);
+        assert_eq!(unkeyed_again.ir_version, unkeyed.ir_version);
+        assert_eq!(unkeyed_again.features, unkeyed.features);
     }
 
     #[test]

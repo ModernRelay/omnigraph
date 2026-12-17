@@ -16,9 +16,9 @@ use arrow_array::{
 use arrow_schema::{DataType, SchemaRef};
 use base64::Engine;
 use lance::blob::BlobArrayBuilder;
+use omnigraph_compiler::SystemColumns;
 use omnigraph_compiler::catalog::{Catalog, EdgeType, NodeType};
 use omnigraph_compiler::types::PropType;
-use omnigraph_compiler::{SYSTEM_COLUMNS_LEGACY, SystemColumns};
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value as JsonValue;
@@ -2353,10 +2353,17 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
     where
         D: Deserializer<'de>,
     {
-        deserializer
-            .deserialize_any(UniqueJsonVisitor)
-            .map(UniqueJsonValue)
+        deserialize_unique_json(deserializer).map(UniqueJsonValue)
     }
+}
+
+/// A cluster record may be deserialized as part of a larger JSON object.
+/// Reject duplicate keys before a version probe could lose one of them.
+#[doc(hidden)]
+pub fn deserialize_unique_json<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<JsonValue, D::Error> {
+    deserializer.deserialize_any(UniqueJsonVisitor)
 }
 
 struct UniqueJsonVisitor;
@@ -2611,8 +2618,7 @@ fn push_strict_record(
     Ok(())
 }
 
-/// Place the envelope identity under the graph's physical spelling. Legacy
-/// graphs also accept `data.id`; current graphs reserve it for declared properties.
+/// The envelope owns identity. A declared property named `id` is ordinary data.
 fn place_identity(
     location: fmt::Arguments<'_>,
     data: &mut serde_json::Map<String, JsonValue>,
@@ -2620,16 +2626,13 @@ fn place_identity(
     properties: &HashMap<String, PropType>,
     system_columns: SystemColumns,
 ) -> Result<()> {
-    if system_columns != SYSTEM_COLUMNS_LEGACY
-        && data.contains_key("id")
-        && !properties.contains_key("id")
-    {
+    if data.contains_key("id") && !properties.contains_key("id") {
         return Err(OmniError::manifest(format!(
             "{location}: unknown input field 'id': move data.id to the top-level 'id' field; \
              data.id is only valid when the schema declares an 'id' property"
         )));
     }
-    if system_columns != SYSTEM_COLUMNS_LEGACY && data.contains_key(system_columns.id) {
+    if data.contains_key(system_columns.id) {
         return Err(OmniError::manifest(format!(
             "{location}: data field '{}' is reserved physical state; the entity id \
              is the top-level 'id' field",
@@ -2637,13 +2640,6 @@ fn place_identity(
         )));
     }
     if let Some(identity) = identity {
-        if system_columns == SYSTEM_COLUMNS_LEGACY && data.contains_key(system_columns.id) {
-            return Err(OmniError::manifest(format!(
-                "{location}: the entity id is given both as the top-level 'id' and \
-                 as data.{}",
-                system_columns.id
-            )));
-        }
         data.insert(system_columns.id.to_string(), JsonValue::String(identity));
     }
     Ok(())

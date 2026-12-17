@@ -730,6 +730,7 @@ async fn all_new_upsert_certifies_insert_absence_and_persists_it_in_history() {
     properties.remove(super::INSERT_ABSENCE_PROPERTY);
     properties.insert("lance.test_property".to_string(), "preserve-me".to_string());
     super::certify_insert_absence(
+        omnigraph_formats::Purpose("upsert"),
         &mut staged.transaction,
         base_version,
         ds.schema().field("id").unwrap().id,

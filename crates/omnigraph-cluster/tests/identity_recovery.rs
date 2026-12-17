@@ -15,7 +15,6 @@ use omnigraph_cluster::{
     AuthorityKind, DeploymentCaller, DeploymentLookup, GraphDeploymentResult,
     IdentityAuthorization, apply_deployment, authorize_apply_plan, deployment_status,
     force_unlock_storage_root, plan_config_dir_authorized, reconcile_deployment,
-    upgrade_deployment_ledger,
 };
 
 #[path = "../src/test_support.rs"]
@@ -221,19 +220,6 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
     let original = identity("principal:original");
     let recovery = identity("principal:recovery");
     let adopter = identity("principal:adopter");
-    let before_denied_conversion = file_bytes(dir.path());
-    let denied = Box::pin(upgrade_deployment_ledger(
-        root,
-        true,
-        &identity("principal:unpermitted"),
-    ))
-    .await
-    .unwrap_err();
-    assert_eq!(denied.code, "policy_denied");
-    assert!(
-        file_bytes(dir.path()) == before_denied_conversion,
-        "denied conversion must not change graph, ledger, catalog or admission bytes"
-    );
     let ledger_path = dir.path().join("__cluster/state.json");
     let original_state: serde_json::Value =
         serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();

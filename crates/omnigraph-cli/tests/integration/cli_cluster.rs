@@ -2978,6 +2978,43 @@ fn cluster_status_json_reports_missing_state() {
 }
 
 #[test]
+fn cluster_management_refuses_old_ledgers_before_reading_the_body() {
+    let temp = tempdir().unwrap();
+    write_cluster_config_fixture(temp.path());
+    let path = temp.path().join("__cluster/state.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for version in [1, 2, 3, 4, 6] {
+        let ledger = serde_json::json!({"version":version, "state_revision":41, "applied_revision":"invalid"}).to_string();
+        fs::write(&path, &ledger).unwrap();
+        for operation in ["plan", "observe", "status"] {
+            let mut command = cli();
+            command
+                .args(["cluster", operation, "--json", "--target"])
+                .arg(temp.path());
+            if operation != "status" {
+                command.arg("--config").arg(temp.path());
+            }
+            let report = parse_stdout_json(&output_failure(&mut command));
+            assert!(
+                report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|error| error["code"] == "unsupported_state_version"),
+                "{report}"
+            );
+            assert!(report.get("state_revision").is_none(), "{report}");
+            assert_ne!(
+                report["state_observations"]["state_revision"], 41,
+                "{report}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), ledger);
+            assert!(!temp.path().join("__cluster/lock.json").exists());
+        }
+    }
+}
+
+#[test]
 fn cluster_status_json_reports_applied_revision_and_exact_lock() {
     let temp = applied_knowledge_cluster();
     write_cluster_lock(temp.path(), "held-lock", "refresh");

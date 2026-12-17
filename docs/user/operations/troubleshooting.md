@@ -136,8 +136,8 @@ exit follows from the disposition:
 | 75 | `effects: none` with `retry`: the server refused before starting, as when the actor is busy. Honor `Retry-After` and bound any caller retry. |
 | 64 | The argument parser refused the command line before anything ran (`EX_USAGE`); an addressing refusal inside a command, such as two scope flags, exits 1. |
 
-Maintenance commands (`init`, `upgrade`, `optimize`, `index build`, `index rebuild`,
-`cleanup`, `schema upgrade-system-columns`), `cluster`, `policy`,
+Maintenance commands (`init`, `optimize`, `index build`, `index rebuild`,
+`cleanup`), `cluster`, `policy`,
 `target`, `credentials`, `mcp`, `studio` and the managed commands keep their own exits for now:
 their exit 1 does not by itself say that nothing changed, so read their report;
 `mcp` answers each relayed request with its own disposition.
@@ -206,7 +206,7 @@ A `409` is not one universal retry signal:
 
 ### Writer epoch
 
-A branch at storage format v17 or later carries a writer epoch, a number that starts at
+Each branch carries a writer epoch, a number that starts at
 0. A claim raises it by one and makes the claiming process the branch's
 owner; a claim by the process that already holds the epoch writes nothing.
 From then on, every publication to the branch, which is how a mutation, a
@@ -246,15 +246,15 @@ or limit error does not mean that a subset became visible. When
 `recovery_required` identifies an already published schema change, its table
 pins and accepted schema contract are durable together; only the process
 view may still need refresh. Reopen the graph read-write or restart its
-server rather than replaying the change. Legacy recovery sidecars require
-the original release, as described under [maintenance failures](#maintenance-failures).
+server before considering any retry.
 
 ## Storage-format mismatch
 
-If a graph was written by a different storage-format generation, the binary
-refuses to open it and names the required release line. Follow the qualified
-explicit routes in [Upgrading](upgrade.md) to preserve graph identity and history;
-normal open does not migrate or reset the graph.
+This build requires graph storage v20, schema IR v5 and cluster ledger v5.
+It refuses incompatible records. Keep the original root intact. Use the
+originating build to resolve outstanding operations and export each branch
+you need, then [rebuild](upgrade.md#rebuild) at a fresh root. The destination
+starts new history.
 
 Do not edit internal metadata or copy files from individual backing datasets
 between graph roots.
@@ -268,12 +268,15 @@ between graph roots.
 - A server restarted after a crash takes over its predecessor's leased S3 lock
   once the predecessor's heartbeats have been silent for a lease and a half
   (45 seconds by default). A lock with no lease (on a local or Azure root, or
-  an older binary's) requires prior-owner and accepted-I/O quiescence, exclusion of other
+  held by a direct CLI writer) requires prior-owner and accepted-I/O quiescence, exclusion of other
   admissions/unlocks, and its exact ID; follow
   [ownership transfer](../deployment.md#writer-topology).
 - Directory boot reads `cluster.yaml` to resolve storage, but served graph,
   query, and policy resources come from applied state. Submit configuration
   changes with `cluster apply --target` for live activation.
+- Retired `__cluster/recoveries/*.json` evidence blocks serving and writer
+  admission for the entire cluster. Keep the root intact. Use the original
+  build to reconcile interrupted operations before [cutover](upgrade.md#cluster-cutover).
 - By default one graph that cannot open is quarantined while healthy graphs
   serve. Use `--require-all-graphs` when partial startup is unacceptable.
 - `external_blob_base_overlaps_storage_root`: an `external_blobs` base lies
@@ -304,15 +307,13 @@ See [Operating a cluster](../clusters/index.md).
 
 ## Maintenance failures
 
-If `optimize`, `index build`, `index rebuild`, `cleanup` or `upgrade` cannot
+If `optimize`, `index build`, `index rebuild` or `cleanup` cannot
 write or flush its output, the CLI returns a failure without repeating the
 operation. An output failure does not undo completed work. Inspect the graph's
-state before another attempt; for an interrupted upgrade, follow the
-[upgrade recovery procedure](upgrade.md).
+state before another attempt.
 
-- Recovery required: reopen the graph read-write or restart its server. A
-  graph carrying a sidecar from a release before 0.12 must first be opened
-  read-write with that release (`omnigraph snapshot <graph>` is such an open).
+- Recovery required: reopen the graph read-write or restart its server. If the
+  graph has incompatible records, use the original build for recovery.
 - Foreign versions: `cleanup` lists Lance commits Omnigraph did not write
   under `foreign_versions`; no read or write uses them. See
   [foreign versions](cleanup-foreign-versions.md).

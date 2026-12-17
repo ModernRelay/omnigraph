@@ -2601,13 +2601,6 @@ fn native_tree_prefix(relative: &str) -> Result<String> {
         })
 }
 
-/// The `__manifest` arm's inventory, by main's stamp: the refs below the
-/// branch-row stamp, the rows at or above it.
-enum ManifestInventory {
-    Refs(NativeForkInventory),
-    Rows(ManifestTreeInventory),
-}
-
 /// The rows arm's inventory (RFC "Branch existence in the catalog" §The
 /// collector): the trees under `__manifest/tree/`, listed before main's latest
 /// rows so a create in flight is already a row; the rows, tags and ref files.
@@ -2619,20 +2612,13 @@ struct ManifestTreeInventory {
     ref_files: Vec<String>,
 }
 
-/// The rows arm's inventory of `__manifest` at `full_path`; `None` below the
-/// branch-row stamp, where the refs are the inventory.
-async fn manifest_tree_inventory(
-    db: &Omnigraph,
-    full_path: &str,
-) -> Result<Option<ManifestTreeInventory>> {
+async fn manifest_tree_inventory(db: &Omnigraph, full_path: &str) -> Result<ManifestTreeInventory> {
     let mut dataset = db
         .storage()
         .open_dataset_head(full_path, None)
         .await?
         .into_dataset();
-    if !crate::db::manifest::has_branch_rows(&dataset) {
-        return Ok(None);
-    }
+    crate::db::manifest::migrations::guard_stamp(&dataset)?;
     let root = dataset
         .branch_location()
         .find_main()
@@ -2644,7 +2630,6 @@ async fn manifest_tree_inventory(
         .object_store(None)
         .await
         .map_err(OmniError::storage)?;
-    let archive_suffix = format!("/{}", crate::branch_control::RETIRED_BRANCH_ARCHIVE);
     let mut trees = std::collections::BTreeSet::new();
     let mut listed = std::collections::BTreeSet::new();
     let mut files = store.read_dir_all(&tree, None);
@@ -2659,13 +2644,8 @@ async fn manifest_tree_inventory(
                     "cleanup listed native tree object outside '{tree}'"
                 ))
             })?;
-        match relative.strip_suffix(&archive_suffix) {
-            Some(branch) => trees.insert(branch.to_string()),
-            None => {
-                native_tree_prefix(relative)?;
-                listed.insert(native_tree_candidates(relative))
-            }
-        };
+        native_tree_prefix(relative)?;
+        listed.insert(native_tree_candidates(relative));
     }
     // A ref follows its registration. Snapshot every candidate key before
     // reloading main so a concurrently created branch cannot lose its ref.
@@ -2675,18 +2655,15 @@ async fn manifest_tree_inventory(
         .await
         .map_err(OmniError::storage)?;
     let rows = crate::db::manifest::BranchRows::decode(dataset.manifest())?;
-    let incarnations_only = crate::db::manifest::migrations::guard_stamp(&dataset)?
-        >= crate::db::manifest::migrations::CLEANUP_RELEASE_STAMP;
+    crate::db::manifest::migrations::guard_stamp(&dataset)?;
     let can_remove_tree = |native: &str| {
-        !incarnations_only
-            || crate::branch_names::split_native_branch_name(native)
-                .1
-                .is_some()
+        crate::branch_names::split_native_branch_name(native)
+            .1
+            .is_some()
     };
     // An unregistered bare prefix can acquire a valid descendant between
     // release and deletion. A fresh graph only owns incarnation-named trees,
     // and no legal logical name can nest under such a path.
-    trees.retain(|native| can_remove_tree(native));
     for candidates in listed {
         let row_named = candidates
             .iter()
@@ -2705,13 +2682,13 @@ async fn manifest_tree_inventory(
         .into_values()
         .filter_map(|tag| tag.branch)
         .collect();
-    Ok(Some(ManifestTreeInventory {
+    Ok(ManifestTreeInventory {
         trees,
         live: rows.live().cloned().collect(),
         retired: rows.retired().map(str::to_string).collect(),
         tagged,
         ref_files,
-    }))
+    })
 }
 
 /// The inventoried tree a Lance base path lies in, the longest tree name the
@@ -2901,17 +2878,6 @@ async fn remove_manifest_tree(
             Err(error) => return Err(OmniError::storage(error)),
         }
     }
-    match store
-        .delete(
-            &base
-                .clone()
-                .join(crate::branch_control::RETIRED_BRANCH_ARCHIVE),
-        )
-        .await
-    {
-        Ok(()) | Err(lance::Error::NotFound { .. }) => {}
-        Err(error) => return Err(OmniError::storage(error)),
-    }
     if !descendant_lives {
         match store.remove_dir_all(base).await {
             Ok(()) | Err(lance::Error::NotFound { .. }) => {}
@@ -2925,24 +2891,11 @@ async fn native_fork_inventory(
     dataset: &lance::Dataset,
     before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<NativeForkInventory> {
-    let mut refs = crate::branch_control::list_all_branch_contents(dataset).await?;
+    let refs = crate::branch_control::list_all_branch_contents(dataset).await?;
     let active_refs = refs
         .keys()
         .cloned()
         .collect::<std::collections::HashSet<_>>();
-    for (branch, archived) in
-        crate::branch_control::list_archived_manifest_branches(dataset).await?
-    {
-        if refs
-            .get(&branch)
-            .is_some_and(|active| active.identifier != archived.identifier)
-        {
-            return Err(OmniError::manifest_conflict(format!(
-                "native ref and retirement archive disagree for '{branch}'"
-            )));
-        }
-        refs.entry(branch).or_insert(archived);
-    }
     let tagged = dataset
         .tags()
         .list()
@@ -2979,22 +2932,6 @@ async fn native_fork_inventory(
                     "cleanup listed native tree object outside '{tree}'"
                 ))
             })?;
-        if file.location.filename() == Some(crate::branch_control::RETIRED_BRANCH_ARCHIVE) {
-            let suffix = format!("/{}", crate::branch_control::RETIRED_BRANCH_ARCHIVE);
-            let branch = relative.strip_suffix(&suffix).ok_or_else(|| {
-                OmniError::manifest_conflict("retirement archive has no native tree")
-            })?;
-            if !refs.contains_key(branch) {
-                return Err(OmniError::manifest_conflict(format!(
-                    "retirement archive for '{branch}' appeared during tree inventory"
-                )));
-            }
-            trees.insert(branch.to_string());
-            if before_timestamp.is_some_and(|cutoff| file.last_modified >= cutoff) {
-                age_retained.insert(branch.to_string());
-            }
-            continue;
-        }
         let matching_refs = refs
             .keys()
             .filter(|branch| {
@@ -3079,7 +3016,7 @@ decide_seam! {
 }
 
 struct NativeForkReconciliationPlan {
-    manifest: Option<ManifestInventory>,
+    manifest: Option<ManifestTreeInventory>,
     tables: Vec<(String, String, String, NativeForkInventory)>,
     stats: BranchReconcileStats,
 }
@@ -3108,18 +3045,8 @@ async fn prepare_native_fork_reconciliation(
         tables: Vec::new(),
         stats: BranchReconcileStats::default(),
     };
-    let manifest_inventory = async {
-        let full_path = crate::db::manifest::manifest_uri(db.root_uri());
-        if let Some(inventory) = manifest_tree_inventory(db, &full_path).await? {
-            return Ok(ManifestInventory::Rows(inventory));
-        }
-        let handle = db.storage().open_dataset_head(&full_path, None).await?;
-        crate::branch_control::archive_retired_manifest_branches(handle.dataset()).await?;
-        native_fork_inventory(handle.dataset(), before_timestamp)
-            .await
-            .map(ManifestInventory::Refs)
-    }
-    .await;
+    let full_path = crate::db::manifest::manifest_uri(db.root_uri());
+    let manifest_inventory = manifest_tree_inventory(db, &full_path).await;
     match manifest_inventory {
         Ok(inventory) => plan.manifest = Some(inventory),
         Err(error) => plan
@@ -3277,36 +3204,20 @@ async fn reconcile_frozen_native_forks(
         collect_native_forks(db, &full_path, &table_key, inventory, retained, &mut stats).await;
     }
     let full_path = crate::db::manifest::manifest_uri(db.root_uri());
-    match frozen.manifest {
-        Some(ManifestInventory::Refs(inventory)) => {
-            let mut retained = plan.protected_manifest_branches.clone();
-            retained.extend(inventory.tagged.iter().cloned());
-            collect_native_forks(
-                db,
-                &full_path,
-                "__manifest",
-                inventory,
-                retained,
-                &mut stats,
-            )
-            .await;
+    if let Some(inventory) = frozen.manifest {
+        if let Err(error) = collect_manifest_trees(
+            db,
+            &full_path,
+            inventory,
+            plan.protected_manifest_branches.clone(),
+            &mut stats,
+        )
+        .await
+        {
+            stats
+                .failures
+                .push(("__manifest".to_string(), error.to_string()));
         }
-        Some(ManifestInventory::Rows(inventory)) => {
-            if let Err(error) = collect_manifest_trees(
-                db,
-                &full_path,
-                inventory,
-                plan.protected_manifest_branches.clone(),
-                &mut stats,
-            )
-            .await
-            {
-                stats
-                    .failures
-                    .push(("__manifest".to_string(), error.to_string()));
-            }
-        }
-        None => {}
     }
     Ok(stats)
 }

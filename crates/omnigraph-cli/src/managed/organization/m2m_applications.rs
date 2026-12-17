@@ -696,14 +696,19 @@ impl Journal {
         let organization = custody::Journal::open(input, binding, api)?;
         let directory = organization.directory().to_owned();
         let identity = organization.identity().map(str::to_owned);
-        let records: Vec<Record> = files::read(&directory, RECORDS, MAX_BYTES)
-            .map_err(|_| custody_failure())?
-            .unwrap_or_default();
+        let records: Vec<Record> = files::read(
+            &directory,
+            RECORDS,
+            MAX_BYTES,
+            crate::local_record::Records::List(&omnigraph_formats::cli::m2m::FORMAT),
+            "resume",
+        )
+        .map_err(|_| custody_failure())?
+        .unwrap_or_default();
         let mut keys = BTreeSet::new();
         if records.len() > MAX_RECORDS
             || records.iter().any(|record| {
-                record.version != omnigraph_formats::cli::m2m::V1
-                    || canonical_origin(&record.api).is_err()
+                canonical_origin(&record.api).is_err()
                     || organization_id(&record.organization_id).is_err()
                     || !plain(&record.principal_id, 1024)
                     || !plain(&record.owner_profile, 1024)
@@ -764,8 +769,15 @@ impl Journal {
                 progress: progress.clone(),
             }),
         }
-        files::save(&self.directory, RECORDS, &self.records, MAX_BYTES)
-            .map_err(|_| custody_failure())
+        files::save(
+            &self.directory,
+            RECORDS,
+            &self.records,
+            MAX_BYTES,
+            crate::local_record::Records::List(&omnigraph_formats::cli::m2m::FORMAT),
+            "record",
+        )
+        .map_err(|_| custody_failure())
     }
 }
 

@@ -38,8 +38,8 @@ Omitting `storage:` never sends writes to the source directory.
 
 Registered direct targets pin a local `file://` URI. Inline direct targets
 accept local paths and `file://` URIs and, with the server stopped, an inline
-`s3://` cluster root for `cluster plan`, `apply`, `status`, `force-unlock` and
-`upgrade-ledger` and for direct maintenance with `--graph` (region from
+`s3://` cluster root for `cluster plan`, `apply`, `status`, and `force-unlock`
+and for direct maintenance with `--graph` (region from
 `AWS_REGION` or `AWS_DEFAULT_REGION`; see
 [S3 cluster roots](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/s3-cluster-roots.md)); an
 inline `s3://` graph, without `--graph`, serves the direct reads and `init`,
@@ -51,7 +51,10 @@ If release is unconfirmed, compare the apply's admission ID with the current
 holder before taking any recovery action. Reading a recorded deployment ID
 leaves the lock unchanged. `cluster plan` and
 `cluster status` only observe the lock, and `cluster status --json` reports the
-current holder's `lock_id`. Before the next writer or the server starts,
+current holder's `lock_id`. If inspection reports `unsupported_state_lock_version`,
+leave the lock in place and find a compatible build. Treat `invalid_state_lock`
+as unreadable lock data. Neither result establishes that the owner stopped.
+Before the next writer or the server starts,
 establish that the holder has stopped and its I/O has settled, then release
 that exact ID with `cluster force-unlock`. Never release a lock you only
 observed. Every other command (`mutate`, `branch create|delete|merge`, `commit
@@ -160,10 +163,15 @@ original root named in the error. Reconcile the same ID there if it is still
 outstanding. If the original root is missing, stop writers, settle prior I/O,
 and restore the backup at the original path before checking the ID.
 
-Create a fresh cluster root for ledger v5. Use the originating build to
-operate older roots. The current release stamps
+Cluster inspection, deployment and serving require ledger v5. On
+`unsupported_state_version`, preserve the root and use its originating build.
+There is no in-place conversion. Use a fresh root for a new deployment.
+Retired `__cluster/recoveries/*.json` evidence blocks serving and writer admission
+for the whole cluster. Resolve it with the original build. Never remove evidence
+to force startup.
+The current release stamps
 `state.json` for every writer admission and `operations.json` before serving.
-Managed claims require graph storage format 19 or later. The serving admission
+Managed graphs require storage v20 and schema IR v5. The serving admission
 claims each graph's `main` before accepting writes.
 To publish directly on a stopped cluster's claimed `main`, pass `--claim`
 to the direct command and supply an actor permitted `branch_claim` when
@@ -211,10 +219,9 @@ changing any target or directory. Delete/undo require the selected cluster;
 Lifecycle pending and accepted identities live under the operator home's
 `lifecycle/`, partitioned by API and organization. Retry an uncertain request
 with the same principal, exact arguments and key. Accepted history is bounded;
-full custody refuses instead of evicting evidence. Preserve old journals and
-preserve matching legacy folder evidence explicitly with `config recover-operations
---source DIR --profile work`. This does not convert configuration or
-submit operations; resume with the original verified principal and original key.
+full custody refuses instead of evicting evidence. Preserve old journals.
+Reconcile unresolved requests with the original CLI, principal and key.
+This CLI does not import old folder records.
 
 Managed graph commands acquire missing identity credentials without replaying
 submitted mutations. Credential issuance grants connectivity, not graph
