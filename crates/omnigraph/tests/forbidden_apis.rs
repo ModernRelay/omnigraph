@@ -63,7 +63,7 @@
 //! exposes only staged primitives + reads and there is no separate inline
 //! residual surface. Vector index creation uses pinned Lance's full-table
 //! `execute_uncommitted` path inside `stage_create_indices`; `delete` likewise
-//! migrated to `stage_delete` in MR-A (Lance 7.0 #6658).
+//! goes through `stage_delete`.
 //! The dead legacy methods
 //! (trait `append_batch` / `merge_insert_batches`, inherent
 //! `merge_insert_batch{,es}`, `create_{btree,inverted}_index`) were
@@ -104,8 +104,8 @@ const FORBIDDEN_PATTERNS: &[&str] = &[
     "Dataset::truncate_table",
     "Dataset::restore",
     // Raw dataset OPENS — all reads must route through
-    // `Snapshot::open_lance_dataset` (the held-handle cache + shared Session,
-    // Fix 3). Only the instrumented opener
+    // `Snapshot::open_lance_dataset` (the held-handle cache and the shared Session).
+    // Only the instrumented opener
     // (`omnigraph-core/instrumentation.rs`) and the storage/manifest layers (allow-listed below)
     // open datasets directly; forbidding these in the read/exec layer keeps a
     // future read from silently bypassing the cache.
@@ -276,7 +276,7 @@ write_surfaces! {
     "db/omnigraph.rs" => WriteProtocol::TestOnly => ["failpoint_publish_table_head_without_index_rebuild_for_test", "init_with_legacy_system_columns_for_tests"],
     "db/omnigraph.rs" => OPTIMIZE_V9 => ["optimize_as"],
     "db/omnigraph.rs" => WriteProtocol::PhysicalOnly => ["cleanup_as"],
-    "db/omnigraph.rs" => WriteProtocol::NativeRefControl => ["branch_create", "branch_create_as", "branch_create_from", "branch_create_from_as", "branch_delete", "branch_delete_as"],
+    "db/omnigraph.rs" => WriteProtocol::NativeRefControl => ["branch_create", "branch_create_as", "branch_create_from", "branch_create_from_as", "branch_delete", "branch_delete_as", "branch_delete_merged_as"],
 }
 
 // Every public async inherent Omnigraph or Session method (wherever its impl
@@ -4124,7 +4124,7 @@ fn native_branch_controls_use_post_gate_captures_not_handle_refreshes() {
     for function_name in [
         "branch_create_as",
         "branch_create_from_impl",
-        "branch_delete_as",
+        "branch_delete_impl",
         "delete_captured_branch_storage",
     ] {
         let function = functions
@@ -4140,7 +4140,7 @@ fn native_branch_controls_use_post_gate_captures_not_handle_refreshes() {
     for (function_name, capture_method) in [
         ("branch_create_as", "capture_branch_control_source"),
         ("branch_create_from_impl", "capture_branch_control_source"),
-        ("branch_delete_as", "open_coordinator_for_branch"),
+        ("branch_delete_impl", "open_coordinator_for_branch"),
     ] {
         let function = functions
             .get(function_name)
@@ -4196,7 +4196,7 @@ fn native_branch_controls_use_post_gate_captures_not_handle_refreshes() {
     for function_name in [
         "branch_create_as",
         "branch_create_from_impl",
-        "branch_delete_as",
+        "branch_delete_impl",
         "delete_captured_branch_storage",
     ] {
         let function = functions

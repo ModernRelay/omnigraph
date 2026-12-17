@@ -1,6 +1,5 @@
-//! Shared HTTP wire DTOs (RFC-009 Phase 2) — moved from
-//! omnigraph-server's api module so server and CLI share one definition
-//! and one engine-result -> DTO mapping per verb. Plain serde/utoipa
+//! Shared HTTP wire DTOs (RFC-009), so that the server and the CLI share one
+//! definition and one engine-result -> DTO mapping per verb. Plain serde/utoipa
 //! types; no transport, no server internals.
 
 use omnigraph::db::{
@@ -604,7 +603,8 @@ pub struct BranchMergeRequest {
     pub source: String,
     /// Target branch that will receive the merge. Defaults to `main`.
     pub target: Option<String>,
-    /// Delete the source branch after a successful merge. The deletion runs
+    /// Delete the source branch after a successful merge, unless it took a commit
+    /// the merge does not hold (`precondition_failed`). The deletion runs
     /// under its own `branch_delete` policy check; a refusal or failure is
     /// reported via `branch_deleted` / `branch_delete_error_details` on the response
     /// and never fails the already-landed merge.
@@ -4218,7 +4218,7 @@ pub fn read_target_output(target: &ReadTarget) -> ReadTargetOutput {
     }
 }
 
-// ─── MR-668 — management endpoint shapes ──────────────────────────────────
+// ─── Management endpoint shapes ───────────────────────────────────────────
 
 /// One entry in the response from `GET /graphs`. Cluster operators
 /// consume this list to discover which graphs the server is currently

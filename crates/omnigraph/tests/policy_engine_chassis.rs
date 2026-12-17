@@ -1,12 +1,12 @@
-//! Engine-layer policy enforcement (MR-722 chassis core, PR #2 + PR #3).
+//! Engine-layer policy enforcement.
 //!
 //! These tests exercise `Omnigraph::with_policy()` + every `_as` writer
 //! via the SDK directly — *no HTTP layer involved*. They're the proof
 //! that engine-layer enforcement works for embedded callers and CLI
 //! direct-engine writes, not just server requests.
 //!
-//! PR #2 wired `apply_schema_as`. PR #3 fans the same `enforce()` call
-//! out to the remaining six writers — `mutate_as`, `load_as`,
+//! The same `enforce()` call guards `apply_schema_as` and the other six
+//! writers — `mutate_as`, `load_as`,
 //! `ingest_as`, `branch_create_as` / `branch_create_from_as`,
 //! `branch_delete_as`, `branch_merge_as`. The maintenance entry points —
 //! `optimize_as`, `ensure_indices_as` / `ensure_indices_on_as`,
@@ -321,7 +321,7 @@ async fn runtime_binding_views_share_engine_authority_and_keep_policy_immutable(
 
 #[tokio::test]
 async fn apply_schema_without_actor_when_policy_is_installed_denies() {
-    // MR-722 footgun guard: if a PolicyChecker is installed AND the
+    // Footgun guard: if a PolicyChecker is installed AND the
     // call site forgets to pass an actor, enforce() fails hard. Silent
     // bypass via "I forgot the actor" is exactly what the gate is
     // here to prevent.
@@ -350,7 +350,7 @@ async fn apply_schema_without_policy_still_works() {
     // Baseline: when no policy is installed (the embedded/dev default),
     // apply_schema and apply_schema_as both work regardless of whether
     // an actor is passed. The enforce() gate is a strict no-op in this
-    // shape — proves PR #2 doesn't regress the no-policy path.
+    // shape.
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
@@ -361,9 +361,9 @@ async fn apply_schema_without_policy_still_works() {
         .expect("no policy → no enforcement → apply succeeds");
 }
 
-// ─── PR #3 writer fan-out ─────────────────────────────────────────────────
+// ─── Writer fan-out ───────────────────────────────────────────────────────
 //
-// One allow + one deny test per newly-wired writer. The allow case
+// One allow + one deny test per writer. The allow case
 // proves the enforce scope is correctly shaped (i.e. doesn't reject a
 // legit actor whose policy permit matches the engine-side scope). The
 // deny case proves the gate actually fires for an unauthorized actor.

@@ -1,4 +1,4 @@
-//! Merge-pair truth table (MR-786).
+//! Merge-pair truth table.
 //!
 //! Enumerates every `(left_op, right_op)` cell from the graph operation
 //! vocabulary `{noop, addNode, removeNode, addEdge, removeEdge,
@@ -45,7 +45,7 @@
 //! commits on a single branch and is therefore not applicable to pure
 //! three-way `branch_merge` cells. Each cell records
 //! [`LanceOutcome::NotApplicable`] for now; the placeholder column keeps
-//! the data shape ready for the DST harness in MR-784 to populate.
+//! the data shape ready for a DST harness to populate.
 
 use crate::helpers;
 
@@ -133,7 +133,7 @@ async fn bootstrap(dir: &tempfile::TempDir) -> Session {
 
 // ─── Op vocabulary ──────────────────────────────────────────────────────────
 
-/// The graph operation vocabulary named in MR-786.
+/// The graph operation vocabulary.
 ///
 /// Exhaustiveness on this enum is what makes adding a new op a compile-time
 /// failure in [`build_case`]. The ticket asks for nine variants even though
@@ -304,7 +304,7 @@ async fn apply(db: &Session, branch: &str, action: Apply) {
 /// Lance-level conflict outcome (per the addendum's second axis). Pure
 /// graph `branch_merge` is three-way and does not race per-table commits,
 /// so every cell here records `NotApplicable`. The variants exist so the
-/// DST harness in MR-784 can extend the same table shape with cells that
+/// DST harness can extend the same table shape with cells that
 /// *do* cross Lance commit semantics (e.g. `Merge × Rewrite`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -404,7 +404,7 @@ struct MergeCase {
     expected: Expected,
     /// Lance-level second axis (see [`LanceOutcome`]). All pure-merge
     /// cells record `NotApplicable`; the field exists so the column shape
-    /// is in place for MR-784's DST harness, which extends the matrix
+    /// is in place for a DST harness that extends the matrix
     /// with cells that *do* cross Lance commit semantics.
     #[allow(dead_code)]
     lance: LanceOutcome,

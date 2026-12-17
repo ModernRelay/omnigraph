@@ -179,7 +179,7 @@ impl GraphCoordinator {
         let root = normalize_root_uri(root_uri)?;
         // The genesis graph commit is folded into the manifest init write, so
         // `__manifest` is the single source of graph lineage from version one
-        // (RFC-013 Phase 7).
+        // (RFC-013).
         ManifestCoordinator::init_commit(&root, catalog, contract, control_session, attempt).await
     }
 
@@ -615,11 +615,12 @@ impl GraphCoordinator {
         &mut self,
         name: &str,
         expected_identifier: &lance::dataset::refs::BranchIdentifier,
+        expected_head: Option<&str>,
     ) -> Result<()> {
         let branch = normalize_branch_name(name)?
             .ok_or_else(|| OmniError::manifest("cannot delete branch 'main'".to_string()))?;
         self.manifest
-            .delete_branch_with_expected(&branch, expected_identifier)
+            .delete_branch_with_expected(&branch, expected_identifier, expected_head)
             .await
     }
 
@@ -631,13 +632,14 @@ impl GraphCoordinator {
         &mut self,
         name: &str,
         expected_identifier: &lance::dataset::refs::BranchIdentifier,
+        expected_head: Option<&str>,
         held: Option<&GraphCoordinator>,
     ) -> Result<()> {
         let branch = normalize_branch_name(name)?
             .ok_or_else(|| OmniError::manifest("cannot delete branch 'main'".to_string()))?;
         let chain = held.map(|held| held.manifest.publisher());
         self.manifest
-            .delete_branch_through(&branch, expected_identifier, chain)
+            .delete_branch_through(&branch, expected_identifier, expected_head, chain)
             .await
     }
 
@@ -1071,7 +1073,7 @@ impl GraphCoordinator {
     }
 
     /// Publish `changes` and record one graph commit in the SAME manifest CAS
-    /// (RFC-013 Phase 7). The lineage intent (a freshly minted commit id, the
+    /// (RFC-013). The lineage intent (a freshly minted commit id, the
     /// branch, the actor) rides the publish so the `graph_commit` + `graph_head`
     /// rows land atomically with the table-version rows — one manifest version,
     /// no separate write, no `commit_graph.refresh()` to pick a parent (the

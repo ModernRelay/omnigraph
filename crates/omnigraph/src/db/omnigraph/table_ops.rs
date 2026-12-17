@@ -1629,7 +1629,7 @@ pub(crate) fn edge_full_text_build(
 /// that stages nothing) and by the vector build arm (so
 /// vector staging is only attempted when it can succeed, keeping genuine
 /// build errors fatal instead of swallowed as pending). If index params
-/// become size-aware (dev-graph iss-687), this threshold moves with them.
+/// become size-aware, this threshold moves with them.
 async fn vector_column_trainable(
     db: &Omnigraph,
     ds: &SnapshotHandle,

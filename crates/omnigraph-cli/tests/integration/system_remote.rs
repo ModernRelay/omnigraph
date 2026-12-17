@@ -2200,7 +2200,7 @@ query insert_person($name: String, $age: I32) {
     assert_eq!(verify["rows"][0]["p.name"], "PolicyRemote");
 }
 
-// ─── MR-668 PR 8 — omnigraph graphs list end-to-end ────────────────────────
+// ─── omnigraph graphs list end-to-end ──────────────────────────────────────
 
 /// Multi-graph server + CLI `omnigraph graphs list` end-to-end (RFC-011
 /// cluster-only serving).

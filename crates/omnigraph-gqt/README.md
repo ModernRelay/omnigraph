@@ -1517,7 +1517,9 @@ every seed's two executions together.
 The supervisor freezes the case bytes and selection before graph setup. Workers
 consume that input rather than reopening the case. The executable digest and a
 build-time source revision/content digest bind reproduction to the tested build.
-Each worker verifies those identities. Workers start with a cleared environment
+Each worker verifies those identities. The supervisor hashes the executable once and
+names the file it read to its workers, so a worker hashes it again only when it runs
+from another file. Workers start with a cleared environment
 and explicit pool/entropy settings, preserving no inherited fault configuration.
 
 Every file invocation retains a JSON summary under workspace

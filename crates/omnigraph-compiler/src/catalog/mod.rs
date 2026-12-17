@@ -26,7 +26,7 @@ pub struct Catalog {
     pub system_columns: schema_ir::SystemColumns,
     /// Maps normalized lowercase edge name -> EdgeType key (e.g. "knows" -> "Knows")
     pub edge_name_index: HashMap<String, String>,
-    /// Interface declarations (for Phase 2 polymorphic queries)
+    /// Interface declarations
     pub interfaces: HashMap<String, InterfaceType>,
     /// Source-only callers are intentionally unbound. Runtime catalogs are a
     /// direct projection of one validated accepted SchemaIR and retain that
