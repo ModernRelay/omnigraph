@@ -502,11 +502,12 @@ Full rules: [queries](../user/queries/index.md),
 
 1. `write:1` A write is a series of groups. Each group selects with its
    `match`, tests included, on the write's one starting commit, and its statements run
-   once per selected row, each seeing the rows the statements before it
-   wrote. A group whose selection reads a type that an earlier group of the
-   same write changed is refused (`T91`). An assigned value is an
-   expression over the selected row, its stored values included, so
-   `n: $c.n + 1` is an increment inside one request. A write holds
+   once per selected row. Assignment expressions always read that original
+   row. Two statements assigning `n: $c.n + 1` to the same row increment
+   it once. Each statement applies to the staged state left by earlier
+   statements, including key and endpoint lookups and the values of
+   properties an update leaves alone. A group whose selection reads a type
+   that an earlier group of the same write changed is refused (`T91`). A write holds
    inserts, upserts, replaces and updates, or deletes, never both; a delete
    removes everything its selection matches. So a writer that records a
    position (a sync's place in its source) can commit it with its inserts

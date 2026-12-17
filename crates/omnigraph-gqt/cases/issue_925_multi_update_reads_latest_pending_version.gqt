@@ -3,7 +3,7 @@
 # notes: Read-your-writes within one mutation must see only the latest pending version of each row.
 # notes: Covers 3+ updates on @key/@unique, insert + 2 upserts, silent lost-update predicate check,
 # notes: partial-batch eviction across two rows, unkeyed multi-update affected counts, and real @unique refusal.
-# notes: Repeated updates are statements over one group's selection, each seeing the version the one before wrote. A later group re-selecting a type an earlier group changed is refused (`T91`), so the lost-update form publishes nothing.
+# notes: Repeated updates are statements over one group's selection, each applying to the staged version while expressions read the selected row. A later group re-selecting a type an earlier group changed is refused (`T91`), so the lost-update form publishes nothing.
 
 --- runner
 timeout_ms: 10000

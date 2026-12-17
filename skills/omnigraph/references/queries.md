@@ -578,8 +578,11 @@ and its statements follow and run once per row: `update $x set { … }`,
 `delete $x`. An `insert`, `upsert` or `replace T { … }` with no `match` runs once; a later group opens
 with its own `match`. Every group selects on the graph the write started from,
 never on an earlier group's effects, so a group whose selection reads a type an
-earlier group changes is refused (`T91`): use a second write, or several
-statements after one `match`, each seeing the statements before it. A test always names
+earlier group changes is refused (`T91`). Use a second write to read the new
+values. Statements sharing one `match` all read the original selected row in
+expressions. Two updates assigning `n: $x.n + 1` increment it once. Use
+`n: $x.n + 2` for two increments. Key and endpoint lookups see staged writes,
+and updates keep staged changes to properties they leave alone. A test always names
 properties through the binding (`$x.slug`, `$x.@src`). A statement takes no
 `where`: `update T set { … } where …` and `delete T where …` are refused
 (`Q008`), and a write's elements written without `match { }` are refused

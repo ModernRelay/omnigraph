@@ -1,6 +1,6 @@
 # issue: 925
 # red_on: 574a0531dd0177277d751eda9df15e97d08a4099: the third update of one key fails with `@unique violation on Person.name: value 'a' held by 'a' and 'a'`; a later update matches the row's older version and stores a lost update; a keyless row updated four times counts eight.
-# notes: Within one group, each statement sees the current version of every row the statements before it wrote, never an older one, and whole-write validation checks the final state once.
+# notes: Within one group, each statement applies to the latest staged version while expressions read the original selection, and whole-write validation checks the final state once.
 # notes: Every group of a write selects on the write's one snapshot, so the issue's later groups re-selecting the rows an earlier group updated are refused (`T91`); its repeated updates are written as several statements over one group's selection.
 
 --- runner
