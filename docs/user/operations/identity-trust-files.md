@@ -91,6 +91,9 @@ be used many times until it expires.
 The file is at most 256 KiB. The server reads it again every five seconds, so a
 publisher can replace it while the server runs.
 
+The `organization_id`, each key's `kid` and each principal's `subject` must be
+nonempty strings without control characters. Lengths are measured in UTF-8 bytes.
+
 ```json
 {
   "version": 1,
@@ -119,7 +122,7 @@ publisher can replace it while the server runs.
 | `revision` | A positive number that grows with every change |
 | `generated_at`, `expires_at` | Unix seconds, at most 300 seconds apart. `generated_at` can be at most 30 seconds in the future, and `expires_at` must not have passed |
 | `issuer`, `audience` | `https` URLs of at most 2,048 bytes, with no user, query or fragment |
-| `organization_id` | At most 512 bytes, with no control characters |
+| `organization_id` | At most 512 bytes |
 | `keys` | 1 to 4 RSA keys of 2,048 to 4,096 bits with different `kid` values. `kid` is at most 128 bytes, and the exponent is 65537 or 3. `n` and `e` are base64url without padding. Copy only the six fields shown: an extra field from a provider's key set, such as `x5c`, refuses the file |
 | `principals` | At most 1,000. Each `subject` (at most 512 bytes) and each `principal_id` appears once |
 
@@ -152,7 +155,7 @@ token with a `crit`, `enc` or `zip` header is refused.
 |---|---|
 | `iss`, `aud`, `org_id` | Equal to the file. `aud` is one string, not a list |
 | `sub` | A `subject` in `principals`. The actor is `principal:<principal_id>` |
-| `client_id` | Required, at most 512 bytes |
+| `client_id` | Required. A nonempty string of at most 512 bytes, with no control characters |
 | `iat`, `exp` | `exp` is at most 300 seconds after `iat`. `iat` can be at most 30 seconds in the future. Expiry has no grace period |
 | `nbf` | Optional, and not in the future |
 | `act`, `impersonator` | Absent or null: a delegated or impersonated token is refused |

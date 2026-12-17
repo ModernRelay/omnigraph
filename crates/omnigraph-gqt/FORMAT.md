@@ -1,8 +1,8 @@
 # The `.gqt` file format
 
-A `.gqt` file is one logic test. It holds a schema, seed rows, and a list of
-steps. Each step states its expected result. This page is the reference for
-what the parser accepts today.
+A `.gqt` file is one logic test. It can supply a schema and seed rows or run
+against an existing graph. Each step states its expected result. This page is
+the reference for what the parser accepts today.
 
 The [README](README.md) owns the parts that need a longer explanation:
 environments, fixtures, seams, concurrent blocks, plan lines and running. This
@@ -179,9 +179,14 @@ environments:
 Every step of a case runs on the target of the environment. A step cannot
 choose its own route.
 
-Each environment starts from a fresh graph. Each DST seed runs twice, and the
-two runs must agree. [Explicit execution](README.md#explicit-execution)
-describes `--store`, `--base`, `--server` and the simulated buckets.
+By default, each engine run starts with a fresh graph. Each DST seed runs
+twice, and the two runs must agree.
+
+**Use a disposable graph for external runs.** The direct engine writes to the
+supplied `--store`. With `--base`, it writes to the clone and leaves the base
+untouched. DST keeps its writes in memory. A `--server` run uses the selected
+graph, where a nonempty inline seed can overwrite existing data on `main`
+before the first step. See [Explicit execution](README.md#explicit-execution).
 
 ### What each target can run
 
@@ -211,7 +216,7 @@ server that has the operation routes.
 
 | Section | Body | Effect |
 |---|---|---|
-| `--- schema` | `.pg` source | The graph is created with it |
+| `--- schema` | `.pg` source | The engine creates the graph with it. A server graph must already have a matching schema |
 | `--- seed` | One JSON object per line, blank lines ignored | Loaded into `main` in one overwrite load. An empty body loads nothing |
 | `--- seed generate: v1 seed: <u64>` | YAML recipe | Generated rows, appended batch by batch |
 | `--- branches generate: v1 seed: <u64> count: <n> prefix: <name> [from: <branch>]` | YAML recipe, or empty | Creates the branches `<name>0` to `<name><n-1>` and loads the recipe into each |
@@ -652,7 +657,8 @@ seed. Groups of an aggregate that tie have no stated order.
 
 ## How a case runs
 
-For each environment, and for each seed of a DST environment:
+When the case supplies a schema and seed, the engine runs the following
+sequence for each environment and each DST seed.
 
 1. Create a graph with the schema.
 2. Load the seed.
@@ -663,12 +669,17 @@ For each environment, and for each seed of a DST environment:
 5. Claim `main`, if the header has `# writer: held`.
 6. Run the steps.
 
+With `--store`, the runner opens the supplied graph and goes straight to the
+steps. With `--server`, it checks the schema, loads the seed and creates the
+declared branches if the case supplies a fixture, then runs the steps.
+
 The case has one session, and it lasts through every step. The runner does not
 retry a step. The one exception is a session in a concurrent block, which it
 runs again after a write conflict.
 
-On `omnigraph-engine`, a free-running concurrent block makes the runner repeat
-the whole case, each time on a fresh graph and with another order of sessions.
+On `omnigraph-engine` with a fixture, a free-running concurrent block makes the
+runner repeat the whole case, each time on a fresh graph and with another order
+of sessions.
 
 [Run and reproduce](README.md#run-and-reproduce) covers the commands, reports,
 replay, `--measure` and `--trace`.

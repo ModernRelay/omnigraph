@@ -238,7 +238,7 @@ The full text of an archived RFC is in Git: `git log -- docs/rfcs/<file>`.
 | [0066](0066-one-seam-type.md) | One seam type for test-time behavior substitution | maintainer | accepted | complete | `a0ecd56919971443` |
 | [0067](0067-detached-table-commits.md) | Detached table commits | maintainer | accepted | complete | `e62505c56c44a389` |
 | [0068](0068-graph-commit-record.md) | Graph commit record | maintainer | superseded | partial | `8996829f90a35ac3` |
-| [2026-09-09](2026-09-09-identity-credentials-and-applied-policy.md) | Identity credentials and applied policy authorization | maintainer | accepted | complete | `9064d68e43236114` |
+| [2026-09-09](2026-09-09-identity-credentials-and-applied-policy.md) | Identity credentials and applied policy authorization | maintainer | accepted | complete | `6d4a9726a373dd0e` |
 | [2026-09-10](2026-09-10-server-lifecycle-and-online-deployment.md) | Server lifecycle and online deployment | maintainer | superseded | not-started | `dd38bc2d454bdd1e` |
 | [2026-09-16](2026-09-16-session-settings.md) | Session settings | maintainer | accepted | complete | `513ba706f79c6652` |
 | [2026-09-18](2026-09-18-shared-schema-gate.md) | Shared schema gate and the write critical section | maintainer | accepted | complete | `ccbf2a4edf796c6c` |

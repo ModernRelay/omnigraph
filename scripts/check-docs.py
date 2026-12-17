@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from markdown_links import link_targets
 
@@ -70,7 +70,6 @@ USER_FORBIDDEN = {
     r"\brecovery-v\d+\b": "recovery protocol versions belong in developer docs",
     r"\bReserveFragments\b": "substrate operations belong in developer docs",
     r"\bRFC[- ]0\d{3}\b": "project design history belongs in RFCs, not user docs",
-    r"\]\([^)]*rfcs/\d[^)]*\)": "a user page states the behavior itself and links to no RFC",
     r"\bPhase \d+[A-Z]?\b": "implementation phases do not belong in user docs",
 }
 
@@ -165,8 +164,14 @@ def check_links(files: list[Path], errors: list[str]) -> None:
     anchor_cache: dict[Path, set[str]] = {}
     for source in files:
         text = source.read_text(encoding="utf-8")
+        user_page = source.is_relative_to(ROOT / "docs" / "user")
         for line, raw in local_link_targets(text):
             destination = markdown_destination(raw)
+            if user_page and "rfcs" in urlsplit(destination).path.split("/"):
+                errors.append(
+                    f"{source.relative_to(ROOT)}:{line}: user pages must not link to RFCs: {raw}"
+                )
+                continue
             if "NNNN" in destination or "<" in destination or ">" in destination:
                 continue
             if destination.startswith("//") or re.match(

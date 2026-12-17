@@ -662,6 +662,35 @@ class ReleaseNotesTests(unittest.TestCase):
         links = checker.local_link_targets("![an [alt link](../not-outgoing.md)](https://example.com/image.png)\n")
         self.assertEqual([destination for _, destination in links], ["https://example.com/image.png"])
 
+    def test_user_pages_reject_rfc_links_but_allow_code_examples(self):
+        checker = notes.docs_checker()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            page = root / "docs/user/index.md"
+            page.parent.mkdir(parents=True)
+            rfcs = root / "docs/rfcs"
+            rfcs.mkdir()
+            (rfcs / "0045-gq-logic-tests.md").touch()
+            (rfcs / "README.md").touch()
+            link = "[design](../rfcs/0045-gq-logic-tests.md)"
+            with patch.object(checker, "ROOT", root):
+                for text, refused in (
+                    (link, True),
+                    ("[design][history]\n\n[history]: ../rfcs/0045-gq-logic-tests.md", True),
+                    ("[registry](../rfcs/)", True),
+                    ("[registry](../rfcs/README.md)", True),
+                    (f"[design]({notes.REPOSITORY}/blob/main/docs/rfcs/0045-gq-logic-tests.md)", True),
+                    (f"`{link}`\n\n```md\n{link}\n```", False),
+                ):
+                    with self.subTest(text=text):
+                        page.write_text(text, encoding="utf-8")
+                        errors = []
+                        checker.check_links([page], errors)
+                        checker.check_user_boundary([page], errors)
+                        self.assertEqual(len(errors), int(refused), errors)
+                        if refused:
+                            self.assertIn("RFC", errors[0])
+
     def test_raw_html_attributes_are_refused_only_outside_code(self):
         for text in ('- <a href="../docs/user/queries/index.md">guide</a>.\n',
                      '- <img\nsrc="../missing.png">\n',

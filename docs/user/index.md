@@ -71,5 +71,4 @@ see the [0.18.0 highlights and upgrade steps](../releases/v0.18.0-overview.md).
 The [November 20–December 4 changelog](../releases/2026-11-20-to-2026-12-04.md)
 covers all four stable releases in that period. Browse the [release notes](../releases/)
 for other versions.
-Contributors should start with the [developer guide](../dev/index.md). Design
-decisions and proposals live in [RFCs](../rfcs/).
+Contributors should start with the [developer guide](../dev/index.md).

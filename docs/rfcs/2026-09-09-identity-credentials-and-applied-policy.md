@@ -23,8 +23,8 @@ a user find out which graphs exist?
 
 **Permissions**
 
-- A credential proves who the caller is and which cluster it is for. It carries no
-  permissions. A credential that still lists permissions is refused as a whole.
+- A version 2 signed data credential identifies the caller and the cluster. The
+  server refuses version 1 and any signed data credential that lists permissions.
 - The applied policy alone decides what the caller can do. A policy change counts
   from the next request, with the same credential. Editing a policy file changes
   nothing until it is applied.
@@ -62,8 +62,10 @@ a user find out which graphs exist?
   users. The server reads it again regularly and never asks the provider. Each
   version of the file expires after a few minutes, so if publishing stops, access
   closes.
-- Such a token must name exactly this server as its audience. Delegated tokens and
-  machine tokens are refused.
+- An OIDC token must name exactly this server as its audience. The operator admits
+  only human subjects. The server refuses tokens that indicate delegation or
+  impersonation. If `sub_profile` is present, it must be `user`. The server ignores
+  roles and permissions in the token.
 
 ## Rejected
 
