@@ -1,10 +1,10 @@
-//! Read and write cost instrumentation, a seam for tests and benchmarks
+//! Read and write cost instrumentation
 //! (`docs/dev/test-ownership.md`, "Cost tests and benchmarks").
 //!
-//! A test installs a probe for one future through a task-local. Production never
-//! installs one, so every `record_*` function here does nothing and every wrapper or
-//! limit reads as `None`. The counters only observe. A few seams here also stall a read
-//! or lower a limit.
+//! Probes are task-local and scoped to one future. Without a probe, `record_*` calls
+//! do nothing and wrappers and limits read as `None`. The CLI's `--stats` installs
+//! manifest and table wrappers to count storage calls. The counters only observe.
+//! Some test hooks can stall a read or lower a limit.
 //!
 //! - **Lance object store** ([`QueryIoProbes`]): a [`WrappingObjectStore`] on each
 //!   dataset the future opens, so a test counts real `read_iops`.

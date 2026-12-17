@@ -101,7 +101,7 @@ pub(crate) use omnigraph_core::staging::{StagedTransactionIdentity, StagingWitne
 /// parent.
 ///
 /// The branch-merge pure-insert route skips the target probe only when every
-/// transaction of the source interval carries this and passes
+/// row-changing transaction in the source interval carries this and passes
 /// [`certified_insert_absence_rows`]. A strict insert mints it after its preflight. An
 /// upsert mints it only when Lance's merge statistics and the transaction's shape prove
 /// that it inserted every source row and updated nothing.
@@ -4373,7 +4373,7 @@ impl TableStore {
 
     /// Stream a pure-insert interval of the pinned source in the chunks
     /// [`Self::stage_keyed_write`] accepts. The caller has proved from Lance's
-    /// transaction history that every commit in `interval` only inserts.
+    /// transaction history that the only row changes in `interval` are inserts.
     pub async fn scan_proven_insert_delta_bounded(
         &self,
         source: &Dataset,

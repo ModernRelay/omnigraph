@@ -435,9 +435,8 @@ struct AdoptDelta {
     deleted_ids: DeleteIdChunks,
 }
 
-/// A source table whose whole transaction history since the merge base is fenced
-/// inserts by exact id. [`try_proven_pure_insert_history`] builds it only after it has
-/// checked every transaction and the row total.
+/// A source table whose only row changes since the merge base are exact-id fenced
+/// inserts. [`try_proven_pure_insert_history`] checks each transaction and the row count.
 #[derive(Debug)]
 struct ProvenPureInsertAdopt {
     source: Dataset,
@@ -931,8 +930,8 @@ fn sanitize_table_key(table_key: &str) -> String {
         .collect()
 }
 
-/// Prove that the source's commits since the merge base are only fenced inserts by
-/// exact id, or return `None`.
+/// Return `None` unless every source commit since the merge base is a certified
+/// insert or an index-only commit.
 ///
 /// A missing transaction file or an unknown operation is a normal miss, and the caller
 /// takes the general diff. After a proof, a scan or a count that does not match it is

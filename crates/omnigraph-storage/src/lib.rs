@@ -1086,9 +1086,9 @@ pub trait StorageAdapter: Debug + Send + Sync {
     /// Lance dataset. The listing stops at its first result. Only a successful empty
     /// listing means absence. An empty local directory does not exist.
     async fn exists(&self, uri: &str) -> Result<bool>;
-    /// Move a file, replacing any object at `to_uri`. Atomic on a local filesystem. On
-    /// an object store it is a copy and then a delete, so a crash can leave both
-    /// objects.
+    /// Move a file, replacing any object at `to_uri`. Atomic on a plain local
+    /// filesystem. Object stores and read-through mounts copy then delete, so a crash
+    /// can leave both objects. Read-through mounts refuse to rename base files.
     async fn rename_text(&self, from_uri: &str, to_uri: &str) -> Result<()>;
     /// Idempotent: a missing file is success.
     async fn delete(&self, uri: &str) -> Result<()>;

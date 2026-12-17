@@ -1,11 +1,9 @@
 //! Accounting for one owner's storage mutations.
 //!
-//! A scope knows whether each mutating request it admitted can still apply. One that
-//! cannot is settled. A request to a mutable key ([`KeyClass`]) whose outcome is
-//! unknown, because its answer was lost or it was cancelled, leaves its key unsettled
-//! even if its caller consumes the error. The scope then refuses later requests to that
-//! key, which the earlier one could overwrite by landing late, and the owner cannot
-//! release cleanly. Other keys are unaffected.
+//! A scope tracks requests that could overwrite a newer value if they land late.
+//! A lost answer or cancellation on a mutable key ([`KeyClass`]) leaves it unsettled
+//! even if the caller consumes the error. Until it settles, the scope refuses
+//! conflicting mutations on that key and the owner cannot release cleanly.
 //!
 //! This is evidence inside one process, never a writer fence. Nor does a settled
 //! request show that a graph was not published: the catalog owns the result of an
@@ -387,13 +385,12 @@ fn file_in_directory(path: &Path, directory: &str, suffix: &str) -> bool {
         if parent.as_ref() == directory && name.as_ref().ends_with(suffix))
 }
 
-/// Whether a request to this key that lands after its owner gave up on it, or lands
-/// twice, can change what a later owner reads.
+/// Whether an unknown outcome leaves this key unsettled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyClass {
-    /// A Lance table file written once under a fresh name, or a numbered manifest
-    /// written put-if-absent. A late or duplicate landing is unreachable garbage or a
-    /// refused duplicate, so a request settles even after an error or a cancellation.
+    /// A fresh Lance file has a name no other writer reuses. A numbered manifest
+    /// written put-if-absent can still win and publish late, but cannot overwrite a
+    /// winner. Both settle in this scope even after an error or cancellation.
     Immutable,
     /// A key a later owner may read or rewrite in place: refs, version hints, control
     /// objects and every unknown path.

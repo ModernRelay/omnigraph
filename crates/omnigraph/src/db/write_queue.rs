@@ -16,9 +16,11 @@
 //! ## The schema gate
 //!
 //! A pass that only reads the accepted schema takes the shared side. A pass that
-//! can change which view is accepted takes the exclusive side, and so does branch
-//! create, which changes the set of live branches with no CAS over it. The rule and
-//! its safety argument are in RFC 2026-09-18-shared-schema-gate.
+//! can change which view is accepted takes the exclusive side. Branch creation
+//! also takes it. Below format 18, no CAS covers both the check for overlapping
+//! names and the creation of the native ref (RFC 2026-09-18-shared-schema-gate).
+//! From format 18 on, the manifest CAS on `main` registers the branch before the
+//! engine installs the native ref.
 //!
 //! ## Seams
 //!
