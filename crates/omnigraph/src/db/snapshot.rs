@@ -408,7 +408,6 @@ impl Snapshot {
         self.inner.set_read_caches(caches);
     }
 
-    /// Graph-manifest version this snapshot was taken from.
     pub fn graph_manifest_version(&self) -> u64 {
         self.inner.graph_manifest_version()
     }

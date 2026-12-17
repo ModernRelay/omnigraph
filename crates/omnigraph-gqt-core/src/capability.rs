@@ -32,7 +32,6 @@ pub enum Capability {
     SchemaApply,
     /// Index-backed queries (`search`, `fuzzy`, `nearest`, `rrf`).
     Indices,
-    /// Inline `--- csv` fixtures.
     CsvFixtures,
     /// The engine knobs a header pins: `# traversal:`, `# csv_slice_bytes:`,
     /// `# overwrite_chunk_rows:`, `# writer:`.

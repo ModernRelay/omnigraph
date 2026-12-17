@@ -1,6 +1,5 @@
-//! HTTP route handlers, the bearer-auth middleware, per-request
-//! authorization, and the cluster-prefix OpenAPI rewrite (moved
-//! verbatim from lib.rs in the modularization).
+//! HTTP route handlers, the bearer-auth middleware, per-request authorization, and the
+//! OpenAPI rewrite that nests graph routes under their mount.
 
 use super::*;
 use crate::api::{GraphAvailability, GraphAvailabilityAction};
@@ -20,8 +19,8 @@ use omnigraph_compiler::query::file::{
 };
 use tracing::Instrument;
 
-/// Inputs, actor admission and execution leave the request together. Dropping
-/// this waiter never cancels the registered write.
+/// Run a write that the server owns: dropping this waiter never cancels it. The
+/// admission, the ingress lease and the graph request are held until the write ends.
 async fn owned_write<T, F>(
     state: &AppState,
     admission: AdmissionGuard,
@@ -123,8 +122,6 @@ pub(crate) async fn server_ready(
         .sum();
     let ready =
         !draining && loading_graph_count == 0 && (served_graph_count == 0 || ready_graph_count > 0);
-    // Answer the last index-coverage figure without waiting; a stale or
-    // missing one is refreshed in the background for the next request.
     let (coverage, ticket) = state.index_coverage.observe();
     if let Some(ticket) = ticket {
         let engines = entries
@@ -195,13 +192,7 @@ pub(crate) async fn server_graphs_list(
 ) -> std::result::Result<Json<GraphListOutput>, ApiError> {
     let snapshot = state.routing().registry.snapshot_ref();
 
-    // Capture management authorization and inventory from one activated
-    // registry snapshot. When no server policy is
-    // configured, `authorize_request_server` falls through to the MR-723
-    // default-deny semantics (every non-Read action denied for an
-    // authenticated actor). `GraphList` is not `Read`, so without a server
-    // policy the request gets 403 — which is the right default (don't leak
-    // the registry until the operator explicitly authorizes it).
+    // One snapshot gives both the policy and the inventory it is checked for.
     authorize_request(
         actor.as_ref().map(|Extension(actor)| actor),
         snapshot.server_policy.as_deref(),
@@ -289,8 +280,9 @@ pub(crate) async fn server_graphs_discovery(
             "graph discovery requires an admitted identity credential",
         ));
     }
-    // Identity comes from the complete startup registry. Never scan storage or
-    // include per-graph status, roots, diagnostics, schema, or policy contents.
+    // Every admitted identity may read this list, so it names the registered graphs and
+    // nothing else: no status, root, diagnostics, schema or policy, and no storage
+    // scan.
     let ids: std::collections::BTreeSet<String> = state
         .routing()
         .registry
@@ -312,11 +304,6 @@ pub(crate) async fn server_graphs_discovery(
 pub(crate) async fn server_openapi(
     State(state): State<AppState>,
 ) -> Json<utoipa::openapi::OpenApi> {
-    // `served_openapi` is the single nesting source — the protected
-    // routes always live under `/graphs/{graph_id}/...` (public/management
-    // paths `/healthz`, `/graphs` stay flat). Building from it here means
-    // the runtime spec and the committed `openapi.json` share one nesting
-    // pass and can't drift.
     let mut doc = crate::served_openapi();
     if !state.requires_bearer_auth() {
         strip_security(&mut doc);
@@ -324,16 +311,12 @@ pub(crate) async fn server_openapi(
     Json(doc)
 }
 
-/// The graph-route mount, shared by registration and OpenAPI nesting.
+/// The mount of every graph route, in the router and in the OpenAPI document.
 pub(crate) const CLUSTER_PATH_PREFIX: &str = "/graphs/{graph_id}";
 
-/// Mount graph paths under their production prefix and derive operation IDs
-/// from the shared inventory. Every graph operation also declares the required
-/// `{graph_id}` path parameter. Flat protocol and management names stay pinned.
-///
-/// Removing the flat protected paths matches the runtime router —
-/// in multi mode, requests to `/snapshot` etc. return 404, so the
-/// spec must agree.
+/// Move each graph path under [`CLUSTER_PATH_PREFIX`], where the router mounts it, with
+/// its `{graph_id}` parameter and an operation id from the shared inventory. A path
+/// that the inventory holds as written (`/healthz`, `/graphs`) stays where it is.
 pub(crate) fn nest_paths_under_cluster_prefix(doc: &mut utoipa::openapi::OpenApi) {
     let original = std::mem::take(&mut doc.paths.paths);
     let mut rewritten = std::collections::BTreeMap::new();
@@ -380,7 +363,6 @@ pub(crate) fn graph_id_path_parameter() -> Parameter {
     parameter
 }
 
-/// Render names from the same method/path rows the production router uses.
 fn name_graph_operations(item: &mut utoipa::openapi::PathItem, path: &str) {
     use api::operations::{HttpMethod, http_operation};
     for (method, operation) in [
@@ -445,8 +427,8 @@ pub(crate) async fn require_bearer_auth(
     mut request: Request,
     next: Next,
 ) -> std::result::Result<Response, ApiError> {
-    // Request extensions supplied by an embedder are projections, never an
-    // authentication result for this request. Rebuild both from its credential.
+    // An embedder can put these extensions on a request. They never authenticate it:
+    // both are rebuilt from its credential.
     request.extensions_mut().remove::<ResolvedActor>();
     request.extensions_mut().remove::<AuthenticatedActor>();
     if !state.requires_bearer_auth() {
@@ -475,11 +457,10 @@ pub(crate) async fn require_bearer_auth(
     Ok(next.run(request).await)
 }
 
-/// Refuse a request whose `omnigraph-if-actor` header names another actor
-/// than its credential resolved to. It runs after authentication and the
-/// contract check, before graph resolution or any body work, and can only
-/// narrow a request: a matching value changes nothing, and the header never
-/// supplies an actor.
+/// Refuse a request whose `omnigraph-if-actor` header names another actor than its
+/// credential resolved to. The header can only narrow a request: it never supplies an
+/// actor. This runs after authentication and the contract check, before graph
+/// resolution or any body work.
 pub(crate) async fn require_expected_actor(
     request: Request,
     next: Next,
@@ -520,16 +501,8 @@ pub(crate) async fn require_expected_actor(
     Err(ApiError::new(ErrorCode::ActorMismatch, message))
 }
 
-/// Routing middleware (RFC-011 cluster-only). Resolves the active graph
-/// for the request and injects `GraphRequest` as an extension so
-/// handlers can extract it via `Extension<GraphRequest>`.
-///
-/// Routes are always nested under `/graphs/{graph_id}/...`. The
-/// middleware extracts `{graph_id}` from the URI path and looks it up in
-/// the registry. Unknown graphs return 404; authorized blocked graphs return 503.
-///
-/// The middleware fires AFTER `require_bearer_auth`, so the actor is
-/// already in the request extensions (or auth was off entirely).
+/// Resolve the `{graph_id}` of the path and put its [`GraphRequest`] on the request.
+/// Runs after `require_bearer_auth`, which puts the actor there.
 pub(crate) async fn resolve_graph_handle(
     State(state): State<AppState>,
     mut request: Request,
@@ -547,20 +520,15 @@ pub(crate) async fn resolve_graph_handle(
         ingress::graph_grant(request.method(), route.as_str()),
     )?;
 
-    // Per-request observability. No enclosing span declares a graph_id field.
+    // An event, because no enclosing span has a `graph_id` field.
     info!(graph_id = %key.graph_id, "graph routed");
     request.extensions_mut().insert(handle);
     ingress::admit(&state, request, next).await
 }
 
 fn request_graph_key(request: &Request) -> std::result::Result<GraphKey, ApiError> {
-    // `Router::nest("/graphs/{graph_id}", inner)` rewrites
-    // `request.uri().path()` to the inner suffix (e.g. `/snapshot`).
-    // The pre-rewrite URI is preserved in the `OriginalUri`
-    // request extension by axum's router; we read from there to
-    // extract `{graph_id}`. Fall back to the current URI only if
-    // the extension is missing, which shouldn't happen for
-    // nested routes but is safe defensive code.
+    // `Router::nest` cuts the request URI down to the inner path. Only `OriginalUri`
+    // still holds `{graph_id}`.
     let original_path = request
         .extensions()
         .get::<OriginalUri>()
@@ -619,9 +587,8 @@ impl GraphGrant {
     }
 }
 
-/// Whether `actor` holds any grant on a graph bound to `policy`. One
-/// predicate admits a data request to a ready graph and tells a caller that
-/// a graph is unavailable.
+/// Whether `actor` holds any grant on a graph bound to `policy`. The same answer admits
+/// a request to a ready graph and decides who may learn that a graph is unavailable.
 fn holds_graph_grant(
     actor: Option<&AuthenticatedActor>,
     policy: Option<&PolicyEngine>,
@@ -636,8 +603,8 @@ fn holds_graph_grant(
             Authz::Denied("the graph policy grants no action to this credential".to_string())
         });
     }
-    // With no applied policy, read is the only possible static-token
-    // grant. The ordinary decision also handles open and signed-token modes.
+    // With no policy, `read` is the only grant a static token can hold. `authorize`
+    // also decides the open and signed-token modes.
     authorize(
         actor,
         policy,
@@ -669,8 +636,8 @@ pub(crate) fn resolve_registered_graph(
     )
 }
 
-/// An access report needs only the effective policy. It can report zero
-/// actions without taking any ownership of the graph.
+/// The graph's effective policy, for an access report. It needs no grant, because a
+/// report of zero actions is an answer, and it takes no ownership of the graph.
 pub(crate) fn resolve_graph_policy(
     state: &AppState,
     key: &GraphKey,
@@ -711,11 +678,10 @@ fn ready_graph(
             "graph is unavailable; an operator must apply an explicit correction or restart after fixing startup configuration",
         ),
     };
-    // A caller that may know the graph exists is told it is unavailable: an
-    // admitted identity, which discovery names every registered graph to, a
-    // holder of any grant on the graph, which a ready graph would admit, and
-    // a holder of `graph_list`. Any other caller gets the unknown graph's
-    // answer. Invalid policy is not equivalent to the operator choosing no
+    // Only a caller that may know the graph exists is told it is unavailable: an
+    // admitted identity, because discovery names every graph to it, a holder of any
+    // grant on the graph, and a holder of `graph_list`. Any other caller gets the
+    // unknown graph's answer. An invalid policy is not an operator's choice of no
     // policy, so it grants nothing.
     let known = actor.is_some_and(AuthenticatedActor::is_identity)
         || (!invalid_policy && matches!(holds_graph_grant(actor, policy)?, Authz::Allowed))
@@ -757,37 +723,23 @@ pub(crate) fn log_policy_decision(
     );
 }
 
-/// The allow/deny **decision** an authorization check produces, kept
-/// separate from the operational failures (`Err`) that can occur while
-/// computing it. [`authorize_request`] collapses `Denied` to a 403; a caller
-/// that needs to remap a denial without also remapping operational failures
-/// (the stored-query invoke handler hides a denial as a 404) matches on this
-/// directly, so a real 401 (missing bearer) or 500 (policy-evaluation error)
-/// keeps its true status instead of being masked as the denial's response.
+/// What [`authorize`] decided. An operational failure is an `Err` instead, so a route
+/// that answers a denial with a 404 does not hide a 401 or a 500 behind it.
 pub(crate) enum Authz {
     Allowed,
     Denied(String),
 }
 
-/// HTTP-layer Cedar policy gate, returning the allow/deny [`Authz`] decision
-/// and reserving `Err` for operational failures (400 non-canonical branch
-/// name, 401 missing bearer, 500 policy-evaluation error). Every route names
-/// its branches in the [`PolicyRequest`], so the request's names are refused
-/// here, before any rule and in every runtime mode, when they are not
-/// canonical: the decision judges a name as written and the engine opens that
-/// same name. Two sources of the policy engine:
-///   * Per-graph handler — passes `handle.policy.as_deref()` so the
-///     graph's Cedar rules govern read/change/branch_*.
-///   * Management handler — captures the current registry snapshot policy so
-///     server-level Cedar rules govern management access coherently with its
-///     graph inventory.
+/// The Cedar gate of every HTTP route. `Err` means that nothing was decided: a branch
+/// name is not canonical (400), the bearer is missing (401) or the policy cannot be
+/// evaluated (500).
 ///
-/// The MR-731 invariant lives inside this function: actor identity is
-/// supplied as a separate argument from the resolved bearer match. The
-/// `PolicyRequest` struct itself does not carry identity (the field was
-/// dropped from the type), so handlers cannot smuggle it through the
-/// request. See `actor_id_resolves_from_bearer_token_ignoring_client_supplied_headers`
-/// at `tests/server.rs`.
+/// Branch names are checked here, before any rule and in every runtime mode, because
+/// the decision judges a name as written and the engine opens that same name.
+///
+/// The actor is a separate argument, resolved from the bearer token, and
+/// [`PolicyRequest`] has no field for it. So no handler can take an actor from client
+/// input (`actor_id_resolves_from_bearer_token_ignoring_client_supplied_headers`).
 pub(crate) fn authorize(
     actor: Option<&AuthenticatedActor>,
     policy: Option<&PolicyEngine>,
@@ -802,32 +754,9 @@ pub(crate) fn authorize(
         }
     }
     let Some(engine) = policy else {
-        // No PolicyEngine installed. Three runtime states can reach this:
-        //
-        // * **Open mode** (`--unauthenticated`): no tokens, no policy.
-        //   Per-graph operations are open by operator opt-in (they
-        //   accepted "trust the network" for graph data).
-        // * **DefaultDeny mode**: tokens configured but no policy. The
-        //   request went through bearer auth, so `actor` is Some. Every
-        //   per-graph action returns 403: bearer tokens are not scoped to
-        //   graphs, so a permit here would reach every graph without a
-        //   policy. The operator opt-in
-        //   `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY` lets a static token
-        //   `read`, the behaviour before this rule.
-        // * Either of the above with a **server-scoped** action
-        //   (`graph_list`, `config_manage`).
-        //
-        // Server-scoped actions are always denied here, regardless of
-        // mode or actor presence. The management surface leaks server
-        // topology (graph IDs + URIs that may contain S3 bucket paths
-        // or internal hostnames) — operators who opted into Open mode
-        // accepted exposure of graph DATA, not exposure of server
-        // topology. Closing the management surface by default in every
-        // runtime state means the docstring contract on
-        // `server_graphs_list` ("don't leak the registry until the
-        // operator explicitly authorizes it") holds uniformly; the
-        // cluster must be bootstrapped with an explicit cluster-scoped
-        // policy bundle.
+        // Denied in every mode. The management surface shows graph ids and URIs, which
+        // can hold bucket paths and internal host names. An operator who chose
+        // `--unauthenticated` opened the graph data, not the server's topology.
         if request.action.resource_kind() == PolicyResourceKind::Server {
             return Ok(Authz::Denied(
                 "server-scoped actions require an applied cluster policy permit; \
@@ -836,6 +765,10 @@ pub(crate) fn authorize(
                     .to_string(),
             ));
         }
+        // Tokens are configured and there is no policy. A token is not scoped to a
+        // graph, so a permit here would reach every graph without a policy. The
+        // operator can let a static token `read` with
+        // `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY`.
         if let Some(actor) = actor {
             if request.action == PolicyAction::Read && actor.reads_without_policy() {
                 return Ok(Authz::Allowed);
@@ -846,6 +779,7 @@ pub(crate) fn authorize(
                     .to_string(),
             ));
         }
+        // Only open mode (`--unauthenticated`) gets here: no tokens and no policy.
         return Ok(Authz::Allowed);
     };
     let Some(actor) = actor else {
@@ -854,17 +788,6 @@ pub(crate) fn authorize(
             "missing bearer token",
         ));
     };
-    // SECURITY INVARIANT (MR-731): actor identity is supplied to the
-    // policy engine here as a separate argument, sourced from the
-    // bearer-token match resolved by `require_bearer_auth`. The
-    // `PolicyRequest` struct itself no longer carries `actor_id` (it
-    // was dropped from the type), so handlers cannot smuggle identity
-    // through the request body and there is no overwrite step that
-    // could be skipped. The principle is codified in
-    // `docs/dev/invariants.md` Hard Invariant 11 ("clients cannot set
-    // actor identity directly") and pinned by the regression test
-    // `actor_id_resolves_from_bearer_token_ignoring_client_supplied_headers`
-    // in `crates/omnigraph-server/tests/server.rs`.
     let actor_id = actor.actor_id.as_ref();
     let decision = engine
         .authorize(actor_id, &request)
@@ -877,10 +800,9 @@ pub(crate) fn authorize(
     }
 }
 
-/// Refuse a request's branch names that are not canonical
-/// ([`omnigraph_policy::ensure_canonical_branch_name`]) as a 400. [`authorize`]
-/// applies it to every [`PolicyRequest`]; a route that looks a branch up before
-/// it authorizes applies it first.
+/// Refuse branch names that are not canonical as a 400. [`authorize`] does this for
+/// every [`PolicyRequest`]; a route that looks a branch up before it authorizes calls
+/// it first.
 pub(crate) fn require_canonical_branches<'a>(
     names: impl IntoIterator<Item = Option<&'a str>>,
 ) -> std::result::Result<(), ApiError> {
@@ -891,13 +813,7 @@ pub(crate) fn require_canonical_branches<'a>(
     Ok(())
 }
 
-/// Thin wrapper over [`authorize`] for the handlers that treat any denial as a
-/// 403: a denial becomes `ApiError::forbidden`, and operational failures
-/// (400 non-canonical branch name, 401 missing bearer, 500 policy-evaluation
-/// error) propagate unchanged. The
-/// stored-query invoke handler does **not** use this — it consumes the
-/// [`Authz`] decision directly to hide a denial as a 404 while letting an
-/// operational failure keep its true status.
+/// [`authorize`] for a route that answers every denial with a 403.
 pub(crate) fn authorize_request(
     actor: Option<&AuthenticatedActor>,
     policy: Option<&PolicyEngine>,
@@ -1005,8 +921,8 @@ pub(crate) async fn server_snapshot(
     Ok(Json(output))
 }
 
-/// A policy report holds only the policy observed when its graph was resolved.
-/// Keeping the HTTP or MCP response open cannot hold a graph transition open.
+/// Holds only the policy observed when the graph was resolved, so an HTTP or MCP
+/// response that stays open cannot hold a graph transition open.
 #[derive(Clone)]
 pub(crate) struct GraphAccess {
     graph_id: GraphId,
@@ -1072,8 +988,6 @@ pub(crate) async fn server_access(
     )?))
 }
 
-/// The access route's answer, shared by `GET /access` and the MCP `access`
-/// tool.
 pub(crate) fn access_body(
     graph: &GraphAccess,
     actor: Option<&AuthenticatedActor>,
@@ -1492,9 +1406,6 @@ pub(crate) async fn server_blob_delete(
     blob_write_response(blob_clear_body(&state, &handle, ingress, actor, &headers, query).await?)
 }
 
-/// Body shared by `DELETE /blob` and the MCP `blobs_clear` tool: the
-/// `If-Match` parse, the `change` check on the branch, admission and the
-/// owned engine write, answered as the route's receipt.
 pub(crate) async fn blob_clear_body(
     state: &AppState,
     handle: &GraphRequest,
@@ -1540,8 +1451,6 @@ fn blob_write_precondition(
     .map_err(ApiError::bad_request)
 }
 
-/// A Blob write needs `change` on its branch, checked before any body byte
-/// is read.
 fn authorize_blob_write(
     handle: &GraphHandle,
     actor: Option<&AuthenticatedActor>,
@@ -1570,8 +1479,8 @@ fn blob_write_cell(query: BlobWriteQuery) -> omnigraph::BlobCell {
     }
 }
 
-/// The refusal of a put body over the limit: the same resource, limit and
-/// message the engine reports for an oversized embedded put.
+/// The same resource, limit and message the engine reports for an oversized embedded
+/// put.
 fn blob_put_too_large(limit: u64, actual: u64) -> ApiError {
     ApiError::from_omni(OmniError::resource_limit(
         omnigraph::BLOB_WRITE_PAYLOAD_RESOURCE,
@@ -1580,8 +1489,8 @@ fn blob_put_too_large(limit: u64, actual: u64) -> ApiError {
     ))
 }
 
-/// Collect a put body into one buffer, sized from a declared length that is
-/// already within the limit. The engine adopts the buffer without a copy.
+/// `declared` is already checked against `limit`, so it can size the buffer. The engine
+/// adopts the buffer without a copy.
 async fn collect_blob_put_body(
     body: Body,
     declared: Option<u64>,
@@ -1610,7 +1519,6 @@ async fn collect_blob_put_body(
     Ok(Bytes::from(data))
 }
 
-/// A write receipt with its `ETag` header when the cell holds a managed value.
 fn blob_write_response(output: BlobWriteOutput) -> std::result::Result<Response, ApiError> {
     let mut headers = HeaderMap::new();
     if let Some(etag) = output.etag.as_deref() {
@@ -1651,17 +1559,13 @@ async fn read_blob_for_delivery(
         .map_err(map_blob_read_error)
 }
 
-/// Keep physical placement and persisted identity details behind the
-/// graph-level Blob surface. Selector/auth/not-found failures retain their
-/// typed client disposition; every pre-header internal failure is redacted.
 fn map_blob_read_error(error: OmniError) -> ApiError {
     let (mapped, cause) = engine_error_with_cause(error);
     redact_blob_api_error(mapped, "cell", cause)
 }
 
-/// Log a 500 the transport built itself before response headers. Its message
-/// describes the server's own refusal and holds no engine text, so the
-/// response is returned as built.
+/// Log a 500 that the transport built before the response headers. Its message holds no
+/// engine text, so the response is not redacted.
 fn log_blob_transport_internal(refused: &ApiError) {
     if refused.status() == StatusCode::INTERNAL_SERVER_ERROR {
         error!(
@@ -1673,9 +1577,9 @@ fn log_blob_transport_internal(refused: &ApiError) {
     }
 }
 
-/// Redact a pre-header internal failure. The log carries the stage and the
-/// error's class (never its message, which can hold object URIs or
-/// credentials); the response carries a constant.
+/// Replace the message of a 500 with a constant, and log the stage and the error's
+/// class. An engine message can hold object URIs, credentials or persisted identity, so
+/// it goes to neither the response nor the log.
 fn redact_blob_api_error(
     mapped: ApiError,
     stage: &'static str,
@@ -1739,9 +1643,8 @@ pub(crate) async fn server_export(
             target_branch: None,
         },
     )?;
-    // Reserve the bounded response transport before capturing the root cut so
-    // a saturated client population can never hold graph authority while it
-    // waits for process memory. Both operations finish before the 200 headers.
+    // Reserve the response transport before the cut, so that clients waiting for
+    // process memory never hold graph authority. Both finish before the 200 headers.
     let queue_lease = state
         .export_transport
         .reserve()
@@ -1756,13 +1659,13 @@ pub(crate) async fn server_export(
     let (tx, body_stream) = export_transport::channel(queue_lease, "export");
     tokio::spawn(
         async move {
-            // Declared first so wrapped producer/input resources drop before
-            // the final graph request owner on every exit path.
+            // Locals drop in reverse order. The graph request must drop last, after the
+            // producer and its input.
             let _producer_graph = handle;
             let _producer_observer = observer;
             let _producer_input = input;
-            // The producer half prevents disconnect from recycling queue bytes
-            // until every pending send/scan future owned by this task is gone.
+            // After a disconnect, this keeps the queue bytes reserved until every
+            // pending send and scan of this task is gone.
             let _producer_queue_lease = producer_queue_lease;
             let closed_tx = tx.clone();
             let data_tx = tx.clone();
@@ -1774,7 +1677,7 @@ pub(crate) async fn server_export(
             tokio::select! {
                 biased;
                 _ = closed_tx.closed() => {
-                    // Cancelling the pinned export future drops its move-only cut.
+                    // Dropping the export future drops the cut it owns.
                 }
                 (cut, result) = &mut export => {
                     tx.finish(cut, result.err()).await;
@@ -1792,13 +1695,9 @@ pub(crate) async fn server_export(
         .into_response())
 }
 
-/// Parse a mutation's graph-head precondition, if present.
-///
-/// `Omnigraph-If-Graph-Commit` deliberately carries one raw graph commit id,
-/// not an HTTP entity tag. Keeping this graph-level CAS off `If-Match`
-/// preserves the standard header for representation-specific strong ETags
-/// (including the blob-cell contract). Duplicate values and entity-tag syntax
-/// are rejected rather than silently reinterpreted.
+/// The one raw commit id of `Omnigraph-If-Graph-Commit`, if the header is present. The
+/// precondition is not `If-Match`, because that header belongs to the strong ETags of
+/// one representation, such as a Blob cell.
 fn graph_commit_expected_head(
     headers: &axum::http::HeaderMap,
 ) -> std::result::Result<Option<String>, ApiError> {
@@ -1857,19 +1756,12 @@ fn reject_graph_commit_expected_head(
     Ok(())
 }
 
-/// Shared backend for `/mutate` (canonical), `/mutate/if-graph-commit`,
-/// and the stored-mutation arm of
-/// `/queries/{query_name}`. Returns the bare `ChangeOutput`; each route handler
-/// wraps it.
+/// The backend of both `/mutate` routes and of a stored mutation.
 ///
-/// Order: parse and classify first; a branch statement then passes
-/// [`refuse_wrong_door`] and [`refuse_statement_envelope`], and otherwise
-/// runs the same handler body as its `/branches` route (its own Cedar action
-/// and admission check). A mutation body selects its declaration, then takes
-/// its target: the request `branch` (defaulting to `main` only here, so a
-/// defaulted target is never mistaken for a spelled one), or for a child
-/// unattached write the recorded target of its base; then the `Change` check
-/// on that target, admission, and the engine call.
+/// `branch` becomes `main` only here, after the file is classified, so a default is
+/// never mistaken for a branch the caller spelled: a branch statement refuses a spelled
+/// one, and a child unattached write requires it to name the recorded target of its
+/// base.
 pub(crate) async fn run_mutate(
     state: AppState,
     handle: GraphRequest,
@@ -1982,10 +1874,8 @@ pub(crate) async fn run_mutate(
         .map(|a| Arc::clone(&a.actor_id))
         .unwrap_or_else(|| Arc::<str>::from("anonymous"));
     let actor_id = actor.map(|a| a.actor_id.as_ref());
-    // Per-actor admission: bound concurrent in-flight mutations and
-    // estimated bytes per actor. Cedar runs FIRST so denied requests
-    // don't consume admission slots. Estimate uses the request body
-    // size as a coarse proxy; engine memory pressure can run higher.
+    // Authorization came first, so a denied request takes no admission slot. The
+    // request size is a coarse estimate: the engine can use more memory.
     let est_bytes =
         query.len() as u64 + params_json.map(|p| p.to_string().len() as u64).unwrap_or(0);
     let admission = state
@@ -2024,9 +1914,10 @@ pub(crate) async fn run_mutate(
     .await
 }
 
-/// The recorded target a child unattached write addresses, after the `change`
-/// check on it: a denial is masked as the commit 404, and a present request
-/// `branch` must then spell the target (an omitted one is accepted).
+/// The recorded target of `base`, which a child unattached write addresses. A `branch`
+/// in the request must name the same one. It is compared only after the `change` check,
+/// because the refusal names the target. A denial answers the 404 of an unknown commit,
+/// as [`change_route_commit_lookup_error`] explains.
 async fn unattached_child_target(
     session: &Session,
     policy: Option<&PolicyEngine>,
@@ -2075,17 +1966,9 @@ async fn unattached_child_target(
     Ok(target)
 }
 
-/// Shared backend for `/query` and the stored-read arm of `/queries/{query_name}`.
-///
-/// Order: parse and classify first; `branch list` then passes
-/// [`refuse_wrong_door`] and [`refuse_statement_envelope`], and otherwise runs
-/// the handler body of `GET /branches` (a scope-free `read` check); `show`
-/// passes the same refusals and the same scope-free `read` check before it
-/// reads the session's effective settings. A declared query resolves and
-/// authorizes its read target, refuses mutations, and runs.
-///
-/// Intentionally does **not** take [`AppState`] (unlike [`run_mutate`]):
-/// reads use the bounded server observer lane, so there is no `state.workload` consumer.
+/// The backend of `/query` and of a stored read. Unlike [`run_mutate`] it takes no
+/// [`AppState`]: a read has no per-actor admission, and the server's read observers
+/// bound it.
 pub(crate) async fn run_query(
     handle: GraphRequest,
     session: Session,
@@ -2206,9 +2089,9 @@ pub(crate) async fn run_query(
     })
 }
 
-/// Resolve one branch-or-snapshot read target and apply the graph's Cedar
-/// `read` gate. Every HTTP carrier that accepts this target shape uses this
-/// helper so snapshot-to-policy-branch resolution cannot drift by route.
+/// The read target of a request that names a branch or a snapshot, after the `read`
+/// check. Every route with such a target calls this, so that all of them check a
+/// snapshot against the same branch.
 pub(crate) async fn resolve_authorized_read_target(
     handle: &GraphHandle,
     actor: Option<&AuthenticatedActor>,
@@ -2220,10 +2103,9 @@ pub(crate) async fn resolve_authorized_read_target(
         .map_err(|(mapped, _)| mapped)
 }
 
-/// [`resolve_authorized_read_target`], also returning the log-safe class of
-/// an engine failure beside the mapped error, so a redacting caller can log
-/// the class the mapping discards. Refusals that are not engine failures
-/// carry no class.
+/// [`resolve_authorized_read_target`] with the log-safe class of an engine failure, for
+/// a caller that redacts the error. A refusal that is not an engine failure has no
+/// class.
 async fn resolve_authorized_read_target_with_cause(
     handle: &GraphHandle,
     actor: Option<&AuthenticatedActor>,
@@ -2392,7 +2274,6 @@ pub(crate) async fn server_mutate_if_graph_commit(
     ))
 }
 
-/// Path parameter for `POST /queries/{query_name}`.
 #[derive(Deserialize)]
 pub(crate) struct QueryNamePath {
     pub(crate) query_name: String,
@@ -2519,10 +2400,8 @@ async fn invoke_stored_query(
     expected_head: Option<String>,
 ) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
     let req = parse_optional_invoke_body(body)?;
-    // A caller without `invoke_query` can't tell a denial from a missing
-    // query: both 404 with this exact message, so the catalog can't be
-    // probed without the grant. (A caller that holds invoke_query may still
-    // see the inner gate's 403 for an existing query it can't run — intended.)
+    // `GraphGrant::authorize` refuses with this same text, so a caller without
+    // `invoke_query` cannot tell a denied query from a missing one.
     const NOT_FOUND: &str = "stored query not found";
     let actor_ref = actor.as_ref().map(|Extension(actor)| actor);
 
@@ -2544,8 +2423,7 @@ async fn invoke_stored_query(
         .and_then(|registry| registry.lookup(&name))
         .ok_or_else(|| ApiError::not_found(NOT_FOUND))?;
 
-    // Check names against the authorized declaration before dispatch. The
-    // shared inline binder can infer extra keys and fill a missing nullable
+    // The shared binder infers a type for an unknown key and fills a missing nullable
     // parameter with null, which would hide a typo in a stored call.
     if let Some(Value::Object(params)) = &req.params {
         for key in params.keys() {
@@ -2557,15 +2435,12 @@ async fn invoke_stored_query(
         }
     }
 
-    // Detach what we need before `handle` moves into the runner — the
-    // registry borrow lives inside `handle`.
     let source = Arc::clone(&stored.source);
     let query_name = stored.name.clone();
     let is_mutation = stored.is_mutation();
 
-    // RFC-011 D3: the CLI verb asserts the stored query's kind. `query <name>`
-    // sends `expect_mutation: false`, `mutate <name>` sends `true`; a mismatch
-    // is rejected here so the wrong verb errors instead of silently running.
+    // RFC-011 D3: the CLI sends the kind its verb names, so `query` on a stored
+    // mutation is refused instead of run.
     if let Some(expected) = req.expect_mutation {
         if expected != is_mutation {
             let (actual, verb) = if is_mutation {
@@ -2723,9 +2598,9 @@ pub(crate) async fn server_schema_get(
     }))
 }
 
-/// Authorize one load target without touching request data. Whether the load
-/// forks its branch is the engine's to say: it lists the branches again when
-/// it runs, and marks every failure after its fork.
+/// Authorize a load's target without touching its data. The engine lists the branches
+/// again when it runs, so it alone decides whether the load forks, and it marks every
+/// failure after its fork.
 async fn authorize_load_scope(
     handle: &GraphHandle,
     actor: Option<&AuthenticatedActor>,
@@ -2752,9 +2627,8 @@ async fn authorize_load_scope(
 
     if !branch_exists {
         match from {
-            // Fork-if-missing is opt-in by presence of `from`; without it a
-            // typo'd branch name must surface as an error, not silently
-            // create a fork and land the data there.
+            // Without `from` a missing branch can be a typo, so it must not become a
+            // fork that holds the data.
             None => {
                 return Err(ApiError::not_found(format!(
                     "branch '{branch}' not found; pass `from` to create it"
@@ -2774,9 +2648,8 @@ async fn authorize_load_scope(
     Ok(())
 }
 
-/// Both load formats select the effect from the route before the engine
-/// decides whether to fork or stage rows. Only the original routes consult
-/// the compatibility flag.
+/// A check route always checks. Only the original routes read the request's `check`
+/// flag.
 enum LoadRoute {
     Standard,
     Check,
@@ -2808,8 +2681,6 @@ async fn run_json_load(
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
 
     authorize_load_scope(&handle, actor, &branch, from.as_deref()).await?;
-    // The one source rule, before admission: the `data` string is already
-    // in memory, so only its length is left to refuse.
     let session = state.session(&handle, None)?;
     omnigraph::loader::check_load_source_len(
         request.data.len() as u64,
@@ -2960,7 +2831,6 @@ async fn collect_graph_batch_body(
             ApiError::bad_request(format!("failed to read graph-batch request body: {err}"))
         })?;
         let actual = data.len().saturating_add(chunk.len());
-        // The one source rule, before the transport ceiling below.
         omnigraph::loader::check_load_source_len(actual as u64, source_max_bytes)
             .map_err(ApiError::from_omni)?;
         if actual > INGEST_REQUEST_BODY_LIMIT_BYTES {
@@ -3131,8 +3001,7 @@ async fn run_ndjson_load(
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    // The one source rule, from the declared length alone, before a body byte
-    // is polled.
+    // A declared length over a limit is refused before the body is read.
     if let Some(actual) = declared_length {
         omnigraph::loader::check_load_source_len(actual, source_max_bytes)
             .map_err(ApiError::from_omni)?;
@@ -3242,8 +3111,7 @@ pub(crate) async fn server_branch_list(
     }
     authorize_scope_free_read(&handle, actor)?;
     let policy = handle.policy.as_deref();
-    // A policy failure (a missing bearer, an evaluation error) is not a
-    // denial: it stops the listing, and its own error answers.
+    // A policy failure is not a denial: see `read_decision`.
     let mut failure = None;
     let mut can_read = |branch: &str| {
         let request = PolicyRequest {
@@ -3271,8 +3139,6 @@ pub(crate) async fn server_branch_list(
     Ok(Json(api::branch_list_output(&listing)))
 }
 
-/// The scope-free `read` decision shared by `GET /branches`, `branch list`,
-/// and `show`: the graph's Cedar `read` gate with no branch in the request.
 fn authorize_scope_free_read(
     handle: &GraphHandle,
     actor: Option<&AuthenticatedActor>,
@@ -3288,8 +3154,6 @@ fn authorize_scope_free_read(
     )
 }
 
-/// Body shared by `GET /branches` and the `branch list` statement: one
-/// scope-free `read` check, then the names in byte order.
 async fn branch_list_body(
     handle: &GraphHandle,
     actor: Option<&AuthenticatedActor>,
@@ -3314,8 +3178,6 @@ async fn branch_list_body(
         (status = 400, description = "Bad request, or both `from` and `from_commit`", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
-        // A commit the actor may not branch from is indistinguishable from
-        // one that does not exist.
         (status = 404, description = "`from` names no branch, or `from_commit` names no commit the actor may branch from", body = ErrorOutput),
         (status = 409, description = "The branch exists (`branch_exists`), its source was deleted under the create or the commit it starts at is on a deleted branch (`branch_deleted`), another process holds `main` (`writer_fenced`), or the commit `from_commit` names cannot start a branch; see branch_start_refusal", body = ErrorOutput),
         (status = 410, description = "Cleanup released the commit named by `from_commit` (snapshot_released)", body = ErrorOutput),
@@ -3367,12 +3229,9 @@ pub(crate) async fn server_branch_create(
     }))
 }
 
-/// Body shared by `POST /branches` and the `branch create` statement: the
-/// `branch_create` check on (the start's branch, `name`), admission, the
-/// engine call. A start at a commit is checked on the branch a control on
-/// the commit addresses, and a denial answers the 404 of an unknown commit,
-/// as the commit controls do, so the route discloses no commit the actor
-/// may not branch from.
+/// A start at a commit is authorized on the branch that a control on the commit
+/// addresses. A denial there answers the 404 of an unknown commit, as
+/// [`change_route_commit_lookup_error`] explains.
 async fn branch_create_body(
     state: &AppState,
     handle: &GraphRequest,
@@ -3412,9 +3271,7 @@ async fn branch_create_body(
             )));
         }
     }
-    // Branch metadata only — small constant bytes estimate. The Lance
-    // shallow-clone work is bounded by the parent's manifest size, not
-    // the request body.
+    // A nominal size: a branch control carries no data.
     let admission = state
         .workload
         .try_admit(&actor_arc, 256)
@@ -3431,24 +3288,16 @@ async fn branch_create_body(
     .await
 }
 
-/// Path-param shape for [`server_branch_delete`]. Named-field
-/// deserialization (rather than `Path<String>` or `Path<(String,)>`)
-/// keeps the extractor stable across single-mode flat routes and
-/// multi-mode nested routes: the `{branch_name}` capture is picked by
-/// name and any other captures in scope (e.g. `{graph_id}` in
-/// multi-mode) are ignored without breaking deserialization.
-///
-/// Closes the "handler path-extractor type is positional and breaks
-/// when route nesting changes" class.
+/// A named field, because the route also captures `{graph_id}`: `Path<String>` fails
+/// when a path has two captures.
 #[derive(Deserialize)]
 pub(crate) struct BranchPath {
     pub(crate) branch_name: String,
 }
 
-/// The branch actions whose names share `/branches/{branch_name}`: the router
-/// matches one route for the whole shape, so a branch named like an action
-/// is still a branch for DELETE, and the actions keep their URLs. Each
-/// action's name, method and handler live in this one place.
+/// The branch actions whose names share `/branches/{branch_name}`. The router has one
+/// route for that shape, so DELETE still reaches a branch named like an action, and the
+/// actions keep their URLs.
 #[derive(Clone, Copy)]
 enum BranchAction {
     Merge,
@@ -3483,7 +3332,6 @@ impl BranchAction {
         crate::http_operations::method(self.operation().method)
     }
 
-    /// Whether `method` runs this action; HEAD runs a GET action.
     fn serves(self, method: &axum::http::Method) -> bool {
         *method == self.method()
             || (*method == axum::http::Method::HEAD && self.method() == axum::http::Method::GET)
@@ -3499,9 +3347,8 @@ impl BranchAction {
     }
 }
 
-/// Inventory the same actions the dynamic branch route dispatches. Construct
-/// their paths from that route's mount, so an action moved elsewhere only in
-/// the shared table cannot appear to be registered there.
+/// The routes the dynamic branch route dispatches. Their paths are built from its
+/// mount, so an action moved only in the shared table does not look registered here.
 #[cfg(test)]
 pub(crate) fn branch_action_http_routes()
 -> impl Iterator<Item = (api::operations::HttpMethod, String)> {
@@ -3517,8 +3364,7 @@ pub(crate) fn branch_action_http_routes()
     })
 }
 
-/// Every method of `/branches/{branch_name}` except DELETE: the action the name
-/// and method select, or 405 naming what that name serves.
+/// Every method of `/branches/{branch_name}` except DELETE.
 pub(crate) async fn server_branch_action(
     State(state): State<AppState>,
     ApiPath(BranchPath {
@@ -3532,9 +3378,6 @@ pub(crate) async fn server_branch_action(
     }
 }
 
-/// 405 for a method `/branches/{branch_name}` does not serve for that name, with
-/// the methods it does serve: DELETE for every name, plus an action's own.
-/// The body is the error body every other refusal answers.
 fn branch_method_not_allowed(action: Option<BranchAction>) -> Response {
     let allow = match action.map(BranchAction::method) {
         None => "DELETE".to_string(),
@@ -3596,8 +3439,6 @@ pub(crate) async fn server_branch_delete(
     }))
 }
 
-/// Body shared by `DELETE /branches/{branch_name}` and the `branch delete`
-/// statement: the `branch_delete` check on `name`, admission, the engine call.
 async fn branch_delete_body(
     state: &AppState,
     handle: &GraphRequest,
@@ -3617,7 +3458,6 @@ async fn branch_delete_body(
             target_branch: Some(name.to_string()),
         },
     )?;
-    // Metadata-only manifest tombstone — small constant estimate.
     let admission = state
         .workload
         .try_admit(&actor_arc, 256)
@@ -3696,8 +3536,6 @@ pub(crate) async fn server_branch_merge(
     let actor_ref = actor.as_ref().map(|Extension(actor)| actor);
     let session = state.session(&handle, request.settings.as_ref())?;
     if request.dry_run {
-        // A read of both branches: no merge admission, no write gate, no
-        // `branch_merge` grant. Conflicts answer the same 409 a merge does.
         authorize_branch_reads(
             actor_ref,
             handle.policy.as_deref(),
@@ -3768,9 +3606,6 @@ pub(crate) async fn server_branch_merge(
         .await
 }
 
-/// Body shared by `POST /branches/merge` and the `branch merge` statement:
-/// the `branch_merge` check on (`source`, `target`), admission, the engine
-/// call. A conflict surfaces as `ApiError::merge_conflict` (409).
 #[allow(clippy::too_many_arguments)]
 async fn branch_merge_body(
     state: &AppState,
@@ -3815,20 +3650,13 @@ fn admit_branch_merge(
             target_branch: Some(target.to_string()),
         },
     )?;
-    // Merge body is small JSON; the heavy work is in the engine but is
-    // bounded per-(table, branch) by the writer queue. Small constant
-    // estimate suffices for the actor in-flight count.
+    // A nominal size: the body is small, and the engine bounds the merge's own work.
     state
         .workload
         .try_admit(&actor_arc, 256)
         .map_err(ApiError::from_workload_reject)
 }
 
-/// Delete the source branch of a just-landed merge, mirroring
-/// `server_branch_delete`'s authorization (same action and target scope) but
-/// converting every failure — policy denial, dependent-branch refusal,
-/// operational error — into structured details instead of an error status.
-/// The merge is already durable, so the request must not report failure for it.
 async fn delete_merged_source_branch(
     handle: &GraphHandle,
     actor: Option<&AuthenticatedActor>,
@@ -3844,9 +3672,8 @@ async fn delete_merged_source_branch(
         },
     )
     .map_err(|mut error| {
-        // This optional action has not called the engine yet. Preserve the
-        // completed merge receipt without treating a policy evaluation error
-        // as uncertainty about branch deletion.
+        // The engine was not called, so a policy failure leaves no doubt about the
+        // branch.
         error.completion_uncertain = false;
         error
     })?;
@@ -3918,9 +3745,8 @@ pub(crate) async fn server_commit_list(
             "commit list page limit must be greater than zero",
         ));
     }
-    // An omitted `branch` means main's history, so the policy gate must
-    // see `main` — not `has_branch == false`, which a branch-scoped read
-    // grant can never match.
+    // An omitted `branch` is `main`, and the gate must see it: a grant scoped to
+    // protected or unprotected branches never matches a request without a branch.
     let branch = query.branch.unwrap_or_else(|| "main".to_string());
     authorize_request(
         actor.as_ref().map(|Extension(actor)| actor),
@@ -3933,11 +3759,10 @@ pub(crate) async fn server_commit_list(
     )?;
     let db = &handle.engine;
     if paged {
-        // A page token is checksummed, not signed, so the commit it continues
-        // from is the caller's claim. A caller allowed graph-wide `read` (the
-        // gate of `GET /commits/{commit_id}`) may read any commit by id and
-        // follow its parents, so its claim needs no proof; any other caller's
-        // continuation is proven on the branch's history.
+        // A page token is checksummed, not signed, so the commit it continues from is
+        // the caller's claim. A caller with graph-wide `read` may read any commit by id
+        // and follow its parents, so its claim needs no proof. For any other caller the
+        // engine proves that the commit is on the branch's history.
         let actor = actor.as_ref().map(|Extension(actor)| actor);
         let policy = handle.policy.as_deref();
         let any_commit = query.page_token.is_none()
@@ -3988,8 +3813,6 @@ pub(crate) async fn server_commit_list(
     }))
 }
 
-/// Path-param shape for [`server_commit_show`]. See [`BranchPath`]
-/// for the design rationale — same pattern, different field name.
 #[derive(Deserialize)]
 pub(crate) struct CommitPath {
     pub(crate) commit_id: String,
@@ -4182,8 +4005,6 @@ mod change_route_error_tests {
     use super::*;
     use crate::test_log_capture::Capture;
 
-    /// Assert the captured log carries every `expected` spelling and none of
-    /// the `leaked` ones.
     fn assert_log(capture: &Capture, expected: &[&str], leaked: &[&str]) {
         let logs = capture.output();
         for expected in expected {
@@ -4248,9 +4069,7 @@ mod change_route_error_tests {
     fn change_route_error_passes_only_allowlisted_graph_errors_through() {
         let capture = Capture::default();
         let _logs = tracing::subscriber::set_default(capture.subscriber("debug"));
-        // Even Manifest::NotFound is too broad for the shared mapper. Only a
-        // route that knows which public graph resource it looked up may turn
-        // that category into a fixed 404.
+        // Only a route that knows which public resource it looked up may answer a 404.
         let mapped = change_route_error(OmniError::manifest_not_found(
             "missing /srv/private/table.lance for node:Secret",
         ));
@@ -4286,9 +4105,6 @@ mod change_route_error_tests {
         assert_eq!(mapped.message(), "commit 'commit-x' not found");
         assert!(!mapped.message().contains("secret-feature"));
 
-        // Manifest::BadRequest is intentionally NOT a pass-through category:
-        // it is used throughout the engine and may acquire physical context.
-        // The route validates its own public inputs before entering the engine.
         let mapped = change_route_error(OmniError::manifest(
             "bad table node:Secret at /srv/private/table.lance",
         ));
@@ -4302,8 +4118,6 @@ mod change_route_error_tests {
         });
         assert_eq!(mapped.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(!mapped.message().contains("node:Secret"));
-        // Neither the collapsed failures nor the contextual 404 log the text
-        // the response withholds, even at debug level.
         assert_log(
             &capture,
             &[
@@ -4350,10 +4164,8 @@ mod blob_error_tests {
         PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
 
-    /// Wraps every graph-catalog store a probed task opens so that each read
-    /// fails as an object store would, with a physical URI in its message.
-    /// Resolving a snapshot target reopens the graph catalog at the
-    /// snapshot's version, so this is a storage failure inside target
+    /// Fails every read of the graph catalog with a physical URI in the message.
+    /// Resolving a snapshot target reopens the catalog, so the failure is inside target
     /// resolution.
     #[derive(Debug)]
     struct CatalogReadFault;
@@ -4364,7 +4176,6 @@ mod blob_error_tests {
             _: &str,
             original: Arc<dyn object_store::list::PaginatedListStore>,
         ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            // This wrapper does not observe or change listings.
             Some(original)
         }
 
@@ -4453,9 +4264,8 @@ mod blob_error_tests {
         }
     }
 
-    /// A storage failure while the Blob route resolves a snapshot target this
-    /// handle does not hold (the read goes to `__history`) for a policy-gated
-    /// actor reaches the log with its class; the client sees the redacted 500.
+    /// The policy makes the route resolve the snapshot's branch, and the handle does
+    /// not hold that snapshot, so the request reads `__history`, where the fault is.
     #[tokio::test]
     async fn blob_delivery_logs_the_class_of_a_target_resolution_storage_failure() {
         let capture = crate::test_log_capture::Capture::default();
@@ -4508,8 +4318,7 @@ mod blob_error_tests {
             manifest_wrapper: Some(Arc::new(CatalogReadFault)),
             ..Default::default()
         };
-        // Positive control: the engine error text names the bucket, so the
-        // absence checks below test the redaction, not an already-clean error.
+        // Positive control: the engine's own error names the bucket.
         let raw = omnigraph::instrumentation::with_query_io_probes(
             probes.clone(),
             handle.engine.resolved_branch_of(read_target_from_request(
@@ -4594,7 +4403,6 @@ mod blob_error_tests {
         assert_eq!(output.error, "Blob delivery failed before response headers");
         assert!(!String::from_utf8_lossy(&body).contains("private-bucket"));
 
-        // The server log names each failure's class and stage, never its text.
         let logs = capture.output();
         for expected in [
             r#"error_kind="blob_pre_header_internal""#,
@@ -4623,11 +4431,9 @@ mod blob_error_tests {
 
 // ─── Change surfaces ────────────────────────────────────────────────────────
 
-/// Parsed change-surface query parameters. axum's `Query<T>` cannot collect
-/// repeated keys into `Vec`s, so the change routes parse the raw query with a
-/// STRICT allow-list: an unknown parameter is a 400, never silently ignored —
-/// this is what keeps caller byte limits and physical vocabulary from ever
-/// riding the new surfaces.
+/// axum's `Query<T>` cannot collect repeated keys into a `Vec`, so the change routes
+/// parse the raw query. An unknown parameter is a 400, never ignored, which keeps
+/// caller byte limits and physical names off these routes.
 #[derive(Default)]
 pub(crate) struct ParsedChangeParams {
     pub branch: Option<String>,
@@ -4644,15 +4450,12 @@ pub(crate) struct ParsedChangeParams {
     pub kinds: Vec<api::EntityKind>,
     pub types: Vec<String>,
     pub ops: Vec<api::ChangeOp>,
-    /// The `set=<name>=<value>` parameters, each checked against the settings
-    /// definition and the `process` scope rule: validated here; consulted by
-    /// nothing until the change feed's planner entry reads `engine` (the
-    /// Session settings RFC's rollout step 2).
+    /// The `set=<name>=<value>` parameters, checked against the settings definition and
+    /// the `process` scope rule. Nothing reads them until the change feed's planner
+    /// entry reads `engine` (the Session settings RFC's rollout step 2).
     pub settings: Vec<(SettingId, SettingValue)>,
 }
 
-/// Parse one `set=<name>=<value>` query parameter: a known `request`-scope
-/// setting with a value its row accepts.
 fn parse_set_parameter(raw: &str) -> std::result::Result<(SettingId, SettingValue), ApiError> {
     let bad_request =
         |error: omnigraph::settings::SessionSettingsError| ApiError::bad_request(error.to_string());
@@ -4761,8 +4564,6 @@ pub(crate) fn parse_change_query(
         (status = 200, description = "Entity changes this commit made relative to its first parent, in frozen (kind, type, id, op) order with the cause stated once", body = api::CommitChangesOutput),
         (status = 400, description = "Invalid filter or limit, or a rejected page token", body = api::ChangeErrorOutput),
         (status = 401, description = "Unauthorized", body = api::ChangeErrorOutput),
-        // No 403: a commit the actor cannot read is indistinguishable from an
-        // unknown commit (404), so the diff is not a commit-existence oracle.
         (status = 404, description = "Commit not found, or the actor cannot read the commit's branch", body = api::ChangeErrorOutput),
         (status = 409, description = "Commit cannot be entity-diffed (parentless commit or schema boundary); see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Required retained history is no longer readable; see change_feed_gap and capture a new baseline", body = api::ChangeErrorOutput),
@@ -4787,8 +4588,8 @@ pub(crate) async fn server_commit_changes(
 ) -> std::result::Result<Json<api::CommitChangesOutput>, ApiError> {
     let params = parse_change_query(raw.as_deref(), COMMIT_CHANGES_PARAMS)?;
     validate_change_http_limit(params.limit)?;
-    // Resolve the commit first: unlike commit-show, this response carries entity
-    // images, so read authorization binds to the branch the commit landed on.
+    // Unlike `server_commit_show`, this answer carries entity images, so `read` is
+    // checked on the branch the commit landed on. The commit names that branch.
     let db = &handle.engine;
     let commit = db
         .get_commit(&commit_id)
@@ -4808,12 +4609,7 @@ pub(crate) async fn server_commit_changes(
         },
     )? {
         Authz::Allowed => {}
-        // Do not distinguish a known-but-forbidden commit from an unknown one.
-        // The commit was resolved across all branches BEFORE this check, so a
-        // 403-vs-404 split would be a graph-wide commit-existence oracle (and,
-        // with per-branch grants, would confirm the existence of commits on a
-        // branch the actor cannot read). Collapse the denial to the exact 404
-        // an unknown commit yields.
+        // Not a 403: `change_route_commit_lookup_error` explains.
         Authz::Denied(_) => {
             return Err(ApiError::not_found(format!(
                 "commit '{commit_id}' not found"
@@ -4844,18 +4640,15 @@ fn validate_change_http_limit(limit: Option<usize>) -> std::result::Result<(), A
     Ok(())
 }
 
-/// The branch a change route names, `main` when it names none, as written: a
-/// name that is not canonical is refused before authorization reads it.
 fn requested_branch(branch: Option<&str>) -> std::result::Result<String, ApiError> {
     let branch = branch.unwrap_or("main");
     require_canonical_branches([Some(branch)])?;
     Ok(branch.to_string())
 }
 
-/// A side of a graph diff the caller must spell, passed on as written. A
-/// branch name and a commit id are never trimmed, so a spelling neither could
-/// be is refused here (the change routes' error allowlist would hide the
-/// engine's refusal behind a 500).
+/// A side of a graph diff, passed on as written and never trimmed. A spelling that
+/// neither a branch nor a commit can have is refused here, because
+/// [`change_route_error`] would turn the engine's refusal into a 500.
 fn required_diff_param(value: Option<String>, name: &str) -> std::result::Result<String, ApiError> {
     match value {
         Some(value) if !value.trim().is_empty() => {
@@ -4879,8 +4672,6 @@ fn required_diff_param(value: Option<String>, name: &str) -> std::result::Result
         (status = 200, description = "Net entity changes between the two resolved commits, in frozen (kind, type, id, op) order, without a cause", body = api::DiffOutput),
         (status = 400, description = "A missing side, an invalid filter or limit, a side naming both a branch and a commit, or a rejected page token", body = api::ChangeErrorOutput),
         (status = 401, description = "Unauthorized", body = api::ChangeErrorOutput),
-        // No 403: a side the actor cannot read is indistinguishable from a
-        // side that names nothing (404).
         (status = 404, description = "A side names no branch and no commit, or the actor cannot read the branch it resolves to", body = api::ChangeErrorOutput),
         (status = 409, description = "The two sides cross a schema boundary; see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Retained history for an endpoint is no longer readable; see change_feed_gap", body = api::ChangeErrorOutput),
@@ -4921,16 +4712,10 @@ pub(crate) async fn server_diff(
     Ok(Json(api::diff_output(&page)))
 }
 
-/// One page of the net change between two read targets, for `GET /diff` and
-/// the `branch diff <from> to <to>` statement. The engine authorizes each side
-/// on the branch it resolves to (a branch name, or the authored branch, a
-/// proposal's or snapshot's recorded target, of a commit) as soon as it
-/// classifies that side, before it looks at the next side or opens a
-/// snapshot. A side the actor cannot read is the 404 of a side that names
-/// nothing, whichever side it is: the route is not an existence oracle for
-/// branches or commits the actor cannot read. `lineage` is the caller's
-/// `change_lineage`: the process default on the REST route, the request
-/// session's on the statement.
+/// One page of the net change between two read targets. The engine checks `read` on the
+/// branch a side resolves to before it looks at the next side. A side the actor cannot
+/// read answers the 404 of a side that names nothing, so the route is not an existence
+/// oracle for branches or commits.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn two_point_diff_page(
     handle: &GraphRequest,
@@ -4957,9 +4742,6 @@ pub(crate) async fn two_point_diff_page(
     .await
 }
 
-/// One diff page under the caller's `change_lineage` and `actor`'s `read`
-/// decisions on each branch a side reads or a continuation names. A policy
-/// failure (a missing bearer, an evaluation error) answers with its own error.
 async fn readable_diff_page(
     handle: &GraphRequest,
     actor: Option<&AuthenticatedActor>,
@@ -4982,9 +4764,9 @@ async fn readable_diff_page(
     page.map_err(change_route_error)
 }
 
-/// `actor`'s `read` decision on `branch`, for the engine's read checks. A
-/// policy failure (a missing bearer, an evaluation error) is not a denial: it
-/// is kept in `failure`, and the caller answers with it.
+/// `actor`'s `read` decision on `branch`, for the engine's read checks. A policy
+/// failure (a missing bearer, an evaluation error) is not a denial: it is kept in
+/// `failure`, and the caller must answer with it.
 fn read_decision(
     actor: Option<&AuthenticatedActor>,
     policy: Option<&PolicyEngine>,
@@ -5006,7 +4788,6 @@ fn read_decision(
     }
 }
 
-/// Authorize `read` on each named branch of a branch diff or merge base.
 pub(crate) fn authorize_branch_reads(
     actor: Option<&AuthenticatedActor>,
     policy: Option<&PolicyEngine>,
@@ -5073,11 +4854,9 @@ pub(crate) async fn server_branch_diff(
     Ok(Json(api::diff_output(&page)))
 }
 
-/// One page of what `source` changed since its merge base with `target`
-/// (`main` when absent), for `GET /branches/diff` and the `branch diff`
-/// statement: `read` on both named branches before any lineage is read, and on
-/// the branch of each commit a continuation names that the branches no longer
-/// resolve to. `lineage` as for [`two_point_diff_page`].
+/// `read` is checked on both branches before any lineage is read. A continuation can
+/// name a commit that neither branch resolves to any more, and then the engine checks
+/// the branch of that commit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn branch_diff_page(
     handle: &GraphRequest,
@@ -5143,9 +4922,7 @@ pub(crate) async fn server_merge_base(
     Ok(Json(api::merge_base_output(&source, &target, &base)))
 }
 
-/// The merge base of `source` into `target` (`main` when absent), for
-/// `GET /branches/merge-base` and the `branch merge-base` statement: `read`
-/// on both named branches first. Answers the normalized names with the base.
+/// The source, the target (`main` when absent) and their merge base.
 pub(crate) async fn merge_base_body(
     handle: &GraphRequest,
     actor: Option<&AuthenticatedActor>,
@@ -5163,9 +4940,8 @@ pub(crate) async fn merge_base_body(
     Ok((source, target, base))
 }
 
-/// Contextual 404 projection. `Manifest::NotFound` is a broad internal
-/// category, so its original text is never reused; the handler supplies the
-/// exact public resource spelling it attempted to resolve.
+/// `Manifest::NotFound` is a broad internal category whose text is never reused, so the
+/// caller supplies the public name of the resource it looked up.
 fn change_route_not_found(error: OmniError, public_message: String) -> ApiError {
     match error {
         OmniError::Manifest(manifest) if manifest.kind == ManifestErrorKind::NotFound => {
@@ -5176,11 +4952,13 @@ fn change_route_not_found(error: OmniError, public_message: String) -> ApiError 
     }
 }
 
-/// Commit lookup runs before branch authorization because the persisted commit
-/// selects the policy resource. A raced named-ref deletion can therefore fail
-/// while the engine is searching branches. Collapse that typed branch miss to
-/// the same fixed commit 404: the caller is not yet authorized to learn which
-/// otherwise-unreadable branch was involved.
+/// The error of a commit lookup that runs before authorization, because the commit
+/// selects the branch whose policy applies.
+///
+/// Until authorization passes the caller may not learn that the commit or its branch
+/// exists. So a denial after the lookup, and a branch deleted during it, answer the 404
+/// of an unknown commit. A 403 would tell any caller which commit ids exist in the
+/// graph.
 fn change_route_commit_lookup_error(error: OmniError, commit_id: &str) -> ApiError {
     match error {
         OmniError::BranchNotFound { branch } => {
@@ -5191,14 +4969,12 @@ fn change_route_commit_lookup_error(error: OmniError, commit_id: &str) -> ApiErr
     }
 }
 
-/// Map an engine error on a change route to the graph-only wire contract.
+/// Map an engine error on a change route to its public answer.
 ///
-/// This is intentionally an allowlist. Only variants whose types guarantee
-/// graph-vocabulary fields cross the wire. Everything else — including broad
-/// `Manifest::BadRequest` / conflict categories and any future `OmniError`
-/// variant — is logged by its class and collapsed to a fixed 500 so adding an
-/// engine error can never accidentally expose an internal storage identifier
-/// or sidecar, in the response or in the log.
+/// This is an allowlist: a variant passes only when its type guarantees graph
+/// vocabulary. Everything else, the broad `Manifest` categories and any future variant
+/// included, is logged by its class and answered with a fixed 500, so a new engine
+/// error cannot expose a storage identifier in the response or in the log.
 fn change_route_error(error: OmniError) -> ApiError {
     match error {
         OmniError::ResourceLimitExceeded {
@@ -5337,15 +5113,14 @@ pub(crate) async fn server_changes_feed(
             omnigraph::changes::ChangeFeedPosition::Start(parse_change_feed_start(&start)?)
         }
         (None, None, Some(token)) => omnigraph::changes::ChangeFeedPosition::PageToken(token),
-        // A missing cursor is never an implicit beginning.
         (None, None, None) => {
             omnigraph::changes::ChangeFeedPosition::Start(omnigraph::changes::ChangeFeedStart::Now)
         }
     };
 
     let scope = api::change_scope(&params.kinds, &params.types, &params.ops);
-    // A new poll, including a cursor or page token, uses this request's
-    // actor and policy. Reuse grants only within that poll.
+    // Reuse a grant only within this poll: the next one, with a cursor or a page token,
+    // has its own actor and policy.
     let mut checked = std::collections::BTreeSet::new();
     let mut failure = None;
     let page = handle
@@ -5424,9 +5199,7 @@ pub(crate) async fn server_changes_baseline(
             target_branch: None,
         },
     )?;
-    // Reserve the bounded response transport before capturing the cut so a
-    // saturated client population can never hold graph authority while it
-    // waits for process memory (the served-export ordering).
+    // Transport first, then the cut, as in `server_export`.
     let queue_lease = state
         .export_transport
         .reserve()
@@ -5442,8 +5215,7 @@ pub(crate) async fn server_changes_baseline(
     let (tx, body_stream) = export_transport::channel(queue_lease, "change_baseline");
     tokio::spawn(
         async move {
-            // Declared first so wrapped producer/input resources drop before
-            // the final graph request owner on every exit path.
+            // Held and dropped in the order `server_export` explains.
             let _producer_graph = handle;
             let _producer_observer = observer;
             let _producer_input = input;
@@ -5457,13 +5229,11 @@ pub(crate) async fn server_changes_baseline(
             tokio::pin!(export);
             tokio::select! {
                 biased;
-                _ = closed_tx.closed() => {
-                    // Cancelling the pinned export future drops its move-only cut.
-                }
+                _ = closed_tx.closed() => {}
                 (cut, result) = &mut export => {
-                    // The structural guarantee: the terminal handshake record is
-                    // sent ONLY after every snapshot record succeeded. A failed or
-                    // interrupted stream carries no usable cursor.
+                    // The handshake record goes last and only after every snapshot
+                    // record succeeded, so a failed or interrupted stream carries no
+                    // usable cursor.
                     let failure = match result {
                         Ok(()) => tx
                             .send_json_line(&api::ChangeBaselineRecord {

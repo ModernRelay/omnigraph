@@ -305,7 +305,6 @@ pub fn parse_runner(body: &str) -> Result<RunnerConfig, String> {
     Ok(config)
 }
 
-/// The `timeout_ms` the required corpus admits.
 pub const CORPUS_TIMEOUT_MS: u64 = 10_000;
 
 /// The admission the required corpus adds to the parser's rules for a case

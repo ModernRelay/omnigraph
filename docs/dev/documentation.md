@@ -28,6 +28,7 @@ reading the implementation.
 - Explain public consequences of atomicity, recovery, and indexing without
   naming internal tables, structs, sidecars, or protocol generations.
 - Document supported behavior only. Put planned work in an issue or draft RFC.
+- Do not link to an RFC. State the behavior, or link to the page that does.
 - State limits when they change what a user must do; omit internal tuning and
   implementation evidence.
 - Give a concept one owner. Other pages use a sentence and a link rather than a
@@ -56,7 +57,9 @@ true, and where should a change be made and tested?
 
 - Describe stable components and flows, not mutable source line numbers.
 - Link to code for exact serialized shapes and constants.
-- Link to an RFC for rationale, rejected alternatives, or historical evidence.
+- Link to an RFC only for why a design was chosen and what was rejected, once per
+  topic. Never use one as the reference for current behavior: an archived RFC does
+  not follow the code.
 - Keep benchmarks and migration evidence with the release or RFC that used
   them; do not grow an evergreen ledger.
 - Remove a plan after it lands. Transfer only the durable outcome into current
@@ -70,8 +73,9 @@ Every project RFC lives directly under `docs/rfcs/` and follows the metadata,
 filename, lifecycle, and template in [the RFC guide](../rfcs/README.md). There
 is one namespace and one lifecycle for public and maintainer-authored RFCs.
 
-An RFC remains a decision record after implementation. Update its disposition,
-but keep day-to-day instructions in user or developer docs.
+When an RFC is built or dropped, cut it to one or two pages and
+[archive it](../rfcs/README.md#archive). An archived page records a past decision
+and is never edited. Keep day-to-day instructions in user or developer docs.
 
 ## Documentation tools
 
@@ -336,7 +340,7 @@ Every release runs these steps in order.
    the [quickstart](../user/quickstart.md) against a fresh local graph.
    Before first publishing AWS takeover support, or when the lock, stamp or
    claim protocol changes, record the candidate’s
-   [native S3 qualification](../rfcs/2026-11-29-server-state-transitions-and-recovery.md#native-s3-qualification).
+   [native S3 qualification](native-s3-qualification.md#manual-release-qualification).
 3. Open the release-prep pull request. Run
    `python3 scripts/release_notes.py preview --working-tree`, read the page
    against the docs at that commit, fix each stale note in its own file, and

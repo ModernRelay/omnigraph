@@ -10,8 +10,7 @@ directories organize the corpus; discovery selects nothing by directory.
 A compiler refusal on its own is no case: every code's refusals, their
 printed fixes and repairs are rows of one table, the refusal law
 (`tests/integration/law_refusals.rs`).
-The format contract and future extensions live in
-[RFC 0045](../../docs/rfcs/0045-gq-logic-tests.md).
+The reference for the file format is [FORMAT.md](FORMAT.md).
 
 ## GQ 2 cases
 
@@ -139,7 +138,7 @@ capabilities, each section, pin and flag needs one; the server offers none
 beyond the statements it serves): `--- restart`, `--- apply schema`,
 `--- concurrent`, seam directives, settings steps and settings prefixes on a
 control or `show` step, `--- expect plan`, `--- expect requests`, the
-`# traversal:` pin, the `# writer:` pin, and queries that need indices (`search`, `fuzzy`,
+`# traversal:` pin, the `# writer:` pin, and queries that need indices (`match_terms`, `bm25`,
 `nearest`, `rrf`). The `--- expect shape` section is not judged under a
 server target: it holds the executor's Arrow schema against the compiler's,
 which no wire answer carries, and no step is compared with the reference
@@ -166,7 +165,7 @@ refuses the case.
 
 One engine instance survives ordinary steps and expected errors. Only
 `--- restart` drops the engine and reopens the same storage. A case owns one
-session ([Session settings](../../docs/rfcs/2026-09-16-session-settings.md)) for
+session ([Session settings](../../docs/user/queries/settings.md)) for
 its lifetime: a `--- mutate` step of only `set` and
 `reset` lines expects `ok` and changes that session for the steps that follow,
 across a restart; a `set` prefix before any other body applies to that step
@@ -520,7 +519,7 @@ The four fields `at`, `occurrence`, `action` and `scope` are required, and
 `subject` is optional. `at` names a decision seam in the engine's catalog
 (`omnigraph::seams::catalog`, RFC 0066) or a store place in `STORE_PLACES`
 (`omnigraph-dst`); a store place requires `subject`, a glob over the object's
-root-relative name (RFC 0066 §Design Subjects), and a block whose catalog
+root-relative name (`Subject` in `crates/omnigraph-core/src/seams/store.rs`), and a block whose catalog
 entry or row declares no subject refuses it; a decision seam that declares a
 store effect carries its own subject, which a case does not restate. Quote a
 subject that begins with
@@ -567,8 +566,8 @@ with `seam_unobserved`. Text in data or an error cannot satisfy this check.
 There is no `--- fault` section: a fault injected at the object store is a
 `--- seam` naming a store place or a decision seam that declares a store
 effect, and a `--- fault` section is refused with a pointer to `--- seam`.
-The store places, their methods and the actions each honors are RFC 0066's
-table; a place-and-action pair outside it, or listed but not implemented, is
+The store places, their methods and the actions each honors are the
+`STORE_PLACES` table in `crates/omnigraph-dst/src/store_places.rs`; a place-and-action pair outside it, or listed but not implemented, is
 refused at admission naming the table row. An old `--- fault` block
 converts by renaming the section and its `return_error` action to
 `action: fail`; `at`, `occurrence` and `scope` keep their names. The DST runner
@@ -602,7 +601,7 @@ r1: ok
 A session is `<label>[ x<n>][ on <branch>]: <statement>` at column 0,
 continued on the lines that follow: one query or mutation declaration with
 no parameters, a `branch merge <source> into <target>`, or a `load
-generate: v1 seed: <u64> mode: <append|replace|upsert>` recipe on the indented lines
+generate: v1 seed: <u64> mode: <insert|replace|upsert>` recipe on the indented lines
 after it, on `main` unless `on <branch>` says otherwise. A block declares
 at most four labels. `x<n>` declares `n` workers `<label>.0` to
 `<label>.<n-1>` with the same statement (a scripted host admits at most 8
@@ -645,8 +644,7 @@ For replay, session observations and result evidence are grouped in declaration
 order. Each session's event order and values are preserved; completion timing
 does not determine report order.
 
-Nothing drives the paused clock while a session waits on the script (RFC
-0045 §Concurrent block says why): the runtime idles and tokio moves the
+Nothing drives the paused clock while a session waits on the script: the runtime idles and tokio moves the
 clock only to the earliest pending timer, never while a task of its own
 blocking pool runs, so a session's work on a foreign thread takes no
 virtual time; Lance's CPU pool is a second runtime the paused clock does
@@ -1177,7 +1175,7 @@ each physical layout (`omnigraph_gqt::Layout`):
 |---|---|
 | `a` | no index built; every read scans |
 | `b` | every index the schema declares built (`ensure_indices`) |
-| `c` | every index built, then the second half of the seed's keyed nodes written again (`load` merge), so their rows sit in fragments no index covers |
+| `c` | every index built, then the second half of the seed's keyed nodes written again (`load` with `replace`), so their rows sit in fragments no index covers |
 | `d` | the second half and then the first quarter of the keyed nodes written again, leaving several fragments with deleted rows and their re-inserted copies, then every index built |
 
 Every step runs as in the corpus, the reference comparison included, and

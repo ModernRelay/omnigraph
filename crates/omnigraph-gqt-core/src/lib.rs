@@ -2554,7 +2554,6 @@ const SECTION_KINDS: [&str; 21] = [
     "reference",
 ];
 
-/// Whether a section header names the `--- branches` fixture section.
 fn is_branches_section(name: &str) -> bool {
     name == "branches" || name.starts_with("branches ")
 }

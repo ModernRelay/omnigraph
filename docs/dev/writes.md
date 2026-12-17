@@ -6,11 +6,9 @@ finishes it is in [recovery.md](recovery.md)
 
 Every successful graph-content write has one visibility point: a conditional
 `__manifest` publication. Table effects happen earlier, but as detached Lance
-commits of the pinned base that nothing references until that publication
-([RFC 0067](../rfcs/0067-detached-table-commits.md)). A detached commit is
+commits of the pinned base that nothing references until that publication. A detached commit is
 the table's version for its whole life: nothing replays it onto the table's
-linear history, and a graph table's linear HEAD stays at its creation version
-([RFC: Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md)).
+linear history, and a graph table's linear HEAD stays at its creation version.
 
 ## The protocol
 

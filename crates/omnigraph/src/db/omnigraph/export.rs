@@ -661,7 +661,6 @@ where
     blobs.finish().await
 }
 
-/// One logical Blob cell value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LogicalBlobValue {
     /// Managed bytes as `base64:…`, or an external reference to a whole

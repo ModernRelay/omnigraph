@@ -243,7 +243,7 @@ pub struct PlanChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_change: Option<PlanMetadataChange>,
     /// For schema updates: the engine's migration plan against the live
-    /// graph (RFC-004 §D7's data-aware preview). Absent when the preview is
+    /// graph (RFC 0004). Absent when the preview is
     /// unavailable (error `schema_preview_unavailable`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub migration: Option<SchemaMigrationPlan>,
@@ -746,7 +746,7 @@ impl ClusterState {
     }
 }
 
-/// Recovery-intent record for a graph-moving apply operation (RFC-004 §D2).
+/// Recovery-intent record for a graph-moving apply operation (RFC 0004).
 /// Written under the state lock before the engine call that can create or
 /// move a graph manifest; deleted only after the cluster state CAS that
 /// records the outcome lands. The sweep (§D3) classifies survivors.

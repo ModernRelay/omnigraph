@@ -6,8 +6,6 @@ use omnigraph_compiler::ir::ParamMap;
 
 use crate::helpers::*;
 
-// ─── Count aggregate with GROUP BY ─────────────────────────────────────────
-
 #[tokio::test]
 async fn friend_counts_grouped_by_person() {
     let dir = tempfile::tempdir().unwrap();
@@ -41,8 +39,6 @@ async fn friend_counts_grouped_by_person() {
     assert_eq!(names.value(1), "Bob");
     assert_eq!(counts.value(1), 1);
 }
-
-// ─── Global count (no group key) ───────────────────────────────────────────
 
 #[tokio::test]
 async fn total_people_global_count() {

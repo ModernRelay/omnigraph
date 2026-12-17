@@ -38,7 +38,7 @@ export budget and must not share a binary with the other export tests.
 | `omnigraph-bench` | In-source configuration tests, the local-route agreement tests (`routes_agree` in `src/gqt_tests.rs`: one scenario on the direct, object-store and read-through routes with the same verification and equal storage calls) and `crates/omnigraph-bench/tests/` | Checked-in cases and suites under `benchmarks/` |
 | `omnigraph-gqt-core` | In-source format, expectation and ordinary execution tests | Shared parser and executor used by the GQT runner and benchmark harness |
 | `omnigraph-reference` | In-source `src/tests.rs`, one test per core operator of the RFC's operator table, `Fix` and `Call` included, and per lowered form (`optional`, `union`'s positional names, a call bound in the caller's scope, `distance`, an edge binding, `limit $n`, the lazy `if` and `coalesce`, an inline read's group per outer row, a block against an outer scalar, `rrf`'s one row per target), the lexical rules (any-term matching, a null document, the edit budget, a profile's whole pipeline, `english_v1`'s stemmer and stop list included, `bm25_v1`), parameter binding and the refusals; `tests/dependencies.rs`, which holds the crate to the compiler, `serde_json`, `libm`, the Snowball stemmer (`frostem`) and `unicode-normalization`, and the GQT runner to being its one dependent | Module-local fixtures; GQT's comparison of every read step on the direct engine ([GQT README](../../crates/omnigraph-gqt/README.md#reference-comparison)) is its corpus-wide use |
-| `omnigraph-gqt` | `tests/gq_logic_tests.rs`, one libtest test per `.gqt` case (`datatest-stable`, `harness = false`), `tests/gq_layout_tests.rs`, every case again under each physical layout, the generated laws in `tests/integration/law_*.rs`, plus runner self-tests, the corpus layout check and `tests/integration/query_corpus.rs`, which parses every documented query and schema text (the guides' and the skill's ```` ```gq ```` and ```` ```pg ```` blocks, a `gq fragment` or `pg fragment` aside, the `.gq` files) and type-checks each `.gq` file that has a `.pg` beside it, and reads each ```` ```gq ```` block of the GQ 3 RFC and its before-and-after corpus as its first-line label says (`// edition 2` or `// GQ 2` refused, a later `stage` refused where a schema is in reach, any other block compiled against the schema in reach) | The `.gqt` corpus under `crates/omnigraph-gqt/cases/`; author-marked slow cases under `crates/omnigraph-gqt/cases_slow/`, run by the `GQT slow nightly` workflow and never by `cargo test`; format in RFC 0045 |
+| `omnigraph-gqt` | `tests/gq_logic_tests.rs`, one libtest test per `.gqt` case (`datatest-stable`, `harness = false`), `tests/gq_layout_tests.rs`, every case again under each physical layout, the generated laws in `tests/integration/law_*.rs`, plus runner self-tests, the corpus layout check and `tests/integration/query_corpus.rs`, which parses every documented query and schema text (the guides' and the skill's ```` ```gq ```` and ```` ```pg ```` blocks, a `gq fragment` or `pg fragment` aside, the `.gq` files) and type-checks each `.gq` file that has a `.pg` beside it, and reads each ```` ```gq ```` block of the GQ 3 RFC and its before-and-after corpus as its first-line label says (`// edition 2` or `// GQ 2` refused, a later `stage` refused where a schema is in reach, any other block compiled against the schema in reach) | The `.gqt` corpus under `crates/omnigraph-gqt/cases/`; author-marked slow cases under `crates/omnigraph-gqt/cases_slow/`, run by the `GQT slow nightly` workflow and never by `cargo test`; format in [FORMAT.md](../../crates/omnigraph-gqt/FORMAT.md) |
 
 Do not copy server or CLI process setup into a new suite. Their support modules own hermetic configuration, binary startup, temporary roots, and common assertions.
 
@@ -95,9 +95,7 @@ crosses it, with
 the seam's `site()`, and a hand-written `Seam::decide` is refused); add its
 path to the `catalog!` list in `crates/omnigraph/src/seams/catalog.rs`; call
 `fail`, `skip` or `contention` (imported from `crate::seams`) with it at a
-site between two steps (one declared effect), or `guarded` around the one
-operation it wraps (every outcome that operation can have; a further action
-there is then a case, not an edit). A private module on the path from the
+site between two steps (one declared effect). A private module on the path from the
 crate root to the declaring file becomes `pub(crate)` for the re-export.
 `crates/omnigraph-seams/tests/failpoint_names_guard.rs` checks the index, that no static is left
 in the catalog, under a test module or without `pub`, that a single-effect
@@ -394,7 +392,7 @@ storage-fault paths. CI requires the local journey to execute successfully.
 The ignored `cli_cluster_e2e::native_aws_s3_takeover` owns candidate
 qualification against regional AWS S3 with real server processes and IAM
 roles. The RustFS CI job runs its offline fixture tests. See the
-[native S3 release procedure](../rfcs/2026-11-29-server-state-transitions-and-recovery.md#native-s3-qualification).
+[native S3 release procedure](native-s3-qualification.md#manual-release-qualification).
 
 CLI suites own their named planes: cluster lifecycle, data commands, stored queries, schema/config, cross-version rebuild, embedded/remote parity, and local/remote system journeys. Keep `OMNIGRAPH_HOME` hermetic by using `tests/support::cli()` or `cli_process()`.
 
@@ -615,8 +613,8 @@ lines, in place (local workflow only, never CI). Every rows step carries a `--- 
 section, one `<name>: <type>` line per result column in `.pg` property syntax
 (`p.age: I32?`), checked against the executed result before the rows, and the
 executed schema is also checked against the compiler's inferred schema, so a
-wrongly typed column fails even when every cell is null (RFC 0045
-§Comparison semantics). Every `ok`/`FAIL` line carries the case's elapsed
+wrongly typed column fails even when every cell is null ([how a step is
+checked](../../crates/omnigraph-gqt/FORMAT.md#how-a-step-is-checked)). Every `ok`/`FAIL` line carries the case's elapsed
 time, and a case over budget leaves the corpus: it moves to
 `crates/omnigraph-gqt/cases_slow/`, the nightly slow tier
 ([GQT README](../../crates/omnigraph-gqt/README.md#slow-cases)), when the

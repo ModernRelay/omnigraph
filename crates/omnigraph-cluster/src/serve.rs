@@ -44,7 +44,7 @@ pub struct ServingBlockedGraph {
     pub root: PathBuf,
 }
 
-/// Everything a server needs to boot from the cluster catalog (RFC-005 §D2).
+/// Everything a server needs to boot from the cluster catalog (RFC 0005).
 #[derive(Debug, Clone)]
 pub struct ServingSnapshot {
     pub graphs: Vec<ServingGraph>,
@@ -383,7 +383,6 @@ pub async fn read_root_bound_serving_snapshot(
     read_root_bound_snapshot_with_store(&backend).await
 }
 
-/// Read a root-bound applied snapshot directly from its storage URI.
 pub async fn read_root_bound_serving_snapshot_from_storage(
     storage_root: &str,
 ) -> Result<RootBoundServingSnapshot, Vec<Diagnostic>> {

@@ -108,7 +108,6 @@ pub fn is_catalogue_type_name(name: &str) -> bool {
     name.starts_with(CATALOGUE_TYPE_PREFIX)
 }
 
-/// The catalogue type `name` denotes, if one is declared.
 pub fn catalogue_type(name: &str) -> Option<&'static CatalogueType> {
     CATALOGUE_TYPES.iter().find(|ty| ty.name == name)
 }

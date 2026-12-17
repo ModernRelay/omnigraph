@@ -1299,8 +1299,6 @@ async fn maintenance_entry_points_enforce_maintain_on_their_branch_before_effect
     assert_eq!(main_after[0].actor_id.as_deref(), Some("act-maintainer"));
 }
 
-/// Cleanup requires `reclaim`, which no other grant implies, before any
-/// effect.
 #[tokio::test]
 async fn cleanup_as_enforces_reclaim_before_effects() {
     let dir = tempfile::tempdir().unwrap();

@@ -116,7 +116,6 @@ pub enum Target {
     },
 }
 
-/// A target's `kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {

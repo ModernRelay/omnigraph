@@ -470,7 +470,7 @@ No maintainer decision on the questions above is recorded yet.
   resumes its own attempt and refuses another's. Its fence is the early
   format fence: it stamps main with the target format, so the source
   executable refuses a fenced root. Its legacy area is argued in
-  [RFC 0068](0068-graph-commit-record.md#amendment-legacy-commits-of-the-stamp-13-upgrade).
+  [RFC 0068](0068-graph-commit-record.md#why-this-is-not-a-deny-list-shape).
   The v6 to v9 routes described above were removed with their source
   decoders; those stamps are rebuilt. Cluster entry and object-store
   qualification stay open.

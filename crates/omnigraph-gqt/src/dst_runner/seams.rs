@@ -177,7 +177,6 @@ fn store_actions_list(actions: &[omnigraph_dst::store_places::StoreAction]) -> S
     format!("[{}]", names.join(", "))
 }
 
-/// Whether a step of this kind crosses a seam of operation `op`.
 fn crosses(op: omnigraph::seams::Op, step: Option<&crate::Step>) -> bool {
     use omnigraph::seams::Op;
     matches!(

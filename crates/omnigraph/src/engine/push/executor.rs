@@ -429,7 +429,6 @@ pub async fn build(plan: &PhysicalPlan, ctx: &ExecContext) -> Result<Pipeline> {
     Ok(Pipeline::new(root_source, operators, ctx.targets.rows))
 }
 
-/// Build and drive `plan` into `sink`.
 pub async fn run(plan: &PhysicalPlan, ctx: &ExecContext, sink: &mut dyn Sink) -> Result<()> {
     build(plan, ctx).await?.drain(sink).await
 }

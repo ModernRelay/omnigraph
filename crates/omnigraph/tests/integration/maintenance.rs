@@ -2754,8 +2754,6 @@ async fn foreign_drift_is_listed_without_publishing_and_schema_apply_stages_on_t
     );
 }
 
-/// A foreign raw delete is listed by the collector, never adopted, and reads
-/// still resolve the pin.
 #[tokio::test]
 async fn a_foreign_delete_is_listed_by_the_collector_and_never_adopted() {
     let dir = tempfile::tempdir().unwrap();

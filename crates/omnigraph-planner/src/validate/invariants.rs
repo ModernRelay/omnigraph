@@ -387,7 +387,6 @@ fn check_exact_bm25(score: &ExactScore, input: &AcceptInput<'_>) -> Result<(), V
     Ok(())
 }
 
-/// The ranked scans of the plan with their ids.
 fn ranked_scans(plan: &PhysicalPlan) -> Vec<(NodeId, &str, &RankedAccess)> {
     plan.live()
         .filter_map(|(id, node)| match node {

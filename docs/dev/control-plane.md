@@ -51,8 +51,7 @@ target references it and pins cluster identity/incarnation plus an optional data
 endpoint. Whole-document structural validation precedes selected credential and
 runtime capability checks. Registration consumes authenticated endpoint attestation;
 refresh verifies unchanged incarnation and never synthesizes a route. This does
-not qualify BYOC private routing. See the [operator reference](../user/cli/targets.md)
-and [decision](../rfcs/2026-10-20-operator-connections-and-credential-providers.md).
+not qualify BYOC private routing. See the [operator reference](../user/cli/targets.md).
 
 Pending/accepted lifecycle evidence remains separate from configuration and
 credential custody. Preserve it across removal, logout and upgrade. Retiring the
@@ -69,9 +68,9 @@ Profile-scoped coordination and a persisted pending marker prevent duplicate
 client exchanges; the provider owns credential rotation and session authority.
 The API verifies provider access and maps it to a stable principal. An uncertain
 exchange never authorizes a write replay.
-The protocol and cache compatibility boundaries are specified in
-[the identity and applied-policy RFC](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients); user behavior and limits
-are in the [CLI reference](../user/cli/reference.md#managed-cluster-commands).
+The retry budgets are constants of
+`crates/omnigraph-cli/src/managed/auth/renewal.rs`; session lifetimes and cache
+compatibility are in [managed data access](../user/cli/managed-data.md#cached-access-and-routing).
 
 Ordinary managed deployment uses immutable `/plans` previews and scoped
 `/deployments` delivery, separate from cloud lifecycle operations. The adapter
@@ -588,7 +587,7 @@ managed control-plane API and standard MCP/OAuth protocols are separate surfaces
 
 Bearer authentication is a server concern. Cedar mutation enforcement also lives in the engine's `_as` APIs so embedded and CLI writers cannot bypass it. Cluster policy application publishes the bundles and bindings; it does not replace either enforcement layer.
 
-The optional [offline signed-token trust](../rfcs/0053-offline-data-token-verification.md)
+The optional [offline signed-token trust](../user/operations/identity-trust-files.md#data-credential-trust)
 uses immutable public trust loaded before graph open. The Core's opt-in
 root-bound serving snapshot supplies the canonical storage root from the same
 resolution as the applied revision; the server checks that root against trust
@@ -597,8 +596,8 @@ without reading a managed identity marker. The verifier resolves
 fields and unsupported token versions are refused. The common authorization
 gate requires applied Cedar policy for protected operations, with no token-derived
 graph/action ceiling. Static credential authority remains unchanged. Issuer
-reachability is outside the serving request path. The profile boundary and
-applied-policy ownership are described in
+reachability is outside the serving request path. Why the
+credential carries no permissions is in
 [Identity credentials and applied policy authorization](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md).
 
 `GET /graphs/discovery` accepts only the verified identity profile and returns IDs and display names for every graph in the current
@@ -728,9 +727,9 @@ replacement, cleanup or replay. Schema activation has a narrower proof: it
 retains the same engine and immutable read-tail owners, finishes interfering
 writers/controls, and never reclaims old inputs. Native accepted-I/O settlement,
 protected completion capacity, generic engine reuse and a process-RSS bound
-remain unqualified. The accepted
-[Owned server operations](../rfcs/2026-09-30-owned-server-operations.md) decision
-owns this boundary and its evidence; the [workload module](../../crates/omnigraph-server/src/workload.rs)
+remain unqualified. Why the server owns
+an admitted write is in
+[Owned server operations](../rfcs/2026-09-30-owned-server-operations.md); the [workload module](../../crates/omnigraph-server/src/workload.rs)
 owns admission limits.
 
 ### Public embedding APIs
@@ -848,7 +847,7 @@ The server reads no provider secret and performs no request-time network calls.
 An external publisher refreshes a bounded, revisioned snapshot; local checks
 run every five seconds and access refuses at the original 300-second snapshot
 or token expiry. The exact format and limits are in
-[Identity credentials and applied policy authorization](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients).
+[identity trust files](../user/operations/identity-trust-files.md#oidc-identity-admission).
 
 The server mounts `/mcp` whenever it has a bearer credential source: static
 tokens, signed data tokens or OIDC. OIDC additionally enables

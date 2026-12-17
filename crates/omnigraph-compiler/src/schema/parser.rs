@@ -1105,7 +1105,6 @@ fn validate_schema_annotations(schema: &SchemaFile) -> Result<()> {
                     &format!("node {}", node.name),
                 )?;
 
-                // Validate property-level annotations
                 for prop in &node.properties {
                     validate_property_annotations(prop, &node.name, &node.properties, false)?;
                 }
