@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use omnigraph_compiler::catalog::{Catalog, build_catalog};
 use omnigraph_compiler::ir::core::CoreDecl;
 use omnigraph_compiler::query::check::{check_source, check_source_all};
-use omnigraph_compiler::query::fix::{FixOptions, FixStatus, fix_source};
+use omnigraph_compiler::query::fix::{FixOptions, FixOutcome, FixStatus, fix_source};
 use omnigraph_compiler::schema::parser::parse_schema;
 
 /// Why a respelled declaration may compile to another typed IR than its
@@ -146,7 +146,7 @@ fn ran_steps(sections: &[(String, String)]) -> Vec<String> {
 fn commented_fix_holds(
     catalog: &Catalog,
     step: &str,
-    plain: &omnigraph_compiler::FixOutcome,
+    plain: &FixOutcome,
     n: usize,
 ) -> Option<String> {
     use crate::law_refusals::{comment_gaps, with_comment};
