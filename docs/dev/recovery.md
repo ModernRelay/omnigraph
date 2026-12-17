@@ -63,12 +63,12 @@ are rejected. See [writes.md](writes.md#mutation-and-load) for the two engine
 APIs and [control-plane.md](control-plane.md#deployment-ledger) for their
 durable cluster owner; neither result alone proves native-I/O settlement.
 
-A prepared-create or prepared-schema token is settled by the build that wrote
-it. Format 14 added lineage fields: a prepared-create token from an older build
-decodes with `generation` 0 and no native branch and is refused by its stamp
-before anything is published, and a format-14 token read by an older build
-fails on the unknown fields before any stamp check. An operation interrupted
-across a binary swap is prepared again, never settled by the other build.
+Before switching builds, settle prepared creation and schema operations with
+their originating build. A prepared creation claim must bind the exact
+serialized token and its attempt. A standalone claim cannot authorize
+prepared cleanup. An unsupported version blocks settlement and leaves the
+claim intact. Preserve the root and resolve the outstanding operation before
+preparing another one.
 
 Historical queries keep the accepted live contract and rebind its aliases by
 stable identity to the selected historical table image. Retained contract rows

@@ -77,10 +77,10 @@ The input proof is a probe taken after the merge-input tags exist: a current
 probe shows that each tagged `__manifest` version is still the head. A stale
 probe re-reads both inputs and requires the same head, schema and table pins
 (`ensure_merge_input_unchanged`), so a tag can name a version that is no longer
-the head. On v20 the merge also checks the release on `main` after creating every input tag. A released input is usable only by a nonce the release protects while its target witness is live. On earlier formats a `cleanup` that runs in another process at that moment (`G2`) can
-remove that version. A later cleanup then fails on the tag until the merge
-releases it, and a merge `as commit` whose held source version was removed
-cannot be published. Both results fail closed.
+the head. Merge checks the cleanup release on `main` before opening a
+historical base and again after writing all input tags. A released input
+is usable only while the release protects its tag and the target witness
+is live.
 
 Native branch creation uses an operation-local capture of the bound coordinator
 or that same one-entry cache after the control gates. Reuse
@@ -91,8 +91,8 @@ table state, and leave the handle's active branch unchanged.
 
 A start at a graph commit (`from_commit`, `branch create … from commit "<id>"`) captures the
 branch whose incarnation wrote the commit and clones that branch's
-`__manifest` at the version that published it: Lance `create_branch` takes any
-retained version, so the new branch's first manifest holds the commit's table
+`__manifest` at the retained version that published it. The shallow
+clone gives the new branch's first manifest the commit's table
 pins, head, buffer and schema contract, exactly as a create while the commit
 was the head. No second publication follows. Under the gates the engine
 captures the branch by name and reads the commit's record from the capture.
@@ -100,7 +100,7 @@ The incarnation that wrote the commit must be the one the name resolves to:
 a name that resolves to nothing and a name created again since are one fact,
 refused as `BranchDeleted` in that one place, on every door. It then refuses,
 before any effect, a version above the captured head, a schema contract
-other than the accepted one, a version only the legacy history serves, a
+other than the accepted one, an unsupported or released version, a
 version whose head row is another commit, and any pinned table version that
 no longer opens (cleanup reclaimed it) or misses an object its manifest
 references. The collector's sweep deletes a version's files before its
@@ -119,32 +119,21 @@ it the commit's pins, while the branch lives.
 An unpublished commit and an unattached snapshot are detached `__manifest`
 versions that no branch history holds, and are refused.
 
-At or above format 18 create admission reads `main`'s branch rows, held with
-no request: a live row whose logical name is the target, or an ancestor or
-descendant of it, refuses `branch_exists`; the row's publication on `main`'s
-version decides between two creates of one name, and the loser reloads and
-refuses before it has written a tree. The tree is then written as a shallow
-clone of the fork point (`create_branch_tree`), and a tree no row names is the
-collector's (RFC 2026-11-19, "Branch existence in the catalog"). Below the
-stamp admission lists native ref names and reads bodies only for the source,
-the target's incarnations and logical ancestors or descendants; physical path
-checks include retired ref names; the exact target ref must be absent, and an
-empty listing of its exact native tree allows creation without forced
-reclamation; a nonempty tree and clone-only recovery keep Lance's full
-dependency and tag checks.
+Create admission checks `main`'s branch rows. A live row for the target,
+a logical ancestor or a descendant causes `branch_exists`. The manifest
+CAS on `main` registers the branch. A competing create of the same name
+reloads and refuses before writing a tree. Once the row lands, the engine
+installs the native ref and writes a shallow clone at the registered fork
+point (`install_branch_ref`, `create_branch_tree`). It checks `main` again
+in case a delete overtook creation. Cleanup owns trees with no live row
+(RFC 2026-11-19, "Branch existence in the catalog").
 
 For a captured main source at a canonical attached V2 manifest, the clone
 handler reuses the known location, size and ETag while the clone call is
 active. Only default built-in object-store handlers use this path. Custom
 handlers, named sources, V1 or detached locations, and missing size or ETag
-keep normal resolution. Lance still reads the source manifest and checks its
-existence before publishing the new ref. This avoids repeated location HEADs;
-it does not protect an input from concurrent cleanup.
-
-Ref-name listing still grows with the physical ref inventory. Cold recreation
-of the same logical name reads its retained incarnations to validate retirement
-and liveness; source and hierarchy incarnations also remain relevant.
-Unrelated retired ref bodies add no reads to an ordinary fresh create.
+keep normal resolution. This saves repeated location HEADs. The cleanup
+release on `main` determines whether the fork point remains available.
 
 After a content publication, the publisher returns the projection (the
 in-memory `__manifest` state folded from the journal) it already built from the
@@ -182,10 +171,9 @@ entry points).
 
 Finalization acquires the root-shared gate order:
 
-1. the schema gate — a shared permit for ordinary writers (only a
-   contract-lifecycle pass such as schema apply, and branch create, whose namespace inventory no CAS covers,
-   take it exclusively, so cross-branch writers do not serialize on it; see
-   [RFC 2026-09-18-shared-schema-gate](../rfcs/2026-09-18-shared-schema-gate.md));
+1. the schema gate — ordinary writers take a shared permit. Contract
+   changes, branch creation and writer claims take an exclusive permit
+   (see [RFC 2026-09-18-shared-schema-gate](../rfcs/2026-09-18-shared-schema-gate.md)).
 2. target branch;
 3. `(table_key, branch)` queue entries in sorted order: the touched tables for
    a mutation, load or index build, the whole catalog for merge, optimize and
@@ -200,12 +188,12 @@ retryable pre-effect attempt discards all staged work, captures a new
 ## Writer epoch
 
 A branch's writer epoch is the `writer_epoch` control-fact row of its own
-`__manifest` ([storage format v17](versioning.md)). A branch without the
+`__manifest` (see [versioning](versioning.md)). A branch without the
 row, or with a row its fork source wrote, is at epoch 0. A process holds an
 epoch for a branch only after a claim it published landed there. The holder
 registry (`omnigraph-catalog/src/writer_epoch.rs`) is process-wide, keyed by
 root identity and branch name, and records the native branch name of the
-claim (the row's at or above format 18, the ref's below). A cluster handle
+claim from the branch registration. A cluster handle
 also captures the generation of the admission that opened it. A claim records
 that generation on the branch. Reopening under a new admission requires a
 new claim even in the same process. A stale handle cannot borrow or clear
@@ -245,7 +233,7 @@ with no probe. The sites are a read that targets the branch
 (`ReadTarget::Branch`), `resolve_snapshot`, a write's open and its
 revalidation, which ask `GraphCoordinator::head_is_current`, its probe
 beside staging, which asks `held_head`, and a plain branch listing on a
-`main`-bound handle at or above format 18, which lists the held rows. A merge's authority capture and
+`main`-bound handle, which lists the held rows. A merge's authority capture and
 revalidation, a branch create's capture of its source and the change-feed
 poll still probe the bound branch. A publish attempt that returns an error,
 or whose future is dropped, withdraws the recorded version, and a claim
@@ -263,14 +251,11 @@ its handle serves reads from its installed snapshot until a publish of its
 own loads the branch. After another process claims the branch, that publish
 is refused, which clears the holder; a write of the replaced owner that
 stages nothing probes and is prepared again on a fresh view. After another
-process deletes the branch (a tombstone that asserts no epoch at or above
-format 18, a ref delete below it), that publish is refused `branch_deleted` by
-the tombstone its load meets, finds the branch gone, or finds the branch
-created again under its name: there the entry's native name is not the loaded
-chain's, so the entry does not count and the publish proceeds at epoch 0. The
-process's own delete of a branch withdraws the recorded version before it
-tombstones the chain (retires the ref below the stamp) and drops the entry
-once the retirement has landed, so its handles probe.
+process deletes the branch, that publish can encounter a tombstone
+(`branch_deleted`), a missing registration or a new incarnation. The new
+incarnation has a distinct native name, so the old holder has no authority
+over it. A local delete withdraws the recorded version before publishing
+the tombstone and drops the holder after retirement, so its handles probe.
 
 `Omnigraph::claim_branch_writer_as` claims under `branch_claim` on the branch
 it names, the exclusive schema permit and the branch gate, through a
@@ -296,13 +281,19 @@ When that version cannot be read, or holds another publication after an
 acknowledgement, the claim is in doubt, keyed by the attempt id, and holds
 nothing; the next claim settles it by landing above it.
 
-On current-format graphs, cleanup checks the writer epoch on `main` before
+Cleanup checks the writer epoch on `main` before
 inventory and again before the sweep, even when the sweep is empty. On a
 managed graph, both checks also verify the admission generation. A collector
 that loses its claim during inventory returns `writer_fenced`. Individual
 file and tag deletes and the removal of a retired branch's entry from
 `main`'s config map carry no epoch assertion. A takeover after the final
-check can therefore overlap those effects. On v20, cleanup first records its proposed retention roots on `main`, validates the inventory again, and publishes the completed release. Fork and merge admission honor that decision even while the old files are still physically present. A successor resumes a prepared release by validating it again. After completion it can resume the sweep directly.
+check can therefore overlap those effects.
+
+Cleanup records its proposed retention roots on `main`, validates the
+inventory again and publishes the completed release. Fork and merge
+admission honor that decision even while the files remain present.
+A successor revalidates a prepared release before resuming it. After
+completion the successor can resume the sweep directly.
 
 Main’s config carries a short descriptor. Each release publication stores its
 own bounded decision in the native transaction. Lance writes the transaction
@@ -341,19 +332,14 @@ physical-effect proofs:
 | Mutation or BranchMerge `as commit` | The writer's own physical adapter, unchanged | One unpublished commit ([RFC](../rfcs/2026-10-10-unpublished-graph-commits.md)): the complete result rows written as a detached version `D` of the target's `__manifest` with the recipe of their publication in the transaction property `omnigraph.unpublished_graph_commit`, addressed by the reserved root tag `unpublished_<id>` created put-if-absent at `D` under the same `ExactGraphHead` authority; the branch head is unchanged, a merge keeps its merge-input tags, and `commit publish "<id>"` later replays the recipe through this same door under the captured authority, required to allocate the same id |
 | Mutation `as unattached branch [on <id>]` | The writer's own physical adapter over the base's table pins: a root stages against the recorded target's live head, a child against its base snapshot's detached pins (`WriteTxn.unattached_base`, `revalidate_unattached_base`) | One unattached snapshot ([RFC](../rfcs/2026-10-11-unattached-graph-branches.md)): the complete result rows written as a detached version `D` of the recorded target's `__manifest` with the version 2 candidate property (`UnattachedCommitProperty`: id, root, parent, no row clock), addressed by the reserved tag `unattached_<root>_<C>` created put-if-absent at `D` and acknowledged only after the root authority is revalidated (`stage_unattached` + `confirm_unattached`); the branch head is unchanged, a child's `parent_commit_id` is its base, `commit publish` answers `unattached_cannot_publish` (409), `commit drop` cascades descendants-first, and every tag of a root expires with the captured target authority; never published |
 
-Native graph-branch create/delete is a control exception. At or above format
-18 the `branch` row of `main`'s catalog is the logical authority (RFC
-2026-11-19, "Branch existence in the catalog"): a tree no live row names is
-derived physical state the collector reclaims, and the row, the tombstone and
-the retired row are control facts that go through the publisher. Below the
-stamp `BranchContents` is that authority, and clone/delete residue is
-reclaimed only when its target is provable from it. Neither invents an
-alternate graph-content publisher. Each branch life owns a native name
-`{logical}.{ULID}` (see [RFC 0042](../rfcs/0042-incarnation-suffixed-branch-refs.md)),
-the key of its row and the path of its tree; a recreated branch therefore
-never shares a path with its dead predecessor, and what the predecessor left
-(its tree, its unpublished stagings, and the table forks a pre-v11 branch
-owned) is reclaimed by `cleanup`.
+Branch creation and deletion publish control facts through the catalog
+publisher. The `branch` row on `main` determines whether a branch exists
+(RFC 2026-11-19, "Branch existence in the catalog"). Deletion publishes
+a tombstone on the branch when it has a head, then retires the row on
+`main`. Each lifetime has a unique native name `{logical}.{ULID}`
+(see [RFC 0042](../rfcs/0042-incarnation-suffixed-branch-refs.md)).
+This name identifies both the row and the physical tree. A recreated
+branch gets a fresh path. Cleanup reclaims unreachable trees and staging.
 
 ## Mutation and Load
 
@@ -396,16 +382,15 @@ the publisher read, the answer the under-gate check gives, so the caller sees
 one refusal wherever the race lands. A publish by another handle or process
 between the beside-staging probe and the gates is refused there, after the
 detached commits, where the under-gate probe refused before them: the price of
-the lost race is one reclaimed detached commit per table. The probe reads only the
-held native ref, so a second live incarnation of the branch name (two
-processes creating it at once) is refused by the publisher's own branch
-resolution after the detached commits, not before them; the graph is
-unchanged and the staging is reclaimed the same way. The published pin is final:
-readers open `staged_version` directly, and `published_dataset_version`
+the lost race is one reclaimed detached commit per table. For a named branch
+the probe uses the identifier in the captured registration and checks the
+tree's latest version. Publication resolves the branch through `main`'s
+rows, so a stale incarnation cannot publish to a replacement branch.
+The published pin is final. Readers open `staged_version` directly, and `published_dataset_version`
 keeps its number, `base + 1`, as the table's logical version inside its
 `__manifest` lineage without naming a Lance version. Every registration
 records `omnigraph.last_linear_version`, the highest linear version a pin
-ever reached (`1` for a table created under v11), and every writer that
+ever reached (`1` at table creation), and every writer that
 rebuilds the row copies it forward (`TableVersionMetadata`,
 `crates/omnigraph-core/src/metadata.rs`). A writer whose captured snapshot predates another
 publication loses the CAS and reprepares (`ReadSetChanged`). Existing-table
@@ -711,13 +696,12 @@ engine boundaries do not enable online server activation; the deployment
 protocol remains in the
 [server runtime RFC](../rfcs/2026-09-29-server-runtime-and-online-deployment.md).
 
-Branch merge follows it too, table by table. A table the target has not
-changed since the merge base is a pointer switch on every target: the
-target's registration takes the source's pin, and the merge stages no fenced
-insert, no keyed update and no payload copy; external blob descriptors stay
-external. Main keeps its own registration after an empty source delta, and
-for a source table on a pre-v11 fork it applies the delta as a detached chain
-on its own lineage. A table both sides changed opens at the target's pin, on
+Branch merge follows it too, table by table. A table unchanged on the
+target since the merge base normally takes the source's pin without a
+fenced insert, keyed update or payload copy. External Blob descriptors
+stay external. When `main` adopts a source table with a native dataset
+branch, it stages any delta on its own lineage and keeps its version for
+an empty delta. A table both sides changed opens at the target's pin, on
 main as on a named branch, and every chunk of the bounded ordered diff
 commits as a detached version of the previous chunk (one link per chunk,
 within the merge's transaction ceiling); the target publishes once, with each
@@ -763,8 +747,8 @@ result.
 
 ## Keyed writes
 
-Every graph table has exactly its non-null system id column (`__id`; `id` on
-a legacy-vintage graph) as Lance's unenforced primary key; `id` below names
+Every graph table uses its non-null `__id` system column as Lance's
+unenforced primary key. In this section `id` refers to
 that column. Production strict insert and upsert route through the sealed,
 exact-`id`, filter-bearing MergeInsert adapter:
 
@@ -979,38 +963,23 @@ produce two detached chains in one dataset; neither moves a HEAD, so they
 cannot conflict, and each branch's `__manifest` lineage names its own chain.
 Ownership of a table version is that lineage, never a native ref name.
 
-A table fork a branch created before v11 (native name
-`fork.{owner incarnation ULID}.m{base manifest version}.{graph commit ULID}`,
-or `legacy` in the incarnation position) stays valid: a registration that
-names it as `native_dataset_branch` opens there, a later write on that graph
-branch stages detached on the fork, and
-`TableVersionMetadata.table_fork_owner` still records its owner. `cleanup`
-reclaims a fork no registration references once the graph branch incarnation
-in its name is gone, and keeps a generated name it cannot parse.
+Branch deletion leaves physical reclamation to `cleanup`. The catalog
+publishes a tombstone on the branch when it has a head, settles its
+history and retires the row on `main`. Cleanup retains the trees that
+live rows name and the storage their `base_paths` reach. This keeps
+physical parent history and imported merge bases available to live
+branches. The collector checks delayed staging against the complete
+live-identity inventory after listing tables, then revalidates graph and
+tag captures before deletion.
 
-Branch deletion starts no background table reclamation. At or above format
-18 it publishes a tombstone on the branch's own chain, settles the branch's
-history, and retires the row on `main`; the tree stays for `cleanup`, which
-reclaims every tree no live row names and keeps what a kept tree's
-`base_paths` reach, so required physical parent history and imported
-merge-base records stay readable while a live branch needs them. Below the
-stamp it records retirement metadata on the exact native `__manifest` ref
-and archives its `BranchContents` inside the native tree. The marked ref keeps
-that history addressable. Cleanup checks dependencies before reclaiming the
-ref, tree and archive together. Delayed staging is
-judged by a complete live-identity inventory after the table listing, with
-final validation of the graph and tag capture before deletion. Cached write
-admission checks the branch's identifier (the row's, or the ref's with its
-retirement metadata) through the existing lookup, with no additional storage
-request. Branch enumeration reads `main`'s rows, no request on a held `main`
-and otherwise a probe of `main`'s head and a read of its latest version when
-the head moved; below the stamp it reads active refs. Creation does not scan retired
-histories.
+Cached write admission uses the branch identifier in the registration.
+Branch enumeration reads `main`'s rows without a request on a held `main`.
+Otherwise it probes `main`'s head and reads the latest version if the head
+moved. Creation does not scan retired histories.
 
 A detailed listing (`list_graph_branches_detailed` in `omnigraph-catalog`)
-derives every field from the same authority and writes nothing: each live
-row (`parent`, `parent_version`, `created_at`; below the stamp the ref's
-`BranchContents`), the head row of the branch's latest `__manifest` version
+reads each registration's `parent`, `parent_version` and `created_at`,
+the head row of the branch's latest `__manifest` version
 and, once the branch has written a commit, the head row of its clone at
 `parent_version`, the commit it started at (a start at a past commit clones
 that commit's version, so the same read answers it). A row whose tree is
@@ -1018,7 +987,7 @@ absent lists its branch as not ready, with no head; a tree whose head carries
 a tombstone lists its branch as retirement pending. It reads no lineage, so
 its cost per branch is flat in history (`branch_control_cost.rs`). The
 collector keeps each live branch's
-oldest own `__manifest` version (`retained_versions` with `keep_base`), which
+oldest own `__manifest` version (`released_versions` in `collector.rs`), which
 is that clone; a reclamation that dropped it would lose the start.
 
 Stable table/incarnation identity, not `table_key`, determines whether a

@@ -38,9 +38,7 @@ pub const FEATURE_SYSTEM_COLUMNS: &str = "system-columns";
 /// the declarations at every accept.
 pub const FEATURE_EDGE_KEYS: &str = "edge-keys";
 
-/// The per-graph spellings of the implicit stored columns. Resolved from the
-/// accepted IR's feature set; no other code path may assume a spelling
-/// (RFC 0040).
+/// Column names in a stored scan or a query's metadata references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemColumns {
     pub id: &'static str,
@@ -54,6 +52,8 @@ pub const SYSTEM_COLUMNS_META: SystemColumns = SystemColumns {
     dst: "@dst",
 };
 
+/// Bare spellings are user fields. Keep these names for diagnostics that
+/// direct a missing system reference to its `@` spelling.
 pub const SYSTEM_COLUMNS_LEGACY: SystemColumns = SystemColumns {
     id: "id",
     src: "src",
@@ -66,16 +66,6 @@ pub const SYSTEM_COLUMNS_V3: SystemColumns = SystemColumns {
     src: "__src",
     dst: "__dst",
 };
-
-/// The system column spellings a feature set records: the vintage is
-/// `system-columns` membership, never the number.
-pub fn system_columns_for_features(features: &BTreeSet<String>) -> SystemColumns {
-    if features.contains(FEATURE_SYSTEM_COLUMNS) {
-        SYSTEM_COLUMNS_V3
-    } else {
-        SYSTEM_COLUMNS_LEGACY
-    }
-}
 
 /// Whether this build can validate an IR at this version.
 pub fn is_supported_ir_version(version: u32) -> bool {
@@ -229,9 +219,9 @@ pub struct SchemaIR {
 }
 
 impl SchemaIR {
-    /// This graph's system column spellings, fixed by its feature set.
+    /// All accepted IRs require the system-columns feature.
     pub fn system_columns(&self) -> SystemColumns {
-        system_columns_for_features(&self.features)
+        SYSTEM_COLUMNS_V3
     }
 }
 

@@ -53,13 +53,11 @@ runtime capability checks. Registration consumes authenticated endpoint attestat
 refresh verifies unchanged incarnation and never synthesizes a route. This does
 not qualify BYOC private routing. See the [operator reference](../user/cli/targets.md).
 
-Pending/accepted lifecycle evidence remains separate from configuration and
-credential custody. Preserve it across removal, logout and upgrade. Retiring the
-old grammar does not authorize discarding unresolved work or replaying it under
-a new identity. `config recover-operations --source DIR --profile NAME`
-preserves matching legacy folder evidence without accepting old configuration
-or submitting remote operations; `managed::lifecycle::pending` (in `omnigraph-cli`) owns that copy/retire
-protocol.
+Pending and accepted lifecycle records remain separate from configuration
+and credentials. Preserve them across removal and logout. Finish outstanding
+work with the CLI that wrote the records before switching releases. The CLI
+refuses older bindings and journals. It cannot import prior project records
+or replay unresolved work under a new identity.
 
 The CLI's managed HTTP adapter obtains current access before each new request,
 including status polls. A rotating credential pair lives only in the OS
@@ -170,7 +168,8 @@ revision. Retained roots, trust and storage format stay fixed. Removing a graph
 from desired configuration deletes its exact managed root, including all branches,
 retained history and managed Blob bytes. It does not follow external Blob
 references or delete peer roots. Adoption, missing-root recreation and catalog
-repair refuse. Normal engine open requires v14 to v20; server HTTP requires v0.15.
+repair refuse. Engine open requires graph stamp 20 and schema IR 5. The server
+requires HTTP contract 0.15.
 
 The applied revision and every achieved base retain each graph's exact source/IR
 digests and identity domain/version, captured at graph creation and
