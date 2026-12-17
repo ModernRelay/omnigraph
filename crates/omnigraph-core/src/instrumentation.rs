@@ -904,16 +904,21 @@ pub async fn enter_index_build_probe() -> Option<StageWriteProbeGuard> {
 
 async fn enter_probe(state: Arc<StageWriteProbeState>) -> StageWriteProbeGuard {
     let prior = state.entered.fetch_add(1, Ordering::Relaxed);
-    // Count only after the group is released, so a waiter parked here does not count:
-    // the peak passes one only when two calls are inside their real storage futures.
     // Only the first group waits, so a call count that is not a multiple of the group
     // never leaves a last call parked.
-    if prior < state.release_after {
+    let in_first_group = prior < state.release_after;
+    if in_first_group {
         state.rendezvous.wait().await;
     }
     let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
     state.peak.fetch_max(active, Ordering::Relaxed);
-    StageWriteProbeGuard { state }
+    let guard = StageWriteProbeGuard { state };
+    // Meet again before any work. The last call to arrive is not parked above, and on a
+    // busy host it can finish, and leave the count, before the others are counted.
+    if in_first_group {
+        guard.state.rendezvous.wait().await;
+    }
+    guard
 }
 
 /// The same probe around each step that holds permits of a `MaintenanceBudget` (#1384,
@@ -2255,6 +2260,25 @@ impl StorageAdapter for CountingStorageAdapter {
     async fn delete_prefix(&self, prefix_uri: &str) -> Result<()> {
         self.counts.mutation_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.delete_prefix(prefix_uri).await
+    }
+}
+
+#[cfg(test)]
+mod overlap_probe_tests {
+    use super::*;
+
+    /// On a busy host every blocking step of a call can be done before it is polled, so
+    /// the call finishes in one poll. These calls do nothing, which is that case at its
+    /// shortest.
+    #[tokio::test]
+    async fn calls_that_finish_in_one_poll_still_count_as_overlapping() {
+        let probes = StageWriteProbes::rendezvous(3);
+        let call = || async { drop(enter_stage_write_probe().await) };
+        with_stage_write_probes(probes.clone(), async {
+            tokio::join!(call(), call(), call(), call())
+        })
+        .await;
+        assert_eq!((probes.entered(), probes.peak_in_flight()), (4, 3));
     }
 }
 
