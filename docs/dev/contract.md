@@ -221,7 +221,8 @@ Operation names are those of the shared inventory in
 Two operations are two steps:
 
 - `load` onto a branch that does not exist yet: `branch`, then `write` `D14`.
-- `branch merge` that also deletes its source: `merge`, then `branch`.
+- `branch merge` that also deletes its source: `merge`, then `branch`. The
+  delete applies only while the source's head is the commit the merge read.
 
 The steps are not all-or-nothing together. If a later step fails, the earlier
 one stays, and the answer says so (`effects: partial`) `D12`.

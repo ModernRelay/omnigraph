@@ -3480,6 +3480,8 @@ async fn branch_delete_body(
 /// merge, under its own `branch_delete` policy check. The merge is durable by
 /// then, so a deletion refusal or failure never fails the request; it is
 /// reported via `branch_deleted: false` + `branch_delete_error_details`.
+/// A source that took a commit the merge does not hold is kept
+/// (`precondition_failed`).
 ///
 /// The GQ statement `branch merge` on `POST /mutate` runs the same body
 /// (without the deletion composition) and answers the same 409 on conflict.
@@ -3544,7 +3546,9 @@ pub(crate) async fn server_branch_merge(
             };
             let mut uncertain = false;
             let (branch_deleted, branch_delete_error_details) = if request.delete_branch {
-                match delete_merged_source_branch(&handle, actor.as_ref(), &request.source).await {
+                match delete_merged_source_branch(&handle, actor.as_ref(), &request.source, &result)
+                    .await
+                {
                     Ok(()) => (Some(true), None),
                     Err(error) => {
                         uncertain = error.contains_process();
@@ -3629,6 +3633,7 @@ async fn delete_merged_source_branch(
     handle: &GraphHandle,
     actor: Option<&AuthenticatedActor>,
     source: &str,
+    merge: &MergeResult,
 ) -> std::result::Result<(), ApiError> {
     authorize_request(
         actor,
@@ -3648,7 +3653,7 @@ async fn delete_merged_source_branch(
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
     handle
         .engine
-        .branch_delete_as(source, actor_id)
+        .branch_delete_merged_as(merge, actor_id)
         .await
         .map_err(ApiError::from_omni)
 }

@@ -167,6 +167,33 @@ pub struct MergeResult {
     /// The planner's document per candidate table the merge validated, in
     /// table order; empty when nothing needed validation.
     pub plans: Vec<omnigraph_planner::explain::Explain>,
+    /// `None` for a dry run and for an unpublished merge, whose target does not hold
+    /// the source.
+    pub(crate) merged_source: Option<MergedSource>,
+}
+
+/// The branch a merge read and its state then, which the target now holds. What
+/// [`Omnigraph::branch_delete_merged_as`] may delete.
+#[derive(Debug, Clone)]
+pub(crate) struct MergedSource {
+    /// `None` is main.
+    pub(crate) branch: Option<String>,
+    pub(crate) identifier: lance::dataset::refs::BranchIdentifier,
+    pub(crate) head_commit_id: String,
+}
+
+impl MergedSource {
+    /// A branch created again under the name holds nothing the merge read.
+    fn refuse_recreated(&self, live: &lance::dataset::refs::BranchIdentifier) -> Result<()> {
+        if self.identifier == *live {
+            return Ok(());
+        }
+        Err(OmniError::manifest_conflict(format!(
+            "branch '{}' was deleted and created again since the merge read it",
+            self.branch.as_deref().unwrap_or("main")
+        ))
+        .before_effect())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3854,6 +3881,7 @@ impl Omnigraph {
         &self,
         branch: &str,
         target: &mut GraphCoordinator,
+        merged: Option<&MergedSource>,
     ) -> Result<()> {
         let active = self
             .coordinator
@@ -3871,11 +3899,18 @@ impl Omnigraph {
             .branch_identifier()
             .await
             .map_err(OmniError::before_effect)?;
+        if let Some(merged) = merged {
+            merged.refuse_recreated(&expected_identifier)?;
+        }
 
         // The identifier is the captured one, so that a branch deleted and created
         // again meanwhile is not deleted in its place.
         target
-            .branch_delete_captured(branch, &expected_identifier)
+            .branch_delete_captured(
+                branch,
+                &expected_identifier,
+                merged.map(|merged| merged.head_commit_id.as_str()),
+            )
             .await?;
         // No read cache is cleared, because no cached key can match a later branch.
         // Graph tables never carry a branch's own ref, and a recreated branch's writes
@@ -4300,6 +4335,35 @@ impl Omnigraph {
     /// `target_branch_scope: protected` covers it. Returns once the branch is gone from
     /// the graph. Its table files stay until cleanup proves that nothing uses them.
     pub async fn branch_delete_as(&self, name: &str, actor: Option<&str>) -> Result<()> {
+        self.branch_delete_impl(name, None, actor).await
+    }
+
+    /// Delete the source of a finished merge, under `branch_delete` on that branch.
+    ///
+    /// The merge releases its source once it has captured it, so the branch can take
+    /// writes the merge does not hold. The delete therefore applies only while the
+    /// branch is the one the merge read, at the head it read. A later commit refuses
+    /// ([`OmniError::PreconditionFailed`]), and so does a branch created again under
+    /// the name. A dry run or an unpublished merge has no source to delete.
+    pub async fn branch_delete_merged_as(
+        &self,
+        merge: &MergeResult,
+        actor: Option<&str>,
+    ) -> Result<()> {
+        let merged = merge.merged_source.as_ref().ok_or_else(|| {
+            OmniError::manifest("the merge published nothing, so its source stays".to_string())
+                .before_effect()
+        })?;
+        let name = merged.branch.as_deref().unwrap_or("main");
+        self.branch_delete_impl(name, Some(merged), actor).await
+    }
+
+    async fn branch_delete_impl(
+        &self,
+        name: &str,
+        merged: Option<&MergedSource>,
+        actor: Option<&str>,
+    ) -> Result<()> {
         self.enforce(
             omnigraph_policy::PolicyAction::BranchDelete,
             &omnigraph_policy::ResourceScope::TargetBranch(name.to_string()),
@@ -4364,6 +4428,9 @@ impl Omnigraph {
                     }
                     .before_effect()
                 })?;
+            if let Some(merged) = merged {
+                merged.refuse_recreated(&identifier)?;
+            }
             let (_control_catalog, _table_guards) = self
                 .join_control_catalog_to_capture(
                     control_catalog,
@@ -4376,7 +4443,12 @@ impl Omnigraph {
                 .await
                 .map_err(OmniError::before_effect)?;
             control
-                .branch_delete_through_rows(&branch, &identifier, cached_target.as_ref())
+                .branch_delete_through_rows(
+                    &branch,
+                    &identifier,
+                    merged.map(|merged| merged.head_commit_id.as_str()),
+                    cached_target.as_ref(),
+                )
                 .await?;
             if installed.current_branch().is_none() {
                 self.install_coordinator(control, &installed);
@@ -4390,7 +4462,9 @@ impl Omnigraph {
                 .await
             {
                 Ok(coordinator) => coordinator,
-                Err(OmniError::BranchNotReady { .. } | OmniError::BranchDeleted { .. }) => {
+                Err(OmniError::BranchNotReady { .. } | OmniError::BranchDeleted { .. })
+                    if merged.is_none() =>
+                {
                     return self.delete_unopenable_branch(&branch).await;
                 }
                 Err(error) => return Err(OmniError::before_effect(error)),
@@ -4407,7 +4481,7 @@ impl Omnigraph {
             )
             .await
             .map_err(OmniError::before_effect)?;
-        self.delete_captured_branch_storage(&branch, &mut target_control)
+        self.delete_captured_branch_storage(&branch, &mut target_control, merged)
             .await
     }
 
@@ -4447,7 +4521,9 @@ impl Omnigraph {
             }
             .before_effect()
         })?;
-        control.branch_delete_captured(branch, &identifier).await
+        control
+            .branch_delete_captured(branch, &identifier, None)
+            .await
     }
 
     pub async fn get_commit(&self, commit_id: &str) -> Result<GraphCommit> {

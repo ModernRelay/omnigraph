@@ -615,11 +615,12 @@ impl GraphCoordinator {
         &mut self,
         name: &str,
         expected_identifier: &lance::dataset::refs::BranchIdentifier,
+        expected_head: Option<&str>,
     ) -> Result<()> {
         let branch = normalize_branch_name(name)?
             .ok_or_else(|| OmniError::manifest("cannot delete branch 'main'".to_string()))?;
         self.manifest
-            .delete_branch_with_expected(&branch, expected_identifier)
+            .delete_branch_with_expected(&branch, expected_identifier, expected_head)
             .await
     }
 
@@ -631,13 +632,14 @@ impl GraphCoordinator {
         &mut self,
         name: &str,
         expected_identifier: &lance::dataset::refs::BranchIdentifier,
+        expected_head: Option<&str>,
         held: Option<&GraphCoordinator>,
     ) -> Result<()> {
         let branch = normalize_branch_name(name)?
             .ok_or_else(|| OmniError::manifest("cannot delete branch 'main'".to_string()))?;
         let chain = held.map(|held| held.manifest.publisher());
         self.manifest
-            .delete_branch_through(&branch, expected_identifier, chain)
+            .delete_branch_through(&branch, expected_identifier, expected_head, chain)
             .await
     }
 

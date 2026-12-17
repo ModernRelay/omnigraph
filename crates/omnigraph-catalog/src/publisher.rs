@@ -2694,6 +2694,9 @@ pub struct RowIntent {
     properties: Option<Arc<HashMap<String, String>>>,
     /// The native chain a tombstone ends, the lifetime its delete resolved.
     chain: Option<String>,
+    /// The head commit the chain must still have, for a delete that must drop no
+    /// later commit.
+    head: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2745,6 +2748,7 @@ impl RowIntent {
             attempt_id,
             kind: RowKind::CleanupRelease,
             chain: None,
+            head: None,
             properties: Some(Arc::new(
                 [(crate::cleanup_release::BODY_KEY.to_owned(), body)].into(),
             )),
@@ -2794,6 +2798,7 @@ impl RowIntent {
                 Ok(vec![row_of(attempt)?.entry()])
             })),
             chain: None,
+            head: None,
         }
     }
 
@@ -2806,18 +2811,21 @@ impl RowIntent {
             properties: None,
             entries: RowEntries::Fixed(vec![retired_entry(native)]),
             chain: None,
+            head: None,
         }
     }
 
     /// The tombstone that ends the chain of `native`, the lifetime its delete
-    /// resolved: an attempt that loads another chain under the name is refused.
-    pub fn tombstone(native: &str, row: &TombstoneRow) -> Self {
+    /// resolved: an attempt that loads another chain under the name is refused, and
+    /// so is one that loads another head than `head`, when the delete names one.
+    pub fn tombstone(native: &str, head: Option<&str>, row: &TombstoneRow) -> Self {
         Self {
             attempt_id: row.attempt_id.clone(),
             kind: RowKind::Tombstone,
             properties: None,
             entries: RowEntries::Fixed(vec![row.entry()]),
             chain: Some(native.to_string()),
+            head: head.map(str::to_string),
         }
     }
 
@@ -2832,6 +2840,18 @@ impl RowIntent {
             ))
             .before_effect()),
             _ => Ok(()),
+        }
+    }
+
+    /// Refuse an attempt whose loaded head is not the one this intent requires.
+    fn refuse_moved_head(&self, loaded: &str) -> Result<()> {
+        match self.chain.as_deref() {
+            Some(chain) => crate::refuse_moved_head(
+                crate::branch_names::logical_branch_name(chain),
+                self.head.as_deref(),
+                Some(loaded),
+            ),
+            None => Ok(()),
         }
     }
 
@@ -2949,6 +2969,7 @@ impl GraphNamespacePublisher {
         }
         let native = dataset.manifest().branch.clone();
         intent.refuse_replaced_lifetime(native.as_deref())?;
+        intent.refuse_moved_head(&rows.head.graph_commit_id)?;
         self.assert_writer_epoch(
             rows.writer_epoch.as_ref(),
             native.as_deref(),

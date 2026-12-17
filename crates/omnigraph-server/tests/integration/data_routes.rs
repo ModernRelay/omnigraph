@@ -2795,6 +2795,81 @@ async fn branch_merge_receipts_keep_own_publication_when_a_later_writer_finishes
     }
 }
 
+/// The source takes writes while the merge runs. One confirmed after the merge captured
+/// the source must survive `delete_branch`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(branch_merge_pre_return)]
+async fn branch_merge_keeps_a_source_written_during_the_merge_issue_1723() {
+    use omnigraph::seams::catalog::BRANCH_MERGE_PRE_RETURN;
+
+    for outcome in ["fast_forward", "already_up_to_date"] {
+        let (_temp, app) = app_for_loaded_graph().await;
+        let insert = |name: &str| {
+            json_post(
+                "/mutate",
+                &json!({
+                    "query": MUTATION_QUERIES,
+                    "name": "insert_person",
+                    "params": {"name": name, "age": 31},
+                    "branch": "feature"
+                }),
+            )
+        };
+        let create = json_post("/mutate", &json!({"query": "branch create feature"}));
+        let (status, body) = json_response(&app, create).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if outcome == "fast_forward" {
+            let (status, body) = json_response(&app, insert("Merged")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        let request = json_post(
+            "/branches/merge",
+            &json!({"source": "feature", "target": "main", "delete_branch": true}),
+        );
+        let request_app = app.clone();
+        let (start, started) = std::sync::mpsc::channel();
+        let request_thread = std::thread::spawn(move || {
+            started.recv().unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(json_response(&request_app, request))
+        });
+        let hold = Arc::new(omnigraph::seams::Hold::default());
+        let guard = BRANCH_MERGE_PRE_RETURN.install(Arc::new(MergeReturnHold {
+            thread: request_thread.thread().id(),
+            hold: hold.clone(),
+        }));
+        start.send(()).unwrap();
+        hold.wait_until_reached();
+        let (status, confirmed) = json_response(&app, insert("Confirmed")).await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+        hold.release();
+        let (status, receipt) = request_thread.join().unwrap();
+        assert!(!hold.timed_out(), "the test must release the reached hold");
+        drop(guard);
+
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["outcome"], outcome, "{receipt}");
+        assert_eq!(receipt["branch_deleted"], false, "{receipt}");
+        let refusal = &receipt["branch_delete_error_details"];
+        assert_eq!(refusal["code"], "precondition_failed", "{receipt}");
+        let commits = Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/commits?branch=feature"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, commits) = json_response(&app, commits).await;
+        assert_eq!(status, StatusCode::OK, "{commits}");
+        assert_eq!(
+            commits["commits"][0], confirmed["commit"],
+            "the confirmed write is still the head of its branch"
+        );
+    }
+}
+
 /// A client that lost the response to a merge and sends the same merge again
 /// while the first is still running must not merge twice. The first request
 /// is held after its detached table effects, right before it publishes. The

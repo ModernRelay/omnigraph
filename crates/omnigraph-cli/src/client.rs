@@ -2727,7 +2727,7 @@ impl GraphClient {
                 // payload, never as an error (parity_matrix pins the two
                 // composition sites against drift).
                 let (branch_deleted, branch_delete_error_details) = if delete_branch {
-                    match session.branch_delete_as(source, actor).await {
+                    match session.branch_delete_merged_as(&result, actor).await {
                         Ok(()) => (Some(true), None),
                         Err(err) => (
                             Some(false),
