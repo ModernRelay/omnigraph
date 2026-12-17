@@ -368,8 +368,8 @@ current fragments; missing bitmaps remain unknown. The planner prices Expand
 as fully indexed only when every required endpoint has complete usable BTREE
 coverage across its candidates. See the [index-facts decision](../rfcs/2026-10-08-index-facts-as-planner-input.md).
 
-Saved Expand inputs carry coverage provenance. Fresh plans use pinned facts;
-accepted older plans with no provenance default to the legacy runtime probe.
+Saved Expand cost inputs require pinned index facts. Missing or assumed
+coverage provenance prevents replay.
 Execution still adjusts for frontier size and warm CSR state. Explain statistics
 are diagnostics and do not select the replay path. Root scans finalize their access through the same Lance read builder used by
 execution. Static scans record a Boolean index query and residual or disable

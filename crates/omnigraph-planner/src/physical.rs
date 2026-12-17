@@ -122,7 +122,6 @@ pub struct DatasetPin {
 pub struct Assumptions {
     pub params: BTreeSet<String>,
     pub settings: BTreeMap<String, String>,
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub datasets: BTreeMap<String, Option<DatasetPin>>,
     pub gate_policy: GatePolicy,

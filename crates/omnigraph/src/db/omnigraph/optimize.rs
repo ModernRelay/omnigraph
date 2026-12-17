@@ -2853,7 +2853,7 @@ async fn collect_manifest_trees(
     Ok(())
 }
 
-/// Remove one tree by its layout directories and retirement archive, never
+/// Remove one tree by its layout directories, never
 /// the directory above it (every slash-named sibling's home) and never a
 /// descendant's; the tree's own directory goes once nothing below it lives.
 async fn remove_manifest_tree(
