@@ -1261,7 +1261,7 @@ Every 401 carries `WWW-Authenticate`, as RFC 9110 §15.5.2 asks: `Bearer`, plus
 `error="invalid_token"` when a presented bearer was refused, plus
 `resource_metadata="<url>"` with OIDC configured. Authentication, which every
 route shares, decides it, so REST and `/mcp` cannot drift; the
-[MCP server surface](0003-mcp-server-surface.md#challenge) RFC owns the
+[MCP guide](../user/operations/mcp.md#sign-in-and-discovery) owns the
 contract. A client should follow the challenge's metadata URL, or the path
 RFC 9728 derives from the resource's URL, and never assume the metadata sits at
 the host's root: a deployment may publish it only at

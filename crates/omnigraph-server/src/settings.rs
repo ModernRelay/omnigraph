@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::Path;
 
 /// Build serving settings from a cluster directory's applied revision
-/// (RFC-005 §D2): graphs at their recorded roots, stored queries from verified
+/// (RFC 0005): graphs at their recorded roots, stored queries from verified
 /// catalog blob content, policy bundles from blob paths with their applied
 /// bindings. Always multi-graph routing.
 pub(crate) async fn load_cluster_settings(
