@@ -6,9 +6,9 @@ A version permits a particular use. The owner also checks the content, authority
 
 ## Encodings
 
-The last column lists versions with a known evidence gap. A synthetic fixture can exercise a route without establishing compatibility with the original writer.
+Each listed version has [captured writer output](specimens) and a test in the owning crate.
 
-| Format | Owner | Location | Locator | Lifetime | Evidence gaps |
+| Format | Owner | Location | Locator | Lifetime | Specimens |
 |---|---|---|---|---|---|
 | `changes.token` | `omnigraph-engine` | Artifact `checksummed continuation` | JSON `version` | Immutable | 1 |
 | `cli.binding` | `omnigraph-cli` | Operator `auth-state/<sha256>.json` | JSON `version` | Rewritten | 2 |

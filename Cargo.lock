@@ -5750,6 +5750,8 @@ name = "omnigraph-formats"
 version = "0.18.2"
 dependencies = [
  "quote",
+ "serde_json",
+ "sha2 0.10.9",
  "syn 2.0.118",
  "toml",
  "walkdir",
@@ -5843,6 +5845,7 @@ dependencies = [
  "omnigraph-formats",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "syn 2.0.118",
  "tempfile",
  "thiserror",

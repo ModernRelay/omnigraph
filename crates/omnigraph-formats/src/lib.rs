@@ -37,7 +37,7 @@ pub enum Lifetime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Evidence {
     Synthetic(&'static str),
-    Gap(&'static str),
+    Specimen,
 }
 
 /// A specific operation on this format. Read and write permissions are

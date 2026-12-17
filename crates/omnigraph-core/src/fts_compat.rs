@@ -49,6 +49,28 @@ impl CacheKey for VerifiedCertificateKey {
     }
 }
 
+fn encode_payload(index: &IndexMetadata, files: &[&IndexFile]) -> Result<Vec<u8>> {
+    let certificate = Certificate {
+        format_version: omnigraph_formats::catalog::fts_compat::FORMAT
+            .select(omnigraph_formats::Purpose("build"), FORMAT_VERSION)
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?
+            .number(),
+        index_uuid: index.uuid.to_string(),
+        analyzer_generation: ANALYZER_GENERATION.to_owned(),
+        artifact_digest: artifact_digest(index, files)?,
+    };
+    let payload = serde_json::to_vec(&certificate).map_err(|error| {
+        OmniError::manifest_internal(format!("encode FTS certificate: {error}"))
+    })?;
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(rebuild_required(
+            index,
+            "new certificate exceeds its size bound",
+        ));
+    }
+    Ok(payload)
+}
+
 /// Certify a newly completed, unpublished FTS segment the engine's builder
 /// wrote from source rows: all of them, or none (an untrained declaration).
 ///
@@ -64,24 +86,7 @@ pub async fn write_certificate(dataset: &Dataset, index: &mut IndexMetadata) -> 
             "certificate requires a fresh local index artifact",
         ));
     }
-    let certificate = Certificate {
-        format_version: omnigraph_formats::catalog::fts_compat::FORMAT
-            .select(omnigraph_formats::Purpose("build"), FORMAT_VERSION)
-            .map_err(|error| OmniError::manifest_internal(error.to_string()))?
-            .number(),
-        index_uuid: index.uuid.to_string(),
-        analyzer_generation: ANALYZER_GENERATION.to_owned(),
-        artifact_digest: artifact_digest(index, &files)?,
-    };
-    let payload = serde_json::to_vec(&certificate).map_err(|error| {
-        OmniError::manifest_internal(format!("encode FTS certificate: {error}"))
-    })?;
-    if payload.len() > MAX_PAYLOAD_BYTES {
-        return Err(rebuild_required(
-            index,
-            "new certificate exceeds its size bound",
-        ));
-    }
+    let payload = encode_payload(index, &files)?;
     let path = certificate_path(dataset, index)?;
     let store = dataset
         .object_store(None)
@@ -486,14 +491,22 @@ mod tests {
     fn certificate_requires_exact_uuid_generation_artifact_and_known_format() {
         let index = index();
         let digest = digest(&index);
-        let valid = serde_json::to_value(Certificate {
-            format_version: FORMAT_VERSION,
-            index_uuid: index.uuid.to_string(),
-            analyzer_generation: ANALYZER_GENERATION.into(),
-            artifact_digest: digest.clone(),
-        })
-        .unwrap();
-        verify_payload(&index, &valid.to_string(), &digest).unwrap();
+        let emitted = encode_payload(&index, &inventory(&index).unwrap()).unwrap();
+        let original = crate::specimen::specimen(
+            omnigraph_formats::catalog::fts_compat::FORMAT.id,
+            FORMAT_VERSION,
+            "certificate.json",
+            &emitted,
+            crate::specimen::Description {
+                writer: "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef",
+                input: "Index body_fts with UUID 11111111-1111-4111-8111-111111111111, part_0_tokens.lance (256 bytes) and metadata.lance (128 bytes).",
+                expected: "The current analyzer accepts precisely this index UUID and artifact digest.",
+                varying: "none",
+            },
+        );
+        assert_eq!(emitted, original);
+        verify_payload(&index, std::str::from_utf8(&original).unwrap(), &digest).unwrap();
+        let valid: serde_json::Value = serde_json::from_slice(&original).unwrap();
         for (key, value) in [
             ("format_version", serde_json::json!(2)),
             ("index_uuid", serde_json::json!("another UUID")),

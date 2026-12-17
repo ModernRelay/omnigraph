@@ -70,6 +70,57 @@ impl Records {
 }
 
 #[cfg(test)]
+#[path = "../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
+
+#[cfg(test)]
+pub(crate) fn sample(
+    id: &str,
+    version: u32,
+    bytes: &[u8],
+    input: &str,
+    expected: &str,
+    varying: &str,
+) -> Vec<u8> {
+    let original = specimen::specimen(
+        id,
+        version,
+        "body.json",
+        bytes,
+        specimen::Description {
+            writer: "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef",
+            input,
+            expected,
+            varying,
+        },
+    );
+    if varying == "none" {
+        assert_eq!(bytes, original, "{id} writer changed");
+    }
+    original
+}
+
+/// Restore the immutable capture before reopening the temporary operator home.
+#[cfg(test)]
+pub(crate) fn restore_file(
+    path: &std::path::Path,
+    id: &str,
+    version: u32,
+    input: &str,
+    expected: &str,
+) {
+    let original = sample(
+        id,
+        version,
+        &std::fs::read(path).unwrap(),
+        input,
+        expected,
+        "none",
+    );
+    std::fs::write(path, original).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use omnigraph_formats::cli::session;

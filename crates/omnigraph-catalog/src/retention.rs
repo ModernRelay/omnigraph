@@ -91,6 +91,21 @@ pub struct MergeInputGuard {
     acknowledged_names: Vec<String>,
 }
 
+fn merge_input_name(owner: &MergeInputOwner, nonce: ulid::Ulid) -> Result<String> {
+    omnigraph_formats::catalog::merge_input_tag::FORMAT
+        .select(
+            omnigraph_formats::Purpose("merge"),
+            omnigraph_formats::catalog::merge_input_tag::V1,
+        )
+        .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
+    Ok(format!(
+        "{MERGE_INPUT_PREFIX}{}_{}_{}",
+        owner.incarnation_digest,
+        encode_head(owner.graph_head.as_deref()),
+        nonce,
+    ))
+}
+
 impl MergeInputGuard {
     pub fn new(dataset: &Dataset, witness: &StagingWitness) -> Self {
         Self {
@@ -104,18 +119,7 @@ impl MergeInputGuard {
     }
 
     pub async fn pin(&mut self, snapshot: &ReleaseSnapshot) -> Result<()> {
-        omnigraph_formats::catalog::merge_input_tag::FORMAT
-            .select(
-                omnigraph_formats::Purpose("merge"),
-                omnigraph_formats::catalog::merge_input_tag::V1,
-            )
-            .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
-        let name = format!(
-            "{MERGE_INPUT_PREFIX}{}_{}_{}",
-            self.owner.incarnation_digest,
-            encode_head(self.owner.graph_head.as_deref()),
-            crate::dst_ids::new_ulid(),
-        );
+        let name = merge_input_name(&self.owner, crate::dst_ids::new_ulid())?;
         self.dataset
             .tags()
             .create(&name, snapshot.physical_version())
@@ -471,18 +475,20 @@ mod tests {
         let digest = "ab".repeat(32);
         let head = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
         let nonce = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
-        let valid = format!(
-            "{MERGE_INPUT_PREFIX}{digest}_{}_{nonce}",
-            encode_head(Some(head))
-        );
-        assert_eq!(
-            merge_input_owner(&valid)
-                .unwrap()
-                .unwrap()
-                .graph_head
-                .as_deref(),
-            Some(head)
-        );
+        let owner = MergeInputOwner {
+            incarnation_digest: digest.clone(),
+            graph_head: Some(head.to_owned()),
+        };
+        let tag = merge_input_name(&owner, nonce.parse().unwrap()).unwrap();
+        let valid = String::from_utf8(crate::tests::current_specimen(
+            &omnigraph_formats::catalog::merge_input_tag::FORMAT,
+            omnigraph_formats::catalog::merge_input_tag::V1,
+            "tag.txt",
+            tag.as_bytes(),
+            "Incarnation digest of 32 ab bytes, head 01ARZ3NDEKTSV4RRFFQ69G5FAV and nonce 01ARZ3NDEKTSV4RRFFQ69G5FAW.",
+            "Retention recovers the exact incarnation digest and graph head.",
+        )).unwrap();
+        assert_eq!(merge_input_owner(&valid).unwrap(), Some(owner));
         let block_head = format!("hb1.{head}.15.{nonce}");
         let block_tag = format!(
             "{MERGE_INPUT_PREFIX}{digest}_{}_{nonce}",

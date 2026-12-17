@@ -332,6 +332,34 @@ mod tests {
         }
     }
     #[test]
+    fn format_specimen_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let _lock = lock(dir.path()).unwrap();
+        let submit = || {
+            prepare(
+                dir.path(),
+                "https://control.example",
+                "/v1/clusters",
+                &json!({"name":"one"}),
+                &principal(),
+                Some("key-one"),
+                &mut Vec::new(),
+            )
+        };
+        assert!(submit().unwrap().fresh);
+        crate::local_record::restore_file(
+            &dir.path().join(PENDING),
+            "cli.lifecycle",
+            1,
+            "Prepare a create request with key-one in an empty directory",
+            "Resume the pending request under the same principal and key",
+        );
+        let resumed = submit().unwrap();
+        assert!(!resumed.fresh);
+        assert_eq!(resumed.idempotency_key, "key-one");
+    }
+
+    #[test]
     fn accepted_requests_reuse_exact_keys_and_never_regenerate_after_clearing_pending() {
         let dir = tempfile::tempdir().unwrap();
         let _lock = lock(dir.path()).unwrap();

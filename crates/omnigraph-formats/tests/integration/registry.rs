@@ -45,7 +45,7 @@ fn registry_is_a_leaf_and_owners_are_consumers() {
 }
 
 #[test]
-fn every_version_has_a_unique_owner_uses_and_evidence_or_a_gap() {
+fn every_version_has_a_unique_owner_uses_and_writer_evidence() {
     let mut ids = BTreeSet::new();
     for row in all() {
         assert!(ids.insert(row.id), "duplicate id {}", row.id);
@@ -75,19 +75,13 @@ fn every_version_has_a_unique_owner_uses_and_evidence_or_a_gap() {
             let mut accounted = false;
             for evidence in version.evidence {
                 match evidence {
-                    Evidence::Gap(reason) => {
-                        assert!(!reason.trim().is_empty(), "{label} unexplained gap");
-                        accounted = true;
-                    }
+                    Evidence::Specimen => accounted = true,
                     Evidence::Synthetic(case) => {
                         assert!(!case.is_empty(), "{label} unnamed synthetic case")
                     }
                 }
             }
-            assert!(
-                accounted,
-                "{label} needs writer evidence or an explicit gap"
-            );
+            assert!(accounted, "{label} needs writer evidence");
         }
     }
 }
@@ -182,15 +176,15 @@ fn developer_inventory_is_current() {
          A version permits a particular use. The owner also checks the content, authority and recovery state. \
          See the [upgrade matrix](../../docs/dev/versioning.md#storage-upgrade-support-matrix) for supported transitions.\n\n\
          ## Encodings\n\n\
-         The last column lists versions with a known evidence gap. A synthetic fixture can exercise a route without establishing compatibility with the original writer.\n\n\
-         | Format | Owner | Location | Locator | Lifetime | Evidence gaps |\n\
+         Each listed version has [captured writer output](specimens) and a test in the owning crate.\n\n\
+         | Format | Owner | Location | Locator | Lifetime | Specimens |\n\
          |---|---|---|---|---|---|\n",
     );
     for row in &rows {
-        let gaps = versions(
+        let samples = versions(
             row.versions
                 .iter()
-                .filter(|v| v.evidence.iter().any(|e| matches!(e, Evidence::Gap(_))))
+                .filter(|v| v.evidence.contains(&Evidence::Specimen))
                 .map(|v| v.number),
         );
         writeln!(
@@ -201,7 +195,7 @@ fn developer_inventory_is_current() {
             location(row.location),
             locator(row.locator),
             row.lifetime,
-            gaps
+            samples
         )
         .unwrap();
     }

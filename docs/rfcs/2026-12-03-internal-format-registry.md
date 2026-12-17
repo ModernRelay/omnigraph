@@ -3,7 +3,7 @@ rfc: "2026-12-03-internal-format-registry"
 title: "Internal format registry"
 track: maintainer
 status: accepted
-implementation: in-progress
+implementation: partial
 authors:
   - aaltshuler
 created: 2026-12-03

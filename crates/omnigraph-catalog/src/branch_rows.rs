@@ -391,8 +391,34 @@ mod tests {
 
     #[test]
     fn a_branch_row_round_trips_through_its_entry() {
-        let written = row("agent-7.01JC0000000000000000000000", MAIN_BRANCH_HEAD_KEY);
-        let (key, value) = written.entry();
+        let mut written = row("agent-7.01JC0000000000000000000000", MAIN_BRANCH_HEAD_KEY);
+        written.identifier.version_mapping[0].1 = "11111111111141118111111111111111".to_string();
+        let tombstone = TombstoneRow {
+            attempt_id: ATTEMPT.to_owned(),
+            deleted_at: 1_763_500_100,
+        };
+        let entries = [
+            written.entry(),
+            tombstone.entry(),
+            retired_entry(&written.native),
+        ];
+        let original = crate::tests::current_specimen(
+            &branch_entry::FORMAT,
+            branch_entry::V1,
+            "entries.json",
+            &serde_json::to_vec(&entries).unwrap(),
+            "agent-7 forked from main at version 3. The JSON array groups three exact config key/value pairs for the fixture.",
+            "Main registers the live branch, the branch records its tombstone, then main remembers retirement.",
+        );
+        let [(key, value), marker, retired]: [(String, String); 3] =
+            serde_json::from_slice(&original).unwrap();
+        let tree = decoded(Some(&written.native), &[marker]).unwrap();
+        assert_eq!(tree.tombstone(), Some(&tombstone));
+        assert!(
+            decoded(None, &[retired])
+                .unwrap()
+                .is_retired(&written.native)
+        );
         assert_eq!(key, "omnigraph.branch.agent-7.01JC0000000000000000000000");
         assert_eq!(value.split('|').count(), 6);
         let rows = decoded(None, &[(key, value)]).unwrap();

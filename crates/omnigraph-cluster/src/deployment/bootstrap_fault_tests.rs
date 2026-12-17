@@ -4,6 +4,8 @@
 //! an uncertain storage response.
 #[path = "bootstrap_fault_tests/admission_stamps.rs"]
 mod admission_stamps;
+#[path = "../tests/bootstrap_format_coverage.rs"]
+mod bootstrap_format_coverage;
 use super::*;
 use omnigraph_storage::{
     ListDirBounds, ObjectStorageAdapter, Result as StorageResult, StorageAdapter,

@@ -994,7 +994,7 @@ mod tests {
     }
 
     fn version_1_value() -> String {
-        serde_json::to_string(&UnpublishedCommitProperty {
+        UnpublishedCommitProperty {
             version: crate::unpublished::UNPUBLISHED_PROPERTY_VERSION,
             graph_commit_id: HEAD.to_string(),
             intent_nonce: "01ARZ3NDEKTSV4RRFFQ69G5FAW".to_string(),
@@ -1009,7 +1009,10 @@ mod tests {
             history_release_bytes: 0,
             expected_table_versions: Vec::new(),
             merge: None,
-        })
+        }
+        .encode()
+        .unwrap()
+        .remove(UNPUBLISHED_COMMIT_PROPERTY)
         .unwrap()
     }
 
@@ -1049,7 +1052,23 @@ mod tests {
 
     #[test]
     fn candidate_property_dispatches_on_the_stored_version() {
-        let version_1 = version_1_value();
+        let capture = |version, value: &str, input, expected| {
+            String::from_utf8(crate::tests::current_specimen(
+                &omnigraph_formats::catalog::candidate_property::FORMAT,
+                version,
+                "property.json",
+                value.as_bytes(),
+                input,
+                expected,
+            ))
+            .unwrap()
+        };
+        let version_1 = capture(
+            crate::unpublished::UNPUBLISHED_PROPERTY_VERSION,
+            &version_1_value(),
+            "Main proposal at manifest version 4, parent 01ARZ3NDEKTSV4RRFFQ69G5FAV, no table changes, timestamp 7.",
+            "A publishable proposal for slot 3 of its history block.",
+        );
         assert!(matches!(
             CandidateProperty::decode_value(&version_1).unwrap(),
             CandidateProperty::Unpublished(property) if property.graph_commit_id == HEAD
@@ -1085,7 +1104,16 @@ mod tests {
         assert!(refused.contains("version (absent) is neither"), "{refused}");
 
         let encoded = root_property().encode().unwrap();
-        let value = &encoded[UNPUBLISHED_COMMIT_PROPERTY];
+        let value = capture(
+            UNATTACHED_PROPERTY_VERSION,
+            &encoded[UNPUBLISHED_COMMIT_PROPERTY],
+            "Root of an unattached chain on feature with actor alice and timestamp 7.",
+            "An unattached root with parent equal to the captured head.",
+        );
+        assert_eq!(
+            CandidateProperty::decode_value(&value).unwrap(),
+            CandidateProperty::Unattached(root_property())
+        );
         let with_kind = value.replacen("{", "{\"kind\":\"unattached\",", 1);
         let refused = CandidateProperty::decode_value(&with_kind)
             .unwrap_err()

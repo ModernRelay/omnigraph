@@ -19,6 +19,7 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 futures = { workspace = true }
+sha2 = { workspace = true }
 syn = { workspace = true }
 
 [lints]

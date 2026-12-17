@@ -401,6 +401,51 @@ mod tests {
     use super::{is_skill_path, names_current_file};
 
     #[test]
+    fn format_specimen_skill_export() {
+        use super::{RECORD, export, read_record, sha256_hex};
+        use std::fs;
+
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        export(dir, false).unwrap();
+        let path = dir.join(RECORD);
+        let bytes = fs::read(&path).unwrap();
+        let original = crate::local_record::sample(
+            "cli.skill",
+            1,
+            &bytes,
+            "Export the bundled skill to an empty directory",
+            "Recognize the skill and verify the structure of its path and digest map",
+            "skill_version, cli_version, http_contract and files track the bundled release",
+        );
+        let mut current = read_record(dir).unwrap().unwrap();
+        assert_eq!(current.skill_version, super::skill_version().unwrap());
+        assert_eq!(current.cli_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            current.http_contract,
+            omnigraph_api_types::HTTP_API_CONTRACT
+        );
+        assert_eq!(current.files.len(), omnigraph_skill::FILES.len());
+        for file in omnigraph_skill::FILES {
+            assert_eq!(current.files[file.path], sha256_hex(file.contents));
+        }
+        let encode = |record: &super::ExportRecord| {
+            let mut bytes = serde_json::to_vec_pretty(record).unwrap();
+            bytes.push(b'\n');
+            bytes
+        };
+        assert_eq!(encode(&current), bytes);
+        fs::write(path, &original).unwrap();
+        let old = read_record(dir).unwrap().unwrap();
+        assert!(old.files.contains_key(omnigraph_skill::ENTRY));
+        current.skill_version = old.skill_version;
+        current.cli_version = old.cli_version;
+        current.http_contract = old.http_contract;
+        current.files = old.files;
+        assert_eq!(encode(&current), original);
+    }
+
+    #[test]
     fn show_uses_the_supplied_sink_and_only_suppresses_broken_pipe() {
         use std::io::{self, Write};
         struct Fault {

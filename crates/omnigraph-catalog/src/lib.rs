@@ -3222,4 +3222,8 @@ impl ManifestCoordinator {
 }
 
 #[cfg(test)]
+#[path = "../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
+
+#[cfg(test)]
 mod tests;
