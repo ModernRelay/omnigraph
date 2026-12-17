@@ -18,7 +18,6 @@ use crate::types::{Diagnostic, StateResource};
 /// The binding that names the cluster scope.
 pub(crate) const CLUSTER_SCOPE: &str = "cluster";
 
-/// The prefix of a graph scope's binding, `graph.<id>`.
 const GRAPH_SCOPE_PREFIX: &str = "graph.";
 
 /// One scope a bundle binds.

@@ -843,7 +843,6 @@ async fn sub_current_graph_is_refused_on_open_with_rebuild_hint() {
             .unwrap();
     }
 
-    // Read-write open is refused with the rebuild hint.
     let rw_err = match Omnigraph::open(uri).await {
         Ok(_) => panic!("read-write open of a sub-CURRENT graph must be refused"),
         Err(err) => err,
@@ -853,7 +852,6 @@ async fn sub_current_graph_is_refused_on_open_with_rebuild_hint() {
         "read-write refusal must point at `omnigraph export`, got: {rw_err}",
     );
 
-    // Read-only open is refused identically.
     let ro_err = match Omnigraph::open_read_only(uri).await {
         Ok(_) => panic!("read-only open of a sub-CURRENT graph must be refused"),
         Err(err) => err,

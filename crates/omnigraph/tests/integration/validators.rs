@@ -1051,7 +1051,6 @@ async fn keyed_edge_insert_refuses_duplicate_and_upsert_converges() {
     assert_eq!(count_rows(&db, "edge:Knows").await, 1);
 }
 
-/// Distinct endpoint pairs derive distinct ids and stay distinct rows.
 #[tokio::test]
 async fn keyed_edge_distinct_pairs_stay_distinct() {
     let (_dir, db) = init_with(EDGE_KEY_SCHEMA, EDGE_KEY_SEED).await;

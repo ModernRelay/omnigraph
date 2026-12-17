@@ -83,7 +83,6 @@ impl BranchRow {
     }
 }
 
-/// The config key of the `branch` row of `native`.
 pub fn branch_entry_key(native: &str) -> String {
     format!("{BRANCH_ENTRY_PREFIX}{native}")
 }
@@ -191,7 +190,6 @@ impl BranchRows {
         self.live.len()
     }
 
-    /// The live row of the native name `native`.
     pub fn branch(&self, native: &str) -> Option<&BranchRow> {
         self.live.get(native)
     }

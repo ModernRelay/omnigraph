@@ -90,7 +90,6 @@ const SET_AGE: &str = "query set_age($name: String, $age: I32) { update Person s
 const AGE_OF: &str =
     "query age_of($name: String) { match { $p: Person { name: $name } } return { $p.age } }";
 
-/// The age the served graph holds for `name`.
 fn served_age(server: &TestServer, name: &str) -> Value {
     let result = parse_stdout_json(&output_success(
         served("query", server)

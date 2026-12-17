@@ -85,7 +85,6 @@ impl FieldType {
     }
 }
 
-/// The fields of a `table` row.
 pub(crate) const TABLE_FIELDS: [(&str, FieldType); 10] = [
     ("location", FieldType::Utf8),
     ("metadata", FieldType::Utf8),

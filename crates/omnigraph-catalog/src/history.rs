@@ -2110,7 +2110,6 @@ impl LegacyDirectory {
         Ok(directory)
     }
 
-    /// The id shard that can list `id`, by the shard table.
     pub fn id_shard_of(&self, id: Ulid) -> Option<u32> {
         let index = self.id_shards.partition_point(|shard| shard.last < id);
         let shard = self.id_shards.get(index)?;
@@ -2123,7 +2122,6 @@ impl LegacyDirectory {
         canonical_ulid(id).is_ok_and(|id| self.absent_parents.binary_search(&id).is_ok())
     }
 
-    /// The writer shards that can hold `native`, by the shard table.
     pub fn writer_shards_of(&self, native: Option<&str>) -> Range<u32> {
         let digest = sha256(native.unwrap_or_default().as_bytes());
         let first = self
@@ -2700,7 +2698,6 @@ impl ExtentCache {
         objects.hold(path, Held::Rows(rows.clone()), bytes);
     }
 
-    /// The held id shard at `path`.
     fn id_shard(&self, path: &Path) -> Option<Arc<LegacyIdShard>> {
         let mut objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
         objects.clock += 1;
@@ -2719,7 +2716,6 @@ impl ExtentCache {
         objects.hold(path, Held::IdShard(Arc::clone(shard)), bytes);
     }
 
-    /// The held writer shard at `path`.
     fn writer_shard(&self, path: &Path) -> Option<Arc<LegacyWriterShard>> {
         let mut objects = self.objects.lock().unwrap_or_else(PoisonError::into_inner);
         objects.clock += 1;

@@ -383,7 +383,6 @@ pub async fn read_root_bound_serving_snapshot(
     read_root_bound_snapshot_with_store(&backend).await
 }
 
-/// Read a root-bound applied snapshot directly from its storage URI.
 pub async fn read_root_bound_serving_snapshot_from_storage(
     storage_root: &str,
 ) -> Result<RootBoundServingSnapshot, Vec<Diagnostic>> {

@@ -145,7 +145,6 @@ impl Fixture {
         accept(plan, &input, derivation)
     }
 
-    /// The check that refuses `plan`, which must be refused.
     fn refused(&self, plan: PhysicalPlan) -> (&'static str, String) {
         match self.accept(plan) {
             Err(ValidationError::Violated { check, detail }) => (check, detail),
@@ -334,7 +333,6 @@ fn a_dropped_conjunct_fails_predicate_retention() {
     assert_eq!(check, "predicate retention", "{detail}");
 }
 
-/// The strategy of every block of `plan` set to `strategy`.
 fn relabel_blocks(plan: &mut PhysicalPlan, strategy: crate::AntiJoinStrategy) {
     for id in node_ids(plan, |node| matches!(node, PhysicalNode::AntiJoin { .. })) {
         if let Some(PhysicalNode::AntiJoin {
@@ -1021,7 +1019,6 @@ fn nearest() -> Fixture {
     )
 }
 
-/// The ranked scan of `plan` and its access, mutably.
 fn ranked_access(plan: &mut PhysicalPlan) -> &mut crate::physical::RankedAccess {
     let id = node_ids(plan, |node| node.ranked().is_some())[0];
     match plan.node_mut(id) {

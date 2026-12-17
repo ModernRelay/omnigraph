@@ -79,7 +79,6 @@ pub struct ScenarioCase {
 }
 
 impl ScenarioCase {
-    /// The case measuring `step`.
     pub fn measuring(self, step: MeasuredStep) -> GqtCaseV1 {
         GqtCaseV1 {
             version: 1,

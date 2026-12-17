@@ -396,7 +396,6 @@ async fn stamp_14_record_without_registry_children_decodes() {
     assert_eq!(reopened.version(), outcome.dataset.version().version);
 }
 
-/// One stored `__manifest` row under a new `object_id`.
 fn relabelled_manifest_row(stored: &[RecordBatch], object_id: &str) -> RecordBatch {
     let row = stored[0].slice(0, 1);
     let schema = row.schema();
@@ -3225,7 +3224,6 @@ async fn fill_buffer(coordinator: &mut ManifestCoordinator, branch: Option<&str>
     published
 }
 
-/// The rows of the latest `__manifest` version of main.
 async fn main_rows(uri: &str) -> ManifestRows {
     read_manifest_rows(&open_manifest_dataset(uri, None).await.unwrap())
         .await
@@ -6738,7 +6736,6 @@ async fn concurrent_first_appends_both_land() {
     }
 }
 
-/// The rows of the `__manifest` version that wrote `commit`.
 async fn rows_written_with(uri: &str, commit: &GraphLineageRow) -> ManifestRows {
     let main = open_manifest_dataset(uri, None).await.unwrap();
     let version = lance::dataset::refs::Ref::Version(
@@ -8287,7 +8284,6 @@ fn measured_pin(table_version: u64, metadata: &str) -> TableState {
     })
 }
 
-/// The release measure of a `replaced_table` row is at least the row `to_batch` writes when it keeps the old key across a rename.
 #[test]
 fn replaced_row_measure_covers_the_key_stored_across_a_rename() {
     let metadata = r#"{"manifest_path":"t/_versions/8.manifest","manifest_size":80,"e_tag":"e8","naming_scheme":"V2"}"#;
@@ -11709,7 +11705,6 @@ async fn legacy_versions_below_13_read_in_their_own_shape() {
     );
 }
 
-/// A pending conversion's key refuses the read in every role.
 #[tokio::test]
 async fn legacy_source_refuses_a_pending_conversion_in_every_role() {
     use super::legacy::{LegacyManifestSource, SourceRole, Stamp13Source};
@@ -16089,7 +16084,6 @@ fn publisher_holding(uri: &str, row: &super::state::WriterEpochRow) -> GraphName
     GraphNamespacePublisher::new_holding(uri, None, holders)
 }
 
-/// The one-row logical batch `row` with its Utf8 column `column` set to `value`.
 fn with_string_cell(row: &RecordBatch, column: &str, value: Option<&str>) -> RecordBatch {
     let schema = row.schema();
     let columns = schema
@@ -17029,8 +17023,6 @@ async fn v17_a_holder_of_a_deleted_branch_is_refused_on_the_branch_recreated_und
     publish_a_commit(&successor, Some("feature")).await.unwrap();
 }
 
-/// A claim on a branch stamped below the control-fact stamp is refused before
-/// any write and names the upgrade.
 #[tokio::test]
 async fn v17_a_claim_below_the_control_fact_stamp_is_refused_naming_the_upgrade() {
     for stamp in [14, 15, 16, 17, 18] {
@@ -18109,8 +18101,6 @@ async fn cleanup_release_refuses_an_in_place_upgraded_graph_before_effect() {
     assert_eq!(CleanupRelease::read(&latest).await.unwrap(), current);
 }
 
-/// A row below the branch-row stamp is refused naming the upgrade, and the
-/// version does not move.
 #[tokio::test]
 async fn v18_a_row_below_the_branch_row_stamp_is_refused_naming_the_upgrade() {
     for stamp in [16, 17] {
@@ -18704,7 +18694,6 @@ fn probe_create(fork: ForkPoint) -> CreateRow {
     }
 }
 
-/// Main's branch rows decoded from `entries`.
 fn branch_rows_of(entries: &[(String, String)]) -> BranchRows {
     BranchRows::from_entries(
         None,

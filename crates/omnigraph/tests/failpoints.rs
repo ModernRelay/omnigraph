@@ -840,8 +840,6 @@ async fn branch_delete_acknowledges_with_staging_awaiting_cleanup() {
     );
 }
 
-/// Branch recreate completes without waiting for `cleanup` while the deleted
-/// incarnation's staging awaits collection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[serial]
 async fn branch_recreate_completes_while_old_staging_awaits_cleanup() {
@@ -4619,7 +4617,6 @@ async fn schema_apply_post_commit_failure_leaves_readable_contract() {
         .await;
 }
 
-/// Query capture joins the schema gate through coherent publication.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn schema_apply_live_query_waits_for_coherent_schema_publication() {
@@ -7074,7 +7071,6 @@ async fn optimize_holds_main_gate_through_disjoint_table_effects() {
 
     let db_b = std::sync::Arc::new(helpers::session(Omnigraph::open(&uri).await.unwrap()));
 
-    // Park optimize before its first detached rewrite.
     let rendezvous = helpers::failpoint::Rendezvous::park_first(&catalog::OPTIMIZE_BEFORE_COMPACT);
 
     let uri_opt = uri.clone();
@@ -7158,7 +7154,6 @@ async fn optimize_serializes_concurrent_delete_across_handles() {
 
     let db_b = std::sync::Arc::new(helpers::session(Omnigraph::open(&uri).await.unwrap()));
 
-    // Park optimize before its first detached rewrite.
     let rendezvous = helpers::failpoint::Rendezvous::park_first(&catalog::OPTIMIZE_BEFORE_COMPACT);
 
     let uri_opt = uri.clone();

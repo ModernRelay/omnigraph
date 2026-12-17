@@ -2956,7 +2956,6 @@ impl Lowering<'_> {
         }
     }
 
-    /// The one scan of `binding` under `root`.
     fn ranked_scan(&self, root: NodeId, binding: &str) -> Result<NodeId, PlanError> {
         let scans: Vec<NodeId> = self
             .physical
