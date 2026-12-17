@@ -708,6 +708,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | `G14` | `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), draft: one total order for every read |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
+| `G16` | Boundary, Versions | An older binary can still export and query a graph after a newer binary writes to it while preserving storage stamp 16 | [Storage upgrade support matrix](versioning.md#storage-upgrade-support-matrix), v16 |
 
 ## Decisions
 
@@ -790,7 +791,7 @@ says so in its contract line.
   `G2` `G13`. A reader added for capacity still reads the head at start: it
   never answers from a head it has not checked (`read:2`).
 - **Versions.** An older release refuses a graph that a newer release has
-  written to, before it reads anything, and never misreads it. So every
+  written to, before it reads anything, and never misreads it `G16`. So every
   process on a graph is upgraded together `D23`. A newer release opens the
   storage versions its support matrix lists and refuses the others, naming
   `upgrade` or a rebuild. A client and a server speak one HTTP contract

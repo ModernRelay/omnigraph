@@ -7,7 +7,7 @@ implementation: not-started
 authors:
   - aaltshuler
 created: 2026-12-03
-updated: 2026-12-12
+updated: 2026-12-17
 discussion: "https://github.com/ModernRelay/omnigraph/pull/1673"
 supersedes: []
 superseded_by: []
@@ -32,7 +32,8 @@ This makes three problems hard to catch.
 - Nobody can answer "which formats does this release read?" without a search
   of the code.
 - For most formats, no test proves that a file from an older release still
-  opens, or that a file from a newer release is refused by its version.
+  opens, or that a reader refuses an unsupported version before decoding
+  the file's contents.
 - A change to a stored type can ship without a new version number, and
   nothing fails.
 
@@ -78,8 +79,8 @@ The design rests on nine rules. Each has one example.
    how to find the version.
    *Example:* new binary files start like `csr-current.bin`, with eight name
    bytes followed by a version number.
-8. **Use the lifetime of the stored bytes.** Keep a reader as long as
-   recovery can need it.
+8. **Use the lifetime of the stored bytes.** Keep a reader while any
+   supported operation can still encounter those bytes.
    *Example:* the next server reads the S3 lock marker after its writer exits.
 9. **Keep existing locators.** A version bump preserves the place a reader
    looks for the number.
@@ -250,13 +251,14 @@ requires checking for an existing object without decoding its body.
 
 | Format and purpose | Location and locator | Reads | Writes | Lifetime |
 |---|---|---|---|---|
-| `graph.catalog` ordinary open and publish | `__manifest/` schema metadata `omnigraph:internal_schema_version` | 14 to 20 | 16 to 20 | Rewritten |
+| `graph.catalog` ordinary open and publish | `__manifest/` schema metadata `omnigraph:internal_schema_version` | 14 to 20 | 16 to 20 | Immutable |
 | `graph.schema_ir` acceptance | stored IR, `ir_version` | 2, 4, 5 | 2, 5 | Immutable |
 | `graph.schema_archive` | `__history/schemas/<sha256>.schema`, magic `OGSC0001` | 1 | 1 | Immutable |
 | `graph.traversal_index` | `__graph_index/csr-current.bin`, magic `OGCSRIDX` then `u32` | 3 | 3 | Derived |
 | `graph.fts_compat` | `_indices/<uuid>/omnigraph_fts_compat.json`, `format_version` | 1 | 1 | Derived |
 | `graph.init_claim` standalone init | `__init_claim.json`, `version` | — | 1 | Rewritten |
-| `graph.init_claim` prepared creation and settlement | same key and field | 2, 3 | 3 | Rewritten |
+| `graph.init_claim` prepared creation | same key and field | — | 3 | Rewritten |
+| `graph.init_claim` claim matching with a validated token | same key and field | 2, 3 | — | Rewritten |
 | `cluster.lock` acquisition, takeover and release | `__cluster/lock.json`, `version` | 1, 2, 3 | 1, 2, 3 | Rewritten |
 | `cluster.operations` | `__cluster/operations.json`, `version` | 1 | 1 | Rewritten |
 | `cluster.deployment_bundle` | `__cluster/resources/deployment/<digest>.json`, `version` | 2 | 2 | Immutable |
@@ -277,13 +279,22 @@ needs the operation.
 
 | Purpose | Reads | Writes |
 |---|---|---|
-| Cluster status | 1, 2, 5 | — |
-| Deployment inspection, planning and observation | 2, 5 | — |
+| Rust `status_config_dir`, plan comparison and observation metadata | 1, 2, 5 | — |
+| CLI `cluster status` and deployment receipt lookup | 2, 5 | — |
+| Deployment preflight and live graph observation | 2, 5 | — |
 | Stopped `cluster upgrade-ledger` preflight | 1, 2, 5 | — |
 | Conversion of v1 or qualified historical v2 receipts | 1, 2 | 2 |
 | Graph access and serving | 5 | — |
 | Fresh bootstrap | — | 5 |
 | Admission stamps and ordinary ledger updates | 5 | 5 |
+
+One command can use the same snapshot for two purposes. On a v1 ledger,
+[direct `cluster plan`](../../crates/omnigraph-cluster/src/lib.rs) compares
+resources and marks each change blocked. `cluster observe` reports ledger
+metadata without inspecting live graphs. Both return
+`ledger_upgrade_required` with those results. The
+[CLI's `cluster status`](../../crates/omnigraph-cli/src/commands/cluster/mod.rs)
+requires deployment inspection and returns that error without a status.
 
 [Stopped conversion](../../crates/omnigraph-cluster/src/deployment/execution.rs)
 refuses outstanding work. For an already normalized v2 or a v5 ledger the
@@ -306,7 +317,9 @@ impl Format {
 The gate accepts exactly the numbers whose `read_by` includes the selected
 purpose. Only the registry constructs a `FormatVersion`, bound to that
 format and purpose. Writers select from `written_by` for their own purpose.
-A reader token never authorizes an output version.
+A reader token never authorizes an output version. A command that uses
+one snapshot for several purposes must check each purpose against the
+same captured version before using the value for that purpose.
 
 A refusal carries the format, purpose, observed number and exact supported
 set. A number above or below all known versions is newer or older.
@@ -337,6 +350,13 @@ graph at that stamp requires a rebuild.
    block opening a graph. The owner takes its existing fallback or reports
    the required rebuild. An incompatible full-text certificate still
    refuses search until an explicit rebuild.
+4. **Limit refusal to dependent work.** A reader must refuse an unsupported
+   version before any effect that relies on its contents. For example,
+   serving admission acquires the lock and stamps the ledger before it
+   reads the [operation record](../dev/control-plane.md#operation-record).
+   An unsupported record on that first read stays untouched. Recorded
+   operations fail, but healthy graphs remain queryable. An unresolved
+   stamp write still requires settlement.
 
 ### Coverage
 
@@ -397,16 +417,23 @@ specific to its operation.
 3. **Refuse.** Call the production reader with a well-formed locator
    naming a version above the highest known number and a body the
    current decoder would reject. Keep unrelated integrity checks valid.
-   Require the typed version refusal before any body error or durable
-   effect. Also test gaps, known versions excluded for the purpose and
-   corrupt bodies at supported versions. For derived formats assert the
-   documented fallback.
+   Require the reader's typed version refusal before any body error or
+   dependent write. Assert which independent operations remain available.
+   Also test gaps, known versions excluded for the purpose and corrupt
+   bodies at supported versions. For derived formats assert the documented
+   fallback.
 4. **Check declarations.** For stored JSON, pin the fields, variants, types
    and Serde attributes of the root and its nested types in a checked-in
    inventory. Regenerate it in CI with the source scan, following references
    across crates. Require an explicit binding or a codec test wherever
-   the scan cannot follow a type. Fail on a difference and name each
-   affected format. Changing its stored shape requires a version bump.
+   the scan cannot follow a type, including JSON stored in a string.
+   For example, bind `CapturedDeployment.config_semantics` to
+   [`RawClusterConfig`](../../crates/omnigraph-cluster/src/types.rs).
+   [Deployment recovery](../../crates/omnigraph-cluster/src/deployment/execution.rs)
+   decodes that string and checks its exact re-encoding even though
+   `cluster.yaml` itself is outside the registry.
+   Fail on a difference and name each affected format. Changing its
+   stored shape requires a version bump.
    A source-only change needs evidence that the encoding stays the same.
 
 Two negative cases distinguish these checks from a round trip.
@@ -430,24 +457,39 @@ Two negative cases distinguish these checks from a round trip.
 
 ### Lifetime
 
-The lifetime determines when a version can be retired. Include every
-operation that can encounter the bytes during recovery.
+The lifetime determines when a version can be retired. Count every
+supported use of the bytes, including historical reads, forks, upgrades
+and recovery.
 
 | Lifetime | How long the bytes can survive | Retirement condition |
 |---|---|---|
 | `Process` | Only while the writer runs | No supported process can still supply them |
-| `Rewritten` | Until replacement or explicit settlement, including across restarts | No supported upgrade or recovery can encounter them |
+| `Rewritten` | Until replacement or explicit settlement, including across restarts | No supported operation can encounter them |
 | `Immutable` | Until reclamation | No supported retained object needs them |
 | `Derived` | Until rebuild | The owner can safely handle refusal as missing or incompatible state |
+
+Each catalog version is `Immutable`. Advancing a branch head leaves
+retained versions readable. After `main` advances from stamp 17 to 18,
+[a fork from a retained commit](../../crates/omnigraph-catalog/src/lib.rs)
+can still create a live branch at stamp 17. Keep the reader while any
+supported history or branch operation can use that version.
 
 The [S3 lock](../../crates/omnigraph-cluster/src/state_lock.rs) illustrates
 `Rewritten`. Clean release leaves a v2 marker. A crash can leave a v3
 lease or a held v1 lock. A successor must recognize the previous state
 before applying the existing release, takeover or refusal rule. Preserve
 the conditional replacement at the same key. Test restart after release
-and after a crash. A [prepared init claim](../../crates/omnigraph/src/db/omnigraph/prepared_create.rs)
-can likewise survive an upgrade. Settlement still recognizes v2 even
-though today's prepared writer emits v3.
+and after a crash.
+
+A [prepared init claim](../../crates/omnigraph/src/db/omnigraph/prepared_create.rs)
+can also survive an upgrade. The claim matcher understands v2 and v3.
+Settlement first validates the accompanying `PreparedGraphCreate` token.
+[Omnigraph 0.14.0](https://github.com/ModernRelay/omnigraph/blob/v0.14.0/crates/omnigraph/src/db/omnigraph/prepared_create.rs)
+wrote a v2 claim with a token at
+[genesis stamp 16](https://github.com/ModernRelay/omnigraph/blob/v0.14.0/crates/omnigraph-catalog/src/migrations.rs).
+Today's [genesis check](../../crates/omnigraph-catalog/src/graph.rs)
+requires [stamp 20](../../crates/omnigraph-catalog/src/migrations.rs) and
+rejects that token before reading the claim. List v2 for matching only.
 
 Group new records that share a lifetime. The ledger contains an admission
 stamp, an outstanding deployment, finished results and the applied revision.
@@ -496,15 +538,18 @@ or the HTTP API requires its own contract decision.
 ## Invariants
 
 ```text
-Contract: keeps Boundary Versions
+Contract: keeps branch:1 and Boundary, Versions (newer reader support matrix)
 ```
 
-The [contract](../dev/contract.md#boundary) requires an older binary to
-refuse a graph written by a newer release before reading it. The registry
-keeps the catalog's open guard and applies the same order to each
-independently versioned encoding. A version check cannot detect a new
-meaning written under an old number. That risk belongs in writer review
-and compatibility tests.
+The registry keeps the [storage support matrix](../dev/versioning.md#storage-upgrade-support-matrix)
+and checks each encoding before decoding its body. A format number alone
+cannot identify the writer's release. The
+[predecessor test](../../crates/omnigraph-cli/tests/integration/crossversion_upgrade.rs)
+requires the Lance 11 predecessor to export and query a graph after the
+current binary writes it at stamp 16. The [contract's](../dev/contract.md#boundary)
+requirement that an older release refuse a newer writer's graph remains
+an open [gap (`G16`)](../dev/contract.md#gaps). Writer review and tests
+must still catch changes in meaning under an unchanged number.
 
 - **Respect the substrate (1).** Lance owns its file formats. Omnigraph
   checks the encodings it owns, including values stored in Lance metadata.
@@ -608,17 +653,30 @@ corresponding phase is complete.
 - **Cluster.** Extend
   [admission tests](../../crates/omnigraph-cluster/src/admission.rs) and
   [cluster tests](../../crates/omnigraph-cluster/src/tests.rs) across
-  the ledger matrix. Verify that conversion writes only v2 and that
-  readers refuse v3 and v4. Rejected graph access must leave the ledger
-  and lock unchanged.
+  the ledger matrix. In the [CLI tests](../../crates/omnigraph-cli/tests/integration/cli_cluster.rs)
+  assert the blocked plan diff, observation metadata and status refusal
+  separately for v1. Verify that conversion writes only v2 and that
+  readers refuse v3 and v4. When graph access fails the ledger version
+  check, the ledger and lock must stay unchanged.
+  Extend the [server boot test](../../crates/omnigraph-server/tests/operation_routes.rs)
+  with a future operation record on a valid v5 cluster. Expect HTTP 200
+  for a graph query, HTTP 409 for a recorded operation and identical
+  record bytes after both requests.
   Extend the lock tests through acquisition, clean release, restart,
   takeover and force-unlock. Test the nested receipt in the production
   decode and admission rewrite path.
 - **Catalog and engine.** Keep `crossversion_upgrade.rs`,
   `db/upgrade/tests.rs` and the support matrix. Name the evidence for
   each stamp. Add a writer capture or predecessor journey for gaps before
-  claiming coverage. Include settlement of a legacy prepared claim after
-  restart, preserving refusal for a different token.
+  claiming coverage. Keep the [catalog test](../../crates/omnigraph-catalog/src/tests.rs)
+  that forks a retained stamp-17 version after `main` reaches 18.
+  The [claim test](../../crates/omnigraph/src/db/omnigraph.rs) that removes
+  `attempt_id` and changes the version to 2 is synthetic. Test settlement
+  after restart with the current writer's v3 claim and original token.
+  A different token must leave the claim untouched. For each predecessor,
+  use the token and claim from the same interrupted creation. For 0.14.0
+  expect refusal without deletion. List a predecessor for settlement only
+  once that pair settles successfully and a different token fails.
 - **Every owner.** Run the applicable
   [compatibility tests](#specimens-and-compatibility-tests) through the
   real operation. A skipped predecessor cannot establish compatibility.
@@ -674,3 +732,7 @@ Each phase is one pull request and is safe to stop after.
   durable across restarts. Nested declaration checks and incompatible
   payloads cover failures that changing a sample's version alone missed.
   Restamped fixtures are identified separately from predecessor evidence.
+- **2026-12-17.** Split ledger comparison from deployment preflight and
+  claim matching from settlement. Retained catalog versions keep their
+  readers. Version refusals block dependent work, and the release-level
+  refusal gap remains open.
