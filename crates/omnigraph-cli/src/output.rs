@@ -703,18 +703,55 @@ pub(crate) fn finish_cluster_state_sync(
 /// The load route's body carries no address, so the caller names the graph.
 pub(crate) fn write_load_human(
     uri: &str,
-    payload: &GraphBatchLoadOutput,
+    payload: &LoadReportOutput,
     writer: &mut dyn Write,
 ) -> Result<()> {
+    match payload.status {
+        omnigraph_api_types::LoadStatus::Checked => writeln!(
+            writer,
+            "checked {} on branch {} with {}: {} entities across {} node types and {} edge types would load; nothing was written",
+            uri,
+            payload.branch,
+            payload.mode.as_str(),
+            payload.total_entities,
+            payload.nodes.len(),
+            payload.edges.len()
+        )?,
+        omnigraph_api_types::LoadStatus::NothingPublished => writeln!(
+            writer,
+            "loaded nothing into {} on branch {}: every record was rejected, so no commit was made",
+            uri, payload.branch
+        )?,
+        omnigraph_api_types::LoadStatus::Published => writeln!(
+            writer,
+            "loaded {} on branch {} with {}: {} entities across {} node types and {} edge types",
+            uri,
+            payload.branch,
+            payload.mode.as_str(),
+            payload.total_entities,
+            payload.nodes.len(),
+            payload.edges.len()
+        )?,
+    }
+    if payload.rejected_count > 0 {
+        writeln!(writer, "{} records rejected:", payload.rejected_count)?;
+        for record in payload.rejected.iter().take(20) {
+            writeln!(writer, "  line {}: {}", record.line, record.reason)?;
+        }
+        if payload.rejected_count > 20 {
+            writeln!(
+                writer,
+                "  ... {} more; --json lists the first {}",
+                payload.rejected_count - 20,
+                payload.rejected.len()
+            )?;
+        }
+    }
+    let timings = &payload.timings;
     writeln!(
         writer,
-        "loaded {} on branch {} with {}: {} entities across {} node types and {} edge types",
-        uri,
-        payload.branch,
-        payload.mode.as_str(),
-        payload.total_entities,
-        payload.nodes.len(),
-        payload.edges.len()
+        "timings: parse {} ms, validate {} ms, commit {} ms, total {} ms",
+        timings.parse_ms, timings.validate_ms, timings.commit_ms, timings.total_ms
     )?;
     if payload.branch_created {
         if let Some(base) = &payload.base_branch {
@@ -724,6 +761,101 @@ pub(crate) fn write_load_human(
     if let Some(diagnostic) = payload.embedding_generation {
         writeln!(writer, "{}", diagnostic.message())?;
     }
+    if let Some(error) = &payload.index_check_error {
+        writeln!(
+            writer,
+            "the index check after the load failed ({error}); see `omnigraph index status`"
+        )?;
+    }
+    if let Some(indexes) = payload.indexes_not_current.as_deref()
+        && !indexes.is_empty()
+    {
+        writeln!(
+            writer,
+            "{} declared indexes are not current, so lookups on them scan or refuse; see `omnigraph index status` (build: `omnigraph index build`, a served cluster: the `optimize` operation):",
+            indexes.len()
+        )?;
+        for index in indexes {
+            write_index_status_line(index, writer)?;
+        }
+    }
+    Ok(())
+}
+
+/// One index of an index-status report, by its logical type name (not the
+/// table key).
+fn write_index_status_line(
+    index: &omnigraph_api_types::IndexStatusOutput,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    let (kind, name) = index
+        .type_key
+        .split_once(':')
+        .unwrap_or(("type", &index.type_key));
+    write!(
+        writer,
+        "  {} {}, property {} ({}): {}",
+        kind,
+        name,
+        index.property,
+        index.kind,
+        serde_json::to_value(index.state)?
+            .as_str()
+            .unwrap_or("unknown")
+    )?;
+    match (index.entities_indexed, index.entities_unindexed) {
+        (Some(indexed), Some(unindexed)) => {
+            write!(writer, ", {indexed} entities indexed, {unindexed} not")?
+        }
+        _ => write!(writer, ", coverage unknown")?,
+    }
+    if let Some(message) = &index.message {
+        write!(writer, " - {message}")?;
+    }
+    writeln!(writer)?;
+    Ok(())
+}
+
+/// `omnigraph index status`: one line per declared index, then a summary.
+pub(crate) fn write_index_status_human(
+    report: &omnigraph_api_types::IndexStatusReportOutput,
+    writer: &mut dyn Write,
+) -> Result<()> {
+    writeln!(
+        writer,
+        "index status of branch {} at graph manifest version {}",
+        report.graph_branch, report.graph_manifest_version
+    )?;
+    if report.indexes.is_empty() {
+        writeln!(writer, "no declared indexes")?;
+        return Ok(());
+    }
+    for index in &report.indexes {
+        write_index_status_line(index, writer)?;
+    }
+    let count = |state| {
+        report
+            .indexes
+            .iter()
+            .filter(|index| index.state == state)
+            .count()
+    };
+    use omnigraph_api_types::IndexState;
+    let unsupported = count(IndexState::Unsupported);
+    let needing_attention = report.indexes.len() - count(IndexState::Current) - unsupported;
+    write!(
+        writer,
+        "{} of {} declared indexes are not current",
+        needing_attention + unsupported,
+        report.indexes.len()
+    )?;
+    if unsupported > 0 {
+        write!(
+            writer,
+            " ({unsupported} unsupported: a declaration no index is built for; no command clears it)"
+        )?;
+    }
+    writeln!(writer)?;
     Ok(())
 }
 
@@ -1137,6 +1269,10 @@ pub(crate) fn write_branch_list_human(
         if let Some(updated_at) = detail.updated_at {
             line.push_str(&format!(" updated_at={updated_at}"));
         }
+        line.push_str(&format!(
+            " writer_epoch={} held={}",
+            detail.writer_epoch, detail.held
+        ));
         writeln!(writer, "{line}")?;
     }
     Ok(())
@@ -2522,7 +2658,8 @@ mod tests {
 
     #[test]
     fn load_human_preserves_branch_and_embedding_diagnostics() {
-        let mut output = omnigraph_api_types::GraphBatchLoadOutput {
+        let mut output = omnigraph_api_types::LoadReportOutput {
+            uri: None,
             branch: "work".to_string(),
             base_branch: Some("main".to_string()),
             branch_created: true,
@@ -2535,10 +2672,17 @@ mod tests {
             total_entities: 2,
             embedding_generation: Some(omnigraph_api_types::LoadEmbeddingGeneration::Unsupported),
             actor_id: None,
+            status: omnigraph_api_types::LoadStatus::Published,
             commit: None,
+            indexes_not_current: None,
+            index_check_error: None,
+            rejected_count: 0,
+            rejected: Vec::new(),
+            timings: Default::default(),
         };
         assert_human_format(
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
+             timings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n\
              branch work created from main\n\
              Loads do not generate embeddings. Supplied vectors are preserved; omitted vectors follow schema nullability. Supply vectors in the input or prepare them with omnigraph embed.\n",
             |writer| super::write_load_human("graph", &output, writer),
@@ -2546,8 +2690,89 @@ mod tests {
         output.branch_created = false;
         output.embedding_generation = None;
         assert_human_format(
-            "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n",
+            "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\ntimings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n",
             |writer| super::write_load_human("graph", &output, writer),
+        );
+        output.indexes_not_current = Some(vec![omnigraph_api_types::IndexStatusOutput {
+            type_key: "node:Doc".to_string(),
+            property: "id".to_string(),
+            kind: "btree".to_string(),
+            state: omnigraph_api_types::IndexState::Missing,
+            reason: Some("not_built".to_string()),
+            remedy: Some("index_build".to_string()),
+            message: None,
+            entities_indexed: Some(0),
+            entities_unindexed: Some(2),
+        }]);
+        assert_human_format(
+            "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
+             timings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n\
+             1 declared indexes are not current, so lookups on them scan or refuse; see `omnigraph index status` (build: `omnigraph index build`, a served cluster: the `optimize` operation):\n\
+             \x20 node Doc, property id (btree): missing, 0 entities indexed, 2 not\n",
+            |writer| super::write_load_human("graph", &output, writer),
+        );
+    }
+
+    #[test]
+    fn load_human_reports_a_check_the_rejected_records_and_the_timings() {
+        let mut output = omnigraph_api_types::LoadReportOutput {
+            uri: None,
+            branch: "main".to_string(),
+            base_branch: None,
+            branch_created: false,
+            mode: omnigraph::loader::LoadMode::Merge,
+            nodes: vec![omnigraph_api_types::GraphBatchDeclarationOutput {
+                name: "Doc".to_string(),
+                entities_loaded: 2,
+            }],
+            edges: Vec::new(),
+            total_entities: 2,
+            embedding_generation: None,
+            actor_id: None,
+            status: omnigraph_api_types::LoadStatus::Checked,
+            commit: None,
+            indexes_not_current: None,
+            index_check_error: None,
+            rejected_count: 1,
+            rejected: vec![omnigraph_api_types::RejectedRecordOutput {
+                line: 3,
+                reason: "unknown node type 'Nope'".to_string(),
+            }],
+            timings: omnigraph_api_types::LoadTimingsOutput {
+                parse_ms: 1,
+                validate_ms: 2,
+                commit_ms: 0,
+                total_ms: 3,
+            },
+        };
+        assert_human_format(
+            "checked graph on branch main with merge: 2 entities across 1 node types and 0 edge types would load; nothing was written\n\
+             1 records rejected:\n\
+             \x20 line 3: unknown node type 'Nope'\n\
+             timings: parse 1 ms, validate 2 ms, commit 0 ms, total 3 ms\n",
+            |writer| super::write_load_human("graph", &output, writer),
+        );
+        output.status = omnigraph_api_types::LoadStatus::NothingPublished;
+        output.total_entities = 0;
+        output.rejected_count = 1;
+        assert_human_format(
+            "loaded nothing into graph on branch main: every record was rejected, so no commit was made\n\
+             1 records rejected:\n\
+             \x20 line 3: unknown node type 'Nope'\n\
+             timings: parse 1 ms, validate 2 ms, commit 0 ms, total 3 ms\n",
+            |writer| super::write_load_human("graph", &output, writer),
+        );
+        output.status = omnigraph_api_types::LoadStatus::Published;
+        output.rejected_count = 25;
+        let text = {
+            let mut bytes = Vec::new();
+            super::write_load_human("graph", &output, &mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(text.starts_with("loaded graph on branch main"), "{text}");
+        assert!(
+            text.contains("... 5 more; --json lists the first 1"),
+            "{text}"
         );
     }
 

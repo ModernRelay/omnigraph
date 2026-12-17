@@ -14,6 +14,31 @@ datasets directly.
 | `az://container/prefix/graph.omni` | Azure Blob Storage qualification preview |
 | `gs://bucket/prefix/graph.omni` | Google Cloud Storage preview, embedded API only |
 
+A local root is one directory, and every local spelling of it parses to the
+same value: a path, a `file://` URI, a relative path and its absolute form.
+Omnigraph hands storage the path (`/` between components on Windows) and
+records a cluster's local root as its `file://` URI, percent-encoded as a URL
+spells it: `file:///data/my%20cluster`, and on Windows `file:///C:/data/cluster`
+or, for a share, `file://server/share/cluster`.
+
+On Windows a root is written `C:\data\graph.omni`, `C:/data/graph.omni`,
+`file:///C:/data/graph.omni` or `\\server\share\graph.omni`. Omnigraph never
+keeps the `\\?\` prefix that `canonicalize` answers with: its `?` starts a URL
+query to Lance. A path that only the `\\?\` form names is refused: one longer
+than 260 characters, or holding a name Windows reserves (`CON`, `NUL`,
+`COM1`, `CONIN$`, `COM¹`, ...), or ending in a dot or a space.
+
+A root may not hold `?`, on any system. Lance reads a `?` in a dataset
+location as the start of a URL query, so a branch would be written outside the
+root. Omnigraph refuses such a root, a `file://` URI holding a query or a
+fragment, and a path that is not UTF-8, before writing anything. Move the
+directory to a path without `?`.
+
+A root may hold `#`, `%`, spaces and non-ASCII characters. Every file of the
+graph, its branches included, stays under the root, and a copy of the root
+reads back. Lance opens an empty directory at the percent-encoded spelling of
+such a name (`h%23x` beside `h#x`); it never holds a file.
+
 An `http://` or `https://` URL addresses an Omnigraph server; it is not a graph
 storage URI. These are engine/server storage capabilities, not CLI target variants.
 Operator version 1 permits only local direct targets. Register a server or managed

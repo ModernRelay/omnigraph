@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use futures::FutureExt as _;
-use omnigraph::db::{MergeOutcome, Omnigraph, ReadTarget, SnapshotId};
+use omnigraph::db::{
+    MergeOutcome, Omnigraph, OptimizeReport, OptimizeRequest, ReadTarget, SnapshotId,
+};
 use omnigraph::instrumentation::{QueryIoProbes, capture_query_io_probes, with_query_io_probes};
 use omnigraph::loader::LoadMode;
 use omnigraph::{MutationReceipt, Session};
@@ -34,6 +36,7 @@ use omnigraph_planner::{BoundPlan, PhysicalNode};
 use serde_json::Value;
 
 mod bench;
+mod capability;
 pub mod concurrent;
 pub mod diagnostic;
 mod generate;
@@ -43,6 +46,7 @@ pub mod runner_config;
 mod served;
 mod yaml;
 pub use bench::{BenchSection, MAX_DURATION_SECONDS, MAX_WARMUP_SECONDS, Sweep};
+pub use capability::{Capability, NEED_TABLE, Need, SERVER_OFFERS, admit_capabilities};
 pub use concurrent::{
     ConcurrentStep, Dealt, MergeOp, Pass, SessionExpect, SessionKind, SessionOp, Worker,
 };
@@ -96,6 +100,8 @@ pub struct Case {
     input_text: String,
     pub runner: RunnerConfig,
     pub seams: BTreeMap<usize, Vec<SeamDirective>>,
+    /// `--- expect requests` sections, by the ordinal of the step each bounds.
+    pub requests: BTreeMap<usize, RequestExpect>,
     pub source_lines: BTreeMap<usize, usize>,
     pub fixture: Option<Fixture>,
     /// The harness-only traversal setting; any header requests index preparation.
@@ -123,6 +129,162 @@ pub struct Case {
     pub bench: Option<BenchSection>,
     /// The value this parse bound the section's swept name to.
     swept: Option<u64>,
+}
+
+/// The key under which the request ledger reports a step's request total,
+/// beside its `<class>.<verb>` counts.
+pub const TOTAL_REQUESTS: &str = "total";
+
+/// How a line of `--- expect requests` compares the step's count to its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestBound {
+    /// `<=`: the step may make that many requests or fewer.
+    AtMost,
+    /// `=`: the step makes that many requests, no more and no fewer.
+    Exactly,
+}
+
+/// What a line of `--- expect requests` counts: every request of the step,
+/// one class as the ledger spells it, or every class under a prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestPattern {
+    Total,
+    Class(String),
+    Prefix(String),
+}
+
+impl RequestPattern {
+    /// `total`, a class of lowercase letters, digits, `_` and `.`, or such a
+    /// prefix ending in `*`; anything else is no pattern.
+    fn parse(text: &str) -> Option<Self> {
+        let shape = !text.is_empty()
+            && text.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '*')
+            })
+            && text.find('*').is_none_or(|at| at == text.len() - 1);
+        shape.then(|| match text.strip_suffix('*') {
+            Some(prefix) => Self::Prefix(prefix.to_string()),
+            None if text == TOTAL_REQUESTS => Self::Total,
+            None => Self::Class(text.to_string()),
+        })
+    }
+
+    /// The step's count under the pattern; a class the ledger never spelled counts 0.
+    fn count(&self, counts: &BTreeMap<String, u64>) -> u64 {
+        match self {
+            Self::Total => counts.get(TOTAL_REQUESTS).copied().unwrap_or(0),
+            Self::Class(class) => counts.get(class).copied().unwrap_or(0),
+            Self::Prefix(prefix) => counts
+                .iter()
+                .filter(|(class, _)| *class != TOTAL_REQUESTS && class.starts_with(prefix))
+                .map(|(_, count)| *count)
+                .sum(),
+        }
+    }
+}
+
+impl std::fmt::Display for RequestPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Total => f.write_str(TOTAL_REQUESTS),
+            Self::Class(class) => f.write_str(class),
+            Self::Prefix(prefix) => write!(f, "{prefix}*"),
+        }
+    }
+}
+
+/// One line of `--- expect requests`: the pattern, the comparison, the number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestLine {
+    pub pattern: RequestPattern,
+    pub bound: RequestBound,
+    pub number: u64,
+}
+
+/// What an `--- expect requests` section holds one step's store requests to,
+/// one [`RequestLine`] per pattern.
+#[derive(Debug, Clone)]
+pub struct RequestExpect {
+    pub lines: Vec<RequestLine>,
+}
+
+impl RequestExpect {
+    /// The lines `counts` breaks, `<pattern>: <count> above <n>` for `<=` and
+    /// `<pattern>: <count>, not <n>` for `=`; `counts` holds the step's
+    /// classes and [`TOTAL_REQUESTS`].
+    pub fn broken(&self, counts: &BTreeMap<String, u64>) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter_map(|line| {
+                let count = line.pattern.count(counts);
+                let (pattern, number) = (&line.pattern, line.number);
+                match line.bound {
+                    RequestBound::AtMost => {
+                        (count > number).then(|| format!("{pattern}: {count} above {number}"))
+                    }
+                    RequestBound::Exactly => {
+                        (count != number).then(|| format!("{pattern}: {count}, not {number}"))
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// The body of `--- expect requests`: one `<pattern> <= <N>` or
+/// `<pattern> = <N>` line per pattern.
+fn parse_requests_body(body: &[(usize, &str)]) -> Result<RequestExpect, CaseError> {
+    let mut lines: Vec<RequestLine> = Vec::new();
+    for (index, line) in body {
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let split = text
+            .split_once("<=")
+            .map(|(pattern, number)| (pattern, RequestBound::AtMost, number))
+            .or_else(|| {
+                text.split_once('=')
+                    .map(|(pattern, number)| (pattern, RequestBound::Exactly, number))
+            });
+        let parsed = split.and_then(|(pattern, bound, number)| {
+            let pattern = RequestPattern::parse(pattern.trim())?;
+            let number = parse_plain_count(number.trim())? as u64;
+            Some(RequestLine {
+                pattern,
+                bound,
+                number,
+            })
+        });
+        let Some(parsed) = parsed else {
+            return Err(CaseError::new(
+                CaseErrorCode::BodyShape,
+                format!(
+                    "`--- expect requests` lines are `<class> <= <N>` or `<class> = <N>`, got `{text}`"
+                ),
+            )
+            .fix("write `total`, `<realm>_<kind>.<verb>` or `<prefix>*`, then `<= <N>` for at most or `= <N>` for exactly, one per line")
+            .at_line(index + 1));
+        };
+        if lines
+            .iter()
+            .any(|earlier| earlier.pattern == parsed.pattern)
+        {
+            return Err(CaseError::new(
+                CaseErrorCode::BodyShape,
+                format!("`{}` appears twice", parsed.pattern),
+            )
+            .at_line(index + 1));
+        }
+        lines.push(parsed);
+    }
+    if lines.is_empty() {
+        return Err(CaseError::new(
+            CaseErrorCode::BodyShape,
+            "`--- expect requests` expects nothing; give at least one `<class> <= <N>` or `<class> = <N>` line",
+        ));
+    }
+    Ok(RequestExpect { lines })
 }
 
 #[derive(Debug)]
@@ -219,6 +381,7 @@ pub fn step_kind(step: &Step) -> &'static str {
         Step::Show(_) => "show",
         Step::BranchRead(_) => "branch read",
         Step::Restart { .. } => "restart",
+        Step::Optimize { .. } => "optimize",
         Step::Concurrent(_) => "concurrent",
     }
 }
@@ -243,7 +406,14 @@ pub enum Step {
     Settings(SettingsStep),
     Show(ShowStep),
     BranchRead(BranchReadStep),
-    Restart { ordinal: usize },
+    Restart {
+        ordinal: usize,
+    },
+    /// `--- optimize`: the engine's optimize run on `main`, the door the CLI
+    /// verb and the server's recorded operation reach; no body, no expect.
+    Optimize {
+        ordinal: usize,
+    },
     Concurrent(ConcurrentStep),
 }
 
@@ -258,7 +428,7 @@ impl Step {
             Self::Settings(s) => s.ordinal,
             Self::Show(s) => s.ordinal,
             Self::BranchRead(s) => s.ordinal,
-            Self::Restart { ordinal } => *ordinal,
+            Self::Restart { ordinal } | Self::Optimize { ordinal } => *ordinal,
             Self::Concurrent(s) => s.ordinal,
         }
     }
@@ -276,6 +446,7 @@ impl Step {
             | Step::Control(_)
             | Step::Settings(_)
             | Step::Restart { .. }
+            | Step::Optimize { .. }
             | Step::Concurrent(_) => None,
         }
     }
@@ -291,6 +462,7 @@ impl Step {
             | Step::Control(_)
             | Step::Settings(_)
             | Step::Restart { .. }
+            | Step::Optimize { .. }
             | Step::Concurrent(_) => None,
         }
     }
@@ -647,6 +819,9 @@ enum QueryExpect {
     Error {
         needle: String,
     },
+    /// The read must succeed; its rows are not compared. Never parsed: the
+    /// form [`Case::relax_data_expectations`] gives a `Rows` expect.
+    Succeeds,
 }
 
 #[derive(Debug)]
@@ -1219,7 +1394,7 @@ fn record_binding(
 }
 
 /// The words an `--- expect` header may start with, for a near miss.
-const EXPECT_MODE_WORDS: [&str; 9] = [
+const EXPECT_MODE_WORDS: [&str; 10] = [
     "ok",
     "unordered",
     "ordered",
@@ -1229,6 +1404,7 @@ const EXPECT_MODE_WORDS: [&str; 9] = [
     "shape",
     "plan",
     "same as v1",
+    "requests",
 ];
 
 fn parse_expect_header(rest: &str) -> Result<ExpectHeader, CaseError> {
@@ -2250,7 +2426,7 @@ fn complete_decl_step(
 }
 
 /// The section kinds a header may name, for a near miss.
-const SECTION_KINDS: [&str; 18] = [
+const SECTION_KINDS: [&str; 19] = [
     "runner",
     "bench",
     "schema",
@@ -2265,6 +2441,7 @@ const SECTION_KINDS: [&str; 18] = [
     "expect",
     "bind",
     "restart",
+    "optimize",
     "loop",
     "foreach",
     "endloop",
@@ -2425,7 +2602,7 @@ fn unbound(name: &str) -> CaseError {
 fn missing_shape(step: &Step) -> CaseError {
     let line = match step.read_expect() {
         Some(QueryExpect::Rows { span, .. }) => span.start_line,
-        Some(QueryExpect::Error { .. }) | None => 0,
+        Some(QueryExpect::Error { .. } | QueryExpect::Succeeds) | None => 0,
     };
     CaseError::new(
         CaseErrorCode::MissingShape,
@@ -2629,6 +2806,7 @@ pub fn grammar_text() -> String {
     for code in CaseErrorCode::ALL {
         out.push_str(&format!("  {}: {}\n", code.name(), code.rule()));
     }
+    out.push_str(&capability::grammar_lines());
     out
 }
 
@@ -2765,6 +2943,8 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
     let mut cursor = StepCursor::default();
     let mut ordinal = 0usize;
     let mut seams = BTreeMap::new();
+    let mut requests = BTreeMap::new();
+    let mut loop_closed_at: Option<usize> = None;
     let mut source_lines = BTreeMap::new();
     let mut csv_sections: BTreeMap<String, String> = BTreeMap::new();
     let mut substitutable_lines: HashSet<usize> = HashSet::new();
@@ -2823,7 +3003,10 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
             errors.push(error.located(section.header_line + 1, &lines));
         }
         let outcome: Result<(), CaseError> = (|| {
-            if matches!(kind, "query" | "mutate" | "load" | "restart" | "concurrent") {
+            if matches!(
+                kind,
+                "query" | "mutate" | "load" | "restart" | "optimize" | "concurrent"
+            ) {
                 source_lines.insert(ordinal + 1, section.header_line + 1);
                 cursor.awaiting_seam_step = false;
             }
@@ -3398,6 +3581,36 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                         push_step(&mut items, &mut loops, Step::Concurrent(step));
                         return Ok(());
                     }
+                    if rest.trim() == "requests" {
+                        if cursor.pending.is_some() {
+                            return Err(missing_previous_expect());
+                        }
+                        if ordinal == 0 || loops.open.is_some() || loop_closed_at == Some(ordinal) {
+                            return Err(CaseError::new(
+                                CaseErrorCode::ExpectWithoutStep,
+                                "`--- expect requests` bounds the step before it, after that step's own expect, outside any loop",
+                            )
+                            .fix("write it under the `--- expect` of a step outside a loop"));
+                        }
+                        if matches!(items.last(), Some(Item::Step(Step::Concurrent(block))) if block.ordinal == ordinal)
+                        {
+                            return Err(CaseError::new(
+                                CaseErrorCode::ExpectModeForStep,
+                                "a concurrent block takes no `--- expect requests`; its sessions' requests are in the block's detail",
+                            )
+                            .fix("bound a single step; a block's requests are read from its measured detail"));
+                        }
+                        if requests.contains_key(&ordinal) {
+                            return Err(CaseError::new(
+                                CaseErrorCode::SectionOrder,
+                                "one `--- expect requests` per step",
+                            ));
+                        }
+                        let expect = parse_requests_body(&section.body)
+                            .map_err(|e| e.line_or(section.header_line + 1))?;
+                        requests.insert(ordinal, expect);
+                        return Ok(());
+                    }
                     if rest.trim() == "shape" {
                         let Some(mut step) = cursor.awaiting_shape.take() else {
                             return Err(CaseError::new(
@@ -3647,6 +3860,21 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                     ordinal += 1;
                     push_step(&mut items, &mut loops, Step::Restart { ordinal });
                 }
+                "optimize" => {
+                    if !rest.is_empty() {
+                        return Err(CaseError::new(
+                            CaseErrorCode::BodyShape,
+                            "`--- optimize` takes no arguments",
+                        )
+                        .fix("write `--- optimize` bare"));
+                    }
+                    if cursor.pending.is_some() {
+                        return Err(missing_previous_expect());
+                    }
+                    refuse_nonempty_body(&section.body, "`--- optimize`")?;
+                    ordinal += 1;
+                    push_step(&mut items, &mut loops, Step::Optimize { ordinal });
+                }
                 "loop" | "foreach" => {
                     if cursor.pending.is_some() {
                         return Err(missing_previous_expect());
@@ -3700,6 +3928,7 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                         .fix("write at least one `--- query` or `--- mutate` step between the loop header and `--- endloop`"));
                     }
                     loops.refused_inside = false;
+                    loop_closed_at = Some(ordinal);
                     items.push(Item::Loop { var, values, steps });
                 }
                 _ => {
@@ -3822,6 +4051,7 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
         input_text: text.into(),
         runner,
         seams,
+        requests,
         source_lines,
         fixture,
         traversal: header.traversal,
@@ -3909,6 +4139,81 @@ impl Case {
         );
         Ok(())
     }
+
+    /// Every `load csv` source spelled as a URI, in step order; a `--- csv`
+    /// section's name once [`Case::materialize_csv_fixtures`] rewrote it.
+    pub fn load_sources(&self) -> Vec<&str> {
+        self.items
+            .iter()
+            .flat_map(|item| match item {
+                Item::Step(step) => std::slice::from_ref(step).iter(),
+                Item::Loop { steps, .. } => steps.iter(),
+            })
+            .filter_map(|step| match step {
+                Step::Control(ControlStep {
+                    write: ControlWrite::Load { stmt, .. },
+                    ..
+                }) if stmt.source.contains("://") => Some(stmt.source.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The external Blob policy a build of this case's own sources needs: the
+    /// `--- csv` base [`Case::materialize_csv_fixtures`] recorded, plus one
+    /// embedded-only base per directory a `load csv` step reads by URI, a
+    /// `file://` directory in its canonical spelling (so one directory under
+    /// two spellings is one base). A base inside another is dropped, since a
+    /// policy refuses two that overlap. `None` when the case has neither a
+    /// `--- csv` section nor a URI source. For a builder that trusts the case's sources, such as a
+    /// benchmark fixture build, which installs it on the first handle and sets
+    /// it as [`Case::external_blob_policy`] so a `--- restart` reopens with
+    /// it; the GQT runner installs only the `--- csv` base, so a case still
+    /// pins what a graph without a policy refuses.
+    pub fn source_policy(&self) -> Result<Option<omnigraph::ExternalBlobPolicy>, String> {
+        let mut bases = self
+            .external_blob_policy
+            .as_ref()
+            .map_or_else(Vec::new, |policy| policy.bases().to_vec());
+        for source in self.load_sources() {
+            let directory = source_directory(source)?;
+            let base = omnigraph::ExternalBlobBase::new(
+                &directory,
+                omnigraph::ExternalBlobExecutionScope::EmbeddedOnly,
+            )
+            .map_err(|error| format!("`load csv \"{source}\"`: {error}"))?;
+            bases.push(base);
+        }
+        if bases.is_empty() {
+            return Ok(None);
+        }
+        bases.sort_by(|left, right| left.uri().cmp(right.uri()));
+        bases.dedup_by(|later, kept| later.uri().starts_with(kept.uri()));
+        omnigraph::ExternalBlobPolicy::allow(bases)
+            .map(Some)
+            .map_err(|error| format!("source policy: {error}"))
+    }
+}
+
+/// The directory a `load csv` URI source reads from, as a base URI ending in
+/// `/`: cut after the last `/` past the authority (a query holding `/` cuts
+/// there); a `file://` directory canonical, so two spellings are one base and a missing one is refused.
+fn source_directory(source: &str) -> Result<String, String> {
+    let authority_end = source
+        .find("://")
+        .map(|at| at + "://".len())
+        .ok_or_else(|| format!("`load csv \"{source}\"`: not a URI"))?;
+    let path_cut = source[authority_end..]
+        .rfind('/')
+        .map(|at| authority_end + at + 1)
+        .ok_or_else(|| format!("`load csv \"{source}\"`: the URI has no path"))?;
+    let directory = &source[..path_cut];
+    if !directory.starts_with("file://") {
+        return Ok(directory.to_string());
+    }
+    let local = omnigraph::storage::LocalRoot::parse(directory)
+        .map_err(|error| format!("`load csv \"{source}\"`: {error}"))?;
+    Ok(format!("{}/", local.to_file_uri().trim_end_matches('/')))
 }
 
 fn normalize_number(n: &serde_json::Number) -> String {
@@ -4375,6 +4680,8 @@ fn check_planned_results(bound: &BoundPlan, result: &QueryResult) -> Result<(), 
 struct Inspection {
     plan: BoundPlan,
     explain: Value,
+    /// The run's profile rows, printed beside the explain document.
+    profile: Result<Vec<Value>, String>,
     report: Result<report::Report, String>,
 }
 
@@ -4417,7 +4724,7 @@ async fn run_query_step(
                 QueryExpect::Error { needle } => {
                     Err(fail(format!("error does not contain \"{needle}\": {e}")))
                 }
-                QueryExpect::Rows { .. } => Err(fail(e)),
+                QueryExpect::Rows { .. } | QueryExpect::Succeeds => Err(fail(e)),
             };
         }
     };
@@ -4429,18 +4736,36 @@ async fn run_query_step(
         match outcome {
             Ok(run) => {
                 let explain = run.explain.to_value();
-                let report = report::read_report(&run.report).and_then(|report| {
-                    let profile = run
-                        .profile()
-                        .map_err(|error| format!("profile failed: {error}"))?;
-                    report.validate_ann(&explain, &profile)?;
+                let profile = run
+                    .profile()
+                    .map_err(|error| format!("profile failed: {error}"));
+                let rows = profile
+                    .as_ref()
+                    .map_err(String::clone)
+                    .and_then(report::profile_rows);
+                let report = report::read_report(&run.report).and_then(|mut report| {
+                    report.validate_ann(&explain, profile.as_ref().map_err(String::clone)?)?;
+                    plan::validate_decisions(&explain, &report)?;
+                    report.decisions = report::decision_rows(rows.as_ref().map_err(String::clone)?);
                     Ok(report)
                 });
                 let inspection = Inspection {
                     plan: run.plan,
                     explain,
+                    profile: rows,
                     report,
                 };
+                observer.document(step.ordinal, || {
+                    serde_json::json!({
+                        "step": step.ordinal,
+                        "query": step.name,
+                        "explain": &inspection.explain,
+                        "profile": match &inspection.profile {
+                            Ok(rows) => Value::Array(rows.clone()),
+                            Err(error) => serde_json::json!({"error": error}),
+                        },
+                    })
+                });
                 (Ok(run.result), counts, Some(inspection))
             }
             Err(error) => (Err(error), counts, None),
@@ -4478,15 +4803,26 @@ async fn run_query_step(
             if let (
                 Some(plan),
                 Some(Inspection {
-                    explain, report, ..
+                    explain,
+                    profile,
+                    report,
+                    ..
                 }),
             ) = (&step.plan, &inspection)
             {
                 validate_plan_columns(&plan.lines, &session.catalog()).map_err(&fail)?;
                 let report = report.as_ref().ok();
                 if let Some(mismatch) = plan_mismatch(&plan.lines, explain, report) {
+                    let profile = match profile {
+                        Ok(rows) => rows
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Err(error) => error.clone(),
+                    };
                     return Err(fail(format!(
-                        "{mismatch}\nexplain document:\n{}",
+                        "{mismatch}\nprofile:\n{profile}\nexplain document:\n{}",
                         serde_json::to_string_pretty(explain).unwrap_or_default()
                     )));
                 }
@@ -4533,6 +4869,9 @@ async fn run_query_step(
         QueryExpect::Error { needle } => {
             check_error_expect(observer, needle, outcome, "the query succeeded").map_err(fail)
         }
+        QueryExpect::Succeeds => outcome
+            .map(drop)
+            .map_err(|e| fail(format!("query failed: {e}"))),
     }
 }
 
@@ -4780,6 +5119,9 @@ async fn run_branch_read_step(
             &format!("`{statement}` succeeded"),
         )
         .map_err(fail),
+        QueryExpect::Succeeds => outcome
+            .map(drop)
+            .map_err(|e| fail(format!("`{statement}` failed: {e}"))),
     }
 }
 
@@ -4834,6 +5176,9 @@ fn check_synthetic_expect<E: std::fmt::Display>(
             &format!("`{statement}` succeeded"),
         )
         .map_err(fail),
+        QueryExpect::Succeeds => outcome
+            .map(drop)
+            .map_err(|e| fail(format!("`{statement}` failed: {e}"))),
     }
 }
 
@@ -5678,6 +6023,70 @@ pub async fn seed_case(
     Ok(())
 }
 
+/// The fixture's structure on a fresh store without its seed: the indices a
+/// traversal pin needs, then the declared branches forked from the empty
+/// head, each with its recipe rows as [`Branches::load`] writes them. For a
+/// run that proves a workload executes on a graph without its seed.
+pub async fn branch_case(
+    session: &Session,
+    fixture: &Fixture,
+    needs_indices: bool,
+) -> Result<(), String> {
+    if needs_indices {
+        session
+            .ensure_indices_as(None)
+            .await
+            .map_err(|e| format!("ensure_indices failed: {e}"))?;
+    }
+    if let Some(branches) = &fixture.branches {
+        branches.load(session).await?;
+    }
+    Ok(())
+}
+
+/// `--- optimize` in process: the CLI verb's call, `optimize_as` on `main`
+/// with the default request, under the operation hooks; a failed run fails
+/// the step, the report is the step's `optimize` record.
+async fn run_optimize_step(
+    observer: &impl Observer,
+    session: &Session,
+    ordinal: usize,
+    binding: Option<(&str, &str)>,
+) -> Result<(), StepFail> {
+    let label = step_label(ordinal, "optimize", binding);
+    let outcome = operation(
+        observer,
+        ordinal,
+        session.db().optimize_as(None, OptimizeRequest::default()),
+    )
+    .await
+    .map_err(|message| StepFail::new(label.clone(), message))?;
+    match outcome {
+        Ok(report) => {
+            observer.record("optimize", || optimize_evidence(&report));
+            Ok(())
+        }
+        Err(error) => {
+            observer.observe_fault(&error);
+            Err(StepFail::new(label, format!("optimize failed: {error}")))
+        }
+    }
+}
+
+/// What an optimize run did, as the step's evidence: the commit it
+/// published, each table's outcome and the adjacency artifact's refresh.
+fn optimize_evidence(report: &OptimizeReport) -> Value {
+    serde_json::json!({
+        "graph_commit_id": report.graph_commit_id,
+        "datasets": report
+            .datasets
+            .iter()
+            .map(|table| serde_json::json!({"type_key": table.type_key, "outcome": table.outcome.as_str()}))
+            .collect::<Vec<_>>(),
+        "artifact": report.artifact.as_str(),
+    })
+}
+
 /// Executes the parsed steps and returns the current session, including any restart replacement.
 pub fn execute_steps<'a, H: ExecutionHost, O: Observer>(
     case: &'a Case,
@@ -5807,6 +6216,9 @@ async fn execute_steps_inner<H: ExecutionHost, O: Observer>(
                         run_branch_read_step(observer, &session, r, binding, &bindings).await
                     }
                     Step::Concurrent(c) => host.concurrent_step(observer, &session, case, c).await,
+                    Step::Optimize { ordinal } => {
+                        run_optimize_step(observer, &session, *ordinal, binding).await
+                    }
                     Step::Restart { ordinal } => {
                         generation += 1;
                         observer.observe(|| format!("lifetime: reopen generation {generation}"));
@@ -5858,6 +6270,38 @@ async fn execute_steps_inner<H: ExecutionHost, O: Observer>(
                 };
                 let seam_result = host.finish_seams(armed);
                 observer.measure_step_end(ordinal as u64);
+                let outcome = match (outcome, case.requests.get(&ordinal)) {
+                    (Ok(()), Some(expect)) => {
+                        let label = step_label(ordinal, "requests", binding);
+                        match observer.step_requests(ordinal as u64) {
+                            None => Err(StepFail {
+                                label,
+                                message: "unsupported_environment: `--- expect requests` needs the DST runner's request ledger".to_string(),
+                                bless_lines: None,
+                            }),
+                            Some(counts) => {
+                                let broken = expect.broken(&counts);
+                                match broken.is_empty() {
+                                    true => Ok(()),
+                                    false => Err(StepFail {
+                                        label,
+                                        message: format!(
+                                            "requests outside the expectation: {}; the step made {}",
+                                            broken.join(", "),
+                                            counts
+                                                .iter()
+                                                .map(|(class, count)| format!("{class} {count}"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ),
+                                        bless_lines: None,
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                    (outcome, _) => outcome,
+                };
                 let lifetime_after = observer.lifetime_counts();
                 observer.record(
                     "engine_lifetime",
@@ -5971,6 +6415,7 @@ fn expectation_evidence(step: &Step) -> Value {
         Step::Show(s) => read_expect_evidence(&s.expect),
         Step::BranchRead(r) => read_expect_evidence(&r.expect),
         Step::Restart { .. } => serde_json::json!({"kind": "restart", "storage": "preserved"}),
+        Step::Optimize { .. } => serde_json::json!({"kind": "optimize", "branch": MAIN_BRANCH}),
         Step::Concurrent(c) => serde_json::json!({
             "kind": "concurrent",
             "sessions": c.sessions.iter().map(|s| serde_json::json!({"label": s.label, "branch": s.branch, "kind": s.kind.name(), "expect": format!("{:?}", s.expect)})).collect::<Vec<_>>(),
@@ -5990,6 +6435,7 @@ fn read_expect_evidence(expect: &QueryExpect) -> Value {
             serde_json::json!({"kind": "rows", "ordered": ordered, "rows_jsonl": body_raw, "shape": format!("{:?}", shape.lines)})
         }
         QueryExpect::Error { needle } => serde_json::json!({"kind": "error", "contains": needle}),
+        QueryExpect::Succeeds => serde_json::json!({"kind": "succeeds"}),
     }
 }
 
@@ -6023,6 +6469,86 @@ fn bless_rewrite(
     }
     std::fs::write(path, splice_lines(&original, span, lines))
         .map_err(|e| format!("bless: cannot write case: {e}"))
+}
+
+impl Case {
+    /// Keep only what holds on any data: a read expect of rows becomes "the
+    /// read succeeds", an `affected:` count and a merge `outcome:` become
+    /// `ok`, and the plan, shape, expand and reference-engine checks are
+    /// dropped; an `error:` expect stays. For a run that proves a workload
+    /// parses, compiles, plans and executes on an empty graph.
+    pub fn relax_data_expectations(&mut self) {
+        let steps = self.items.iter_mut().flat_map(|item| match item {
+            Item::Step(step) => std::slice::from_mut(step).iter_mut(),
+            Item::Loop { steps, .. } => steps.iter_mut(),
+        });
+        for step in steps {
+            match step {
+                Step::Query(query) => {
+                    relax_read_expect(&mut query.expect);
+                    query.plan = None;
+                    query.expects_expand = false;
+                    query.same_as_v1 = false;
+                }
+                Step::Mutate(mutate) => {
+                    if matches!(mutate.expect, MutateExpect::Affected { .. }) {
+                        mutate.expect = MutateExpect::Ok;
+                    }
+                    mutate.plan = None;
+                }
+                Step::List(list) => relax_read_expect(&mut list.expect),
+                Step::Show(show) => relax_read_expect(&mut show.expect),
+                Step::BranchRead(read) => relax_read_expect(&mut read.expect),
+                Step::Control(control) => match &mut control.write {
+                    ControlWrite::Merge { expect, plan, .. } => {
+                        if matches!(expect, MergeExpect::Outcome(_)) {
+                            *expect = MergeExpect::Write(WriteExpect::Ok);
+                        }
+                        *plan = None;
+                    }
+                    ControlWrite::Load { plan, .. } => *plan = None,
+                    ControlWrite::Create { .. }
+                    | ControlWrite::Delete { .. }
+                    | ControlWrite::Publish { .. }
+                    | ControlWrite::Drop { .. } => {}
+                },
+                Step::Load(_)
+                | Step::Settings(_)
+                | Step::Restart { .. }
+                | Step::Optimize { .. }
+                | Step::Concurrent(_) => {}
+            }
+        }
+    }
+
+    /// Remove every `load csv` step and every generated `--- load` step, so a
+    /// fixture builds its schema, branches and writes without its data; a
+    /// loop left with no step goes with them.
+    pub fn drop_loads(&mut self) {
+        let is_load = |step: &Step| {
+            matches!(
+                step,
+                Step::Load(_)
+                    | Step::Control(ControlStep {
+                        write: ControlWrite::Load { .. },
+                        ..
+                    })
+            )
+        };
+        self.items.retain_mut(|item| match item {
+            Item::Step(step) => !is_load(step),
+            Item::Loop { steps, .. } => {
+                steps.retain(|step| !is_load(step));
+                !steps.is_empty()
+            }
+        });
+    }
+}
+
+fn relax_read_expect(expect: &mut QueryExpect) {
+    if matches!(expect, QueryExpect::Rows { .. }) {
+        *expect = QueryExpect::Succeeds;
+    }
 }
 
 impl Step {
@@ -6078,6 +6604,7 @@ pub enum StepKind {
     Show,
     BranchRead,
     Restart,
+    Optimize,
     Concurrent,
 }
 
@@ -6154,6 +6681,7 @@ impl Step {
             | Self::Show(_)
             | Self::BranchRead(_)
             | Self::Restart { .. }
+            | Self::Optimize { .. }
             | Self::Concurrent(_) => false,
         }
     }
@@ -6191,6 +6719,7 @@ impl Step {
             Self::Show(_) => StepKind::Show,
             Self::BranchRead(_) => StepKind::BranchRead,
             Self::Restart { .. } => StepKind::Restart,
+            Self::Optimize { .. } => StepKind::Optimize,
             Self::Concurrent(_) => StepKind::Concurrent,
         }
     }

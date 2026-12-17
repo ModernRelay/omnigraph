@@ -310,14 +310,14 @@ pub(super) fn classify_failure(
     memory_limit: u64,
     scratch_limit: u64,
 ) -> OmniError {
+    if crate::table_store::is_scratch_exhaustion(&error) {
+        return OmniError::resource_limit(
+            "query_scratch_bytes",
+            scratch_limit,
+            scratch_limit.saturating_add(1),
+        );
+    }
     if matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)) {
-        if crate::table_store::is_scratch_exhaustion(&error) {
-            return OmniError::resource_limit(
-                "query_scratch_bytes",
-                scratch_limit,
-                scratch_limit.saturating_add(1),
-            );
-        }
         let over = memory_limit.saturating_add(1);
         let actual = (pool as &dyn std::any::Any)
             .downcast_ref::<SpillHeadroomPool>()
@@ -676,17 +676,19 @@ mod tests {
                 matches!(error, OmniError::ResourceLimitExceeded { resource, limit: 1_024, actual: 4_224 } if resource == "query_memory_bytes")
             );
         }
-        let mut file = query
+        let file = query
             .session
             .runtime_env()
             .disk_manager
             .create_tmp_file("boundary scratch")
             .unwrap();
-        file.inner().as_file().set_len(2).unwrap();
-        for error in [
-            work.error(file.update_disk_usage().unwrap_err()),
-            query.classify(file.update_disk_usage().unwrap_err()),
-        ] {
+        let mut writer = file.open_writer().unwrap();
+        let mut refuse_write = || {
+            std::io::Write::write_all(&mut writer, &[1, 2])
+                .unwrap_err()
+                .into()
+        };
+        for error in [work.error(refuse_write()), query.classify(refuse_write())] {
             assert!(
                 matches!(error, OmniError::ResourceLimitExceeded { resource, limit: 1, actual: 2 } if resource == "query_scratch_bytes")
             );
@@ -773,9 +775,11 @@ mod tests {
                 .build()
                 .unwrap(),
         );
-        let mut file = disk.create_tmp_file("scratch classification").unwrap();
-        file.inner().as_file().set_len(2).unwrap();
-        let error = file.update_disk_usage().unwrap_err();
+        let file = disk.create_tmp_file("scratch classification").unwrap();
+        let mut writer = file.open_writer().unwrap();
+        let error = std::io::Write::write_all(&mut writer, &[1, 2])
+            .unwrap_err()
+            .into();
         assert!(crate::table_store::is_scratch_exhaustion(&error));
         assert!(!crate::table_store::is_scratch_exhaustion(
             &DataFusionError::ResourcesExhausted("memory pool".into()),

@@ -236,7 +236,7 @@ const TOOLS: &[ToolSpec] = &[
         name: "load",
         title: "Load NDJSON",
         description: &[Text(
-            "Load NDJSON records (`{\"type\": \"<Type>\", \"data\": {...}}` per line) into `branch` (default `main`) as one commit. `mode`: `merge` upserts by key, `append` refuses an existing key, `overwrite` replaces the supplied types. Without `from` the branch must exist; with `from` a missing branch is created from it. The whole call must fit in 64 KiB; split larger loads into separate commits.",
+            "Load NDJSON records (`{\"type\": \"<Type>\", \"data\": {...}}` per line) into `branch` (default `main`) as one commit. `mode`: `merge` upserts by key, `append` refuses an existing key, `overwrite` replaces the supplied types. Without `from` the branch must exist; with `from` a missing branch is created from it. The whole call must fit in 64 KiB; split larger loads into separate commits. Pass `check: true` to validate without writing.",
         )],
         input: load_schema,
         output: None,
@@ -599,6 +599,7 @@ pub(super) fn load_schema() -> Value {
             "from": text_schema("Create `branch` from this branch when it does not exist."),
             "mode": {"type": "string", "enum": ["merge", "append", "overwrite"], "description": "How existing keys are handled."},
             "data": text_schema("NDJSON: one `{\"type\": \"<Type>\", \"data\": {...}}` record per line."),
+            "check": {"type": "boolean", "description": "Run every validation the load would, write nothing, and report what it would load (`check: true`, `commit: null`). Defaults to false."},
         }),
         &["mode", "data"],
     )

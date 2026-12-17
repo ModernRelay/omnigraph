@@ -178,34 +178,6 @@ impl Batches {
             .await
         }
     }
-
-    /// The windows of a budgeted step that `batch` fills, each expanded as
-    /// it is cut.
-    async fn window(
-        &mut self,
-        batch: RecordBatch,
-        memory: &Arc<WorkMemory>,
-        sender: &BatchSender,
-    ) -> Result<()> {
-        let Some(windows) = self.windows.as_mut() else {
-            return Err(DataFusionError::Internal(
-                "budgeted expansion windowed before it opened".into(),
-            ));
-        };
-        windows.feed(batch)?;
-        loop {
-            let Some(window) = self
-                .windows
-                .as_mut()
-                .map(SourceWindows::next_full)
-                .transpose()?
-                .flatten()
-            else {
-                return Ok(());
-            };
-            self.expand(Arc::new(window.batch), memory, sender).await?;
-        }
-    }
 }
 
 impl Streamed for Batches {
@@ -238,7 +210,12 @@ impl Streamed for Batches {
     ) -> BoxFuture<'a, Result<Flow>> {
         Box::pin(async move {
             if self.step.budgeted() {
-                self.window(batch, memory, sender).await?;
+                if self.windows.is_none() {
+                    return Err(DataFusionError::Internal(
+                        "budgeted expansion windowed before it opened".into(),
+                    ));
+                }
+                self.expand(Arc::new(batch), memory, sender).await?;
                 return Ok(Flow::Continue);
             }
             memory.metric("input_rows", batch.num_rows());
@@ -252,36 +229,25 @@ impl Streamed for Batches {
         })
     }
 
-    fn finish<'a>(
-        &'a mut self,
-        memory: &'a Arc<WorkMemory>,
-        sender: &'a BatchSender,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(async move {
-            let last = match self.windows.as_mut() {
-                Some(windows) => windows.flush()?,
-                None => None,
-            };
-            if let Some(window) = last {
-                self.expand(Arc::new(window.batch), memory, sender).await?;
-            }
-            Ok(())
-        })
+    fn windows(&mut self) -> Option<&mut SourceWindows> {
+        self.windows.as_mut()
     }
 }
 
 /// Exact source windows make scan admission independent of upstream batches.
 const SOURCE_WINDOW_ROWS: usize = ORDERED_SCAN_EXECUTION_BATCH_ROWS;
 
-struct SourceWindow {
-    batch: RecordBatch,
+pub(super) struct SourceWindow {
+    pub(super) batch: RecordBatch,
     _memory: WorkMemory,
 }
 
 /// The cutter of exact source windows: fed one input batch at a time, it
 /// hands out each window as it fills (`next_full`), charged piece by piece
-/// so a consumer that stops admits no more, and the last on `flush`.
-struct SourceWindows {
+/// so a consumer that stops admits no more, and the last on `flush`. The
+/// shape drives it (`Streamed::windows`), so the body that owns it sends
+/// nothing once its input has ended.
+pub(super) struct SourceWindows {
     schema: SchemaRef,
     memory: Arc<WorkMemory>,
     pending: Option<(RecordBatch, usize, WorkMemory)>,
@@ -305,7 +271,7 @@ impl SourceWindows {
 
     /// Hold `batch` as the input the next windows are cut from; the previous
     /// one must be used up (`next_full` returned `None`).
-    fn feed(&mut self, batch: RecordBatch) -> Result<()> {
+    pub(super) fn feed(&mut self, batch: RecordBatch) -> Result<()> {
         if self.pending.is_some() {
             return Err(DataFusionError::Internal(
                 "expand source window fed before its pending batch was cut".into(),
@@ -322,7 +288,7 @@ impl SourceWindows {
 
     /// The next full window cut from the pending input, `None` once the
     /// pending input is used up with the window still short.
-    fn next_full(&mut self) -> Result<Option<SourceWindow>> {
+    pub(super) fn next_full(&mut self) -> Result<Option<SourceWindow>> {
         while self.rows < SOURCE_WINDOW_ROWS {
             let Some((batch, offset, lease)) = self.pending.take() else {
                 return Ok(None);
@@ -344,7 +310,7 @@ impl SourceWindows {
     }
 
     /// What is gathered, as the last window; `None` when nothing is.
-    fn flush(&mut self) -> Result<Option<SourceWindow>> {
+    pub(super) fn flush(&mut self) -> Result<Option<SourceWindow>> {
         if self.rows == 0 {
             return Ok(None);
         }

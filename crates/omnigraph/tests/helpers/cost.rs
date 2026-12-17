@@ -47,6 +47,23 @@ use super::{MUTATION_QUERIES, TEST_DATA, TEST_SCHEMA, init_and_load, mixed_param
 /// every gate's slack, and each gate builds in well under a second.
 pub const DEEP_HISTORY_DEPTH: u64 = 40;
 
+/// These S3 fixtures create thousands of objects. RustFS can exceed the
+/// native request timeout when a single bulk DELETE contains 1,000 keys.
+/// Tear down the fixture in bounded bulk requests, outside the measured run.
+pub async fn remove_s3_cost_fixture(store: &dyn ObjectStore, prefix: &Path) -> OSResult<()> {
+    use futures::TryStreamExt;
+    let paths = store.list(Some(prefix)).map_ok(|object| object.location);
+    let mut batches = paths.try_chunks(64);
+    while let Some(paths) = batches.try_next().await.map_err(|error| error.1)? {
+        let paths = futures::stream::iter(paths.into_iter().map(Ok));
+        store
+            .delete_stream(Box::pin(paths))
+            .try_collect::<Vec<_>>()
+            .await?;
+    }
+    Ok(())
+}
+
 /// Open a Lance dataset with its object-store tracker installed before the
 /// first manifest load. Cost fixtures must use this seam for cold-open evidence;
 /// wrapping an already-open handle misses latest-manifest resolution entirely.

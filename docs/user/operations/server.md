@@ -20,6 +20,7 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
 
 For object storage, replace `./company-brain` with the cluster root, for example
 `s3://company-data/omnigraph/company-brain`.
+`--base URI` serves an empty root over another cluster root: [serve a graph shallow clone](shallow-clone-server.md).
 
 The default bind address is `127.0.0.1:8080`. `--require-all-graphs` makes any
 graph startup failure fatal. Otherwise failed graphs remain in the authorized
@@ -273,9 +274,10 @@ curl -sS http://localhost:8080/graphs/knowledge/queries/find_person \
   -d '{"params":{"name":"Ada"}}'
 ```
 
-Authorization denials for stored-query invocation appear as `404`, preventing
-callers from probing registry names. A stored query then receives the normal
-`read` or `change` authorization check for its body.
+Authorization denials for stored-query invocation return `404` so callers cannot
+probe registry names; the body then checks `read` or `change`. Use
+`POST /graphs/{graph_id}/queries/{query_name}/strict` to reject unknown
+top-level JSON fields with `400`.
 
 ## Conditional mutations
 
@@ -291,16 +293,14 @@ curl -sS http://localhost:8080/graphs/knowledge/mutate/if-graph-commit \
   -d '{"query":"query rename($name: String) { update Person set { name: $name } where email = \"ada@example.com\" }","name":"rename","params":{"name":"Ada"}}'
 ```
 
-Stored mutations use `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit` with
-that header. Ordinary `/mutate` and `/queries/{query_name}`
-reject it rather than ignore the condition. Never fall back to an unconditional
-route after a conditional request fails.
+Stored mutations use `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`
+(or `/queries/{query_name}/strict/if-graph-commit` to reject unknown fields) with
+that header. Ordinary `/mutate`, `/queries/{query_name}`, and `/strict` reject it
+rather than ignore the condition. Never fall back to an unconditional route.
 
-The header must contain one raw commit id; wildcard, quoted, weak-ETag, and
-comma-list forms are invalid. The condition covers the whole target branch.
-If its effective head differs, the server returns `412` with
-`precondition_failure { expected, actual? }` and writes nothing. Re-read and
-decide again.
+The header takes one raw commit id (no wildcards, quotes, weak ETags, or lists)
+and covers the target branch. If its head differs, the server returns `412` with
+`precondition_failure { expected, actual? }` and writes nothing; re-read first.
 
 Successful mutation and load responses contain `commit`, the exact commit
 receipt for that attempt. A successful mutation with no matching entities

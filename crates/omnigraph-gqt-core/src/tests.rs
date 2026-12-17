@@ -14,6 +14,107 @@ const EXPECT_OK: &str = "--- expect ok\n";
 
 const GENERATED_PERSON: &str = "tables:\n  - kind: node\n    name: Person\n    rows: 1\n    commits: 1\n    columns:\n      name: {kind: key, prefix: person-, width: 3}\n";
 
+/// `source_policy`: one embedded-only base per directory a `load csv` reads by
+/// URI, a base inside another dropped, `None` without a URI source, and a
+/// `file://` directory that does not exist refused with the source named.
+#[test]
+fn source_policy_is_one_base_per_source_directory_with_nested_bases_dropped() {
+    let load = |source: &str| {
+        format!(
+            "--- mutate\nload csv \"{source}\" into node:Person mode append header\n{EXPECT_OK}"
+        )
+    };
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{}{}{}{}",
+        load("s3://bucket/data/people.csv"),
+        load("s3://bucket/data/more/people2.csv"),
+        load("s3://bucket/data/people3.csv"),
+        load("s3://other/x.csv"),
+    );
+    let case = parse_case("sources", &text).unwrap();
+    assert_eq!(
+        case.load_sources(),
+        [
+            "s3://bucket/data/people.csv",
+            "s3://bucket/data/more/people2.csv",
+            "s3://bucket/data/people3.csv",
+            "s3://other/x.csv",
+        ]
+    );
+    let policy = case
+        .source_policy()
+        .unwrap()
+        .expect("four URI sources give a policy");
+    let bases: Vec<&str> = policy.bases().iter().map(|base| base.uri()).collect();
+    assert_eq!(bases, ["s3://bucket/data/", "s3://other/"]);
+    let none = parse_case("no_sources", &format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}")).unwrap();
+    assert!(none.source_policy().unwrap().is_none());
+    let missing = parse_case(
+        "missing",
+        &format!(
+            "{HDR}{SCHEMA}{SEED}{}",
+            load("file:///definitely/not/a/directory/x.csv")
+        ),
+    )
+    .unwrap();
+    let refused = missing.source_policy().unwrap_err();
+    assert!(
+        refused.contains("file:///definitely/not/a/directory/x.csv"),
+        "{refused}"
+    );
+}
+
+/// `source_policy` cuts after the path's last `/`, never inside the authority:
+/// sibling directories sharing a prefix stay apart, a pathless source is refused,
+/// and one `file://` directory under two spellings (a symlink) is one base.
+#[test]
+fn source_policy_cuts_segments_refuses_a_pathless_uri_and_canonicalizes_file_directories() {
+    let load = |source: &str| {
+        format!(
+            "--- mutate\nload csv \"{source}\" into node:Person mode append header\n{EXPECT_OK}"
+        )
+    };
+    let siblings = parse_case(
+        "siblings",
+        &format!(
+            "{HDR}{SCHEMA}{SEED}{}{}{}{}",
+            load("s3://b/data/x.csv"),
+            load("s3://b/data2/y.csv"),
+            load("s3://b/data-x/z.csv"),
+            load("s3://b/data/sub/w.csv"),
+        ),
+    )
+    .unwrap();
+    let policy = siblings.source_policy().unwrap().unwrap();
+    let bases: Vec<&str> = policy.bases().iter().map(|base| base.uri()).collect();
+    assert_eq!(bases, ["s3://b/data-x/", "s3://b/data/", "s3://b/data2/"]);
+    let pathless = parse_case(
+        "pathless",
+        &format!("{HDR}{SCHEMA}{SEED}{}", load("s3://bucket")),
+    )
+    .unwrap();
+    let refused = pathless.source_policy().unwrap_err();
+    assert!(refused.contains("the URI has no path"), "{refused}");
+    let real = tempfile::tempdir().unwrap();
+    let holder = tempfile::tempdir().unwrap();
+    let link = holder.path().join("alias");
+    std::os::unix::fs::symlink(real.path(), &link).unwrap();
+    let aliased = parse_case(
+        "aliased",
+        &format!(
+            "{HDR}{SCHEMA}{SEED}{}{}",
+            load(&format!("file://{}/a.csv", real.path().display())),
+            load(&format!("file://{}/b.csv", link.display())),
+        ),
+    )
+    .unwrap();
+    let policy = aliased
+        .source_policy()
+        .expect("one directory under two spellings is one base, not an overlap refusal")
+        .unwrap();
+    assert_eq!(policy.bases().len(), 1, "{:?}", policy.bases());
+}
+
 #[test]
 fn generated_seed_and_load_headers_are_strict_and_load_is_a_write_step() {
     let text = format!(
@@ -688,6 +789,34 @@ fn admits_case_without_a_query_or_mutate_step() {
 fn admits_restart_only_step_list() {
     let text = format!("{HDR}{SCHEMA}{SEED}--- restart\n");
     assert_eq!(parse_case("x", &text).unwrap().items.len(), 1);
+}
+
+/// `--- optimize` is a step like `--- restart`: bare, no body, no expect,
+/// one ordinal, admitted on its own and inside a loop.
+#[test]
+fn admits_optimize_as_a_bare_step_without_an_expect() {
+    let text = format!("{HDR}{SCHEMA}{SEED}--- optimize\n");
+    let case = parse_case("x", &text).unwrap();
+    assert_eq!(case.items.len(), 1);
+    assert!(matches!(
+        case.items[0],
+        Item::Step(Step::Optimize { ordinal: 1 })
+    ));
+    let between = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- optimize\n{QUERY}{EXPECT}");
+    let steps = parse_case("x", &between).unwrap().steps();
+    assert_eq!(
+        steps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+        [StepKind::Query, StepKind::Optimize, StepKind::Query]
+    );
+    assert_eq!(steps[1].source, "--- optimize");
+    let looped =
+        format!("{HDR}{SCHEMA}{SEED}--- loop $i 0 2\n--- optimize\n{QUERY}{EXPECT}--- endloop\n");
+    assert!(parse_case("x", &looped).is_ok());
+    let expected = format!("{HDR}{SCHEMA}{SEED}--- optimize\n{EXPECT_OK}");
+    assert!(
+        refusal("x", &expected).contains("step to bind to"),
+        "an expect after `--- optimize` has no step to complete"
+    );
 }
 
 #[test]
@@ -1430,6 +1559,16 @@ fn refuses_restart_with_a_body() {
 }
 
 #[test]
+fn refuses_optimize_with_a_body_or_an_argument() {
+    let body = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- optimize\nstray\n");
+    assert!(refusal("x", &body).contains("carries no body"));
+    let argument = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- optimize main\n");
+    assert!(refusal("x", &argument).contains("`--- optimize` takes no arguments"));
+    let pending = format!("{HDR}{SCHEMA}{SEED}{QUERY}--- optimize\n");
+    assert!(refusal("x", &pending).contains("expect"));
+}
+
+#[test]
 fn refuses_unknown_section() {
     let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- teardown\n");
     assert!(refusal("x", &text).contains("unknown section"));
@@ -2135,6 +2274,7 @@ mod result_contract {
                     right,
                 },
                 strategy: omnigraph_planner::AntiJoinStrategy::Correlated,
+                fallback: None,
             });
             bound.plan.set_root(id);
             assert_eq!(check_bound_plan_round_trip(&bound), Ok(()));
@@ -3390,6 +3530,7 @@ fn step_descriptors_preserve_source_and_loop_membership() {
 #[derive(Default)]
 struct RecordingHost {
     events: std::sync::Mutex<Vec<String>>,
+    records: std::sync::Mutex<Vec<(String, Value)>>,
     faults: std::sync::atomic::AtomicUsize,
     storage: Option<Arc<dyn StorageAdapter>>,
     refuse_start: bool,
@@ -3452,12 +3593,14 @@ impl Observer for RecordingHost {
     }
 
     fn record(&self, kind: &str, value: impl FnOnce() -> Value) {
+        let value = value();
         if kind == "assertion" {
             self.events
                 .lock()
                 .unwrap()
-                .push(format!("assertion {}", value()["status"]));
+                .push(format!("assertion {}", value["status"]));
         }
+        self.records.lock().unwrap().push((kind.into(), value));
     }
 }
 
@@ -3564,6 +3707,61 @@ async fn restart_preserves_supplied_storage_and_returns_current_session() {
             "finished 3",
             "assertion \"passed\""
         ]
+    );
+}
+
+/// `--- optimize` runs on the case's handle between the operation hooks with
+/// no reopen: the write before it is read after it and its report is recorded.
+#[tokio::test]
+async fn optimize_runs_on_the_session_between_the_operation_hooks() {
+    let both = "--- expect unordered\n{\"p.name\":\"alice\"}\n{\"p.name\":\"bob\"}\n--- expect shape\np.name: String\n";
+    let text = format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- optimize\n{QUERY}{both}");
+    let case = parse_case("optimize_session", &text).unwrap();
+    let (session, uri, _dir) = open_case_store(&case, Engine::V2).await.unwrap();
+    let host = RecordingHost::default();
+    execute_steps(
+        &case,
+        Path::new("unused.gqt"),
+        false,
+        session,
+        &uri,
+        None,
+        &host,
+        &host,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *host.events.lock().unwrap(),
+        [
+            "started 1",
+            "finished 1",
+            "assertion \"passed\"",
+            "started 2",
+            "finished 2",
+            "assertion \"passed\"",
+            "started 3",
+            "finished 3",
+            "assertion \"passed\""
+        ]
+    );
+    let records = host.records.lock().unwrap();
+    let optimize = records
+        .iter()
+        .find(|(kind, _)| kind == "optimize")
+        .map(|(_, value)| value.clone())
+        .expect("the step records its report");
+    assert_eq!(
+        optimize["artifact"], "skipped",
+        "a schema with no edge type builds no artifact: {optimize}"
+    );
+    assert!(
+        optimize["datasets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|table| table["type_key"] == "node:Person"),
+        "{optimize}"
     );
 }
 
@@ -3682,6 +3880,7 @@ fn every_invalid_case_reports_the_code_and_line_its_author_wrote() {
             "body_shape_branches_count_above_the_cap",
             &[(BodyShape, 14)],
         ),
+        ("body_shape_optimize_with_an_argument", &[(BodyShape, 20)]),
         ("body_shape_recipe_rows_above_the_limit", &[(BodyShape, 12)]),
         ("body_shape_restart_with_an_argument", &[(BodyShape, 20)]),
         (
@@ -3872,5 +4071,246 @@ fn every_near_miss_word_is_a_dispatched_spelling() {
                 .all(|error| !error.message.starts_with("unknown expect mode")),
             "`--- expect {word}` is a mode: {errors:?}"
         );
+    }
+}
+
+/// `--- expect requests` bounds the step before it: parsed by ordinal, each
+/// line `<=` or `=` on `total`, a class or a prefix as `broken` reads them,
+/// refused wherever it bounds no single step.
+#[test]
+fn expect_requests_bounds_the_step_before_it() {
+    let bounded = format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- expect requests\n");
+    let text = format!("{bounded}total <= 7\nmanifest_meta.put = 1\ntable_* <= 0\n{QUERY}{EXPECT}");
+    let case = parse_case("requests", &text).unwrap();
+    let expect = case.requests.get(&1).expect("the mutate step is bounded");
+    let line = |pattern, bound, number| RequestLine {
+        pattern,
+        bound,
+        number,
+    };
+    assert_eq!(
+        expect.lines,
+        [
+            line(RequestPattern::Total, RequestBound::AtMost, 7),
+            line(
+                RequestPattern::Class("manifest_meta.put".into()),
+                RequestBound::Exactly,
+                1
+            ),
+            line(
+                RequestPattern::Prefix("table_".into()),
+                RequestBound::AtMost,
+                0
+            )
+        ]
+    );
+    assert!(!case.requests.contains_key(&2));
+    let served = admit_served(&case).unwrap_err();
+    assert!(
+        served.contains("step 1 (expect requests: request ledger)"),
+        "{served}"
+    );
+    let counts = |pairs: &[(&str, u64)]| -> BTreeMap<String, u64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    };
+    assert_eq!(
+        expect.broken(&counts(&[
+            ("total", 8),
+            ("manifest_meta.put", 1),
+            ("table_meta.put", 2),
+            ("table_data.put", 1)
+        ])),
+        ["total: 8 above 7", "table_*: 3 above 0"]
+    );
+    assert!(
+        expect
+            .broken(&counts(&[("total", 5), ("manifest_meta.put", 1)]))
+            .is_empty()
+    );
+    assert_eq!(
+        expect.broken(&counts(&[("total", 5)])),
+        ["manifest_meta.put: 0, not 1"]
+    );
+    assert_eq!(
+        expect.broken(&counts(&[("total", 7), ("manifest_meta.put", 2)])),
+        ["manifest_meta.put: 2, not 1"]
+    );
+    for (name, line) in [
+        ("bare", "total"),
+        ("colon", "total: 7"),
+        ("doubled", "total == 7"),
+        ("at_least", "total >= 7"),
+        ("below", "total < 7"),
+    ] {
+        assert_eq!(
+            refusal_at(name, &format!("{bounded}{line}\n")),
+            format!(
+                "line 22: `--- expect requests` lines are `<class> <= <N>` or `<class> = <N>`, got `{line}`"
+            )
+        );
+    }
+    let in_loop = format!("{HDR}{SCHEMA}{SEED}--- loop $i 0 1\n{QUERY}{EXPECT}");
+    for (name, text, needle) in [
+        (
+            "first",
+            format!("{HDR}{SCHEMA}{SEED}--- expect requests\ntotal <= 1\n"),
+            "bounds the step before it",
+        ),
+        (
+            "twice",
+            format!("{bounded}total <= 1\ntotal = 2\n"),
+            "`total` appears twice",
+        ),
+        ("empty", bounded.clone(), "expects nothing"),
+        (
+            "second",
+            format!("{bounded}total <= 1\n--- expect requests\ntotal <= 2\n"),
+            "one `--- expect requests` per step",
+        ),
+        (
+            "second_malformed",
+            format!("{bounded}total <= 1\n--- expect requests\ntotal\n"),
+            "one `--- expect requests` per step",
+        ),
+        (
+            "in_loop",
+            format!("{in_loop}--- expect requests\ntotal <= 1\n--- endloop\n"),
+            "outside any loop",
+        ),
+        (
+            "after_loop",
+            format!("{in_loop}--- endloop\n--- expect requests\ntotal <= 1\n"),
+            "outside any loop",
+        ),
+        (
+            "block",
+            format!(
+                "{HDR}{DST_RUNNER}{SEED}{BLOCK}{BLOCK_EXPECT}--- expect requests\ntotal <= 1\n"
+            ),
+            "a concurrent block takes no `--- expect requests`",
+        ),
+    ] {
+        let message = refusal(name, &text);
+        assert!(message.contains(needle), "{name}: {message}");
+    }
+}
+
+/// A request ledger of fixed counts, whatever the step did.
+struct FixedLedger(BTreeMap<String, u64>);
+
+impl Observer for FixedLedger {
+    fn step_requests(&self, _ordinal: u64) -> Option<BTreeMap<String, u64>> {
+        Some(self.0.clone())
+    }
+}
+
+/// The executor holds a step to its section: within it the case passes,
+/// outside it the step fails naming each broken line and what it made, and
+/// with no ledger the section is refused.
+#[tokio::test]
+async fn a_step_outside_its_request_expectation_fails() {
+    async fn run(case: &Case, observer: &impl Observer) -> Result<(), String> {
+        let (session, uri, _dir) = open_case_store(case, Engine::V2).await?;
+        let path = Path::new("unused.gqt");
+        execute_steps(case, path, false, session, &uri, None, &PlainHost, observer)
+            .await
+            .map(|_| ())
+    }
+    let ledger = |pairs: &[(&str, u64)]| {
+        FixedLedger(pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect())
+    };
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- expect requests\ntotal <= 7\nmanifest_* <= 1\ntable_data.put = 1\n"
+    );
+    let case = parse_case("request_expectation", &text).unwrap();
+    let within = [
+        ("total", 6),
+        ("manifest_meta.put", 1),
+        ("table_data.put", 1),
+    ];
+    run(&case, &ledger(&within)).await.unwrap();
+    let counts = [
+        ("total", 9),
+        ("manifest_meta.put", 2),
+        ("table_data.put", 1),
+    ];
+    let above = run(&case, &ledger(&counts)).await.unwrap_err();
+    assert!(
+        above.contains(
+            "requests outside the expectation: total: 9 above 7, manifest_*: 2 above 1; \
+             the step made manifest_meta.put 2, table_data.put 1, total 9"
+        ),
+        "{above}"
+    );
+    let fewer = run(&case, &ledger(&[("total", 1), ("manifest_meta.put", 1)]))
+        .await
+        .unwrap_err();
+    assert!(
+        fewer.contains("requests outside the expectation: table_data.put: 0, not 1;"),
+        "{fewer}"
+    );
+    let unmeasured = run(&case, &()).await.unwrap_err();
+    assert!(
+        unmeasured.contains("unsupported_environment"),
+        "{unmeasured}"
+    );
+}
+
+/// A case's needs are read from its pins, fixtures, seams and steps, and a
+/// route admits the case exactly when it offers every one of them; the
+/// refusal names each missing need with its step and what the route offers.
+#[test]
+fn a_route_admits_the_needs_it_offers() {
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}--- expect requests\ntotal <= 7\n--- restart\n{QUERY}{EXPECT}"
+    );
+    let case = parse_case("needs", &text).unwrap();
+    let needs = case.needs();
+    assert_eq!(
+        needs
+            .iter()
+            .map(|need| (need.step, need.capability))
+            .collect::<Vec<_>>(),
+        [
+            (Some(1), Capability::RequestLedger),
+            (Some(2), Capability::Reopen)
+        ]
+    );
+    let dst = runner_config::Environment {
+        execution: Execution::Dst {
+            storage: runner_config::Storage::InMemoryObjectStore,
+            seeds: vec![0],
+        },
+    };
+    dst.admit_needs(&needs).unwrap();
+    let engine = runner_config::Environment {
+        execution: Execution::Engine {
+            storage: runner_config::Storage::LocalFilesystem,
+        },
+    };
+    let refused = engine.admit_needs(&needs).unwrap_err();
+    assert!(
+        refused.contains(
+            "has no door for step 1 (expect requests: request ledger); it offers reopen,"
+        ),
+        "{refused}"
+    );
+    let served = admit_served(&case).unwrap_err();
+    assert!(
+        served.contains(
+            "omnigraph-server has no door for step 1 (expect requests: request ledger), step 2 (restart: reopen); it offers nothing"
+        ),
+        "{served}"
+    );
+    let flags = [Need::flag("--measure", Capability::RequestLedger)];
+    assert!(
+        engine
+            .admit_needs(&flags)
+            .unwrap_err()
+            .contains("--measure (request ledger)")
+    );
+    dst.admit_needs(&flags).unwrap();
+    for capability in Capability::ALL {
+        assert!(!capability.name().is_empty());
     }
 }

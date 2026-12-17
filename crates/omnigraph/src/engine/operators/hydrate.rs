@@ -229,6 +229,8 @@ impl DisplayAs for HydrateExec {
 }
 
 impl ExecutionPlan for HydrateExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "HydrateExec"
     }
@@ -521,11 +523,7 @@ impl Streamed for Hydration {
         })
     }
 
-    fn finish<'a>(
-        &'a mut self,
-        _memory: &'a Arc<WorkMemory>,
-        _sender: &'a BatchSender,
-    ) -> BoxFuture<'a, DfResult<()>> {
+    fn finish<'a>(&'a mut self, _memory: &'a Arc<WorkMemory>) -> BoxFuture<'a, DfResult<()>> {
         Box::pin(async move {
             drop(self.opened.take());
             Ok(())

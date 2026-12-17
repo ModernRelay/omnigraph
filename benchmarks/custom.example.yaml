@@ -5,7 +5,6 @@
 version: 2
 defaults:
   repetitions: 5
-  deadline_seconds: 60
 scenarios:
 - id: custom-tiny-read
   fixture: fixtures/tiny_graph.gqt

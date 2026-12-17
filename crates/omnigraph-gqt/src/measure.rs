@@ -418,6 +418,26 @@ pub(crate) fn finish() -> Vec<Group> {
         .collect()
 }
 
+/// The requests step `step` has made under its own label, counted per
+/// `<class>.<verb>` with `total` beside them; `None` when measuring is off.
+pub(crate) fn step_requests(step: u64) -> Option<BTreeMap<String, u64>> {
+    let measure = MEASURE.get()?;
+    let ledger = measure.ledger.lock().unwrap();
+    let mut counts = BTreeMap::new();
+    let mut total = 0;
+    for request in ledger
+        .iter()
+        .filter(|request| request.label.slot == "step" && request.label.step == step)
+    {
+        *counts
+            .entry(format!("{}.{}", request.class, request.verb))
+            .or_insert(0) += 1;
+        total += 1;
+    }
+    counts.insert(omnigraph_gqt_core::TOTAL_REQUESTS.to_string(), total);
+    Some(counts)
+}
+
 pub(crate) fn push_detail(value: serde_json::Value) {
     if let Some(measure) = MEASURE.get() {
         measure.details.lock().unwrap().push(value);

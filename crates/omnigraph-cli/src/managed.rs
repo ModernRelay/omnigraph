@@ -639,13 +639,27 @@ struct Response {
     retry_after: Vec<reqwest::header::HeaderValue>,
 }
 
+impl Response {
+    fn into_result(self) -> Result<Value> {
+        if self.status.is_success() {
+            Ok(self.body)
+        } else {
+            Err(Failure {
+                body: self.body,
+                response_status: Some(self.status),
+                exit: if self.status.is_client_error() { 2 } else { 1 },
+            })
+        }
+    }
+}
+
 struct ResponseLimits {
     timeout: Duration,
     max_body: usize,
     /// The one `data` field a successful response keeps verbatim, exempt from
     /// credential scrubbing: exact source files, or a secret disclosed once.
     preserved: Option<&'static str>,
-    auth_verification_status: bool,
+    observe_status: bool,
 }
 
 impl Api {
@@ -777,7 +791,24 @@ impl Api {
                 timeout,
                 max_body: MAX_BODY,
                 preserved: None,
-                auth_verification_status: false,
+                observe_status: false,
+            },
+        )
+        .await
+    }
+
+    async fn operation_status(&self, id: &str) -> Result<Response> {
+        identifier(id)?;
+        self.raw_bounded(
+            Method::GET,
+            &format!("/v1/operations/{id}"),
+            None,
+            None,
+            ResponseLimits {
+                timeout: REQUEST_TIMEOUT,
+                max_body: MAX_BODY,
+                preserved: None,
+                observe_status: true,
             },
         )
         .await
@@ -795,11 +826,19 @@ impl Api {
             timeout,
             max_body,
             preserved,
-            auth_verification_status,
+            observe_status,
         } = limits;
-        if auth_verification_status && (method != Method::GET || path != "/v1/auth/session") {
+        let session_check = path == "/v1/auth/session";
+        if observe_status
+            && (method != Method::GET
+                || !(session_check
+                    || path
+                        .strip_prefix("/v1/operations/")
+                        .is_some_and(|id| identifier(id).is_ok())))
+        {
             return Err(Failure::protocol());
         }
+        let read_only = method == Method::GET;
         let url = self.url(path)?;
         let mut request = self.client.request(method, url).timeout(timeout);
         if let Some(key) = key {
@@ -826,10 +865,18 @@ impl Api {
             request = request.header(reqwest::header::AUTHORIZATION, value);
         }
         let transport = || {
+            if observe_status && session_check {
+                return auth::verification_unavailable();
+            }
+            let hint = if read_only {
+                ""
+            } else {
+                "; a submitted operation may still exist; retain the original request and inspect its exact ID"
+            };
             Failure::new(
                 "transport_failed",
                 &format!(
-                    "managed API request failed or exceeded its {}-second deadline; a submitted operation may still exist; retain the original request and inspect its exact ID",
+                    "managed API request failed or exceeded its {}-second deadline{hint}",
                     timeout.as_secs()
                 ),
                 1,
@@ -843,18 +890,26 @@ impl Api {
             .iter()
             .cloned()
             .collect();
-        // This read-only verification path may see a proxy's HTML error or a
-        // disconnected body. Retry authority is its status/header, never that body.
-        // Ordinary requests retain their exact response validation and no retries.
-        if auth_verification_status && matches!(status.as_u16(), 408 | 429 | 500..=599) {
+        // A gateway can return HTML or close the body. These read-only observers
+        // can pace another GET from the HTTP status and Retry-After alone.
+        let unavailable = if observe_status
+            && session_check
+            && matches!(status.as_u16(), 408 | 429 | 500..=599)
+        {
+            Some(auth::verification_unavailable())
+        } else if observe_status && !session_check && lifecycle::transient_status(status) {
+            Some(Failure::new(
+                "operation_status_unavailable",
+                "the operation status is temporarily unavailable",
+                1,
+            ))
+        } else {
+            None
+        };
+        if let Some(failure) = unavailable {
             return Ok(Response {
                 status,
-                body: Failure::new(
-                    "identity_verification_unavailable",
-                    "the session verification service is temporarily unavailable",
-                    1,
-                )
-                .body,
+                body: failure.body,
                 retry_after,
             });
         }
@@ -879,7 +934,13 @@ impl Api {
             ));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| transport())? {
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            let mut failure = transport();
+            if observe_status {
+                failure.response_status = Some(status);
+            }
+            failure
+        })? {
             if chunk.len() > max_body.saturating_sub(bytes.len()) {
                 return Err(Failure::new(
                     "api_response_too_large",
@@ -963,22 +1024,9 @@ impl Api {
         key: Option<&str>,
         timeout: Duration,
     ) -> Result<Value> {
-        let response = self
-            .raw_with_timeout(method, path, body, key, timeout)
-            .await?;
-        if response.status.is_success() {
-            Ok(response.body)
-        } else {
-            Err(Failure {
-                body: response.body,
-                response_status: Some(response.status),
-                exit: if response.status.is_client_error() {
-                    2
-                } else {
-                    1
-                },
-            })
-        }
+        self.raw_with_timeout(method, path, body, key, timeout)
+            .await?
+            .into_result()
     }
 }
 

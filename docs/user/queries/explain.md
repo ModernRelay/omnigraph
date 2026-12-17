@@ -64,8 +64,10 @@ traversal path the planner chose), `alternatives` (the modes the run may
 switch to: the other mode when the cost model chose and may re-decide from
 the observed frontier or a warm CSR; empty when
 the mode was pinned or chosen without statistics), `frontier_estimate`
-(the row-count estimate it chose from, `null` when the snapshot holds no
-statistics). For budgeted expansion, this is the input row-count estimate.
+(the row-count estimate of the Expand's input, the frontier its first hop
+starts from, which the mode was chosen from; `null` when the snapshot holds
+no statistics; the hop's own output estimate, which the destination's access
+path is chosen from, is not a field).
 It records `edges` as an object with `kind` (`named`, `alternation`, or `wildcard`)
 and `members`, an array of `{ "edge_type": "Knows", "direction": "out" }`
 objects. Directions are `out`, `in`, or `both`; names are canonical schema names.
@@ -103,13 +105,20 @@ cut by the `Limit` above the `Sort`) and `row_tiebreak`. A physical `AntiJoin`
 row (a correlated block: `not`, `exists`, `count` and the column aggregates)
 carries `strategy`: `correlated` when its second input starts from the outer
 rows through an `OuterReference`, `key_set` when the block's pattern runs once
-from its own most bounded binding (a key or unique equality or a list
-membership) and ends on the correlation binding, whose identity keeps or drops
+from its own most bounded binding (an equality or a list membership on one of
+its properties) and ends on the correlation binding, whose identity keeps or drops
 each outer row. The planner chooses `key_set` only for a block that reads
 nothing of the outer rows but that identity, and only when its row estimate is
 lower; it then records the pass `anti_join_strategy` and the statistic
 `anti_join_rows($x)` with both estimates. Either strategy returns the same
-rows. These downstream
+rows. The row also carries `fallback`, the path the run may take to the kept
+rows instead of its first input: `id_lookup` on an `exists` block (`count {…}
+> 0` and its equivalents included) under `key_set` whose first input is the
+unranked table scan of the block's binding with no full-text filter (every
+key the block's pattern reaches names a row that scan keeps), over a table
+whose id index covers all of it (`index build` or `optimize` builds it; a
+load alone does not), `null` on every other block. Which side ran is in the [`profile`](#profile) rows.
+These downstream
 row keys follow the arm's score and fused node ID; selected edges use
 `$e.@type` before `$e.@id`. Fusion still scores the ranked node by its ID and
 appends the fused score as `<binding>._rrf`. A
@@ -137,7 +146,8 @@ states. Then one
 `plan` row per optimizer pass that fired (`node` `pass`), and one per
 remaining field of the explain document: `route` (the engine route the plan
 describes), `logical_hash` (the structural hash of the logical plan),
-`explain_version`, `operation`, and the statistics used by planning; then
+`explain_version`, `operation`, the statistics used by planning and
+`decisions`, its [cost decisions](cost-decisions.md) when it made any; then
 `validation`, what plan acceptance checked: `{"scope": "exact_subset"}` when
 the query is a member of the exact fragment (one binding, Boolean, integer and
 String filters, an optional leading `bm25()`, property sort keys, a limit and a
@@ -162,7 +172,7 @@ full-text index); and
 retained through rewrites so historical replay can enforce the target rule. Every
 planned document carries `pipelines`, the physical plan cut at each node whose
 operator emits nothing before it has seen its whole input (`Sort`, `Aggregate`,
-`AntiJoin`, `RankFuse`, a load's `Validate`, a costed multi-hop `Expand`) and
+`AntiJoin`, `RankFuse`, a load's `Validate` while a check reads the whole delta, a costed multi-hop `Expand`) and
 at a join's build side (a hash join's build, the collected left side of a
 cross join or a contains join): each entry names its `source`, its
 `partitions` (the streams its source runs: a `load csv` source's
@@ -225,7 +235,10 @@ and its operator's JSON report in `detail`:
 `ran` is `true` or `false` on an operator without a choice, and on the
 operator of a declared switch it is the side that ran: `hash_join` or
 `id_lookup` on the `HashJoinExec` of a `HashJoin`, `csr` or `indexed_scan`
-on the `ExpandExec` of an `Expand`, the mode the traversal ended on. After
+on the `ExpandExec` of an `Expand`, the mode the traversal ended on, and
+`sequential` or `id_lookup` on the `AntiJoinMaskExec` of an `AntiJoin` whose
+`fallback` is `id_lookup`: whether the block read its outer scan whole or
+fetched the rows of its pattern's distinct keys by id. After
 the node rows, one row per search decision the run took within its plan's
 declared policy: `node` `gate` (a pre-pass gate's `plan`, `prefilter`,
 `postfilter` or `proven_empty`, with its `fallback`, `forced`, `eligible` and
@@ -276,6 +289,10 @@ pass that spilled:
 
 A pass with no spill has no row. Whether an operator spills depends on the
 query's memory budget, so these rows can differ between runs of one plan.
+
+The profile ends with one `node` `decision` row per
+[cost decision](cost-decisions.md#in-the-profile) the run made again from
+the rows it counted.
 
 An `Aggregate` node's `aggregates` array aligns with `exprs`, with `null` for
 group keys. Each aggregate records its result `column`, `func`, declared `input`

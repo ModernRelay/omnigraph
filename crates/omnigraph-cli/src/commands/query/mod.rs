@@ -463,14 +463,19 @@ fn admit_explain_load(
 
 /// Authorize an embedded file source's directory, without opening the source.
 fn embedded_file_source_policy(source: &str) -> Result<Option<omnigraph::ExternalBlobPolicy>> {
-    let Some(path) = source.strip_prefix("file://") else {
+    if !source.starts_with("file://") {
         return Ok(None);
-    };
-    let Some((parent, _)) = path.rsplit_once('/') else {
+    }
+    let parent = url::Url::parse(source)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+        .and_then(|parent| url::Url::from_directory_path(parent).ok());
+    let Some(parent) = parent else {
         bail!("`load csv \"{source}\"`: a `file://` source is an absolute path to a file");
     };
     let base = omnigraph::ExternalBlobBase::new(
-        format!("file://{parent}/"),
+        &parent,
         omnigraph::ExternalBlobExecutionScope::EmbeddedOnly,
     )
     .map_err(|error| color_eyre::eyre::eyre!("`load csv \"{source}\"`: {error}"))?;

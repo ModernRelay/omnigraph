@@ -59,14 +59,16 @@ omnigraph queries list --target prod --graph dev --json # a server's GET /graphs
 |-------|------|---------|
 | `GET /graphs/{graph_id}/queries` | `read` | Typed tool catalog of the served queries. Graph-wide (branch-independent; `read` authorized against `main`). |
 | `POST /graphs/{graph_id}/queries/{query_name}` | `invoke_query` (+ `change` for a stored mutation) | Invoke a named query. Body carries params only — **never** `.gq` source. A stored mutation cannot target a `snapshot` (`400`); a param type error is a structured `400` naming the param. |
+| `POST /graphs/{graph_id}/queries/{query_name}/strict` | `invoke_query` (+ `change` for a stored mutation) | Fail-closed form of `/queries/{query_name}` that rejects unknown top-level JSON fields (`400`). |
 
 The JSON body carries `params` and optionally `branch` (default `main`; the
 write target for a stored mutation) or `snapshot` (reads only); `branch` and
 `snapshot` are mutually exclusive. There are no `?branch=`/`?snapshot=` query
 parameters. Branch/snapshot access stays enforced by the inner `read`/`change`
 gate (`invoke_query` itself is graph-scoped, not branch-scoped). The
-conditional form is `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`; see
-[`remote-ops.md`](remote-ops.md).
+conditional form is `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`
+(or `/queries/{query_name}/strict/if-graph-commit` to reject unknown top-level
+fields); see [`remote-ops.md`](remote-ops.md).
 
 Stored reads share the [query result contract](queries.md#system-fields-and-result-values):
 system identities use `@id`, bare node projections return objects, null fields

@@ -15,7 +15,7 @@ use super::commit_graph::{
 #[cfg(any(test, feature = "failpoints"))]
 use super::manifest::DatasetUpdate;
 use super::manifest::{
-    BranchRecords, CapturedManifestProbe, CommitBuffer, ExpectedTableVersions,
+    BranchRecords, CapturedManifestProbe, ClaimPublication, CommitBuffer, ExpectedTableVersions,
     GenesisManifestAttempt, GraphHeadExpectation, HistoryRecord, HistoryReleaseBytes,
     LineageIntent, ManifestChange, ManifestCoordinator, ManifestIncarnation, ManifestInitError,
     PublishPrecondition, RefreshOutcome, SchemaContractRow, UnattachedCommit, UnattachedIntent,
@@ -327,7 +327,20 @@ impl GraphCoordinator {
             }
             None => Self::open_with_session(self.root_uri(), storage, &session).await?,
         };
-        Ok(sibling.sharing_history(self.history().clone()))
+        Ok(sibling
+            .with_writer_admission(self.writer_admission())
+            .sharing_history(self.history().clone()))
+    }
+
+    pub(crate) fn writer_admission(&self) -> Option<u64> {
+        self.manifest.writer_admission()
+    }
+
+    pub(crate) fn with_writer_admission(mut self, generation: Option<u64>) -> Self {
+        if let Some(generation) = generation {
+            self.manifest.bind_writer_admission(generation);
+        }
+        self
     }
 
     /// This coordinator reading settled commits through `history`.
@@ -650,25 +663,7 @@ impl GraphCoordinator {
             if normalized.as_deref() == self.current_branch() && self.head_is_current().await? {
                 self
             } else {
-                opened = match normalized.as_deref() {
-                    Some(branch) => {
-                        GraphCoordinator::open_branch_with_session(
-                            self.root_uri(),
-                            branch,
-                            Arc::clone(&self.storage),
-                            &self.manifest.control_session(),
-                        )
-                        .await?
-                    }
-                    None => {
-                        GraphCoordinator::open_with_session(
-                            self.root_uri(),
-                            Arc::clone(&self.storage),
-                            &self.manifest.control_session(),
-                        )
-                        .await?
-                    }
-                };
+                opened = self.open_sibling(normalized.as_deref()).await?;
                 &opened
             };
 
@@ -1209,8 +1204,32 @@ impl GraphCoordinator {
 
     /// Claim this coordinator's branch for the process, on the incarnation
     /// this view captured when it opened.
-    pub(crate) async fn claim_writer_epoch(&mut self) -> Result<u64> {
+    pub(crate) async fn claim_writer_epoch(&mut self) -> Result<(u64, ClaimPublication)> {
         self.manifest.claim_writer_epoch().await
+    }
+
+    /// Check this handle's writer authority before cleanup starts any sweep.
+    pub(crate) async fn check_main_writer(&self) -> Result<()> {
+        self.manifest
+            .main_publisher()
+            .refuse_if_fenced()
+            .await
+            .map_err(OmniError::before_effect)
+    }
+
+    /// Publish the collector's control decision on the exact version of main
+    /// whose roots it captured, using the same writer authority as ordinary
+    /// main-row publications.
+    pub(crate) async fn publish_cleanup_release(
+        &self,
+        current: &super::manifest::cleanup_release::CleanupRelease,
+        version: u64,
+        next: &super::manifest::cleanup_release::CleanupRelease,
+    ) -> Result<()> {
+        current
+            .cas(self.manifest.main_publisher().as_ref(), version, next)
+            .await?;
+        Ok(())
     }
 
     /// Mint a [`LineageIntent`] for the next commit on the current branch: a

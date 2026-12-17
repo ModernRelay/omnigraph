@@ -18,6 +18,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::branch_merge::{BranchMergePlan, FixtureBuildSummary, initialize_local_fixture};
+use crate::executable::Executable;
 use crate::legacy::case::{CaseV1, ResetMode};
 use crate::legacy::case::{ValidatedCase, validate_case};
 use crate::reset::{
@@ -274,7 +275,7 @@ fn failure(code: impl Into<String>, message: impl Into<String>) -> FixtureResult
 /// contained child process, then return only its checked handoff facts.
 #[cfg(unix)]
 pub(crate) fn supervise_fixture_build(
-    executable: &Path,
+    executable: &Executable,
     case: &ValidatedCase,
     active_root: &Path,
     template_root: &Path,
@@ -294,7 +295,7 @@ pub(crate) fn supervise_fixture_build(
 
 #[cfg(unix)]
 fn supervise_fixture_build_with_hook<F>(
-    executable: &Path,
+    executable: &Executable,
     case: &ValidatedCase,
     active_root: &Path,
     template_root: &Path,
@@ -329,7 +330,7 @@ where
     write_new_json(&request_path, &request)
         .map_err(|error| RunnerError::new("fixture_protocol_error", error))?;
 
-    let mut command = Command::new(executable);
+    let mut command = executable.command();
     configure_fixture_child_environment(&mut command, &fixture_scratch_root);
     command
         .arg("__fixture-worker-v1")
@@ -345,7 +346,7 @@ where
             "fixture_worker_spawn_failed",
             format!(
                 "could not spawn fixture worker {}: {error}",
-                executable.display()
+                executable.path().display()
             ),
         )
     })?;
@@ -492,7 +493,7 @@ where
 
 #[cfg(not(unix))]
 pub(crate) fn supervise_fixture_build(
-    _executable: &Path,
+    _executable: &Executable,
     _case: &ValidatedCase,
     _active_root: &Path,
     _template_root: &Path,
@@ -654,6 +655,8 @@ fn kill_process_group(process_group: i32) -> Result<(), String> {
     }
 }
 
+/// `EPERM` says the group still exists: macOS answers it while every member
+/// has exited and at least one awaits its reap.
 #[cfg(unix)]
 fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::errno::Errno;
@@ -661,7 +664,7 @@ fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::unistd::Pid;
 
     match kill(Pid::from_raw(-process_group), None) {
-        Ok(()) => Ok(false),
+        Ok(()) | Err(Errno::EPERM) => Ok(false),
         Err(Errno::ESRCH) => Ok(true),
         Err(error) => Err(error.to_string()),
     }
@@ -764,8 +767,6 @@ fn duration_us(duration: Duration) -> u64 {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use crate::legacy::case::parse_case;
 
     use super::*;
@@ -806,14 +807,10 @@ mod tests {
         validate_case(definition).into_result().unwrap()
     }
 
-    fn script(body: &str) -> (tempfile::TempDir, PathBuf) {
+    fn script(body: &str) -> (tempfile::TempDir, Executable) {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("fixture-worker-stub");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o700);
-        std::fs::set_permissions(&path, permissions).unwrap();
-        (directory, path)
+        let stub = Executable::shell(body, &directory.path().join("fixture-worker-stub"));
+        (directory, stub)
     }
 
     fn shell_quote(value: &str) -> String {
@@ -984,6 +981,13 @@ mod tests {
             waitpid(Pid::from_raw(process_group), Some(WaitPidFlag::WNOHANG)),
             Err(Errno::ECHILD),
             "fixture direct child was not reaped during supervisor unwind"
+        );
+    }
+
+    #[test]
+    fn a_process_group_of_unreaped_members_is_not_gone_until_the_reap() {
+        crate::gqt_supervisor::process_group_tests::assert_unreaped_process_group_is_not_gone(
+            wait_for_process_group_gone,
         );
     }
 

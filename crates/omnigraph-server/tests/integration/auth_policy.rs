@@ -528,6 +528,7 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
     let app = build_app(state);
     for (method, path) in [
         (Method::GET, "/snapshot"),
+        (Method::GET, "/index-status"),
         (Method::GET, "/blob"),
         (Method::HEAD, "/blob"),
         (Method::PUT, "/blob"),

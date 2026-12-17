@@ -80,7 +80,11 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
                 | CommitCommand::Changes { .. },
         }
         // A server target runs it through served maintenance.
-        | Command::Optimize(_) => Graph {
+        | Command::Optimize(_)
+        // A read of index state, served or direct.
+        | Command::Index {
+            command: IndexCommand::Status(_),
+        } => Graph {
             direct_only: false,
             root: true,
 
@@ -94,7 +98,9 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
         Command::Schema {
             command: SchemaCommand::Plan { .. },
         }
-        | Command::Index { .. }
+        | Command::Index {
+            command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
+        }
         | Command::RebuildFullTextIndexes(_)
         | Command::Cleanup(_) => Graph {
             direct_only: true,
@@ -218,6 +224,9 @@ pub(crate) fn admits_inline_s3_graph(command: &Command) -> bool {
             | Command::Export(_)
             | Command::Snapshot(_)
             | Command::Diff(_)
+            | Command::Index {
+                command: IndexCommand::Status(_),
+            }
             | Command::Init(_)
             | Command::Load(_)
             | Command::Schema {
@@ -362,7 +371,9 @@ fn accepts_actor(command: &Command) -> bool {
         // The bridge asserts the actor on every request it relays.
         Command::Mutate(_)
         | Command::Load(_)
-        | Command::Index { .. }
+        | Command::Index {
+            command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
+        }
         | Command::RebuildFullTextIndexes(_)
         | Command::Mcp(_) => true,
         // A cluster graph's applied policy judges maintenance by this actor
@@ -420,6 +431,9 @@ fn accepts_actor(command: &Command) -> bool {
         Command::Catalogue(_)
         | Command::Query(_)
         | Command::Snapshot(_)
+        | Command::Index {
+            command: IndexCommand::Status(_),
+        }
         | Command::Export(_)
         | Command::Diff(_)
         | Command::Changes { .. }
@@ -740,6 +754,7 @@ pub(crate) fn command_label(cmd: &Command) -> &'static str {
         Command::Index { command } => match command {
             IndexCommand::Build(_) => "index build",
             IndexCommand::Rebuild(_) => "index rebuild",
+            IndexCommand::Status(_) => "index status",
         },
         Command::RebuildFullTextIndexes(_) => "rebuild-full-text-indexes",
         Command::Cleanup(_) => "cleanup",

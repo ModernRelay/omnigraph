@@ -460,15 +460,10 @@ async fn remote_response_json_with_precondition<T: DeserializeOwned>(
         response.text().await?
     };
     if !status.is_success() {
-        let text = match (response_limit, bearer_token) {
-            (Some(_), Some(token)) if !token.is_empty() => {
-                crate::managed::scrub_response_error(text, token)
-            }
-            _ => text,
-        };
+        let secret = bearer_token.filter(|token| response_limit.is_some() && !token.is_empty());
         return Err(remote_refusal(
             status,
-            text,
+            decode_refusal(text, secret),
             retry_after,
             expected_commit,
             missing.as_ref(),
@@ -483,6 +478,28 @@ async fn remote_response_json_with_precondition<T: DeserializeOwned>(
     }
 }
 
+/// Only the original envelope can establish the outcome. Redacting JSON for
+/// display normalizes duplicate fields and can change names containing a secret.
+fn decode_refusal(text: String, secret: Option<&str>) -> std::result::Result<ErrorOutput, String> {
+    let original = serde_json::from_str::<ErrorOutput>(&text);
+    let Some(secret) = secret else {
+        return original.map_err(|_| text);
+    };
+    let text = crate::managed::scrub_response_error(text, secret);
+    match (original, serde_json::from_str::<ErrorOutput>(&text)) {
+        (Ok(original), Ok(redacted))
+            if original.code == redacted.code
+                && original.disposition == redacted.disposition
+                && crate::command_outcome::is_plain_refusal(&original)
+                    == crate::command_outcome::is_plain_refusal(&redacted) =>
+        {
+            Ok(redacted)
+        }
+        (_, Ok(_)) => Err("invalid managed error response".to_owned()),
+        (_, Err(_)) => Err(text),
+    }
+}
+
 /// A non-success response as the typed refusal every remote call raises: a
 /// verified 412 as [`PreconditionFailedCli`], any other `ErrorOutput` body as
 /// [`RemoteErrorCli`], a body that is not one as the status and text. A
@@ -490,47 +507,50 @@ async fn remote_response_json_with_precondition<T: DeserializeOwned>(
 /// body, or after the plain text.
 fn remote_refusal(
     status: reqwest::StatusCode,
-    text: String,
+    body: std::result::Result<ErrorOutput, String>,
     retry_after: Option<String>,
     expected_commit: Option<&str>,
     missing: Option<&MissingCredential>,
 ) -> color_eyre::eyre::Report {
-    if let Ok(error) = serde_json::from_str::<ErrorOutput>(&text) {
-        let verified_precondition = status == reqwest::StatusCode::PRECONDITION_FAILED
-            && error
-                .precondition_failure
-                .as_ref()
-                .is_some_and(|details| Some(details.expected.as_str()) == expected_commit)
-            && matches!(
-                error.code,
-                None | Some(omnigraph_api_types::ErrorCode::PreconditionFailed)
-            )
-            && crate::command_outcome::single_request()
-            && {
-                let mut rest = error.clone();
-                rest.precondition_failure = None;
-                crate::command_outcome::is_plain_refusal(&rest)
-            };
-        if verified_precondition {
-            return PreconditionFailedCli {
-                output: error,
-                http_status: Some(status.as_u16()),
-                retry_after,
-            }
-            .into();
+    let error = match body {
+        Ok(error) => error,
+        Err(text) => {
+            return color_eyre::eyre::eyre!(
+                "{}",
+                with_missing_credential(format!("server returned {status}: {text}"), missing)
+            );
         }
-        return RemoteErrorCli {
+    };
+    let verified_precondition = status == reqwest::StatusCode::PRECONDITION_FAILED
+        && error
+            .precondition_failure
+            .as_ref()
+            .is_some_and(|details| Some(details.expected.as_str()) == expected_commit)
+        && matches!(
+            error.code,
+            None | Some(omnigraph_api_types::ErrorCode::PreconditionFailed)
+        )
+        && crate::command_outcome::single_request()
+        && {
+            let mut rest = error.clone();
+            rest.precondition_failure = None;
+            crate::command_outcome::is_plain_refusal(&rest)
+        };
+    if verified_precondition {
+        return PreconditionFailedCli {
             output: error,
-            status,
+            http_status: Some(status.as_u16()),
             retry_after,
-            missing_credential: missing.cloned(),
         }
         .into();
     }
-    color_eyre::eyre::eyre!(
-        "{}",
-        with_missing_credential(format!("server returned {status}: {text}"), missing)
-    )
+    RemoteErrorCli {
+        output: error,
+        status,
+        retry_after,
+        missing_credential: missing.cloned(),
+    }
+    .into()
 }
 
 /// [`remote_json`] for a route whose success carries no body

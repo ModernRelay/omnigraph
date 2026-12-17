@@ -135,6 +135,7 @@ impl HttpRoutes {
 pub(crate) fn graph() -> HttpRoutes {
     let routes = HttpRoutes::new(handlers::CLUSTER_PATH_PREFIX)
         .route("snapshot", handlers::server_snapshot)
+        .route("index status", handlers::server_index_status)
         .route("blob get", handlers::server_blob_get)
         // A dedicated HEAD handler avoids opening the GET payload stream.
         .route("blob stat", handlers::server_blob_head)

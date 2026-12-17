@@ -30,6 +30,16 @@ owner's writes have settled,
 clear it with `cluster force-unlock <LOCK_ID>` before the next start (see
 [cluster mode](cluster.md)).
 
+`--base <URI>` beside a URI `--cluster` starts the server on an empty root as
+a graph shallow clone of the cluster at the base: it serves the base's graphs,
+policies and stored queries, writes only under `--cluster`, and never writes
+the base. Keep the base at rest (no server on it, no `cluster apply` to it)
+while a clone exists, run no other process on the clone root, and pass the same
+`--base` on every restart; a root that was served this way is refused without
+it. Such a server refuses `cluster plan` and `cluster apply` through it, and
+`--base` excludes `--bootstrap-handoff`, `--data-token-trust` and
+`--oidc-identity-trust`. It has no test on S3 yet.
+
 Shutdown is bounded by `--shutdown-grace-seconds` (else
 `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, default 25; `0` cuts off immediately). At
 SIGTERM readiness turns off and in-flight requests drain; a clean drain exits
@@ -46,7 +56,7 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `POST /cluster/plan`, `POST /cluster/deployments`, `GET /cluster/deployments[/{id}]` | Plan, submit and inspect a `cluster apply --target` deployment (`config_manage`) |
 | `/graphs/{graph_id}/query`, `/mutate` | Inline GQ reads and writes |
 | `/graphs/{graph_id}/mutate/if-graph-commit` | Conditional inline mutation (header `Omnigraph-If-Graph-Commit`) |
-| `/graphs/{graph_id}/queries` | List/invoke stored queries; `/queries/{query_name}/if-graph-commit` for conditional writes |
+| `/graphs/{graph_id}/queries` | List/invoke stored queries (`/queries/{query_name}/strict` rejects unknown fields; `/if-graph-commit` variants for conditional writes) |
 | `/graphs/{graph_id}/load`, `/load/ndjson` | Bounded atomic loads |
 | `/graphs/{graph_id}/blob` | GET/HEAD one Blob cell; PUT/DELETE replace or clear it (`change`) |
 | `/graphs/{graph_id}/branches` | Create, list (`?detailed=true` adds head, start and times), delete and merge (`dry_run: true` previews); `GET /branches/diff` and `/branches/merge-base` review a branch |
@@ -85,7 +95,8 @@ physical `system_columns`; GQ uses `@id`/`@src`/`@dst` on either storage vintage
 applied revision this process booted from, reports `ready: false`/HTTP 503 while
 a graph is loading, when a nonempty inventory has no ready graph, and while
 draining, and includes `served_graph_count`, `ready_graph_count`,
-`loading_graph_count` and `blocked_graph_count`. Authorized `GET /graphs`
+`loading_graph_count` and `blocked_graph_count`, plus, once its background probe has run,
+`index_counts` (declared indexes of `main` counted by state: current, missing, lagging, incompatible, unbuildable; counts only). `GET /graphs/{id}/index-status` names them, gated like a read. Authorized `GET /graphs`
 returns one `graphs` list with each graph's `state`, availability, `action`
 and, when blocked, `failure`; a request to a blocked graph answers
 `503 graph_unavailable`, not `404`, to an identity credential and to a caller
@@ -166,7 +177,7 @@ Graph-scoped actions are:
 | `change` | Mutations, loads, `load csv` (and its `explain` source probe), and Blob put/clear |
 | `schema_apply` | Schema changes: `cluster apply --target` needs it on each existing graph whose schema changes |
 | `branch_create`, `branch_delete`, `branch_merge` | Corresponding branch operation |
-| `branch_claim` | Claim of a branch's writer epoch; no CLI command or HTTP route claims in this release, only a program embedding the engine |
+| `branch_claim` | Explicit claim of a branch's writer epoch by the direct CLI or embedded engine |
 | `commit_publish`, `commit_drop` | Publish or drop an unpublished commit; drop an unattached commit |
 | `maintain` | Optimize, index builds and the full-text rebuild; `change` admits none of them |
 | `reclaim` | Cleanup, which permanently removes unretained history |

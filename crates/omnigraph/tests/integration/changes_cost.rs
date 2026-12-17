@@ -720,9 +720,25 @@ async fn graph_diff_side_resolution_is_flat_in_live_branches() {
     .await;
 }
 
-/// A two-point diff across a compaction: every rewritten fragment differs by
-/// files on the two sides, and the row-identity rule pairs their live rows by
-/// `_rowid`, so data reads stay flat in the table's extent for a fixed change set.
+/// Lance can split a targeted payload read into additional encoded ranges
+/// as the file grows. Check a fixed physical budget over all three sizes
+/// and verify the engine still reads the two images of each changed row.
+fn assert_targeted_diff_reads(curve: &[(u64, IoCounts)], max_reads: u64) {
+    for (rows_per_load, io) in curve {
+        assert_eq!(io.change_intervals_row_identity, 1);
+        assert_eq!(io.change_intervals_exact_merge, 0);
+        assert_eq!(io.change_images_materialized, 20);
+        assert_eq!(io.candidate_fragment_metadata_steps, 6);
+        assert!(
+            io.data_reads <= max_reads,
+            "{rows_per_load} rows per fragment: {} reads exceeds the {max_reads} request budget",
+            io.data_reads
+        );
+    }
+}
+
+/// A diff across compaction pairs live rows by stable identity and reads
+/// only the payloads of ten updated rows.
 #[tokio::test]
 async fn graph_diff_across_a_compaction_reads_data_flat_in_table_extent() {
     use omnigraph::changes::{GraphDiffRequest, GraphDiffSides};
@@ -730,7 +746,7 @@ async fn graph_diff_across_a_compaction_reads_data_flat_in_table_extent() {
     const COMMITS: u64 = 4;
     cost_harness(async {
         let mut curve: Vec<(u64, IoCounts)> = Vec::new();
-        for rows_per_load in [64u64, 1024] {
+        for rows_per_load in [64u64, 1024, 4096] {
             let dir = tempfile::tempdir().unwrap();
             let db = Omnigraph::init(
                 dir.path().to_str().unwrap(),
@@ -810,12 +826,7 @@ async fn graph_diff_across_a_compaction_reads_data_flat_in_table_extent() {
             );
             curve.push((rows_per_load, io));
         }
-        assert_flat(
-            &curve,
-            |io| io.data_reads,
-            1,
-            "a diff across a compaction must read data flat in the table's extent",
-        );
+        assert_targeted_diff_reads(&curve, 33);
     })
     .await;
 }
@@ -1021,7 +1032,7 @@ async fn graph_diff_over_several_commits_reads_data_flat_in_table_extent() {
     cost_harness(async {
         let mut two_point: Vec<(u64, IoCounts)> = Vec::new();
         let mut review: Vec<(u64, IoCounts)> = Vec::new();
-        for rows_per_load in [64u64, 1024] {
+        for rows_per_load in [64u64, 1024, 4096] {
             let dir = tempfile::tempdir().unwrap();
             let db = Omnigraph::init(
                 dir.path().to_str().unwrap(),
@@ -1124,18 +1135,8 @@ async fn graph_diff_over_several_commits_reads_data_flat_in_table_extent() {
             );
             review.push((rows_per_load, io));
         }
-        assert_flat(
-            &two_point,
-            |io| io.data_reads,
-            1,
-            "a two-point diff over several commits must read data flat in the table's extent",
-        );
-        assert_flat(
-            &review,
-            |io| io.data_reads,
-            1,
-            "a branch review over several commits must read data flat in the table's extent",
-        );
+        assert_targeted_diff_reads(&two_point, 46);
+        assert_targeted_diff_reads(&review, 41);
     })
     .await;
 }

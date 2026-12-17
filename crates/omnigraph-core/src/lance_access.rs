@@ -253,8 +253,7 @@ pub mod object_store_seam {
         }
     }
 
-    /// Same store, same path and prefix semantics; the constructed store's
-    /// `inner` becomes a [`HookedStore`].
+    /// Wraps the constructed store's `inner` in a [`HookedStore`].
     #[derive(Debug)]
     struct HookedProvider {
         inner: Arc<dyn ObjectStoreProvider>,
@@ -306,6 +305,13 @@ pub mod object_store_seam {
         }
 
         fn extract_path(&self, url: &Url) -> lance_core::Result<Path> {
+            if url.scheme() == "shared-memory" {
+                // Lance 15's shared-memory provider re-encodes the escaped URL path.
+                // Decode once, as the cloud providers do, so branch tree keys match
+                // the raw UTF-8 names used by Lance's native ref resolver.
+                return Path::from_url_path(url.path())
+                    .map_err(|error| lance_core::Error::invalid_input(error.to_string()));
+            }
             self.inner.extract_path(url)
         }
 

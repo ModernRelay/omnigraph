@@ -73,7 +73,10 @@ pub(crate) enum Placement {
     /// `dataset`'s version + 1 holding `entries` in its config map over the
     /// loaded version's fragments by reference, cold ones then the hot one:
     /// nothing is staged and the version number is the CAS.
-    ConfigOnly { entries: HashMap<String, String> },
+    ConfigOnly {
+        entries: HashMap<String, String>,
+        properties: Option<Arc<HashMap<String, String>>>,
+    },
 }
 
 /// How many random detached ids Lance may try before it gives up; zero
@@ -114,8 +117,18 @@ pub(crate) async fn overwrite_config(
     dataset: Dataset,
     rows: &ManifestRows,
     entries: HashMap<String, String>,
+    properties: Option<Arc<HashMap<String, String>>>,
 ) -> Result<(Dataset, RecordBatch)> {
-    overwrite_placed(dataset, rows, None, Placement::ConfigOnly { entries }).await
+    overwrite_placed(
+        dataset,
+        rows,
+        None,
+        Placement::ConfigOnly {
+            entries,
+            properties,
+        },
+    )
+    .await
 }
 
 async fn overwrite_placed(
@@ -149,6 +162,14 @@ async fn overwrite_probed(
 ) -> Result<(Dataset, RecordBatch)> {
     let loaded = guard_stamp(&dataset)?;
     let written = stamp_after_publish(loaded);
+    if rows
+        .writer_epoch
+        .as_ref()
+        .and_then(|row| row.admission)
+        .is_some()
+    {
+        crate::migrations::require_admission_claim(written)?;
+    }
     if rows.writer_epoch.is_some() && !supports_control_facts(written) {
         return Err(OmniError::manifest_internal(format!(
             "a `__manifest` version stamped v{written} cannot hold a control fact; control \
@@ -202,10 +223,14 @@ async fn overwrite_probed(
         fragments.extend(hot);
         (fragments, schema)
     };
+    let detached = matches!(placement, Placement::Detached { .. });
     let (config_upsert_values, properties) = match placement {
         Placement::Linear => (None, None),
-        Placement::Detached { properties } => (None, Some(properties)),
-        Placement::ConfigOnly { entries } => (Some(entries), None),
+        Placement::Detached { properties } => (None, Some(Arc::new(properties))),
+        Placement::ConfigOnly {
+            entries,
+            properties,
+        } => (Some(entries), properties),
     };
     let operation = Operation::Overwrite {
         fragments,
@@ -213,18 +238,17 @@ async fn overwrite_probed(
         config_upsert_values,
         initial_bases: None,
     };
-    let mut transaction = TransactionBuilder::new(dataset.version().version, operation).build();
-    let handler = crate::lance_clone::probed_commit_handler(&dataset, probe)
-        .await
-        .map_err(OmniError::storage)?;
-    let builder = match properties {
-        None => crate::lance_commit::commit_builder(dataset).with_max_retries(0),
-        Some(properties) => {
-            transaction.transaction_properties = Some(Arc::new(properties));
-            crate::lance_commit::commit_builder(dataset)
-                .with_detached(true)
-                .with_max_retries(DETACHED_VERSION_RETRIES)
-        }
+    let transaction = TransactionBuilder::new(dataset.version().version, operation)
+        .transaction_properties(properties)
+        .build();
+    let handler = crate::lance_clone::probed_commit_handler(&dataset, probe);
+    let builder = crate::lance_commit::commit_builder(dataset);
+    let builder = if detached {
+        builder
+            .with_detached(true)
+            .with_max_retries(DETACHED_VERSION_RETRIES)
+    } else {
+        builder.with_max_retries(0)
     };
     let committed = builder
         .with_commit_handler(handler)
