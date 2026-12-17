@@ -305,3 +305,4 @@ then dated RFCs by date.
 | [2026-12-03](2026-12-03-internal-format-registry.md) | Internal format registry | maintainer | draft | not-started |
 | [2026-12-13](2026-12-13-rust-package-publication.md) | Rust package publication | maintainer | draft | not-started |
 | [2026-12-15](2026-12-15-logical-graph-fingerprints.md) | Logical graph fingerprints | maintainer | accepted | partial |
+| [2026-12-17](2026-12-17-shared-cloud-mcp-endpoint.md) | Shared MCP endpoint for Omnigraph Cloud | maintainer | draft | not-started |
