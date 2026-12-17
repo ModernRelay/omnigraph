@@ -260,6 +260,10 @@ Set `OMNIGRAPH_UPDATE_OPENAPI=1` only when the drift is intentional.
   workload revises [the work](docs/dev/workload.md) in the same pull request.
 - Preserve unrelated work in a dirty tree. Never discard user changes.
 - Make the smallest coherent change that closes the behavior and test surface.
+- A code comment says why, or states what the code cannot show: an invariant, an
+  external fact, a consequence elsewhere. Say it once, at the place that owns it.
+  Delete a comment that repeats a name or the next line, and leave out history and
+  private ticket ids.
 - Never weaken, skip or delete a check to make a change pass. A test, guard,
   golden or pin changes only when what it guards changes, and the pull request
   says so.

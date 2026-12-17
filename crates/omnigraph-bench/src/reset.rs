@@ -20,7 +20,6 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Stable algorithm identifier for [`digest_physical_tree`].
 pub(crate) const PHYSICAL_TREE_DIGEST_ALGORITHM: &str = "omnigraph-bench-physical-tree-v1";
 const DIGEST_DOMAIN: &[u8] = b"omnigraph-bench-physical-tree-v1\0";
 const METADATA_SHAPE_DOMAIN: &[u8] = b"omnigraph-bench-metadata-shape-v1\0";

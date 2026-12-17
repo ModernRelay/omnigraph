@@ -138,7 +138,6 @@ fn open_store(
     }
 }
 
-/// The `storage:` root a parsed config declares, if any.
 fn parsed_storage_root(raw: Option<&RawClusterConfig>) -> Option<&str> {
     raw.and_then(|raw| raw.storage.as_deref())
         .map(str::trim)

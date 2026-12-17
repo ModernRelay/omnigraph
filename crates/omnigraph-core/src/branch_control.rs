@@ -1674,7 +1674,6 @@ mod tests {
         ));
     }
 
-    /// Relevant damaged refs fail authority reads; unrelated refs do not.
     #[tokio::test]
     async fn live_branch_lookup_preserves_authority_while_ignoring_unrelated_refs() {
         let dir = tempfile::tempdir().unwrap();

@@ -427,7 +427,6 @@ pub async fn init_and_load_at(uri: &str, schema: &str) -> Session {
     db
 }
 
-/// Read all rows from a sub-table by table_key.
 pub async fn read_table(db: &Omnigraph, table_key: &str) -> Vec<RecordBatch> {
     let snap = snapshot_main(db).await.unwrap();
     let ds = snap.open_dataset(table_key).await.unwrap();
@@ -478,7 +477,6 @@ pub async fn assert_stable_property_markers(db: &Omnigraph, table_key: &str) {
     }
 }
 
-/// Read all rows from a branch-local sub-table by table_key.
 pub async fn read_table_branch(db: &Omnigraph, branch: &str, table_key: &str) -> Vec<RecordBatch> {
     let snap = snapshot_branch(db, branch).await.unwrap();
     let ds = snap.open_dataset(table_key).await.unwrap();
@@ -491,14 +489,12 @@ pub async fn read_table_branch(db: &Omnigraph, branch: &str, table_key: &str) ->
         .unwrap()
 }
 
-/// Count rows in a sub-table.
 pub async fn count_rows(db: &Omnigraph, table_key: &str) -> usize {
     let snap = snapshot_main(db).await.unwrap();
     let ds = snap.open_dataset(table_key).await.unwrap();
     ds.count_rows(None).await.unwrap()
 }
 
-/// Count rows in a branch-local sub-table.
 pub async fn count_rows_branch(db: &Omnigraph, branch: &str, table_key: &str) -> usize {
     let snap = snapshot_branch(db, branch).await.unwrap();
     let ds = snap.open_dataset(table_key).await.unwrap();
@@ -768,7 +764,6 @@ pub async fn lance_delete_inline(ds: &mut lance::Dataset, filter: &str) -> usize
     result.num_deleted_rows as usize
 }
 
-/// Build a ParamMap from string key-value pairs.
 pub fn params(pairs: &[(&str, &str)]) -> ParamMap {
     pairs
         .iter()
@@ -790,7 +785,6 @@ pub fn int_params(pairs: &[(&str, i64)]) -> ParamMap {
         .collect()
 }
 
-/// Build a ParamMap from mixed string + integer pairs.
 pub fn mixed_params(str_pairs: &[(&str, &str)], int_pairs: &[(&str, i64)]) -> ParamMap {
     let mut map = params(str_pairs);
     for (k, v) in int_pairs {
@@ -800,7 +794,6 @@ pub fn mixed_params(str_pairs: &[(&str, &str)], int_pairs: &[(&str, i64)]) -> Pa
     map
 }
 
-/// Build a ParamMap with a single vector parameter.
 pub fn vector_param(name: &str, values: &[f32]) -> ParamMap {
     let key = name.strip_prefix('$').unwrap_or(name).to_string();
     let lit = Literal::List(values.iter().map(|v| Literal::Float(*v as f64)).collect());
@@ -809,7 +802,6 @@ pub fn vector_param(name: &str, values: &[f32]) -> ParamMap {
     map
 }
 
-/// Build a ParamMap with two vector params.
 pub fn two_vector_params(name1: &str, vals1: &[f32], name2: &str, vals2: &[f32]) -> ParamMap {
     let mut map = vector_param(name1, vals1);
     let key = name2.strip_prefix('$').unwrap_or(name2).to_string();
@@ -818,7 +810,6 @@ pub fn two_vector_params(name1: &str, vals1: &[f32], name2: &str, vals2: &[f32])
     map
 }
 
-/// Build a ParamMap with a vector param and a string param.
 pub fn vector_and_string_params(
     vec_name: &str,
     vec_values: &[f32],

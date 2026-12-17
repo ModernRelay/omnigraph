@@ -287,7 +287,6 @@ impl UnsupportedIndex {
     }
 }
 
-/// One declared index of a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DeclaredIndex {
     /// The public name: a declared property, the comma-joined properties of a
@@ -403,7 +402,6 @@ pub(super) fn logical_index_property(catalog: &Catalog, column: &str) -> String 
     }
 }
 
-/// Whether `segment` is one of the declared `kind`'s segments.
 fn is_segment_of_kind(kind: BuiltIndexKind, segment: &IndexMetadata) -> bool {
     match kind {
         BuiltIndexKind::Btree => crate::dataset_index::is_btree_details(segment),
@@ -752,7 +750,6 @@ pub struct IndexBuildResult {
     pub pending: Vec<PendingIndex>,
 }
 
-/// One index an index build published.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltIndex {
     pub type_key: String,
@@ -1458,7 +1455,6 @@ async fn maintain_indices_for_branch(
     })
 }
 
-/// The columns whose full-text index `specs` build whole.
 fn full_text_columns(specs: &[crate::storage_layer::IndexBuildSpec]) -> Vec<&str> {
     specs
         .iter()

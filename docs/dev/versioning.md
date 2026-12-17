@@ -126,9 +126,8 @@ native refs remain available to Lance.
   by the upgrade and never again: the pre-upgrade commits as Lance data files
   under `legacy/data/` and the flat locator objects under `legacy/locator/`
   that find a commit by id and a writer by native name. A root born at 14 has
-  no `legacy/`. The layout and its bounds are in
-  [RFC 0068](../rfcs/0068-graph-commit-record.md#amendment-legacy-commits-of-the-stamp-13-upgrade).
-  A converted root lands at the current stamp, 17, so every binary that serves
+  no `legacy/`. [Legacy commit area](#legacy-commit-area) has the layout and its
+  bounds. A converted root lands at stamp 19, so every binary that serves
   only lower stamps refuses it before any open.
 - v15 adds the block registry to a branch's `__manifest`: one `history_block`
   row per released first-parent run of a `__history` block (the block, its
@@ -374,6 +373,28 @@ conversion unless a route is written for them, as for 13; each layout change
 still takes a new stamp, so a graph written in between is refused and never
 misread. [RFC 0064](../rfcs/0064-explicit-storage-upgrades.md) holds the
 offline protocol.
+
+## Legacy commit area
+
+The offline upgrade from stamp 8, 9 or 13 keeps every older commit readable by
+its id. Those ids are ULIDs, which name no address, so the upgrade writes
+`__history/legacy/` once. Every object there is created only if absent, and is
+never rewritten or deleted. `crates/omnigraph-catalog/src/history.rs` owns the
+formats.
+
+| Object | Path under `__history/` | Format | Bound |
+|---|---|---|---|
+| Data file | `legacy/data/<n>.lance` | A history extent: the full records of one writer's consecutive own commits, in chain order | 2 MiB of records (`LEGACY_FILE_RECORD_BYTES`), 256 KiB of commit fields (`HISTORY_RELEASE_BYTES`) and `HISTORY_BLOCK_SLOTS` rows. A larger single record takes its own file |
+| Id shard | `legacy/locator/ids/<n>.oglx` | `OGLI0001`: commit id to file and row, sorted by id | `TAIL_BYTES` (512 KiB), 21,844 entries |
+| Writer shard | `legacy/locator/writers/<n>.oglx` | `OGLW0001`: one entry for each writer with commits of its own | `TAIL_BYTES` |
+| Directory | `legacy/locator/directory.oglx` | `OGLD0001`: every data file and shard with its SHA-256, and the merged parents known to be absent | `TAIL_BYTES` |
+
+The upgrade reads every object again against those digests before it activates
+the graph. A gap in a first-parent chain refuses the upgrade. A merged parent
+that the source no longer holds stays on its commit and is listed as absent, so
+a lineage read treats it as known missing. A handle that has read the directory
+finds a commit by id with one shard read and one data-file read. Going back
+means restoring the backup made before the upgrade.
 
 ## Recovery sidecars
 

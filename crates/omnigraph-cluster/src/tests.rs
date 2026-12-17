@@ -3303,7 +3303,6 @@ async fn durable_store_payload_writes_verify_existing_bytes_without_overwrite() 
     );
 }
 
-/// Converge a fixture dir and return the query blob path.
 async fn converge_fixture(config_dir: &Path) -> std::path::PathBuf {
     apply_identity_fixture(config_dir).await;
     let desired = validate_config_dir(config_dir);

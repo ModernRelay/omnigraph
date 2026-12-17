@@ -24,7 +24,6 @@ pub fn mint_incarnation() -> String {
     crate::dst_ids::new_ulid().to_string()
 }
 
-/// The native Lance ref name for one incarnation of a logical branch.
 pub fn native_branch_name(logical: &str, incarnation: &str) -> String {
     format!("{logical}.{incarnation}")
 }
@@ -78,7 +77,6 @@ pub fn split_native_branch_name(native: &str) -> (&str, Option<&str>) {
     (native, None)
 }
 
-/// The logical branch a native ref belongs to.
 pub fn logical_branch_name(native: &str) -> &str {
     split_native_branch_name(native).0
 }
@@ -282,7 +280,6 @@ pub fn is_unpublished_tag(name: &str) -> bool {
 /// graph branches"); the rest is `<root>_<commit id>`, two canonical ULIDs.
 pub const UNATTACHED_TAG_PREFIX: &str = "unattached_";
 
-/// The candidate tag of the unattached snapshot `graph_commit_id` under `root`.
 pub fn unattached_tag_name(root: &str, graph_commit_id: &str) -> String {
     format!("{UNATTACHED_TAG_PREFIX}{root}_{graph_commit_id}")
 }

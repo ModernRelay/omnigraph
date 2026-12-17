@@ -1289,7 +1289,6 @@ fn bind_commit_refusals() {
     }
 }
 
-/// The fence still refuses `${` outside a whole quoted commit operand.
 #[test]
 fn bind_fence_admits_only_a_whole_quoted_commit_operand() {
     let text = format!(

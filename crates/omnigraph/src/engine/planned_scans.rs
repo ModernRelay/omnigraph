@@ -35,7 +35,6 @@ pub(crate) struct ScanPlanKey {
     pub(super) limit: Option<i64>,
 }
 
-/// One query's planned scans.
 #[derive(Clone, Default)]
 pub(crate) struct PlannedScans(Arc<Mutex<HashMap<ScanPlanKey, Arc<dyn ExecutionPlan>>>>);
 

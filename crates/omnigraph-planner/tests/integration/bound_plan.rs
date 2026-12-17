@@ -516,7 +516,6 @@ fn a_contains_join_plan_reads_back_with_its_scan_marker() {
     );
 }
 
-/// The `CrossJoin` node of the serialized `bound`, as JSON.
 fn cross_join_json(bound: &BoundPlan, tag: &str) -> serde_json::Value {
     let value = serde_json::to_value(bound).expect("the bound plan serializes");
     value["body"]["plan"]["slots"]

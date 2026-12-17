@@ -1556,7 +1556,6 @@ async fn issue_567_line_docs(uri: &str, rows: usize, edge_every: Option<usize>) 
     db
 }
 
-/// The `total` of a `count($d) as total` result.
 fn count_total(result: &QueryResult) -> i64 {
     let batch = result.concat_batches().unwrap();
     batch
@@ -2289,7 +2288,6 @@ async fn rrf_rank_preserves_every_bound_edge_row_once() {
     );
 }
 
-/// A BM25-ordered aggregate's `count` sees every matching document.
 #[tokio::test]
 #[serial]
 async fn bm25_ordered_aggregate_counts_all_matches_not_the_capped_scan() {

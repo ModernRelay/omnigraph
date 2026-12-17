@@ -94,7 +94,6 @@ pub struct NodeType {
     pub index_declarations: HashMap<String, IndexDeclaration>,
     /// Value range constraints
     pub range_constraints: Vec<RangeConstraint>,
-    /// Regex check constraints
     pub check_constraints: Vec<CheckConstraint>,
     /// Maps @embed target property -> its source text property + recorded model.
     pub embed_sources: HashMap<String, EmbedSource>,
@@ -751,7 +750,6 @@ pub fn build_catalog(schema: &SchemaFile) -> Result<Catalog> {
                 ));
             }
 
-            // Extract edge constraints
             let mut key: Option<Vec<String>> = None;
             let mut unique_constraints = Vec::new();
             let mut edge_indices = Vec::new();

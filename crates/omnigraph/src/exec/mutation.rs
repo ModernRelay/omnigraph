@@ -418,7 +418,6 @@ fn build_blob_array_from_value(value: &str, write_budget: WriteBudget) -> Result
     builder.finish().map_err(OmniError::lance_internal)
 }
 
-/// Build a null blob array with `num_rows` elements.
 pub(super) fn build_null_blob_array(num_rows: usize) -> Result<ArrayRef> {
     let mut builder = BlobArrayBuilder::new(num_rows);
     for _ in 0..num_rows {

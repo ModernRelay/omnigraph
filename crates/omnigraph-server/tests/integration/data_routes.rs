@@ -3826,7 +3826,6 @@ async fn sprout_person(app: &axum::Router, name: &str, base: Option<&str>) -> Va
     body["commit"].clone()
 }
 
-/// `row_count` of every `Person` at the snapshot.
 async fn person_count_at_snapshot(app: &axum::Router, snapshot: &str) -> u64 {
     let (status, body) = json_response(
         app,
@@ -5478,7 +5477,6 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         "{refused}"
     );
     assert_eq!(main_head_commit_id(&app).await, head);
-    // skip is refused with overwrite.
     let (status, refused) =
         json_response(&app, ndjson("mode=overwrite&on_error=skip", &source)).await;
     assert!(!status.is_success(), "{refused}");

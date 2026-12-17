@@ -79,7 +79,6 @@ impl PassId {
     }
 }
 
-/// One `@Pass` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PassRow {
     pub name: &'static str,

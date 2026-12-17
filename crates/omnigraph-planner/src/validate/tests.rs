@@ -150,7 +150,6 @@ impl Fixture {
         accept(plan, &input, derivation)
     }
 
-    /// The check that refuses `plan`, which must be refused.
     fn refused(&self, plan: PhysicalPlan) -> (&'static str, String) {
         match self.accept(plan) {
             Err(ValidationError::Violated { check, detail }) => (check, detail),
@@ -1842,7 +1841,6 @@ fn nearest() -> Fixture {
     )
 }
 
-/// The ranked scan of `plan` and its access, mutably.
 fn ranked_access(plan: &mut PhysicalPlan) -> &mut crate::physical::RankedAccess {
     let id = node_ids(plan, |node| node.ranked().is_some())[0];
     match plan.node_mut(id) {

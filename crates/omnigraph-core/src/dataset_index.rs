@@ -179,7 +179,6 @@ impl SegmentCoverage {
     }
 }
 
-/// The ids of the dataset's current fragments.
 pub fn current_fragments(ds: &Dataset) -> BTreeSet<u64> {
     ds.fragments().iter().map(|fragment| fragment.id).collect()
 }
@@ -536,7 +535,6 @@ pub fn is_btree_details(index: &IndexMetadata) -> bool {
         .is_some_and(|details| details.type_url.ends_with("BTreeIndexDetails"))
 }
 
-/// Whether `index` is a vector index.
 pub fn is_vector_index(index: &IndexMetadata) -> bool {
     index
         .index_details

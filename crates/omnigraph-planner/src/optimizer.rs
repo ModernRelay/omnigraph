@@ -1247,7 +1247,7 @@ pub(crate) fn is_reference_expr(expr: &IRExpr) -> bool {
 }
 
 /// A key the type checker bound to a `return` item (T42, RFC
-/// 2026-09-24-shared-expression-model, "Order key binding") as the `AliasRef`
+/// 2026-09-24-shared-expression-model) as the `AliasRef`
 /// of that item's column; ungrouped property keys keep their source column.
 pub(crate) fn bind_order_key(key: &IRExpr, return_exprs: &[IRProjection], grouped: bool) -> IRExpr {
     if matches!(key, IRExpr::AliasRef(_, _))
@@ -3162,7 +3162,6 @@ impl Lowering<'_> {
         }
     }
 
-    /// The one scan of `binding` under `root`.
     fn ranked_scan(&self, root: NodeId, binding: &str) -> Result<NodeId, PlanError> {
         let scans: Vec<NodeId> = self
             .physical

@@ -10,8 +10,10 @@ extend-exclude = [
 ]
 
 [default]
-# The "mis-" prefix (mis-renamed, mis-estimate); a bare "mis" still fires.
-extend-ignore-re = ['\bmis-\w+']
+# The "mis-" prefix (mis-renamed, mis-estimate); a bare "mis" still fires. The
+# second entry is a seal in the Archive table of docs/rfcs/README.md, 16 hex
+# digits whose letter runs can look like misspelled words.
+extend-ignore-re = ['\bmis-\w+', '`[0-9a-f]{16}`']
 
 # Tokens that occur in prose and code alike.
 [default.extend-words]
