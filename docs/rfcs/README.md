@@ -302,6 +302,6 @@ then dated RFCs by date.
 | [2026-11-19](2026-11-19-branch-row-in-the-catalog.md) | Branch existence in the catalog | maintainer | draft | in-progress |
 | [2026-11-26](2026-11-26-graph-writes-through-one-log.md) | Graph writes through one log: WAL, group commit, memtable | maintainer | draft | not-started |
 | [2026-12-02](2026-12-02-infrastructure-for-specialized-storage-formats.md) | Infrastructure for specialized storage formats: the catalog writer | maintainer | draft | in-progress |
-| [2026-12-03](2026-12-03-internal-format-registry.md) | Internal format registry | maintainer | draft | not-started |
+| [2026-12-03](2026-12-03-internal-format-registry.md) | Internal format registry | maintainer | accepted | not-started |
 | [2026-12-13](2026-12-13-rust-package-publication.md) | Rust package publication | maintainer | draft | not-started |
 | [2026-12-15](2026-12-15-logical-graph-fingerprints.md) | Logical graph fingerprints | maintainer | accepted | partial |
