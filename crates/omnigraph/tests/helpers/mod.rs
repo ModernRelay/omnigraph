@@ -828,7 +828,7 @@ pub fn vector_and_string_params(
 /// HEAD-ahead-of-manifest drift scenarios.
 ///
 /// This mirrors the body of the engine's inline-commit
-/// `TableStore::append_batch` (which is `pub(crate)` after MR-854) —
+/// `TableStore::append_batch` (which is `pub(crate)`) —
 /// kept here as a test helper because integration tests need to
 /// simulate drift without depending on the demoted crate-internal API.
 pub async fn lance_append_inline(ds: &mut lance::Dataset, batch: RecordBatch) {

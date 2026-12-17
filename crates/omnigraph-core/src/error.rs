@@ -572,7 +572,7 @@ pub enum OmniError {
         current_etag.as_deref().unwrap_or("<none>")
     )]
     BlobWritePreconditionFailed { current_etag: Option<String> },
-    /// Engine-layer policy enforcement (MR-722). Wraps either a policy
+    /// Engine-layer policy enforcement. Wraps either a policy
     /// denial ("you can't do that") or a policy-evaluation failure
     /// ("the policy engine itself blew up"). The HTTP layer maps
     /// denials to 403 and evaluation failures to 500; CLI and embedded

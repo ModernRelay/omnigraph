@@ -1436,8 +1436,7 @@ async fn apply_schema_unsupported_plan_does_not_advance_manifest() {
 //
 // Schema migration v1 accepts:
 // - Additive change: add type, add nullable property, add index, rename.
-// - DropProperty via the schema-lint v1 chassis (commit #3 of MR-694)
-//   and DropType: retention is stated on `SchemaMigrationStep::DropType`
+// - DropProperty and DropType: retention is stated on `SchemaMigrationStep::DropType`
 //   and `DropProperty`; see the cleanup tests below.
 //
 // Every other destructive shape (narrow type, add required without
@@ -1541,7 +1540,7 @@ node Document {
         .unwrap()
         .graph_manifest_version();
 
-    // Drop `note` from Document. v1 + chassis commit #3 emit
+    // Drop `note` from Document. The plan emits
     // `DropProperty`; a metadata-only Project removes the column from the
     // table's schema and keeps every data file. Row counts are unchanged —
     // only the column is dropped from the current schema view.
@@ -2252,7 +2251,7 @@ async fn apply_schema_drops_node_and_referencing_edge() {
         .graph_manifest_version();
 
     // Drop the `Company` node type and the `WorksAt` edge that references it.
-    // Per schema-lint v1 chassis commit #4 (MR-694), this emits two
+    // This emits two
     // `DropType` steps; apply tombstones both manifest entries.
     // Lance dataset files are retained, so time-travel back to the
     // pre-drop manifest version still resolves both tables.
@@ -2366,7 +2365,7 @@ async fn apply_schema_drops_an_edge_type() {
         .unwrap()
         .graph_manifest_version();
 
-    // Drop only the `WorksAt` edge. Per chassis v1 commit #4, this
+    // Drop only the `WorksAt` edge. This
     // emits `DropType { Edge, WorksAt }`; apply tombstones the
     // edge:WorksAt manifest entry. The Company node and Person node
     // remain intact.
@@ -3300,7 +3299,7 @@ async fn apply_schema_property_drop_is_reclaimed_by_cleanup_not_apply() {
     );
 }
 
-// Regression (bug 3 / dev-graph iss-848): schema apply records index intent but
+// Schema apply records index intent but
 // performs no physical index work. That decoupling is load-bearing for a
 // `Vector @index` on a 0-row table: Lance cannot train IVF centroids on no
 // vectors, yet the logical migration must still succeed. A later
@@ -3347,12 +3346,11 @@ async fn apply_schema_defers_vector_index_on_empty_table() {
         .expect("the deferred vector index must build once the table has a trainable vector");
 }
 
-// iss-848: adding an `@index` to an existing column is a pure metadata change.
+// Adding an `@index` to an existing column is a pure metadata change.
 // Schema apply records the intent (the catalog/IR now declares the index) but
 // must NOT build the index inline, so the table's data and manifest version are
 // untouched. The physical index is materialized later by ensure_indices /
-// optimize. Pre-iss-848 the indexed_tables block built the index inline and
-// bumped the table version.
+// optimize.
 #[tokio::test]
 #[cfg_attr(feature = "failpoints", serial_test::parallel)]
 async fn index_only_constraint_apply_touches_no_table_data() {

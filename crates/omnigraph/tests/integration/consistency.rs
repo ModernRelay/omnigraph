@@ -1310,7 +1310,7 @@ node Thing {
     }
 }
 
-/// Regression for MR-983: a node-level composite `@unique(a, b)` must be
+/// A node-level composite `@unique(a, b)` must be
 /// enforced as a true composite key, not degraded into independent
 /// single-field checks. Pre-fix, `unique_property_names_for_node` flattened
 /// every constraint group into one property list, so `@unique(source,
@@ -1332,7 +1332,7 @@ node ExternalID {
     let db = helpers::session(Omnigraph::init(uri, schema).await.unwrap());
 
     // Same `source`, different `external_id` → unique on the composite key.
-    // This is the exact repro from MR-983 and must be accepted.
+    // This must be accepted.
     let composite_ok = r#"{"type":"ExternalID","data":{"slug":"a","source":"whatsapp","external_id":"+E.164"}}
 {"type":"ExternalID","data":{"slug":"b","source":"whatsapp","external_id":"pn:12345"}}
 "#;

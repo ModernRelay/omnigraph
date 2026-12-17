@@ -1,4 +1,4 @@
-//! `GraphId` — registry-level identity for a graph in multi-graph mode (MR-668).
+//! `GraphId` — registry-level identity for a graph in multi-graph mode.
 //!
 //! Validation lives in `GraphId::try_from(String)`; nothing else can construct a
 //! `GraphId`. The newtype prevents `graph_id` strings from escaping the storage

@@ -19,7 +19,7 @@ pub const TENANT_ID_MAX_LEN: usize = 64;
 /// Cloud-mode tenant identifier. Validated with the same regex as
 /// `GraphId` so the two interchange syntactically.
 ///
-/// `None` in Cluster mode; the Cloud/OAuth work in MR-956 sets `Some(...)` from
+/// `None` in Cluster mode; a Cloud mode would set `Some(...)` from
 /// the OAuth `org_id` claim. Constructed only via `try_from` so callers
 /// cannot bypass validation.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize)]
@@ -96,7 +96,7 @@ fn tenant_id_regex() -> &'static Regex {
 }
 
 /// Registry HashMap key. Cluster mode populates `tenant_id: None`;
-/// The Cloud/OAuth work in MR-956 populates `tenant_id: Some(...)`.
+/// A Cloud mode would populate `tenant_id: Some(...)`.
 ///
 /// The `Option<TenantId>` field is the **single forward-compatibility seam**
 /// between Cluster and Cloud modes. Every handler reaches the engine via
@@ -117,7 +117,7 @@ impl GraphKey {
         }
     }
 
-    /// Cloud-mode constructor — reserved for MR-956; included here so
+    /// Cloud-mode constructor, reserved; included here so
     /// the seam is visible even though no Cluster-mode code path calls it.
     pub fn cloud(tenant_id: TenantId, graph_id: GraphId) -> Self {
         Self {

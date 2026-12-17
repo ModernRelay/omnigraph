@@ -1223,7 +1223,7 @@ async fn export_route_returns_jsonl_for_branch_snapshot() {
         .unwrap();
     drop(db);
 
-    // MR-723: tokens-without-policy is now default-deny. Install a
+    // Tokens without a policy are denied by default. Install a
     // permit-all policy alongside the bearer token so /export
     // (action=Export) passes Cedar evaluation. The test is exercising
     // export semantics, not policy — the policy is just enough to clear
@@ -2792,6 +2792,81 @@ async fn branch_merge_receipts_keep_own_publication_when_a_later_writer_finishes
                 "neither result construction nor delivery may replay the merge"
             );
         }
+    }
+}
+
+/// The source takes writes while the merge runs. One confirmed after the merge captured
+/// the source must survive `delete_branch`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(branch_merge_pre_return)]
+async fn branch_merge_keeps_a_source_written_during_the_merge_issue_1723() {
+    use omnigraph::seams::catalog::BRANCH_MERGE_PRE_RETURN;
+
+    for outcome in ["fast_forward", "already_up_to_date"] {
+        let (_temp, app) = app_for_loaded_graph().await;
+        let insert = |name: &str| {
+            json_post(
+                "/mutate",
+                &json!({
+                    "query": MUTATION_QUERIES,
+                    "name": "insert_person",
+                    "params": {"name": name, "age": 31},
+                    "branch": "feature"
+                }),
+            )
+        };
+        let create = json_post("/mutate", &json!({"query": "branch create feature"}));
+        let (status, body) = json_response(&app, create).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if outcome == "fast_forward" {
+            let (status, body) = json_response(&app, insert("Merged")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        let request = json_post(
+            "/branches/merge",
+            &json!({"source": "feature", "target": "main", "delete_branch": true}),
+        );
+        let request_app = app.clone();
+        let (start, started) = std::sync::mpsc::channel();
+        let request_thread = std::thread::spawn(move || {
+            started.recv().unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(json_response(&request_app, request))
+        });
+        let hold = Arc::new(omnigraph::seams::Hold::default());
+        let guard = BRANCH_MERGE_PRE_RETURN.install(Arc::new(MergeReturnHold {
+            thread: request_thread.thread().id(),
+            hold: hold.clone(),
+        }));
+        start.send(()).unwrap();
+        hold.wait_until_reached();
+        let (status, confirmed) = json_response(&app, insert("Confirmed")).await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+        hold.release();
+        let (status, receipt) = request_thread.join().unwrap();
+        assert!(!hold.timed_out(), "the test must release the reached hold");
+        drop(guard);
+
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["outcome"], outcome, "{receipt}");
+        assert_eq!(receipt["branch_deleted"], false, "{receipt}");
+        let refusal = &receipt["branch_delete_error_details"];
+        assert_eq!(refusal["code"], "precondition_failed", "{receipt}");
+        let commits = Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/commits?branch=feature"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, commits) = json_response(&app, commits).await;
+        assert_eq!(status, StatusCode::OK, "{commits}");
+        assert_eq!(
+            commits["commits"][0], confirmed["commit"],
+            "the confirmed write is still the head of its branch"
+        );
     }
 }
 
@@ -6037,8 +6112,7 @@ async fn mutate_endpoint_runs_inline_mutation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn load_endpoint_loads_into_existing_branch() {
-    // Canonical bulk-load endpoint (RFC-009 Phase 5). Same wire shape as
-    // /load, no deprecation signal.
+    // The canonical bulk-load endpoint (RFC-009), with no deprecation signal.
     let (_temp, app) = app_for_loaded_graph().await;
     let request = IngestRequest {
         check: None,
@@ -8016,7 +8090,7 @@ async fn ingest_per_actor_admission_cap_returns_429() {
         1,             // per-actor in-flight cap (the fixture under test)
         1_000_000_000, // per-actor byte budget — large so it never bottlenecks
     );
-    // MR-723: install a permit-all policy alongside the bearer token so
+    // Install a permit-all policy alongside the bearer token so
     // /load (action=Change) passes Cedar evaluation. The test is
     // exercising the admission cap, not policy — the policy is just
     // enough to clear the State 3 path so the test reaches workload.

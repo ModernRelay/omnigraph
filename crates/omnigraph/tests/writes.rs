@@ -2,8 +2,7 @@
 //! branch-wide authority token, prepare exact per-table transactions, then
 //! acquire the root-shared schema → branch → sorted-table gates, revalidate,
 //! arm identity-bearing recovery-v9, commit the table effects, and publish once
-//! under the same exact-head/table precondition. (History: this replaced the
-//! removed Run state machine / `__run__` staging branches / RunRecord — MR-771.)
+//! under the same exact-head/table precondition.
 //!
 //! What this file covers:
 //! - No `__run__*` branches are created by load or mutate.
@@ -1419,10 +1418,7 @@ async fn cancelled_mutation_future_leaves_no_state() {
 
     // Cancel-safety property: no graph-level run/staging state remains.
     //
-    // No `__run__` branches can ever be created: the Run state machine
-    // (`begin_run` etc.) was deleted in MR-771 — verified by the build itself,
-    // those symbols no longer exist. Any legacy `__run__*` branch on an
-    // upgraded graph is swept by the v2→v3 manifest migration.
+    // No `__run__` branch can be created, because the Run state machine is gone.
     //
     // (1) The branch list is unchanged: cancellation/completion cannot
     //     synthesize new public branches.
@@ -4384,7 +4380,7 @@ async fn mixed_insert_and_update_on_same_person_coalesces_to_one_merge() {
 
     // One-publish guarantee: manifest version advanced by exactly 1. The graph
     // commit (`graph_commit` + `graph_head` rows) rides the SAME publish CAS as
-    // the table-version rows (RFC-013 Phase 7), so one graph commit is exactly
+    // the table-version rows (RFC-013), so one graph commit is exactly
     // one manifest version bump.
     let post_version = version_main(&db).await.unwrap();
     assert_eq!(
@@ -4433,7 +4429,7 @@ async fn multiple_edge_inserts_coalesce_to_one_fenced_write() {
 
     // One manifest version bump for the two-edge query (atomic publish): the
     // graph commit rides the same publish CAS as the table-version rows
-    // (RFC-013 Phase 7).
+    // (RFC-013).
     let post_version = version_main(&db).await.unwrap();
     assert_eq!(
         post_version,
@@ -4465,7 +4461,7 @@ async fn multi_statement_inserts_publish_exactly_once() {
     .unwrap();
 
     // One manifest version bump: the graph commit rides the same publish CAS
-    // as the table-version rows (RFC-013 Phase 7).
+    // as the table-version rows (RFC-013).
     let post_version = version_main(&db).await.unwrap();
     assert_eq!(
         post_version,
@@ -4792,7 +4788,7 @@ async fn chained_updates_with_overlapping_predicate_respects_intermediate_value_
     );
 
     // One manifest version bump: the graph commit rides the same publish CAS
-    // as the table-version rows (RFC-013 Phase 7).
+    // as the table-version rows (RFC-013).
     let post_version = version_main(&db).await.unwrap();
     assert_eq!(
         post_version,
@@ -4972,7 +4968,7 @@ async fn multi_statement_delete_on_same_node_table() {
     );
     // One manifest version bump: the graph commit (delete-only queries record
     // one too) rides the same publish CAS as the table-version rows
-    // (RFC-013 Phase 7).
+    // (RFC-013).
     let post_version = version_main(&db).await.unwrap();
     assert_eq!(
         post_version,
@@ -5964,7 +5960,7 @@ query chain($repo: String) {
 }
 
 /// A node delete matching no edges cascades a 0-row delete into `edge:Knows`
-/// that commits no Lance version at all (MR-A): the registration keeps its pin,
+/// that commits no Lance version at all: the registration keeps its pin,
 /// no detached version is staged, and the linear HEAD does not move.
 #[tokio::test]
 async fn node_delete_with_no_incident_edges_leaves_no_edge_table_drift() {

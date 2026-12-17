@@ -1481,7 +1481,7 @@ fn local_cli_direct_store_write_is_unpoliced_regardless_of_actor() {
     assert_eq!(allowed["actor_id"], "act-bruno");
 }
 
-// ─── MR-722 PR A: CLI×writer matrix ───────────────────────────────────────
+// ─── CLI×writer matrix ────────────────────────────────────────────────────
 //
 // The change writer is covered above by `local_cli_change_enforces_engine_layer_policy`.
 // These tests extend the engine-layer-policy assertion to the other 6
@@ -1884,7 +1884,7 @@ fn local_cli_actor_flag_records_explicit_actor() {
     assert_eq!(result["actor_id"], "act-bruno");
 }
 
-/// Phase 5 (RFC-005): "applied means serving" — converge a cluster with the
+/// "Applied means serving" (RFC-005): converge a cluster with the
 /// CLI, boot the real omnigraph-server binary with --cluster, and serve the
 /// applied stored query over HTTP with zero omnigraph.yaml involvement.
 #[test]
@@ -2083,7 +2083,7 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
     }
 }
 
-// ---- Comprehensive full-cycle cluster e2e (Phases 1-5 composed) ----
+// ---- Comprehensive full-cycle cluster e2e ----
 
 /// Run a `cluster` subcommand and return its JSON output. Deliberately does
 /// NOT assert a zero exit code: deployment refusals emit structured diagnostics
@@ -2211,8 +2211,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
     let dir = temp.path();
     write_two_graph_cluster(dir);
 
-    // Phase 1-2: declare + record.
-    // Phase 3-4: one apply creates both graphs and publishes the catalog.
+    // One apply creates both graphs and publishes the catalog.
     let converge = cluster_cli(dir, &["apply"]);
     assert_eq!(converge["result"]["converged"], true, "{converge}");
     seed_graph(
@@ -2226,7 +2225,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         "{\"type\":\"Service\",\"data\":{\"name\":\"billing\"}}\n",
     );
 
-    // Phase 5: serve the applied revision.
+    // Serve the applied revision.
     let client = graph_http_client();
     {
         let server = spawn_server_with_cluster(dir);

@@ -32,7 +32,7 @@ pub struct GraphHandle {
     /// `BranchCreateOutput.uri`.
     pub uri: String,
     /// Engine. Reads/writes go directly through `&self` methods on
-    /// `Omnigraph` (no `RwLock` — MR-686 preserved).
+    /// `Omnigraph`, with no `RwLock`.
     pub engine: Arc<Omnigraph>,
     /// Per-graph Cedar policy. `None` means "no policy gate on engine-layer
     /// `_as` writers"; the HTTP-layer `require_bearer_auth` middleware still

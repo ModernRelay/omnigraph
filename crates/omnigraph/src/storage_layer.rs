@@ -1,4 +1,4 @@
-//! Storage trait surface — MR-793.
+//! Storage trait surface.
 //!
 //! `TableStorage` is the engine-internal trait that exposes the
 //! staged-write primitives (`stage_keyed_write`, `stage_overwrite`,
@@ -6,12 +6,8 @@
 //! Graph-table effects commit detached before one manifest publication;
 //! staging never advances Lance HEAD.
 //!
-//! `delete_where` was the final data-write residual until MR-A: Lance 7.0's
-//! `DeleteBuilder::execute_uncommitted` (#6658) made delete a staged write
-//! (`TableStorage::stage_delete` → `commit_staged`), so delete no longer
-//! advances Lance HEAD inline. Pinned Lance's public full-table index
-//! `execute_uncommitted` shape now does the same for BTREE, FTS, and vector
-//! index builds. There is no separate inline-commit storage surface left.
+//! Deletes and full-table index builds are staged writes too, so no storage surface
+//! commits inline.
 //!
 //! The forbidden-API guard test catches direct lance::* misuse outside the
 //! storage layer.
@@ -29,15 +25,6 @@
 //! `pub(crate)` — engine code outside `table_store` cannot reach
 //! through. This aligns with the storage-boundary invariant:
 //! `lance::Dataset` does not appear in trait signatures.
-//!
-//! ## Migration status
-//!
-//! Phases 1a / 2 / 4 / 5 / 6 landed in MR-793 PR #70 (trait scaffolding,
-//! staged primitives, migration of `ensure_indices` / `branch_merge` /
-//! `schema_apply` onto the staged surface). Phase 1b (call-site
-//! conversion) and Phase 9 landed in MR-854, which made `db.storage()`
-//! staged-only. The exact EnsureIndices adapter later retired the final
-//! inline-commit residual. Phase 8 (index reconciler) is tracked as MR-848.
 
 pub(crate) use omnigraph_core::lance_clone;
 
@@ -999,7 +986,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         snapshot: &SnapshotHandle,
     ) -> Result<crate::table_store::StagedTransactionIdentity>;
 
-    /// Stage an overwrite (Operation::Overwrite). MR-793 Phase 2.
+    /// Stage an overwrite (Operation::Overwrite).
     async fn stage_overwrite(
         &self,
         snapshot: &SnapshotHandle,

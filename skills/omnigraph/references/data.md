@@ -242,7 +242,8 @@ Use `--from` for anything you want reviewed before it touches `main`.
 
 Long-lived branches compound merge risk. The usual flow is: create → load →
 verify → `merge --delete-branch`, all in the same session. Source deletion only
-happens after a successful merge publication.
+happens after a successful merge publication, and keeps a branch that took a
+write during the merge (`branch_deleted: false`, code `precondition_failed`).
 
 Deleting a parent branch is supported while descendants remain. Logical deletion
 retains the native history descendants need; only explicit `cleanup` reclaims

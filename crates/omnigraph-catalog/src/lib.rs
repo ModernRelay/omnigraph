@@ -1528,6 +1528,20 @@ decide_seam! {
     pub static BRANCH_DELETE_POST_RETIRED_ROW = ("branch_delete.post_retired_row", BranchDelete, [Fail]);
 }
 
+/// Refuse a delete that names the head it may drop when the branch has another, before
+/// any effect.
+fn refuse_moved_head(branch: &str, expected: Option<&str>, actual: Option<&str>) -> Result<()> {
+    match expected {
+        Some(expected) if actual != Some(expected) => Err(OmniError::PreconditionFailed {
+            branch: branch.to_string(),
+            expected: expected.to_string(),
+            actual: actual.map(str::to_string),
+        }
+        .before_effect()),
+        _ => Ok(()),
+    }
+}
+
 /// Where a create takes its fork point. `MainAtAttempt` is the version of main each
 /// attempt loads, so the row forks from the version it lands beside. `Fixed` is a
 /// version of the source, whose schema contract main's must still be.
@@ -3228,7 +3242,15 @@ impl ManifestCoordinator {
     /// Append the commits the branch `native` itself wrote, buffered or head, to
     /// `__history` in one Append, before its ref is retired. The commits it inherited
     /// stay with the branch that wrote them. A retry appends copies.
-    async fn settle_head_of(&self, control: &Dataset, native: &str, logical: &str) -> Result<()> {
+    ///
+    /// With `expected_head`, refuse before the Append when the branch has another head.
+    async fn settle_head_of(
+        &self,
+        control: &Dataset,
+        native: &str,
+        logical: &str,
+        expected_head: Option<&str>,
+    ) -> Result<()> {
         let records = match self.native_branch.as_deref() == Some(native) {
             true => self.branch_records(),
             false => {
@@ -3241,6 +3263,11 @@ impl ManifestCoordinator {
                     .records()
             }
         };
+        refuse_moved_head(
+            logical,
+            expected_head,
+            Some(&records.head.commit.graph_commit_id),
+        )?;
         self.settle_records(records, native).await
     }
 
@@ -3263,7 +3290,7 @@ impl ManifestCoordinator {
     pub async fn delete_branch(&mut self, name: &str) -> Result<()> {
         if layout::has_branch_rows(self.main_manifest()) {
             return self
-                .delete_branch_by_row(name, None, None)
+                .delete_branch_by_row(name, None, None, None)
                 .await
                 .map_err(OmniError::without_pre_effect_evidence);
         }
@@ -3279,7 +3306,7 @@ impl ManifestCoordinator {
             .ok_or_else(|| OmniError::manifest_not_found(format!("branch '{}' not found", name)))?
             .identifier
             .clone();
-        self.settle_head_of(&ds, &native, name).await?;
+        self.settle_head_of(&ds, &native, name, None).await?;
         self.retire_held_branch(&ds, name, &native, &expected_identifier)
             .await
             // The legacy control also finishes a schema apply, whose caller may already
@@ -3307,7 +3334,8 @@ impl ManifestCoordinator {
     }
 
     /// Delete `name` only if its live identifier is still the one the caller captured
-    /// after taking its gates.
+    /// after taking its gates and, with `expected_head`, only while that commit is its
+    /// head ([`OmniError::PreconditionFailed`] otherwise).
     ///
     /// The coordinator may itself be bound to `name`. It is not refreshed here: the
     /// caller discards it after the delete, and a refresh of a just-deleted ref would
@@ -3317,8 +3345,9 @@ impl ManifestCoordinator {
         &mut self,
         name: &str,
         expected_identifier: &lance::dataset::refs::BranchIdentifier,
+        expected_head: Option<&str>,
     ) -> Result<()> {
-        self.delete_branch_through(name, expected_identifier, None)
+        self.delete_branch_through(name, expected_identifier, expected_head, None)
             .await
     }
 
@@ -3331,11 +3360,12 @@ impl ManifestCoordinator {
         &mut self,
         name: &str,
         expected_identifier: &lance::dataset::refs::BranchIdentifier,
+        expected_head: Option<&str>,
         chain: Option<Arc<dyn ManifestBatchPublisher>>,
     ) -> Result<()> {
         if layout::has_branch_rows(self.main_manifest()) {
             return self
-                .delete_branch_by_row(name, Some(expected_identifier), chain)
+                .delete_branch_by_row(name, Some(expected_identifier), expected_head, chain)
                 .await;
         }
         let ds = self
@@ -3345,7 +3375,8 @@ impl ManifestCoordinator {
         let native = resolve_native_manifest_branch(&ds, name)
             .await
             .map_err(OmniError::before_effect)?;
-        self.settle_head_of(&ds, &native, name).await?;
+        self.settle_head_of(&ds, &native, name, expected_head)
+            .await?;
         self.retire_held_branch(&ds, name, &native, expected_identifier)
             .await
     }
@@ -3357,6 +3388,7 @@ impl ManifestCoordinator {
         &mut self,
         name: &str,
         expected_identifier: Option<&lance::dataset::refs::BranchIdentifier>,
+        expected_head: Option<&str>,
         chain: Option<Arc<dyn ManifestBatchPublisher>>,
     ) -> Result<()> {
         let row = BranchRows::decode(self.main_manifest().manifest())?
@@ -3394,6 +3426,9 @@ impl ManifestCoordinator {
                 Err(error) if layout::tree_has_no_head(&error) => false,
                 Err(error) => return Err(OmniError::storage(error).before_effect()),
             };
+        if !ready {
+            refuse_moved_head(name, expected_head, None)?;
+        }
         fail(&BRANCH_DELETE_PRE_TOMBSTONE).map_err(OmniError::before_effect)?;
         self.publisher.withdraw_held_version(name, &row.native);
         if ready {
@@ -3413,7 +3448,11 @@ impl ManifestCoordinator {
                 ),
             };
             let ended = branch_publisher
-                .publish_rows(&RowIntent::tombstone(&row.native, &tombstone))
+                .publish_rows(&RowIntent::tombstone(
+                    &row.native,
+                    expected_head,
+                    &tombstone,
+                ))
                 .await?;
             fail(&BRANCH_DELETE_POST_TOMBSTONE)?;
             let records = BranchRecords {

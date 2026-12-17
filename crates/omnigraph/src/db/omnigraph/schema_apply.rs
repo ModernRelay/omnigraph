@@ -207,11 +207,10 @@ pub(super) async fn apply_schema<F>(
 where
     F: FnOnce(&Catalog) -> Result<()>,
 {
-    // Engine-layer policy gate (MR-722 chassis core).
+    // Engine-layer policy gate.
     //
     // Fires BEFORE acquiring the schema-apply lock or doing any other
-    // work. When no PolicyChecker is installed this is a no-op and
-    // the apply path behaves exactly as it did before MR-722. When
+    // work. When no PolicyChecker is installed this is a no-op. When
     // a PolicyChecker IS installed and the actor is None, this is a
     // hard error — see Omnigraph::enforce's docstring for the
     // forget-the-actor-footgun reasoning.
@@ -421,7 +420,7 @@ where
             // addition (every other added constraint plans as
             // UnsupportedChange). It records intent
             // in the desired catalog/IR; the physical index is built off the
-            // critical path by ensure_indices/optimize (iss-848), so the apply
+            // critical path by ensure_indices/optimize, so the apply
             // does no table work for it — a pure metadata change like the two
             // metadata steps below.
             // ExtendEnum is a pure widening (planner-verified superset): every

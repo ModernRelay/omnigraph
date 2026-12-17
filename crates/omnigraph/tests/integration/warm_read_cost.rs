@@ -1,4 +1,4 @@
-//! Cost-budget tests for the warm read path (Fix 1): a warm same-branch read
+//! Cost-budget tests for the warm read path: a warm same-branch read
 //! must perform no manifest or commit-graph opens, measured via the shared
 //! `helpers::cost` harness at the object-store boundary (the LanceDB
 //! IO-counted-test pattern; see docs/dev/testing.md). Guards invariant 15 (read
@@ -56,8 +56,8 @@ fn assert_only_the_branch_probe_head(reads: &[String]) {
 /// freshness probe rides the long-lived handle (which now carries the tracker),
 /// and its HEAD of the held manifest version is the one request recorded, so
 /// this also catches any future warm-handle scan a per-op tracker would miss.
-/// Fails before Fix 1, where the read path re-opens a fresh coordinator and
-/// scans both internal tables.
+/// Fails if the read path re-opens a fresh coordinator and scans both internal
+/// tables.
 #[tokio::test]
 async fn warm_same_branch_read_does_no_resolution_opens() {
     cost_harness(async {
@@ -76,11 +76,10 @@ async fn warm_same_branch_read_does_no_resolution_opens() {
         let (_, head) = out.unwrap();
 
         // A warm same-branch read opens nothing from the internal tables, even at
-        // commit-history depth. Fix 1 reuses the coordinator (no re-open: 0
-        // commit-graph opens, exactly 1 cheap version probe). Fix 2 opens the touched
-        // data table by location+version instead of via the namespace, so the
-        // per-table __manifest scan is gone too. Pre-fix, each of these is a deep scan
-        // of an internal table that grows with commit count.
+        // commit-history depth. The read reuses the coordinator (0 commit-graph
+        // opens, exactly 1 cheap version probe) and opens the touched data table by
+        // location+version, not through the namespace, whose per-table __manifest
+        // scan grows with commit count.
         assert_only_the_probe_head(
             io.manifest_reads,
             "warm same-branch read must not scan __manifest (resolution or per-table)",
@@ -152,10 +151,10 @@ async fn warm_stamp_read_costs_one_version_probe() {
 }
 
 /// A multi-table query (a traversal touching Person, WorksAt, and Company) scans
-/// `__manifest` zero times. Fix 2 opens every touched table by location+version,
-/// so manifest IO no longer scales with the number of tables — pre-Fix-2 each
-/// table cost two full `__manifest` scans (`describe_table` +
-/// `describe_table_version`), which is the "2 tables = 2×" multi-table tax.
+/// `__manifest` zero times. Every touched table is opened by location+version, so
+/// manifest IO does not scale with the number of tables. Through the namespace each
+/// table would cost two full `__manifest` scans (`describe_table` +
+/// `describe_table_version`).
 #[tokio::test]
 async fn multi_table_query_does_no_manifest_scans() {
     cost_harness(async {
@@ -181,8 +180,7 @@ async fn multi_table_query_does_no_manifest_scans() {
 
 /// A warm reader must observe a commit made through another handle (invariant 6,
 /// strong consistency): the version probe detects the advance and refreshes.
-/// Passes before and after Fix 1 (today's cold re-read is always fresh); a
-/// regression guard so the warm-reuse fast path never serves a stale read.
+/// A guard so the warm-reuse fast path never serves a stale read.
 #[tokio::test]
 async fn external_commit_observed_by_warm_reader() {
     let dir = tempfile::tempdir().unwrap();
@@ -658,7 +656,7 @@ async fn thousand_warm_queries_read_no_schema_contract() {
 
 /// A WARM read on a non-main branch (handle synced to that branch) probes only
 /// the held version in that branch's tree, whose name carries the lifetime: no
-/// `__manifest` body, no scan, no witness (Fix 2's branch-owned-table open).
+/// `__manifest` body, no scan, no witness.
 #[tokio::test]
 async fn warm_branch_read_uses_one_ref_witness_without_manifest_scan() {
     cost_harness(async {
@@ -1226,7 +1224,7 @@ async fn assert_cached_borrower_survives_branch_delete(db: &Session, writer: &mu
 /// A non-main branch can be deleted and recreated at the same Lance version
 /// number. Warm branch freshness therefore needs the manifest incarnation, not
 /// just `version()`, or a reader pinned to the old incarnation can serve stale
-/// rows from the deleted branch. This is the correctness guard for Phase 6A.
+/// rows from the deleted branch.
 #[tokio::test]
 async fn warm_read_on_recreated_branch_observes_new_incarnation() {
     let dir = tempfile::tempdir().unwrap();
@@ -1667,17 +1665,15 @@ async fn stale_read_refreshes_manifest_only_when_exact_head_exists() {
     );
 }
 
-// ── Fix 3: held-handle cache — warm repeat reads stop re-opening tables ────────
+// ── Held-handle cache: warm repeat reads do not re-open tables ─────────────────
 //
-// After Fix 1+2 a warm same-branch read still re-opened every touched table per
-// query (the "never warms up" residual). Fix 3 holds the open `Dataset` per
-// `(table, branch, version, e_tag)` (the version-keyed analogue of LanceDB's
-// `DatasetConsistencyWrapper`) and shares one `Session` per graph, so a second
-// identical warm read reuses the handle with zero table opens.
+// The cache holds the open `Dataset` per `(table, branch, version, e_tag)` (the
+// version-keyed analogue of LanceDB's `DatasetConsistencyWrapper`) and one `Session`
+// per graph, so a second identical warm read reuses the handle with zero table opens.
 
 /// Headline: a second identical warm same-branch read does ZERO table opens
 /// (the cold first read opens; the warm repeat serves from the held-handle
-/// cache). Fails before Fix 3, where every read re-opens the table.
+/// cache). Fails if every read re-opens the table.
 #[tokio::test]
 async fn repeat_warm_read_reuses_table_handles() {
     cost_harness(async {
