@@ -70,6 +70,7 @@ use expr::*;
 use scan::*;
 use search::*;
 pub(crate) use typed_value::bind_params;
+pub(crate) use typed_value::check_stored_schema;
 use typed_value::{check_array_type, typed_literal_to_array};
 
 use bind::bind;

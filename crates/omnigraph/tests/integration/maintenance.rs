@@ -1700,6 +1700,7 @@ node Tag {\n    slug: String @key\n}\n";
     .await
     .unwrap();
 
+    let original = helpers::checked_fingerprint(&db, "main").await;
     let commits_before = db.list_commits(None).await.unwrap();
     let head_before = commits_before
         .first()
@@ -1743,6 +1744,10 @@ node Tag {\n    slug: String @key\n}\n";
         doc.fragments_added
     );
     assert!(tag.committed(), "plain table compaction must be published");
+    let compacted = helpers::checked_fingerprint(&db, "main").await;
+    assert_ne!(original.commit_id, compacted.commit_id);
+    assert_eq!(original.graph_digest, compacted.graph_digest);
+    assert_eq!(original.types, compacted.types);
 
     // Both productive tables share one graph visibility point. Physical
     // __manifest compaction below may add Lance versions, so lineage is the

@@ -9,13 +9,15 @@ use datafusion::prelude::{Expr, col, lit};
 use lance::Dataset;
 use lance::dataset::fragment::FileFragment;
 use lance_table::format::{Fragment, RowIdMeta};
-use lance_table::rowids::read_row_ids;
-use lance_table::rowids::version::{RowDatasetVersionMeta, read_dataset_versions};
+use lance_table::rowids::version::{
+    RowDatasetVersionMeta, RowDatasetVersionSequence, read_dataset_versions,
+};
+use lance_table::rowids::{RowIdSequence, read_row_ids};
 
 use super::candidate_scan::CandidatePlan;
 use super::enumerate::Emit;
 use super::row_compare::rows_equal;
-use crate::error::Result;
+use crate::error::{OmniError, Result};
 use crate::table_store::{
     deletion_file_identical, fragment_data_identical, fragment_deletion_vector,
 };
@@ -55,6 +57,7 @@ pub(crate) async fn row_identity_plan(
         .collect();
 
     let mut metadata_steps = 0u64;
+    let mut remaining = ROW_IDENTITY_ROWS_MAX;
     let mut from_touched: Vec<Fragment> = Vec::new();
     let mut to_touched: Vec<Fragment> = Vec::new();
     let mut from_rows: HashMap<u64, u64> = HashMap::new();
@@ -74,21 +77,17 @@ pub(crate) async fn row_identity_plan(
                 continue;
             }
         }
-        if !live_row_stamps(to_fragment, &mut to_rows).await? {
+        if !live_row_stamps(to_fragment, &mut to_rows, &mut remaining).await? {
             crate::instrumentation::record_candidate_fragment_metadata_steps(metadata_steps);
             return Ok(None);
         }
         to_touched.push(to_fragment.metadata().clone());
         if let Some(from_fragment) = paired {
-            if !live_row_stamps(from_fragment, &mut from_rows).await? {
+            if !live_row_stamps(from_fragment, &mut from_rows, &mut remaining).await? {
                 crate::instrumentation::record_candidate_fragment_metadata_steps(metadata_steps);
                 return Ok(None);
             }
             from_touched.push(from_fragment.metadata().clone());
-        }
-        if from_rows.len() + to_rows.len() > ROW_IDENTITY_ROWS_MAX {
-            crate::instrumentation::record_candidate_fragment_metadata_steps(metadata_steps);
-            return Ok(None);
         }
     }
     for (id, from_fragment) in &from_fragments {
@@ -96,15 +95,11 @@ pub(crate) async fn row_identity_plan(
             continue;
         }
         metadata_steps += 1;
-        if !live_row_stamps(from_fragment, &mut from_rows).await? {
+        if !live_row_stamps(from_fragment, &mut from_rows, &mut remaining).await? {
             crate::instrumentation::record_candidate_fragment_metadata_steps(metadata_steps);
             return Ok(None);
         }
         from_touched.push(from_fragment.metadata().clone());
-        if from_rows.len() + to_rows.len() > ROW_IDENTITY_ROWS_MAX {
-            crate::instrumentation::record_candidate_fragment_metadata_steps(metadata_steps);
-            return Ok(None);
-        }
     }
     crate::instrumentation::record_candidate_fragment_metadata_steps(metadata_steps);
 
@@ -119,16 +114,17 @@ pub(crate) async fn row_identity_plan(
             }
             None => to_candidates.push(*row_id),
         }
+        if to_candidates.len() > ROW_IDENTITY_CANDIDATE_MAX {
+            return Ok(None);
+        }
     }
     for row_id in from_rows.keys() {
         if !to_rows.contains_key(row_id) {
             from_candidates.push(*row_id);
+            if from_candidates.len() > ROW_IDENTITY_CANDIDATE_MAX {
+                return Ok(None);
+            }
         }
-    }
-    if from_candidates.len() > ROW_IDENTITY_CANDIDATE_MAX
-        || to_candidates.len() > ROW_IDENTITY_CANDIDATE_MAX
-    {
-        return Ok(None);
     }
     from_candidates.sort_unstable();
     to_candidates.sort_unstable();
@@ -146,8 +142,12 @@ pub(crate) async fn row_identity_plan(
 
 /// Append one fragment's live `(_rowid, _row_last_updated_at_version)` pairs,
 /// decoded from its inline metadata with the deletion vector applied; `false`
-/// when either sequence is absent, spilled, undecodable or short.
-async fn live_row_stamps(fragment: &FileFragment, rows: &mut HashMap<u64, u64>) -> Result<bool> {
+/// when either sequence is unavailable or the interval exceeds its bounds.
+async fn live_row_stamps(
+    fragment: &FileFragment,
+    rows: &mut HashMap<u64, u64>,
+    remaining: &mut usize,
+) -> Result<bool> {
     let meta = fragment.metadata();
     let Some(RowIdMeta::Inline(row_id_bytes)) = meta.row_id_meta.as_ref() else {
         return Ok(false);
@@ -176,10 +176,30 @@ async fn live_row_stamps(fragment: &FileFragment, rows: &mut HashMap<u64, u64>) 
             return Ok(false);
         }
     }
-    if row_ids.len() != stamps.len() {
+    append_stamps(&row_ids, &stamps, rows, remaining)
+}
+
+/// A single compressed run can expand past the limit. Charge the live
+/// rows of both sides against one budget before growing either map.
+fn append_stamps(
+    row_ids: &RowIdSequence,
+    stamps: &RowDatasetVersionSequence,
+    rows: &mut HashMap<u64, u64>,
+    remaining: &mut usize,
+) -> Result<bool> {
+    let count = row_ids.len();
+    if count != stamps.len() || count > *remaining as u64 {
         return Ok(false);
     }
-    rows.extend(row_ids.iter().zip(stamps.versions()));
+    rows.reserve(count as usize);
+    for (id, stamp) in row_ids.iter().zip(stamps.versions()) {
+        if rows.insert(id, stamp).is_some() {
+            return Err(OmniError::manifest_internal(format!(
+                "duplicate live stable row ID {id} in change discovery"
+            )));
+        }
+    }
+    *remaining -= count as usize;
     Ok(true)
 }
 
@@ -257,4 +277,28 @@ pub(crate) async fn verify_emit_agreement(
         describe(Some(expected)),
         describe(Some(actual))
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stamp_budget_is_shared_and_duplicate_live_ids_fail_closed() {
+        let mut remaining = 3;
+        let mut before = HashMap::new();
+        let mut after = HashMap::new();
+        let ids = RowIdSequence::from(0..2);
+        let stamps = RowDatasetVersionSequence::from_uniform_row_count(2, 17);
+        assert!(append_stamps(&ids, &stamps, &mut before, &mut remaining).unwrap());
+        assert!(!append_stamps(&ids, &stamps, &mut after, &mut remaining).unwrap());
+        assert_eq!(remaining, 1);
+        assert_eq!(after.capacity(), 0);
+
+        let id = RowIdSequence::from(1..2);
+        let stamp = RowDatasetVersionSequence::from_uniform_row_count(1, 18);
+        assert!(append_stamps(&id, &stamp, &mut before, &mut remaining).is_err());
+        assert!(append_stamps(&id, &stamp, &mut after, &mut remaining).unwrap());
+        assert_eq!(remaining, 0);
+    }
 }

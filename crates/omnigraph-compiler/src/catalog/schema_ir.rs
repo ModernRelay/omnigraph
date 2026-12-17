@@ -1309,8 +1309,61 @@ pub fn schema_ir_hash(ir: &SchemaIR) -> Result<String> {
 /// Project accepted identity authority back to canonical source semantics.
 /// This never allocates or reconstructs identities from names.
 pub fn schema_shape_from_ir(ir: &SchemaIR) -> Result<SchemaShape> {
+    project_shape(ir, ir.system_columns())
+}
+
+/// Identity-free comparison of accepted catalogs. Project roles before
+/// canonicalizing constraints so legacy and current spellings agree. Only
+/// the runtime key tuple has an observable order (it determines entity IDs).
+pub fn logical_schema_shape(catalog: &super::Catalog) -> Result<SchemaShape> {
+    let invalid = || CompilerError::Catalog("ambiguous fingerprint schema".into());
+    let ir = catalog.bound_schema_ir().ok_or_else(invalid)?;
+    let mut shape = project_shape(ir, SYSTEM_COLUMNS_META)?;
+    let restore_key =
+        |constraints: &mut Vec<Constraint>, key: Option<&[String]>, edge: bool| -> Result<()> {
+            *constraints = super::schema_shape::canonical_constraints(constraints);
+            let mut found = false;
+            for constraint in constraints {
+                let Constraint::Key(members) = constraint else {
+                    continue;
+                };
+                let mut tuple = key.ok_or_else(invalid)?.to_vec();
+                if edge {
+                    let [src, dst, ..] = tuple.as_mut_slice() else {
+                        return Err(invalid());
+                    };
+                    if src != catalog.system_columns.src || dst != catalog.system_columns.dst {
+                        return Err(invalid());
+                    }
+                    *src = SYSTEM_COLUMNS_META.src.into();
+                    *dst = SYSTEM_COLUMNS_META.dst.into();
+                }
+                let mut sorted = tuple.clone();
+                sorted.sort();
+                if found || sorted != *members {
+                    return Err(invalid());
+                }
+                *members = tuple;
+                found = true;
+            }
+            if found != key.is_some() {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+    for node in &mut shape.nodes {
+        let ty = catalog.node_types.get(&node.name).ok_or_else(invalid)?;
+        restore_key(&mut node.constraints, ty.key.as_deref(), false)?;
+    }
+    for edge in &mut shape.edges {
+        let ty = catalog.edge_types.get(&edge.name).ok_or_else(invalid)?;
+        restore_key(&mut edge.constraints, ty.key.as_deref(), true)?;
+    }
+    Ok(shape)
+}
+
+fn project_shape(ir: &SchemaIR, system_columns: SystemColumns) -> Result<SchemaShape> {
     validate_schema_ir(ir)?;
-    let system_columns = ir.system_columns();
     let interfaces = ir
         .interfaces
         .iter()

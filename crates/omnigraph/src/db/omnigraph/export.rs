@@ -724,19 +724,47 @@ fn describe_ranged_blob_cells(
     Ok(())
 }
 
-/// One Blob cell classified from its descriptor: decided without payload I/O,
-/// or managed and read from its column's batched read.
-enum ClassifiedBlobCell {
-    Decided(Option<LogicalBlobValue>),
-    Managed { length: u64 },
+/// Logical cell before transport encoding. A managed payload is verified
+/// against its descriptor; external references never enter the payload reader.
+pub(super) enum BlobCell {
+    Null,
+    External(crate::blob::ExternalBlobRef),
+    Managed(bytes::Bytes),
 }
 
 /// One Blob column of a [`BlobRowReader`]: its classified cells in row order
 /// and the batched read of its managed cells, in the same order.
-struct BlobColumnRows<'a> {
+pub(super) struct BlobColumnRows<'a> {
     name: &'a str,
-    cells: std::vec::IntoIter<ClassifiedBlobCell>,
+    cells: std::vec::IntoIter<crate::blob::BlobDescriptor>,
     payloads: crate::table_store::ManagedBlobPayloads<'a>,
+}
+
+impl BlobColumnRows<'_> {
+    pub(super) async fn next_cell(&mut self) -> Result<BlobCell> {
+        use crate::blob::BlobDescriptor;
+        let cell = self.cells.next().ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "Blob column '{}' has no row left in its batch",
+                self.name
+            ))
+        })?;
+        Ok(match cell {
+            BlobDescriptor::Null => BlobCell::Null,
+            BlobDescriptor::Managed { length } => {
+                BlobCell::Managed(self.payloads.next(length).await?)
+            }
+            BlobDescriptor::External {
+                uri,
+                offset,
+                length,
+            } => BlobCell::External(crate::blob::ExternalBlobRef {
+                uri,
+                offset,
+                length,
+            }),
+        })
+    }
 }
 
 /// The Blob values of one batch, produced row by row. Every cell of every
@@ -763,6 +791,22 @@ impl<'a> BlobRowReader<'a> {
         properties: &'a std::collections::HashSet<String>,
         ranged: RangedExternalBlobs,
     ) -> Result<Self> {
+        Self::open_with_buffers(source_ds, batch, row_ids, properties, ranged, |_| {
+            Ok(crate::storage_layer::BLOB_READ_IO_BUFFER_BYTES)
+        })
+        .await
+    }
+
+    /// Classify and admit every column before opening the first stream.
+    /// Set Lance's physical read budget to the admitted size for each column.
+    pub(super) async fn open_with_buffers(
+        source_ds: &Dataset,
+        batch: &RecordBatch,
+        row_ids: &[u64],
+        properties: &'a std::collections::HashSet<String>,
+        ranged: RangedExternalBlobs,
+        mut buffer_for: impl FnMut(&[crate::blob::BlobDescriptor]) -> Result<u64>,
+    ) -> Result<Self> {
         let mut names = properties.iter().map(String::as_str).collect::<Vec<_>>();
         names.sort_unstable();
         let mut classified = Vec::with_capacity(names.len());
@@ -775,13 +819,13 @@ impl<'a> BlobRowReader<'a> {
                         "expected blob descriptions for export column '{name}'"
                     ))
                 })?;
-            classified.push((
-                name,
-                classify_blob_cells(name, descriptions, row_ids, ranged)?,
-            ));
+            let (cells, managed_row_ids) =
+                classify_blob_cells(name, descriptions, row_ids, ranged)?;
+            let buffer = buffer_for(&cells)?;
+            classified.push((name, cells, managed_row_ids, buffer));
         }
         let mut columns = Vec::with_capacity(classified.len());
-        for (name, (cells, managed_row_ids)) in classified {
+        for (name, cells, managed_row_ids, buffer) in classified {
             columns.push(BlobColumnRows {
                 name,
                 cells: cells.into_iter(),
@@ -789,11 +833,16 @@ impl<'a> BlobRowReader<'a> {
                     source_ds,
                     name,
                     managed_row_ids,
+                    buffer,
                 )
                 .await?,
             });
         }
         Ok(Self { columns })
+    }
+
+    pub(super) fn columns(&mut self) -> impl Iterator<Item = (&'a str, &mut BlobColumnRows<'a>)> {
+        self.columns.iter_mut().map(|column| (column.name, column))
     }
 
     /// The next row's Blob values by property, each a one-row column.
@@ -802,21 +851,16 @@ impl<'a> BlobRowReader<'a> {
     ) -> Result<HashMap<String, Vec<Option<LogicalBlobValue>>>> {
         let mut values = HashMap::with_capacity(self.columns.len());
         for column in &mut self.columns {
-            let cell = column.cells.next().ok_or_else(|| {
-                OmniError::manifest_internal(format!(
-                    "Blob column '{}' has no row left in its batch",
-                    column.name
-                ))
-            })?;
-            let value = match cell {
-                ClassifiedBlobCell::Decided(value) => value,
-                ClassifiedBlobCell::Managed { length } => {
-                    let bytes = column.payloads.next(length).await?;
-                    Some(LogicalBlobValue::Text(format!(
-                        "base64:{}",
-                        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
-                    )))
+            let value = match column.next_cell().await? {
+                BlobCell::Null => None,
+                BlobCell::External(reference) if reference.whole_object_uri().is_ok() => {
+                    Some(LogicalBlobValue::Text(reference.uri))
                 }
+                BlobCell::External(reference) => Some(LogicalBlobValue::RangedExternal(reference)),
+                BlobCell::Managed(bytes) => Some(LogicalBlobValue::Text(format!(
+                    "base64:{}",
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+                ))),
             };
             values.insert(column.name.to_string(), vec![value]);
         }
@@ -1188,51 +1232,38 @@ fn classify_blob_cells(
     descriptions: &StructArray,
     row_ids: &[u64],
     ranged: RangedExternalBlobs,
-) -> Result<(Vec<ClassifiedBlobCell>, Vec<u64>)> {
+) -> Result<(Vec<crate::blob::BlobDescriptor>, Vec<u64>)> {
     let decoder = crate::blob::BlobDescriptorDecoder::try_new(descriptions)?;
     let mut cells = Vec::with_capacity(row_ids.len());
     let mut managed_row_ids = Vec::new();
 
     for (row, row_id) in row_ids.iter().enumerate() {
-        cells.push(match decoder.classify(row)? {
-            crate::blob::BlobDescriptor::Null => ClassifiedBlobCell::Decided(None),
-            crate::blob::BlobDescriptor::Managed { length } => {
-                managed_row_ids.push(*row_id);
-                ClassifiedBlobCell::Managed { length }
-            }
-            crate::blob::BlobDescriptor::External {
-                uri,
-                offset,
-                length,
-            } => {
-                // Descriptor-preserving: never open or probe a caller-owned
-                // object merely to reproduce the stored reference. A bare URI
-                // reloads as the whole object, so a ranged descriptor is
-                // refused or described, never widened.
-                let reference = crate::blob::ExternalBlobRef {
-                    uri,
-                    offset,
-                    length,
+        let cell = decoder.classify(row)?;
+        match &cell {
+            crate::blob::BlobDescriptor::Managed { .. } => managed_row_ids.push(*row_id),
+            crate::blob::BlobDescriptor::External { offset, length, .. }
+                if ranged == RangedExternalBlobs::Refuse && (*offset != 0 || length.is_some()) =>
+            {
+                let refused = crate::blob::RangedExternalBlob {
+                    offset: *offset,
+                    length: *length,
                 };
-                ClassifiedBlobCell::Decided(Some(match (reference.whole_object_uri(), ranged) {
-                    (Ok(_), _) => LogicalBlobValue::Text(reference.uri),
-                    (Err(_), RangedExternalBlobs::Describe) => {
-                        LogicalBlobValue::RangedExternal(reference)
-                    }
-                    (Err(refused), RangedExternalBlobs::Refuse) => {
-                        return Err(OmniError::manifest(format!(
-                            "export cannot represent {refused} in '{column_name}': export writes an external Blob as a bare URI, which reloads as the whole object"
-                        )));
-                    }
-                }))
+                return Err(OmniError::manifest(format!(
+                    "export cannot represent {refused} in '{column_name}': export writes an external Blob as a bare URI, which reloads as the whole object"
+                )));
             }
-        });
+            _ => {}
+        }
+        cells.push(cell);
     }
 
     Ok((cells, managed_row_ids))
 }
 
-fn named_string_column<'a>(batch: &'a RecordBatch, field_name: &str) -> Result<&'a StringArray> {
+pub(super) fn named_string_column<'a>(
+    batch: &'a RecordBatch,
+    field_name: &str,
+) -> Result<&'a StringArray> {
     let column = batch.column_by_name(field_name).ok_or_else(|| {
         OmniError::manifest_internal(format!("missing column '{}' in export batch", field_name))
     })?;
