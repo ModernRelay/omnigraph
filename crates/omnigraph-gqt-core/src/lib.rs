@@ -2448,7 +2448,6 @@ const SECTION_KINDS: [&str; 19] = [
     "seam",
 ];
 
-/// Whether a section header names the `--- branches` fixture section.
 fn is_branches_section(name: &str) -> bool {
     name == "branches" || name.starts_with("branches ")
 }

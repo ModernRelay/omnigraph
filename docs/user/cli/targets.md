@@ -122,8 +122,8 @@ of an opaque standalone token. A new invocation can observe source rotation.
 
 Exec uses an absolute executable path and argv, never a shell. Timeout is `1s`–`120s`, default `30s`; stdout and
 stderr are each bounded to 64 KiB. The helper receives one version-1 JSON request on stdin with purpose, endpoint,
-`interactive: false` and applicable identity constraints. It returns one object with `version: 1`,
-`credential: {type: bearer, token: ...}` and optional RFC 3339 `expires_at`. Unknown fields, expired results and
+`interactive: false` and, where they apply, `audience`, `organization_id`, `cluster_id` and `cluster_incarnation`. It must exit nonzero
+on failure and must not write a credential to stderr. On success it returns one object with `version: 1`, `credential: {type: bearer, token: ...}` and optional RFC 3339 `expires_at`. Unknown fields, expired results and
 unsupported types refuse.
 Expiry is rechecked before authenticated dispatch, including after discovery. Renewal can precede submission but never
 replay a mutation. Managed control and data credentials have independent expiry times. Without expiry the result is

@@ -5602,8 +5602,6 @@ fn dependency_entries(
     entries
 }
 
-/// v1 is independent of the production engine and planner: its source never
-/// names the engine's modules (`engine::`) or the planner crate.
 #[test]
 fn reference_engine_source_names_neither_the_engine_nor_the_planner() {
     let files = sibling_crate_files(&engine_src_root(), REFERENCE_ENGINE)

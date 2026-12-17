@@ -44,7 +44,6 @@ use crate::table_store::CapturedSource;
 use crate::validate::load::{JudgedSide, LoadAdmission, RepeatRule, Report, WriteJudge};
 use crate::validate::plan::{WriteTable, judgment_rank, node_type_spec};
 
-/// Result of a load operation.
 #[derive(Debug, Clone, Default)]
 pub struct LoadResult {
     /// Branch the load landed on (`"main"` when no branch was given).

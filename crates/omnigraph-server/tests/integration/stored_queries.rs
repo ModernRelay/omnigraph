@@ -1189,7 +1189,6 @@ async fn invoke_stored_mutation_graph_commit_precondition_issue_365() {
     );
     assert_eq!(body["precondition_failure"]["expected"], json!(stale_head));
 
-    // Current head passes and commits.
     let current_head = head_commit_id(&app).await;
     let (status, body) = json_response(
         &app,

@@ -7,9 +7,7 @@ A graph write becomes visible at its branch's `__manifest` publication. The
 published table references and accepted schema contract are complete together;
 normal open never installs a contract from root files. No writer arms a
 recovery sidecar, classifier, roll-forward, rollback, `Restore` compensation or
-recovery audit ([RFC 0067](../rfcs/0067-detached-table-commits.md)). Table pins
-are not promoted onto linear history
-([Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md)). Ordinary open neither starts nor resumes a storage
+recovery audit. Table pins are not promoted onto linear history. Ordinary open neither starts nor resumes a storage
 conversion and refuses a graph that carries a pending one; the offline
 `omnigraph upgrade` owns it ([Pending storage conversion](#pending-storage-conversion)).
 

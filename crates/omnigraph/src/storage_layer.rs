@@ -441,7 +441,6 @@ impl SnapshotHandle {
         self.inner.version().version
     }
 
-    /// Whether the underlying dataset uses stable row IDs.
     pub fn uses_stable_row_ids(&self) -> bool {
         self.inner.manifest.uses_stable_row_ids()
     }

@@ -2,13 +2,13 @@
 rfc: "2026-12-15-logical-graph-fingerprints"
 title: "Logical graph fingerprints"
 track: maintainer
-status: draft
+status: accepted
 implementation: partial
 authors:
   - aaltshuler
 created: 2026-12-15
-updated: 2026-12-15
-discussion: null
+updated: 2026-12-17
+discussion: https://github.com/ModernRelay/omnigraph/pull/1709
 supersedes: []
 superseded_by: []
 blocked_on: []
@@ -476,3 +476,6 @@ restarts earns its additional storage and invalidation cost.
 - 2026-12-15 — Retained the selected commit's ancestry for incremental
   reads, deferred lineage checks until a pin changes and refined Blob and
   tree accounting. The benchmark now compares pinned commits with UUIDs.
+- 2026-12-17 — Accepted the embedded read and its in-process reuse rules.
+  The full scan defines equality. The release benchmark remains open,
+  including the 10× goal for warm reads at 5% churn.

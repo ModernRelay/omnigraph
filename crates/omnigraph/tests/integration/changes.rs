@@ -636,7 +636,6 @@ async fn filter_by_op_skips_unwanted_operations() {
     .await
     .unwrap();
 
-    // Filter to Insert only
     let filter = ChangeFeedScope {
         ops: Some(vec![ChangeOpKind::Insert]),
         ..Default::default()
@@ -728,7 +727,6 @@ async fn diff_after_merge_reports_actual_changes() {
         person_inserts.iter().map(|c| &c.id).collect::<Vec<_>>()
     );
 
-    // Bob's update should be detected
     assert!(
         !person_updates.is_empty() || !person_inserts.is_empty(),
         "Should detect Bob's age update or Eve's insert"

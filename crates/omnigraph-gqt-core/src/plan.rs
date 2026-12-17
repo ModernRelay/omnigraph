@@ -1,5 +1,5 @@
 //! The `--- expect plan` section: assertions over the plan a query step runs
-//! under, checked against the engine's explain document (RFC 0068) without
+//! under, checked against the engine's explain document without
 //! executing the query. Each line names one fact of one node; nothing is
 //! compared as rendered text.
 //!
@@ -3036,7 +3036,6 @@ mod tests {
         assert!(parse_plan_body(&[(0, "validation scope everything")]).is_err());
     }
 
-    /// The eligibility claim reads the ranked scan's declared placement.
     #[test]
     fn eligibility_claims_read_the_ranked_scans_placement() {
         let explain = json!({"physical_plan": {"node": "Scan", "table": "node:Doc", "binding": "d",

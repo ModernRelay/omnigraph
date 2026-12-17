@@ -12,7 +12,7 @@
 //! instead, inside whatever lock the engine holds at that point, until the
 //! session's next entry is due. A request no entry names runs at once.
 //!
-//! Nothing drives the paused clock (RFC 0045 §Concurrent block): while a
+//! Nothing drives the paused clock: while a
 //! session waits on the script the runtime idles, and tokio moves the clock
 //! only to the earliest pending timer (a request sleeping its modeled cost,
 //! a commit backoff) and never while a task of the runtime's blocking pool

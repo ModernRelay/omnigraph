@@ -111,13 +111,11 @@ pub(super) fn refusal_data(code: ErrorCode, effects: DispositionEffects, message
     json!({ "error": body })
 }
 
-/// Whether `message` answers the request `id`.
 pub(super) fn answers(message: &Value, id: &Value) -> bool {
     message.get("id") == Some(id)
         && (message.get("result").is_some() || message.get("error").is_some())
 }
 
-/// The protocol version a request names in its `_meta`.
 pub(super) fn meta_protocol_version(message: &Value) -> Option<&str> {
     message
         .get("params")?

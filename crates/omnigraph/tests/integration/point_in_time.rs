@@ -825,8 +825,6 @@ async fn run_query_at_multiple_versions_sees_correct_state() {
     assert!(cur_names.contains(&"Frank".to_string()));
 }
 
-// ─── Tabular × Delete node ─────────────────────────────────────────────────
-
 #[tokio::test]
 async fn tabular_delete_node_invisible_at_historical_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -860,8 +858,6 @@ async fn tabular_delete_node_invisible_at_historical_version() {
     assert_eq!(current.num_rows(), 3);
     assert!(!cur_names.contains(&"Charlie".to_string()));
 }
-
-// ─── Traversal × Delete edge ───────────────────────────────────────────────
 
 #[tokio::test]
 async fn traversal_delete_edge_invisible_at_historical_version() {
@@ -911,8 +907,6 @@ async fn traversal_delete_edge_invisible_at_historical_version() {
     );
 }
 
-// ─── Negation (AntiJoin) × Insert ──────────────────────────────────────────
-
 #[tokio::test]
 async fn negation_insert_shrinks_antijoin_result() {
     let dir = tempfile::tempdir().unwrap();
@@ -955,8 +949,6 @@ query hire($from: String, $to: String) {
     assert!(!cur_names.contains(&"Charlie".to_string()));
 }
 
-// ─── Negation (AntiJoin) × Delete edge ─────────────────────────────────────
-
 #[tokio::test]
 async fn negation_delete_edge_grows_antijoin_result() {
     let dir = tempfile::tempdir().unwrap();
@@ -996,8 +988,6 @@ query fire($from: String) {
     let cur_names = collect_column_strings(current.batches(), "p.name");
     assert!(cur_names.contains(&"Alice".to_string()));
 }
-
-// ─── Filtered × Update (value enters/exits filter) ─────────────────────────
 
 #[tokio::test]
 async fn filtered_update_entity_crosses_filter_boundary() {
@@ -1045,8 +1035,6 @@ async fn filtered_update_entity_crosses_filter_boundary() {
     assert!(cur_names.contains(&"Bob".to_string()));
     assert!(cur_names.contains(&"Charlie".to_string()));
 }
-
-// ─── Multi-hop traversal × Insert ──────────────────────────────────────────
 
 #[tokio::test]
 async fn multi_hop_traversal_historical_version() {
@@ -1106,8 +1094,6 @@ query fof($name: String) {
     assert!(cur_names.contains(&"Eve".to_string()));
 }
 
-// ─── Traversal × Delete node (cascade removes edges) ───────────────────────
-
 #[tokio::test]
 async fn traversal_delete_node_cascade_removes_edges() {
     let dir = tempfile::tempdir().unwrap();
@@ -1153,8 +1139,6 @@ async fn traversal_delete_node_cascade_removes_edges() {
     let cur_names = collect_column_strings(current.batches(), "f.name");
     assert_eq!(cur_names, vec!["Charlie"]);
 }
-
-// ─── Branch isolation for point-in-time ────────────────────────────────────
 
 #[tokio::test]
 async fn branch_point_in_time_isolated_from_main() {
@@ -1226,8 +1210,6 @@ async fn branch_point_in_time_isolated_from_main() {
     assert!(feat_names.contains(&"Frank".to_string()));
     assert!(!feat_names.contains(&"Eve".to_string()));
 }
-
-// ─── Multi-step version chain: insert → update → delete ────────────────────
 
 #[tokio::test]
 async fn four_version_chain_insert_update_delete() {

@@ -129,7 +129,6 @@ pub(crate) async fn live_named_branches(main: &Dataset) -> Result<Vec<LiveBranch
 /// How many branches a listing reads at once.
 const BRANCH_DETAIL_READ_CONCURRENCY: usize = 8;
 
-/// One listing of the live graph branches.
 #[derive(Debug, Clone)]
 pub struct GraphBranchListing {
     /// Every branch with a live row, `main` first and the rest by name.

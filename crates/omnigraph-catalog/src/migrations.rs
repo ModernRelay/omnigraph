@@ -1,47 +1,20 @@
-//! Internal schema versioning for the `__manifest` Lance dataset.
+//! The storage format of the `__manifest` Lance dataset, named by one stamp.
 //!
-//! ## Why this exists
+//! The stamp is `omnigraph:internal_schema_version` in the dataset's schema metadata.
+//! A fresh graph receives it in the commit that creates `__manifest`. What each stamp
+//! added, and what an older binary would misread without the refusal, is at
+//! [`INTERNAL_MANIFEST_SCHEMA_VERSION`] for v1 to v14 and at its own constant from v15.
 //!
-//! The on-disk shape of `__manifest` evolves alongside the engine. This module
-//! is the *single* place where on-disk shape is reconciled with what the binary
-//! expects:
+//! Normal open serves v14 to v20 and converts nothing ([`guard_stamp`]). None requires
+//! an older row set to be converted, so a branch is read at the stamp it has. Both RFC
+//! 0040 system column vintages (`id`/`src`/`dst` and `__id`/`__src`/`__dst`) live under
+//! every served stamp; the vintage is read from the schema IR, never from the stamp.
 //!
-//! - One constant `INTERNAL_MANIFEST_SCHEMA_VERSION` declares the shape this
-//!   binary writes.
-//! - One stamp `omnigraph:internal_schema_version` in the manifest dataset's
-//!   schema-level metadata records the on-disk shape.
-//! - One guard `refuse_if_stamp_unsupported` rejects any graph this binary
-//!   cannot serve — in either direction — with a clear, actionable error.
-//!
-//! ## Served stamps
-//!
-//! Normal open accepts `MIN_SUPPORTED..=CURRENT`, v14 to v20: every served
-//! graph may carry table pins that name a detached Lance version and no
-//! linear one (RFC "Detached-only tables"), which an older binary would
-//! misread as reclaimed history. Both RFC 0040 system column vintages
-//! (`id`/`src`/`dst` and `__id`/`__src`/`__dst`) live under every served
-//! stamp; the vintage is read from the schema IR, never from the stamp. v15
-//! adds row kinds a v14 reader refuses, v16 adds a reserved tag kind a v15
-//! reader would protect forever, v17 adds control-fact rows a v16 reader
-//! refuses, v18 adds the branch rows of main's config map a v17 reader never
-//! reads, v19 permits managed writer claims carrying an admission, and fresh v20 graphs
-//! order destructive cleanup against a release on main. None
-//! requires an older row set to be converted, so a branch below
-//! v18 is read as it is. A publish under this binary stamps a v14 or v15
-//! branch 16 in its CAS and writes back the stamp of any other branch
-//! ([`stamp_after_publish`]); only `omnigraph upgrade`'s stamp-only route
-//! raises a branch above 16. Normal open never converts: a v8, v9 or v13
-//! standalone root is converted by the offline `omnigraph upgrade`, whose
-//! intent, receipts and fence live here; a graph at any other stamp below
-//! v14 is rebuilt by export and load, and normal open refuses a graph that
-//! carries a pending storage-upgrade intent.
-//! Fresh graphs receive their stamp atomically in the manifest Create commit.
-//!
-//! ## Forward-version protection
-//!
-//! A stamp *higher* than this binary's version triggers a clear "upgrade
-//! omnigraph first" error. An old binary cannot clobber a newer schema by
-//! silently treating "unknown stamp" as "missing stamp".
+//! A publish raises a v14 or v15 branch to 16 and writes back the stamp of any other
+//! branch ([`stamp_after_publish`]). Above 16 only the stamp-only route of
+//! `omnigraph upgrade` raises a branch. The same command converts a v8, v9 or v13
+//! standalone root offline, and its intent, receipts and fence live here. Every other
+//! graph below v14 is rebuilt by export and load.
 
 use std::collections::{HashMap, HashSet};
 
@@ -58,163 +31,66 @@ use crate::legacy::LegacyPlan;
 use crate::record::RECORD_COLUMN;
 use crate::state::{SchemaContractHead, SchemaContractRow};
 
-/// The internal schema version this binary writes for a new-vintage graph and
-/// the ceiling it serves.
+/// The stamp a fresh graph is born at, and the highest this binary serves.
 ///
-/// History:
-/// - v1 — implicit (pre-stamp). `__manifest.object_id` carried no
-///   `lance-schema:unenforced-primary-key` annotation.
-/// - v2 — `__manifest.object_id` carries the unenforced-PK annotation,
-///   engaging Lance's bloom-filter conflict resolver at commit time.
-/// - v3 — one-time sweep of legacy `__run__<id>` staging branches left on the
-///   `__manifest` dataset by the pre-v0.4.0 Run state machine.
-/// - v4 — RFC-013 Phase 7 folds graph lineage into `__manifest` as
-///   `graph_commit`/`graph_head` rows written in the publish CAS (no
-///   `_graph_commits.lance`).
-/// - v5 — RFC-028 adds non-zero stable-table/incarnation identity columns;
-///   table registration, version, tombstone, fold, OCC, and physical paths are
-///   keyed by that immutable identity rather than the mutable table alias.
-/// - v6 — RFC-023 makes every node/edge physical table keyed by exactly its
-///   non-null `id` field using Lance's unenforced-primary-key metadata. The
-///   annotation is present at dataset creation and preserved by overwrites;
-///   older graphs cross this immutable boundary by export/init/load rebuild.
-/// - v7 — RFC-0062 re-keys `__manifest` registration and tombstone rows on
-///   `(identity, manifest_version)`, the `__manifest` version that wrote the
-///   row, carried as the row key's trailing segment, and projects a table's
-///   current registration by the greatest manifest version instead of the
-///   greatest per-native-ref Lance version. The unreleased v7–v19 stamps of the
-///   rejected MemWAL experiment never shipped; v7 is reused.
-/// - v8 — native graph refs retain ancestry through versioned retirement metadata.
-///   Old readers must refuse rather than expose retired refs as live branches.
-/// - v9 — RFC-0040 spells the system columns `__id`/`__src`/`__dst`, freeing
-///   `id`, `src`, `dst` for user properties. Stamped on every graph created
-///   with the new spellings; a v8 graph keeps the legacy spellings and its
-///   stamp. RFC 0040 Rollout step 3 defines the v8 → v9 upgrade.
-/// - v10 — RFC 0067 lets a table registration name a detached Lance version
-///   (`omnigraph.staged_version`, `omnigraph.transaction_uuid`) whose linear
-///   target is published before it exists. An older binary would open the
-///   absent target and misdiagnose a pending pin as reclaimed history, so
-///   the stamp refuses it before any open. Both system column vintages are
-///   stamped v10; the stamp no longer encodes the vintage.
-/// - v11 — RFC "Detached-only tables": a pin is never promoted, so
-///   `published_dataset_version` names no Lance version and a table's history
-///   is its chain of detached commits. A registration carries
-///   `omnigraph.last_linear_version`, the highest linear version a v10 pin
-///   reached; rows at or below it keep the v10 twin rule, rows above it open
-///   their detached version directly. A v10 binary would read a v11 pin's
-///   target as reclaimed history, so the stamp refuses it before any open.
-/// - v12 — the `__manifest` rows are stored as `object_id`, `object_type` and
-///   one packed `record` struct (`record.rs`); `base_objects` is dropped.
-/// - v13 — the schema contract is one live `schema_contract` row in main's
-///   `__manifest`: the `.pg` source and the IR text in the `schema_source`
-///   and `schema_ir` columns beside `record`, the IR hash and the identity
-///   version and domain in the row's `metadata`. A publish that applies a
-///   schema replaces the row in the same commit as the table rows and the
-///   head. A v12 binary would open a v13 graph without reading the row, so
-///   the stamp refuses it before any open.
+/// v1 to v13 are no longer served, but a stamp found on disk still needs a meaning.
+/// v15 and later are described at their own constants.
 ///
-/// - v14 — a branch's `__manifest` holds the current state, the head commit
-///   and a byte-bounded buffer of its latest ancestors; older commits are
-///   immutable Lance files under `__history` (`history.rs`), addressed by
-///   the commit id, and each commit names its archived schema content under
-///   `__history/schemas/`. A v13 binary would read the buffer as the whole
-///   history, so the stamp refuses it before any open. Two unreleased
-///   prototype layouts used the stamps 14 and 15 in development trees before
-///   the layouts here took them; neither shipped and neither has a
-///   conversion route.
+/// - v1: written before stamps existed. `object_id` has no unenforced primary key.
+/// - v2: `object_id` is the unenforced primary key, which engages Lance's bloom-filter
+///   conflict resolver at commit time.
+/// - v3: the legacy `__run__<id>` staging branches are swept from `__manifest`.
+/// - v4: graph lineage is rows of `__manifest`, written in the publish CAS, in place of
+///   `_graph_commits.lance` (RFC-013).
+/// - v5: rows and physical paths are keyed by the stable table and incarnation ids, not
+///   by the mutable table alias (RFC-028).
+/// - v6: every node and edge table has exactly its non-null `id` as Lance's unenforced
+///   primary key, set when the dataset is created (RFC-023).
+/// - v7: registration and tombstone rows are keyed by `(identity, manifest_version)`, and
+///   the greatest manifest version is a table's current registration (RFC-0062).
+/// - v8: a retired native ref keeps its ancestry in retirement metadata. An older binary
+///   would list it as a live branch.
+/// - v9: the system columns are spelled `__id`/`__src`/`__dst`, which frees `id`, `src`
+///   and `dst` for user properties (RFC-0040). v8 keeps the legacy spellings.
+/// - v10: a registration may name a detached Lance version whose linear target is not
+///   written yet (RFC 0067). An older binary would open the absent target and report
+///   reclaimed history. From here on one stamp covers both vintages.
+/// - v11: a pin is never promoted (RFC "Detached-only tables"). A row above
+///   `omnigraph.last_linear_version` opens its detached version directly, and a row at
+///   or below it keeps the v10 rule. A v10 binary would report such a pin as reclaimed
+///   history.
+/// - v12: a row is `object_id`, `object_type` and one packed `record` struct
+///   (`record.rs`).
+/// - v13: the schema contract is one `schema_contract` row in main's `__manifest`,
+///   replaced in the commit that applies the schema. A v12 binary would not read it.
+/// - v14: a branch's `__manifest` holds the current state, the head commit and a
+///   byte-bounded buffer of its latest ancestors. Older commits and schema texts are
+///   immutable objects under `__history` (`history.rs`). A v13 binary would read the
+///   buffer as the whole history.
 ///
-/// - v15 — a branch's `__manifest` also holds the block registry: one
-///   `history_block` row per released first-parent run (the block, its slot
-///   range, the generation of its first slot and that slot's parent) and one
-///   `history_merge` row per merge commit in a released run, kept in
-///   fragments of their own that a publish names again instead of rewriting
-///   (`commit.rs`); the packed record gains `block_id`, `first_slot` and
-///   `last_slot`. A v14 binary refuses the rows' type, so the stamp refuses
-///   it before any open. A v14 graph is served as it is: each branch is
-///   stamped 15 by its first publish under this binary, in the CAS that
-///   writes the first rows, and nothing is converted offline. The same stamp
-///   fences the one other thing a v14 binary cannot interpret: the reserved
-///   `unpublished_<commit id>` tags that name a detached `__manifest` version
-///   holding an unpublished graph commit (RFC "Unpublished graph commits"),
-///   whose head row carries the proposal's captured clock `M + 1` rather than
-///   its physical version; a v14 binary would retain such a tag forever and
-///   refuse to delete its branch. `as commit` is refused on a v14 ref and
-///   never advances a stamp; `omnigraph upgrade` stamps a v14 graph's live
-///   refs 15 without waiting for a publish.
-///
-/// - v16 — a branch's `__manifest` may also be addressed by the reserved
-///   `unattached_<root>_<commit id>` tags that name a detached version
-///   holding an unattached graph branch (RFC "Unattached graph branches"):
-///   a complete snapshot under a version 2 candidate property, never
-///   publishable, dropped or expired with the head it captured. The rows a
-///   v15 binary reads are unchanged, but it would protect such a tag as a
-///   user tag forever and refuse to retire its branch, so the stamp refuses
-///   it before any open. A v15 graph is served as it is: each branch is
-///   stamped 16 by its first publish under this binary or by `omnigraph
-///   upgrade`'s stamp-only route, and `as unattached branch` is refused on a
-///   ref below 16, naming that upgrade.
-///
-/// - v17 — a branch's `__manifest` may also hold control facts: rows that
-///   change no `table` row and no schema contract and record no graph commit
-///   (RFC "Graph access and cross-process writes"). The first kind is the
-///   `writer_epoch` row, at most one per version, its payload in `metadata`
-///   as the `schema_contract` row's is; only a claim of the branch's writer
-///   epoch writes or raises it. A v16 binary refuses the row's type, so the
-///   stamp refuses it before any open.
-///   This is the first stamp no publication raises a branch to: a publish
-///   writes back the stamp it loaded, a v14 or v15 branch still taking 16 at
-///   its first publish, and only `omnigraph upgrade`'s stamp-only route
-///   stamps a served graph's live refs 17, with every process on the graph
-///   stopped. A graph this binary creates is born at 17.
-///
-/// - v18 — a branch's existence is a `branch` row in main's version file:
-///   `omnigraph.branch.<native>` in the config map, holding the lifetime
-///   identifier, the parent, the fork point, the creation time and the
-///   creating attempt's id, retired as the value `-` by `branch delete`, and
-///   a tree's chain ends with `omnigraph.tombstone` (RFC "Branch existence in
-///   the catalog"). Below it a branch's existence is Lance's ref file under
-///   `_refs/branches/`, and the binary writes no row. Like v17 it is raised
-///   only by `omnigraph upgrade`'s stamp-only route, which writes main's rows
-///   beside its stamp.
-///
-/// - v19 — a managed branch claim records the owning cluster ledger's
-///   generation in the writer epoch row. A v18 reader rejects that unknown
-///   payload field. Older graph stamps retain their existing row shape.
-///
-/// - v20 — cleanup's irreversible retention decisions are config facts on main.
-///   A graph is created at this stamp; older roots cannot establish a release by
-///   raising their stamp.
-///
-/// v1–v13 graphs are not served by this binary (see `MIN_SUPPORTED`); the
-/// history is kept for provenance and to document what each stamp value meant.
-/// A v8, v9 or v13 standalone root reaches v19 through the offline
-/// `omnigraph upgrade`, which also stamps a served standalone graph's live refs v19.
+/// Unreleased experiments used some of the stamps 7 to 19 for other layouts. None
+/// shipped, and none has a conversion route.
 pub const INTERNAL_MANIFEST_SCHEMA_VERSION: u32 = 20;
 
-/// Normal open serves formats 14 to 20: a v15 row set is a v14 row set plus
-/// registry rows, a v16 row set is a v15 row set, a v17 row set is a v16 row
-/// set plus control-fact rows and a v18 row set is a v17 row set plus the
-/// config-map rows, so a branch below 18 is read as it is, and a v14 or v15
-/// branch is stamped 16 by its first publish. A v8, v9 or v13 standalone root
-/// is converted by the offline `omnigraph upgrade`; a graph at any other lower
-/// stamp, and a cluster-managed graph, is rebuilt by export and load.
+/// The lowest stamp normal open serves. Every later format only adds row kinds, record
+/// fields, tags or config entries to this one, so an older branch is read as it is.
 pub const MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION: u32 = 14;
 
-/// The first stamp whose `__manifest` versions may hold cold block registry
-/// fragments, which a publish names again instead of rewriting (`commit.rs`).
+/// v15: the block registry, `history_block` and `history_merge` rows kept in cold
+/// fragments that a publish names again instead of rewriting (`commit.rs`). A v14
+/// binary refuses the row types.
 pub(crate) const BLOCK_REGISTRY_STAMP: u32 = 15;
 
-/// The first stamp whose `__manifest` may carry an unpublished graph commit.
+/// v15 also admits the reserved `unpublished_<commit id>` tag, which names a detached
+/// `__manifest` version holding an unpublished graph commit (RFC "Unpublished graph
+/// commits"). A v14 binary would keep such a tag forever and refuse to delete its
+/// branch.
 pub const UNPUBLISHED_COMMITS_STAMP: u32 = 15;
 
-/// Whether a ref stamped `stamp` may hold, read or publish an unpublished
-/// graph commit. A served stamp below it names the explicit upgrade.
 pub fn supports_unpublished_commits(stamp: u32) -> bool {
     stamp >= UNPUBLISHED_COMMITS_STAMP
 }
 
-/// Refuse an unpublished-commit operation on a ref stamped below
-/// [`UNPUBLISHED_COMMITS_STAMP`].
 pub fn require_unpublished_commits(stamp: u32) -> Result<()> {
     if supports_unpublished_commits(stamp) {
         return Ok(());
@@ -227,19 +103,16 @@ pub fn require_unpublished_commits(stamp: u32) -> Result<()> {
     )))
 }
 
-/// The first stamp whose `__manifest` may carry an unattached graph branch
-/// (RFC "Unattached graph branches"): a v15 binary would protect its
-/// `unattached_` tag as a user tag forever.
+/// v16: the reserved `unattached_<root>_<commit id>` tag names a detached `__manifest`
+/// version holding an unattached graph branch (RFC "Unattached graph branches"). The
+/// rows are unchanged, but a v15 binary would protect the tag as a user tag forever and
+/// refuse to retire its branch.
 pub const UNATTACHED_BRANCHES_STAMP: u32 = 16;
 
-/// Whether a ref stamped `stamp` may hold, read, extend or drop an unattached
-/// graph branch. A served stamp below it names the explicit upgrade.
 pub fn supports_unattached_branches(stamp: u32) -> bool {
     stamp >= UNATTACHED_BRANCHES_STAMP
 }
 
-/// Refuse an unattached-branch operation on a ref stamped below
-/// [`UNATTACHED_BRANCHES_STAMP`].
 pub fn require_unattached_branches(stamp: u32) -> Result<()> {
     if supports_unattached_branches(stamp) {
         return Ok(());
@@ -252,20 +125,15 @@ pub fn require_unattached_branches(stamp: u32) -> Result<()> {
     )))
 }
 
-/// The first stamp whose `__manifest` may carry a control fact, a row that
-/// changes no `table` row and no schema contract and records no graph commit
-/// (RFC "Graph access and cross-process writes"): a v16 binary refuses the
-/// row's type. It is also the first stamp no publication raises a branch to;
-/// `omnigraph upgrade`'s stamp-only route does.
+/// v17: control facts, rows that change no `table` row and no schema contract and
+/// record no graph commit, the `writer_epoch` row among them (RFC "Graph access and
+/// cross-process writes"). A v16 binary refuses the row's type.
 pub const CONTROL_FACTS_STAMP: u32 = 17;
 
-/// Whether a `__manifest` version stamped `stamp` may hold a control fact.
 pub(crate) fn supports_control_facts(stamp: u32) -> bool {
     stamp >= CONTROL_FACTS_STAMP
 }
 
-/// Refuse to write a control fact on a ref stamped below
-/// [`CONTROL_FACTS_STAMP`], naming the explicit upgrade.
 pub(crate) fn require_control_facts(stamp: u32) -> Result<()> {
     if supports_control_facts(stamp) {
         return Ok(());
@@ -278,23 +146,24 @@ pub(crate) fn require_control_facts(stamp: u32) -> Result<()> {
     )))
 }
 
-/// The first stamp whose main `__manifest` records every branch as a `branch`
-/// row in its version file's config map and whose trees carry a tombstone
-/// (RFC "Branch existence in the catalog"): below it a branch's existence is
-/// Lance's ref file under `_refs/branches/`, and the binary writes no row.
-/// Like [`CONTROL_FACTS_STAMP`] it is raised only by `omnigraph upgrade`'s
-/// stamp-only route, which writes the rows beside main's stamp.
+/// v18: main's version file records every branch as a `branch` row in its config map,
+/// and a deleted branch's chain ends with a tombstone (RFC "Branch existence in the
+/// catalog", `branch_rows.rs`). Below it a branch exists as Lance's ref file under
+/// `_refs/branches/`. A v17 binary would never read the rows.
 pub const BRANCH_ROWS_STAMP: u32 = 18;
 
-/// First graph format permitting a cluster admission generation on a branch claim.
+/// v19: a managed claim records the cluster admission generation that owns it in the
+/// `writer_epoch` row. A v18 reader rejects the unknown payload field.
 pub const ADMISSION_CLAIM_STAMP: u32 = 19;
 
-/// Fresh roots enforce a completed cleanup release on every admission of a
-/// historical fork or merge pin.
+/// v20: cleanup records its irreversible retention decisions on main, and every
+/// admission of a historical fork or merge pin enforces the completed release
+/// (`cleanup_release.rs`).
 pub const CLEANUP_RELEASE_STAMP: u32 = 20;
 
-/// Existing standalone upgrade routes predate cleanup releases. Only new
-/// roots can establish the absence of earlier destructive work.
+/// The highest stamp `omnigraph upgrade` writes. It stays below
+/// [`CLEANUP_RELEASE_STAMP`], because only new roots can establish the absence of
+/// earlier destructive work.
 pub const IN_PLACE_UPGRADE_TARGET: u32 = ADMISSION_CLAIM_STAMP;
 
 pub(crate) fn require_admission_claim(stamp: u32) -> Result<()> {
@@ -307,16 +176,14 @@ pub(crate) fn require_admission_claim(stamp: u32) -> Result<()> {
     Ok(())
 }
 
-/// Whether a graph whose main is stamped `stamp` records its branches as rows.
+/// `stamp` is main's, whichever branch is asked about.
 pub fn supports_branch_rows(stamp: u32) -> bool {
     stamp >= BRANCH_ROWS_STAMP
 }
 
-/// Refuse to write a branch row or a retired row on a main stamped below
-/// [`BRANCH_ROWS_STAMP`], naming the explicit upgrade. A tombstone is gated
-/// by main's stamp through the delete that publishes it, never by the stamp
-/// of the chain it ends, which a branch forked from a pre-upgrade version of
-/// main carries.
+/// `stamp` is main's. A tombstone is gated by main's stamp too, through the delete that
+/// publishes it, never by the stamp of the chain it ends: a branch forked from a
+/// pre-upgrade version of main carries that version's stamp.
 pub fn require_branch_rows(stamp: u32) -> Result<()> {
     if supports_branch_rows(stamp) {
         return Ok(());
@@ -329,19 +196,16 @@ pub fn require_branch_rows(stamp: u32) -> Result<()> {
     )))
 }
 
-/// The stamp a publish writes over a version it loaded at `loaded`: that
-/// stamp, and 16 for a v14 or v15 branch. No publish raises a branch to
-/// [`CONTROL_FACTS_STAMP`] or above it.
+/// The stamp a publish writes over a version it loaded at `loaded`: 16 for a v14 or v15
+/// branch, else `loaded`. No publish raises a branch to [`CONTROL_FACTS_STAMP`] or
+/// above. Only `omnigraph upgrade` does, with every process on the graph stopped.
 pub(crate) fn stamp_after_publish(loaded: u32) -> u32 {
     loaded.max(CONTROL_FACTS_STAMP - 1)
 }
 
-/// The stamp a fresh graph of the given system column vintage is born with:
-/// CURRENT for both `id`/`src`/`dst` and `__id`/`__src`/`__dst` since v10.
-/// The vintage itself is read from the schema IR's feature set, never from
-/// the stamp; the stamp is the storage-format fence old binaries refuse on.
-/// An unknown vintage is still refused here so a new spelling cannot be born
-/// without a decision about its stamp.
+/// The stamp a fresh graph is born with, the same for both known vintages. An unknown
+/// vintage is refused, so a new spelling cannot be born without a decision about its
+/// stamp.
 pub fn stamp_for_system_columns(system_columns: SystemColumns) -> Result<u32> {
     if system_columns == SYSTEM_COLUMNS_LEGACY || system_columns == SYSTEM_COLUMNS_V3 {
         Ok(INTERNAL_MANIFEST_SCHEMA_VERSION)
@@ -353,21 +217,13 @@ pub fn stamp_for_system_columns(system_columns: SystemColumns) -> Result<u32> {
     }
 }
 
-/// The omnigraph release or exact development build that wrote a given
-/// internal-schema stamp. The
-/// open-refusal uses it to tell an operator exactly which binary to use to
-/// export a graph stamped below `MIN_SUPPORTED` (the export side of the
-/// strand-model upgrade — see `docs/user/operations/upgrade.md`). Ranges are
-/// the release tags that stamped each version (verify with
-/// `git show vX.Y.Z:crates/omnigraph/src/db/manifest/migrations.rs`):
-/// v1 ≤ 0.3.1, v2 0.4.1–0.6.1, v3 0.6.2–0.7.2, v4 0.8.x, v5 was
-/// unreleased (final source commit pinned below), v6 is 0.9.x–0.10.x,
-/// v7 an unreleased development build, v8 and v9 are the two 0.11.x
-/// system column vintages, v16 is 0.14.x and 0.15.0. No release tag stamped
-/// v10 to v13: main
-/// development builds wrote them, each from the day its stamp landed to the
-/// day the next one did, and every such build reports itself as 0.11.0, so
-/// the refusal names the build dates. The fallback keeps this map total.
+/// The release or exact development build that wrote `stamp`, so that a refusal can
+/// tell an operator which binary to export with (`docs/user/operations/upgrade.md`).
+///
+/// A range holds the release tags that stamped the version. Verify one with
+/// `git show vX.Y.Z:<path of this file>`, where the path before 0.12.0 was
+/// `crates/omnigraph/src/db/manifest/migrations.rs`. No release stamped v10 to v13, and
+/// every main build that did reports itself as 0.11.0, so those arms name build dates.
 pub fn release_for_internal_schema_version(stamp: u32) -> &'static str {
     match stamp {
         1 => "0.3.1 or earlier",
@@ -400,19 +256,14 @@ pub fn release_for_internal_schema_version(stamp: u32) -> &'static str {
 
 pub const INTERNAL_SCHEMA_VERSION_KEY: &str = "omnigraph:internal_schema_version";
 
-/// The schema-metadata entry stamping a fresh manifest at `stamp`. Folded into
-/// the Arrow schema of init's `Dataset::write` so the stamp lands in the same
-/// Lance commit that creates `__manifest` — the atomic-birth half of the
-/// torn-init fix (the other half is `guard_stamp`'s absent arm).
+/// The schema-metadata entry for `stamp`. It goes into the schema of the write itself,
+/// so the stamp lands in the same Lance commit as the version it describes.
 pub(crate) fn stamp_entry(stamp: u32) -> (String, String) {
     (INTERNAL_SCHEMA_VERSION_KEY.to_string(), stamp.to_string())
 }
 
-/// Read the on-disk stamp from `__manifest`'s schema-level metadata for
-/// display surfaces (`omnigraph snapshot`). `None` covers both an absent key
-/// and an unparseable value; the open paths never use this — they go through
-/// `guard_stamp`, which distinguishes those shapes and refuses each with its
-/// own diagnosis instead of flooring to a version.
+/// The stamp, or `None` for an absent or an unparseable one. An open path uses
+/// [`guard_stamp`] instead, which tells the two apart.
 pub fn read_stamp(dataset: &Dataset) -> Option<u32> {
     dataset
         .schema()
@@ -421,26 +272,16 @@ pub fn read_stamp(dataset: &Dataset) -> Option<u32> {
         .and_then(|s| s.parse().ok())
 }
 
-/// The single stamp gate for every open path: read the stamp and refuse
-/// anything this binary cannot serve, with an honest diagnosis for each shape.
+/// The one stamp gate of every open path.
 ///
-/// - A parseable stamp — the ordinary floor/ceiling refusal
-///   (`refuse_if_stamp_unsupported`).
-/// - A stamp key whose value is not a version number — refused naming the
-///   raw value. Never classified as absent: a corrupt stamp must not flow
-///   into the delete-and-re-init advice below.
-/// - No stamp key on a manifest with the modern layout — not a genuine
-///   pre-stamp (v1) manifest, because the RFC-028 identity columns arrived at
-///   v5, after stamping began. This can be an older binary's init interrupted
-///   between the `__manifest` Create commit and its separate stamp commit, or
-///   damaged/externally modified metadata on a graph that progressed further.
-///   Those cases are indistinguishable from the remaining metadata, so the
-///   guard fails closed. Delete-and-re-init is advised only when the operator
-///   independently knows initialization never completed; otherwise the root
-///   must be preserved for investigation or recovery.
-/// - No stamp key on a pre-modern layout — the genuine pre-stamp world:
-///   treated as v1 and refused through the ordinary sub-floor message naming
-///   the 0.3.1 export path.
+/// A stamp that is not a number is refused as corrupt. It never counts as absent,
+/// because an absent stamp can lead to the advice to initialize again.
+///
+/// An absent stamp on a modern layout has two possible causes: an older binary's init
+/// that stopped between the Create commit and its separate stamp commit, or metadata
+/// damaged later. Nothing left on disk tells them apart, so the guard fails closed, and
+/// the message advises a new init only to an operator who knows that init never
+/// completed. An absent stamp on an older layout is a genuine v1 graph.
 pub fn guard_stamp(dataset: &Dataset) -> Result<u32> {
     if dataset.schema().metadata.contains_key(UPGRADE_PENDING_KEY) {
         return Err(OmniError::manifest(recovery_guidance(dataset)));
@@ -474,41 +315,27 @@ pub fn guard_stamp(dataset: &Dataset) -> Result<u32> {
     }
 }
 
-/// Whether `__manifest`'s schema carries the RFC-028 stable-identity columns
-/// (v5+). Distinguishes an unstamped modern manifest (possible interrupted init
-/// or metadata damage) from a genuine pre-stamp v1 store — free, since the
-/// schema is already in memory when the stamp is read.
+/// Whether the schema has the stable-identity columns of v5 or the packed record of
+/// v12. Stamping began before both, so an unstamped graph with either one is not a v1
+/// graph.
 fn manifest_layout_is_modern(dataset: &Dataset) -> bool {
     (dataset.schema().field("stable_table_id").is_some()
         && dataset.schema().field("table_incarnation_id").is_some())
         || dataset.schema().field(RECORD_COLUMN).is_some()
 }
 
-/// Whether this binary serves a `__manifest` stamped `stamp`: the served range
-/// is one predicate, so the upgrade and respelling preflights cannot drift from
-/// the open guard.
 pub(crate) fn guard_row_layout(dataset: &Dataset) -> Result<()> {
     refuse_if_stamp_unsupported(guard_stamp(dataset)?)
 }
 
+/// The served range as one predicate, so that no preflight drifts from the open guard.
 pub fn is_served_stamp(stamp: u32) -> bool {
     (MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION..=INTERNAL_MANIFEST_SCHEMA_VERSION).contains(&stamp)
 }
 
-/// Refuse to open a manifest whose stamp this binary cannot serve — in either
-/// direction — with a clear, actionable path. Shared by every open path (the
-/// read-write open guard, the read-only open guard, and the publisher), so a new
-/// stamp-reading caller gets the floor and the ceiling together and cannot
-/// half-enforce.
-///
-/// - `stamp > CURRENT`: the graph was written by a newer binary — upgrade omnigraph.
-/// - `is_upgrade_source(stamp)` (v8, v9, v13): a standalone root is converted
-///   by the offline `omnigraph upgrade`; a cluster-managed graph is rebuilt.
-/// - any other `stamp < MIN_SUPPORTED`: the graph was made by an older
-///   omnigraph whose storage format this binary does not read — rebuild via
-///   export/import.
-/// - `MIN_SUPPORTED..=CURRENT` is served as-is and never migrated on open; a
-///   publish writes [`stamp_after_publish`].
+/// Refuse a stamp outside the served range, in either direction, and name the way out:
+/// a newer omnigraph, the offline `omnigraph upgrade`, or export and load. Every open
+/// path shares it, so a caller cannot enforce the floor without the ceiling.
 pub fn refuse_if_stamp_unsupported(stamp: u32) -> Result<()> {
     if stamp > INTERNAL_MANIFEST_SCHEMA_VERSION {
         return Err(OmniError::manifest(format!(
@@ -570,8 +397,7 @@ pub const MAX_BRANCHES: usize = 1024;
 #[doc(hidden)]
 pub const MAX_INTENT_BYTES: usize = 1024 * 1024;
 
-/// The one protocol this binary runs, as the intent carries it; every source
-/// format converts under it.
+/// The one protocol this binary runs, for every source format; the intent records it.
 #[doc(hidden)]
 pub const UPGRADE_PROTOCOL: u32 = 6;
 
@@ -587,10 +413,8 @@ pub enum UpgradeSource {
 }
 
 impl UpgradeSource {
-    /// Every source, oldest first.
     pub const ALL: [Self; 3] = [Self::Stamp8, Self::Stamp9, Self::Stamp13];
 
-    /// The stamp the live heads of this source carry.
     pub const fn stamp(self) -> u32 {
         match self {
             Self::Stamp8 => 8,
@@ -599,18 +423,15 @@ impl UpgradeSource {
         }
     }
 
-    /// The source whose live heads are stamped `stamp`, if the upgrade converts one.
     pub fn from_stamp(stamp: u32) -> Option<Self> {
         Self::ALL.into_iter().find(|source| source.stamp() == stamp)
     }
 
-    /// Whether the contract is a row of `__manifest` (13) or the root objects (8, 9).
     pub const fn contract_in_row(self) -> bool {
         matches!(self, Self::Stamp13)
     }
 }
 
-/// The stamps the upgrade converts from, oldest first.
 #[doc(hidden)]
 pub const UPGRADE_SOURCE_FORMATS: [u32; 3] = [
     UpgradeSource::Stamp8.stamp(),
@@ -618,7 +439,7 @@ pub const UPGRADE_SOURCE_FORMATS: [u32; 3] = [
     UpgradeSource::Stamp13.stamp(),
 ];
 
-/// Whether a standalone root stamped `stamp` is converted by the upgrade.
+/// For a standalone root only: a cluster-managed graph is rebuilt by export and load.
 #[doc(hidden)]
 pub fn is_upgrade_source(stamp: u32) -> bool {
     UpgradeSource::from_stamp(stamp).is_some()
@@ -638,9 +459,8 @@ pub struct SourceBranch {
     pub parent_version: u64,
 }
 
-/// A live ref of the source the upgrade retires once main is fenced, as the
-/// branch delete that created it would have: the `__schema_apply_lock__` ref
-/// a 0.11.x schema apply did not release.
+/// The `__schema_apply_lock__` ref that a 0.11.x schema apply did not release. The
+/// upgrade retires it once main is fenced.
 #[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -649,9 +469,8 @@ pub struct SourceLock {
     pub identity: BranchIdentifier,
 }
 
-/// What the fence binds: the live refs at their source versions, main last,
-/// the refs retired after the fence, the schema contract and the plan of the
-/// legacy objects.
+/// What the fence binds. `branches` holds the live refs at their source versions, main
+/// last, and `retire` the refs retired after the fence.
 #[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -669,9 +488,9 @@ pub struct UpgradeIntent {
     pub legacy: LegacyPlan,
 }
 
-/// The identity and the exact texts of main's schema contract at the fence,
-/// and the name of its archive under `__history/schemas/`, written before the
-/// fence: a fenced rerun reads the contract from there.
+/// The identity and the hashes of the exact texts of main's schema contract at the
+/// fence. `content_sha256` names its archive under `__history/schemas/`, which is
+/// written before the fence: a fenced rerun reads the contract from there.
 #[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -722,9 +541,8 @@ fn valid_sha256(hash: &str) -> bool {
 }
 
 impl UpgradeIntent {
-    /// Refuse an intent this binary cannot own: another route, a legacy
-    /// layout version it does not know, or pins that do not name one main
-    /// last among distinct live refs.
+    /// Refuse an intent this binary cannot own: another route, an unknown legacy layout
+    /// version, or pins that do not name one main last among distinct live refs.
     pub fn validate(&self) -> Result<()> {
         let known = LegacyLayout::CURRENT.version;
         if self.legacy.layout.version != known {
@@ -781,8 +599,8 @@ impl UpgradeIntent {
     }
 }
 
-/// The intent under [`UPGRADE_PENDING_KEY`], `None` when `dataset` carries no
-/// key. An intent this binary cannot own is an error, never `None`.
+/// `None` when `dataset` carries no [`UPGRADE_PENDING_KEY`]. An intent this binary
+/// cannot own is an error, never `None`.
 #[doc(hidden)]
 pub fn intent_from(dataset: &Dataset) -> Result<Option<UpgradeIntent>> {
     let Some(json) = dataset.schema().metadata.get(UPGRADE_PENDING_KEY) else {
@@ -887,17 +705,16 @@ pub fn branch_completed(
     Ok(true)
 }
 
-/// The stamp alone: one metadata-only transaction that stamps a ref `target`,
-/// keeping every other key and every row (the stamp-only route).
+/// The stamp-only route: one metadata-only commit that stamps a ref `target` and keeps
+/// every other key and every row.
 #[doc(hidden)]
 pub fn stamp_operation(target: u32) -> Operation {
     stamp_rows_operation(target, Vec::new())
 }
 
-/// The stamp commit of main that raises it to [`BRANCH_ROWS_STAMP`]: the
-/// stamp in the schema metadata and `rows`, one `branch` row per live ref and
-/// one retired row per retired ref, in the config map (RFC "Branch existence
-/// in the catalog" §Upgrade); keeps every other key and every row.
+/// [`stamp_operation`] for main when it crosses [`BRANCH_ROWS_STAMP`]. `rows` are the
+/// config entries written in the same commit: one `branch` row per live ref and one
+/// retired row per retired ref (RFC "Branch existence in the catalog" §Upgrade).
 #[doc(hidden)]
 pub fn stamp_rows_operation(target: u32, rows: Vec<(String, String)>) -> Operation {
     let config_updates = (!rows.is_empty()).then(|| UpdateMap {
@@ -917,8 +734,7 @@ pub fn stamp_rows_operation(target: u32, rows: Vec<(String, String)>) -> Operati
     }
 }
 
-/// The fence: one metadata-only transaction that stamps main `target` and
-/// sets the intent, keeping every other key and every row.
+/// The fence: the stamp and the intent land on main in one metadata-only commit.
 #[doc(hidden)]
 pub fn fence_operation(intent: String, target: u32) -> Operation {
     Operation::UpdateConfig {
@@ -944,19 +760,13 @@ pub async fn set_stamp(dataset: &mut Dataset, version: u32) -> Result<()> {
     Ok(())
 }
 
-/// Test-only: force the on-disk internal-schema stamp to `version`. The minimal
-/// seam used to synthesize a sub-CURRENT graph and assert the open path refuses
-/// it. Its callers are the refusal tests here and in the engine, so it compiles
-/// only under `test` or the `test-util` feature.
-/// It changes the metadata only: the rows keep the current layout under the
-/// new stamp, which is enough for the guard, which reads the stamp alone.
+/// Synthesize a graph of another format. Only the stamp changes and the rows keep the
+/// current layout, which is enough for the guard: it reads the stamp alone.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn set_stamp_for_test(dataset: &mut Dataset, version: u32) -> Result<()> {
     set_stamp(dataset, version).await
 }
 
-/// Test-only: overwrite the internal-schema stamp with a raw (possibly
-/// non-numeric) value. Used to pin `guard_stamp`'s unreadable-stamp arm.
 #[cfg(test)]
 pub async fn set_raw_stamp_for_test(dataset: &mut Dataset, value: &str) -> Result<()> {
     dataset
@@ -966,9 +776,8 @@ pub async fn set_raw_stamp_for_test(dataset: &mut Dataset, value: &str) -> Resul
     Ok(())
 }
 
-/// Test-only: strip the internal-schema stamp entirely, synthesizing the torn
-/// state a pre-atomic-stamp binary left when init died between the `__manifest`
-/// Create commit and the stamp commit. Used to pin `guard_stamp`'s absent arm.
+/// The state an older binary left when its init died between the Create commit and the
+/// stamp commit.
 #[cfg(test)]
 pub async fn remove_stamp_for_test(dataset: &mut Dataset) -> Result<()> {
     let remaining: Vec<(String, String)> = dataset
@@ -990,9 +799,6 @@ pub async fn remove_stamp_for_test(dataset: &mut Dataset) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The guard accepts exactly the served range, one stamp since v10 that
-    /// both system column vintages are born with, and refuses anything below
-    /// the floor or above the ceiling.
     #[test]
     fn unsupported_guard_accepts_exactly_the_supported_range() {
         assert_eq!(stamp_for_system_columns(SYSTEM_COLUMNS_LEGACY).unwrap(), 20);
@@ -1121,8 +927,6 @@ mod tests {
         assert!(future.contains("upgrade omnigraph"), "got: {future}");
     }
 
-    /// A publish writes back the stamp it loaded and raises a v14 or v15
-    /// branch to 16, never any branch to the control-fact stamp or above it.
     #[test]
     fn v17_a_publish_writes_back_the_loaded_stamp_with_a_floor_of_16() {
         assert_eq!(
@@ -1139,8 +943,6 @@ mod tests {
         );
     }
 
-    /// The branch-row stamp follows the control-fact stamp; a chain below it
-    /// holds no row, and the refusal names the upgrade that writes them.
     #[test]
     fn v18_branch_rows_need_their_stamp() {
         assert_eq!(BRANCH_ROWS_STAMP, CONTROL_FACTS_STAMP + 1);
@@ -1157,9 +959,6 @@ mod tests {
         assert!(require_branch_rows(BRANCH_ROWS_STAMP).is_ok());
     }
 
-    /// The refusal names the release line that wrote each stamp so an operator
-    /// knows which binary to use for the export step; unknown stamps fall back
-    /// without panicking.
     #[test]
     fn release_names_the_writing_line_for_each_stamp() {
         assert_eq!(release_for_internal_schema_version(3), "0.6.2 to 0.7.2");
@@ -1187,7 +986,6 @@ mod tests {
             release_for_internal_schema_version(99),
             "an unrecognized older release"
         );
-        // The sub-CURRENT refusal embeds the named release.
         let err = refuse_if_stamp_unsupported(3).unwrap_err().to_string();
         assert!(err.contains("0.6.2 to 0.7.2"), "got: {err}");
         assert!(err.contains("omnigraph export"), "got: {err}");
