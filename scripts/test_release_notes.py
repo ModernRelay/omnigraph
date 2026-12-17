@@ -680,6 +680,10 @@ class ReleaseNotesTests(unittest.TestCase):
                     ("[registry](../rfcs/)", True),
                     ("[registry](../rfcs/README.md)", True),
                     (f"[design]({notes.REPOSITORY}/blob/main/docs/rfcs/0045-gq-logic-tests.md)", True),
+                    ("[design](https://raw.githubusercontent.com/ModernRelay/omnigraph/main/docs/rfcs/0045-gq-logic-tests.md)", True),
+                    ("[template](../rfcs/NNNN-title.md)", True),
+                    ("[Rust RFC](https://rust-lang.github.io/rfcs/2000-const-generics.html)", False),
+                    ("[malformed](http://[bad)", False),
                     (f"`{link}`\n\n```md\n{link}\n```", False),
                 ):
                     with self.subTest(text=text):

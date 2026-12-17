@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
 from markdown_links import link_targets
 
@@ -160,6 +160,20 @@ def heading_anchors_text(text: str) -> set[str]:
     return anchors
 
 
+OWN_RFC_URL = re.compile(
+    r"(?:https?:)?//(?:www\.github|github|raw\.githubusercontent)\.com"
+    r"/ModernRelay/omnigraph/[^?#]*\bdocs/rfcs(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+
+
+def names_own_rfc(source: Path, destination: str) -> bool:
+    if OWN_RFC_URL.match(destination):
+        return True
+    path = re.split(r"[?#]", destination, maxsplit=1)[0]
+    return (source.parent / path).resolve().is_relative_to(ROOT / "docs" / "rfcs")
+
+
 def check_links(files: list[Path], errors: list[str]) -> None:
     anchor_cache: dict[Path, set[str]] = {}
     for source in files:
@@ -167,7 +181,7 @@ def check_links(files: list[Path], errors: list[str]) -> None:
         user_page = source.is_relative_to(ROOT / "docs" / "user")
         for line, raw in local_link_targets(text):
             destination = markdown_destination(raw)
-            if user_page and "rfcs" in urlsplit(destination).path.split("/"):
+            if user_page and names_own_rfc(source, destination):
                 errors.append(
                     f"{source.relative_to(ROOT)}:{line}: user pages must not link to RFCs: {raw}"
                 )
