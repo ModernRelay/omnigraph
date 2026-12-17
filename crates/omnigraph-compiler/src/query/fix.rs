@@ -1,12 +1,12 @@
-//! Apply the fixes the compiler prints (the query language RFC, section 6, "The
-//! respelling map" and "Canonical forms"): `omnigraph lint --fix`, and every
-//! test or instrument that respells a source, share this one loop.
+//! Test-only replay of compiler suggestions against an in-memory copy of a
+//! query. The migration and refusal laws check the result against the hand
+//! rewrite and measure convergence. No file or registry access.
 //!
 //! The loop has no rules of its own. Each pass compiles the source
 //! ([`check_source_all`]): while it is refused, the pass applies the edits
 //! of every refusal's printed suggestion; once it compiles, the pass applies
 //! the edit of every canonical form lint names whose fix keeps the typed IR
-//! (`L203`, `L206` to `L216`). The two rows-equal rewrites, `L204` and
+//! as classified by the canonical form. The rows-equal rewrites `L204` and
 //! `L205`, are the author's choice and never applied. A pass applies a
 //! maximal set of suggestions whose edits do not overlap, whole suggestions
 //! only, first in source order winning; a suggestion left out reappears in
@@ -23,8 +23,6 @@
 //! [`MAX_FIX_PASSES`] passes, does not converge, and nothing is written.
 
 use std::collections::{BTreeMap, HashSet};
-
-use serde::Serialize;
 
 use crate::catalog::Catalog;
 use crate::query::canonical::source_canonical_forms;
@@ -43,8 +41,7 @@ pub struct FixOptions {
 }
 
 /// How the loop ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixStatus {
     /// The source compiles and names no canonical form: nothing to apply.
     Unchanged,
@@ -59,7 +56,7 @@ pub enum FixStatus {
 }
 
 /// What the loop did to one source.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixReport {
     pub status: FixStatus,
     /// The passes that applied edits.
@@ -69,17 +66,14 @@ pub struct FixReport {
     pub applied: BTreeMap<String, usize>,
     /// The part of `applied` printed for review: read these changes before
     /// relying on the fixed source.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub applied_for_review: BTreeMap<String, usize>,
     /// The refusals standing when the loop stopped: for `unfixed`, those
     /// with no applicable fix; for `does_not_converge`, every refusal of the
     /// last pass. Their positions count into the text that pass compiled,
     /// the original source when `stopped_at_pass` is 0.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unfixed: Vec<QueryDiagnostic>,
     /// The pass that stopped the loop, counting from 0, for a status that
     /// writes nothing.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped_at_pass: Option<usize>,
 }
 

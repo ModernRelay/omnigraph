@@ -1,12 +1,12 @@
 # issue: none
 # notes: GQ 2 blocks among the elements that name a variable a later element binds: GQ 2 correlated a
-# notes: block only on the names bound before it, so the block's name was its own. `lint --fix` keeps the block at
+# notes: block only on the names bound before it, so the block's name was its own. The suggested edit keeps the block at
 # notes: its place as a test, which correlates the same way, binds the name inside it, and the rewrite answers
 # notes: as GQ 2 did.
 # notes: The hand rewrite is crates/omnigraph-gqt/cases/fix_keeps_a_block_independent_of_a_later_binding.gqt.
 
-# notes: The hand rewrite of crates/omnigraph-gqt/gq-2/fix_keeps_a_block_independent_of_a_later_binding.gqt, each step the text `lint --fix
-# notes: --review-fixes` writes for the GQ 2 step: the same rows, which the Cross-Version Comparison
+# notes: The hand rewrite of crates/omnigraph-gqt/gq-2/fix_keeps_a_block_independent_of_a_later_binding.gqt, each step applying
+# notes: the suggested edits including those requiring review: the same rows, which the Cross-Version Comparison
 # notes: checks against GQ 2, and the same typed IR, which the lint-fix GQ 2 proof checks.
 
 --- runner

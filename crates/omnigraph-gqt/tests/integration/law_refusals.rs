@@ -15,8 +15,8 @@
 //!   one compile pass at once reparses, strictly shrinks the refusals, never
 //!   undoes an earlier pass's edit and reaches a fixed point within three
 //!   passes, over every row and every corpus step that expects a compile
-//!   refusal; where those passes reach a compiling text, the fix driver
-//!   (`lint --fix`) reports the source fixed;
+//!   refusal; where those passes reach a compiling text, the migration
+//!   test reports the source fixed;
 //! - a refusal raised while the query runs (an `E` code) or by the planner
 //!   (a `P` code) is raised by the engine, and the reference interpreter
 //!   refuses a read where the engine does, with the same code
@@ -724,7 +724,7 @@ const INTENDED: &[(&str, &str)] = &[
 /// its edit in the pass that finds it, never only once a fix beside it lands
 /// (an `order` key naming an alias whose spelling the same pass fixes).
 fn driver_fixes(cat: &Catalog, source: &str, repaired: &str) -> Result<(), String> {
-    use omnigraph_compiler::{FixOptions, FixStatus, fix_source};
+    use omnigraph_compiler::query::fix::{FixOptions, FixStatus, fix_source};
     if !check_source_all(cat, repaired).is_empty() {
         return Ok(());
     }
@@ -733,7 +733,7 @@ fn driver_fixes(cat: &Catalog, source: &str, repaired: &str) -> Result<(), Strin
         return Ok(());
     }
     Err(format!(
-        "the printed fixes repair it to\n{repaired}\nbut `lint --fix` stops: {:?}",
+        "the printed fixes repair it to\n{repaired}\nbut the migration test stops: {:?}",
         out.report
     ))
 }
@@ -950,7 +950,7 @@ fn fix_law_sources() -> Vec<(String, bool)> {
 /// The printed fixes reach one fixed point however two refusals of a block
 /// meet: every source of [`fix_law_sources`] either compiles, stops at a
 /// refusal with no fix, or converges, with or without the fixes for review;
-/// and `lint --fix` on what it wrote changes nothing. Two rules whose fixes
+/// and replaying the suggestions changes nothing. Two rules whose fixes
 /// undo each other, one moving a filter into a block's `where` and the other
 /// deleting a `where` that has no element before it, fail here. The rows'
 /// stricter rule, that every pass leaves fewer refusals ([`converge`]), does
@@ -958,7 +958,7 @@ fn fix_law_sources() -> Vec<(String, bool)> {
 /// a refusal of a block inside it, in the same stage.
 #[test]
 fn printed_fixes_reach_one_fixed_point_in_every_block_context() {
-    use omnigraph_compiler::{FixOptions, FixStatus, fix_source};
+    use omnigraph_compiler::query::fix::{FixOptions, FixStatus, fix_source};
     let cat = catalog(rows::CHECKED);
     let mut violations = Vec::new();
     let mut fixed = 0;
@@ -1060,8 +1060,8 @@ fn own_line(text: &str, span: (usize, usize)) -> bool {
 /// its own line still on its own line.
 #[test]
 fn printed_fixes_keep_every_comment_where_it_was_written() {
+    use omnigraph_compiler::query::fix::{FixOptions, FixStatus, fix_source};
     use omnigraph_compiler::query::syntax::trivia::comment_spans;
-    use omnigraph_compiler::{FixOptions, FixStatus, fix_source};
     let cat = catalog(rows::CHECKED);
     let mut violations = Vec::new();
     let mut checked = 0;

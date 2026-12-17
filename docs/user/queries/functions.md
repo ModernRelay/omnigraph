@@ -125,7 +125,6 @@ that property ([what `@index` builds](../schema/index.md#what-index-builds)).
 GQ has one canonical spelling for each meaning. The parser also accepts a
 few forms as sugar, each meaning exactly its canonical form, and
 [`lint`](lint.md#canonical-forms) names it with that form as its fix.
-`omnigraph lint --fix` rewrites them ([fix](lint.md#fix)).
 
 | Accepted | Canonical form |
 |---|---|

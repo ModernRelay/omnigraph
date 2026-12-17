@@ -75,7 +75,7 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `schema apply` | Apply a schema to a standalone graph; a plan with no step publishes nothing, and `one_way_constructs` names each stored construct an earlier binary cannot read back, with the first release that reads it ([Schemas](../queries/upgrading-queries.md#schemas)) | direct |
 | `schema plan` | Preview a schema migration, with its `one_way_constructs` | direct |
 | `schema upgrade-system-columns` | Respell a graph's system columns in place; needs a graph that normal open accepts and keeps its storage format | direct |
-| `lint` | Validate `.gq` source; `--json` gives each refusal and canonical form its `fix` and byte-range `suggestion.edits`, the edits `--fix` applies to a file, a directory or a configuration's stored-query files ([Lint](../queries/lint.md#fix)) | local schema, direct graph or configuration directory |
+| `lint` | Check one `.gq` file without changing it. `--json` includes suggested fixes and byte-range edits when available ([Lint](../queries/lint.md#fix)) | local schema or direct graph |
 | `upgrade` | Convert a v8, v9 or v13 graph's storage to the format this binary serves, offline; `--check` writes nothing | direct standalone |
 | `optimize` | Compact data and reconcile declared indexes on `main`; a server target runs it as a [recorded operation](../operations/recorded-operations.md), waiting for its record unless `--no-wait` | direct or served |
 | `index build` | Build a branch's missing declared indexes and refresh lagging scalar and vector coverage ([Maintenance](../operations/maintenance.md#build-indexes)) | direct |

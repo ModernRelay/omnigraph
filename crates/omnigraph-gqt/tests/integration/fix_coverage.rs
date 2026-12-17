@@ -9,9 +9,8 @@
 //! directory of stored queries exported beside their schema as
 //! `<name>.pg` and `<name>.gq`, or both) and prints counts only, never query
 //! text, so it can run over a private registry. Each query goes through the
-//! loop `omnigraph lint --fix --review-fixes` runs
-//! ([`omnigraph_compiler::fix_source`], every printed suggestion applied,
-//! for review included). A query converges when the loop reaches a compiling
+//! test-only [`fix_source`] loop, including suggestions marked for review.
+//! A query converges when the loop reaches a compiling
 //! text, counted by the passes it took; it is stuck at the first refusal
 //! that printed no applicable suggestion, counted by code and by the
 //! message's leading words, its shape.
@@ -20,8 +19,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use omnigraph_compiler::catalog::build_catalog;
+use omnigraph_compiler::query::fix::{FixOptions, FixStatus, fix_source};
 use omnigraph_compiler::schema::parser::parse_schema;
-use omnigraph_compiler::{FixOptions, FixStatus, fix_source};
 
 fn files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -132,7 +131,6 @@ fn fix_coverage_over_gq_2_text() {
             continue;
         };
         for query in queries {
-            // The loop `omnigraph lint --fix --review-fixes` runs.
             let out = fix_source(&catalog, &query, FixOptions { review: true });
             // `OMNIGRAPH_FIX_COVERAGE_CODES=1` prints the codes applied,
             // never text.

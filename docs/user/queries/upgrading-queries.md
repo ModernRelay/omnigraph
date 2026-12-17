@@ -2,17 +2,16 @@
 
 Omnigraph 0.19.0 parses only the current GQ grammar. Sources have no language
 version. Removed forms fail to compile. Most print a fix, with byte ranges
-when one set of edits suffices ([Diagnostics](diagnostics.md)). Preview
-[lint fixes](lint.md#fix) on a file, directory or cluster’s stored queries.
+when one set of edits suffices ([Diagnostics](diagnostics.md)). Use
+[lint](lint.md#fix) to check one file against its schema.
 
 ```bash
-omnigraph lint --fix --query queries/ --schema schema.pg --dry-run --json
+omnigraph lint --query queries.gq --schema schema.pg --json
 ```
 
-It leaves a file unchanged at a refusal with no fix, and at a fix printed for
-review unless `--review-fixes` is given; finish those from the map below. It
-also leaves a keyed `insert` that the older release meant as `replace`, since
-that text still compiles (the map's `insert` row).
+Lint leaves the file unchanged. Review the suggestions, edit the source,
+then lint it again. Check keyed `insert` statements even if they compile.
+The old release treated them as `replace` (see the map below).
 
 Review literal changes against the intended range. For example, comparing
 an `I64` property with `9223372036854775808` gives `T3`. Its suggested edit
@@ -31,11 +30,10 @@ binary:
    applied registry and schemas and reports every stored query that fails,
    parse and type refusals together, each with its code, position, fix and
    byte-range edits; byte offsets count into the stored query's own source.
-2. **Rewrite the failing queries from their printed fixes.** Run
-   `omnigraph lint --fix --config <bundle>` on the configuration directory
-   your `cluster.yaml` is in, finish what it leaves by hand, and check the
-   bundle with the new binary (`omnigraph cluster validate --config
-   <bundle>`).
+2. **Edit the failing queries in the configuration bundle.** Check each file
+   against its graph's schema. Review any changes to the rows selected by
+   writes and validate the whole bundle with the new binary
+   (`omnigraph cluster validate --config <bundle>`).
 3. **Apply the rewritten registry with the binary switch.** Stop the old
    server, apply the bundle directly with the new CLI (`omnigraph cluster
    apply --target <cluster-root> --config <bundle>`; direct apply requires
@@ -203,7 +201,7 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
 - `case … end` is accepted as nested `if`, and an `is null` order key followed
   by the same key as that key with `nulls first` or `nulls last`
   ([Functions and operators](functions.md#other-accepted-spellings)); lint
-  names each with its canonical form, and `lint --fix` writes that form.
+  names each with its canonical form.
   `||`, `<>`, single-quoted strings and keywords or function names in another
   letter case stay refused, now as `Q014` with the GQ form printed as the
   fix where the older release gave a parse error.
@@ -254,7 +252,7 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   Split it into two writes, the `update` first, or write the final row in one
   keyed statement.
 - A `where`, in any scope, is refused (`Q025`); its fix moves the expression
-  into the `match` list as the last element, which `lint --fix` applies. An
+  into the `match` list as the last element. An
   `optional` of tests alone, `optional { $p.age > 3 }`, binds nothing and keeps
   every row whether its test holds or not: move the test out of it if it
   should filter, or delete the `optional`.

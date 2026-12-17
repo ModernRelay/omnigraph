@@ -957,7 +957,7 @@ fn lint_fixes_over_the_corpus_keep_the_typed_ir_and_the_logical_hash() {
             let session = Session::from_defaults(Arc::new(db), SessionSettings::default());
             for (source, params, (code, edits)) in flagged {
                 // Every canonical-form finding prints its fix as byte-range
-                // edits of the source, which `lint --fix` applies.
+                // edits against the original source.
                 let Some(edits) = edits else {
                     failures.push(format!("{name}: {code} prints no byte-range fix\n{source}"));
                     continue;

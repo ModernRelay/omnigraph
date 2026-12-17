@@ -892,9 +892,7 @@ written `not exists { }`; a block's filters in its own `where`; a write's
 selection in a `match`; and the bare name of a reserved edge. The others are
 the infix string predicates, the list `contains`, the positional `fuzzy`
 option, `nearest` and `bm25` out of `order` and `return`, `rrf` out of
-`order`, and the `where` on `update` and `delete`. No rewriter with rules of
-its own is built: `omnigraph lint --fix` applies the fix each refusal prints,
-agents apply the rows that print none, and a stored source in the old syntax fails with a
-diagnostic whose fix applies the row. The GQT corpus keeping its rows,
+`order`, and the `where` on `update` and `delete`. Lint reports suggested edits. Authors and agents
+rewrite files using the diagnostics and this map. The GQT corpus keeping its rows,
 shapes and plans is the proof. Every "Not supported" above is new text that
 edition 2 never parsed, so it rewrites nothing.

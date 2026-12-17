@@ -1177,8 +1177,8 @@ jobs:
             law_two_versions:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/two-versions.log"
           grep -F "test law_two_versions::gq_2_and_gq_3_answer_generated_reads_alike ... ok" "$RUNNER_TEMP/two-versions.log"
 
-      # `omnigraph lint --fix`'s loop over every GQ 2 text of the pinned
-      # tree: the printed fixes converge, and what they write has the typed
+      # Apply suggested edits in memory to each GQ 2 text in the pinned
+      # tree. The edits must converge and the result must have the typed
       # IR of the hand rewrite in this tree or a row of
       # crates/omnigraph-gqt/lint-fix-gq-2.tsv (docs/dev/test-ownership.md,
       # Cross-version comparison).

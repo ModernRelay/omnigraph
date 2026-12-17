@@ -104,8 +104,8 @@ pub struct QueryLintFinding {
     pub property: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub query_names: Vec<String>,
-    /// The fix as byte-range edits of the source, which `lint --fix`
-    /// applies: a refusal's printed suggestion, or a canonical form's.
+    /// Suggested byte-range edits against the checked source, from a
+    /// refusal or a canonical form.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<Suggestion>,
 }

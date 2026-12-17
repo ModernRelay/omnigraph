@@ -27,8 +27,7 @@
 //! (`Q014`), so the list holds constructs only. The parser records `L212`
 //! and `L218` as it lowers them ([`crate::query::syntax::Respelling`]); the
 //! others are read from the tree.
-//! Every form carries its fix as one byte-range edit of the source, which
-//! `omnigraph lint --fix` applies.
+//! Lint reports the suggested byte-range edit alongside the canonical form.
 //!
 //! Two rewrites have the rows of their canonical form but another typed IR,
 //! so they are the author's choice rather than canonical forms: `L204`,
