@@ -234,16 +234,13 @@ their existing deferred open and partial-transfer behavior.
 receive the captured target and preserve cluster
 ownership refusals before init/apply source reads and offline lint without target
 resolution. They render through supplied writers. Schema apply keeps the existing
-client's write evidence; initialization and system-column upgrade retain their
-own execution paths and do not claim the data-write outcome envelope. The upgrade
-adapter keeps its separate read-only check and execution modes.
+client's write evidence. Initialization uses its own execution path.
 
 `commands/maintenance` owns optimize (direct, and served as a recorded
-operation), index build and rebuild (full-text included), cleanup and storage upgrade
+operation), index build and rebuild (full-text included), and cleanup
 arguments and dispatch. Supplied output writers keep delivery
 failures in application completion. Cleanup retains preview and consent before
-write admission; rebuild retains its actor and branch. The storage-upgrade adapter retains its existing
-conversion and recovery owner. These commands do not use the data-write outcome
+write admission; rebuild retains its actor and branch. These commands do not use the data-write outcome
 envelope or replay an operation after delivery failure.
 
 `commands/cluster` owns direct cluster arguments and dispatch; `cluster_remote`
@@ -313,8 +310,7 @@ gates for single-writer ownership.
 - Reads are snapshot-isolated. A read-view capture takes a shared schema
   permit (so it cannot observe a contract mid-swap) and no branch or table
   gate, so it does not wait for writers on other handles. It does wait for
-  an exclusive pass on any handle of the process (schema apply, the
-  system-column upgrade, open, refresh, settle, reload, `sync_branch`,
+  an exclusive pass on any handle of the process (schema apply, open, refresh, settle, reload, `sync_branch`,
   branch create), and, because the gate is write-preferring, from the
   moment one is queued. It takes no lock on its handle's coordinator: the
   installed state is an immutable value a read loads with one atomic
@@ -372,8 +368,8 @@ current fragments; missing bitmaps remain unknown. The planner prices Expand
 as fully indexed only when every required endpoint has complete usable BTREE
 coverage across its candidates. See the [index-facts decision](../rfcs/2026-10-08-index-facts-as-planner-input.md).
 
-Saved Expand inputs carry coverage provenance. Fresh plans use pinned facts;
-accepted older plans with no provenance default to the legacy runtime probe.
+Saved Expand cost inputs require pinned index facts. Missing or assumed
+coverage provenance prevents replay.
 Execution still adjusts for frontier size and warm CSR state. Explain statistics
 are diagnostics and do not select the replay path. Root scans finalize their access through the same Lance read builder used by
 execution. Static scans record a Boolean index query and residual or disable

@@ -209,9 +209,9 @@ If reconciliation on a copy returns `deployment_root_mismatch`, run `cluster sta
 at the original root named in the error. Reconcile there if the ID is still outstanding. If the original
 root is missing, stop writers, settle prior I/O and restore the backup at that path before checking the ID.
 
-Bootstrap a fresh storage root with ledger v5. Existing v1 to v4 roots remain
-usable with their original build. The historical `cluster upgrade-ledger`
-command produces ledger v2.
+All ledger access requires v5, including `plan`, `status` and `observe`.
+On `unsupported_state_version`, preserve the root and use its original build.
+There is no in-place conversion. Deploy to a fresh root with this release.
 
 Serving stamps `state.json` and then `operations.json`, even with recorded operations
 disabled. A successor preserves an operation update that landed between stamps.

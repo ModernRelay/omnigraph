@@ -223,6 +223,12 @@ fn parse(raw: &str, origin: &str) -> Result<Session> {
     if raw.len() > MAX_CACHE {
         return Err(invalid("a saved session is larger than 64 KiB"));
     }
+    crate::local_record::check(
+        raw.as_bytes(),
+        &omnigraph_formats::cli::session::FORMAT,
+        "restore",
+    )
+    .map_err(|detail| Failure::refused("credential_invalid", &detail))?;
     let saved: Session = serde_json::from_str(raw)
         .map_err(|_| invalid("a saved session is not in the format this CLI reads"))?;
     saved.config.validate()?;
@@ -232,9 +238,6 @@ fn parse(raw: &str, origin: &str) -> Result<Session> {
     let expiry = timestamp(&saved.expires_at)?;
     let refresh_expiry = timestamp(&saved.refresh_expires_at)?;
     let now = OffsetDateTime::now_utc();
-    if saved.version != omnigraph_formats::cli::session::V2 {
-        return Err(invalid("a saved session has another format version"));
-    }
     if saved.origin != origin || canonical_origin(origin)? != origin {
         return Err(invalid("a saved session belongs to another API origin"));
     }
@@ -305,10 +308,15 @@ fn index(store: &dyn Store, origin: &str) -> Result<Index> {
     if raw.len() > MAX_CACHE {
         return Err(invalid("the saved session index is larger than 64 KiB"));
     }
+    crate::local_record::check(
+        raw.as_bytes(),
+        &omnigraph_formats::cli::session_index::FORMAT,
+        "lookup",
+    )
+    .map_err(|detail| Failure::refused("credential_invalid", &detail))?;
     let index: Index = serde_json::from_str(&raw)
         .map_err(|_| invalid("the saved session index is not in the format this CLI reads"))?;
-    if index.version != omnigraph_formats::cli::session_index::V2
-        || index.sessions.len() > 128
+    if index.sessions.len() > 128
         || index.sessions.iter().any(|(org, key)| {
             super::super::organization_id(org).is_err()
                 || !key.starts_with("credential:")
@@ -378,6 +386,16 @@ pub(super) fn load(store: &dyn Store, origin: &str) -> Result<Option<Session>> {
 }
 
 pub(super) fn save(store: &dyn Store, saved: &Session) -> Result<()> {
+    persist(store, saved, "save")
+}
+
+fn persist(store: &dyn Store, saved: &Session, purpose: &'static str) -> Result<()> {
+    omnigraph_formats::cli::session::FORMAT
+        .select(
+            omnigraph_formats::Purpose(purpose),
+            u32::from(saved.version),
+        )
+        .map_err(|_| invalid("the session cannot be written in the saved format"))?;
     let value = serde_json::to_string(saved)
         .map_err(|_| invalid("the session cannot be written in the saved format"))?;
     parse(&value, &saved.origin)?;
@@ -403,6 +421,9 @@ pub(super) fn save(store: &dyn Store, saved: &Session) -> Result<()> {
             "this profile already holds sessions for 128 organizations",
         ));
     }
+    omnigraph_formats::cli::session_index::FORMAT
+        .select(omnigraph_formats::Purpose("save"), u32::from(index.version))
+        .map_err(|_| unwritable_index())?;
     // Rotation and its pending marker remain one atomic credential value. The
     // index never chooses a most-recent identity, nor copies refresh secrets.
     store.put(&selected, &value)?;
@@ -814,7 +835,7 @@ async fn refresh(
     provider: &provider::Provider,
 ) -> Result<()> {
     saved.state = RefreshState::Pending;
-    save(store, saved)?;
+    persist(store, saved, "renew")?;
     let outcome = tokio::time::timeout(Duration::from_secs(35), async {
         let tokens = refresh_tokens(provider, saved).await?;
         accept(&saved.origin, saved.config.clone(), tokens, Some(saved)).await
@@ -822,13 +843,13 @@ async fn refresh(
     .await;
     match outcome {
         Ok(Ok((next, _))) => {
-            save(store, &next)?;
+            persist(store, &next, "renew")?;
             *saved = next;
             Ok(())
         }
         Ok(Err(error)) if error.body["type"] == "login_required" => {
             saved.state = RefreshState::LoginRequired;
-            save(store, saved)?;
+            persist(store, saved, "renew")?;
             Err(error)
         }
         _ => Err(unknown()),
@@ -946,6 +967,12 @@ pub(super) async fn logout(
             if index.sessions.is_empty() {
                 store.remove(origin)?;
             } else {
+                omnigraph_formats::cli::session_index::FORMAT
+                    .select(
+                        omnigraph_formats::Purpose("remove"),
+                        u32::from(index.version),
+                    )
+                    .map_err(|_| unwritable_index())?;
                 store.put(
                     origin,
                     &serde_json::to_string(&index).map_err(|_| unwritable_index())?,

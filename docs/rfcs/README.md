@@ -234,6 +234,7 @@ The full text of an archived RFC is in Git: `git log -- docs/rfcs/<file>`.
 | [0061](0061-managed-cluster-lifecycle.md) | Managed cluster lifecycle and config preparation | maintainer | accepted | complete | `af2fe71c171d5401` |
 | [0062](0062-manifest-version-clock.md) | Manifest version as the table registration clock | maintainer | accepted | complete | `c94107b4efd6c180` |
 | [0063](0063-self-contained-branch-lineage.md) | Self-contained branch lineage | maintainer | superseded | partial | `a53f8d3cfdcdf072` |
+| [0064](0064-explicit-storage-upgrades.md) | Explicit storage upgrades | maintainer | superseded | removed | `4213afd8552e2933` |
 | [0065](0065-isolated-branch-merge-publication.md) | Isolated branch merge publication | maintainer | superseded | not-started | `0dbb24599d91f397` |
 | [0066](0066-one-seam-type.md) | One seam type for test-time behavior substitution | maintainer | accepted | complete | `a0ecd56919971443` |
 | [0067](0067-detached-table-commits.md) | Detached table commits | maintainer | accepted | complete | `e62505c56c44a389` |
@@ -285,7 +286,6 @@ then dated RFCs by date.
 | [0049](0049-control-plane-seams.md) | Control-plane seams: observe, readiness witness, bounded shutdown | maintainer | accepted | partial |
 | [0057](0057-bounded-merge-preparation.md) | Accepted-context reuse and bounded merge preparation | maintainer | accepted | in-progress |
 | [0058](0058-retained-merged-ancestry.md) | Retained merged ancestry | maintainer | draft | not-started |
-| [0064](0064-explicit-storage-upgrades.md) | Explicit storage upgrades | maintainer | accepted | in-progress |
 | [2026-09-14](2026-09-14-compatibility-surfaces.md) | Compatibility surfaces | maintainer | draft | not-started |
 | [2026-09-21](2026-09-21-detached-only-tables.md) | Detached-only tables | maintainer | accepted | in-progress |
 | [2026-09-26](2026-09-26-self-contained-server-testing.md) | Self-contained server testing with GQT and DST | maintainer | draft | not-started |

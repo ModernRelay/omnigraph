@@ -236,7 +236,7 @@ pub(super) async fn apply_prepared_schema(
     actor: Option<&str>,
 ) -> Result<SchemaApplyResult> {
     prepared::authorize(db, actor)?;
-    prepared.validate_envelope(db, actor)?;
+    prepared.validate_envelope(db, actor, omnigraph_formats::Purpose("apply"))?;
     let _export_exclusion = db.reserve_export_destructive_control()?;
     let _schema_gate = db.write_queue().acquire_schema_exclusive().await?;
     apply_schema_with_lock(

@@ -72,12 +72,6 @@ runs. That is its steady state, not a fault, and answers are unchanged.
   be probed. A probe never starts less than a minute after the previous one, whether
   it succeeded or failed, so an unreadable graph cannot make the endpoint drive
   repeated reads. The `unsupported` count is a standing figure; alert on the others.
-- `omnigraph upgrade --check` adds an `indexes` section with one entry per
-  branch (`main` first): the same state counts `/readyz` carries, and any
-  `incompatible` index this binary will refuse to serve on that branch, so a
-  rebuild can be planned before the upgrade. A graph this binary cannot yet open
-  reports `checked: false`; a branch that cannot be read reports it on its own
-  entry.
 
 ## What it does not do
 

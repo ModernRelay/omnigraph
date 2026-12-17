@@ -12,7 +12,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use omnigraph_formats::cluster::{ledger, recovery_sidecar};
+use crate::gate;
+use omnigraph_formats::{Purpose, cluster::ledger};
 use omnigraph_storage::{
     LocalRoot, StorageAdapter, StorageError, StorageHandle, StorageKind, join_uri,
     normalize_root_uri, redacted_storage_uri, storage_handle_for_uri, storage_kind_for_uri,
@@ -25,8 +26,7 @@ use crate::state_lock::{
 };
 use crate::{
     CLUSTER_LOCK_FILE, CLUSTER_RECOVERIES_DIR, CLUSTER_RESOURCES_DIR, CLUSTER_STATE_FILE,
-    ClusterState, Diagnostic, RecoverySidecar, ResourceKind, StateLockFile, StateObservations,
-    sha256_hex,
+    ClusterState, Diagnostic, ResourceKind, StateLockFile, StateObservations, sha256_hex,
 };
 
 #[derive(Debug, Clone)]
@@ -102,106 +102,13 @@ fn bootstrap_lock_error(error: StateLockError) -> Diagnostic {
     Diagnostic::error("bootstrap_lock_error", CLUSTER_LOCK_FILE, error.to_string())
 }
 
-/// Only explicit stopped-ledger conversion may remove obsolete runtime fields.
-/// The remaining ledger is decoded by the ordinary strict types and validator.
-fn decode_ledger(text: &str, upgrade: bool) -> Result<(ClusterState, bool), Diagnostic> {
-    let invalid =
-        |message: String| Diagnostic::error("invalid_state_json", CLUSTER_STATE_FILE, message);
-    let strict_error = match serde_json::from_str::<ClusterState>(text) {
-        Ok(state) => return Ok((state, false)),
-        Err(error) => error,
-    };
-    if !upgrade {
-        // Reuse the bounded converter only to recognize a qualified prior
-        // receipt shape. Ordinary reads never consume the converted state.
-        if matches!(decode_ledger(text, true), Ok((_, true))) {
-            return Err(Diagnostic::error(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "completed receipts contain obsolete runtime fields; for read-only inspection, stop serving, writers and maintenance, settle prior I/O, and run `omnigraph cluster upgrade-ledger --target <cluster-root> --writers-stopped`; serving and writing this root require its compatible build",
-            ));
-        }
-        return Err(invalid(strict_error.to_string()));
-    }
-    let mut value =
-        omnigraph::loader::parse_unique_json(text).map_err(|error| invalid(error.to_string()))?;
-    if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(ledger::V2)) {
-        return Err(invalid(strict_error.to_string()));
-    }
-    if value
-        .get("outstanding")
-        .is_some_and(|pending| !pending.is_null())
-    {
-        return Err(Diagnostic::error(
-            "ledger_upgrade_pending",
-            CLUSTER_STATE_FILE,
-            "complete the outstanding deployment with its originating build before ledger conversion",
-        ));
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct PriorActivation {
-        process_incarnation: String,
-        result_revision: u64,
-        config_digest: String,
-    }
-    let mut converted = false;
-    let results = value
-        .get_mut("deployment_results")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or_else(|| invalid("missing deployment results".into()))?;
-    let results_bytes = serde_json::to_vec(&results).map_err(|error| invalid(error.to_string()))?;
-    if results_bytes.len() > crate::deployment::MAX_RESULTS_BYTES {
-        return Err(invalid("obsolete results exceed the receipt bound".into()));
-    }
-    for result in results {
-        if serde_json::to_vec(&result)
-            .map_err(|error| invalid(error.to_string()))?
-            .len()
-            > crate::deployment::MAX_RESULT_BYTES
-        {
-            return Err(invalid("obsolete result exceeds the receipt bound".into()));
-        }
-        let fields = result
-            .as_object_mut()
-            .ok_or_else(|| invalid("invalid deployment result".into()))?;
-        let restart = fields.remove("restart_required");
-        let activation = fields.remove("activation");
-        if restart.is_none() && activation.is_none() {
-            continue;
-        }
-        let restart = restart
-            .and_then(|value| value.as_bool())
-            .ok_or_else(|| invalid("obsolete receipt requires boolean restart_required".into()))?;
-        let activation = activation
-            .filter(|value| !value.is_null())
-            .map(serde_json::from_value::<PriorActivation>)
-            .transpose()
-            .map_err(|error| invalid(error.to_string()))?;
-        let receipt: crate::DeploymentResult =
-            serde_json::from_value(result.clone()).map_err(|error| invalid(error.to_string()))?;
-        if let Some(active) = activation {
-            if !active
-                .process_incarnation
-                .parse::<ulid::Ulid>()
-                .is_ok_and(|id| id.to_string() == active.process_incarnation)
-                || active.result_revision != receipt.result_revision
-                || receipt.config_digest.as_deref() != Some(active.config_digest.as_str())
-                || !receipt.converged
-                || restart
-            {
-                return Err(invalid("inconsistent obsolete activation witness".into()));
-            }
-        } else if !restart {
-            return Err(invalid(
-                "obsolete receipt claims activation without a witness".into(),
-            ));
-        }
-        converted = true;
-    }
-    let state = serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
+fn decode_ledger(text: &str, purpose: Purpose) -> Result<ClusterState, Diagnostic> {
+    gate::probe_ledger(text, purpose)?;
+    let state = serde_json::from_str(text).map_err(|error| {
+        Diagnostic::error("invalid_state_json", CLUSTER_STATE_FILE, error.to_string())
+    })?;
     validate_state(&state)?;
-    Ok((state, converted))
+    Ok(state)
 }
 
 /// The object read-through storage writes into a clone root at its first
@@ -547,17 +454,6 @@ impl ClusterStore {
         omnigraph_storage::join_uri(&self.display_root, relative)
     }
 
-    /// Locate an original name-based graph for the stopped v1 ledger inspection.
-    pub(crate) fn legacy_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
-        if let Some(reason) = crate::graph_id::declared_graph_id_violation(graph) {
-            return Err(Diagnostic::error("invalid_graph_id", graph, reason));
-        }
-        Ok(join_uri(
-            &self.canonical_root()?,
-            &format!("graphs/{graph}.omni"),
-        ))
-    }
-
     /// Name a new graph lifetime. The name is the leaf of its root under
     /// `graphs/`. The achieved revision records the name and never where the
     /// cluster itself is stored.
@@ -726,57 +622,6 @@ impl ClusterStore {
             .await
     }
 
-    /// Shared list-and-parse for the sidecar/approval directories: id
-    /// (filename) order; unparseable objects warn and stay for the operator.
-    async fn list_json_dir<T: serde::de::DeserializeOwned>(
-        &self,
-        dir: &str,
-        diagnostics: &mut Vec<Diagnostic>,
-        list_error_code: &'static str,
-        parse_error_code: &'static str,
-        version_ok: impl Fn(&T) -> bool,
-        version_error_code: &'static str,
-    ) -> Vec<(String, T)> {
-        let dir_uri = self.uri(dir);
-        let mut uris = match self.adapter.list_dir(&dir_uri).await {
-            Ok(uris) => uris,
-            Err(err) => {
-                diagnostics.push(Diagnostic::warning(
-                    list_error_code,
-                    dir,
-                    format!("could not list '{dir}': {err}"),
-                ));
-                return Vec::new();
-            }
-        };
-        uris.retain(|uri| uri.ends_with(".json"));
-        uris.sort();
-        let mut out = Vec::new();
-        for uri in uris {
-            match self.adapter.read_text(&uri).await {
-                Ok(text) => match serde_json::from_str::<T>(&text) {
-                    Ok(value) if version_ok(&value) => out.push((uri, value)),
-                    Ok(_) => diagnostics.push(Diagnostic::warning(
-                        version_error_code,
-                        uri.clone(),
-                        "unsupported schema version; leaving it in place".to_string(),
-                    )),
-                    Err(err) => diagnostics.push(Diagnostic::warning(
-                        parse_error_code,
-                        uri.clone(),
-                        format!("could not parse ({err}); leaving it in place"),
-                    )),
-                },
-                Err(err) => diagnostics.push(Diagnostic::warning(
-                    parse_error_code,
-                    uri.clone(),
-                    format!("could not read ({err}); leaving it in place"),
-                )),
-            }
-        }
-        out
-    }
-
     /// Exact birth cleanup can leave directory skeletons on local filesystems.
     /// Admit only a bounded tree of real directories: object-store listings
     /// follow symlinks and hide broken ones, so their zero-object result alone
@@ -839,47 +684,27 @@ impl ClusterStore {
         }
     }
 
-    // ---- recovery sidecars ----
-
-    pub(crate) async fn list_recovery_sidecar_locations(
-        &self,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) -> Vec<String> {
+    /// The retired format has no reader. Its flat keys identify operations,
+    /// never graphs. Inspect only the directory to preserve unknown evidence.
+    pub(crate) async fn list_recovery_sidecar_locations(&self) -> Result<Vec<String>, Diagnostic> {
         let dir_uri = self.uri(CLUSTER_RECOVERIES_DIR);
-        let mut uris = match self.adapter.list_dir(&dir_uri).await {
-            Ok(uris) => uris,
-            Err(err) => {
-                diagnostics.push(Diagnostic::warning(
-                    "recovery_sidecar_read_error",
-                    CLUSTER_RECOVERIES_DIR,
-                    format!("could not list '{CLUSTER_RECOVERIES_DIR}': {err}"),
-                ));
-                return Vec::new();
-            }
-        };
+        let mut uris = self.adapter.list_dir(&dir_uri).await.map_err(|err| {
+            Diagnostic::error(
+                "recovery_sidecar_read_error",
+                CLUSTER_RECOVERIES_DIR,
+                format!("could not list '{CLUSTER_RECOVERIES_DIR}': {err}"),
+            )
+            .with_storage_failure(&err)
+        })?;
         uris.retain(|uri| uri.ends_with(".json"));
         uris.sort();
-        uris.into_iter()
+        Ok(uris
+            .into_iter()
             .map(|uri| {
                 let name = uri.rsplit_once('/').map_or(uri.as_str(), |(_, name)| name);
                 format!("{}/{name}", self.display(CLUSTER_RECOVERIES_DIR))
             })
-            .collect()
-    }
-
-    pub(crate) async fn list_recovery_sidecars(
-        &self,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) -> Vec<(String, RecoverySidecar)> {
-        self.list_json_dir(
-            CLUSTER_RECOVERIES_DIR,
-            diagnostics,
-            "recovery_sidecar_read_error",
-            "invalid_recovery_sidecar",
-            |sidecar: &RecoverySidecar| sidecar.schema_version == recovery_sidecar::V1,
-            "unsupported_recovery_sidecar_version",
-        )
-        .await
+            .collect())
     }
 
     // ---- catalog payloads ----
@@ -978,7 +803,7 @@ impl ClusterStore {
         &self,
         bundle: &DeploymentBundle,
     ) -> Result<String, Diagnostic> {
-        let text = encode_json_bounded(bundle, MAX_BUNDLE_BYTES, false).map_err(|err| {
+        let text = encode_json_bounded(bundle, MAX_BUNDLE_BYTES).map_err(|err| {
             Diagnostic::error("deployment_bundle_bounds", CLUSTER_RESOURCES_DIR, err)
         })?;
         let digest = sha256_hex(text.as_bytes());
@@ -1028,13 +853,24 @@ impl ClusterStore {
                 "immutable bundle does not match its recorded digest",
             ));
         }
-        serde_json::from_str(&text).map_err(|err| {
+        let invalid = |message: String| {
             Diagnostic::error(
                 "deployment_bundle_invalid",
                 CLUSTER_RESOURCES_DIR,
-                format!("could not decode immutable bundle: {err}"),
+                format!("could not decode immutable bundle: {message}"),
             )
-        })
+        };
+        let header: gate::BundleHeader = gate::header(&text).map_err(invalid)?;
+        omnigraph_formats::cluster::deployment_bundle::FORMAT
+            .admit(Purpose("recover"), header.version)
+            .map_err(|error| {
+                invalid(format!(
+                    "{error}. Use a compatible build to recover this deployment."
+                ))
+            })?;
+        // The strict codec receives the same bytes whose digest was verified.
+        DeploymentBundle::deserialize(&mut serde_json::Deserializer::from_str(&text))
+            .map_err(|error| invalid(error.to_string()))
     }
 
     /// Read a catalog payload and verify it against its recorded digest.
@@ -1113,34 +949,23 @@ impl ClusterStore {
         &self,
         observations: &mut StateObservations,
     ) -> Result<StateSnapshot, Diagnostic> {
-        self.read_state_inner(observations, false)
-            .await
-            .map(|(snapshot, _)| snapshot)
+        self.read_state_for(observations, gate::STATUS).await
     }
 
-    pub(crate) async fn read_state_for_ledger_upgrade(
-        &self,
-    ) -> Result<(StateSnapshot, bool), Diagnostic> {
-        self.read_state_inner(&mut self.observations(), true).await
-    }
-
-    async fn read_state_inner(
+    pub(crate) async fn read_state_for(
         &self,
         observations: &mut StateObservations,
-        upgrade: bool,
-    ) -> Result<(StateSnapshot, bool), Diagnostic> {
+        purpose: Purpose,
+    ) -> Result<StateSnapshot, Diagnostic> {
         let state_uri = self.uri(CLUSTER_STATE_FILE);
         let (text, version) = match self.read_versioned_opt(&state_uri).await {
             Ok(Some(read)) => read,
             Ok(None) => {
-                return Ok((
-                    StateSnapshot {
-                        state: None,
-                        state_cas: None,
-                        version_token: None,
-                    },
-                    false,
-                ));
+                return Ok(StateSnapshot {
+                    state: None,
+                    state_cas: None,
+                    version_token: None,
+                });
             }
             Err(err) => {
                 return Err(Diagnostic::error(
@@ -1156,26 +981,16 @@ impl ClusterStore {
         let state_cas = format!("sha256:{}", sha256_hex(text.as_bytes()));
         observations.state_cas = Some(state_cas.clone());
 
-        let (mut state, converted) = decode_ledger(&text, upgrade)?;
-
-        validate_state(&state)?;
-
-        if !converted {
-            canonicalize_observation_coordinates(&mut state)?;
-        }
-
+        let state = decode_ledger(&text, purpose)?;
         observations.applied_config_digest = state.applied_revision.config_digest.clone();
         observations.state_revision = state.state_revision;
         observations.resource_count = state.applied_revision.resources.len();
 
-        Ok((
-            StateSnapshot {
-                state: Some(state),
-                state_cas: Some(state_cas),
-                version_token: Some(version),
-            },
-            converted,
-        ))
+        Ok(StateSnapshot {
+            state: Some(state),
+            state_cas: Some(state_cas),
+            version_token: Some(version),
+        })
     }
 
     /// CAS-guarded ledger replace. The public contract stays content-level
@@ -1192,7 +1007,12 @@ impl ClusterStore {
         expected_cas: Option<&str>,
         observations: &mut StateObservations,
     ) -> Result<(), Diagnostic> {
-        self.write_state_inner(state, expected_cas, observations, false)
+        let purpose = if expected_cas.is_some() {
+            gate::UPDATE
+        } else {
+            gate::BOOTSTRAP
+        };
+        self.write_state_inner(state, expected_cas, observations, purpose)
             .await
     }
 
@@ -1204,7 +1024,7 @@ impl ClusterStore {
         version: &str,
     ) -> Result<(crate::OperationWrite, String), Diagnostic> {
         use crate::OperationWrite;
-        let payload = encode_ledger(state, false)?;
+        let payload = encode_ledger(state, gate::STAMP)?;
         let key = self.uri(CLUSTER_STATE_FILE);
         let result = match self
             .adapter
@@ -1224,23 +1044,14 @@ impl ClusterStore {
         Ok((result, cas))
     }
 
-    pub(crate) async fn write_state_for_ledger_upgrade(
-        &self,
-        state: &ClusterState,
-        expected_cas: &str,
-    ) -> Result<(), Diagnostic> {
-        self.write_state_inner(state, Some(expected_cas), &mut self.observations(), true)
-            .await
-    }
-
     async fn write_state_inner(
         &self,
         state: &ClusterState,
         expected_cas: Option<&str>,
         observations: &mut StateObservations,
-        upgrade: bool,
+        purpose: Purpose,
     ) -> Result<(), Diagnostic> {
-        let payload = encode_ledger(state, upgrade)?;
+        let payload = encode_ledger(state, purpose)?;
         let state_uri = self.uri(CLUSTER_STATE_FILE);
         let current = self.read_versioned_opt(&state_uri).await.map_err(|err| {
             Diagnostic::error(
@@ -1251,18 +1062,7 @@ impl ClusterStore {
             .with_storage_failure(&err)
         })?;
         if let Some((text, _)) = &current {
-            let (previous, _) = decode_ledger(text, upgrade)?;
-            validate_state(&previous)?;
-            if previous.version > state.version {
-                return Err(Diagnostic::error(
-                    "unsupported_state_version",
-                    CLUSTER_STATE_FILE,
-                    "cannot downgrade a cluster ledger",
-                ));
-            }
-            if !upgrade {
-                crate::admission::require_current_version(&previous)?;
-            }
+            let previous = decode_ledger(text, gate::UPDATE)?;
             if previous.admission_stamp != state.admission_stamp {
                 let stamp = state
                     .admission_stamp
@@ -1325,9 +1125,19 @@ impl ClusterStore {
     pub(crate) async fn read_operations(
         &self,
     ) -> Result<Option<(crate::operations::OperationRecord, String)>, Diagnostic> {
+        self.read_operations_for(gate::OPERATION).await
+    }
+
+    pub(crate) async fn read_operations_for(
+        &self,
+        purpose: Purpose,
+    ) -> Result<Option<(crate::operations::OperationRecord, String)>, Diagnostic> {
         let uri = self.uri(crate::operations::CLUSTER_OPERATIONS_FILE);
         match self.read_versioned_opt(&uri).await {
-            Ok(Some((text, version))) => Ok(Some((crate::operations::decode(&text)?, version))),
+            Ok(Some((text, version))) => Ok(Some((
+                crate::operations::decode_for(&text, purpose)?,
+                version,
+            ))),
             Ok(None) => Ok(None),
             Err(error) => Err(Diagnostic::error(
                 "operation_record_read_error",
@@ -1347,8 +1157,18 @@ impl ClusterStore {
         record: &crate::operations::OperationRecord,
         expected_version: Option<&str>,
     ) -> Result<crate::operations::OperationWrite, Diagnostic> {
+        self.write_operations_for(record, expected_version, gate::OPERATION)
+            .await
+    }
+
+    pub(crate) async fn write_operations_for(
+        &self,
+        record: &crate::operations::OperationRecord,
+        expected_version: Option<&str>,
+        purpose: Purpose,
+    ) -> Result<crate::operations::OperationWrite, Diagnostic> {
         use crate::operations::OperationWrite;
-        let payload = crate::operations::encode(record)?;
+        let payload = crate::operations::encode_for(record, purpose)?;
         let uri = self.uri(crate::operations::CLUSTER_OPERATIONS_FILE);
         let answer = match expected_version {
             None => self
@@ -1552,11 +1372,11 @@ impl ClusterStore {
                 observations.locked = true;
                 match StateLockFile::parse(&text) {
                     Ok(lock) => observations.observe_lock_metadata(&lock),
-                    Err(StateLockError::LockVersion(version)) => {
+                    Err(err @ StateLockError::LockVersion(_)) => {
                         diagnostics.push(Diagnostic::warning(
                             "unsupported_state_lock_version",
                             CLUSTER_LOCK_FILE,
-                            format!("unsupported cluster state lock version {version}"),
+                            err.to_string(),
                         ))
                     }
                     Err(StateLockError::LockParse(err)) => diagnostics.push(Diagnostic::warning(
@@ -1594,30 +1414,24 @@ impl ClusterStore {
     }
 }
 
-fn encode_ledger(state: &ClusterState, legacy_upgrade: bool) -> Result<String, Diagnostic> {
+fn encode_ledger(state: &ClusterState, purpose: Purpose) -> Result<String, Diagnostic> {
+    ledger::FORMAT
+        .select(purpose, state.version)
+        .map_err(gate::ledger_refusal)?;
     validate_state(state)?;
-    if legacy_upgrade {
-        if state.version != ledger::V2 {
-            return Err(Diagnostic::error(
-                "unsupported_state_version",
-                CLUSTER_STATE_FILE,
-                "the historical ledger conversion only produces v2",
-            ));
-        }
-    } else {
-        crate::admission::require_current_version(state)?;
+    if let Some(pending) = &state.outstanding {
+        omnigraph_formats::cluster::deployment_authorization::FORMAT
+            .select(gate::DEPLOY, pending.authorization.version)
+            .map_err(|error| {
+                Diagnostic::error("invalid_state", CLUSTER_STATE_FILE, error.to_string())
+            })?;
     }
-    encode_json_bounded(state, MAX_LEDGER_BYTES, false)
+    encode_json_bounded(state, MAX_LEDGER_BYTES)
         .map_err(|error| Diagnostic::error("state_write_error", CLUSTER_STATE_FILE, error))
 }
 
 /// Refuse during serialization, before an oversized encoded body is collected.
-/// Pretty mode includes v1's historical trailing newline in the same cap.
-fn encode_json_bounded<T: serde::Serialize>(
-    value: &T,
-    max_bytes: usize,
-    pretty: bool,
-) -> Result<String, String> {
+fn encode_json_bounded<T: serde::Serialize>(value: &T, max_bytes: usize) -> Result<String, String> {
     struct BoundedJson {
         bytes: Vec<u8>,
         limit: usize,
@@ -1642,41 +1456,8 @@ fn encode_json_bounded<T: serde::Serialize>(
         bytes: Vec::new(),
         limit: max_bytes,
     };
-    if pretty {
-        serde_json::to_writer_pretty(&mut writer, value)
-    } else {
-        serde_json::to_writer(&mut writer, value)
-    }
-    .map_err(|err| err.to_string())?;
-    if pretty {
-        std::io::Write::write_all(&mut writer, b"\n").map_err(|err| err.to_string())?;
-    }
+    serde_json::to_writer(&mut writer, value).map_err(|err| err.to_string())?;
     String::from_utf8(writer.bytes).map_err(|err| err.to_string())
-}
-
-fn canonicalize_observation_coordinates(state: &mut ClusterState) -> Result<(), Diagnostic> {
-    for (resource, observation) in &mut state.observations {
-        let Some(object) = observation.as_object_mut() else {
-            continue;
-        };
-        let Some(legacy_version) = object.remove("manifest_version") else {
-            continue;
-        };
-        if let Some(graph_manifest_version) = object.get("graph_manifest_version") {
-            if graph_manifest_version != &legacy_version {
-                return Err(Diagnostic::error(
-                    "conflicting_graph_manifest_observation",
-                    format!("state.observations.{resource}"),
-                    format!(
-                        "cluster observation '{resource}' contains conflicting legacy and canonical graph-manifest versions"
-                    ),
-                ));
-            }
-        } else {
-            object.insert("graph_manifest_version".to_string(), legacy_version);
-        }
-    }
-    Ok(())
 }
 
 fn state_cas_mismatch() -> Diagnostic {
@@ -1688,12 +1469,12 @@ fn state_cas_mismatch() -> Diagnostic {
 }
 
 pub(crate) fn parse_lock_file_for_unlock(text: &str) -> Result<StateLockFile, Diagnostic> {
-    match StateLockFile::parse(text) {
+    match StateLockFile::parse_for(text, omnigraph_formats::Purpose("unlock")) {
         Ok(lock) => Ok(lock),
-        Err(StateLockError::LockVersion(version)) => Err(Diagnostic::error(
+        Err(err @ StateLockError::Format(_)) => Err(Diagnostic::error(
             "unsupported_state_lock_version",
             CLUSTER_LOCK_FILE,
-            format!("unsupported cluster state lock version {version}"),
+            err.to_string(),
         )),
         Err(StateLockError::LockParse(err)) => Err(Diagnostic::error(
             "invalid_state_lock",
@@ -1720,7 +1501,7 @@ pub(crate) fn state_lock_held_message(observations: &StateObservations) -> Strin
 /// The one description of an exact release whose outcome is unknown: the
 /// backend may hold the release or the lock, so the message states neither and
 /// names the admission to compare with `cluster status --json`. Every release
-/// caller (bootstrap, apply, ledger upgrade, server shutdown) passes it through.
+/// caller (bootstrap, apply, server shutdown) passes it through.
 fn release_unconfirmed(lock_id: &str, cause: impl std::fmt::Display) -> Diagnostic {
     Diagnostic::error(
         "cluster_admission_release_failed",

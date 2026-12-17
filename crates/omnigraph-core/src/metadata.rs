@@ -16,8 +16,7 @@ const OMNIGRAPH_TABLE_FORK_OWNER_KEY: &str = "omnigraph.table_fork_owner";
 /// RFC 0067 prototype pin fields, carried like the fork owner.
 const OMNIGRAPH_STAGED_VERSION_KEY: &str = "omnigraph.staged_version";
 const OMNIGRAPH_TRANSACTION_UUID_KEY: &str = "omnigraph.transaction_uuid";
-/// RFC "Detached-only tables": the table's last linear version, carried
-/// forward by every writer once the v11 upgrade records it.
+/// Writers carry forward the last linear version of the table.
 const OMNIGRAPH_LAST_LINEAR_VERSION_KEY: &str = "omnigraph.last_linear_version";
 
 /// Microseconds since the UNIX epoch — the `created_at` stamp threaded through
@@ -114,13 +113,11 @@ pub struct TableVersionMetadata {
     /// as before publication. `None` on a linear pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staged_version: Option<u64>,
-    /// RFC 0067: the uuid of the staged transaction, which readers check
-    /// at a v10 pin's linear twin.
+    /// UUID of the transaction that staged the detached version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transaction_uuid: Option<String>,
-    /// RFC "Detached-only tables": the table's last linear version, recorded
-    /// by the v11 upgrade or `1` at creation and copied forward by every
-    /// writer; `None` only on a row older than the upgrade.
+    /// The table's last linear version. Graph creation records version 1
+    /// and subsequent detached publications carry the same witness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_linear_version: Option<u64>,
 }

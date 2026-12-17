@@ -150,7 +150,6 @@ pub fn cli_process() -> StdCommand {
 }
 
 pub mod managed_http;
-pub mod predecessors;
 pub mod tls_gateway;
 #[cfg(unix)]
 pub mod unix_gateway;
@@ -1855,7 +1854,7 @@ pub fn parity_accepts_actor(args: &[&str]) -> bool {
             | (Some("index"), Some("build" | "rebuild"))
             | (Some("commit"), Some("publish" | "drop"))
             | (Some("schema"), Some("apply"))
-            | (Some("cluster"), Some("plan" | "apply" | "upgrade-ledger"))
+            | (Some("cluster"), Some("plan" | "apply"))
     )
 }
 

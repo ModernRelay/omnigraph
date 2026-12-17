@@ -46,11 +46,6 @@ fn registry_is_a_leaf_and_owners_are_consumers() {
 
 #[test]
 fn every_version_has_a_unique_owner_uses_and_evidence_or_a_gap() {
-    let predecessors = manifest(".github/predecessors.toml");
-    let journeys = syn::parse_file(include_str!(
-        "../../../omnigraph-cli/tests/integration/crossversion_upgrade.rs"
-    ))
-    .unwrap();
     let mut ids = BTreeSet::new();
     for row in all() {
         assert!(ids.insert(row.id), "duplicate id {}", row.id);
@@ -80,19 +75,6 @@ fn every_version_has_a_unique_owner_uses_and_evidence_or_a_gap() {
             let mut accounted = false;
             for evidence in version.evidence {
                 match evidence {
-                    Evidence::Predecessor(id, case) => {
-                        assert!(
-                            predecessors["predecessors"].get(*id).is_some(),
-                            "{label} unknown predecessor {id}"
-                        );
-                        assert!(
-                            journeys.items.iter().any(|item| matches!(item,
-                                syn::Item::Fn(f) if f.sig.ident == *case &&
-                                f.attrs.iter().any(|a| a.path().is_ident("test")))),
-                            "{label} unknown predecessor test {case}"
-                        );
-                        accounted = true;
-                    }
                     Evidence::Gap(reason) => {
                         assert!(!reason.trim().is_empty(), "{label} unexplained gap");
                         accounted = true;
@@ -134,41 +116,30 @@ fn purposes_keep_sparse_reads_and_writes_separate() {
         "plan comparison",
         "plan read authorization",
         "observe metadata",
-        "upgrade preflight",
-    ] {
-        check(ledger, purpose, &[1, 2, 5], &[]);
-    }
-    for purpose in [
         "CLI status",
         "deployment inspection",
         "deployment preflight",
         "live observation",
     ] {
-        check(ledger, purpose, &[2, 5], &[]);
+        check(ledger, purpose, &[5], &[]);
     }
-    check(ledger, "convert", &[1, 2], &[2]);
+    check(ledger, "convert", &[], &[]);
     check(ledger, "serve", &[5], &[]);
     check(ledger, "bootstrap", &[], &[5]);
     check(ledger, "admission stamp", &[5], &[5]);
     check(&cluster::init_claim::FORMAT, "standalone init", &[], &[1]);
     check(&cluster::init_claim::FORMAT, "prepared creation", &[], &[3]);
-    check(&cluster::init_claim::FORMAT, "match claim", &[2, 3], &[]);
-    check(&engine::schema_ir::FORMAT, "validate", &[2, 4, 5], &[]);
+    check(&cluster::init_claim::FORMAT, "match claim", &[3], &[]);
+    check(&engine::schema_ir::FORMAT, "validate", &[5], &[]);
     let catalog = &catalog::manifest::FORMAT;
-    check(catalog, "open", &[14, 15, 16, 17, 18, 19, 20], &[]);
-    check(
-        catalog,
-        "publish",
-        &[14, 15, 16, 17, 18, 19, 20],
-        &[16, 17, 18, 19, 20],
-    );
+    check(catalog, "open", &[20], &[]);
+    check(catalog, "publish", &[20], &[20]);
     check(catalog, "create", &[], &[20]);
-    check(catalog, "stamp upgrade", &[14, 15, 16, 17, 18, 19], &[19]);
     assert_eq!(
         catalog::MERGE_INPUT_PREFIX,
         format!("__omnigraph_merge_input_v{}_", catalog::merge_input_tag::V1)
     );
-    check(catalog, "convert", &[8, 9, 13], &[19]);
+    check(catalog, "convert", &[], &[]);
 }
 
 fn location(location: Location) -> String {
@@ -267,4 +238,63 @@ fn developer_inventory_is_current() {
         text,
         "regenerate with OMNIGRAPH_UPDATE_FORMATS=1"
     );
+}
+
+#[test]
+fn a_read_never_grants_write_access_and_refusals_preserve_sparse_sets() {
+    use omnigraph_formats::{Access, Reason};
+    let ledger = &cluster::ledger::FORMAT;
+    let serving = Purpose("serve");
+    let read = ledger.admit(serving, 5).unwrap();
+    assert_eq!(read.purpose(), serving);
+    assert!(std::ptr::eq(read.format(), ledger));
+    let denied = ledger.select(serving, read.number()).unwrap_err();
+    assert_eq!(denied.access, Access::Write);
+    assert_eq!(denied.reason, Reason::WrongPurpose);
+    assert_eq!(denied.supported().count(), 0);
+    let output = ledger.select(Purpose("bootstrap"), 5).unwrap();
+    assert!(std::ptr::eq(output.format(), ledger));
+    assert_eq!(output.number(), 5);
+    for version in 0..=6 {
+        if version == 5 {
+            continue;
+        }
+        let refused = ledger.admit(serving, version).unwrap_err();
+        assert_eq!(
+            refused.reason,
+            if version < 5 {
+                Reason::Older
+            } else {
+                Reason::Newer
+            }
+        );
+        assert_eq!(refused.access, Access::Read);
+        assert_eq!(refused.supported().collect::<Vec<_>>(), [5]);
+    }
+    let claim = &cluster::init_claim::FORMAT;
+    let refused = claim.admit(Purpose("match claim"), 2).unwrap_err();
+    assert_eq!(refused.reason, Reason::Gap);
+    assert_eq!(refused.supported().collect::<Vec<_>>(), [3]);
+    for row in all() {
+        for version in row.versions {
+            for &purpose in version.read_by.iter().chain(version.written_by) {
+                assert_eq!(
+                    row.admit(purpose, version.number).is_ok(),
+                    version.read_by.contains(&purpose),
+                    "{} {purpose:?}",
+                    row.id
+                );
+                assert_eq!(
+                    row.select(purpose, version.number).is_ok(),
+                    version.written_by.contains(&purpose),
+                    "{} {purpose:?}",
+                    row.id
+                );
+                assert_eq!(
+                    row.admit(purpose, u32::MAX).unwrap_err().reason,
+                    Reason::Newer
+                );
+            }
+        }
+    }
 }

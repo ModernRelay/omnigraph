@@ -630,11 +630,7 @@ pub(super) struct ReleaseInventory {
 impl ReleaseInventory {
     async fn capture(main: &CollectorBranch) -> Result<Option<Self>> {
         let dataset = main.dataset();
-        if crate::db::manifest::migrations::guard_stamp(dataset)?
-            < crate::db::manifest::migrations::CLEANUP_RELEASE_STAMP
-        {
-            return Ok(None);
-        }
+        crate::db::manifest::migrations::guard_stamp(dataset)?;
         let branches = crate::db::manifest::BranchRows::decode(dataset.manifest())?;
         Ok(Some(Self {
             version: main.head_version(),
@@ -1786,11 +1782,9 @@ pub(crate) async fn plan_collection(
                 record_roots(db, &snapshot, &mut roots, &mut tables);
                 continue;
             }
-            let pinned = opened.snapshot_at(*version, &db.history).await?;
+            let pinned = opened.snapshot_at(*version).await?;
             report.cost.manifest_snapshots += 1;
-            if let Some(pinned) = pinned {
-                record_roots(db, &pinned, &mut roots, &mut tables);
-            }
+            record_roots(db, &pinned, &mut roots, &mut tables);
         }
         views.push(BranchView {
             branch: branch.clone(),

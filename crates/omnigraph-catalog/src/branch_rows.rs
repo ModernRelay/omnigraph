@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lance::dataset::refs::BranchIdentifier;
 use lance_table::format::Manifest;
+use omnigraph_formats::{Purpose, catalog::branch_entry};
 
 use crate::MAIN_BRANCH_HEAD_KEY;
 use crate::branch_names::{logical_branch_name, split_native_branch_name};
@@ -36,8 +37,7 @@ const FIELD_SEPARATOR: char = '|';
 /// One `branch` row: a branch lifetime, keyed by its native name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchRow {
-    /// The native name `{logical}.{ULID}`; a legacy lifetime has no suffix and
-    /// its logical name is the whole native name.
+    /// The logical name followed by a dot and its incarnation ULID.
     pub native: String,
     /// Lance's lifetime identifier; the row is its home.
     pub identifier: BranchIdentifier,
@@ -71,7 +71,7 @@ impl BranchRow {
     /// The config entry this row is written as.
     pub fn entry(&self) -> (String, String) {
         let value = [
-            ENTRY_VERSION.to_string(),
+            entry_version(Purpose("create")),
             identifier_text(&self.identifier),
             self.parent.clone(),
             self.parent_version.to_string(),
@@ -105,7 +105,7 @@ impl TombstoneRow {
     /// The config entry this tombstone is written as.
     pub fn entry(&self) -> (String, String) {
         let value = [
-            ENTRY_VERSION.to_string(),
+            entry_version(Purpose("retire")),
             self.attempt_id.clone(),
             self.deleted_at.to_string(),
         ]
@@ -129,6 +129,7 @@ impl BranchRows {
     /// The rows of `manifest`'s config map, told main from a tree by the
     /// manifest's own `branch` field. A malformed entry fails naming its key.
     pub fn decode(manifest: &Manifest) -> Result<Self> {
+        crate::migrations::guard_metadata(&manifest.schema.metadata)?;
         Self::from_entries(
             manifest.branch.as_deref(),
             manifest
@@ -149,6 +150,9 @@ impl BranchRows {
             if let Some(native) = key.strip_prefix(BRANCH_ENTRY_PREFIX) {
                 if native_branch.is_some() {
                     continue;
+                }
+                if split_native_branch_name(native).1.is_none() {
+                    return Err(malformed(key, "branch name lacks an incarnation ULID"));
                 }
                 if value == RETIRED_ENTRY_VALUE {
                     rows.retired.insert(native.to_string());
@@ -203,9 +207,7 @@ impl BranchRows {
 
     /// Refuse a create of `target` (RFC "Branch existence in the catalog"
     /// §Create step 2): `BranchExists` while a live row holds the name or a
-    /// name above or below it, which would share its physical Lance path;
-    /// a conflict while a retired legacy lifetime, named without an
-    /// incarnation, still owns a path above it.
+    /// name above or below it, which would share its physical Lance path.
     pub fn refuse_create_overlap(&self, target: &str) -> Result<()> {
         let target_prefix = format!("{target}/");
         let overlaps = |candidate: &str| {
@@ -218,17 +220,6 @@ impl BranchRows {
                 branch: target.to_string(),
                 live: live.clone(),
             });
-        }
-        let legacy_above = self
-            .retired
-            .iter()
-            .filter(|native| split_native_branch_name(native).1.is_none())
-            .find(|native| target.starts_with(&format!("{native}/")));
-        if let Some(retired) = legacy_above {
-            return Err(OmniError::manifest_conflict(format!(
-                "cannot create branch '{target}' while retired branch '{retired}' shares its \
-                 physical Lance path"
-            )));
         }
         Ok(())
     }
@@ -273,9 +264,10 @@ fn malformed(key: &str, what: &str) -> OmniError {
 }
 
 fn decode_branch_value(native: &str, value: &str) -> std::result::Result<BranchRow, String> {
+    check_entry_version(value)?;
     let fields: Vec<&str> = value.split(FIELD_SEPARATOR).collect();
     let &[
-        version,
+        _,
         identifier,
         parent,
         parent_version,
@@ -285,9 +277,11 @@ fn decode_branch_value(native: &str, value: &str) -> std::result::Result<BranchR
     else {
         return Err(format!("{} fields where a branch row has 6", fields.len()));
     };
-    check_entry_version(version)?;
     if parent.is_empty() {
         return Err("the parent field is empty".to_string());
+    }
+    if parent != MAIN_BRANCH_HEAD_KEY && split_native_branch_name(parent).1.is_none() {
+        return Err("parent branch name lacks an incarnation ULID".to_string());
     }
     Ok(BranchRow {
         native: native.to_string(),
@@ -300,24 +294,38 @@ fn decode_branch_value(native: &str, value: &str) -> std::result::Result<BranchR
 }
 
 fn decode_tombstone_value(value: &str) -> std::result::Result<TombstoneRow, String> {
+    check_entry_version(value)?;
     let fields: Vec<&str> = value.split(FIELD_SEPARATOR).collect();
-    let &[version, attempt_id, deleted_at] = fields.as_slice() else {
+    let &[_, attempt_id, deleted_at] = fields.as_slice() else {
         return Err(format!("{} fields where a tombstone has 3", fields.len()));
     };
-    check_entry_version(version)?;
     Ok(TombstoneRow {
         attempt_id: parse_attempt_id(attempt_id)?,
         deleted_at: parse_number("deleted_at", deleted_at)?,
     })
 }
 
-fn check_entry_version(version: &str) -> std::result::Result<(), String> {
-    if version == ENTRY_VERSION {
-        return Ok(());
-    }
-    Err(format!(
-        "encoding version '{version}' is not {ENTRY_VERSION}"
-    ))
+fn entry_version(purpose: Purpose) -> String {
+    branch_entry::FORMAT
+        .select(purpose, branch_entry::V1)
+        .expect("the fixed branch entry writer is registered")
+        .number()
+        .to_string()
+}
+
+fn check_entry_version(value: &str) -> std::result::Result<(), String> {
+    let version = value.split(FIELD_SEPARATOR).next().unwrap_or_default();
+    let number = version
+        .parse::<u32>()
+        .ok()
+        .filter(|n| n.to_string() == version)
+        .ok_or_else(|| format!("encoding version '{version}' is not {ENTRY_VERSION}"))?;
+    branch_entry::FORMAT
+        .admit(Purpose("branch lookup"), number)
+        .map_err(|error| {
+            format!("encoding version '{version}': {error}; use a compatible build")
+        })?;
+    Ok(())
 }
 
 fn parse_number(field: &str, text: &str) -> std::result::Result<u64, String> {
@@ -336,7 +344,11 @@ fn parse_identifier(text: &str) -> std::result::Result<BranchIdentifier, String>
     if identifier.version_mapping.is_empty() {
         return Err("the identifier has no (version, token) pair".to_string());
     }
-    for (_, token) in &identifier.version_mapping {
+    for (version, token) in &identifier.version_mapping {
+        // Lance synthesizes a version-zero token when an old ref lacks its identity.
+        if *version == 0 || token.bytes().all(|byte| byte == b'0') {
+            return Err("branch identifier lacks a persisted incarnation".to_string());
+        }
         let lowercase_hex = token.len() == 32
             && token
                 .bytes()
@@ -430,13 +442,11 @@ mod tests {
     fn the_row_set_of_a_version_equals_its_entries() {
         let first = row("a.01JC0000000000000000000000", MAIN_BRANCH_HEAD_KEY);
         let second = row("team/b.01JC0000000000000000000001", &first.native);
-        let legacy = row("legacy", MAIN_BRANCH_HEAD_KEY);
         let rows = decoded(
             None,
             &[
                 first.entry(),
                 second.entry(),
-                legacy.entry(),
                 retired_entry("gone.01JC0000000000000000000002"),
                 ("lance.auto_cleanup.interval".to_string(), "7".to_string()),
             ],
@@ -446,14 +456,12 @@ mod tests {
             rows.live()
                 .map(|row| row.native.as_str())
                 .collect::<Vec<_>>(),
-            vec![
-                first.native.as_str(),
-                legacy.native.as_str(),
-                second.native.as_str()
-            ]
+            vec![first.native.as_str(), second.native.as_str()]
         );
         assert_eq!(rows.branch(&second.native).unwrap().parent, first.native);
-        assert_eq!(rows.branch("legacy").unwrap().logical(), "legacy");
+        let bare = row("legacy", MAIN_BRANCH_HEAD_KEY);
+        assert!(decoded(None, &[bare.entry()]).is_err());
+        assert!(decoded(None, &[retired_entry(&bare.native)]).is_err());
         assert!(rows.is_retired("gone.01JC0000000000000000000002"));
     }
 
@@ -463,7 +471,7 @@ mod tests {
             None,
             &[
                 row("team/a.01JC0000000000000000000000", MAIN_BRANCH_HEAD_KEY).entry(),
-                retired_entry("old"),
+                retired_entry("old.01JC0000000000000000000001"),
             ],
         )
         .unwrap();
@@ -476,11 +484,7 @@ mod tests {
         }
         assert!(rows.refuse_create_overlap("team/b").is_ok());
         assert!(rows.refuse_create_overlap("old").is_ok());
-        let error = rows.refuse_create_overlap("old/child").unwrap_err();
-        assert!(
-            error.to_string().contains("retired branch 'old'"),
-            "{error}"
-        );
+        assert!(rows.refuse_create_overlap("old/child").is_ok());
     }
 
     #[test]
@@ -503,6 +507,8 @@ mod tests {
         let identifier = identifier_text(&BranchIdentifier::new(&BranchIdentifier::main(), 3));
         let cases = [
             ("2|".to_string() + &good[2..], "encoding version '2'"),
+            ("3|new fields".to_string(), "graph.branch_entry"),
+            ("01|".to_string() + &good[2..], "encoding version '01'"),
             (good.rsplit_once('|').unwrap().0.to_string(), "5 fields"),
             (
                 format!("1|{identifier}|main|three|1|{ATTEMPT}"),
@@ -514,6 +520,14 @@ mod tests {
             ),
             (format!("1|{identifier}|main|3|1|not-a-ulid"), "not a ULID"),
             (format!("1|3|main|3|1|{ATTEMPT}"), "identifier"),
+            (
+                format!("1|0:{}|main|3|1|{ATTEMPT}", "1".repeat(32)),
+                "persisted incarnation",
+            ),
+            (
+                format!("1|3:{}|main|3|1|{ATTEMPT}", "0".repeat(32)),
+                "persisted incarnation",
+            ),
             (
                 format!("1|3:ZZ|main|3|1|{ATTEMPT}"),
                 "lowercase hexadecimal",

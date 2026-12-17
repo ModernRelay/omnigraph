@@ -11400,17 +11400,10 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
     // definition; blob/change-feed read seams cannot arm write state.
     let cells: &[(&str, Driver)] = &[
         ("branch_control.pre_gates", Driver::BranchCreate),
-        (
-            "branch_create.post_inventory_pre_native",
-            Driver::BranchCreate,
-        ),
-        ("branch_create.post_native", Driver::BranchCreate),
         ("branch_create.post_ref", Driver::BranchCreate),
         ("branch_create.post_row", Driver::BranchCreate),
         ("branch_create.post_tree", Driver::BranchCreate),
         ("branch_delete.post_table_gates", Driver::BranchDelete),
-        ("branch_delete.post_native", Driver::BranchDelete),
-        ("branch_delete.post_archive", Driver::BranchDelete),
         ("branch_delete.pre_tombstone", Driver::BranchDelete),
         ("branch_delete.post_tombstone", Driver::BranchDelete),
         ("branch_delete.post_retired_row", Driver::BranchDelete),
@@ -15230,40 +15223,6 @@ async fn a_not_ready_historical_fork_retains_its_selected_merge_base_issue_1589(
         reopened.branch_merge("source", "fork").await,
     ] {
         assert_eq!(result.unwrap().outcome, omnigraph::db::MergeOutcome::Merged);
-    }
-}
-
-/// A not-ready row has no tree to stamp: `upgrade` and `upgrade --check`
-/// answer `already_current` on a current graph that holds one.
-#[tokio::test]
-#[serial]
-async fn branch_row_not_ready_branch_leaves_upgrade_already_current() {
-    let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap().to_string();
-    let db = init_and_load(&dir).await;
-    {
-        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
-        db.branch_create("feature")
-            .await
-            .expect_err("the fault after the row leaves the branch not ready");
-    }
-    drop(db);
-    for check in [true, false] {
-        let report = omnigraph::db::upgrade_storage(
-            &uri,
-            omnigraph::db::UpgradeOptions {
-                check,
-                to_format: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            report.outcome,
-            omnigraph::db::UpgradeOutcome::AlreadyCurrent,
-            "check={check}: {report:?}"
-        );
     }
 }
 

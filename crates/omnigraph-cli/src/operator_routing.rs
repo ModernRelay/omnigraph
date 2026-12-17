@@ -187,7 +187,7 @@ impl Authentication {
             .epoch
             .checked_add(1)
             .ok_or_else(|| eyre!("credential generation exhausted"))?;
-        crate::targets::replace_file(&self.ids.path, &serde_json::to_string(&state)?)
+        crate::targets::replace_file(&self.ids.path, &encode_binding(&state, "bind")?)
     }
     /// The selected source's credential, read from it now.
     async fn acquire(&self) -> Result<credentials::AcquiredCredential> {
@@ -929,50 +929,44 @@ struct ProfileRecord {
 #[serde(deny_unknown_fields)]
 struct BindingState {
     version: u32,
-    // Old metadata may remain beside a read-only document. Its captured bytes
-    // never become a second writer: later changes must be reconciled explicitly.
-    legacy_sha256: Option<String>,
     owners: BTreeMap<String, OwnerRecord>,
 }
 
-fn parse_binding_state(text: &str, legacy: Option<&str>) -> Result<BindingState> {
-    let state: BindingState = serde_json::from_str(text)?;
-    if state.version != omnigraph_formats::cli::binding::V1
-        || state.legacy_sha256.as_ref().is_some_and(|digest| {
-            digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
-    {
-        bail!("invalid credential binding state");
+fn encode_binding(state: &BindingState, purpose: &'static str) -> Result<String> {
+    omnigraph_formats::cli::binding::FORMAT
+        .select(omnigraph_formats::Purpose(purpose), state.version)?;
+    Ok(serde_json::to_string(state)?)
+}
+
+const BINDING_RECOVERY: &str = "Preserve the old home and resolve pending operations with the original CLI. Set OMNIGRAPH_HOME to a fresh directory, configure your profiles and targets there, then sign in again or restore your token source.";
+
+fn parse_binding_state(text: &str, purpose: &'static str) -> Result<BindingState> {
+    crate::local_record::check(
+        text.as_bytes(),
+        &omnigraph_formats::cli::binding::FORMAT,
+        purpose,
+    )
+    .map_err(|detail| eyre!("{detail} {BINDING_RECOVERY}"))?;
+    Ok(serde_json::from_str(text)?)
+}
+
+fn refuse_legacy_bindings(config: &Path) -> Result<()> {
+    if adjacent(config, ".bindings.json").try_exists()? {
+        bail!(
+            "Unsupported legacy credential bindings next to the operator configuration. {BINDING_RECOVERY} Use a separate copy of the YAML without adjacent bindings."
+        );
     }
-    if let Some(legacy) = legacy {
-        let digest = format!("{:x}", Sha256::digest(legacy.as_bytes()));
-        if state.legacy_sha256.as_ref() != Some(&digest) {
-            bail!(
-                "legacy credential bindings conflict with migrated local state; preserve both files and reconcile them before continuing"
-            );
-        }
-    }
-    Ok(state)
+    Ok(())
 }
 
 fn binding_state(config: &Path, path: &Path) -> Result<(Option<String>, BindingState)> {
     let text = crate::operator::read_operator_file(path, "credential binding state")?;
-    let legacy = crate::operator::read_operator_file(
-        &adjacent(config, ".bindings.json"),
-        "legacy credential bindings",
-    )?;
+    refuse_legacy_bindings(config)?;
     let state = match &text {
-        Some(text) => parse_binding_state(text, legacy.as_deref())?,
+        Some(text) => parse_binding_state(text, "resolve")?,
         None => BindingState {
-            version: omnigraph_formats::cli::binding::V1,
-            legacy_sha256: legacy
-                .as_ref()
-                .map(|text| format!("{:x}", Sha256::digest(text.as_bytes()))),
-            owners: legacy
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?
-                .unwrap_or_default(),
+            version: omnigraph_formats::cli::binding::V2,
+            owners: BTreeMap::new(),
         },
     };
     Ok((text, state))
@@ -1075,7 +1069,7 @@ fn owner_ids(
     if uuid::Uuid::parse_str(&owner).is_err() || uuid::Uuid::parse_str(&profile.id).is_err() {
         bail!("invalid owner/profile binding metadata");
     }
-    let after = serde_json::to_string(&state)?;
+    let after = encode_binding(&state, "bind")?;
     if text.as_deref() != Some(&after) {
         crate::targets::replace_file(&path, &after)?;
     }
@@ -1204,11 +1198,11 @@ pub(crate) fn rename(
         before_config,
         after_config,
         before_bindings,
-        after_bindings: serde_json::to_string(&state)?,
+        after_bindings: encode_binding(&state, "rename")?,
     };
     let journal_path = adjacent(&bindings_path, ".rename.json");
     crate::targets::replace_file(&journal_path, &serde_json::to_string(&journal)?)?;
-    finish_rename(&path, &bindings_path, &journal_path, &journal, false)
+    finish_rename(&path, &bindings_path, &journal_path, &journal)
 }
 
 fn finish_rename(
@@ -1216,7 +1210,6 @@ fn finish_rename(
     bindings_path: &Path,
     journal_path: &Path,
     journal: &RenameJournal,
-    legacy: bool,
 ) -> Result<()> {
     let config = crate::operator::read_operator_file(path, "operator configuration")?;
     let bindings = crate::operator::read_operator_file(bindings_path, "owner/profile bindings")?;
@@ -1236,15 +1229,8 @@ fn finish_rename(
         );
     }
     schema::parse(&journal.after_config, path.parent().unwrap())?;
-    if legacy {
-        let _: BTreeMap<String, OwnerRecord> = serde_json::from_str(&journal.after_bindings)?;
-    } else {
-        let old = crate::operator::read_operator_file(
-            &adjacent(path, ".bindings.json"),
-            "legacy credential bindings",
-        )?;
-        parse_binding_state(&journal.after_bindings, old.as_deref())?;
-    }
+    refuse_legacy_bindings(path)?;
+    parse_binding_state(&journal.after_bindings, "recover rename")?;
     crate::targets::replace_file(bindings_path, &journal.after_bindings)?;
     crate::targets::replace_file(path, &journal.after_config)?;
     std::fs::remove_file(journal_path)?;
@@ -1266,38 +1252,18 @@ pub(crate) fn recover_rename(input: &crate::operator::InvocationConfig) -> Resul
     let journal_path = adjacent(&state_path, ".rename.json");
     let text = crate::operator::read_operator_file(&journal_path, "rename journal")?;
     let old_journal_path = adjacent(&path, ".rename.json");
-    let old = crate::operator::read_operator_file(&old_journal_path, "legacy rename journal")?;
-    match (text, old) {
-        (Some(_), Some(_)) => {
-            bail!("legacy and current rename journals conflict; preserve both before recovery")
-        }
-        (Some(text), None) => finish_rename(
-            &path,
-            &state_path,
-            &journal_path,
-            &serde_json::from_str(&text)?,
-            false,
-        ),
-        (None, Some(text)) => {
-            if crate::operator::read_operator_file(&state_path, "credential binding state")?
-                .is_some()
-            {
-                bail!(
-                    "legacy rename conflicts with migrated credential state; preserve both before recovery"
-                );
-            }
-            let journal: RenameJournal = serde_json::from_str(&text)?;
-            schema::parse(&journal.after_config, path.parent().unwrap()).map_err(|_| {
-                eyre!(
-                    "legacy rename journal contains configuration this CLI no longer accepts; run config recover-rename with the previous CLI and the same --operator-config before flattening the YAML; configuration, credential bindings, and journal were preserved"
-                )
-            })?;
-            let old_bindings = adjacent(&path, ".bindings.json");
-            let _old_lock = crate::targets::ConfigEditLock::acquire(&old_bindings)?;
-            finish_rename(&path, &old_bindings, &old_journal_path, &journal, true)
-        }
-        (None, None) => bail!("no pending rename"),
+    if old_journal_path.try_exists()? {
+        bail!(
+            "Unsupported legacy rename journal. Preserve both files and finish the rename with the previous CLI."
+        );
     }
+    let text = text.ok_or_else(|| eyre!("no pending rename"))?;
+    finish_rename(
+        &path,
+        &state_path,
+        &journal_path,
+        &serde_json::from_str(&text)?,
+    )
 }
 
 #[cfg(test)]
@@ -1376,7 +1342,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_bindings_migrate_once_without_losing_custody_or_generations() {
+    fn legacy_bindings_are_refused_and_left_intact() {
         let configuration = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let path = configuration.path().join("config.yaml");
@@ -1417,73 +1383,14 @@ mod tests {
                 std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
         }
-        let before = before.unwrap();
-        assert_eq!(before.ids.owner, owner);
-        assert_eq!(before.ids.profile, profile);
-        assert_eq!(before.ids.epoch, 7);
-        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy);
-        let server_input = input();
-        let cli =
-            crate::invocation::parse_from(["omnigraph", "query", "report", "--target", "retained"])
-                .unwrap()
-                .cli;
-        let target = crate::scope::resolve(
-            &cli,
-            &server_input,
-            configuration.path(),
-            false,
-            &mut std::io::sink(),
-        )
-        .unwrap();
-        let server = authentication(&cli, &server_input, target.as_ref())
-            .unwrap()
-            .unwrap();
-        assert_eq!(server.ids.owner, server_owner);
-        assert_eq!(server.name, "@target");
-        assert_ne!(
-            server.ids.profile, old_server_profile,
-            "flattening must not adopt a legacy named credential"
-        );
-        assert_eq!(server.ids.epoch, 0);
-        before.invalidate().unwrap();
-        assert!(before.ensure_current().is_err());
-        let after = registration_auth(&input(), "work", "https://api.example").unwrap();
-        assert_eq!(after.owner, before.owner);
-        assert_eq!(after.ids.epoch, 8);
-        rename(&input(), Rename::Profile, "work", "renamed").unwrap();
-        let renamed = registration_auth(&input(), "renamed", "https://api.example").unwrap();
-        assert_eq!(renamed.owner, before.owner);
-        assert_eq!(renamed.ids.epoch, 8);
-        let state_path = input().auth_state_path().unwrap();
-        let saved = std::fs::read_to_string(&state_path).unwrap();
-        let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
-        assert!(state["owners"].get("profile:work").is_none());
-        assert_eq!(state["owners"]["profile:renamed"]["id"], owner);
-        assert_eq!(
-            state["owners"]["server:retained"]["profiles"]["@target"]["id"],
-            server.ids.profile
-        );
-        assert_eq!(
-            state["owners"]["server:retained"]["profiles"]["old-name"]["id"],
-            old_server_profile
-        );
-        assert_eq!(
-            state["owners"]["server:retained"]["profiles"]["old-name"]["epoch"],
-            2
-        );
-        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy);
-        // A later old-client write cannot roll generations back or replace the
-        // migrated authority, even when it still has well-formed UUIDs.
-        let changed = legacy.replace("\"epoch\":7", "\"epoch\":9");
-        assert_ne!(changed, legacy);
-        std::fs::write(&legacy_path, changed).unwrap();
         assert!(
-            registration_auth(&input(), "renamed", "https://api.example")
+            before
                 .unwrap_err()
                 .to_string()
-                .contains("conflict")
+                .contains("legacy credential bindings")
         );
-        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), saved);
+        assert_eq!(std::fs::read_to_string(&legacy_path).unwrap(), legacy);
+        assert!(!input().auth_state_path().unwrap().exists());
     }
 
     struct InterleavedStore {
@@ -1724,8 +1631,7 @@ mod tests {
                     "{}".into()
                 } else {
                     serde_json::to_string(&BindingState {
-                        version: 1,
-                        legacy_sha256: None,
+                        version: omnigraph_formats::cli::binding::V2,
                         owners: BTreeMap::new(),
                     })
                     .unwrap()
@@ -1735,6 +1641,15 @@ mod tests {
             std::fs::write(&journal_path, serde_json::to_string(&journal).unwrap()).unwrap();
             std::fs::write(&bindings_path, &journal.after_bindings).unwrap();
             assert!(input.get(&mut std::io::sink()).is_err());
+            if legacy {
+                assert!(recover_rename(&input).is_err());
+                assert!(journal_path.exists());
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    journal.before_config
+                );
+                continue;
+            }
             recover_rename(&input).unwrap();
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
@@ -1789,7 +1704,6 @@ mod tests {
         let input = crate::operator::InvocationConfig::at(Some(directory.path().to_owned()), None);
         let error = recover_rename(&input).unwrap_err().to_string();
         assert!(error.contains("previous CLI"), "{error}");
-        assert!(error.contains("before flattening"), "{error}");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             journal.before_config

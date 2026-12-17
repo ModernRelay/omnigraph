@@ -76,9 +76,7 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `schema show` | Read the accepted schema | direct or served |
 | `schema apply` | Apply a schema to a standalone graph | direct |
 | `schema plan` | Preview a schema migration | direct |
-| `schema upgrade-system-columns` | Respell a graph's system columns in place; needs a graph that normal open accepts and keeps its storage format | direct |
 | `lint` | Validate `.gq` source | local schema or direct graph |
-| `upgrade` | Convert a v8, v9 or v13 graph's storage to the format this binary serves, offline; `--check` writes nothing | direct standalone |
 | `optimize` | Compact data and reconcile declared indexes on `main`; a server target runs it as a [recorded operation](../operations/recorded-operations.md), waiting for its record unless `--no-wait` | direct or served |
 | `index build` | Build a branch's missing declared indexes and refresh lagging BTREE and vector coverage ([Maintenance](../operations/maintenance.md#build-indexes)) | direct |
 | `index rebuild --kind full-text` | Replace full-text indexes on one branch; `rebuild-full-text-indexes` is its deprecated spelling | direct |
@@ -95,7 +93,6 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `credentials set/status/remove/export` | Manage static custody or export access to a pipe; explicit profile or standalone target required | profile or server; managed target for export |
 | `config validate` | Validate the whole operator file offline | local |
 | `config rename-profile/rename-target/recover-rename` | Rename local bindings while preserving custody, or finish an interrupted rename ([syntax](targets.md#rename-registrations-and-profiles)) | local |
-| `config recover-operations --source DIR` | Preserve legacy folder lifecycle evidence; no operation submission | profile, local evidence |
 | `access` | Say who you are at a target and which actions its policy grants, graph-wide and on a branch ([access](targets.md#what-you-may-do-at-a-target)) | direct, server or managed |
 | `mcp` | Relay an agent's stdio MCP to the target's `/mcp` with its resource credential, bound to one graph; write tools need `--write` ([stdio agents](../operations/mcp.md#connect-a-stdio-agent)) | server or managed |
 | `studio` | Open Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link that names the graph by its address, and print it; no request or credential; `--json` adds the target and graph ([Open Studio](studio.md)) | server or managed |
@@ -205,27 +202,8 @@ JSON output includes `precondition_failure` with `expected` and optional `actual
 
 ## Storage upgrade
 
-```bash
-omnigraph upgrade --target ./graph.omni --check --json
-omnigraph upgrade --target ./graph.omni --json
-omnigraph schema upgrade-system-columns --target ./graph.omni --check --json
-```
-
-`omnigraph upgrade --target ADDRESS` converts a standalone v8, v9 (release
-0.11.x) or v13 graph to v19 offline, preserving branches and commit history.
-For v14 through v18 it stamps each live branch below v19 in one metadata-only
-commit. When crossing v18, `main` records the branch catalog before the command
-keeps the native refs that address those branches. Stop every process using the graph and retain a
-verified whole-root backup first. `--check` writes nothing. In-place conversion targets 19. A freshly created v20 graph also accepts an explicit target of 20.
-
-`check_passed`, `already_current` (a fresh v20 graph, or a fully stamped v19 graph)
-and `completed` exit 0. `check_failed` exits 1 for `unsupported_source`
-(other formats below 14), `newer_than_binary` (above 20) or `unsupported_target`.
-`recovery_required` also exits 1. Follow `recovery.action` for a pending attempt
-or leftover recovery files. The report includes the formats, route, `work`
-counts, findings and recovery action. Upgrade requires a standalone graph
-address. See [storage upgrade](../operations/upgrade.md#storage-upgrade).
-`schema upgrade-system-columns` is a separate operation on a supported standalone graph: [system-column upgrade](../operations/upgrade.md#system-column-upgrade-legacy-spellings).
+This CLI opens graph storage v20 with schema IR v5. Cluster operations require
+ledger v5. For other formats, [export with the original build and rebuild](../operations/upgrade.md#rebuild).
 
 ## Load modes
 
@@ -301,8 +279,8 @@ Pass `--profile NAME` for account operations and `--target NAME` for resource
 operations, or set the corresponding independent default.
 `--config DIR` names source files only: managed push accepts it, while managed
 plan/apply read pushed source and refuse it. Managed operations never fall back
-to direct storage. Self-hosted `validate`, `observe`, `force-unlock`, and
-`upgrade-ledger` are unavailable for managed targets.
+to direct storage. Self-hosted `validate`, `observe` and `force-unlock` are
+unavailable for managed targets.
 
 Authentication uses only the selected owner-local provider. It never falls back
 to another profile, source or interactive login. Control-session renewal preserves

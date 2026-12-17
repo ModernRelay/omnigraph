@@ -161,7 +161,7 @@ pub struct PolicyAuthorizationCheck {
 /// Evidence of policy evaluation, not a bearer capability. Apply rechecks the
 /// actor and current applied policy under its lock before any effect.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct PlanAuthorization {
     pub version: u8,
     pub actor: String,
@@ -175,6 +175,13 @@ pub struct PlanAuthorization {
     pub checks: Vec<PolicyAuthorizationCheck>,
     pub bootstrap: bool,
 }
+
+gate::issued_json!(
+    PlanAuthorization,
+    plan_authorization::FORMAT,
+    "apply plan",
+    "authorize plan"
+);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthorizedPlanOutput {
@@ -687,8 +694,19 @@ pub(crate) fn compare_authorization(
     let same_base = expected.state_revision == actual.state_revision
         && expected.state_cas == actual.state_cas
         && expected.applied_config_digest == actual.applied_config_digest;
-    if expected.version != plan_authorization::V1
-        || expected.actor != actual.actor
+    plan_authorization::FORMAT
+        .admit(
+            omnigraph_formats::Purpose("apply plan"),
+            expected.version.into(),
+        )
+        .map_err(|error| {
+            refusal(
+                "plan_authorization_stale",
+                "authorization",
+                format!("{error}. Obtain a fresh authorized plan."),
+            )
+        })?;
+    if expected.actor != actual.actor
         || expected.effects.len() > MAX_AUTHORIZATION_RESOURCES
         || expected.canonical_root != actual.canonical_root
         || expected.desired_config_digest != actual.desired_config_digest
@@ -729,15 +747,11 @@ fn effect(change: &PlanChange) -> AuthorizedEffect {
 }
 
 pub(crate) async fn refuse_pending_recovery(backend: &ClusterStore) -> Result<(), Diagnostic> {
-    let mut diagnostics = Vec::new();
-    let pending = backend
-        .list_recovery_sidecar_locations(&mut diagnostics)
-        .await;
-    if !pending.is_empty() || !diagnostics.is_empty() {
+    if !backend.list_recovery_sidecar_locations().await?.is_empty() {
         return Err(refusal(
             "policy_recovery_required",
             CLUSTER_RECOVERIES_DIR,
-            "pending or uncertain recovery must be resolved under its original authority before a new identity-authorized plan",
+            "pending or uncertain recovery blocks serving and changes. Preserve the cluster root and resolve the evidence with the original build.",
         ));
     }
     Ok(())
@@ -761,7 +775,9 @@ pub async fn authorize_plan_read(
     }
     let backend = ClusterStore::for_storage_root(storage_root)?;
     let mut observations = backend.observations();
-    let snapshot = backend.read_state(&mut observations).await?;
+    let snapshot = backend
+        .read_state_for(&mut observations, gate::PLAN_READ)
+        .await?;
     let state = snapshot.state.ok_or_else(|| {
         refusal(
             "cluster_policy_required",
@@ -821,16 +837,11 @@ pub async fn authorize_apply_plan(
     })?;
     let backend = store_for(&desired.config_dir, desired.storage_root.as_deref())?;
     let mut observations = backend.observations();
-    let snapshot = backend.read_state(&mut observations).await?;
+    let snapshot = backend
+        .read_state_for(&mut observations, gate::PREFLIGHT)
+        .await?;
     let captured = capture_desired_deployment(&desired, sources.sources, None)?;
     if let Some(state) = &snapshot.state {
-        if state.version < ledger::V2 {
-            return Err(refusal(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "convert the stopped v1 ledger to v2 for read-only deployment planning",
-            ));
-        }
         crate::deployment::preview_deployment_scope(state, &captured)?;
         let mut diagnostics = Vec::new();
         if !validate_state_graph_resource_digests(state, &mut diagnostics) {

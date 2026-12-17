@@ -111,14 +111,19 @@ impl Journal {
                 failure()
             }
         })?;
-        let records: Vec<Record> = files::read(&directory, RECORDS, MAX_BYTES)
-            .map_err(|_| failure())?
-            .unwrap_or_default();
+        let records: Vec<Record> = files::read(
+            &directory,
+            RECORDS,
+            MAX_BYTES,
+            crate::local_record::Records::List(&omnigraph_formats::cli::organization::FORMAT),
+            "resume",
+        )
+        .map_err(|_| failure())?
+        .unwrap_or_default();
         let mut keys = BTreeSet::new();
         if records.len() > MAX_RECORDS
             || records.iter().any(|record| {
-                record.version != omnigraph_formats::cli::organization::V1
-                    || canonical_origin(&record.api).is_err()
+                canonical_origin(&record.api).is_err()
                     || organization_id(&record.organization_id).is_err()
                     || !plain(&record.principal_id, 1024)
                     || !plain(&record.owner_profile, 1024)
@@ -212,7 +217,15 @@ impl Journal {
         {
             return Err(full());
         }
-        files::save(&self.directory, RECORDS, &self.records, MAX_BYTES).map_err(|_| failure())?;
+        files::save(
+            &self.directory,
+            RECORDS,
+            &self.records,
+            MAX_BYTES,
+            crate::local_record::Records::List(&omnigraph_formats::cli::organization::FORMAT),
+            "record",
+        )
+        .map_err(|_| failure())?;
         Ok(request)
     }
 }

@@ -404,12 +404,23 @@ pub(crate) fn filter_digest(scope: &ChangeFeedScope) -> String {
     hashed_identity(&canonical.to_string())
 }
 
+pub(crate) fn output_version(kind: &'static str) -> Result<u8> {
+    let selected = omnigraph_formats::engine::token::FORMAT
+        .select(omnigraph_formats::Purpose(kind), u32::from(TOKEN_VERSION))
+        .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
+    Ok(u8::try_from(selected.number()).expect("the token writer selected a u8"))
+}
+
 pub(crate) fn encode_token<T: Serialize>(payload: &T) -> Result<String> {
     let payload = serde_json::to_vec(payload)
         .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
-    let digest = Sha256::digest(&payload);
+    encode_payload(&payload)
+}
+
+fn encode_payload(payload: &[u8]) -> Result<String> {
+    let digest = Sha256::digest(payload);
     let mut encoded = Vec::with_capacity(payload.len() + digest.len());
-    encoded.extend_from_slice(&payload);
+    encoded.extend_from_slice(payload);
     encoded.extend_from_slice(&digest);
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(encoded);
     if encoded.len() > TOKEN_MAX_ENCODED_BYTES {
@@ -442,25 +453,27 @@ fn decode_token<T: DeserializeOwned>(token: &str, expected_kind: &'static str) -
     if Sha256::digest(payload).as_slice() != checksum {
         return Err(cursor_rejected(format!("invalid {expected} checksum")));
     }
-    let value: serde_json::Value = serde_json::from_slice(payload)
-        .map_err(|_| cursor_rejected(format!("invalid {expected} payload")))?;
-    let actual_kind = value.get("kind").and_then(serde_json::Value::as_str);
-    match actual_kind {
-        Some(kind) if kind == expected_kind => {}
-        Some(kind) => {
-            return Err(cursor_rejected(format!(
-                "a {} cannot be used as a {expected}",
-                kind_label(kind)
-            )));
-        }
-        None => return Err(cursor_rejected(format!("invalid {expected} payload"))),
+    #[derive(Deserialize)]
+    struct TokenEnvelope {
+        kind: String,
+        version: u32,
     }
-    let version = value.get("version").and_then(serde_json::Value::as_u64);
-    if version != Some(u64::from(TOKEN_VERSION)) {
-        return Err(cursor_rejected(format!("unsupported {expected} version")));
+    let malformed = |_| cursor_rejected(format!("invalid {expected} payload"));
+    let envelope: TokenEnvelope = serde_json::from_slice(payload).map_err(malformed)?;
+    if envelope.kind != expected_kind {
+        return Err(cursor_rejected(format!(
+            "a {} cannot be used as a {expected}",
+            kind_label(&envelope.kind)
+        )));
     }
-    serde_json::from_value(value)
-        .map_err(|_| cursor_rejected(format!("invalid {expected} payload")))
+    omnigraph_formats::engine::token::FORMAT
+        .admit(omnigraph_formats::Purpose(expected_kind), envelope.version)
+        .map_err(|error| {
+            cursor_rejected(format!(
+                "unsupported {expected} version: {error}; request a new continuation"
+            ))
+        })?;
+    serde_json::from_slice(payload).map_err(malformed)
 }
 
 pub(crate) fn decode_commit_page_token(token: &str) -> Result<CommitPageTokenV1> {
@@ -919,6 +932,24 @@ mod tests {
 
     #[test]
     fn unsupported_versions_are_typed() {
+        for kind in [
+            KIND_COMMIT_PAGE,
+            KIND_DIFF_PAGE,
+            KIND_COMMIT_LIST_PAGE,
+            KIND_FEED_CURSOR,
+            KIND_FEED_PAGE,
+        ] {
+            assert_eq!(output_version(kind).unwrap(), TOKEN_VERSION);
+            let future =
+                encode_token(&serde_json::json!({"kind":kind,"version":999,"type_id":[]})).unwrap();
+            let err = decode_token::<CommitPageTokenV1>(&future, kind).unwrap_err();
+            assert!(err.to_string().contains("changes.token"), "{err}");
+            assert!(err.to_string().contains(kind), "{err}");
+        }
+        let valid = serde_json::to_string(&commit_page_token()).unwrap();
+        let duplicate = valid.replacen('{', r#"{"version":2,"#, 1);
+        let encoded = encode_payload(duplicate.as_bytes()).unwrap();
+        assert!(decode_commit_page_token(&encoded).is_err());
         let mut token = commit_page_token();
         token.version = 2;
         let err = decode_commit_page_token(&encode_token(&token).unwrap()).unwrap_err();

@@ -48,9 +48,6 @@ pub(crate) async fn run_schema(
                     .await?;
             apply_schema(&client, &schema, json, stdout, stderr).await?;
         }
-        SchemaCommand::UpgradeSystemColumns { check, json } => {
-            return crate::schema_upgrade::run(target, check, json, stdout).await;
-        }
         SchemaCommand::Show { json } => {
             let client =
                 GraphClient::from_target(scope.operator, target, scope.graph, None, stderr).await?;

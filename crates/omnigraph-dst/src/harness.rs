@@ -773,18 +773,6 @@ pub const REACH_EXPECTED_DARK: &[(&str, &str)] = &[
         "branch_merge.adopt_between_insert_chunks",
         "a merge adopts a delta only from a forked source table (adopt_advances_head)",
     ),
-    (
-        "branch_create.post_native",
-        "the ref protocol this seam guarded is gone (RFC 2026-11-19)",
-    ),
-    (
-        "branch_delete.post_native",
-        "the ref protocol this seam guarded is gone (RFC 2026-11-19)",
-    ),
-    (
-        "branch_delete.post_archive",
-        "the ref protocol this seam guarded is gone (RFC 2026-11-19)",
-    ),
 ];
 
 pub fn expected_dark_reason(window: &str) -> Option<&'static str> {

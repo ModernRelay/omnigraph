@@ -194,7 +194,9 @@ pub(crate) fn export(dir: &Path, force: bool) -> Result<SkillExportOutput> {
     }
 
     let record = ExportRecord {
-        format: RECORD_FORMAT,
+        format: omnigraph_formats::cli::skill::FORMAT
+            .select(omnigraph_formats::Purpose("export"), RECORD_FORMAT)?
+            .number(),
         skill: omnigraph_skill::NAME.to_string(),
         skill_version: skill_version.clone(),
         cli_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -283,11 +285,17 @@ fn read_record(dir: &Path) -> Result<Option<ExportRecord>> {
         _ => return Err(unreadable("not a regular file".to_string())),
     }
     let bytes = fs::read(&target).wrap_err_with(|| format!("read {}", target.display()))?;
+    #[derive(Deserialize)]
+    struct ExportHeader {
+        format: u32,
+    }
+    let header: ExportHeader =
+        serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+    omnigraph_formats::cli::skill::FORMAT
+        .admit(omnigraph_formats::Purpose("export"), header.format)
+        .map_err(|e| unreadable(format!("{e}. Use a compatible Omnigraph build.")))?;
     let record: ExportRecord =
         serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-    if record.format != RECORD_FORMAT {
-        return Err(unreadable(format!("format {}", record.format)));
-    }
     if record.skill != omnigraph_skill::NAME {
         return Err(unreadable(format!(
             "it records the `{}` skill",

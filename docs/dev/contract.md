@@ -215,7 +215,7 @@ Operation names are those of the shared inventory in
 | `merge` | `branch merge` |
 | `schema` | `schema apply` |
 | `branch` | `branch create`, `branch delete`, `commit drop`; the serving claim on `main` and an explicit direct `--claim` |
-| `maintain` | `optimize`, `index build`, `index rebuild`, `upgrade`, `schema upgrade-system-columns` |
+| `maintain` | `optimize`, `index build`, `index rebuild` |
 | `reclaim` | `cleanup`; removing a graph from a cluster deployment |
 
 Two operations are two steps:
@@ -607,7 +607,7 @@ Full rules: [schema](../user/schema/index.md).
 2. `maintain:2` On a served cluster, `optimize` runs only through the
    server, as a recorded operation the operator enables. `index build`,
    `index rebuild` and `cleanup` are refused while the server holds the
-   cluster, and `upgrade` refuses any graph inside a cluster.
+   cluster.
 3. `maintain:3` Between maintenance runs the cost of a read can grow with the
    writes since the last `optimize`, and storage grows with retained commits
    until `cleanup`. Neither is bounded by the engine `D17`.
@@ -714,7 +714,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | `G14` | `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), draft: one total order for every read |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
-| `G16` | Boundary, Versions | An older binary can still export and query a graph after a newer binary writes to it while preserving storage stamp 16 | [Storage upgrade support matrix](versioning.md#storage-upgrade-support-matrix), v16 |
+| `G16` | Boundary, Versions | A format number identifies an encoding. Two different releases that write stamp 20 cannot distinguish their releases by the stamp. | [Storage upgrade support matrix](versioning.md#storage-upgrade-support-matrix) |
 
 ## Decisions
 
@@ -734,7 +734,7 @@ says so in its contract line.
 | `D4` † | `write.sees` | A named head is refused by any commit in between, related or not | A condition as narrow as what the caller read, so that an unrelated commit does not refuse a decision. How narrow: an entity, a property, a search? |
 | `D5` † | `merge.refuses` | Two agents that changed different properties of one entity conflict | Merge by property? It can build an entity neither branch wrote, so the merge would have to check per-entity constraints too |
 | `D6` † | `schema.refuses`, `schema+branch` | Schema apply runs on `main` only, with no other branch live | A schema change made on a branch and merged, under the same review as data? The test would be that each side's schema reads the other's data: additions optional or defaulted, no identity reused |
-| `D7` | `read+schema`, `read+branch`, `read+maintain` | On one server a read can wait behind schema apply, branch create or `schema upgrade-system-columns`. The refusals between an export, `fingerprint` or `changes baseline` and other kinds hold in one process only; nothing excludes them across servers | Reads never wait or refuse? |
+| `D7` | `read+schema`, `read+branch`, `read+maintain` | On one server a read can wait behind schema apply, or branch create. The refusals between an export, `fingerprint` or `changes baseline` and other kinds hold in one process only; nothing excludes them across servers | Reads never wait or refuse? |
 | `D8` † | `write+schema`, `write+maintain`, `write+reclaim` | Writers wait while schema apply or `cleanup` runs, and writers on `main` wait while `optimize` runs, for a time a run started without the server does not bound | Reads and writes served without pause through maintenance? |
 | `D9` | `E6` | Reads are checked at the server only. Policy scope stops at the branch class. A write needs no permission to read, so a refusal such as `key_conflict` can name an entity on a branch its caller cannot read. A denial is recorded in server logs only | Check reads at every door? Scope by type and property? Require read for a write that can reveal? Record denials where an operator can read them? |
 | `D10` | `read:1` | Groups that tie on the sort keys come back in no stated order | One total order for every sorted read? |
@@ -798,9 +798,8 @@ says so in its contract line.
   never answers from a head it has not checked (`read:2`).
 - **Versions.** An older release refuses a graph that a newer release has
   written to, before it reads anything, and never misreads it `G16`. So every
-  process on a graph is upgraded together `D23`. A newer release opens the
-  storage versions its support matrix lists and refuses the others, naming
-  `upgrade` or a rebuild. A client and a server speak one HTTP contract
+  process on a graph is upgraded together `D23`. A release accepts only its current
+  storage formats and refuses others before recovery. A client and a server speak one HTTP contract
   version, and a mismatch is refused before anything runs. Nothing is
   promised across releases for error codes, query syntax or the export
   encoding `D26` ([versioning](versioning.md)).

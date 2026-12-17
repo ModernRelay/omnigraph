@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::{CLUSTER_OPERATIONS_FILE, OperationRecord, OperationWrite};
-use omnigraph_formats::cluster::ledger::STAMPED as STAMPED_LEDGER_VERSION;
 
 const MAX_SUBMISSIONS: u8 = 6;
 
@@ -96,23 +95,7 @@ impl StampBudget {
 /// Whether a ledger read refused the ledger's version. Another build operates
 /// such a root, so no other reading of the root replaces this refusal.
 pub(crate) fn refused_for_version(error: &Diagnostic) -> bool {
-    matches!(
-        error.code.as_str(),
-        "unsupported_state_version" | "ledger_upgrade_required"
-    )
-}
-
-pub(crate) fn require_current_version(state: &ClusterState) -> Result<(), Diagnostic> {
-    if state.version != STAMPED_LEDGER_VERSION {
-        return Err(crate::deployment::refusal(
-            "unsupported_state_version",
-            format!(
-                "cluster graph access requires a v{STAMPED_LEDGER_VERSION} ledger with recorded graph roots; this root has v{}; use a compatible build or initialize a new cluster root",
-                state.version
-            ),
-        ));
-    }
-    Ok(())
+    error.code == "unsupported_state_version"
 }
 
 pub(crate) fn superseded(object: &str, id: &str) -> Diagnostic {
@@ -185,11 +168,11 @@ pub(super) async fn transfer_ledger(
     let mut attempted: Option<AdmissionStamp> = None;
     loop {
         let snapshot = store
-            .read_state(&mut store.observations())
+            .read_state_for(&mut store.observations(), gate::STAMP)
             .await
             .map_err(|error| budget.readback_error(CLUSTER_STATE_FILE, id, error))?;
         let mut state = snapshot.state.ok_or_else(missing_state)?;
-        require_current_version(&state)?;
+        gate::ledger(purpose.ledger_purpose(), state.version)?;
         let current = state
             .admission_stamp
             .as_ref()
@@ -343,15 +326,19 @@ impl ClusterAdmission {
         let owner = self.owner();
         debug_assert!(Arc::ptr_eq(&gate.gate, &owner.operations));
         loop {
-            let original = owner.store.read_operations().await.and_then(|entry| {
-                if let Some((record, _)) = &entry {
-                    existing_stamp(record, &owner.ledger_id)?;
-                }
-                Ok(entry)
-            });
+            let original = owner
+                .store
+                .read_operations_for(gate::STAMP)
+                .await
+                .and_then(|entry| {
+                    if let Some((record, _)) = &entry {
+                        existing_stamp(record, &owner.ledger_id)?;
+                    }
+                    Ok(entry)
+                });
             let snapshot = owner
                 .store
-                .read_state(&mut owner.store.observations())
+                .read_state_for(&mut owner.store.observations(), gate::STAMP)
                 .await?;
             let state = snapshot.state.ok_or_else(missing_state)?;
             self.verify_ledger_stamp(&state)?;
@@ -403,7 +390,7 @@ impl ClusterAdmission {
                 .begin(CLUSTER_OPERATIONS_FILE, &stamp.lock_id)?;
             let result = owner
                 .store
-                .write_operations(&record, version.as_deref())
+                .write_operations_for(&record, version.as_deref(), gate::STAMP)
                 .await?;
             if owner
                 .operation_budget

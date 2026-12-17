@@ -42,7 +42,6 @@ mod prepared_create;
 pub(crate) mod promotion;
 mod resolution;
 pub(crate) mod schema_apply;
-pub(crate) mod system_column_upgrade;
 pub(crate) mod table_ops;
 
 pub use collector::{
@@ -68,10 +67,6 @@ pub use resolution::PublicationLookup;
 pub use schema_apply::{
     PreparedSchemaApply, PreparedSchemaSettlement, SchemaApplyReconciliation,
     SchemaApplySettlement, SchemaContractDigest, SchemaNonPublicationProof,
-};
-pub use system_column_upgrade::{
-    SYSTEM_COLUMNS_PREFLIGHT, SystemColumnUpgradeFinding, SystemColumnUpgradeOptions,
-    SystemColumnUpgradeOutcome, SystemColumnUpgradeReport,
 };
 pub(crate) use table_ops::OpenedForMutation;
 pub(crate) use table_ops::Publication;
@@ -526,39 +521,20 @@ impl Omnigraph {
         Self::init_with_storage_impl(uri, schema_source, storage, options).await
     }
 
-    /// A graph with the legacy system columns (`id`, `src`, `dst`), as a release before
-    /// RFC 0040 created it.
-    #[cfg(any(test, feature = "failpoints"))]
-    pub async fn init_with_legacy_system_columns_for_tests(
-        uri: &str,
-        schema_source: &str,
-    ) -> Result<Self> {
-        Self::init_with_storage_for_vintage(
-            uri,
-            schema_source,
-            storage_for_uri(uri)?,
-            InitOptions::default(),
-            true,
-            None,
-        )
-        .await
-    }
-
     async fn init_with_storage_impl(
         uri: &str,
         schema_source: &str,
         storage: Arc<dyn StorageAdapter>,
         options: InitOptions,
     ) -> Result<Self> {
-        Self::init_with_storage_for_vintage(uri, schema_source, storage, options, false, None).await
+        Self::init_with_creation_token(uri, schema_source, storage, options, None).await
     }
 
-    async fn init_with_storage_for_vintage(
+    async fn init_with_creation_token(
         uri: &str,
         schema_source: &str,
         storage: Arc<dyn StorageAdapter>,
         options: InitOptions,
-        legacy_system_columns: bool,
         prepared: Option<&PreparedGraphCreate>,
     ) -> Result<Self> {
         let lance_access = crate::lance_access::LanceAccessContext::with_storage(storage.as_ref());
@@ -570,18 +546,13 @@ impl Omnigraph {
 
         preflight_init_target(&root, storage.as_ref(), options).await?;
 
-        let system_columns = if legacy_system_columns {
-            omnigraph_compiler::SYSTEM_COLUMNS_LEGACY
-        } else {
-            omnigraph_compiler::SYSTEM_COLUMNS_V3
-        };
+        let system_columns = omnigraph_compiler::SYSTEM_COLUMNS_V3;
         let schema_ir = match prepared {
-            Some(prepared) => prepared.validated_schema_ir()?,
+            Some(prepared) => prepared.validated_schema_ir(omnigraph_formats::Purpose("apply"))?,
             None => initial_schema_ir(
                 schema_source,
                 system_columns,
                 SchemaIdentityDomain::from_ulid(crate::dst_ids::new_ulid()),
-                legacy_system_columns,
             )?,
         };
         let accepted_schema_ir_hash = omnigraph_compiler::schema_ir_hash(&schema_ir)
@@ -847,7 +818,6 @@ impl Omnigraph {
         let schema_contract_guard = write_queue.acquire_schema_exclusive().await?;
         let (coordinator, contract) =
             GraphCoordinator::open_with_contract(&root, Arc::clone(&storage), prepared).await?;
-        crate::db::schema_state::refuse_unsupported_schema_versions(&contract.ir)?;
         validate_schema_contract_row(&contract)?;
         if matches!(mode, OpenMode::ReadWrite) {
             verify_local_create_if_absent(&root, storage.as_ref()).await?;
@@ -1334,23 +1304,6 @@ impl Omnigraph {
     ) -> Result<SchemaApplyResult> {
         self.apply_schema_as_with_catalog_check(desired_schema_source, actor, |_| Ok(()))
             .await
-    }
-
-    /// Rename this graph's system columns in place (RFC 0040). The storage layout does
-    /// not change.
-    pub async fn upgrade_system_columns(
-        &self,
-        options: SystemColumnUpgradeOptions,
-    ) -> Result<SystemColumnUpgradeReport> {
-        self.upgrade_system_columns_as(options, None).await
-    }
-
-    pub async fn upgrade_system_columns_as(
-        &self,
-        options: SystemColumnUpgradeOptions,
-        actor: Option<&str>,
-    ) -> Result<SystemColumnUpgradeReport> {
-        system_column_upgrade::upgrade_system_columns(self, options, actor).await
     }
 
     pub async fn apply_schema_as_with_catalog_check<F>(
@@ -2559,9 +2512,7 @@ impl Omnigraph {
         Ok((snapshot, catalog))
     }
 
-    /// The catalog for reading a pinned image: the accepted one, rendered with the
-    /// image's own system column names when those differ (RFC 0040). One upgrade
-    /// renames every table, so any table that still opens tells which names apply.
+    /// Reject images whose system column names disagree with the accepted schema.
     async fn catalog_for_image_vintage(
         &self,
         snapshot: &Snapshot,
@@ -2587,28 +2538,9 @@ impl Omnigraph {
         if image_vintage == catalog.system_columns {
             return Ok(catalog);
         }
-        let accepted_ir = catalog
-            .bound_schema_ir()
-            .ok_or_else(|| {
-                OmniError::manifest_internal(
-                    "runtime catalog is not bound to an accepted identity-bearing SchemaIR"
-                        .to_string(),
-                )
-            })?
-            .clone();
-        let vintage_ir = if image_vintage == omnigraph_compiler::SYSTEM_COLUMNS_LEGACY {
-            omnigraph_compiler::into_legacy_image_vintage(accepted_ir)
-        } else {
-            omnigraph_compiler::into_system_columns_vintage(accepted_ir)
-        };
-        omnigraph_compiler::validate_schema_ir(&vintage_ir).map_err(|error| {
-            OmniError::manifest(format!(
-                "the pinned image spells its system columns at another vintage than the accepted schema, which cannot be rendered there: {error}"
-            ))
-        })?;
-        let mut rendered = build_catalog_from_ir(&vintage_ir)?;
-        fixup_physical_schemas(&mut rendered)?;
-        Ok(Arc::new(rendered))
+        Err(OmniError::manifest_conflict(
+            "the pinned image does not use the current system columns",
+        ))
     }
 
     /// Resolve a target without attaching read caches. A read of the bound branch uses
@@ -2761,7 +2693,7 @@ impl Omnigraph {
             crate::changes::enumerate::CommitEnumeration::Complete => None,
             crate::changes::enumerate::CommitEnumeration::Truncated(key) => {
                 Some(token::encode_token(&token::CommitPageTokenV1 {
-                    version: token::TOKEN_VERSION,
+                    version: token::output_version(token::KIND_COMMIT_PAGE)?,
                     kind: token::KIND_COMMIT_PAGE.to_string(),
                     graph_identity: token::hashed_identity(&graph_identity),
                     commit_id: commit_id.to_string(),
@@ -3062,7 +2994,7 @@ impl Omnigraph {
             crate::changes::enumerate::CommitEnumeration::Complete => None,
             crate::changes::enumerate::CommitEnumeration::Truncated(key) => {
                 Some(token::encode_token(&token::DiffPageTokenV1 {
-                    version: token::TOKEN_VERSION,
+                    version: token::output_version(token::KIND_DIFF_PAGE)?,
                     kind: token::KIND_DIFF_PAGE.to_string(),
                     graph_identity: token::hashed_identity(&graph_identity),
                     sides: sides_digest,
@@ -3880,48 +3812,6 @@ impl Omnigraph {
         queue_keys
     }
 
-    /// Delete the branch that `target` captured. Its table files stay until cleanup.
-    async fn delete_captured_branch_storage(
-        &self,
-        branch: &str,
-        target: &mut GraphCoordinator,
-        merged: Option<&MergedSource>,
-    ) -> Result<()> {
-        let active = self
-            .coordinator
-            .load_full()
-            .current_branch()
-            .map(str::to_string);
-        if active.as_deref() == Some(branch) {
-            return Err(OmniError::manifest_conflict(format!(
-                "cannot delete currently active branch '{}'",
-                branch
-            )));
-        }
-
-        let expected_identifier = target
-            .branch_identifier()
-            .await
-            .map_err(OmniError::before_effect)?;
-        if let Some(merged) = merged {
-            merged.refuse_recreated(&expected_identifier)?;
-        }
-
-        // The identifier is the captured one, so that a branch deleted and created
-        // again meanwhile is not deleted in its place.
-        target
-            .branch_delete_captured(
-                branch,
-                &expected_identifier,
-                merged.map(|merged| merged.head_commit_id.as_str()),
-            )
-            .await?;
-        // No read cache is cleared, because no cached key can match a later branch.
-        // Graph tables never carry a branch's own ref, and a recreated branch's writes
-        // get new random pins (docs/dev/execution.md, "Graph index cache").
-        Ok(())
-    }
-
     pub(crate) fn normalize_branch_name(branch: &str) -> Result<Option<String>> {
         normalize_branch_name(branch)
     }
@@ -3987,7 +3877,7 @@ impl Omnigraph {
             )
             .await
             .map_err(OmniError::before_effect)?;
-        // A create changes no read-cache key; see `delete_captured_branch_storage`.
+        // A new incarnation gets unique pins and cannot match a stale read-cache key.
         source_coord.branch_create(&target).await?;
         if installed.current_branch().is_none() && source_coord.current_branch().is_none() {
             self.install_coordinator(source_coord, &installed);
@@ -4230,9 +4120,6 @@ impl Omnigraph {
             )));
         }
         let snapshot = Snapshot::wrap(record.snapshot(self.root_uri(), &self.control_session())?);
-        // The storage upgrade gives each converted commit a contract too. A commit from
-        // before the upgrade is refused where its `__manifest` version is cloned,
-        // because only the legacy history reads that version.
         let Some(contract) = snapshot.schema_contract() else {
             return Err(OmniError::manifest_internal(format!(
                 "the record of commit '{commit_id}' carries no schema contract"
@@ -4418,75 +4305,45 @@ impl Omnigraph {
             }
             _ => None,
         };
-        if installed.has_branch_rows() {
-            let mut control = self
-                .main_control_for_delete(&installed, &branch)
-                .await
-                .map_err(OmniError::before_effect)?;
-            let identifier = control
-                .live_row_identifier(&branch)
-                .map_err(OmniError::before_effect)?
-                .ok_or_else(|| {
-                    OmniError::BranchNotFound {
-                        branch: branch.clone(),
-                    }
-                    .before_effect()
-                })?;
-            if let Some(merged) = merged {
-                merged.refuse_recreated(&identifier)?;
-            }
-            let (_control_catalog, _table_guards) = self
-                .join_control_catalog_to_capture(
-                    control_catalog,
-                    &identity,
-                    &branches,
-                    table_guards,
-                    &control,
-                    "branch_delete",
-                )
-                .await
-                .map_err(OmniError::before_effect)?;
-            control
-                .branch_delete_through_rows(
-                    &branch,
-                    &identifier,
-                    merged.map(|merged| merged.head_commit_id.as_str()),
-                    cached_target.as_ref(),
-                )
-                .await?;
-            if installed.current_branch().is_none() {
-                self.install_coordinator(control, &installed);
-            }
-            return Ok(());
-        }
-        let mut target_control = match cached_target {
-            Some(coordinator) => coordinator,
-            None => match self
-                .open_coordinator_for_branch(Some(branch.as_str()))
-                .await
-            {
-                Ok(coordinator) => coordinator,
-                Err(OmniError::BranchNotReady { .. } | OmniError::BranchDeleted { .. })
-                    if merged.is_none() =>
-                {
-                    return self.delete_unopenable_branch(&branch).await;
+        let mut control = self
+            .main_control_for_delete(&installed, &branch)
+            .await
+            .map_err(OmniError::before_effect)?;
+        let identifier = control
+            .live_row_identifier(&branch)
+            .map_err(OmniError::before_effect)?
+            .ok_or_else(|| {
+                OmniError::BranchNotFound {
+                    branch: branch.clone(),
                 }
-                Err(error) => return Err(OmniError::before_effect(error)),
-            },
-        };
+                .before_effect()
+            })?;
+        if let Some(merged) = merged {
+            merged.refuse_recreated(&identifier)?;
+        }
         let (_control_catalog, _table_guards) = self
             .join_control_catalog_to_capture(
                 control_catalog,
                 &identity,
                 &branches,
                 table_guards,
-                &target_control,
+                &control,
                 "branch_delete",
             )
             .await
             .map_err(OmniError::before_effect)?;
-        self.delete_captured_branch_storage(&branch, &mut target_control, merged)
-            .await
+        control
+            .branch_delete_through_rows(
+                &branch,
+                &identifier,
+                merged.map(|merged| merged.head_commit_id.as_str()),
+                cached_target.as_ref(),
+            )
+            .await?;
+        if installed.current_branch().is_none() {
+            self.install_coordinator(control, &installed);
+        }
+        Ok(())
     }
 
     /// Main at its latest version, where `branch`'s row is resolved (RFC "Branch
@@ -4509,25 +4366,6 @@ impl Omnigraph {
                 Ok(control)
             }
         }
-    }
-
-    /// Delete a branch that refuses a reader's open: it is not ready, or an earlier
-    /// delete left its tombstone. Main's coordinator completes the retirement (RFC
-    /// "Branch existence in the catalog" §Delete).
-    async fn delete_unopenable_branch(&self, branch: &str) -> Result<()> {
-        let mut control = self
-            .open_coordinator_for_branch(None)
-            .await
-            .map_err(OmniError::before_effect)?;
-        let identifier = control.live_row_identifier(branch)?.ok_or_else(|| {
-            OmniError::BranchNotFound {
-                branch: branch.to_string(),
-            }
-            .before_effect()
-        })?;
-        control
-            .branch_delete_captured(branch, &identifier, None)
-            .await
     }
 
     pub async fn get_commit(&self, commit_id: &str) -> Result<GraphCommit> {
@@ -4699,7 +4537,7 @@ impl Omnigraph {
         let next_page_token = match (page.next, page.commits.last()) {
             (Some(next_commit_id), Some(last)) => {
                 Some(token::encode_token(&token::CommitListPageTokenV1 {
-                    version: token::TOKEN_VERSION,
+                    version: token::output_version(token::KIND_COMMIT_LIST_PAGE)?,
                     kind: token::KIND_COMMIT_LIST_PAGE.to_string(),
                     graph_identity,
                     branch: scope,
@@ -5367,22 +5205,14 @@ fn read_schema_shape_from_source(schema_source: &str) -> Result<SchemaShape> {
     compile_schema_shape(&schema_ast).map_err(|err| OmniError::manifest(err.to_string()))
 }
 
-/// For a schema that changes an existing graph. The property-name rules follow the
-/// graph's vintage (RFC 0040), so that a legacy graph can keep a name such as
-/// `_row_id`.
 pub(crate) fn read_schema_shape_for_vintage(
     schema_source: &str,
     system_columns: omnigraph_compiler::SystemColumns,
 ) -> Result<SchemaShape> {
-    let schema_ast = omnigraph_compiler::schema::parser::parse_schema_for_vintage(
-        schema_source,
-        system_columns,
-    )?;
-    let shape =
-        compile_schema_shape(&schema_ast).map_err(|err| OmniError::manifest(err.to_string()))?;
-    Ok(shape
-        .canonicalized_for_system_columns(system_columns)
-        .into_owned())
+    if system_columns != omnigraph_compiler::SYSTEM_COLUMNS_V3 {
+        return Err(OmniError::manifest_conflict("unsupported system columns"));
+    }
+    read_schema_shape_from_source(schema_source)
 }
 
 const INIT_CLAIM_FILENAME: &str = "__init_claim.json";
@@ -5409,7 +5239,8 @@ async fn acquire_init_claim(
     let payload = match prepared {
         Some(prepared) => prepared.claim_payload()?,
         None => serde_json::json!({
-            "version": init_claim::STANDALONE,
+            "version": init_claim::FORMAT.select(omnigraph_formats::Purpose("standalone init"), init_claim::STANDALONE)
+                .map_err(|error| OmniError::manifest_internal(error.to_string()))?.number(),
             "attempt_id": crate::dst_ids::new_ulid().to_string(),
         })
         .to_string(),
@@ -6118,8 +5949,8 @@ edge WorksAt: Person -> Company
     }
 
     /// The adapter reads a create's conflict back by the stored bytes, so each apply's
-    /// claim must name the apply. Settlement still recognizes any apply's claim of the
-    /// token and the claim an earlier release wrote, and no other token's.
+    /// claim must name the apply. Only an attempt-bearing claim for the exact token
+    /// authorizes cleanup, including after the caller restarts.
     #[tokio::test]
     async fn one_prepared_token_has_one_init_claim_owner_issue_1067() {
         let dir = tempfile::tempdir().unwrap();
@@ -6157,8 +5988,8 @@ edge WorksAt: Person -> Company
         legacy["version"] = 2.into();
         legacy.as_object_mut().unwrap().remove("attempt_id");
         assert!(
-            prepared.holds_claim(&legacy.to_string()).unwrap(),
-            "the version-2 claim an earlier release wrote"
+            !prepared.holds_claim(&legacy.to_string()).unwrap(),
+            "a claim without an attempt cannot authorize cleanup"
         );
         let mut mixed = legacy.clone();
         mixed["attempt_id"] = "01J00000000000000000000000".into();
@@ -6167,6 +5998,39 @@ edge WorksAt: Person -> Company
         unnamed.as_object_mut().unwrap().remove("attempt_id");
         assert!(!prepared.holds_claim(&unnamed.to_string()).unwrap());
         assert!(!prepared.holds_claim("not a claim").unwrap());
+        assert!(
+            !prepared
+                .holds_claim(&held.replacen('{', r#"{"version":99,"#, 1))
+                .unwrap()
+        );
+        let mut future: Value = serde_json::from_str(&held).unwrap();
+        future["version"] = 99.into();
+        assert!(!prepared.holds_claim(&future.to_string()).unwrap());
+
+        let path = dir.path().join(INIT_CLAIM_FILENAME);
+        let token = serde_json::to_vec(&prepared).unwrap();
+        drop(prepared);
+        let restored: PreparedGraphCreate = serde_json::from_slice(&token).unwrap();
+        for (bytes, owner) in [
+            (legacy.to_string(), &restored),
+            (held.clone(), &other_token),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                Omnigraph::settle_prepared_graph_create_after_quiescence(owner)
+                    .await
+                    .unwrap(),
+                GraphCreateReconciliation::Unknown
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+        assert_eq!(
+            Omnigraph::settle_prepared_graph_create_after_quiescence(&restored)
+                .await
+                .unwrap(),
+            GraphCreateReconciliation::Absent
+        );
+        assert!(!path.exists());
     }
 
     const LEFT_RACE_SCHEMA: &str = "node Left { name: String @key }\n";
