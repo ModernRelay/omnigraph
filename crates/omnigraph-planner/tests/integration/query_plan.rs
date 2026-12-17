@@ -202,6 +202,7 @@ fn ir(pipeline: Vec<PatternStep>, returns: Vec<IRExpr>, order_by: Vec<IRExpr>) -
             .collect(),
         limit: Some(10),
         limit_param: None,
+        inherited_order: false,
         written_columns: Vec::new(),
         made_up: Default::default(),
         work: Default::default(),

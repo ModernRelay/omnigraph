@@ -810,6 +810,7 @@ async fn query_table_statistics(
                     fails: _,
                 }
                 | PatternStep::Correlate {
+                    inherited_order: _,
                     inner,
                     outer_var: _,
                     read: _,

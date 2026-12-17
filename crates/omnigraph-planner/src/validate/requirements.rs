@@ -538,6 +538,7 @@ impl Requirements {
             &ir.made_up,
             budget,
         )?;
+        required.inherited = ir.inherited_order;
         // The tie rule takes the named references in written column order,
         // which the steps' run order need not keep.
         required.tie_columns.sort_by_key(|column| match column {
@@ -807,7 +808,7 @@ impl Requirements {
             written_search,
             order,
             ordered: !order_by.is_empty(),
-            inherited: !grouped && crate::read_shape::inherits_order(pipeline),
+            inherited: false,
             limit,
             aggregate: grouped,
             window: rank_step.map(|(_, window)| window),

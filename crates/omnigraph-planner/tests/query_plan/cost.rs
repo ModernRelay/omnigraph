@@ -1090,6 +1090,7 @@ fn hydration_keeps_every_column_something_besides_the_output_reads() {
         ],
         limit: Some(5),
         limit_param: None,
+        inherited_order: false,
         written_columns: Vec::new(),
         made_up: Default::default(),
         work: Default::default(),

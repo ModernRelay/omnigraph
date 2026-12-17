@@ -220,7 +220,9 @@ such as `{1,3}` never returns it. Each `$_` is a distinct
 anonymous node. Binding `$p` again adds constraints on the same rows rather
 than introducing a second `$p`. Variable names beginning `__` are reserved.
 
-Without `order`, `limit n` returns the first `n` rows under the tie rule:
+Without an outer `order`, `limit n` keeps the first `n` rows of an ordered
+input. Filtering a single ordered `from` preserves its order. Joining it to
+another source loses that order. For unordered input, `limit` uses the tie rule:
 each entity id in the order the pattern binds it (an `optional`'s and a
 union's names where they are written), then a `from`'s value
 columns (group rows: their keys, bare nodes first). It reads every match to

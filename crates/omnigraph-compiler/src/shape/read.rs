@@ -54,6 +54,8 @@ pub struct ReadShape {
     pub return_exprs: Vec<IRProjection>,
     /// `return distinct`: one row per distinct projected tuple.
     pub distinct: bool,
+    /// A bare cut takes the existing order of its input.
+    pub inherited_order: bool,
     pub order_by: Vec<IROrdering>,
     pub limit: Option<u64>,
     /// `limit $param`: the parameter the cut reads, its count bound at
@@ -267,6 +269,8 @@ pub enum PatternStep {
     /// rows its own read returns; without one it reads nothing of the
     /// enclosing scope and runs once, joined to every outer row.
     Correlate {
+        /// The inner cut takes a prefix without imposing a new tie rule.
+        inherited_order: bool,
         outer_var: Option<String>,
         inner: Vec<PatternStep>,
         read: InnerRead,
@@ -1368,6 +1372,7 @@ struct OptionalFact {
 /// returns, and how many `optional`s of the scope were written before it.
 #[derive(Debug, Clone)]
 struct CorrelateFact {
+    inherited_order: bool,
     inner: Facts,
     outer: HashSet<String>,
     read: InnerRead,
@@ -2013,6 +2018,7 @@ impl<'a> Shaper<'a> {
                 .sum(),
         )?;
         Ok(ReadShape {
+            inherited_order: cuts_ordered_input(input),
             name: read.name.clone(),
             work: self.work.record(),
             params: read
@@ -3066,6 +3072,7 @@ impl<'a> Shaper<'a> {
             limit_expr: None,
         };
         facts.push_correlate(CorrelateFact {
+            inherited_order: false,
             inner,
             outer,
             read,
@@ -3227,6 +3234,7 @@ impl<'a> Shaper<'a> {
             );
         }
         facts.push_correlate(CorrelateFact {
+            inherited_order: false,
             inner,
             outer,
             read: InnerRead {
@@ -3694,6 +3702,7 @@ impl<'a> Shaper<'a> {
             }
         }
         facts.push_correlate(CorrelateFact {
+            inherited_order: cuts_ordered_input(input),
             inner,
             outer,
             read,
@@ -3886,6 +3895,7 @@ impl<'a> Shaper<'a> {
             }
         }
         facts.push_correlate(CorrelateFact {
+            inherited_order: false,
             inner,
             outer,
             read: InnerRead {
@@ -3987,6 +3997,7 @@ impl<'a> Shaper<'a> {
             None => Vec::new(),
         };
         facts.push_correlate(CorrelateFact {
+            inherited_order: false,
             inner: Facts::default(),
             outer,
             read: InnerRead {
@@ -4374,6 +4385,7 @@ impl<'a> Shaper<'a> {
         };
         facts.lets.insert(column.to_string(), value);
         Ok(CorrelateFact {
+            inherited_order: false,
             inner: inner_facts,
             outer,
             read,
@@ -4585,6 +4597,7 @@ impl<'a> Shaper<'a> {
         pipeline.push(PatternStep::Correlate {
             outer_var,
             inner,
+            inherited_order: correlate.inherited_order,
             read: correlate.read.clone(),
             fails: correlate.fails,
         });
@@ -5111,6 +5124,27 @@ fn groups_or_cuts(term: &Term) -> bool {
             input, keep: true, ..
         } => matches!(input.as_ref(), Term::Group { .. }),
         _ => false,
+    }
+}
+
+/// A bare cut inherits order through a projection, filter or call. Decide
+/// on the term, before shaping can inline a binding and erase evidence of
+/// a join. Even an independent right input of a join loses its order.
+fn cuts_ordered_input(term: &Term) -> bool {
+    let Term::Cut { input, .. } = term else {
+        return false;
+    };
+    let mut source = input.as_ref();
+    if matches!(source, Term::Order { .. }) {
+        return false; // This read specifies its own sort.
+    }
+    loop {
+        source = match source {
+            Term::Project { input, .. } | Term::Filter { input, .. } => input,
+            Term::Call { body, .. } => body,
+            Term::Cut { .. } | Term::Order { .. } => return true,
+            _ => return false,
+        };
     }
 }
 

@@ -166,3 +166,90 @@ query fresh_tie_over_ordered() { match { from { match { $d: Person, $d.name in [
 
 --- expect shape
 value: String
+
+--- query
+query joined() {
+    match {
+        $x: Person, $x.name = "amy",
+        from { match { $d: Person } return { $d } order { $d.name desc } }
+    }
+    return { $d.name }
+    limit 2
+}
+
+--- expect unordered
+{"d.name":"amy"}
+{"d.name":"bob"}
+
+--- expect shape
+d.name: String
+
+--- query
+query filtered() {
+    match {
+        from { match { $d: Person } return { $d } order { $d.name desc } },
+        $d.city = "b"
+    }
+    return { $d.name }
+    limit 1
+}
+
+--- expect unordered
+{"d.name":"zed"}
+
+--- expect shape
+d.name: String
+
+--- query
+query product() {
+    match {
+        $x: Person,
+        from { match { $d: Person } return { $d } order { $d.name desc } }
+    }
+    return { $x.name, $d.name }
+    limit 2
+}
+
+--- expect unordered
+{"x.name":"amy","d.name":"amy"}
+{"x.name":"amy","d.name":"bob"}
+
+--- expect shape
+x.name: String
+d.name: String
+
+--- query
+query prior_projection() {
+    match {
+        let $x = "a",
+        from { match { $d: Person } return { $d } order { $d.name desc } }
+    }
+    return { $d.name, $x }
+    limit 2
+}
+
+--- expect unordered
+{"x":"a","d.name":"amy"}
+{"x":"a","d.name":"bob"}
+
+--- expect shape
+d.name: String
+x: String
+
+--- query
+query nested_prefix() {
+    match {
+        from {
+            match { from { match { $d: Person } return { $d } order { $d.name desc } } }
+            return { $d }
+            limit 1
+        }
+    }
+    return { $d.name }
+}
+
+--- expect unordered
+{"d.name":"zed"}
+
+--- expect shape
+d.name: String

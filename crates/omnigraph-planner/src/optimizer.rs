@@ -346,6 +346,7 @@ fn resolve_query(
         limit,
         limit_param,
         written_columns,
+        inherited_order,
         made_up: _,
         work: _,
     } = ir;
@@ -420,8 +421,7 @@ fn resolve_query(
     // rule's alone (RFC, `Cut`), over pattern rows and group rows alike.
     // Filter and projection preserve an ordered input. A bare cut takes
     // that prefix. An explicit order always establishes its own tie rule.
-    let inherited = !grouped && crate::read_shape::inherits_order(pipeline);
-    if ranked || !orderings.is_empty() || (limit.is_some() && !inherited) {
+    if ranked || !orderings.is_empty() || (limit.is_some() && !inherited_order) {
         let bound: Vec<IROrdering> = orderings
             .iter()
             .map(|ordering| IROrdering {
@@ -773,6 +773,7 @@ fn resolve_pipeline(
                 }
             }
             PatternStep::Correlate {
+                inherited_order,
                 outer_var,
                 inner,
                 read,
@@ -792,7 +793,11 @@ fn resolve_pipeline(
                     None => None,
                 };
                 let inner_root = resolve_pipeline(plan, inner, source, next_binding, seed)?;
-                let tiebreak = correlate_tiebreak(plan, inner_root, read, source)?;
+                let tiebreak = if *inherited_order {
+                    Vec::new()
+                } else {
+                    correlate_tiebreak(plan, inner_root, read, source)?
+                };
                 let mut reads = Vec::new();
                 for expr in read.exprs().chain(read.limit_expr.iter()) {
                     reads_of_expr(expr, &mut reads);
