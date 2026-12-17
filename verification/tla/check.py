@@ -23,6 +23,11 @@ Three rules are checked besides the expected results:
    of both triggers in .github/workflows/tla.yml, so a change to mirrored
    code runs the models.
 3. One fault model. A model that EXTENDS ObjectStore links to the one copy.
+4. Promises. The comment above every property a configuration checks cites
+   the contract statement it holds (`\\* contract: E4, write:3`), or
+   `\\* contract: none` with the reason. Every address a module cites is one
+   docs/dev/contract.md still defines, so a statement that is renumbered or
+   removed, or a gap that is closed, fails here until the model is read again.
 
 A second checker guards against a bug in the first. `--checker both` runs
 each configuration with everystate and with TLC (the reference checker,
@@ -47,6 +52,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "tla.yml")
+CONTRACT = os.path.join("docs", "dev", "contract.md")
 KEYWORDS = {
     "SPECIFICATION", "INIT", "NEXT", "CONSTANT", "CONSTANTS", "INVARIANT", "INVARIANTS",
     "PROPERTY", "PROPERTIES", "SYMMETRY", "VIEW", "ALIAS", "CHECK_DEADLOCK",
@@ -271,6 +277,64 @@ def mirror_problems(model, directory):
     return found
 
 
+def contract_addresses():
+    """Every address docs/dev/contract.md defines (its "Addresses and marks"), and the pattern
+    that finds one in a citation."""
+    text = open(os.path.join(ROOT, CONTRACT)).read()
+    kinds = re.findall(r"^\| \*\*(\w+)\*\* \|", text, re.M)  # the rows of the rules per kind
+    columns = [cell.split()[0] for cell in re.search(r"^\| \| (sees .*) \|$", text, re.M).group(1).split("|")]
+    boundary = text.split("\n## Boundary\n")[1].split("\n## ")[0]
+    defined = set(re.findall(r"^\*\*(E\d+)\.", text, re.M))  # a rule for every operation
+    defined |= set(re.findall(r"^\| `([GD]\d+)`[ †]*\|", text, re.M))  # a gap or a decision
+    defined |= set(re.findall(r"^\d+\. `(\w+:\d+)`", text, re.M))  # a detail of one kind
+    defined |= {f"{kind}.{column}" for kind in kinds for column in columns}
+    defined |= {f"{a}+{b}" for at, a in enumerate(kinds) for b in kinds[at:]}
+    defined |= {"Boundary, " + name for name in re.findall(r"^- \*\*([^*]+)\.\*\*", boundary, re.M)}
+    kind = "|".join(kinds)
+    pattern = re.compile(rf"\b[EGD]\d+\b|\b(?:{kind})(?::\d+|\.\w+|\+\w+)|Boundary, [A-Z][a-z]+(?: [a-z]+)*")
+    return defined, pattern
+
+
+def citation_problems():
+    """Rule 4, second half: every address a module cites after the word `contract` exists."""
+    defined, pattern = contract_addresses()
+    found = []
+    for directory, _, names in sorted(os.walk(HERE)):
+        for name in sorted(names):
+            path = os.path.join(directory, name)
+            if not name.endswith(".tla") or os.path.islink(path):
+                continue
+            for number, line in enumerate(open(path), 1):
+                cited = re.search(r"\bcontract\b(.*)", line)
+                for address in pattern.findall(cited.group(1)) if cited else []:
+                    if address not in defined:
+                        found.append(f"{os.path.relpath(path, HERE)}:{number}: cites `{address}`, "
+                                     f"which {CONTRACT} does not define")
+    return found
+
+
+def promise_problems(model, directory, configs):
+    """Rule 4, first half: every checked property cites a contract statement, or `none`."""
+    _, pattern = contract_addresses()
+    lines = open(os.path.join(directory, model + ".tla")).read().split("\n")
+    found = []
+    for name in sorted({name for config in configs for name in config.properties}):
+        at = next((i for i, line in enumerate(lines) if re.match(rf"{re.escape(name)}\s*==", line)), None)
+        if at is None:
+            found.append(f"{model}: {name} is checked and {model}.tla does not define it")
+            continue
+        comment = []
+        while at > 0 and lines[at - 1].startswith("\\*"):
+            at -= 1
+            comment.insert(0, lines[at])
+        cited = [re.search(r"\bcontract:\s*(.*)", line) for line in comment]
+        cited = [match.group(1) for match in cited if match]
+        if not any(pattern.search(text) or re.match(r"none\b", text) for text in cited):
+            found.append(f"{model}: the comment above {name} names no contract statement "
+                         f"(`\\* contract: E4`, or `\\* contract: none` and why)")
+    return found
+
+
 def main(argv):
     sys.stdout.reconfigure(line_buffering=True)  # a run that is killed still shows how far it got
     full = "--full" in argv
@@ -288,6 +352,9 @@ def main(argv):
     models = sorted(name for name in os.listdir(HERE)
                     if os.path.exists(os.path.join(HERE, name, name + ".tla")))
     failed = False
+    for problem in citation_problems():
+        print("FAIL", problem)
+        failed = True
     for model in models:
         if chosen and model not in chosen:
             continue
@@ -302,6 +369,9 @@ def main(argv):
                 failed = True
         configs = [Config(model, os.path.join(directory, name))
                    for name in sorted(os.listdir(directory)) if name.endswith(".cfg")]
+        for problem in promise_problems(model, directory, configs):
+            print("FAIL", problem)
+            failed = True
         planted, ran_all = set(), True
         for config in configs:
             for problem in config.problems():

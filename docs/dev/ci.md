@@ -612,8 +612,9 @@ red fails the run, then runs the property tests at nightly breadth
 
 `tla.yml` model-checks the protocol models under `verification/tla`
 ([README](../../verification/tla/README.md)). A pull request or a push to
-`main` that touches a model, the workflow or a source file a model's
-`MIRRORS` lists runs the quick configurations; the nightly run (cron 04:45
+`main` that touches a model, the workflow, [the contract](contract.md) the
+models cite or a source file a model's `MIRRORS` lists runs the quick
+configurations; the nightly run (cron 04:45
 UTC + manual dispatch) runs every configuration with `check.sh --full`. It is
 not a required context.
 
@@ -668,7 +669,7 @@ python3 scripts/check-workspace-test-owners.py --self-test   # after editing the
 python3 scripts/check-release-vocabulary-gates.py
 python3 scripts/check-container-binary-contract.py
 python3 scripts/check-azure-admission-boundary.py
-verification/tla/check.sh --list   # after a tla.yml or MIRRORS edit: every mirrored path is a workflow path (needs no checker)
+verification/tla/check.sh --list   # after a tla.yml, MIRRORS, model or contract edit: mirrored paths and contract citations (needs no checker)
 python3 scripts/check-dependency-sources.py   # no path copy, [patch] table, or source replacement
 cargo deny --locked check   # from the repository root, after Cargo.lock is current; allowlist in deny.toml
 typos                       # from the repository root; a subdirectory run scans only that subtree; exemptions in .typos.toml

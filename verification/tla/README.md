@@ -37,8 +37,13 @@ out.
    `check.sh` refuses a model that breaks this. A pass that cannot fail proves
    nothing.
 3. **A property names its promise.** The comment above each invariant or
-   temporal property gives the contract statement it holds, as
-   `\* contract: E4`.
+   temporal property a configuration checks gives the contract statement it
+   holds, as `\* contract: E4`, or `\* contract: none` and why (a type
+   invariant, a property planted to fail). `check.sh` refuses a property
+   without one, and an address the contract does not define: a statement
+   that was removed, or a gap that was closed, sends the reader back to the
+   model. A model earns a statement no `✓`; that mark comes from a test
+   ([Citing](../../docs/dev/contract.md#citing)).
 4. **A model names the code it describes.** `MIRRORS` lists the source files,
    one path per line. Each is a `paths:` entry of
    [`tla.yml`](../../.github/workflows/tla.yml), so a change to that code

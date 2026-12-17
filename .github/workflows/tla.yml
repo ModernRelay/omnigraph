@@ -11,6 +11,9 @@ on:
     paths:
       - "verification/tla/**"
       - ".github/workflows/tla.yml"
+      # The statements the models cite (check.py refuses an address the
+      # contract no longer defines).
+      - "docs/dev/contract.md"
       # The code the models describe (each model's MIRRORS file; check.py
       # refuses a path missing here).
       - "crates/omnigraph-catalog/src/publisher.rs"
@@ -25,6 +28,9 @@ on:
     paths:
       - "verification/tla/**"
       - ".github/workflows/tla.yml"
+      # The statements the models cite (check.py refuses an address the
+      # contract no longer defines).
+      - "docs/dev/contract.md"
       # The code the models describe (each model's MIRRORS file; check.py
       # refuses a path missing here).
       - "crates/omnigraph-catalog/src/publisher.rs"
