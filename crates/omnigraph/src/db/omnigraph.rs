@@ -35,6 +35,7 @@ use crate::table_store::{ExternalSourceProbe, TableStore};
 
 pub(crate) mod collector;
 mod export;
+pub(crate) mod fingerprint;
 pub(crate) mod optimize;
 mod prepared_create;
 pub(crate) mod promotion;
@@ -673,6 +674,7 @@ impl Omnigraph {
             handles: Arc::new(crate::runtime_cache::TableHandleCache::default()),
             accepted_catalog: crate::runtime_cache::AcceptedCatalogMemo::default(),
             compiled_queries: crate::runtime_cache::CompiledQueryCache::default(),
+            fingerprints: fingerprint::Cache::default(),
         });
         read_caches.accepted_catalog.memoize(
             coordinator.snapshot(),
@@ -872,6 +874,7 @@ impl Omnigraph {
             handles: Arc::new(crate::runtime_cache::TableHandleCache::default()),
             accepted_catalog: crate::runtime_cache::AcceptedCatalogMemo::default(),
             compiled_queries: crate::runtime_cache::CompiledQueryCache::default(),
+            fingerprints: fingerprint::Cache::default(),
         });
         read_caches.accepted_catalog.memoize(
             coordinator.snapshot(),

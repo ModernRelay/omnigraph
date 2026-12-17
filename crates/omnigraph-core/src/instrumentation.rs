@@ -94,6 +94,8 @@ pub struct QueryIoProbes {
     /// Calls of the version probe. It runs on the coordinator's open handle, which no
     /// wrapper of this query sees.
     pub probe_count: Arc<AtomicU64>,
+    /// Bytes spilled by bounded ordered plans, including the key-only sort.
+    pub ordered_scan_spilled_bytes: Arc<AtomicU64>,
     /// Opens of a data table through [`open_dataset`]. The opens of `__manifest` and
     /// `__history` are excluded: the publisher opens `__manifest` on every write, so
     /// counting them would make the gate `data_open_count <= touched tables`

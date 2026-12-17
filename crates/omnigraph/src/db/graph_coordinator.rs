@@ -156,6 +156,9 @@ impl CapturedLineage {
 pub(crate) struct CommitState {
     pub commit: GraphCommit,
     pub snapshot: Snapshot,
+    /// First parents held by another manifest version that supplied the
+    /// record. Kept only for this read, never in the fingerprint cache.
+    pub buffer: Option<CommitBuffer>,
 }
 
 decide_seam! {
@@ -537,6 +540,42 @@ impl GraphCoordinator {
         self.manifest.held_commit(commit_id).is_some()
     }
 
+    /// Prove a bounded interval ending at the admitted commit. Use the
+    /// buffer that supplied it, or the captured coordinator's for a held
+    /// or settled commit. A merge can archive the source while its common
+    /// base remains buffered on the target. Exact parent IDs connect them.
+    pub(crate) async fn descends_in_interval(
+        &self,
+        commit: &GraphCommit,
+        buffer: Option<&CommitBuffer>,
+        ancestor: &str,
+        generation: u64,
+        max_distance: u64,
+    ) -> Result<bool> {
+        let distance = commit.generation.saturating_sub(generation);
+        if !commit.published || distance == 0 || distance > max_distance {
+            return Ok(false);
+        }
+        let parents = buffer.unwrap_or_else(|| self.manifest.buffer()).commits();
+        let start = parents.partition_point(|row| row.generation < generation);
+        let end = parents.partition_point(|row| row.generation < commit.generation);
+        CommitGraph::from_commit(
+            self.root_uri(),
+            self.manifest.control_session(),
+            commit.clone(),
+            &parents[start..end],
+            self.history().clone(),
+        )
+        .descends_linearly_from(
+            &commit.graph_commit_id,
+            ancestor,
+            Some(generation),
+            // Include the base itself, never a full page below it.
+            distance as usize + 1,
+        )
+        .await
+    }
+
     /// Whether `descendant`, a commit of this coordinator's branch, descends
     /// from `commit_id` through first parents with no merge commit after it:
     /// the head and the buffered commits answer with no read,
@@ -707,7 +746,9 @@ impl GraphCoordinator {
                 })
             }
             ReadTarget::Snapshot(snapshot_id) => {
-                let CommitState { commit, snapshot } = self.commit_state(snapshot_id).await?;
+                let CommitState {
+                    commit, snapshot, ..
+                } = self.commit_state(snapshot_id).await?;
                 Ok(ResolvedTarget {
                     requested: target.clone(),
                     branch: commit.graph_branch.clone(),
@@ -725,6 +766,7 @@ impl GraphCoordinator {
         &self,
         control_session: &Arc<lance::session::Session>,
         record: HistoryRecord,
+        buffer: Option<CommitBuffer>,
         snapshot_id: &SnapshotId,
     ) -> Result<CommitState> {
         let root_uri = self.root_uri();
@@ -743,6 +785,7 @@ impl GraphCoordinator {
         Ok(CommitState {
             commit: graph_commit_from_manifest_row(record.commit),
             snapshot,
+            buffer,
         })
     }
 
@@ -777,7 +820,7 @@ impl GraphCoordinator {
     /// held by this coordinator, else on the branch a lookup last found its
     /// block on, else in `__history`, else in a live branch. A retired
     /// writer incarnation is read only through [`admit_commit`].
-    async fn commit_state(&self, snapshot_id: &SnapshotId) -> Result<CommitState> {
+    pub(crate) async fn commit_state(&self, snapshot_id: &SnapshotId) -> Result<CommitState> {
         let session = self.manifest.control_session();
         let id = snapshot_id.as_str();
         if self.exact_graph_head().as_deref() == Some(id) {
@@ -797,38 +840,44 @@ impl GraphCoordinator {
             }
             return Ok(CommitState {
                 commit: self.head_commit(),
+                buffer: None,
                 snapshot,
             });
         }
-        let record = match self.manifest.held_record(id) {
-            Some(record) => Some(record),
+        let located = match self.manifest.held_record(id) {
+            Some(record) => Some((record, None)),
             // The order of `record_held_elsewhere`, written out: awaiting
             // that method here (or `published_record`), even boxed or behind
             // a trait object, overflows the compiler's query depth limit in
             // the cluster crate's `bootstrap_serving` from a clean build.
             // `resolve_commit` writes the same order; a new step goes in all
             // three.
-            None => match self.manifest.record_in_hinted_branch(id).await? {
-                Some(record) => Some(record),
+            None => match self
+                .manifest
+                .record_in_hinted_branch_with_buffer(id)
+                .await?
+            {
+                Some((record, buffer)) => Some((record, Some(buffer))),
                 None => match self
                     .history()
                     .read_record(self.root_uri(), &session, id)
                     .await?
                 {
-                    Some(record) => Some(record),
+                    Some(record) => Some((record, None)),
                     None => self.record_in_live_branches(id).await?,
                 },
             },
         };
-        match record {
-            Some(record) => {
-                Box::pin(self.settled_commit_state(&session, record, snapshot_id)).await
+        match located {
+            Some((record, buffer)) => {
+                Box::pin(self.settled_commit_state(&session, record, buffer, snapshot_id)).await
             }
             None => {
                 if let Some(candidate) = self.unpublished_commit(id).await? {
                     candidate.require_readable()?;
                     return Ok(CommitState {
                         commit: candidate.graph_commit(),
+                        buffer: None,
                         snapshot: Snapshot::wrap(candidate.snapshot(self.root_uri(), &session)?),
                     });
                 }
@@ -837,6 +886,7 @@ impl GraphCoordinator {
                         candidate.require_readable()?;
                         Ok(CommitState {
                             commit: candidate.graph_commit(),
+                            buffer: None,
                             snapshot: Snapshot::wrap(
                                 candidate.snapshot(self.root_uri(), &session)?,
                             ),
@@ -877,7 +927,10 @@ impl GraphCoordinator {
             .await?
         {
             Some(record) => Ok(Some(record)),
-            None => self.record_in_live_branches(id).await,
+            None => Ok(self
+                .record_in_live_branches(id)
+                .await?
+                .map(|(record, _)| record)),
         }
     }
 
@@ -907,13 +960,22 @@ impl GraphCoordinator {
     /// The record of a commit a read of `__history` did not find: held by the
     /// latest `__manifest` version of a live branch, the bound one first,
     /// else appended to `__history` since, which a second read finds.
-    async fn record_in_live_branches(&self, id: &str) -> Result<Option<HistoryRecord>> {
-        if let Some(record) = self.manifest.record_in_live_branches(id).await? {
-            return Ok(Some(record));
+    async fn record_in_live_branches(
+        &self,
+        id: &str,
+    ) -> Result<Option<(HistoryRecord, Option<CommitBuffer>)>> {
+        if let Some((record, buffer)) = self
+            .manifest
+            .record_in_live_branches_with_buffer(id)
+            .await?
+        {
+            return Ok(Some((record, Some(buffer))));
         }
-        self.history()
+        Ok(self
+            .history()
             .read_record(self.root_uri(), &self.manifest.control_session(), id)
-            .await
+            .await?
+            .map(|record| (record, None)))
     }
 
     /// The commit `snapshot_id` names: the head of the active branch or a
@@ -941,7 +1003,7 @@ impl GraphCoordinator {
         {
             return Ok(graph_commit_from_manifest_row(commit));
         }
-        if let Some(record) = self.record_in_live_branches(id).await? {
+        if let Some((record, _)) = self.record_in_live_branches(id).await? {
             return Ok(graph_commit_from_manifest_row(record.commit));
         }
         if let Some(candidate) = self.unpublished_commit(id).await? {

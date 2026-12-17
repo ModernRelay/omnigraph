@@ -627,6 +627,23 @@ pub async fn snapshot_id(db: &Omnigraph, branch: &str) -> Result<SnapshotId> {
     db.resolve_snapshot(branch).await
 }
 
+/// Compare a potentially warmed handle with a fresh reader at the same stable head.
+pub async fn checked_fingerprint(db: &Omnigraph, branch: &str) -> omnigraph::db::GraphFingerprint {
+    let report = db.fingerprint(ReadTarget::branch(branch)).await.unwrap();
+    let cold = Box::pin(Omnigraph::open(db.uri())).await.unwrap();
+    assert_eq!(report.algorithm, "og-logical-v1");
+    assert_eq!(report.branch.as_ref().unwrap().name, branch);
+    assert_eq!(
+        report.commit_id,
+        Box::pin(snapshot_id(&cold, branch)).await.unwrap().as_str()
+    );
+    assert_eq!(
+        report,
+        cold.fingerprint(ReadTarget::branch(branch)).await.unwrap()
+    );
+    report
+}
+
 /// One change of a graph diff flattened for assertions: the entity's kind,
 /// type, id and operation, and an edge's endpoints from its newest image.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2768,6 +2768,18 @@ impl ManifestCoordinator {
         &self,
         graph_commit_id: &str,
     ) -> Result<Option<HistoryRecord>> {
+        Ok(self
+            .record_in_live_branches_with_buffer(graph_commit_id)
+            .await?
+            .map(|(record, _)| record))
+    }
+
+    /// Keep the first-parent buffer of the version that supplied the record.
+    /// A reader proving ancestry can need commits not yet in `__history`.
+    pub async fn record_in_live_branches_with_buffer(
+        &self,
+        graph_commit_id: &str,
+    ) -> Result<Option<(HistoryRecord, CommitBuffer)>> {
         let session = self.dataset.session();
         let main = open_manifest_dataset_with_session(&self.root_uri, None, &session).await?;
         let lifetimes: Vec<(String, u64)> = match layout::has_branch_rows(&main) {
@@ -2815,7 +2827,7 @@ impl ManifestCoordinator {
                 if let Some(block) = commit_block(graph_commit_id) {
                     self.history.remember_block_home(block, native);
                 }
-                return Ok(Some(record));
+                return Ok(Some((record, rows.buffer)));
             }
         }
         Ok(None)
@@ -2833,6 +2845,17 @@ impl ManifestCoordinator {
         &self,
         graph_commit_id: &str,
     ) -> Result<Option<HistoryRecord>> {
+        Ok(self
+            .record_in_hinted_branch_with_buffer(graph_commit_id)
+            .await?
+            .map(|(record, _)| record))
+    }
+
+    /// As [`Self::record_in_live_branches_with_buffer`] for a block-home hit.
+    pub async fn record_in_hinted_branch_with_buffer(
+        &self,
+        graph_commit_id: &str,
+    ) -> Result<Option<(HistoryRecord, CommitBuffer)>> {
         Box::pin(self.record_in_hinted_branch_inner(graph_commit_id)).await
     }
 
@@ -2842,7 +2865,7 @@ impl ManifestCoordinator {
     async fn record_in_hinted_branch_inner(
         &self,
         graph_commit_id: &str,
-    ) -> Result<Option<HistoryRecord>> {
+    ) -> Result<Option<(HistoryRecord, CommitBuffer)>> {
         let Some(block) = commit_block(graph_commit_id) else {
             return Ok(None);
         };
@@ -2869,7 +2892,7 @@ impl ManifestCoordinator {
         if record.is_none() {
             self.history.forget_block_home(block);
         }
-        Ok(record)
+        Ok(record.map(|record| (record, rows.buffer)))
     }
 
     /// Refuse `commit` unless the incarnation that wrote it is the live one of its
