@@ -105,8 +105,9 @@ pub(crate) use omnigraph_core::staging::{StagedTransactionIdentity, StagingWitne
 /// [`certified_insert_absence_rows`]. A strict insert mints it after its preflight. An
 /// upsert mints it only when Lance's merge statistics and the transaction's shape prove
 /// that it inserted every source row and updated nothing.
-pub(crate) const INSERT_ABSENCE_PROPERTY: &str = "omnigraph.insert_absence";
-pub(crate) const INSERT_ABSENCE_V1: &str = "v1";
+pub(crate) const INSERT_ABSENCE_PROPERTY: &str =
+    omnigraph_formats::catalog::INSERT_ABSENCE_PROPERTY;
+pub(crate) const INSERT_ABSENCE_V1: &str = omnigraph_formats::catalog::INSERT_ABSENCE_VALUE;
 
 const EXTERNAL_BLOB_PROBE_CONCURRENCY: usize = 8;
 /// The IVF partition count of a new vector index. A fold keeps the index's own count,
@@ -510,8 +511,10 @@ pub(crate) fn has_insert_absence_certificate(transaction: &Transaction) -> bool 
 /// strict inserts. Batch and proven strict inserts carry `insert_absence` instead,
 /// which consumers accept as the same proof. An upsert that only inserted carries both.
 /// A missing marker, as on an external Lance merge, only forces a fallback.
-pub(crate) const NO_BY_SOURCE_DELETE_PROPERTY: &str = "omnigraph.no_by_source_delete";
-pub(crate) const NO_BY_SOURCE_DELETE_V1: &str = "v1";
+pub(crate) const NO_BY_SOURCE_DELETE_PROPERTY: &str =
+    omnigraph_formats::catalog::NO_BY_SOURCE_DELETE_PROPERTY;
+pub(crate) const NO_BY_SOURCE_DELETE_V1: &str =
+    omnigraph_formats::catalog::NO_BY_SOURCE_DELETE_VALUE;
 
 pub(crate) fn has_no_by_source_delete_marker(transaction: &Transaction) -> bool {
     transaction

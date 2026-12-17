@@ -13,7 +13,7 @@ use crate::db::manifest::{
 };
 use crate::error::{OmniError, Result};
 
-pub(crate) const SCHEMA_IDENTITY_VERSION: u32 = 2;
+pub(crate) const SCHEMA_IDENTITY_VERSION: u32 = omnigraph_formats::engine::schema_identity::V2;
 
 /// Refuse a newer schema contract before open builds anything from it. Only
 /// the version envelope of the `schema_contract` row's IR text is inspected;

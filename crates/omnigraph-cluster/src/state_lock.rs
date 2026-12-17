@@ -7,6 +7,9 @@
 use std::process;
 use std::sync::Arc;
 
+use omnigraph_formats::cluster::lock::{
+    HELD as LOCK_VERSION, LEASED as LEASED_LOCK_VERSION, RELEASED as RELEASED_LOCK_VERSION,
+};
 use omnigraph_storage::{StorageAdapter, StorageError, StorageKind, normalize_root_uri};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,12 +17,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use ulid::Ulid;
 
-const LOCK_VERSION: u32 = 1;
-const RELEASED_LOCK_VERSION: u32 = 2;
-/// A held lock with a lease (`lease`): a successor may take it over after
-/// its heartbeats stop. Older binaries refuse this version, so they neither
-/// take it over nor release it.
-const LEASED_LOCK_VERSION: u32 = 3;
 const CLUSTER_LOCK_FILE: &str = "__cluster/lock.json";
 /// The bound on every read of `lock.json`. An owner that reads with a
 /// smaller one gets a limit error and stops at its deadline.

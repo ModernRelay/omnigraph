@@ -9,6 +9,7 @@ homepage = "https://github.com/ModernRelay/omnigraph"
 documentation = "https://docs.rs/omnigraph-compiler"
 
 [dependencies]
+omnigraph-formats = { path = "../omnigraph-formats", version = "0.18.2" }
 arrow-array = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-json = { workspace = true }

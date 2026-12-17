@@ -937,7 +937,7 @@ struct BindingState {
 
 fn parse_binding_state(text: &str, legacy: Option<&str>) -> Result<BindingState> {
     let state: BindingState = serde_json::from_str(text)?;
-    if state.version != 1
+    if state.version != omnigraph_formats::cli::binding::V1
         || state.legacy_sha256.as_ref().is_some_and(|digest| {
             digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
@@ -964,7 +964,7 @@ fn binding_state(config: &Path, path: &Path) -> Result<(Option<String>, BindingS
     let state = match &text {
         Some(text) => parse_binding_state(text, legacy.as_deref())?,
         None => BindingState {
-            version: 1,
+            version: omnigraph_formats::cli::binding::V1,
             legacy_sha256: legacy
                 .as_ref()
                 .map(|text| format!("{:x}", Sha256::digest(text.as_bytes()))),

@@ -27,7 +27,7 @@ pub const TOMBSTONE_ENTRY_KEY: &str = "omnigraph.tombstone";
 pub const RETIRED_ENTRY_VALUE: &str = "-";
 
 /// The encoding version every entry leads with under this stamp.
-const ENTRY_VERSION: &str = "1";
+const ENTRY_VERSION: &str = omnigraph_formats::catalog::BRANCH_ENTRY_VERSION;
 
 /// The field separator; no field contains it, since Lance's branch alphabet
 /// admits none and the other fields are numbers, a ULID and an identifier.

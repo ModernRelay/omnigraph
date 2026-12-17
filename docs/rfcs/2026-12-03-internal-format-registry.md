@@ -2,8 +2,8 @@
 rfc: "2026-12-03-internal-format-registry"
 title: "Internal format registry"
 track: maintainer
-status: draft
-implementation: not-started
+status: accepted
+implementation: in-progress
 authors:
   - aaltshuler
 created: 2026-12-03
@@ -37,7 +37,7 @@ This makes three problems hard to catch.
 - A change to a stored type can ship without a new version number, and
   nothing fails.
 
-This RFC proposes three changes.
+This RFC specifies three changes.
 
 1. One list of formats, in one small crate. Code and tests read it.
 2. One check before decoding. It asks which versions the operation can use.
@@ -88,7 +88,7 @@ The design rests on nine rules. Each has one example.
 
 ## Summary
 
-The proposed leaf crate `omnigraph-formats` holds one row per internal
+The leaf crate `omnigraph-formats` holds one row per internal
 format. Each row identifies the version field or bytes, the operations that
 can read and write each version, its lifetime and its evidence. The gate
 checks a version for the requested operation before the owner decodes that
@@ -208,6 +208,8 @@ by a named writer.
 The registry covers Omnigraph's encodings, including its metadata in
 Lance and its full-text certificate under `_indices/`. The following
 remain with their owners and have named exclusions in the source scan.
+An internal encoding of external input still belongs to the registry when
+recovery depends on its exact representation.
 
 - Lance's own files and versions follow the
   [compatibility fences](../dev/lance-fences.md).
@@ -505,8 +507,9 @@ explicit lock state. The schema archive can continue encoding its version
 in its magic.
 
 - **JSON object.** Use `format_version` for the number and a separate field
-  for state. The proposed `format` field holds the row id. Its scope is
-  [open](#unresolved-questions). Readers accept any field order.
+  for state. Each new independently versioned JSON object carries its row id
+  in `format`, so a misplaced object can be identified before decoding.
+  Readers accept any field order.
 - **Binary file.** Use eight bytes of magic, a little-endian `u32` format
   version, a little-endian `u64` header length, a JSON header and the
   payload, as in `csr-current.bin`.
@@ -711,16 +714,6 @@ Each phase is one pull request and is safe to stop after.
 5. **Listing.** Add `omnigraph formats`, its user documentation and the
    agent skill update. `implementation` moves to `complete`.
 
-## Unresolved questions
-
-1. Should every new JSON format carry a `format` id beside
-   `format_version`, or only write-once objects copied out of their place?
-2. Do specimens live in one directory in the registry crate, as proposed, or
-   beside each owner?
-3. Do shapes written by people or by other programs get rows now, or stay on
-   the allowlist until [Compatibility surfaces](2026-09-14-compatibility-surfaces.md)
-   is decided?
-
 ## Decision log
 
 - **2026-12-03.** Draft opened with one registry, a gate before decoding
@@ -736,3 +729,10 @@ Each phase is one pull request and is safe to stop after.
   claim matching from settlement. Retained catalog versions keep their
   readers. Version refusals block dependent work, and the release-level
   refusal gap remains open.
+- **2026-12-17.** Accepted. The JSON carrier rule now requires a format id
+  for every new independently versioned object and preserves existing
+  locators. Specimens live together in the registry crate so coverage can be
+  checked without depending on its consumers. Owners exercise the codecs.
+  Human-authored inputs and external contracts stay outside the registry.
+  This resolves the three questions about format ids, specimen location
+  and scope.

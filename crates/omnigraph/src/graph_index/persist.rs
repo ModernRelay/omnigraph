@@ -67,11 +67,11 @@ use crate::storage::StorageAdapter;
 
 use super::{CsrIndex, GraphIndex, TypeIndex};
 
-const MAGIC: &[u8; 8] = b"OGCSRIDX";
+const MAGIC: &[u8; 8] = omnigraph_formats::engine::TRAVERSAL_MAGIC;
 
 /// Layout version: v3 stamps include the staged pin and digested section
 /// preludes. A mismatch rebuilds in memory; optimize rewrites the artifact.
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = omnigraph_formats::engine::traversal_index::V3;
 
 /// Section prelude kind bytes (see the module contract).
 const SECTION_DICT: u8 = 1;

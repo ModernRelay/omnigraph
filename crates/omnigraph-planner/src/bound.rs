@@ -25,7 +25,7 @@ use crate::physical::{NodeId, PhysicalPlan};
 /// `source` (`dataset` or `catalogue`) and the assumptions' catalogue
 /// fingerprints. Version 11 adds to version 10 a literal arm for an integer
 /// outside the `i64` range, carried as its decimal text.
-pub const BOUND_PLAN_VERSION: u32 = 11;
+pub const BOUND_PLAN_VERSION: u32 = omnigraph_formats::engine::bound::V11;
 
 /// The envelope omits top-level `plan` and `values` so unversioned readers reject it.
 #[derive(Serialize, Deserialize)]

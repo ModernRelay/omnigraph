@@ -17,6 +17,7 @@ use omnigraph_compiler::{
     SchemaTypeKind, SystemColumns, build_catalog_from_ir, compile_schema_shape,
     initialize_schema_ir, plan_schema_migration,
 };
+use omnigraph_formats::cluster::init_claim;
 
 use crate::db::graph_coordinator::{
     CapturedLineage, GraphCoordinator, PublishedSnapshot, commit_not_found,
@@ -5385,7 +5386,6 @@ pub(crate) fn read_schema_shape_for_vintage(
 }
 
 const INIT_CLAIM_FILENAME: &str = "__init_claim.json";
-const INIT_CLAIM_PAYLOAD_VERSION: u32 = 1;
 
 #[derive(Debug)]
 #[must_use = "an acquired init claim must be retained through commit classification and released explicitly"]
@@ -5409,7 +5409,7 @@ async fn acquire_init_claim(
     let payload = match prepared {
         Some(prepared) => prepared.claim_payload()?,
         None => serde_json::json!({
-            "version": INIT_CLAIM_PAYLOAD_VERSION,
+            "version": init_claim::STANDALONE,
             "attempt_id": crate::dst_ids::new_ulid().to_string(),
         })
         .to_string(),

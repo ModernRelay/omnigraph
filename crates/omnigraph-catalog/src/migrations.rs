@@ -22,6 +22,7 @@ use lance::Dataset;
 use lance::dataset::refs::BranchIdentifier;
 use lance::dataset::transaction::{Operation, UpdateMap};
 use omnigraph_compiler::{SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_V3, SystemColumns};
+use omnigraph_formats::catalog::{self, manifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -70,22 +71,22 @@ use crate::state::{SchemaContractHead, SchemaContractRow};
 ///
 /// Unreleased experiments used some of the stamps 7 to 19 for other layouts. None
 /// shipped, and none has a conversion route.
-pub const INTERNAL_MANIFEST_SCHEMA_VERSION: u32 = 20;
+pub const INTERNAL_MANIFEST_SCHEMA_VERSION: u32 = manifest::V20;
 
 /// The lowest stamp normal open serves. Every later format only adds row kinds, record
 /// fields, tags or config entries to this one, so an older branch is read as it is.
-pub const MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION: u32 = 14;
+pub const MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION: u32 = manifest::V14;
 
 /// v15: the block registry, `history_block` and `history_merge` rows kept in cold
 /// fragments that a publish names again instead of rewriting (`commit.rs`). A v14
 /// binary refuses the row types.
-pub(crate) const BLOCK_REGISTRY_STAMP: u32 = 15;
+pub(crate) const BLOCK_REGISTRY_STAMP: u32 = manifest::V15;
 
 /// v15 also admits the reserved `unpublished_<commit id>` tag, which names a detached
 /// `__manifest` version holding an unpublished graph commit (RFC "Unpublished graph
 /// commits"). A v14 binary would keep such a tag forever and refuse to delete its
 /// branch.
-pub const UNPUBLISHED_COMMITS_STAMP: u32 = 15;
+pub const UNPUBLISHED_COMMITS_STAMP: u32 = manifest::V15;
 
 pub fn supports_unpublished_commits(stamp: u32) -> bool {
     stamp >= UNPUBLISHED_COMMITS_STAMP
@@ -107,7 +108,7 @@ pub fn require_unpublished_commits(stamp: u32) -> Result<()> {
 /// version holding an unattached graph branch (RFC "Unattached graph branches"). The
 /// rows are unchanged, but a v15 binary would protect the tag as a user tag forever and
 /// refuse to retire its branch.
-pub const UNATTACHED_BRANCHES_STAMP: u32 = 16;
+pub const UNATTACHED_BRANCHES_STAMP: u32 = manifest::V16;
 
 pub fn supports_unattached_branches(stamp: u32) -> bool {
     stamp >= UNATTACHED_BRANCHES_STAMP
@@ -128,7 +129,7 @@ pub fn require_unattached_branches(stamp: u32) -> Result<()> {
 /// v17: control facts, rows that change no `table` row and no schema contract and
 /// record no graph commit, the `writer_epoch` row among them (RFC "Graph access and
 /// cross-process writes"). A v16 binary refuses the row's type.
-pub const CONTROL_FACTS_STAMP: u32 = 17;
+pub const CONTROL_FACTS_STAMP: u32 = manifest::V17;
 
 pub(crate) fn supports_control_facts(stamp: u32) -> bool {
     stamp >= CONTROL_FACTS_STAMP
@@ -150,16 +151,16 @@ pub(crate) fn require_control_facts(stamp: u32) -> Result<()> {
 /// and a deleted branch's chain ends with a tombstone (RFC "Branch existence in the
 /// catalog", `branch_rows.rs`). Below it a branch exists as Lance's ref file under
 /// `_refs/branches/`. A v17 binary would never read the rows.
-pub const BRANCH_ROWS_STAMP: u32 = 18;
+pub const BRANCH_ROWS_STAMP: u32 = manifest::V18;
 
 /// v19: a managed claim records the cluster admission generation that owns it in the
 /// `writer_epoch` row. A v18 reader rejects the unknown payload field.
-pub const ADMISSION_CLAIM_STAMP: u32 = 19;
+pub const ADMISSION_CLAIM_STAMP: u32 = manifest::V19;
 
 /// v20: cleanup records its irreversible retention decisions on main, and every
 /// admission of a historical fork or merge pin enforces the completed release
 /// (`cleanup_release.rs`).
-pub const CLEANUP_RELEASE_STAMP: u32 = 20;
+pub const CLEANUP_RELEASE_STAMP: u32 = manifest::V20;
 
 /// The highest stamp `omnigraph upgrade` writes. It stays below
 /// [`CLEANUP_RELEASE_STAMP`], because only new roots can establish the absence of
@@ -200,7 +201,7 @@ pub fn require_branch_rows(stamp: u32) -> Result<()> {
 /// branch, else `loaded`. No publish raises a branch to [`CONTROL_FACTS_STAMP`] or
 /// above. Only `omnigraph upgrade` does, with every process on the graph stopped.
 pub(crate) fn stamp_after_publish(loaded: u32) -> u32 {
-    loaded.max(CONTROL_FACTS_STAMP - 1)
+    loaded.max(manifest::V16)
 }
 
 /// The stamp a fresh graph is born with, the same for both known vintages. An unknown
@@ -226,35 +227,41 @@ pub fn stamp_for_system_columns(system_columns: SystemColumns) -> Result<u32> {
 /// every main build that did reports itself as 0.11.0, so those arms name build dates.
 pub fn release_for_internal_schema_version(stamp: u32) -> &'static str {
     match stamp {
-        1 => "0.3.1 or earlier",
-        2 => "0.4.1 to 0.6.1",
-        3 => "0.6.2 to 0.7.2",
-        4 => "0.8.x",
-        5 => {
+        manifest::V1 => "0.3.1 or earlier",
+        catalog::REBUILD_STAMP_2 => "0.4.1 to 0.6.1",
+        catalog::REBUILD_STAMP_3 => "0.6.2 to 0.7.2",
+        catalog::REBUILD_STAMP_4 => "0.8.x",
+        catalog::REBUILD_STAMP_5 => {
             "built from unreleased final-v5 source commit 46b6d9084fb629b88d4ac9e8c546e0a30d213d19"
         }
-        6 => "0.9.x or 0.10.x",
-        7 => "an unreleased v7 development build",
-        8 => "0.11.x (legacy system column spellings)",
-        9 => "0.11.x",
-        10 => "a main development build from 2026-09-21 to 2026-09-25 (detached table commits)",
-        11 => "a main development build from 2026-09-25 to 2026-09-28 (detached-only tables)",
-        12 => "a main development build from 2026-09-28 to 2026-10-01 (packed catalog record)",
-        13 => {
+        manifest::V6 => "0.9.x or 0.10.x",
+        manifest::V7 => "an unreleased v7 development build",
+        manifest::V8 => "0.11.x (legacy system column spellings)",
+        manifest::V9 => "0.11.x",
+        manifest::V10 => {
+            "a main development build from 2026-09-21 to 2026-09-25 (detached table commits)"
+        }
+        manifest::V11 => {
+            "a main development build from 2026-09-25 to 2026-09-28 (detached-only tables)"
+        }
+        manifest::V12 => {
+            "a main development build from 2026-09-28 to 2026-10-01 (packed catalog record)"
+        }
+        manifest::V13 => {
             "a main development build from 2026-10-01 to 2026-10-04 (schema contract in manifest)"
         }
-        14 => {
+        manifest::V14 => {
             "a main development build from 2026-10-04 to 2026-10-10 (history released to immutable extents)"
         }
-        15 => "a main development build from 2026-10-10 to 2026-10-11 (block registry)",
-        16 => "0.14.x or 0.15.0",
-        17 => "0.16.x",
-        18 => "0.17.x",
+        manifest::V15 => "a main development build from 2026-10-10 to 2026-10-11 (block registry)",
+        manifest::V16 => "0.14.x or 0.15.0",
+        manifest::V17 => "0.16.x",
+        manifest::V18 => "0.17.x",
         _ => "an unrecognized older release",
     }
 }
 
-pub const INTERNAL_SCHEMA_VERSION_KEY: &str = "omnigraph:internal_schema_version";
+pub const INTERNAL_SCHEMA_VERSION_KEY: &str = catalog::STAMP_KEY;
 
 /// The schema-metadata entry for `stamp`. It goes into the schema of the write itself,
 /// so the stamp lands in the same Lance commit as the version it describes.
@@ -309,8 +316,8 @@ pub fn guard_stamp(dataset: &Dataset) -> Result<u32> {
              reinitialize it in place.",
         )),
         None => {
-            refuse_if_stamp_unsupported(1)?;
-            Ok(1)
+            refuse_if_stamp_unsupported(manifest::V1)?;
+            Ok(manifest::V1)
         }
     }
 }
@@ -382,12 +389,12 @@ pub fn refuse_if_stamp_unsupported(stamp: u32) -> Result<()> {
 /// Schema-metadata key the offline storage upgrade sets on main's `__manifest`
 /// from its fence to its activation; the value is the [`UpgradeIntent`] JSON.
 /// Normal open refuses a graph that carries it.
-pub const UPGRADE_PENDING_KEY: &str = "omnigraph:storage_upgrade_pending";
+pub const UPGRADE_PENDING_KEY: &str = catalog::UPGRADE_PENDING_KEY;
 
 /// Schema-metadata key holding the [`BranchReceipt`] JSON a conversion leaves
 /// on every ref it converted; it stays after activation.
 #[doc(hidden)]
-pub const UPGRADE_RECEIPT_KEY: &str = "omnigraph:storage_upgrade_receipt";
+pub const UPGRADE_RECEIPT_KEY: &str = catalog::UPGRADE_RECEIPT_KEY;
 
 /// The most live refs, main included, one upgrade converts.
 #[doc(hidden)]
@@ -399,7 +406,7 @@ pub const MAX_INTENT_BYTES: usize = 1024 * 1024;
 
 /// The one protocol this binary runs, for every source format; the intent records it.
 #[doc(hidden)]
-pub const UPGRADE_PROTOCOL: u32 = 6;
+pub const UPGRADE_PROTOCOL: u32 = catalog::upgrade_intent::V6;
 
 /// A storage format the upgrade converts from: the two stamps of release
 /// 0.11.x, whose schema contract is the three schema objects at the graph
@@ -417,9 +424,9 @@ impl UpgradeSource {
 
     pub const fn stamp(self) -> u32 {
         match self {
-            Self::Stamp8 => 8,
-            Self::Stamp9 => 9,
-            Self::Stamp13 => 13,
+            Self::Stamp8 => manifest::V8,
+            Self::Stamp9 => manifest::V9,
+            Self::Stamp13 => manifest::V13,
         }
     }
 
@@ -558,7 +565,8 @@ impl UpgradeIntent {
             && self.target_format == IN_PLACE_UPGRADE_TARGET;
         let contract_valid = self.schema_contract.as_ref().is_some_and(|contract| {
             contract.identity.schema_identity_domain == self.graph_identity
-                && contract.identity.schema_identity_version != 0
+                && u64::from(contract.identity.schema_identity_version)
+                    != crate::row::INHERITED_SCHEMA_IDENTITY_VERSION
                 && contract
                     .identity
                     .schema_ir_hash

@@ -21,7 +21,7 @@ pub(crate) const RECORD: &str = ".omnigraph-skill.json";
 
 /// Readers ignore record fields they do not know. A change to what `files`
 /// means takes a new format, which older binaries refuse.
-const RECORD_FORMAT: u32 = 1;
+const RECORD_FORMAT: u32 = omnigraph_formats::cli::skill::V1;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ExportRecord {

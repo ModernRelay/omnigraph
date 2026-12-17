@@ -22,7 +22,7 @@ use super::model::{ChangeEntityKind, ChangeFeedScope, ChangeOpKind};
 use crate::db::manifest::TableIdentity;
 use crate::error::{OmniError, Result};
 
-pub(crate) const TOKEN_VERSION: u8 = 1;
+pub(crate) const TOKEN_VERSION: u8 = omnigraph_formats::engine::token::V1;
 const TOKEN_CHECKSUM_BYTES: usize = 32;
 /// Continuations commonly travel in one URL query parameter. Keep their
 /// encoded representation bounded even when a caller supplied a pathological

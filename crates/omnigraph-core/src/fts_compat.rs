@@ -20,7 +20,7 @@ pub const CERTIFICATE_FILE: &str = "omnigraph_fts_compat.json";
 // Lance 15 uses a new English stop-word list. A certificate from the previous
 // generation cannot establish that postings contain terms the new analyzer keeps.
 pub const ANALYZER_GENERATION: &str = "lance15.0.0-frostem1.20260821.3-v1";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = omnigraph_formats::catalog::fts_compat::V1;
 pub const MAX_CERTIFICATE_BYTES: u64 = 64 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 4096;
 

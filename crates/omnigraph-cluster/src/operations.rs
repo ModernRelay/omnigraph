@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 
+use omnigraph_formats::cluster::operations;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -60,8 +61,6 @@ pub const MAX_OUTCOME_DETAIL_BYTES: usize = 512;
 /// The eviction mark is the newest evicted id's time, so an id dated far in
 /// the future would, once evicted, refuse every honest id after it.
 pub const MAX_OPERATION_ID_LEAD_MS: u64 = 60_000;
-
-const OPERATIONS_VERSION: u32 = 1;
 
 /// The scope an operation is admitted in: one active operation per scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -575,7 +574,7 @@ impl Operation {
 impl OperationRecord {
     pub fn new(ledger_id: impl Into<String>) -> Self {
         Self {
-            version: OPERATIONS_VERSION,
+            version: operations::V1,
             admission_stamp: None,
             ledger_id: ledger_id.into(),
             active: BTreeMap::new(),
@@ -942,7 +941,7 @@ impl OperationRecord {
         {
             return Err(invalid("invalid operation-record admission stamp"));
         }
-        if self.version != OPERATIONS_VERSION {
+        if self.version != operations::V1 {
             return Err(invalid(format!(
                 "unsupported operation record version {}",
                 self.version

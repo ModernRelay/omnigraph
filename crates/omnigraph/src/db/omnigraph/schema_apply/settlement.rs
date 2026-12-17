@@ -6,6 +6,7 @@ use super::*;
 use crate::db::manifest::{LineageIntent, PublishPrecondition};
 use omnigraph_catalog::SchemaPublicationCandidate;
 use omnigraph_core::graph_commit_id::commit_id_answers;
+use omnigraph_formats::cluster::prepared_schema_settlement;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -28,7 +29,7 @@ impl PreparedSchemaSettlement {
     }
 
     fn validate(&self, original: &PreparedSchemaApply) -> Result<()> {
-        if self.version != 2
+        if self.version != prepared_schema_settlement::V2
             || self.original_digest != intent_digest(original)?
             || self.lineage.is_none() != original.is_noop()
         {
@@ -110,7 +111,7 @@ pub(in crate::db::omnigraph) async fn prepare_schema_settlement(
     prepared::authorize(db, actor)?;
     original.validate_structure(db)?;
     Ok(PreparedSchemaSettlement {
-        version: 2,
+        version: prepared_schema_settlement::V2,
         original_digest: intent_digest(original)?,
         lineage: if original.is_noop() {
             None

@@ -83,7 +83,7 @@ const TABLES_COLUMN: &str = "tables";
 const EXTENSION: &str = "lance";
 const SCHEMAS_DIR: &str = "schemas";
 const SCHEMA_EXTENSION: &str = "schema";
-const SCHEMA_MAGIC: &[u8; 8] = b"OGSC0001";
+const SCHEMA_MAGIC: &[u8; 8] = omnigraph_formats::catalog::SCHEMA_MAGIC;
 const SCHEMA_HEADER_BYTES: usize = 32;
 /// The bound of one record in the measure of the release budget, a quarter of
 /// the object cap, so that a record alone always encodes under the cap.
@@ -113,11 +113,11 @@ const LEGACY_IDS_DIR: &str = "ids";
 const LEGACY_WRITERS_DIR: &str = "writers";
 const LEGACY_DIRECTORY_FILE: &str = "directory";
 const LOCATOR_EXTENSION: &str = "oglx";
-const ID_SHARD_MAGIC: &[u8; 8] = b"OGLI0001";
-const WRITER_SHARD_MAGIC: &[u8; 8] = b"OGLW0001";
-const DIRECTORY_MAGIC: &[u8; 8] = b"OGLD0001";
+const ID_SHARD_MAGIC: &[u8; 8] = omnigraph_formats::catalog::ID_SHARD_MAGIC;
+const WRITER_SHARD_MAGIC: &[u8; 8] = omnigraph_formats::catalog::WRITER_SHARD_MAGIC;
+const DIRECTORY_MAGIC: &[u8; 8] = omnigraph_formats::catalog::DIRECTORY_MAGIC;
 /// The one locator layout this build writes and reads.
-const LEGACY_LAYOUT_VERSION: u32 = 1;
+const LEGACY_LAYOUT_VERSION: u32 = omnigraph_formats::catalog::legacy_layout::V1;
 /// Record bytes of one legacy data file, so that eight files fit the cache.
 const LEGACY_FILE_RECORD_BYTES: usize = CACHE_BYTES / 8;
 /// Legacy file names are eight decimal digits.

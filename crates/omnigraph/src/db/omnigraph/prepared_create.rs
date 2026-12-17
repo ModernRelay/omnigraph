@@ -2,6 +2,7 @@
 
 use super::*;
 use futures::FutureExt;
+use omnigraph_formats::cluster::prepared_create;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -48,7 +49,7 @@ impl PreparedGraphCreate {
     /// must not write the same claim, or both would read it as their own.
     pub(super) fn claim_payload(&self) -> Result<String> {
         Ok(serde_json::json!({
-            "version": PREPARED_CLAIM_VERSION,
+            "version": init_claim::PREPARED,
             "prepared_digest": self.digest()?,
             "graph_commit_id": self.graph_commit_id(),
             "root": self.root(),
@@ -65,8 +66,8 @@ impl PreparedGraphCreate {
             return Ok(false);
         };
         let attempt_matches_version = match (claim.version, &claim.attempt_id) {
-            (PREPARED_CLAIM_VERSION, Some(attempt)) => !attempt.is_empty(),
-            (LEGACY_PREPARED_CLAIM_VERSION, None) => true,
+            (init_claim::PREPARED, Some(attempt)) => !attempt.is_empty(),
+            (init_claim::LEGACY_PREPARED, None) => true,
             _ => false,
         };
         Ok(attempt_matches_version
@@ -91,7 +92,7 @@ impl PreparedGraphCreate {
 
     pub(super) fn validated_schema_ir(&self) -> Result<SchemaIR> {
         let normalized = normalize_root_uri(&self.root)?;
-        if self.version != 1
+        if self.version != prepared_create::V1
             || self.root != write_queue_root_identity(&normalized)?
             || self.contract.source_hash != format!("{:x}", Sha256::digest(self.source.as_bytes()))
         {
@@ -118,12 +119,6 @@ impl PreparedGraphCreate {
         Ok(schema_ir)
     }
 }
-
-/// The prepared init claim's version: 3 names the apply that wrote it.
-const PREPARED_CLAIM_VERSION: u32 = 3;
-/// Written by earlier releases, with no attempt id; still recognized when
-/// settling an interrupted birth after an upgrade.
-const LEGACY_PREPARED_CLAIM_VERSION: u32 = 2;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,7 +172,7 @@ impl Omnigraph {
         )?;
         let row = render_schema_contract(&schema_ir, source)?;
         Ok(PreparedGraphCreate {
-            version: 1,
+            version: prepared_create::V1,
             root,
             source: source.to_string(),
             contract: contract_digest(&row),

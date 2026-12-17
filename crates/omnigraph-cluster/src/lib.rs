@@ -14,6 +14,7 @@ use omnigraph_compiler::query::ast::QueryFile;
 use omnigraph_compiler::query::parser::parse_query;
 use omnigraph_compiler::query::typecheck::typecheck_query_decl;
 use omnigraph_compiler::schema::parser::parse_schema;
+use omnigraph_formats::cluster::ledger;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -420,7 +421,7 @@ async fn plan_config_dir_impl(
     // The same deployment scope rules govern previews and execution. A refused scope
     // is wholly pre-effect; no approval artifact can authorize a removed path.
     let scope_error = prior_state.as_ref().and_then(|state| {
-        if state.version < 2 {
+        if state.version < ledger::V2 {
             return Some(Diagnostic::error(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,
@@ -692,7 +693,7 @@ async fn observe_desired(
         None => None,
         Some(backend) => match backend.read_state(&mut observations).await {
             Ok(snapshot) => match snapshot.state {
-                Some(state) if state.version >= 2 => Some(state),
+                Some(state) if state.version >= ledger::V2 => Some(state),
                 Some(_) => {
                     diagnostics.push(Diagnostic::error(
                         "ledger_upgrade_required",

@@ -42,10 +42,10 @@ use crate::{
 };
 
 /// The transaction property of a candidate `__manifest` version.
-pub const UNPUBLISHED_COMMIT_PROPERTY: &str = "omnigraph.unpublished_graph_commit";
+pub const UNPUBLISHED_COMMIT_PROPERTY: &str = omnigraph_formats::catalog::CANDIDATE_PROPERTY;
 
 /// The layout version of [`UnpublishedCommitProperty`]; any other is refused.
-pub const UNPUBLISHED_PROPERTY_VERSION: u32 = 1;
+pub const UNPUBLISHED_PROPERTY_VERSION: u32 = omnigraph_formats::catalog::candidate_property::V1;
 
 pub fn unpublished_tag_name(graph_commit_id: &str) -> String {
     format!("{UNPUBLISHED_TAG_PREFIX}{graph_commit_id}")

@@ -154,7 +154,7 @@ pub fn ensure_new_branch_name(logical: &str) -> Result<()> {
     Ok(())
 }
 
-pub const MERGE_INPUT_PREFIX: &str = "__omnigraph_merge_input_v1_";
+pub const MERGE_INPUT_PREFIX: &str = omnigraph_formats::catalog::MERGE_INPUT_PREFIX;
 
 /// Ownership encoded before the tag's single create-if-absent publication.
 /// The digest bounds name length even for deeply nested branch identifiers;

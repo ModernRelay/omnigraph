@@ -26,6 +26,7 @@ use datafusion::prelude::{col, lit};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::session::Session;
+use omnigraph_formats::catalog::{manifest, upgrade_intent};
 
 use crate::error::{OmniError, Result};
 use crate::history::{
@@ -57,13 +58,13 @@ pub const OBJECT_TYPE_TABLE_TOMBSTONE: &str = "table_tombstone";
 pub const OBJECT_TYPE_GRAPH_HEAD: &str = "graph_head";
 
 /// The oldest stamp a retired ref's head may carry: retirement metadata arrived at 8.
-const OLDEST_RETIRED_HEAD_STAMP: u32 = 8;
+const OLDEST_RETIRED_HEAD_STAMP: u32 = manifest::V8;
 /// The oldest stamp a retained version may carry: the oldest a supported route left behind is 6.
-const OLDEST_VERSION_STAMP: u32 = 6;
+const OLDEST_VERSION_STAMP: u32 = manifest::V6;
 /// What an unstamped bootstrap version admits as: the stamp an absent key means (`guard_stamp`).
-const ABSENT_STAMP: u32 = 1;
+const ABSENT_STAMP: u32 = manifest::V1;
 /// Native commit records replace archived legacy layout starting at this stamp.
-const NATIVE_HISTORY_SCHEMA_VERSION: u32 = 14;
+const NATIVE_HISTORY_SCHEMA_VERSION: u32 = manifest::V14;
 /// The stamps [`RootContractSource`] reads a live head at: the upgrade sources
 /// below the one whose contract is a row.
 const ROOT_CONTRACT_STAMPS: [u32; 2] = {
@@ -723,13 +724,13 @@ async fn manifest_refs(
 /// The upgrade routes a source root may have completed, as the
 /// `(protocol, source_format, target_format)` their intents carry.
 const EARLIER_ROUTES: [(u32, u32, u32); 7] = [
-    (1, 6, 7),
-    (2, 7, 8),
-    (3, 8, 10),
-    (3, 9, 10),
-    (4, 10, 11),
-    (5, 11, 13),
-    (5, 12, 13),
+    (upgrade_intent::V1, manifest::V6, manifest::V7),
+    (upgrade_intent::V2, manifest::V7, manifest::V8),
+    (upgrade_intent::V3, manifest::V8, manifest::V10),
+    (upgrade_intent::V3, manifest::V9, manifest::V10),
+    (upgrade_intent::V4, manifest::V10, manifest::V11),
+    (upgrade_intent::V5, manifest::V11, manifest::V13),
+    (upgrade_intent::V5, manifest::V12, manifest::V13),
 ];
 
 /// What a retained version's pending intent names of its route.

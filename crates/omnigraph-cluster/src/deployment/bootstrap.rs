@@ -4,6 +4,7 @@
 use super::*;
 use crate::admission::ClusterAdmission;
 use crate::state_lock::StateLockGuard;
+use omnigraph_formats::cluster::bootstrap_receipt;
 use omnigraph_storage::StorageKind;
 
 #[cfg(test)]
@@ -33,7 +34,7 @@ pub struct BootstrapServingReceipt {
 
 impl BootstrapServingReceipt {
     fn validate(&self) -> Result<(), Diagnostic> {
-        if self.version != 1
+        if self.version != bootstrap_receipt::V1
             || self.canonical_root.len() > 4096
             || self.bootstrap_lock_version.is_empty()
             || self.bootstrap_lock_version.len() > 1024
@@ -176,7 +177,7 @@ async fn bootstrap_in_store(
     };
     let (state, state_cas) = execution::read_existing(store).await?;
     let receipt = BootstrapServingReceipt {
-        version: 1,
+        version: bootstrap_receipt::V1,
         canonical_root: bundle.canonical_root.clone(),
         bootstrap_lock_id: admission.lock_id().to_owned(),
         bootstrap_lock_version: lock_version,
@@ -296,7 +297,7 @@ async fn validate_terminal(
         != Some(crate::types::AdmissionStamp::first(
             &receipt.bootstrap_lock_id,
         ))
-        || state.version != crate::types::STAMPED_LEDGER_VERSION
+        || state.version != ledger::STAMPED
         || state.ledger_id.as_deref() != Some(receipt.ledger_id.as_str())
         || state.state_revision != receipt.state_revision
         || cas != receipt.state_cas

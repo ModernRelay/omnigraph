@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use omnigraph_formats::cluster::plan_authorization;
 use omnigraph_policy::{PolicyAction, PolicyEngine, PolicyRequest};
 
 use crate::policy_binding::{PolicyBindings, Scope};
@@ -612,7 +613,7 @@ pub(crate) async fn authorize_candidate(
         Some(policies)
     };
     let evidence = PlanAuthorization {
-        version: 1,
+        version: plan_authorization::V1,
         actor: identity.actor.clone(),
         canonical_root: backend.canonical_root()?,
         state_revision: state.map_or(0, |state| state.state_revision),
@@ -686,7 +687,7 @@ pub(crate) fn compare_authorization(
     let same_base = expected.state_revision == actual.state_revision
         && expected.state_cas == actual.state_cas
         && expected.applied_config_digest == actual.applied_config_digest;
-    if expected.version != 1
+    if expected.version != plan_authorization::V1
         || expected.actor != actual.actor
         || expected.effects.len() > MAX_AUTHORIZATION_RESOURCES
         || expected.canonical_root != actual.canonical_root
@@ -823,7 +824,7 @@ pub async fn authorize_apply_plan(
     let snapshot = backend.read_state(&mut observations).await?;
     let captured = capture_desired_deployment(&desired, sources.sources, None)?;
     if let Some(state) = &snapshot.state {
-        if state.version < 2 {
+        if state.version < ledger::V2 {
             return Err(refusal(
                 "ledger_upgrade_required",
                 CLUSTER_STATE_FILE,

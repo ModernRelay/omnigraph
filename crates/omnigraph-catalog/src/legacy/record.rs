@@ -22,9 +22,9 @@ use crate::error::{OmniError, Result};
 use crate::record::{PRESENT_COLUMN, RECORD_COLUMN, SCHEMA_CONTENT_COLUMNS};
 
 /// The first stamp stored packed; every stamp below it is stored flat.
-pub(crate) const PACKED_RECORD_STAMP: u32 = 12;
+pub(crate) const PACKED_RECORD_STAMP: u32 = omnigraph_formats::catalog::manifest::V12;
 /// The first and only stamp whose `__manifest` carries the schema content columns.
-pub(crate) const SCHEMA_CONTENT_STAMP: u32 = 13;
+pub(crate) const SCHEMA_CONTENT_STAMP: u32 = omnigraph_formats::catalog::manifest::V13;
 
 /// The logical row schema of stamps 5 to 13: ten fields, then the two content
 /// columns. `object_id` keeps Lance's unenforced primary-key marker, which an
