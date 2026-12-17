@@ -201,3 +201,23 @@ query age_adults() {
 }
 
 --- expect error: T74: a write body calls the declared read `adults`
+
+--- query
+query staff_under_forty($who: String) {
+    match { $p: Person, $p.handle = $who }
+    return { count { $q: Person, $c: Company, $p worksAt $c, $q worksAt $c, $q.age < 40 } as $n }
+}
+query twice() {
+    match {
+        from { match { from staff_under_forty("ada") } return { $n as $a } },
+        from { match { from staff_under_forty("cy") } return { $n as $b } }
+    }
+    return { $a, $b }
+}
+
+--- expect unordered
+{"a":2,"b":0}
+
+--- expect shape
+a: I64
+b: I64

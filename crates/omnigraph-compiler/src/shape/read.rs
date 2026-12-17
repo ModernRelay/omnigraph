@@ -725,8 +725,6 @@ struct Shaper<'a> {
     /// no `optional` or `union` to the scope it is written in, so the probe
     /// does not read it.
     probing: std::cell::Cell<bool>,
-    /// How many `let` bindings the shaper made up so far.
-    lets_minted: std::cell::Cell<usize>,
 }
 
 /// The pattern facts of one scope, in the order the term states them.
@@ -765,8 +763,6 @@ struct Facts {
     /// Each `let` name and the column that holds its value: a read of the
     /// name is a read of that column, never a copy of the value.
     lets: HashMap<String, IRExpr>,
-    /// How many inline reads' hidden names were renamed apart so far.
-    inlined: usize,
     /// Each `let`, with how many facts of each kind the elements before it
     /// stated: the steps place those first, then the value's column, then
     /// the rest.
@@ -894,7 +890,6 @@ impl Facts {
             types: self.types.clone(),
             outer_names: self.outer_names.clone(),
             lets: HashMap::new(),
-            inlined: self.inlined,
             checks: Vec::new(),
             barriers: Vec::new(),
         }
@@ -1008,7 +1003,6 @@ impl Facts {
             needs_ties: _,
             outer_names: _,
             lets: _,
-            inlined: _,
             checks,
             barriers,
         } = other;
@@ -1519,7 +1513,6 @@ impl<'a> Shaper<'a> {
             visited: Default::default(),
             work,
             probing: Default::default(),
-            lets_minted: Default::default(),
         }
     }
 
@@ -1533,12 +1526,15 @@ impl<'a> Shaper<'a> {
             })
     }
 
-    /// A name this shaper makes up, `Shaped` and then `suffix`: it starts
-    /// with an uppercase letter, so it collides with no written name, and
-    /// the word keeps it apart from the type checker's (`Fresh`).
+    /// The uppercase initial is outside the variable grammar.
+    /// Private names belong to the whole read. Independent scopes can end
+    /// up in one pipeline after inlining, so a scope-local counter would
+    /// let two calls read the same value column. The ordinal is unique
+    /// even when the calls have identical bodies and no local bindings.
     fn shaped(&self, suffix: impl std::fmt::Display) -> String {
-        let name = format!("Shaped{suffix}");
-        self.minted.borrow_mut().insert(name.clone());
+        let mut names = self.minted.borrow_mut();
+        let name = format!("Shaped{}_{suffix}", names.len());
+        names.insert(name.clone());
         name
     }
 
@@ -1977,24 +1973,14 @@ impl<'a> Shaper<'a> {
             .map(|r| vec![r.column.clone()])
             .unwrap_or_default();
         let mut pipeline = Vec::new();
-        let mut fresh = FreshNames::default();
         let mut bound = HashSet::new();
         if let Some(ranking) = ranking.as_ref().filter(|_| windowed) {
-            let mut inlined = 0;
             match ranked_node {
                 Some(fuse @ Term::Fuse { .. }) if ranking.fused => {
-                    pipeline.push(self.fuse_step(fuse, &mut inlined, &mut fresh)?);
+                    pipeline.push(self.fuse_step(fuse)?);
                     bound.insert(ranking.column.clone());
                 }
-                _ => self.ranking_steps(
-                    ranked_node,
-                    body,
-                    ranking,
-                    &mut inlined,
-                    &mut pipeline,
-                    &mut bound,
-                    &mut fresh,
-                )?,
+                _ => self.ranking_steps(ranked_node, body, ranking, &mut pipeline, &mut bound)?,
             }
             // The later elements and tests read the score by its name.
             let mut score = HashMap::new();
@@ -2008,23 +1994,9 @@ impl<'a> Shaper<'a> {
             );
             after_facts.resolve(&score);
             let physical = physical_names(&pipeline);
-            self.place(
-                &after_facts,
-                &[],
-                &mut pipeline,
-                &mut bound,
-                &physical,
-                &mut fresh,
-            )?;
+            self.place(&after_facts, &[], &mut pipeline, &mut bound, &physical)?;
         } else {
-            self.place(
-                &facts,
-                &ranked,
-                &mut pipeline,
-                &mut bound,
-                &HashSet::new(),
-                &mut fresh,
-            )?;
+            self.place(&facts, &ranked, &mut pipeline, &mut bound, &HashSet::new())?;
         }
         for (name, value) in lexical {
             pipeline.push(PatternStep::Let { name, value });
@@ -2072,7 +2044,6 @@ impl<'a> Shaper<'a> {
                 .names()
                 .map(str::to_string)
                 .chain(self.minted.borrow().iter().cloned())
-                .chain(fresh.minted)
                 .collect(),
         })
     }
@@ -2381,29 +2352,22 @@ impl<'a> Shaper<'a> {
     /// `nearest` and the names it binds without returning renamed apart,
     /// then its `Rank` step (a `nearest` window) or `Score` step (an exact
     /// score). A ranking standing alone and a fusion arm take the same
-    /// steps. `inlined` numbers the renamed names across the read.
-    #[allow(clippy::too_many_arguments)]
+    /// steps.
     fn ranking_steps(
         &self,
         node: Option<&Term>,
         population: &Term,
         ranking: &Ranking,
-        inlined: &mut usize,
         pipeline: &mut Vec<PatternStep>,
         bound: &mut HashSet<String>,
-        fresh: &mut FreshNames,
     ) -> Result<(), ShapeError> {
-        let mut facts = Facts {
-            inlined: *inlined,
-            ..Facts::default()
-        };
+        let mut facts = Facts::default();
         match node.map(ranked_input).and_then(read_parts) {
             Some((input, items, bindings)) => {
                 self.inline_read(input, items, bindings, &mut facts)?
             }
             None => self.facts(population, &mut facts)?,
         }
-        *inlined = facts.inlined;
         let lets = std::mem::take(&mut facts.lets);
         facts.resolve(&lets);
         // A `nearest` window searches its binding's scan where the
@@ -2421,7 +2385,7 @@ impl<'a> Shaper<'a> {
             None if !over_rows => vec![ranking.column.clone()],
             _ => Vec::new(),
         };
-        self.place(&facts, &ranked, pipeline, bound, &HashSet::new(), fresh)?;
+        self.place(&facts, &ranked, pipeline, bound, &HashSet::new())?;
         let type_name = |facts: &Facts| {
             facts.types.get(&ranking.column).cloned().ok_or_else(|| {
                 ShapeError::Internal(format!(
@@ -2489,26 +2453,15 @@ impl<'a> Shaper<'a> {
     /// from nothing, the steps the same ranking takes standing alone
     /// (`ranking_steps`), or an inline read whose own `order` ranks its
     /// targets, placed as a `from` over it is.
-    fn fuse_step(
-        &self,
-        fuse: &Term,
-        inlined: &mut usize,
-        fresh: &mut FreshNames,
-    ) -> Result<PatternStep, ShapeError> {
-        self.fusion_step(fuse, inlined, fresh, None)
+    fn fuse_step(&self, fuse: &Term) -> Result<PatternStep, ShapeError> {
+        self.fusion_step(fuse, None)
     }
 
     /// [`Self::fuse_step`], partitioned per outer row when `partition`
     /// names the enclosing correlated read's outer rows: each arm is then a
     /// correlated read ranking its targets per outer row
     /// ([`Self::correlated_arm`]).
-    fn fusion_step(
-        &self,
-        fuse: &Term,
-        inlined: &mut usize,
-        fresh: &mut FreshNames,
-        partition: Option<&str>,
-    ) -> Result<PatternStep, ShapeError> {
+    fn fusion_step(&self, fuse: &Term, partition: Option<&str>) -> Result<PatternStep, ShapeError> {
         crate::stack::deep(|| {
             let Term::Fuse {
                 arms,
@@ -2523,14 +2476,14 @@ impl<'a> Shaper<'a> {
             let mut shaped = Vec::with_capacity(arms.len());
             for arm in arms {
                 if let Some(outer) = partition {
-                    shaped.push(self.correlated_arm(arm, outer, inlined, fresh)?);
+                    shaped.push(self.correlated_arm(arm, outer)?);
                     continue;
                 }
                 let mut steps = Vec::new();
                 let mut bound = HashSet::new();
                 let rank = match self.ranking(arm)? {
                     (_, Some(ranking)) if ranking.fused => {
-                        steps.push(self.fuse_step(arm, inlined, fresh)?);
+                        steps.push(self.fuse_step(arm)?);
                         ArmRank::Fused
                     }
                     (population, Some(ranking)) => {
@@ -2538,10 +2491,8 @@ impl<'a> Shaper<'a> {
                             Some(arm),
                             population,
                             &ranking,
-                            inlined,
                             &mut steps,
                             &mut bound,
-                            fresh,
                         )?;
                         match ranking.exact {
                             None => ArmRank::Nearest,
@@ -2559,13 +2510,9 @@ impl<'a> Shaper<'a> {
                                 "an `rrf` arm that is neither a ranking nor an inline read with an `order`, which the type checker refuses (T75)".into(),
                             )
                         })?;
-                        let mut facts = Facts {
-                            inlined: *inlined,
-                            ..Facts::default()
-                        };
+                        let mut facts = Facts::default();
                         self.inline_read(input, items, bindings, &mut facts)?;
-                        *inlined = facts.inlined;
-                        self.place(&facts, &[], &mut steps, &mut bound, &HashSet::new(), fresh)?;
+                        self.place(&facts, &[], &mut steps, &mut bound, &HashSet::new())?;
                         if !matches!(
                             steps.as_slice(),
                             [PatternStep::Correlate {
@@ -2614,17 +2561,8 @@ impl<'a> Shaper<'a> {
     /// the arm's rank order, cut by the arm's own window: a ranking's score
     /// in its kind's direction then the target's identity, an ordered read's
     /// own order, a nested fusion's fused score.
-    fn correlated_arm(
-        &self,
-        arm: &Term,
-        outer: &str,
-        inlined: &mut usize,
-        fresh: &mut FreshNames,
-    ) -> Result<FuseArm, ShapeError> {
-        let mut facts = Facts {
-            inlined: *inlined,
-            ..Facts::default()
-        };
+    fn correlated_arm(&self, arm: &Term, outer: &str) -> Result<FuseArm, ShapeError> {
+        let mut facts = Facts::default();
         let rank = match self.ranking(arm)? {
             (_, Some(ranking)) if ranking.fused => {
                 self.fused_read(arm, &ranking, &mut facts, Some(outer))?;
@@ -2650,7 +2588,6 @@ impl<'a> Shaper<'a> {
                 ArmRank::Ordered
             }
         };
-        *inlined = facts.inlined;
         let [correlate] = facts.correlates.as_slice() else {
             return Err(ShapeError::Internal(
                 "a correlated `rrf` arm that is not one read".into(),
@@ -2658,7 +2595,7 @@ impl<'a> Shaper<'a> {
         };
         let mut steps = Vec::new();
         let mut bound: HashSet<String> = correlate.outer.clone();
-        self.place_correlate(correlate, &mut steps, &mut bound, &HashSet::new(), fresh)?;
+        self.place_correlate(correlate, &mut steps, &mut bound, &HashSet::new())?;
         let [PatternStep::Correlate { outer_var, .. }] = steps.as_mut_slice() else {
             return Err(ShapeError::Internal(
                 "a correlated `rrf` arm placed as other than one read".into(),
@@ -2718,9 +2655,8 @@ impl<'a> Shaper<'a> {
                     let edge = self.catalog.lookup_edge_by_name(type_name).ok_or_else(|| {
                         ShapeError::Internal(format!("`${var}` scans `{type_name}`, no edge type"))
                     })?;
-                    let src = self.shaped(format_args!("e{}_{var}_src", facts.inlined));
-                    let dst = self.shaped(format_args!("e{}_{var}_dst", facts.inlined));
-                    facts.inlined += 1;
+                    let src = self.shaped(format_args!("{var}_src"));
+                    let dst = self.shaped(format_args!("{var}_dst"));
                     facts.types.insert(src.clone(), edge.from_type.clone());
                     facts.bindings.push(BindingFact {
                         variable: src.clone(),
@@ -2873,12 +2809,10 @@ impl<'a> Shaper<'a> {
         let mut outer_columns: HashSet<String> = facts.names().into_iter().collect();
         outer_columns.extend(facts.outer_names.iter().cloned());
         let mut inner = Facts {
-            inlined: facts.inlined,
             outer_names: outer_columns.clone(),
             ..Facts::default()
         };
         self.facts(pattern, &mut inner)?;
-        facts.inlined = inner.inlined;
         // The optional's own elements and tests read its `let`s in place.
         let inner_lets = std::mem::take(&mut inner.lets);
         inner.resolve(&inner_lets);
@@ -2929,9 +2863,7 @@ impl<'a> Shaper<'a> {
                         if own {
                             continue;
                         }
-                        let n = self.lets_minted.get();
-                        self.lets_minted.set(n + 1);
-                        let binding = self.shaped(format_args!("l{n}_{name}"));
+                        let binding = self.shaped(name);
                         let ty = value.ty().clone();
                         inner.checks.push(LetCheck {
                             name: binding.clone(),
@@ -3042,10 +2974,7 @@ impl<'a> Shaper<'a> {
                 arg.columns(&mut read);
                 arm_outer.extend(read);
             }
-            let mut inner = Facts {
-                inlined: facts.inlined,
-                ..Facts::default()
-            };
+            let mut inner = Facts::default();
             self.facts(input, &mut inner)?;
             let inner_lets = std::mem::take(&mut inner.lets);
             inner.resolve(&inner_lets);
@@ -3089,13 +3018,11 @@ impl<'a> Shaper<'a> {
             hidden.sort();
             hidden.dedup();
             for name in hidden {
-                let fresh = self.shaped(format_args!("f{}_{name}", inner.inlined));
-                inner.inlined += 1;
+                let fresh = self.shaped("local");
                 renames.insert(name, fresh);
             }
             inner.rename(&renames);
             bind_arguments(&mut inner, bindings);
-            facts.inlined = inner.inlined;
             shaped.push(inner);
             outer.extend(arm_outer);
         }
@@ -3113,14 +3040,10 @@ impl<'a> Shaper<'a> {
         }
         // Arms reading the enclosing scope run per outer row: the union is
         // the pattern of a correlated read returning its references.
-        let mut inner = Facts {
-            inlined: facts.inlined,
-            ..Facts::default()
-        };
+        let mut inner = Facts::default();
         inner.push_union(union);
         inner.types.extend(node_types(&columns));
-        let values = self.shaped(format_args!("r{}", facts.inlined));
-        facts.inlined += 1;
+        let values = self.shaped("values");
         let read = InnerRead {
             values,
             group: None,
@@ -3166,8 +3089,7 @@ impl<'a> Shaper<'a> {
         parts: &[(&Term, &[Item], &[Item])],
         facts: &mut Facts,
     ) -> Result<(), ShapeError> {
-        let values = self.shaped(format_args!("r{}", facts.inlined));
-        facts.inlined += 1;
+        let values = self.shaped("values");
         let Some((_, first, _)) = parts.first() else {
             return Err(ShapeError::Internal("a union has no arm".to_string()));
         };
@@ -3202,12 +3124,8 @@ impl<'a> Shaper<'a> {
                         })
                 })
                 .collect::<Result<_, _>>()?;
-            let mut inner = Facts {
-                inlined: facts.inlined,
-                ..Facts::default()
-            };
+            let mut inner = Facts::default();
             self.correlate_read_as(input, &renamed, bindings, &mut inner, Some(&values))?;
-            facts.inlined = inner.inlined;
             let Some(correlate) = inner.correlates.last() else {
                 return Err(ShapeError::Internal("a union arm drew no read".to_string()));
             };
@@ -3272,14 +3190,10 @@ impl<'a> Shaper<'a> {
         // Arms reading the enclosing scope run per outer row: the union is
         // the pattern of a correlated read returning its references and its
         // values, as a union of references alone is.
-        let mut inner = Facts {
-            inlined: facts.inlined,
-            ..Facts::default()
-        };
+        let mut inner = Facts::default();
         inner.push_union(union);
         inner.types.extend(node_types(&nodes));
-        let read_values = self.shaped(format_args!("r{}", facts.inlined));
-        facts.inlined += 1;
+        let read_values = self.shaped("values");
         let mut columns: Vec<IRProjection> = nodes
             .iter()
             .map(|(name, ty)| {
@@ -3416,8 +3330,7 @@ impl<'a> Shaper<'a> {
         hidden.sort();
         hidden.dedup();
         for name in hidden {
-            let fresh = self.shaped(format_args!("f{}_{name}", facts.inlined));
-            facts.inlined += 1;
+            let fresh = self.shaped("local");
             renames.insert(name, fresh);
         }
         inner.rename(&renames);
@@ -3460,9 +3373,7 @@ impl<'a> Shaper<'a> {
         ) {
             return value;
         }
-        let n = self.lets_minted.get();
-        self.lets_minted.set(n + 1);
-        let binding = self.shaped(format_args!("l{n}_{name}"));
+        let binding = self.shaped(name);
         let ty = value.ty().clone();
         facts.checks.push(LetCheck {
             name: binding.clone(),
@@ -3602,7 +3513,6 @@ impl<'a> Shaper<'a> {
                 || limit.is_some()
                 || limit_param.is_some()
                 || limit_expr.is_some(),
-            inlined: facts.inlined,
             ..Facts::default()
         };
         self.facts(term, &mut inner)?;
@@ -3627,14 +3537,7 @@ impl<'a> Shaper<'a> {
         }
         // What each hidden column is over the read's rows: an item over the
         // pattern's rows, or a group's key or aggregate column.
-        let values = match values {
-            Some(values) => values.to_string(),
-            None => {
-                let values = self.shaped(format_args!("r{}", inner.inlined));
-                inner.inlined += 1;
-                values
-            }
-        };
+        let values = values.map_or_else(|| self.shaped("values"), str::to_owned);
         let mut rows: HashMap<String, IRExpr> = HashMap::new();
         let mut group = None;
         if grouped {
@@ -3726,11 +3629,9 @@ impl<'a> Shaper<'a> {
         hidden.sort();
         hidden.dedup();
         for name in hidden {
-            let fresh = self.shaped(format_args!("f{}_{name}", inner.inlined));
-            inner.inlined += 1;
+            let fresh = self.shaped("local");
             renames.insert(name, fresh);
         }
-        facts.inlined = inner.inlined;
         inner.rename(&renames);
         bind_arguments(&mut inner, bindings);
         let rename = |variable: &mut String| {
@@ -3857,14 +3758,10 @@ impl<'a> Shaper<'a> {
             arg.columns(&mut read);
             outer.extend(read);
         }
-        let mut inner = Facts {
-            inlined: facts.inlined,
-            ..Facts::default()
-        };
+        let mut inner = Facts::default();
         self.inline_read(input, items, bindings, &mut inner)?;
         let inner_lets = std::mem::take(&mut inner.lets);
         inner.resolve(&inner_lets);
-        facts.inlined = inner.inlined;
         let type_name = inner.types.get(&ranking.column).cloned().ok_or_else(|| {
             ShapeError::Internal(format!(
                 "a ranking ranks `{}`, which its population binds as no node",
@@ -3897,8 +3794,7 @@ impl<'a> Shaper<'a> {
                 .into_iter()
                 .filter(|name| !items.iter().any(|(column, _)| column == name)),
         );
-        let values = self.shaped(format_args!("r{}", facts.inlined));
-        facts.inlined += 1;
+        let values = self.shaped("values");
         let mut columns = Vec::with_capacity(items.len() + 1);
         for (column, item) in items {
             let expr = if is_reference(item) {
@@ -4050,11 +3946,7 @@ impl<'a> Shaper<'a> {
                 names.first().map(|name| name.to_string())
             }
         };
-        let mut scoped = FreshNames::scoped(format!("q{}", facts.inlined));
-        let mut inlined = facts.inlined;
-        let step = self.fusion_step(node, &mut inlined, &mut scoped, label.as_deref())?;
-        facts.inlined = inlined;
-        self.minted.borrow_mut().extend(scoped.minted);
+        let step = self.fusion_step(node, label.as_deref())?;
         let target_type = match &step {
             PatternStep::Fuse { target_type, .. } => target_type.clone(),
             _ => {
@@ -4063,8 +3955,7 @@ impl<'a> Shaper<'a> {
                 ));
             }
         };
-        let values = self.shaped(format_args!("r{}", facts.inlined));
-        facts.inlined += 1;
+        let values = self.shaped("values");
         let target = ExprType::node(target_type.clone());
         facts.types.insert(ranking.column.clone(), target_type);
         let score = IRExpr::PropAccess {
@@ -4344,9 +4235,7 @@ impl<'a> Shaper<'a> {
                 let name = match lets.iter().find(|(_, call)| call == expr) {
                     Some((name, _)) => name.clone(),
                     None => {
-                        let n = self.lets_minted.get();
-                        self.lets_minted.set(n + 1);
-                        let name = self.shaped(format_args!("l{n}_lexical"));
+                        let name = self.shaped("lexical");
                         lets.push((name.clone(), expr.clone()));
                         name
                     }
@@ -4397,7 +4286,6 @@ impl<'a> Shaper<'a> {
     ) -> Result<CorrelateFact, ShapeError> {
         let outer: HashSet<String> = env_columns(inner).into_iter().collect();
         let (mut inner_facts, agg) = self.block_inner(inner, agg)?;
-        inner_facts.inlined = facts.inlined;
         let mut hidden: Vec<String> = inner_facts
             .names()
             .into_iter()
@@ -4407,8 +4295,7 @@ impl<'a> Shaper<'a> {
         hidden.dedup();
         let mut renames = HashMap::new();
         for name in hidden {
-            let fresh = self.shaped(format_args!("f{}_{name}", inner_facts.inlined));
-            inner_facts.inlined += 1;
+            let fresh = self.shaped("local");
             renames.insert(name, fresh);
         }
         inner_facts.rename(&renames);
@@ -4417,9 +4304,7 @@ impl<'a> Shaper<'a> {
                 *variable = name.clone();
             }
         };
-        let values = self.shaped(format_args!("r{}", inner_facts.inlined));
-        inner_facts.inlined += 1;
-        facts.inlined = inner_facts.inlined;
+        let values = self.shaped("values");
         // Counting a node binding, or a block's rows, counts the rows: a
         // count of a value every row holds.
         let counts_rows = match &agg.arg {
@@ -4510,7 +4395,6 @@ impl<'a> Shaper<'a> {
         traversals: &[&TraversalFact],
         pipeline: &mut Vec<PatternStep>,
         bound_vars: &mut HashSet<String>,
-        fresh: &mut FreshNames,
         optional_names: &HashSet<String>,
     ) -> Result<(), ShapeError> {
         let mut remaining: Vec<&TraversalFact> = traversals.to_vec();
@@ -4525,7 +4409,7 @@ impl<'a> Shaper<'a> {
                 }
                 let edge_binding = traversal.edge_binding.clone();
                 if src_bound && dst_bound {
-                    let temp_var = fresh.temp(&traversal.dst);
+                    let temp_var = self.shaped(&traversal.dst);
                     pipeline.push(PatternStep::Expand {
                         src_var: traversal.src.clone(),
                         dst_var: temp_var.clone(),
@@ -4568,7 +4452,7 @@ impl<'a> Shaper<'a> {
                     });
                 } else if !src_bound && dst_bound {
                     let dst_var = if traversal.src == "_" {
-                        fresh.anon()
+                        self.shaped("anon")
                     } else {
                         traversal.src.clone()
                     };
@@ -4587,7 +4471,7 @@ impl<'a> Shaper<'a> {
                     }
                 } else {
                     let dst_var = if traversal.dst == "_" {
-                        fresh.anon()
+                        self.shaped("anon")
                     } else {
                         traversal.dst.clone()
                     };
@@ -4633,30 +4517,15 @@ impl<'a> Shaper<'a> {
         pipeline: &mut Vec<PatternStep>,
         bound_vars: &mut HashSet<String>,
         outer_physical_names: &HashSet<String>,
-        fresh: &mut FreshNames,
     ) -> Result<(), ShapeError> {
         let splits = facts.splits();
         if splits.is_empty() {
-            return self.place_scope(
-                facts,
-                ranked,
-                pipeline,
-                bound_vars,
-                outer_physical_names,
-                fresh,
-            );
+            return self.place_scope(facts, ranked, pipeline, bound_vars, outer_physical_names);
         }
         let mut from = Marks::default();
         for (marks, check) in splits {
             let before = facts.segment(from, marks);
-            self.place_scope(
-                &before,
-                ranked,
-                pipeline,
-                bound_vars,
-                outer_physical_names,
-                fresh,
-            )?;
+            self.place_scope(&before, ranked, pipeline, bound_vars, outer_physical_names)?;
             if let Some(check) = check {
                 pipeline.push(PatternStep::Let {
                     name: check.name.clone(),
@@ -4666,14 +4535,7 @@ impl<'a> Shaper<'a> {
             from = marks;
         }
         let rest = facts.segment(from, facts.marks());
-        self.place_scope(
-            &rest,
-            ranked,
-            pipeline,
-            bound_vars,
-            outer_physical_names,
-            fresh,
-        )
+        self.place_scope(&rest, ranked, pipeline, bound_vars, outer_physical_names)
     }
 
     /// A `from` over an inline read with its own group or cut, after the
@@ -4686,7 +4548,6 @@ impl<'a> Shaper<'a> {
         pipeline: &mut Vec<PatternStep>,
         bound_vars: &mut HashSet<String>,
         outer_physical_names: &HashSet<String>,
-        fresh: &mut FreshNames,
     ) -> Result<(), ShapeError> {
         let visible: HashSet<String> = bound_vars
             .iter()
@@ -4699,14 +4560,7 @@ impl<'a> Shaper<'a> {
         let mut inner_bound = visible.clone();
         match &correlate.steps {
             Some(steps) => inner.extend(steps.iter().cloned()),
-            None => self.place(
-                &correlate.inner,
-                &[],
-                &mut inner,
-                &mut inner_bound,
-                &names,
-                fresh,
-            )?,
+            None => self.place(&correlate.inner, &[], &mut inner, &mut inner_bound, &names)?,
         }
         if let Some(score) = &correlate.score {
             inner.push(score.step());
@@ -4746,7 +4600,6 @@ impl<'a> Shaper<'a> {
         pipeline: &mut Vec<PatternStep>,
         bound_vars: &mut HashSet<String>,
         outer_physical_names: &HashSet<String>,
-        fresh: &mut FreshNames,
     ) -> Result<(), ShapeError> {
         // A union is a source: its arms run from nothing, and the names it
         // binds are bound for the elements that join it.
@@ -4769,7 +4622,7 @@ impl<'a> Shaper<'a> {
                     Some(_) => visible.iter().map(|name| name.to_string()).collect(),
                     None => HashSet::new(),
                 };
-                self.place(arm, &[], &mut steps, &mut arm_bound, &HashSet::new(), fresh)?;
+                self.place(arm, &[], &mut steps, &mut arm_bound, &HashSet::new())?;
                 arms.push(steps);
             }
             let mut bindings: Vec<String> = union
@@ -4929,19 +4782,19 @@ impl<'a> Shaper<'a> {
             .union(&facts.nullable_outer)
             .cloned()
             .collect();
-        self.expand_traversals(&before_optional, pipeline, bound_vars, fresh, &nullable)?;
+        self.expand_traversals(&before_optional, pipeline, bound_vars, &nullable)?;
         let mut correlates = facts.correlates.iter().peekable();
         for (index, optional) in facts.optionals.iter().enumerate() {
             while let Some(correlate) =
                 correlates.next_if(|correlate| correlate.optionals_before <= index)
             {
-                self.place_correlate(correlate, pipeline, bound_vars, outer_physical_names, fresh)?;
+                self.place_correlate(correlate, pipeline, bound_vars, outer_physical_names)?;
             }
             let (due, later): (Vec<&TraversalFact>, Vec<&TraversalFact>) = after_correlate
                 .into_iter()
                 .partition(|t| t.optionals_before <= index);
             after_correlate = later;
-            self.expand_traversals(&due, pipeline, bound_vars, fresh, &nullable)?;
+            self.expand_traversals(&due, pipeline, bound_vars, &nullable)?;
             // The inner tree reads the whole outer row; a name it shares with
             // the scope is that outer column (a rebinding is `T68`).
             let mut visible_outer: HashSet<String> = bound_vars.clone();
@@ -4950,14 +4803,7 @@ impl<'a> Shaper<'a> {
             names.extend(physical_names(pipeline));
             let mut inner = Vec::new();
             let before = visible_outer.clone();
-            self.place(
-                &optional.inner,
-                &[],
-                &mut inner,
-                &mut visible_outer,
-                &names,
-                fresh,
-            )?;
+            self.place(&optional.inner, &[], &mut inner, &mut visible_outer, &names)?;
             bound_vars.extend(visible_outer.difference(&before).cloned());
             pipeline.push(PatternStep::Optional {
                 outer_var: outer_var.unwrap_or_default(),
@@ -4984,11 +4830,11 @@ impl<'a> Shaper<'a> {
                         .any(|name| late.contains(name.as_str()))
             });
         for correlate in now {
-            self.place_correlate(correlate, pipeline, bound_vars, outer_physical_names, fresh)?;
+            self.place_correlate(correlate, pipeline, bound_vars, outer_physical_names)?;
         }
-        self.expand_traversals(&after_optional, pipeline, bound_vars, fresh, &nullable)?;
+        self.expand_traversals(&after_optional, pipeline, bound_vars, &nullable)?;
         for correlate in deferred {
-            self.place_correlate(correlate, pipeline, bound_vars, outer_physical_names, fresh)?;
+            self.place_correlate(correlate, pipeline, bound_vars, outer_physical_names)?;
         }
         // The conjuncts in written order, after every element: a value
         // block right before the conjunct that reads it, a compared block
@@ -5002,13 +4848,7 @@ impl<'a> Shaper<'a> {
                     values,
                 } => {
                     for value in values {
-                        self.place_correlate(
-                            value,
-                            pipeline,
-                            bound_vars,
-                            outer_physical_names,
-                            fresh,
-                        )?;
+                        self.place_correlate(value, pipeline, bound_vars, outer_physical_names)?;
                     }
                     pipeline.push(PatternStep::Filter {
                         pred: pred.clone(),
@@ -5016,14 +4856,7 @@ impl<'a> Shaper<'a> {
                     });
                 }
                 ConjunctFact::Block { block, fails } => {
-                    self.place_block(
-                        block,
-                        *fails,
-                        pipeline,
-                        bound_vars,
-                        outer_physical_names,
-                        fresh,
-                    )?;
+                    self.place_block(block, *fails, pipeline, bound_vars, outer_physical_names)?;
                 }
             }
         }
@@ -5041,7 +4874,6 @@ impl<'a> Shaper<'a> {
         pipeline: &mut Vec<PatternStep>,
         bound_vars: &HashSet<String>,
         outer_physical_names: &HashSet<String>,
-        fresh: &mut FreshNames,
     ) -> Result<(), ShapeError> {
         let mut physical_names = outer_physical_names.clone();
         physical_names.extend(self::physical_names(pipeline));
@@ -5070,7 +4902,7 @@ impl<'a> Shaper<'a> {
             inner_names.dedup();
             let renames: HashMap<String, String> = inner_names
                 .into_iter()
-                .map(|name| (name.clone(), fresh.temp(name)))
+                .map(|name| (name.clone(), self.shaped(name)))
                 .collect();
             let mut inner_pipeline = Vec::new();
             let mut inner_bound = visible_outer;
@@ -5080,7 +4912,6 @@ impl<'a> Shaper<'a> {
                 &mut inner_pipeline,
                 &mut inner_bound,
                 &physical_names,
-                fresh,
             )?;
             let mut left = block.left.clone();
             rename_inner_bindings(&mut inner_pipeline, left.arg_mut(), &renames);
@@ -5443,41 +5274,6 @@ fn find_outer_var(facts: &Facts, outer_bound: &HashSet<String>) -> Option<String
             })
     };
     traversal.or_else(binding).or_else(filter)
-}
-
-#[derive(Default)]
-struct FreshNames {
-    anon: usize,
-    temp: usize,
-    /// Every name minted, which the shape records as made up.
-    minted: Vec<String>,
-    /// A scope's own names, apart from the read's: a ranking read placed
-    /// where its facts are recovered mints under the scope's tag.
-    scope: String,
-}
-
-impl FreshNames {
-    /// Names apart from every other placement's, under `tag`.
-    fn scoped(tag: String) -> Self {
-        Self {
-            scope: tag,
-            ..Self::default()
-        }
-    }
-
-    fn anon(&mut self) -> String {
-        self.anon += 1;
-        let name = format!("ShapedAnon{}{}", self.scope, self.anon);
-        self.minted.push(name.clone());
-        name
-    }
-
-    fn temp(&mut self, dst: &str) -> String {
-        self.temp += 1;
-        let name = format!("Shaped{}{}_{}", self.scope, dst, self.temp);
-        self.minted.push(name.clone());
-        name
-    }
 }
 
 fn rename_inner_bindings(
