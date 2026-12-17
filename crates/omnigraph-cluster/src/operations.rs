@@ -401,7 +401,6 @@ pub struct OperationRecord {
     /// The cluster ledger the record belongs to. A record naming another
     /// ledger is from an earlier ledger at this root and is never merged.
     pub ledger_id: String,
-    /// The active operation of each admission scope.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub active: BTreeMap<AdmissionScope, Operation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -595,13 +594,11 @@ impl OperationRecord {
             .chain(&self.terminal)
     }
 
-    /// The operation this record holds for `operation_id` and `graph`.
     pub fn find(&self, graph: &str, operation_id: &str) -> Option<&Operation> {
         self.operations()
             .find(|op| op.operation_id == operation_id && op.graph == graph)
     }
 
-    /// The active operation of `scope`, if any.
     pub fn active_in(&self, scope: AdmissionScope) -> Option<&Operation> {
         self.active.get(&scope)
     }
@@ -723,7 +720,6 @@ impl OperationRecord {
         }
     }
 
-    /// The active operation, if `operation_id` holds a slot.
     pub fn active_mut(&mut self, operation_id: &str) -> Option<&mut Operation> {
         self.active
             .values_mut()

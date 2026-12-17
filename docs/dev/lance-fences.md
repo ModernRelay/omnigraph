@@ -236,6 +236,25 @@ Drop the split and the wrappers at the bump whose DataFusion contains #24258.
 step pins the index probe),
 `cases/issue_1277_composed_and_wide_predicates_keep_null_rows_out.gqt`
 
+### Signed zero in pushed comparisons
+
+Lance 15 treats both signs of zero as equal. Its planner can remove an
+integer-to-float cast before `signed_zero` rewrites a comparison. It also
+expands a zero in an `IN` list or an `array_has` probe to both signs. Even
+without those rewrites, DataFusion 55's `apply_cmp` normalizes both zeros.
+GQ uses Arrow's ordering. In GQ, `-0.0 < 0.0` and integer zero widens to `0.0`.
+
+For a floating comparison where both operands can be zero, the scanner calls
+the projection comparator on the typed operands. A literal equality or
+inclusive range can still narrow the candidates through a scalar index.
+For `!=` the entire equality is negated. A constant list with just one sign
+keeps its `IN` probe and excludes the other sign with one comparison.
+Drop the guard when Lance supports Arrow ordering throughout cast removal,
+filter preparation and index lookup.
+
+**Owners:** `engine::scan::lance_filter_support::lance_prepares_both_signs_for_one_float_zero`,
+`cases/signed_zero_comparisons.gqt`
+
 ## Blob and hydration reads
 
 ### Blob v2
@@ -837,12 +856,20 @@ holds the branch's writer epoch skips the probe on its handle's bound branch, so
 nothing there catches another process's delete of that branch until a publish of
 the holder loads it ([writes](writes.md#writer-epoch)).
 
+Deleting old `__manifest` versions of a live branch would also break the version
+compare-and-swap. A version is committed by creating its file only if it is
+absent. If `cleanup` has deleted that file, a stalled writer can create it again
+and read its own success, although newer versions exist. Such a deletion first
+needs a durable lower limit that every writer checks before it commits
+([#644](https://github.com/ModernRelay/omnigraph/issues/644)).
+
 **Owners:** `omnigraph-catalog`
 `freshness_probe_asks_for_the_next_version_by_name` (V1 and V2 paths on an
 ordered store: HEADs and no listing, the listing past two versions, the
 listing's `NotFound` for a removed `__manifest`); engine
 `lifecycle::write_preparation_manifest_read_failures_carry_before_effect_evidence`
 (a write on a warm handle refuses before effects when `__manifest` is gone)
+
 
 ### Local manifest identity
 

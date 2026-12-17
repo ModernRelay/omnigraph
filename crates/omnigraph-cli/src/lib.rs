@@ -52,7 +52,6 @@ mod schema_upgrade;
 mod scope;
 mod skill;
 mod stats;
-mod target_identity;
 mod targets;
 #[cfg(test)]
 #[path = "../tests/support/tls_gateway.rs"]

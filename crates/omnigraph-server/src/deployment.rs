@@ -164,20 +164,32 @@ fn authenticated(actor: Actor) -> Result<AuthenticatedActor, ApiError> {
 }
 
 fn caller(state: &AppState, actor: &AuthenticatedActor) -> Result<DeploymentCaller, ApiError> {
-    crate::handlers::authorize_request(
-        Some(actor),
-        state
-            .routing
-            .registry
-            .snapshot_ref()
-            .server_policy
-            .as_deref(),
-        PolicyRequest {
-            action: PolicyAction::ConfigManage,
-            branch: None,
-            target_branch: None,
-        },
-    )?;
+    // Both grants admit the route. Audit only the deciding grant from this
+    // snapshot. The cluster checks the proposed effects against applied policy
+    // before serving preflight resolves any provider credentials.
+    let snapshot = state.routing.registry.snapshot_ref();
+    let policy = snapshot.server_policy.as_deref();
+    let request = PolicyRequest {
+        action: PolicyAction::ConfigManage,
+        branch: None,
+        target_branch: None,
+    };
+    let manager = policy
+        .map(|engine| engine.authorize(actor.actor_id_str(), &request))
+        .transpose()
+        .map_err(|err| ApiError::internal(format!("policy: {err}")))?;
+    if let Some(decision) = manager.filter(|decision| decision.allowed) {
+        crate::handlers::log_policy_decision(actor, &request, &decision);
+    } else {
+        crate::handlers::authorize_request(
+            Some(actor),
+            policy,
+            PolicyRequest {
+                action: PolicyAction::Deploy,
+                ..request
+            },
+        )?;
+    }
     Ok(DeploymentCaller::AuthenticatedIdentity(
         IdentityAuthorization::authenticated(actor.actor_id_str()).map_err(refusal)?,
     ))
@@ -888,10 +900,10 @@ fn validate_serving_candidate(
         true,
         snapshot,
     )
-    .map_err(|error| {
-        ApiError::conflict(format!(
-            "deployment serving configuration is invalid: {error}"
-        ))
+    .map_err(|_| {
+        // The settings loader logs the rejected binding. Its diagnostic can
+        // name server environment variables, even for unchanged providers.
+        ApiError::conflict("deployment serving configuration is invalid. Check the server logs")
     })?;
     let crate::ServerConfigMode::Multi {
         graphs,

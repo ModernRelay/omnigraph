@@ -74,10 +74,10 @@ a native Rust app on GPUI, the framework behind Zed, for macOS, Windows and Linu
 
 <a href="https://www.omnigraph.dev/studio?utm_source=github&amp;utm_medium=readme&amp;utm_campaign=studio"><img alt="Omnigraph Studio showing what a branch adds, changes and removes, inline in a table" src="https://www.omnigraph.dev/studio/studio-demo-poster.jpg" width="800"></a>
 
-Open a graph on one of your server targets in Studio:
+Open a graph of one of your server or managed targets in Studio:
 
 ```bash
-omnigraph studio --target <server> --graph <graph>
+omnigraph studio --target <target> --graph <graph>
 ```
 
 [Download Studio](https://www.omnigraph.dev/studio?utm_source=github&utm_medium=readme&utm_campaign=studio) or read [its source](https://github.com/ModernRelay/omnigraph-studio).
@@ -158,8 +158,10 @@ including writer ownership transfer and authentication. The
 [deployment guide](docs/user/deployment.md) covers containers and object stores;
 Azure writers require its admission wrapper.
 
-The applied cluster policy must grant the authenticated operator `config_manage`.
-Schema changes also require `read` and `schema_apply` on the affected graphs.
+The applied cluster policy must grant the authenticated operator `config_manage`
+or [delegate deployment permissions](docs/user/operations/deployment-permissions.md)
+with `deploy` and the extra grants for each change. Schema changes also
+require `read` and `schema_apply` on the affected graphs.
 With those grants and a server target named `production`, deploy local edits:
 
 ```bash
@@ -218,13 +220,13 @@ See the [policy guide](docs/user/operations/policy.md).
 | **Omnigraph Studio** | browse, query and review a graph in a desktop app | [download](https://www.omnigraph.dev/studio?utm_source=github&utm_medium=readme&utm_campaign=studio) · [source](https://github.com/ModernRelay/omnigraph-studio) |
 | **HTTP / OpenAPI** | use the wire contract from any language | [HTTP guide](docs/user/operations/server.md) · [OpenAPI](openapi.json) |
 
-Match the client's HTTP contract to the server's. The 0.14 server requires
-contract `0.14`; see [client availability](docs/user/install.md#client-compatibility)
-before selecting an npm or PyPI package.
+Check the [SDK target and HTTP contract](docs/user/install.md#client-compatibility)
+before choosing a client. Several server releases speak HTTP contract `0.14`
+and support different features.
 
 ## Docs
 
-- [0.14 highlights and upgrade actions](docs/releases/v0.14.0-overview.md) · [User guide](docs/user/index.md)
+- [0.18.0 highlights and upgrade steps](docs/releases/v0.18.0-overview.md) · [User guide](docs/user/index.md)
 - [Cluster guide](docs/user/clusters/index.md) · [Deployment guide](docs/user/deployment.md) · [CLI reference](docs/user/cli/reference.md)
 - [Schema](docs/user/schema/index.md) · [Queries](docs/user/queries/index.md) · [Search](docs/user/search/index.md) · [Policy](docs/user/operations/policy.md)
 

@@ -64,10 +64,9 @@ omnigraph export --target production --graph knowledge \
 
 For `load --from <base> --branch <review>`, inspect the review branch rather
 than assuming branch creation means the load landed. Strict inserts of unkeyed
-nodes and edges can duplicate on a blind retry. Mutation `insert` and
-`load --mode merge` upsert keyed nodes and keyed edges (`@key(@src, @dst, …)`)
-by their derived logical IDs;
-`load --mode append` remains strict and reports an ID collision. Verification
+nodes and edges can duplicate on a blind retry. A repeated keyed `insert` or `load --mode append` refuses an existing id.
+Use `upsert` for partial edits and `replace` for complete rows.
+Verification
 is still safer when the requested value matters.
 
 ## Conditional mutations
@@ -87,7 +86,7 @@ had no earlier effects. A direct command whose `--claim` advanced the writer
 epoch before the mismatch exits `2`. Re-read the data before choosing a new
 condition. Fetching a head id after the read does not close the race.
 
-Over HTTP, beside the `Omnigraph-Http-Api: 0.14` header every graph request
+Over HTTP, beside the `Omnigraph-Http-Api: 0.15` header every graph request
 needs, send the raw id in the `Omnigraph-If-Graph-Commit` header to
 `POST /graphs/{graph_id}/mutate/if-graph-commit` or
 `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`. The plain routes reject that
@@ -99,6 +98,11 @@ route.
 - `429 Too Many Requests`: the write did not start. Honor `Retry-After`, then
   retry. The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
+- A managed NDJSON `load` automatically retries a native HTTP `408`
+  `request_timeout` up to twice when the server confirms `effects: none`,
+  `action: retry`. If uploads routinely exceed the server's 30-second default
+  body deadline, use smaller incremental batches. After a lost response,
+  inspect the target branch before resubmitting a batch.
 - Structured `read_set_conflict` means the branch was recreated or its schema
   changed while the write prepared, or another process kept overtaking it. A
   write merely overtaken by another write, an update or delete included,
@@ -133,7 +137,9 @@ route.
   retry. A process another one replaced can answer reads from before the
   claim until a write of its own is refused.
 - `branch_exists` (HTTP `409`): `branch create` named a branch that exists, a
-  not-ready one included. Pick another name, or `branch delete` the holder.
+  not-ready one included, or a name that is a `/`-path ancestor or descendant
+  of a live or not yet retired branch (`review` blocks `review/x`, and
+  `review/x` blocks `review`). Pick another name, or `branch delete` the holder.
 - `branch_deleted` (HTTP `409`): the branch was deleted under the operation,
   or its retirement is pending after an interrupted delete. Nothing was
   written; `branch list --detailed` shows `deleted (retirement pending)`, and

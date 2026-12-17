@@ -343,6 +343,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph.rs", "diff_page_readable_under"),
     ("db/omnigraph.rs", "commit_changes_page_under"),
     ("db/omnigraph.rs", "poll_change_feed_under"),
+    ("db/omnigraph.rs", "poll_change_feed_readable_under"),
     ("session.rs", "diff_page"),
     ("session.rs", "diff_page_readable"),
     ("session.rs", "commit_changes_page"),
@@ -5579,8 +5580,6 @@ fn dependency_entries(
     entries
 }
 
-/// v1 is independent of the production engine and planner: its source never
-/// names the engine's modules (`engine::`) or the planner crate.
 #[test]
 fn reference_engine_source_names_neither_the_engine_nor_the_planner() {
     let files = sibling_crate_files(&engine_src_root(), REFERENCE_ENGINE)

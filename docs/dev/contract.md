@@ -288,14 +288,34 @@ policy. An admitted identity can discover every registered graph's ID and
 display name. Its access report describes the actions its credential may
 perform on a ready graph, including an empty set. The engine checks every
 write against the installed policy before the first lasting effect, so a
-denied write changes nothing. A direct CLI write to a cluster graph uses
+denied write changes nothing. A rule for branch creation or merge can
+constrain both the source and destination. Both must match the same rule.
+A fork from a commit uses its authoring branch as the source. A load that
+would fork, including a check, needs the same creation grant as an explicit
+fork as well as permission to change the target.
+A direct CLI write to a cluster graph uses
 that cluster's policy. Reads through the engine or the
 direct CLI are not checked `D9`, and a direct or embedded caller states its
 own actor. A served graph with no policy denies authenticated graph data
 operations, unless the operator lets static tokens read it. An operator can
 also start a server with no authentication. Both choices are logged at startup. A policy
 change binds the requests admitted after it; a request already admitted
-finishes under the policy it was admitted with. The CLI,
+finishes under the policy it was admitted with. A plan compares applied
+and proposed permissions using the branch names each operation requires.
+It reports live fork observations under current
+access and flags incomplete observations. A branch name alone cannot
+identify a fork across deletion and recreation. Delegated deployments
+require current authority for every effect. Only full cluster management
+can change the cluster policy. Graph permissions remain independent.
+An installation must satisfy the declared policy constraints of both
+revisions. The first installation establishes the permission baseline.
+An interrupted installation can finish its original graph grants only
+under current authority with the same captured input and a complete
+record of unsuccessful attempts from the empty base.
+Deployers can poll an exact ID before acceptance. Only a current cluster
+manager or the authenticated initiator may read a retained deployment
+receipt. Revocation preserves that initiator's access to the receipt alone.
+The CLI,
 HTTP and MCP share one list of operations, one set of error codes and one
 failure shape; the embedded engine returns its own error type.
 *Why:* agents of different authority share one graph.
@@ -391,16 +411,21 @@ the guide has the full rules and this page keeps the promise.
    exhaustive can miss a nearer row. Its distance is exact, so it compares
    across commits. A full-text search is refused when the property is not
    yet searchable `D25`.
-5. `read:5` The change feed delivers a branch's own commits in order from a
-   cursor the caller holds and never skips one. A merge commit carries what
-   it merged, and the merged branch's own commits do not appear. A feed can
+5. `read:5` The change feed follows a branch's first-parent history in order
+   from a cursor the caller holds and never skips a commit. This includes
+   history inherited at a fork. A merge commit carries what it merged,
+   without replaying the merged branch's individual commits. A feed can
    start at any retained commit of that history. A consumer sees each commit
    at least once, and a commit delivered again is the same block with the
    same commit id, so a consumer that stores the commit id or the cursor
    with its effect applies each commit once. Two branches' feeds have no
    order between them. Reclaimed history, a schema change and a cursor from
-   an earlier branch of the same name are refusals, never silent gaps. A
-   change is the net change of its commit against its first parent: the
+   an earlier branch of the same name are refusals, never silent gaps.
+   The server requires `read` on the requested branch and checks `read` on
+   the branch that wrote each commit before deriving its changes. At a
+   denial it returns any completed blocks with a cursor just before the
+   denied commit. A poll that would start with that commit is refused.
+   A change is the net change of its commit against its first parent: the
    entity after an insert, before and after an update, before a delete.
 6. `read:6` Any two commits can be compared, except across a schema change
    over tables that hold rows, which is refused.
@@ -437,18 +462,21 @@ Full rules: [queries](../user/queries/index.md),
 
 ### write
 
-1. `write:1` Inside one mutation, a later insert or update sees the earlier
+1. `write:1` Inside one mutation, each insert, upsert, replace or update sees earlier
    statements' rows. Its delete statements all read the starting commit and
-   remove everything they match. A mutation holds inserts and updates, or
+   remove everything they match. A mutation holds inserts, upserts, replacements and updates, or
    deletes, never both. An assigned value is a constant for the request (a
    literal, a parameter or `now()`) and cannot read the stored value, so an
    increment is a read followed by a write with a named head `D25`. So a
    writer that records a position (a sync's
    place in its source) can commit it with its inserts and updates, and
    needs a second commit for deletes.
-2. `write:2` A strict insert never becomes an upsert. An insert into a `@key`
-   type is an upsert by design. A key cannot be updated: changing it deletes
-   one entity and inserts another `D25`.
+2. `write:2` An `insert` only creates. It refuses an existing key, even one
+   created earlier in the mutation. With a declared key, `upsert` changes
+   only the properties supplied on a match and `replace` writes the entire
+   row, clearing omitted nullable properties. Both create on a miss.
+   Creation and replacement need every required value. An explicit null
+   clears a nullable property. A key cannot be updated.
 3. `write:3` A write with a named head applies only if that commit is still
    the head; the comparison is made at publication with the current head,
    never with the view the write was prepared on. Without one, a write
@@ -462,12 +490,13 @@ Full rules: [queries](../user/queries/index.md),
 4. `write:4` A revert publishes the inverse of one commit or one merge as a
    new commit, and leaves every other change in place. It is refused where a
    later commit depends on what it would undo `G8`.
-5. `write:5` A `load` has a mode. `append` refuses an id that exists.
-   `merge` upserts by id, and the last duplicate in the input wins.
-   `overwrite` makes each type in the batch exactly the batch's rows, so it
-   removes the entities the batch omits; types not in the batch are
-   unchanged. `merge` and `overwrite` are safe to send again; `append` is
-   refused the second time `D25`.
+5. `write:5` Every load names a mode. `append` refuses an existing id.
+   `replace` writes complete rows by id. `upsert` requires a declared key
+   and follows `write:2` independently for every record. Missing CSV
+   columns are omitted properties. A present empty cell supplies null.
+   Duplicate declared keys in one input are refused. For an unkeyed edge
+   with a repeated explicit id, `replace` keeps the last row. `overwrite`
+   makes each supplied type exactly the batch's rows. Other types are unchanged.
 6. `write:6` An edge whose `src` or `dst` does not exist is refused before
    publication, at every door. Deleting a node in a mutation deletes its
    edges in both directions in the same commit. A `load` that would leave a
@@ -478,10 +507,12 @@ Full rules: [queries](../user/queries/index.md),
    unknown outcome (`E4`).
 8. `write:8` A `load` can be checked: it runs every validation and every key
    and edge resolution the load would run, writes nothing, moves no head and
-   creates no branch, and reports what it would load and no commit. A check
-   refuses with the error the load would for everything it runs; the errors of
-   staging and publication, and a commit that lands between the check and the
-   load, are outside it. A load can set aside the faults one record carries
+   creates no branch, and reports what it would load and no commit. The CLI
+   sends a remote check only to a validation route. A server without that
+   route refuses the check. A check reports the same errors as a load for
+   the steps it runs. It cannot predict staging or publication errors or
+   a commit that lands between the check and the load. A load can set aside
+   the faults one record carries
    (a line that does not parse; an unknown type or property; a missing
    required property or key; a value its type, `@range`, `@check` or an enum
    refuses), and each edge to a node it set aside, up to a bound, and still
@@ -713,7 +744,7 @@ says so in its contract line.
 | `D22` † | Definitions, Commit | When a fact held true is an ordinary property, and nothing ranks, filters or supersedes by it | Valid time and supersession as a schema convention, or as a construct? |
 | `D23` † | Boundary, Versions | Every process on a graph is upgraded together | Old and new releases serving one graph while one replaces the other? |
 | `D24` † | Boundary, Failures covered | Nothing checks stored state against its history, so storage that lies is not detected | A check an operator can run? |
-| `D25` | `read:1`, `read:4`, `read:10`, `write:1`, `write:2`, `write:5` | These statements describe the language as it is. [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), a draft, changes each: a keyed `insert` becomes strict, beside `upsert` and `replace`; the load modes are renamed; an assignment can read the stored value; a write is a series of groups; a full-text search with no index is answered by a scan; one total order covers every read | Accept GQ 3? Then these statements change in the same pull request |
+| `D25` | `read:1`, `read:4`, `read:10`, `write:1` | These statements describe the language as it is. [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), a draft, changes each: an assignment can read the stored value; a write is a series of groups; a full-text search with no index is answered by a scan; one total order covers every read | Accept GQ 3? Then these statements change in the same pull request |
 | `D26` | Boundary, Versions | No document promises that error codes, query syntax or the export encoding stay the same across releases | Which of them are stable, and from which release? |
 
 ## Boundary

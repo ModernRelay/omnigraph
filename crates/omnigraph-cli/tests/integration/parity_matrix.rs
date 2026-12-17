@@ -897,7 +897,7 @@ fn parity_load() {
     let (l, r) = p.run(&[
         "load",
         "--mode",
-        "merge",
+        "replace",
         "--data",
         data.to_str().unwrap(),
         "--json",
@@ -918,8 +918,8 @@ fn parity_load() {
         assert_eq!(serde_json::to_value(&body).unwrap(), payload, "{arm}");
     }
 
-    // Canonical load is strict graph-batch syntax, but Overwrite uses Lance's
-    // replacement transaction rather than RFC-023's keyed Append/Merge adapter.
+    // Overwrite uses Lance's replacement transaction. Only append, replace
+    // and upsert go through the bounded keyed adapter.
     // Keep this one row above that adapter's ceiling so local and served CLI
     // routing cannot accidentally impose the keyed limit on bulk replacement.
     const KEYED_LIMIT: usize = 8192;
@@ -1032,7 +1032,7 @@ fn parity_load_embedding_diagnostics() {
                 "--branch",
                 "main",
                 "--mode",
-                "merge",
+                "replace",
                 "--data",
                 data.to_str().unwrap(),
             ];
@@ -1093,7 +1093,7 @@ fn parity_load_embedding_diagnostics() {
             "--branch",
             "main",
             "--mode",
-            "merge",
+            "replace",
             "--data",
             data.to_str().unwrap(),
             "--json",
@@ -1169,7 +1169,7 @@ fn assert_slow_export_and_baseline_complete(p: &Parity) {
     let (local, remote) = p.run(&[
         "load",
         "--mode",
-        "merge",
+        "replace",
         "--data",
         data.to_str().unwrap(),
         "--json",

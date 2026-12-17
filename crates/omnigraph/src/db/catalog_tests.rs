@@ -48,7 +48,7 @@ edge Knows: Person -> Person {}
             r#"{"type":"Person","data":{"name":"a"}}
 {"type":"Person","data":{"name":"b"}}
 {"type":"Person","data":{"name":"c"}}"#,
-            crate::loader::LoadMode::Merge,
+            crate::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -60,7 +60,7 @@ edge Knows: Person -> Person {}
             "left",
             r#"{"type":"Person","data":{"name":"d"}}
 {"edge":"Knows","from":"a","to":"b"}"#,
-            crate::loader::LoadMode::Merge,
+            crate::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -70,7 +70,7 @@ edge Knows: Person -> Person {}
             r#"{"type":"Person","data":{"name":"e"}}
 {"type":"Person","data":{"name":"f"}}
 {"edge":"Knows","from":"b","to":"c"}"#,
-            crate::loader::LoadMode::Merge,
+            crate::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -213,7 +213,7 @@ async fn detached_commit_over_an_unpinned_detached_base_stacks_on_it() {
             r#"{"type":"Person","data":{"name":"a"}}
 {"type":"Person","data":{"name":"b"}}
 {"type":"Person","data":{"name":"c"}}"#,
-            crate::loader::LoadMode::Merge,
+            crate::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -843,7 +843,6 @@ async fn sub_current_graph_is_refused_on_open_with_rebuild_hint() {
             .unwrap();
     }
 
-    // Read-write open is refused with the rebuild hint.
     let rw_err = match Omnigraph::open(uri).await {
         Ok(_) => panic!("read-write open of a sub-CURRENT graph must be refused"),
         Err(err) => err,
@@ -853,7 +852,6 @@ async fn sub_current_graph_is_refused_on_open_with_rebuild_hint() {
         "read-write refusal must point at `omnigraph export`, got: {rw_err}",
     );
 
-    // Read-only open is refused identically.
     let ro_err = match Omnigraph::open_read_only(uri).await {
         Ok(_) => panic!("read-only open of a sub-CURRENT graph must be refused"),
         Err(err) => err,

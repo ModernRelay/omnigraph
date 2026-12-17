@@ -51,8 +51,7 @@ target references it and pins cluster identity/incarnation plus an optional data
 endpoint. Whole-document structural validation precedes selected credential and
 runtime capability checks. Registration consumes authenticated endpoint attestation;
 refresh verifies unchanged incarnation and never synthesizes a route. This does
-not qualify BYOC private routing. See the [operator reference](../user/cli/targets.md)
-and [decision](../rfcs/2026-10-20-operator-connections-and-credential-providers.md).
+not qualify BYOC private routing. See the [operator reference](../user/cli/targets.md).
 
 Pending/accepted lifecycle evidence remains separate from configuration and
 credential custody. Preserve it across removal, logout and upgrade. Retiring the
@@ -69,9 +68,9 @@ Profile-scoped coordination and a persisted pending marker prevent duplicate
 client exchanges; the provider owns credential rotation and session authority.
 The API verifies provider access and maps it to a stable principal. An uncertain
 exchange never authorizes a write replay.
-The protocol and cache compatibility boundaries are specified in
-[the identity and applied-policy RFC](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients); user behavior and limits
-are in the [CLI reference](../user/cli/reference.md#managed-cluster-commands).
+The retry budgets are constants of
+`crates/omnigraph-cli/src/managed/auth/renewal.rs`; session lifetimes and cache
+compatibility are in [managed data access](../user/cli/managed-data.md#cached-access-and-routing).
 
 Ordinary managed deployment uses immutable `/plans` previews and scoped
 `/deployments` delivery, separate from cloud lifecycle operations. The adapter
@@ -171,7 +170,7 @@ revision. Retained roots, trust and storage format stay fixed. Removing a graph
 from desired configuration deletes its exact managed root, including all branches,
 retained history and managed Blob bytes. It does not follow external Blob
 references or delete peer roots. Adoption, missing-root recreation and catalog
-repair refuse. Normal engine open requires v14 to v20; server HTTP requires v0.14.
+repair refuse. Normal engine open requires v14 to v20; server HTTP requires v0.15.
 
 The applied revision and every achieved base retain each graph's exact source/IR
 digests and identity domain/version, captured coherently during conversion and
@@ -242,10 +241,12 @@ sequences never execute again; after eviction even acceptance of a requested
 nonce is unknown. Applied result revision is distinct from server activation.
 
 `DeploymentCaller` preserves the storage-owner trust boundary and an optional
-actor label. Authenticated identity callers recheck current cluster
-`ConfigManage`; schema effects/recovery additionally require affected graph
-`Read` and `SchemaApply`. Deployment status and results expose management metadata
-under `ConfigManage`, without requiring data access on unrelated graphs.
+actor label. Authenticated identity callers need current cluster
+`ConfigManage` or `Deploy` and the extra grants for each proposed effect.
+Schema effects and recovery also require affected graph `Read` and
+`SchemaApply`. Delegation excludes recovery and cluster policy changes.
+Deployment status requires current deployment authority, independently
+of data access on unrelated graphs.
 Original authority stays immutable; recovery records the current executor while
 preserving the authored engine receipt. The accepted
 [server runtime RFC](../rfcs/2026-09-29-server-runtime-and-online-deployment.md)
@@ -499,9 +500,10 @@ A directory lets the server resolve the storage root from `cluster.yaml`; a URI 
 Serving captures ledger/resource digests, graph identity, expected contracts and validated policies before binding the listener. The captured registry initially contains loading or preflight-blocked entries, with the same captured policy later installed on the engine. One process-owned startup batch opens at most four graphs concurrently, checks accepted contracts, projects external-Blob policy, and validates stored queries. Each completed graph becomes ready or blocked through the process/registry admission boundary; shutdown prevents late activation and drains entered opens. Default startup admits healthy graphs individually. `--require-all-graphs` installs successful handles atomically only when every graph succeeds; any failure stops startup. A nonempty inventory with zero healthy graphs fails after the batch finishes. There is no attempt timeout, startup retry, reopen or native-settlement proof.
 
 `POST /cluster/deployments` submits a bounded immutable bundle and original ID
-to the running owner. The bearer actor needs applied cluster `ConfigManage` and
-the graph permissions required by the shared executor. Graph-scoped data tokens
-cannot deploy. One process gate owns execution and activation after caller
+to the running owner. The bearer actor needs applied cluster management or
+[delegated deployment permissions](../user/operations/deployment-permissions.md)
+and the graph permissions required by the shared executor. A signed identity
+can deploy under those grants. Legacy graph-scoped tokens cannot deploy. One process gate owns execution and activation after caller
 disconnect; no polling worker or second storage-writing CLI is involved.
 POST returns 202 after the outstanding ledger CAS confirms acceptance. The CLI
 then polls exact-ID GET; its wait deadline does not cancel the owned operation.
@@ -512,10 +514,13 @@ receipt can precede activation. A missing receipt during preparation is not proo
 of refusal, and an outstanding receipt
 without a live owner requires recovery.
 
-Exact receipt reads also permit the authenticated initiating actor recorded in
-that receipt, even after management permission is revoked. This narrow observation
-cannot disclose current inventory, next sequence or lock identity and grants no
-effect permission. Aggregate status still needs current management permission.
+A current deployer can poll before acceptance or get a payload-free
+`identity_mismatch`, `different_ledger` or `result_expired` disposition.
+Only a current owner or the exact authenticated initiator can read an
+outstanding or completed receipt. Attribution by a storage owner does
+not authenticate an initiator. Revocation preserves the initiator's
+receipt access until eviction, without access to inventory, next sequence,
+lock identity or new deployments.
 
 `POST /cluster/plan` shares captured-input/current-policy validation and resource
 diffs. It plans migrations against a coherent accepted schema view without graph
@@ -559,7 +564,7 @@ revision alone. Old-ID submission validates immutable input and returns the
 original record before graph closure; it cannot reinstall an old view. Boot
 digests remain boot facts. Explicit OIDC public-admission refresh is separate below.
 
-Protected graph and registry HTTP calls require the v0.14 contract header after
+Protected graph and registry HTTP calls require the v0.15 contract header after
 authentication and before graph resolution. CLI discovery and response validation
 are specified by [wire compatibility](versioning.md#wire-compatibility); the
 managed control-plane API and standard MCP/OAuth protocols are separate surfaces.
@@ -567,7 +572,7 @@ managed control-plane API and standard MCP/OAuth protocols are separate surfaces
 
 Bearer authentication is a server concern. Cedar mutation enforcement also lives in the engine's `_as` APIs so embedded and CLI writers cannot bypass it. Cluster policy application publishes the bundles and bindings; it does not replace either enforcement layer.
 
-The optional [offline signed-token trust](../rfcs/0053-offline-data-token-verification.md)
+The optional [offline signed-token trust](../user/operations/identity-trust-files.md#data-credential-trust)
 uses immutable public trust loaded before graph open. The Core's opt-in
 root-bound serving snapshot supplies the canonical storage root from the same
 resolution as the applied revision; the server checks that root against trust
@@ -576,8 +581,8 @@ without reading a managed identity marker. The verifier resolves
 fields and unsupported token versions are refused. The common authorization
 gate requires applied Cedar policy for protected operations, with no token-derived
 graph/action ceiling. Static credential authority remains unchanged. Issuer
-reachability is outside the serving request path. The profile boundary and
-applied-policy ownership are described in
+reachability is outside the serving request path. Why the
+credential carries no permissions is in
 [Identity credentials and applied policy authorization](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md).
 
 `GET /graphs/discovery` accepts only the verified identity profile and returns IDs and display names for every graph in the current
@@ -707,9 +712,9 @@ replacement, cleanup or replay. Schema activation has a narrower proof: it
 retains the same engine and immutable read-tail owners, finishes interfering
 writers/controls, and never reclaims old inputs. Native accepted-I/O settlement,
 protected completion capacity, generic engine reuse and a process-RSS bound
-remain unqualified. The accepted
-[Owned server operations](../rfcs/2026-09-30-owned-server-operations.md) decision
-owns this boundary and its evidence; the [workload module](../../crates/omnigraph-server/src/workload.rs)
+remain unqualified. Why the server owns
+an admitted write is in
+[Owned server operations](../rfcs/2026-09-30-owned-server-operations.md); the [workload module](../../crates/omnigraph-server/src/workload.rs)
 owns admission limits.
 
 ### Public embedding APIs
@@ -744,7 +749,39 @@ server. Public actor construction cannot grant signed-token permissions.
 `IdentityTokenClaims` is the strict signed identity type; its read-only accessor
 on `AuthenticatedActor` exposes only verified claims.
 
+For [delegated deployments](../user/operations/deployment-permissions.md),
+compare the validated resource maps under the applied policy before resolving
+provider credentials. Compose permissions across effects and keep graph
+schema checks independent. A change only to `metadata.name` or a local
+source path may change the desired config digest and result revision.
+The server consumes captured bytes at its admitted root. Unchanged
+resource identities, contents and bindings need no extra grants.
+
+The [optional policy invariants](../user/operations/policy-changes.md#block-unwanted-changes)
+run over captured policy bytes. Source validation checks indirect reads.
+Deployment compares both revisions under the union of their constraints
+after loading the applied authority and before effects. A fresh cluster
+sets the initial baseline. An unbound graph in an existing cluster has
+zero policy grants. If the first graph creation failed, a fresh deployment
+may compare a still-missing graph against its original authorized input.
+The retained results must span sequence 1 through the current revision,
+start from an empty base and show only nonconverged attempts with the
+same input digest. Every attempt must have refused or skipped that graph.
+The ledger keeps at most 32 results and 4 MiB of result data. Eviction
+ends this option. No retained result grants authority or replays effects.
+
+The management-only `bootstrap_serving` path refuses a graph permission
+freeze before taking the lock. Standalone server constructors reject
+deployment constraints with `InsertError::UnmanagedPolicyInvariants`.
+Use the cluster's applied management policy for these checks. Rust callers
+matching `InsertError` exhaustively must handle the additional variant.
+
+Branch observations remain advisory, so enforcement
+does not depend on a potentially stale listing. Rust literals for
+`PolicyConfig` include the `invariants` list.
+
 Policy embedders must handle `PolicyAction::ConfigManage`,
+`PolicyAction::Deploy`, `PolicyAction::PolicyManage`, `PolicyAction::InfrastructureManage`,
 `PolicyAction::Maintain`, `PolicyAction::Reclaim`,
 `PolicyResourceKind::Cluster`, and `PolicyEngineKind::Cluster`. These public
 enums are exhaustive, so an external exhaustive match must add the relevant
@@ -795,7 +832,7 @@ The server reads no provider secret and performs no request-time network calls.
 An external publisher refreshes a bounded, revisioned snapshot; local checks
 run every five seconds and access refuses at the original 300-second snapshot
 or token expiry. The exact format and limits are in
-[Identity credentials and applied policy authorization](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients).
+[identity trust files](../user/operations/identity-trust-files.md#oidc-identity-admission).
 
 The server mounts `/mcp` whenever it has a bearer credential source: static
 tokens, signed data tokens or OIDC. OIDC additionally enables

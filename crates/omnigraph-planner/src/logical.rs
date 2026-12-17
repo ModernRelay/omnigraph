@@ -500,7 +500,7 @@ impl FragmentWriteSpec {
         match self.mode {
             LoadStmtMode::Overwrite => "fragments",
             LoadStmtMode::Append => "strict_insert",
-            LoadStmtMode::Merge => "upsert",
+            LoadStmtMode::Replace | LoadStmtMode::Upsert => "upsert",
         }
     }
 }

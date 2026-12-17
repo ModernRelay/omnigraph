@@ -895,7 +895,8 @@ fn run_with_selection(
         }
     }
     summary.code = summary_code(&summary).into();
-    let result = match save_summary(&summary, selection.artifacts.as_deref()) {
+    let announced = !selection.fast_tier || summary.result.is_err();
+    let result = match save_summary(&summary, selection.artifacts.as_deref(), announced) {
         Ok(()) => summary.result,
         Err(error) => Err(format!("{error}; original result: {:?}", summary.result)),
     };
@@ -1502,7 +1503,13 @@ fn external_attempt(attempt: &Attempt) -> bool {
     attempt.input.store.is_some() || attempt.input.server.is_some()
 }
 
-fn save_summary(summary: &Summary, artifacts: Option<&Path>) -> Result<(), String> {
+/// Retains the report; `announced` prints its path and the replay command,
+/// which the corpus test does for a failing case alone.
+fn save_summary(
+    summary: &Summary,
+    artifacts: Option<&Path>,
+    announced: bool,
+) -> Result<(), String> {
     let root = artifacts_root(artifacts);
     std::fs::create_dir_all(&root).map_err(|e| {
         format!(
@@ -1521,6 +1528,9 @@ fn save_summary(summary: &Summary, artifacts: Option<&Path>) -> Result<(), Strin
     let (_, path) = file
         .keep()
         .map_err(|e| format!("report_failed: retain summary: {e}"))?;
+    if !announced {
+        return Ok(());
+    }
     println!("GQT report: {}", path.display());
     if summary.attempts.iter().any(external_attempt) {
         println!("GQT replay unavailable: external store or server contents are not frozen");
@@ -1615,7 +1625,7 @@ pub fn report_cli_refusal(
     summary.result = Err(error.clone());
     summary.code = summary_code(&summary).into();
     (summary.scope, summary.not_run) = coverage(&summary);
-    match save_summary(&summary, None) {
+    match save_summary(&summary, None, true) {
         Ok(()) => error,
         Err(report_error) => format!("{report_error}; original result: {error}"),
     }
@@ -1761,25 +1771,31 @@ fn run_invocation(
             );
         }
     }
-    if selection.measure.is_some()
-        && !selected_envs.iter().any(|env| {
-            matches!(
-                env.execution,
-                Execution::Dst { .. } | Execution::ServerDst { .. }
-            )
-        })
-    {
-        return Err("invalid_case: --measure requires a selected DST environment".into());
+    let needs = case.needs();
+    for env in &selected_envs {
+        env.admit_needs(&needs)?;
     }
-    if selection.trace
-        && !selected_envs.iter().any(|env| {
-            matches!(
-                env.execution,
-                Execution::Dst { .. } | Execution::ServerDst { .. }
-            )
-        })
-    {
-        return Err("invalid_case: --trace requires a selected DST environment".into());
+    let mut flags = Vec::new();
+    if selection.measure.is_some() {
+        flags.push(omnigraph_gqt_core::Need::flag(
+            "--measure",
+            omnigraph_gqt_core::Capability::RequestLedger,
+        ));
+    }
+    if selection.trace {
+        flags.push(omnigraph_gqt_core::Need::flag(
+            "--trace",
+            omnigraph_gqt_core::Capability::RequestLedger,
+        ));
+    }
+    if !flags.is_empty() {
+        let mut offered: Vec<omnigraph_gqt_core::Capability> = selected_envs
+            .iter()
+            .flat_map(|env| env.execution.offers().iter().copied())
+            .collect();
+        offered.sort();
+        offered.dedup();
+        omnigraph_gqt_core::admit_capabilities("the selection", &offered, &flags)?;
     }
     for env in &selected_envs {
         if served {
@@ -1865,7 +1881,7 @@ fn run_invocation(
                     base: selection.base.map(str::to_owned),
                     server: selection.server.cloned(),
                     bless,
-                    measure: selection.measure.is_some(),
+                    measure: selection.measure.is_some() || !case.requests.is_empty(),
                     model: selection
                         .measure
                         .as_ref()
@@ -2023,7 +2039,10 @@ fn run_invocation(
                         "replay_mismatch: {} seed={seed:?}; {difference}; both reports retained",
                         env
                     )),
-                    None => println!("DST environment={} seed={seed:?} replay matched", env),
+                    None if !selection.fast_tier => {
+                        println!("DST environment={} seed={seed:?} replay matched", env)
+                    }
+                    None => {}
                 }
             }
         }
@@ -2781,7 +2800,7 @@ pub fn replay_report(path: &Path, executable: &Path) -> Result<(), String> {
             summary.code = "report_failed".into();
             summary.result = Err(error);
             (summary.scope, summary.not_run) = coverage(&summary);
-            save_summary(&summary, None)?;
+            save_summary(&summary, None, true)?;
             return summary.result;
         }
     };
@@ -2795,7 +2814,7 @@ pub fn replay_report(path: &Path, executable: &Path) -> Result<(), String> {
     summary.result = replay_attempts(&prior, executable, &mut summary.attempts);
     (summary.scope, summary.not_run) = coverage(&summary);
     summary.code = summary_code(&summary).into();
-    match save_summary(&summary, None) {
+    match save_summary(&summary, None, true) {
         Ok(()) => summary.result,
         Err(error) => Err(format!("{error}; original result: {:?}", summary.result)),
     }

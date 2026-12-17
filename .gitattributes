@@ -1,0 +1,2 @@
+# Archive checksums cover the exact bytes of each RFC on disk.
+docs/rfcs/*.md text eol=lf

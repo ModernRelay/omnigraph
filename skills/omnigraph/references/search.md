@@ -66,7 +66,7 @@ omnigraph embed --seed embed-config.yaml --select "Chunk:chunk_index=42"
 ```
 
 Changing source text, source-property metadata, or model requires generating
-replacement vectors; neither `merge` nor `overwrite` does that automatically.
+replacement vectors. An `upsert` keeps an omitted vector even when you change the text. No load generates vectors.
 
 ## Search Functions in Queries
 
@@ -185,6 +185,11 @@ stems, so `"deep"` matches `"Deep Learning"`. `search`, `fuzzy` and
 `match_text` must stand alone or be compared `= true`, joined only by `and`;
 `= false`, `not search(...)` and `or` are refused (`T38`). Negate with a
 block: `not { search($d.title, $q) }`.
+
+`fuzzy` matches nothing under the default tokenizer today: a misspelled term
+such as `"pubic"` for `"public"` returns no rows, and only the exact token
+matches (the GQT case `text_search_fuzzy_and_match_text_filters` pins this).
+Use `search` or `match_text` until that changes.
 
 ## The Key Pattern: Scope First, Rank Second
 

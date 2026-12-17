@@ -225,7 +225,7 @@ const TOOLS: &[ToolSpec] = &[
             Text("Run a mutation in GQ, the Omnigraph query language"),
             Guide("docs/user/mutations/index.md"),
             Text(
-                ": `insert`, `update` or `delete` on `branch` (default `main`) as one atomic commit, with every value passed as a declared, typed parameter in `params`. To run a stored mutation from `queries` instead, pass its `name` and `params` without `query`. For read-modify-write, pass the `graph_commit_id` of your read as `if_graph_commit`: if the branch moved, the call fails with 412 and nothing is written; read again and reconsider, never retry without it. Returns affected counts and the exact `commit` (null for a successful no-op). Also runs `branch create`, `branch delete` and `branch merge` statements, sent without `branch`, `name` or `params`.",
+                " on `branch` (default `main`) as one atomic commit. `insert` only creates. On a type with `@key`, `replace` writes the whole row and `upsert` keeps omitted properties on a match. Both create missing rows. Use `update` or `delete` for selected rows, with every value passed as a declared, typed parameter in `params`. To run a stored mutation from `queries` instead, pass its `name` and `params` without `query`. For read-modify-write, pass the `graph_commit_id` of your read as `if_graph_commit`: if the branch moved, the call fails with 412 and nothing is written; read again and reconsider, never retry without it. Returns affected counts and the exact `commit` (null for a successful no-op). Also runs `branch create`, `branch delete` and `branch merge` statements, sent without `branch`, `name` or `params`.",
             ),
         ],
         input: mutate_schema,
@@ -236,7 +236,7 @@ const TOOLS: &[ToolSpec] = &[
         name: "load",
         title: "Load NDJSON",
         description: &[Text(
-            "Load NDJSON records (`{\"type\": \"<Type>\", \"data\": {...}}` per line) into `branch` (default `main`) as one commit. `mode`: `merge` upserts by key, `append` refuses an existing key, `overwrite` replaces the supplied types. Without `from` the branch must exist; with `from` a missing branch is created from it. The whole call must fit in 64 KiB; split larger loads into separate commits. Pass `check: true` to validate without writing.",
+            "Load NDJSON records (`{\"type\": \"<Type>\", \"data\": {...}}` per line) into `branch` (default `main`) as one commit. Choose a `mode` even for checks. `append` refuses existing IDs. `replace` writes whole rows and clears omitted nullable properties. `upsert` requires `@key` and preserves omitted properties on a match. `overwrite` replaces the supplied types. Without `from` the branch must exist; with `from` a missing branch is created from it. The whole call must fit in 64 KiB; split larger loads into separate commits. Pass `check: true` to validate without writing.",
         )],
         input: load_schema,
         output: None,
@@ -597,9 +597,9 @@ pub(super) fn load_schema() -> Value {
         json!({
             "branch": text_schema("Branch to load into. Defaults to `main`."),
             "from": text_schema("Create `branch` from this branch when it does not exist."),
-            "mode": {"type": "string", "enum": ["merge", "append", "overwrite"], "description": "How existing keys are handled."},
+            "mode": {"type": "string", "enum": ["append", "replace", "upsert", "overwrite"], "description": "How existing keys are handled."},
             "data": text_schema("NDJSON: one `{\"type\": \"<Type>\", \"data\": {...}}` record per line."),
-            "check": {"type": "boolean", "description": "Run every validation the load would, write nothing, and report what it would load (`check: true`, `commit: null`). Defaults to false."},
+            "check": {"type": "boolean", "description": "Run every validation the load would, write nothing, and report what it would load (`status: checked`, `commit: null`). Defaults to false."},
         }),
         &["mode", "data"],
     )

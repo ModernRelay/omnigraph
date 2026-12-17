@@ -136,6 +136,9 @@ pub(crate) struct MutationStaging {
     pub(crate) paths: HashMap<String, StagedTablePath>,
     /// In-memory accumulated batches per table (insert/update path).
     pub(crate) pending: HashMap<String, PendingTable>,
+    /// Insert-only obligations survive replacing the pending row. For a
+    /// mixed table, probe these ids together before validating the final image.
+    pub(crate) strict_keys: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Retained-batch accounting over every table's pending batches, kept by
     /// `append_batch` and `upsert_statement_batch`.
     pending_bytes: u64,
@@ -302,8 +305,8 @@ impl MutationStaging {
     /// `mode` is asserted-consistent with prior pushes for the same table:
     /// `StrictInsert`+`StrictInsert` stays strict; any `Upsert` upgrades the
     /// table to upsert (e.g. an update after an insert in one mutation). The
-    /// generated ids used by mutation insert make that upgrade semantics-safe;
-    /// bulk load uses one mode for the complete operation.
+    /// mutation retains the keyed inserts' separate strict probes in
+    /// `strict_keys`. A load uses one mode for the complete operation.
     pub(crate) fn append_batch(
         &mut self,
         table_key: &str,
@@ -675,6 +678,7 @@ impl MutationStaging {
             expected_versions,
             paths,
             pending,
+            strict_keys: _,
             pending_bytes: _,
             pending_payload_bytes: _,
             write_budget,

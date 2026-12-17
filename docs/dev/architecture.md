@@ -15,6 +15,7 @@ cluster deployment state, and public CLI/HTTP surfaces.
 ```mermaid
 flowchart TB
     CLI[omnigraph CLI]
+    CONFIG[omnigraph-config]
     HTTP[omnigraph-server]
     MCP[omnigraph-mcp]
     CLUSTER[omnigraph-cluster]
@@ -29,6 +30,7 @@ flowchart TB
     OBJECTS[local FS / S3 / Azure Blob]
 
         CLI --> CLUSTER
+    CLI --> CONFIG
     CLI --> ENGINE
     CLI --> HTTP
     CLI --> POLICY
@@ -40,6 +42,7 @@ flowchart TB
         CLUSTER --> ENGINE
     CLUSTER --> POLICY
     CLUSTER --> COMPILER
+    CLUSTER --> CONFIG
 
     ENGINE --> COMPILER
     ENGINE --> PLANNER
@@ -107,6 +110,7 @@ alias is reused. See [invariants.md](invariants.md) and
 | `omnigraph-policy` | Cedar compilation and the engine-facing action/scope/actor gate. |
 | `omnigraph-cluster` | Desired configuration, deployment ledger, plan/apply, exact recovery, and immutable serving snapshots. |
 | `omnigraph-api-types` | Shared HTTP contract identifiers, operation inventory and wire DTOs used by server and CLI. |
+| `omnigraph-config` | The operator file's one reader, shared by the CLI and Studio: its `version`, profiles, targets, aliases and defaults, read leniently (fields it does not know are ignored and reported, a version it does not read refuses) or strictly. It owns every rule of the file, including the graph id rule `omnigraph-cluster` and the server apply, the control plane's id rule and an OAuth client-credentials grant's form, and the longest Studio link. No engine, storage or network dependency. |
 | `omnigraph-cli` | Operator commands, target resolution, output, embedded/remote dispatch, and local credential selection. Client setup captures operator configuration for ordinary graph commands, aliases and served cluster commands; scope, endpoint, credential matching and direct-write actor selection use those captured values. Query and alias presentation uses the same captured configuration. |
 | `omnigraph-skill` | The `skills/omnigraph` agent skill, embedded byte for byte by its build script; the package root is `skills/`, so the skill tree stays its one copy. `omnigraph skill export` writes it. |
 | `omnigraph-mcp` | MCP SDK integration, boot settings, tool and resource catalog, argument decoding, result formatting and response deadlines. The server supplies execution through its adapter. |

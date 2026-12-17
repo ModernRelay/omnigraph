@@ -289,7 +289,6 @@ mod tests {
         assert!(view.observe().1.is_some(), "the panic released the claim");
     }
 
-    // The interval applies to a dropped ticket too.
     #[tokio::test]
     async fn a_dropped_ticket_is_throttled_by_the_interval() {
         let view = Arc::new(IndexCoverageView::with_interval(Duration::from_secs(3600)));

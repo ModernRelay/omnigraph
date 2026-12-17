@@ -161,7 +161,9 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         handlers::server_invoke_query_if_graph_commit,
         handlers::server_schema_get,
         handlers::server_load,
+        handlers::server_load_check,
         handlers::server_load_ndjson,
+        handlers::server_load_ndjson_check,
         handlers::server_branch_list,
         handlers::server_branch_create,
         handlers::server_branch_delete,
@@ -937,11 +939,30 @@ impl AppState {
         workload: workload::WorkloadController,
         config_path: Option<PathBuf>,
     ) -> std::result::Result<Self, InsertError> {
+        validate_embedded_policy(server_policy.as_ref())?;
+        Self::new_multi_entries_admitted(
+            entries,
+            bearer_tokens,
+            server_policy,
+            workload,
+            config_path,
+            None,
+        )
+    }
+
+    fn new_multi_entries_admitted(
+        entries: Vec<GraphEntry>,
+        bearer_tokens: Vec<(String, String)>,
+        server_policy: Option<PolicyEngine>,
+        workload: workload::WorkloadController,
+        config_path: Option<PathBuf>,
+        cluster_admission: Option<omnigraph_cluster::ClusterAdmission>,
+    ) -> std::result::Result<Self, InsertError> {
         let bearer_tokens = hash_bearer_tokens(bearer_tokens);
         let registry = Arc::new(GraphRegistry::from_entries(entries)?);
         registry.initialize_server_policy(server_policy.map(Arc::new));
         Ok(Self {
-            cluster_admission: None,
+            cluster_admission,
             deployments: Arc::new(deployment::DeploymentRuntime::default()),
             recorded: Arc::new(recorded_operations::RecordedOperations::default()),
             routing: GraphRouting {
@@ -4491,6 +4512,9 @@ pub(crate) fn load_catalogue_policy(source: Option<&PolicySource>) -> Result<Opt
 /// one graph opens. An empty configuration opens none; the cluster settings
 /// loader verifies its applied revision before calling this function.
 ///
+/// Caller-supplied policies cannot declare deployment invariants. Use
+/// `load_server_settings` and `serve` for an applied cluster policy.
+///
 /// The bound 4 is a rule-of-thumb for I/O-bound work. At N ≤ 10 this
 /// trades startup latency for a small amount of concurrent S3 / Lance
 /// open pressure.
@@ -4618,6 +4642,13 @@ async fn open_multi_graph_state_admitted(
     Ok(state)
 }
 
+fn validate_embedded_policy(policy: Option<&PolicyEngine>) -> std::result::Result<(), InsertError> {
+    if policy.is_some_and(|p| !p.invariants().is_empty()) {
+        return Err(InsertError::UnmanagedPolicyInvariants);
+    }
+    Ok(())
+}
+
 /// Capture every fixed binding before exposing the startup inventory. Policy
 /// files are never re-read by a later graph-open completion.
 async fn prepare_multi_graph_state(
@@ -4627,6 +4658,17 @@ async fn prepare_multi_graph_state(
     config_path: PathBuf,
     admission: Option<omnigraph_cluster::ClusterAdmission>,
 ) -> Result<(AppState, PendingStartup)> {
+    // Only the applied snapshot captured under a serving admission
+    // carries deployment constraints. Later lock discovery does not bind
+    // a caller-supplied policy to that cluster's deployment ledger.
+    let server_policy = match server_policy_source {
+        Some(PolicySource::File(path)) => Some(PolicyEngine::load_cluster(path)?),
+        Some(PolicySource::Inline(source)) => Some(PolicyEngine::load_cluster_from_source(source)?),
+        None => None,
+    };
+    if admission.is_none() || matches!(server_policy_source, Some(PolicySource::File(_))) {
+        validate_embedded_policy(server_policy.as_ref())?;
+    }
     let mut admission = match admission {
         Some(admission) => Some(admission),
         None => omnigraph_cluster::acquire_serving_admission(&config_path.to_string_lossy())
@@ -4660,16 +4702,6 @@ async fn prepare_multi_graph_state(
                 .map_err(ClusterRefusal)?;
         }
     }
-
-    // Initial server-level policy, replaced atomically by deployment activation.
-    // The placeholder graph_id `"server"` is the sentinel the Cedar
-    // resource-model refactor maps to the singleton
-    // `Omnigraph::Server::"root"` entity at evaluation time.
-    let server_policy = match server_policy_source {
-        Some(PolicySource::File(path)) => Some(PolicyEngine::load_cluster(path)?),
-        Some(PolicySource::Inline(source)) => Some(PolicyEngine::load_cluster_from_source(source)?),
-        None => None,
-    };
 
     // Validate the whole identity map before any graph is opened. A failed
     // graph still occupies its configured key and root; duplicate or malformed
@@ -4714,10 +4746,15 @@ async fn prepare_multi_graph_state(
         }
     }
     let workload = workload::WorkloadController::from_env();
-    let mut state =
-        AppState::new_multi_entries(entries, tokens, server_policy, workload, Some(config_path))
-            .map_err(|err| eyre!("multi-graph registry: {err}"))?;
-    state.cluster_admission = admission;
+    let state = AppState::new_multi_entries_admitted(
+        entries,
+        tokens,
+        server_policy,
+        workload,
+        Some(config_path),
+        admission,
+    )
+    .map_err(|err| eyre!("multi-graph registry: {err}"))?;
     Ok((state, prepared))
 }
 

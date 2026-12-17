@@ -122,8 +122,8 @@ type-check against the graph's desired schema fail validation.
 Provider `kind` may be `openai-compatible`, `openai`, `gemini`, or `mock`.
 Real providers require `api_key: ${ENVIRONMENT_VARIABLE}`; inline secrets are
 rejected. The serving process resolves the environment variable at boot and
-during live deployment preflight for affected graphs. `cluster validate`,
-`plan`, and direct apply do not resolve it. Vector dimensions remain part of
+during served plan and apply preflight for affected graphs. `cluster validate`,
+direct plan and direct apply leave the reference unresolved. Vector dimensions remain part of
 the graph schema.
 
 See [Embeddings](../search/embeddings.md) for provider behavior.

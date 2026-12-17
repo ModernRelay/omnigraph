@@ -4,7 +4,7 @@
 //! replaces only the JSON normalization step; admission, staging, validation
 //! and the branch-owned `__manifest` publication are the loader's, unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::ops::Range;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use datafusion::arrow::csv::ReaderBuilder;
 use datafusion::arrow::csv::reader::Format;
 use omnigraph_compiler::SystemColumns;
 use omnigraph_compiler::catalog::{Catalog, EdgeType, NodeType};
-use omnigraph_compiler::query::ast::{LoadStmt, LoadStmtMode, LoadTarget};
+use omnigraph_compiler::query::ast::{LoadStmt, LoadTarget};
 use omnigraph_compiler::types::{PropType, ScalarType};
 
 use super::{
@@ -64,11 +64,7 @@ impl CsvLoadRequest {
         Self {
             source: stmt.source.clone(),
             target: stmt.target.clone(),
-            mode: match stmt.mode {
-                LoadStmtMode::Overwrite => LoadMode::Overwrite,
-                LoadStmtMode::Append => LoadMode::Append,
-                LoadStmtMode::Merge => LoadMode::Merge,
-            },
+            mode: stmt.mode,
             delimiter: stmt.delimiter,
             header: stmt.header,
             columns: stmt.columns.clone(),
@@ -80,11 +76,7 @@ impl CsvLoadRequest {
         LoadStmt {
             source: self.source.clone(),
             target: self.target.clone(),
-            mode: match self.mode {
-                LoadMode::Overwrite => LoadStmtMode::Overwrite,
-                LoadMode::Append => LoadStmtMode::Append,
-                LoadMode::Merge => LoadStmtMode::Merge,
-            },
+            mode: self.mode,
             delimiter: self.delimiter,
             header: self.header,
             columns: self.columns.clone(),
@@ -124,6 +116,8 @@ pub(crate) struct PreparedCsvBatch {
     pub(crate) is_edge: bool,
     pub(crate) batches: Vec<RecordBatch>,
     pub(crate) rows: usize,
+    /// Property columns present in the CSV mapping, even for empty cells.
+    pub(super) supplied: HashSet<String>,
 }
 
 /// The strict batch shape the target's delta carries: the type's own Arrow
@@ -327,12 +321,21 @@ pub(crate) fn prepare_csv_batches(
         )));
     }
 
+    let schema = super::input::input_schema(catalog, &table_key, request.mode)?;
+    let mut supplied = HashSet::new();
+    if request.mode == LoadMode::Upsert {
+        for role in &resolved.roles {
+            if let ColumnRole::Property { name, .. } = role {
+                supplied.insert(name.clone());
+            }
+        }
+    }
     let typing = CsvTyping {
         catalog,
         target: &request.target,
         table_key: &table_key,
         properties: resolved.properties,
-        arrow_schema: &resolved.arrow_schema,
+        arrow_schema: &schema,
         roles: &resolved.roles,
         is_edge: resolved.is_edge,
     };
@@ -344,6 +347,7 @@ pub(crate) fn prepare_csv_batches(
         is_edge: resolved.is_edge,
         batches,
         rows,
+        supplied,
     })
 }
 
@@ -1360,7 +1364,7 @@ fn parse_records(
 ) -> Result<Vec<RecordBatch>> {
     let parse_error = |error| csv_parse_error(&request.source, table_key, error);
     let row_limit = match request.mode {
-        LoadMode::Append | LoadMode::Merge => Some(KEYED_WRITE_MAX_ROWS),
+        LoadMode::Append | LoadMode::Replace | LoadMode::Upsert => Some(KEYED_WRITE_MAX_ROWS),
         LoadMode::Overwrite => None,
     };
     let batch_rows = row_limit
@@ -1701,7 +1705,7 @@ mod tests {
 
     #[test]
     fn keyed_modes_read_the_row_cap_as_one_batch_and_refuse_one_more() {
-        for mode in [LoadMode::Append, LoadMode::Merge] {
+        for mode in [LoadMode::Append, LoadMode::Replace, LoadMode::Upsert] {
             let at_cap = key_source(KEYED_WRITE_MAX_ROWS);
             let batches = parse_records(
                 at_cap.as_bytes(),
@@ -2105,7 +2109,7 @@ mod tests {
         let request = CsvLoadRequest {
             source: "file:///input.csv".to_string(),
             target: LoadTarget::Edge("Knows".to_string()),
-            mode: LoadMode::Merge,
+            mode: LoadMode::Replace,
             delimiter: b'|',
             header: true,
             columns: Some(vec![
@@ -2116,13 +2120,13 @@ mod tests {
         };
         assert_eq!(
             request.render(),
-            "load csv \"file:///input.csv\" into edge:Knows mode merge delimiter \"|\" header columns (from, to, since)"
+            "load csv \"file:///input.csv\" into edge:Knows mode replace delimiter \"|\" header columns (from, to, since)"
         );
         assert_eq!(
             super::super::CsvLoadRequest::from_statement(&LoadStmt {
                 source: "s3://bucket/people.csv".to_string(),
                 target: LoadTarget::Node("Person".to_string()),
-                mode: LoadStmtMode::Overwrite,
+                mode: LoadMode::Overwrite,
                 delimiter: b',',
                 header: false,
                 columns: None,

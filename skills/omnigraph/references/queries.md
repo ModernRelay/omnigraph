@@ -13,32 +13,35 @@
 - Branch statements
 - Naming convention
 - Aliases over raw queries
+- Grammar facts
+- Edge selections and traversal work
 
 Writing `.gq` query files in Omnigraph.
 
 ## File Organization
 
 - One `.gq` file per primary node type (`signals.gq`, `patterns.gq`, `elements.gq`)
-- One `mutations.gq` file for all insert/update/delete queries
+- One `mutations.gq` file for all mutation queries
 - Put query files in `queries/`, then declare `graphs.<id>.queries: queries/` in
   `cluster.yaml`; cluster mode does not scan an undeclared directory.
 
 ## Linting
 
 ```bash
-omnigraph lint --schema schema.pg --query queries/signals.gq
+omnigraph lint --schema schema.pg --query queries/signals.gq --json
 ```
 
 Or lint against a local graph’s accepted schema:
 
 ```bash
-omnigraph lint --query queries/signals.gq --target ./graph.omni
+omnigraph lint --query queries/signals.gq --target ./graph.omni --json
 ```
 
-Lint returns:
+With `--json`, lint returns:
 - `"status": "ok"` — all queries passed
 - `"errors": N` — count of type errors (exit 1 when nonzero)
-- `"warnings": N` — count of `L201` warnings (a nullable property that no update query sets)
+- `"warnings": N` — count of per-query warnings in `results[].warnings` (such as a mutation that declares no params) plus `L201` findings in `findings` (a nullable property that no update query sets)
+- `"infos": N` — count of info findings
 
 Run lint after every `.gq` or `.pg` edit. Wire into precommit.
 
@@ -351,7 +354,11 @@ index; a free-text String index does not accelerate these exact predicates.
 
 `$m.number in $numbers` keeps the rows whose value is a member of a list
 parameter or literal, one query instead of one per candidate; the right side
-must be a list of the value's type.
+must be a compatible list. For integer properties, membership in a numeric
+literal list compares each member as `=` would, including in a mutation
+`where`. Use `[I64]` or `[U64]` parameters to pass exact 64-bit integers.
+GQ comparisons and membership distinguish `-0.0` from `0.0`. The former sorts
+lower. Integer zero matches only the positive zero.
 
 ```gq
 match {
@@ -364,7 +371,7 @@ match {
 
 ## Mutations
 
-> **No top-level `mutation { ... }` wrapper.** Agents trained on GraphQL reflexively write `mutation { insert T { ... } }` — that fails the parser at character 1 with `parse error: expected query_file`. Every executable block in a `.gq` file is a named `query`; the body's verb (`insert` / `update` / `delete`) determines whether it's a write. Dispatch via `omnigraph mutate` (not `query`).
+> Declare mutations as named `query` blocks. The parser rejects a top-level `mutation { ... }` wrapper. Run queries containing `insert`, `upsert`, `replace`, `update` or `delete` with `omnigraph mutate`.
 
 ### Insert
 
@@ -439,13 +446,19 @@ query add_and_link($slug: String, $pattern: String, $createdAt: DateTime, $updat
 }
 ```
 
-There is no `upsert` keyword: `insert` on a node or edge with `@key` upserts
-the derived identity. Without a key, `insert` is strict; inserting an unkeyed
-edge twice creates two edges. Use `load --mode merge` for bulk upsert. Edge
-`update` is unsupported; reinsert a keyed edge to change non-key properties,
-or delete and reinsert an unkeyed edge.
+`insert` creates only. Repeating a key fails. Without a key, inserting an
+edge twice creates two edges. For keyed nodes and edges use `upsert` to
+change just the supplied values, or `replace` to clear omitted nullable
+values and write a whole row. Both create on a miss. New rows and whole
+replacements require every required field. To clear a property explicitly,
+bind a nullable parameter to null. To keep a property, omit its assignment.
+An omitted nullable parameter still binds null and clears an assigned property.
+Use `load --mode upsert` for bulk partial edits. Edge `update` is unsupported.
+Delete and reinsert an unkeyed edge.
 
-> **Insert/update-only OR delete-only (the D₂ rule).** A single mutation query may contain inserts and updates, **or** deletes — never both. Mixing a `delete` with an `insert`/`update` in the same query is refused when the mutation executes, before any effect — `lint` does not catch it. The split is deliberate: one mutation query is constructive XOR destructive. Split a delete-then-insert into two separate mutations.
+**Run deletes separately.** A mutation may contain inserts, upserts,
+replacements and updates together, or deletes alone. Mixing them is refused
+when the mutation executes, before any effect.
 
 A mutation `where` may compare at most four properties more than once each with `=`, `!=` or `in` (for example `s in ["a"] or s in ["b"]` compares `s` twice). One that compares more is refused before any effect; split the condition across statements or simplify it.
 
@@ -507,3 +520,46 @@ Outcome and receipt semantics differ from data mutations; see
 ## Aliases Over Raw Queries
 
 For anything an agent or script will call repeatedly, define an operator alias. See [`aliases.md`](aliases.md).
+
+## Grammar Facts
+
+The non-obvious facts that bite, then the full grammar:
+
+- **Scalar param types**: `String Bool I32 I64 U32 U64 F32 F64 DateTime Date Blob`. Modifiers: `T?` (optional), `[T]` (list), `Vector(N)`. There is **no `Int`** — use `I64`. An integer parameter takes its type's whole range (`U64` up to `18446744073709551615`); send a 64-bit value above 2^53 in `--params` as a decimal string so no client rounds it through a double.
+- **A read query needs `match` *and* `return`** (`order`/`limit` optional); a mutation has neither — only `insert`/`update`/`delete`.
+- **`limit` takes an integer literal, not a param** — `limit 50`, never `limit $n`.
+- **Variable-hop traversal**: `$p knows{1,3} $f` — bounds are **required to be finite** (`{1,}` is rejected: "unbounded traversal is disabled"), and an edge whose endpoint types differ allows only one hop (`T5`). Hops are shortest-path distances; each `$_` is a distinct anonymous node; variables beginning `__` are reserved.
+- **Undirected traversal**: `$p <knows> $f` matches the edge in either direction, deduplicated (a pair connected both ways appears once). Same-endpoint-type edges only (e.g. `Related: Issue -> Issue`) — asymmetric edges are rejected (T22). Composes with bounds (`$p <knows>{1,3} $f`) and correlated blocks (`not { }`, `exists { }`, `count { } > 2`).
+- **Edge bindings**: an optional `$var:` prefix on the edge word — `$src $w:knows $dst`, undirected `$a $w:<related> $b` — binds the matched edge row, so edge properties work in filters (`$w.confidence = "asserted"`), projections (`return { $w.role }`), aggregates, and ordering. A bound traversal returns one row per edge (parallel edges stay distinct); binding a `{min,max}` multi-hop, rebinding a taken name, or projecting bare `$w` is rejected (T23).
+- **Literals & calls**: numbers with an optional leading minus (`-1`, `-0.5`; an integer up to `18446744073709551615`), `now()`, `date("2026-04-29")`, `datetime("…T00:00:00Z")`, list `[…]`.
+- **Filter operators**, the complete set: `starts_with`, `contains`, `in`, `>=`, `<=`, `!=`, `>`, `<`, `=`, `is null`, `is not null` (`$m.number in $numbers` tests membership in a list parameter or literal); conditions compose with `and`, `or`, `not`, parentheses and `is null` / `is not null`, and a filter keeps only rows whose expression is true (a comparison with a null operand is null). String predicates are exact and case-sensitive.
+- **Aggregates** are `count/sum/avg/min/max` (`count($f) as n`, `count(distinct $f.city) as cities`); `min`/`max` also accept String, Bool, Date, and DateTime. Alias aggregates and order by the alias. `return distinct { … }` keeps one row per distinct projected tuple.
+- **Result column names must be distinct** (`T25`): alias projections that would collide.
+- **Stored-query metadata**: `@description("…")` / `@instruction("…")` may follow the param list.
+- **Casing**: type names uppercase-initial (`Signal`); idents/edges lowercase-initial (`formsPattern`); variables `$`-prefixed. `//` and `/* */` comments only.
+
+The compiler grammar in `crates/omnigraph-compiler/src/query/query.pest` is the
+single source of truth.
+
+## Edge Selections and Traversal Work
+
+`$a (knows | likes) $b` selects named edge types; `$a * $b` selects compatible
+types from the captured schema and requires declared endpoint node types.
+Omitted bounds always mean `{1,1}`; recursive traversal needs finite bounds
+such as `{1,3}`, and a bound above one (like undirected traversal) needs the
+same node type at both ends: `$p worksAt{1,2} $c` over `Person -> Company` is
+refused with `T5`. `$a $e:(knows | likes) $b` binds one-hop concrete edges, exposing
+`$e.@type` and `$e.@id`. Common properties must exist with compatible base types
+on every member; nullability and enum domains widen.
+
+`set traversal_work_limit = 1000000;` controls shared traversal row work in
+statements using selections. Full selected-table sizes count before scans, even
+for selective neighborhoods. A result limit cannot replace this cap. Exhaustion
+terminates the query with an error; received rows do not become partial success.
+On a server a request cannot raise it past the server's ceiling (the larger of
+its process default and 1000000); ask the operator to raise
+`OMNIGRAPH_TRAVERSAL_WORK_LIMIT` instead.
+Historical wildcard targets are refused. Stored-query validation can refuse a
+schema addition that would invalidate a wildcard common-property reference.
+See [traversal](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/queries/traversal.md) and
+[session settings](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/queries/settings.md).

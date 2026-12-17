@@ -1,1 +1,1 @@
-- A server `omnigraph-bench run` starts runs at the `clone` reset level: the fixture is loaded once into a frozen cluster root, each repetition's server starts on a clone root over it.
+- With `--store` and a spawned server, `omnigraph-bench run` loads the fixture once. Each repetition starts its server on a fresh shallow clone of that cluster root.

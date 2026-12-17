@@ -385,8 +385,7 @@ pub(super) fn evaluate_expr(
             Arc::new(evaluate_boolean(batch, expr, params)?)
         }
         IRExpr::Cast { expr: child, ty } => {
-            let values = evaluate_expr(batch, child, params)?;
-            super::typed_value::cast_array(&values, child, ty)?
+            super::typed_value::evaluate_cast(batch, child, ty, params)?
         }
         IRExpr::PropAccess {
             variable, property, ..

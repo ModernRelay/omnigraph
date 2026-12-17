@@ -1012,7 +1012,6 @@ impl ManifestRows {
         }
     }
 
-    /// The record of the head or of the buffered commit `graph_commit_id`.
     pub(crate) fn record(&self, graph_commit_id: &str) -> Option<HistoryRecord> {
         let held = std::iter::once(&self.head).chain(self.buffer.commits());
         held.into_iter()

@@ -37,7 +37,7 @@ export budget and must not share a binary with the other export tests.
 | `omnigraph-dst` | `crates/omnigraph-dst/tests/` (`scenarios.rs`, `integration/lane_b.rs`, `integration/torn_init.rs`) plus in-source proofs | Crate-local fixtures. Deterministic simulation; needs `--cfg tokio_unstable` (the workspace `.cargo/config.toml` sets it for every build; the default workspace gate excludes the crate by name). Run from `crates/omnigraph-dst`: its `[env]`-only `.cargo/config.toml` supplies the pool trio that `require_pool_env` asserts at process start. `#[ignore]`d tests are fleet/hunt instruments driven by the DST workflows |
 | `omnigraph-bench` | In-source configuration tests, the local-route agreement tests (`routes_agree` in `src/gqt_tests.rs`: one scenario on the direct, object-store and read-through routes with the same verification and equal storage calls) and `crates/omnigraph-bench/tests/` | Checked-in cases and suites under `benchmarks/` |
 | `omnigraph-gqt-core` | In-source format, expectation and ordinary execution tests | Shared parser and executor used by the GQT runner and benchmark harness |
-| `omnigraph-gqt` | `tests/gq_logic_tests.rs`, one libtest test per `.gqt` case (`datatest-stable`, `harness = false`), plus runner self-tests and the corpus layout check | The `.gqt` corpus under `crates/omnigraph-gqt/cases/`; author-marked slow cases under `crates/omnigraph-gqt/cases_slow/`, run by the `GQT slow nightly` workflow and never by `cargo test`; format in RFC 0045 |
+| `omnigraph-gqt` | `tests/gq_logic_tests.rs`, one libtest test per `.gqt` case (`datatest-stable`, `harness = false`), plus runner self-tests and the corpus layout check | The `.gqt` corpus under `crates/omnigraph-gqt/cases/`; author-marked slow cases under `crates/omnigraph-gqt/cases_slow/`, run by the `GQT slow nightly` workflow and never by `cargo test`; format in [FORMAT.md](../../crates/omnigraph-gqt/FORMAT.md) |
 
 Do not copy server or CLI process setup into a new suite. Their support modules own hermetic configuration, binary startup, temporary roots, and common assertions.
 
@@ -95,9 +95,7 @@ crosses it, with
 the seam's `site()`, and a hand-written `Seam::decide` is refused); add its
 path to the `catalog!` list in `crates/omnigraph/src/seams/catalog.rs`; call
 `fail`, `skip` or `contention` (imported from `crate::seams`) with it at a
-site between two steps (one declared effect), or `guarded` around the one
-operation it wraps (every outcome that operation can have; a further action
-there is then a case, not an edit). A private module on the path from the
+site between two steps (one declared effect). A private module on the path from the
 crate root to the declaring file becomes `pub(crate)` for the re-export.
 `crates/omnigraph-seams/tests/failpoint_names_guard.rs` checks the index, that no static is left
 in the catalog, under a test module or without `pub`, that a single-effect
@@ -350,13 +348,15 @@ storage-fault paths. CI requires the local journey to execute successfully.
 The ignored `cli_cluster_e2e::native_aws_s3_takeover` owns candidate
 qualification against regional AWS S3 with real server processes and IAM
 roles. The RustFS CI job runs its offline fixture tests. See the
-[native S3 release procedure](../rfcs/2026-11-29-server-state-transitions-and-recovery.md#native-s3-qualification).
+[native S3 release procedure](native-s3-qualification.md#manual-release-qualification).
 
 CLI suites own their named planes: cluster lifecycle, data commands, stored queries, schema/config, cross-version rebuild, embedded/remote parity, and local/remote system journeys. Keep `OMNIGRAPH_HOME` hermetic by using `tests/support::cli()` or `cli_process()`.
 
 CLI `integration/cli_mcp.rs` owns the stdio MCP bridge against a real served cluster and a stand-in endpoint: refusals before any I/O, tool listing with and without the bridge's `--write`, graph binding, reads equal to the server's own `/mcp` answers, a Unix-socket endpoint refused before it connects, `--as`, credential re-reading from the target's `auth` source after a 401 without resending, the server's `WWW-Authenticate` challenge relayed with a 401, managed resource identity renewal without replay or control-token forwarding, wrong-incarnation and actor-override refusals, cancellation, and unreachable servers or lost answers that start nothing and resend nothing. In-source `commands/mcp` tests own framing, binding and narrowing rules, and that the bridge names no server or MCP implementation crate.
 
-CLI `integration/cli_data.rs` owns `studio` through stand-in platform openers on `PATH` and a stand-in desktop entry: the `--json` link and its digests equal to `target inspect --json`, the registered handler's own program receiving the link, no credential read, `studio_unavailable` that runs neither `xdg-open` nor a browser on `PATH`, and direct, managed and inline targets refused before any I/O. In-source `commands/studio` tests own the link format, each platform's opener behind an injected command runner, so no test opens anything, and desktop-entry lookup and `Exec` expansion; `target_identity` tests own the `home` and `binding` digests.
+CLI `integration/cli_data.rs` owns `studio` through stand-in platform openers on `PATH` and a stand-in desktop entry: the `--json` link of a server and a managed target, the graph from `--graph` or `default_graph`, the registered handler's own program receiving the link, no credential read, `studio_unavailable` that runs neither `xdg-open` nor a browser on `PATH`, and direct and inline targets and a target with no graph refused before any I/O. In-source `commands/studio` tests own the link format and encoding, the control-only refusal, each platform's opener behind an injected command runner, so no test opens anything, and desktop-entry lookup and `Exec` expansion.
+
+`omnigraph-config` in-source tests own the operator file's grammar as read: the version gate, unknown fields ignored and reported, the strict reading, retired fields, normalization, graph ids, control-plane ids, OAuth client credentials and the checked-in JSON Schema's agreement with the types. CLI in-source `operator_schema` tests own the agreement of those rules with what the CLI executes (graph ids, control-plane ids, the catalogue scope), and `integration/cli_schema_config.rs` owns `config validate` and the edits refusing a field the CLI does not know.
 
 Deployment tests extend these owners: cluster `tests.rs` pins no-reset
 ledger conversion, captured source bytes, exact-ID lookup, bounded results and
@@ -570,8 +570,8 @@ lines, in place (local workflow only, never CI). Every rows step carries a `--- 
 section, one `<name>: <type>` line per result column in `.pg` property syntax
 (`p.age: I32?`), checked against the executed result before the rows, and the
 executed schema is also checked against the compiler's inferred schema, so a
-wrongly typed column fails even when every cell is null (RFC 0045
-§Comparison semantics). Every `ok`/`FAIL` line carries the case's elapsed
+wrongly typed column fails even when every cell is null ([how a step is
+checked](../../crates/omnigraph-gqt/FORMAT.md#how-a-step-is-checked)). Every `ok`/`FAIL` line carries the case's elapsed
 time, and a case over budget leaves the corpus: it moves to
 `crates/omnigraph-gqt/cases_slow/`, the nightly slow tier
 ([GQT README](../../crates/omnigraph-gqt/README.md#slow-cases)), when the
@@ -695,7 +695,10 @@ tests in `crates/omnigraph/tests/` (`write_cost.rs`, `warm_read_cost.rs`,
 `changes_cost.rs` and the other cost owners above), which assert a shape (flat
 or growing) through the `IoCounts` harness; a storage-cost contract has both.
 Query operator cost belongs to GQT (`--measure`), and wall time and memory to
-the benchmark harness.
+the benchmark harness. A request threshold on one step is a `.gqt` case: its
+`--- expect requests` section bounds the step's store requests under DST,
+each line at most or exactly, and fails it outside a line ([GQT README](../../crates/omnigraph-gqt/README.md#request-expectations));
+`insert_on_main_stays_within_its_request_caps.gqt` is the first.
 
 Regenerate, then verify, from `crates/omnigraph-dst`, whose Cargo
 configuration the suite needs:

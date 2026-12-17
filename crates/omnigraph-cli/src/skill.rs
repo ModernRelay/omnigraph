@@ -510,7 +510,6 @@ mod tests {
         &body[..body.find("\n## ").unwrap_or(body.len())]
     }
 
-    /// The contents of the inline code spans in `text`.
     fn code_spans(text: &str) -> Vec<&str> {
         text.split('`').skip(1).step_by(2).collect()
     }

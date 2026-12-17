@@ -116,7 +116,7 @@ within a 1,024-version limit. Missing or unprovable history falls back.
 The route stages bounded immutable fragments, then commits the same certified
 filter-bearing Update shape. It performs no target MergeInsert join or target
 ID preflight. The marker is not a signature and raw Lance writers remain
-unsupported. RFC 0023 owns the detailed proof and performance evidence.
+unsupported.
 
 The effective `write_max_bytes` is captured once. It accompanies the exact
 planned chunk rows through staging and publication, so scanner batch choices

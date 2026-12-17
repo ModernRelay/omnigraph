@@ -1554,13 +1554,33 @@ fn load_statement_parses_every_option() {
 
 #[test]
 fn load_statement_defaults_to_comma_and_header_names() {
-    let stmt =
-        parse_load("load csv \"file:///tmp/person.csv\" into node:Person mode overwrite header");
-    assert_eq!(stmt.target, LoadTarget::Node("Person".to_string()));
-    assert_eq!(stmt.mode, LoadStmtMode::Overwrite);
-    assert_eq!(stmt.delimiter, b',');
-    assert!(stmt.header);
-    assert_eq!(stmt.columns, None);
+    for mode in ["overwrite", "append", "upsert", "replace"] {
+        let input =
+            format!("load csv \"file:///tmp/person.csv\" into node:Person mode {mode} header");
+        let stmt = parse_load(&input);
+        assert_eq!(stmt.target, LoadTarget::Node("Person".to_string()));
+        assert_eq!(stmt.mode.as_str(), mode);
+        assert_eq!(serde_json::to_value(stmt.mode).unwrap(), mode);
+        assert_eq!(
+            serde_json::from_value::<LoadStmtMode>(mode.into()).unwrap(),
+            stmt.mode
+        );
+        assert_eq!(stmt.render(), input);
+        assert_eq!(stmt.delimiter, b',');
+        assert!(stmt.header);
+        assert_eq!(stmt.columns, None);
+    }
+}
+
+#[test]
+fn serialized_load_modes_reject_retired_and_unknown_names() {
+    for (name, message) in [
+        ("merge", "mode merge was removed"),
+        ("unknown", "overwrite, append, replace or upsert"),
+    ] {
+        let err = serde_json::from_value::<LoadStmtMode>(name.into()).unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+    }
 }
 
 #[test]
@@ -1575,8 +1595,12 @@ fn load_statement_refusals_name_the_missing_or_repeated_part() {
             "names its columns",
         ),
         (
-            "load csv \"s3://b/p.csv\" into node:Person mode append mode merge header",
+            "load csv \"s3://b/p.csv\" into node:Person mode append mode replace header",
             "`mode` is given twice",
+        ),
+        (
+            "load csv \"s3://b/p.csv\" into node:Person mode merge header",
+            "mode merge was removed: use replace for whole rows or upsert to preserve omitted fields",
         ),
         (
             "load csv \"s3://b/p.csv\" into node:Person mode append columns (a, a)",

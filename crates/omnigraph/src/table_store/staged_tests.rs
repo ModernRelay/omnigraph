@@ -2644,7 +2644,6 @@ async fn scan_with_staged_with_filter_returns_matching_staged_rows() {
     let uri = format!("{}/people.lance", dir.path().to_str().unwrap());
     let store = TableStore::new(dir.path().to_str().unwrap(), test_session());
 
-    // Committed: alice=30, carol=40
     let ds = TableStore::write_dataset(
         &uri,
         person_batch(&[("alice", Some(30)), ("carol", Some(40))]),

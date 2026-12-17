@@ -44,7 +44,7 @@ load_target    = { load_kind ~ ":" ~ type_name }
 load_kind      = @{ ("node" | "edge") ~ !(ASCII_ALPHANUMERIC | "_") }
 load_option    = { load_mode | load_delimiter | load_header | load_columns }
 load_mode      = { kw_mode ~ load_mode_name }
-load_mode_name = @{ ("overwrite" | "append" | "merge") ~ !(ASCII_ALPHANUMERIC | "_") }
+load_mode_name = @{ ident }
 load_delimiter = { kw_delimiter ~ string_lit }
 load_header    = { kw_header }
 load_columns   = { kw_columns ~ "(" ~ ident ~ ("," ~ ident)* ~ ")" }
@@ -129,7 +129,8 @@ read_query_body = {
 }
 
 mutation_stmt = { insert_stmt | update_stmt | delete_stmt }
-insert_stmt = { "insert" ~ type_name ~ "{" ~ mutation_assignment+ ~ "}" }
+insert_stmt = { insert_mode ~ type_name ~ "{" ~ mutation_assignment+ ~ "}" }
+insert_mode = @{ ("insert" | "upsert" | "replace") ~ !(ASCII_ALPHANUMERIC | "_") }
 update_stmt = { "update" ~ type_name ~ "set" ~ "{" ~ mutation_assignment+ ~ "}" ~ "where" ~ mutation_predicate }
 delete_stmt = { "delete" ~ type_name ~ "where" ~ mutation_predicate }
 mutation_assignment = { ident ~ ":" ~ expr ~ ","? }

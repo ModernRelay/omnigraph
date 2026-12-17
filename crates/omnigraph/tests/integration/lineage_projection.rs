@@ -58,7 +58,7 @@ async fn graph_lineage_lives_only_in_manifest() {
     main.mutate_as(
         "main",
         MUTATION_QUERIES,
-        "insert_person",
+        "upsert_person",
         &mixed_params(&[("$name", "Alice")], &[("$age", 30)]),
         Some("act-alice"),
     )
@@ -67,7 +67,7 @@ async fn graph_lineage_lives_only_in_manifest() {
     main.mutate_as(
         "main",
         MUTATION_QUERIES,
-        "insert_person",
+        "upsert_person",
         &mixed_params(&[("$name", "Bob")], &[("$age", 41)]),
         Some("act-bob"),
     )
@@ -175,7 +175,6 @@ async fn graph_lineage_lives_only_in_manifest() {
         .expect("a merge commit with a merged parent must exist");
     assert_eq!(merge_commit.actor_id.as_deref(), Some("act-merger"));
     assert!(merge_commit.parent_commit_id.is_some());
-    // The merge is the head of main.
     assert_eq!(
         head_id(&uri, None).await,
         merge_commit.graph_commit_id,

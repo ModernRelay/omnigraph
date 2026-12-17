@@ -33,10 +33,10 @@ use omnigraph_planner::logical::{EDGE_TYPE_MEMBER, IDENTITY_MEMBER};
 use omnigraph_planner::{
     Accumulator, AggregateFields, AntiJoinStrategy, BoundPlan, ColumnRef, ContainsJoinFields,
     CsvSourceFields, DeltaSourceFields, ExpandFields, FragmentWriteFields, HashJoinFields,
-    HydratedBinding, Lower, NodeId, PhysicalNode, PhysicalPlan, PlanError, Predicate,
-    ROW_ADDRESS_PREFIX, RankArm, RankFuseFields, RankKind, RankedAccess, RuntimeFilterKind,
-    RuntimeFilterSpec, ScanInput, ScanSpec, SideId, SortMergeJoinFields, ValidateFields,
-    ValueTable, outer_scan_of,
+    HydratedBinding, Lower, NodeId, PhysicalNode, PhysicalPlan, PipelineShape, PlanError,
+    Predicate, ROW_ADDRESS_PREFIX, RankArm, RankFuseFields, RankKind, RankedAccess,
+    RuntimeFilterKind, RuntimeFilterSpec, ScanInput, ScanSpec, SideId, SortMergeJoinFields,
+    ValidateFields, ValueTable, outer_scan_of,
 };
 
 use super::adapters::{GqProjectionExpr, LoweringId, Projected};
@@ -458,6 +458,36 @@ impl From<PlanError> for LowerError {
 
 type Lowers<T> = std::result::Result<T, LowerError>;
 
+/// The cut the plan declares over `node`'s input; none for a source, which
+/// has no input to hold, or a `FragmentWrite`, whose `DataSinkExec` inherits
+/// its input's emission.
+fn declared_shape(node: &PhysicalNode) -> Option<PipelineShape> {
+    let sink = matches!(node, PhysicalNode::FragmentWrite { .. });
+    (!sink && !node.inputs().is_empty()).then(|| node.shape())
+}
+
+/// `Breaker` is `EmissionType::Final` and `Streaming` is `Incremental`; any
+/// other pairing is refused, naming the node, the operator and both words.
+fn shape_agrees(
+    id: NodeId,
+    node: &str,
+    declared: PipelineShape,
+    operator: &str,
+    emission: EmissionType,
+) -> Lowers<()> {
+    let (agrees, claim) = match declared {
+        PipelineShape::Breaker => (emission == EmissionType::Final, "is a pipeline breaker"),
+        PipelineShape::Streaming => (emission == EmissionType::Incremental, "streams"),
+    };
+    if agrees {
+        return Ok(());
+    }
+    Err(OmniError::manifest_internal(format!(
+        "node {id} `{node}` {claim} in the plan's cut but `{operator}` emits {emission:?}"
+    ))
+    .into())
+}
+
 /// What an `AntiJoin` inner tree reads while the walk is inside it.
 struct OuterScope {
     slot: Arc<OuterSlot>,
@@ -537,36 +567,20 @@ impl<'l, 'a> Walk<'l, 'a> {
             .into()
     }
 
-    /// The one operator of node `id`; `AggregateExec` (not built through a
-    /// shape; `Final` while its input order mode is linear) and `ValidateExec`
-    /// (its shape chosen by the plan's checks) have their emission checked.
+    /// The one operator of node `id`, its emission checked against the cut
+    /// the plan declares over its streamed input: one fact, refused here when
+    /// the two disagree (`declared_shape`, `shape_agrees`).
     fn built(&mut self, id: NodeId, operator: impl ExecutionPlan) -> Lowers<Plan> {
         let plan: Plan = Arc::new(operator);
         let node = self.lowering.node(id)?;
-        if matches!(node, PhysicalNode::Aggregate { .. })
-            && plan.properties().emission_type != EmissionType::Final
-        {
-            return Err(OmniError::manifest_internal(format!(
-                "node {id} `Aggregate` is a pipeline breaker in the plan but `{}` emits {:?}",
+        if let Some(declared) = declared_shape(node) {
+            shape_agrees(
+                id,
+                node.name(),
+                declared,
                 plan.name(),
                 plan.properties().emission_type,
-            ))
-            .into());
-        }
-        if matches!(node, PhysicalNode::Validate { .. }) {
-            let declared = match node.shape() {
-                omnigraph_planner::PipelineShape::Breaker => EmissionType::Final,
-                omnigraph_planner::PipelineShape::Streaming => EmissionType::Incremental,
-            };
-            if plan.properties().emission_type != declared {
-                return Err(OmniError::manifest_internal(format!(
-                    "node {id} `Validate` is {:?} in the plan's cut but `{}` emits {:?}",
-                    node.shape(),
-                    plan.name(),
-                    plan.properties().emission_type,
-                ))
-                .into());
-            }
+            )?;
         }
         if matches!(
             node,
@@ -1609,5 +1623,79 @@ pub(super) fn return_order(plan: &PhysicalPlan) -> Option<Vec<String>> {
             }
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pairings `built` admits and refuses. No `.gqt` case reaches a
+    /// refusal, since every planned node agrees with its operator.
+    #[test]
+    fn a_declared_cut_must_match_the_operator_emission() {
+        let refusal = |declared, emission| {
+            shape_agrees(7, "Sort", declared, "SortExec", emission)
+                .err()
+                .map(|LowerError(error)| error.to_string())
+        };
+        assert_eq!(refusal(PipelineShape::Breaker, EmissionType::Final), None);
+        assert_eq!(
+            refusal(PipelineShape::Streaming, EmissionType::Incremental),
+            None
+        );
+        let held = refusal(PipelineShape::Streaming, EmissionType::Final).unwrap();
+        assert!(
+            held.contains("node 7 `Sort` streams in the plan's cut but `SortExec` emits Final"),
+            "{held}"
+        );
+        let leaked = refusal(PipelineShape::Breaker, EmissionType::Incremental).unwrap();
+        assert!(
+            leaked.contains(
+                "`Sort` is a pipeline breaker in the plan's cut but `SortExec` emits Incremental"
+            ),
+            "{leaked}"
+        );
+        assert!(refusal(PipelineShape::Streaming, EmissionType::Both).is_some());
+    }
+
+    /// Which nodes carry a cut: every node with an input but the sink. A
+    /// `declared_shape` that answered `None` would switch the check off.
+    #[test]
+    fn every_node_with_an_input_but_the_sink_declares_its_cut() {
+        let source = PhysicalNode::OuterReference {
+            outer_var: String::new(),
+        };
+        assert_eq!(declared_shape(&source), None);
+        let filter = PhysicalNode::Filter {
+            input: 0,
+            filters: Vec::new(),
+        };
+        assert_eq!(declared_shape(&filter), Some(PipelineShape::Streaming));
+        let sort = PhysicalNode::Sort {
+            input: 0,
+            order_by: Vec::new(),
+            fetch: None,
+            tiebreak: Vec::new(),
+        };
+        assert_eq!(declared_shape(&sort), Some(PipelineShape::Breaker));
+        let join = PhysicalNode::HashJoin {
+            probe: 0,
+            build: 1,
+            binding: String::new(),
+            fallback: None,
+        };
+        assert_eq!(declared_shape(&join), Some(PipelineShape::Streaming));
+        let sink = PhysicalNode::FragmentWrite {
+            input: 0,
+            spec: Box::new(omnigraph_planner::logical::FragmentWriteSpec {
+                table: String::new(),
+                version: None,
+                mode: LoadStmtMode::Append,
+            }),
+            max_input_bytes: 0,
+            max_workers: 1,
+        };
+        assert_eq!(declared_shape(&sink), None);
     }
 }

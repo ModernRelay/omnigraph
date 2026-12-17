@@ -31,6 +31,7 @@ change boundaries, and test ownership. Design history and proposals belong in
 | Cluster apply, serving snapshots, and writer ownership | [Control plane](control-plane.md) |
 | Bounded graph-batch ingestion | [Ingestion](ingestion.md) |
 | Model-checked protocols: the record gate and the writer fence | [TLA+ models](tla/README.md) |
+| Policy decisions and branch visibility | [Lean policy audit](lean/README.md) and [upgrade proposal](lean/lean-upgrade-proposal.md) |
 | Release, wire, storage, and dependency compatibility | [Versioning](versioning.md) |
 | Lance behaviors Omnigraph depends on, works around or forbids | [Lance compatibility fences](lance-fences.md) |
 
@@ -41,6 +42,7 @@ change boundaries, and test ownership. Design history and proposals belong in
 | Apply the testing rules and find where a test goes | [Testing](testing.md) |
 | Find the owning suite, helpers, failpoints, commands and cloud gates | [Test ownership](test-ownership.md) |
 | Keep local builds warm across features and worktrees | [Local builds](local-builds.md) |
+| Qualify takeover on real AWS S3 before a release | [Native S3 qualification](native-s3-qualification.md) |
 | Maintain HTTP naming, OpenAPI coverage, and compatibility | [HTTP API conventions](http-api.md) |
 | Understand PR and release workflows | [CI and releases](ci.md) |
 | Change required checks, repository policy, or who is requested to review | [Branch protection](branch-protection.md) |

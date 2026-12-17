@@ -917,7 +917,7 @@ async fn load_csv_reuses_endpoint_reads_and_falls_back_under_a_small_pool() {
         let source_dir = tempfile::tempdir().unwrap();
         let csv_path = source_dir.path().join("knows.csv");
         std::fs::write(&csv_path, "from,to\nAlice,Bob\nBob,Alice\n").unwrap();
-        for mode in [LoadMode::Overwrite, LoadMode::Append, LoadMode::Merge] {
+        for mode in [LoadMode::Overwrite, LoadMode::Append, LoadMode::Replace] {
             let mut counts = Vec::new();
             for budget in [3 * 1024 * 1024, 150 * 1024 * 1024] {
                 let policy = ExternalBlobPolicy::allow(vec![

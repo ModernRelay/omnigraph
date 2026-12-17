@@ -110,8 +110,8 @@ refuses a format newer than its own, so test on a copy of the graph or back it
 up first ([upgrades](operations/upgrade.md)). A client and a server must speak
 the same HTTP contract.
 
-Install a specific stable tag with `VERSION=v0.16.0` on macOS/Linux or
-`-Version v0.16.0` on Windows. Set `INSTALL_DIR` or `-InstallDir` to choose a
+Install a specific stable tag with `VERSION=v0.18.1` on macOS/Linux or
+`-Version v0.18.1` on Windows. Set `INSTALL_DIR` or `-InstallDir` to choose a
 different destination. On macOS/Linux, `ARCHIVE_SHA256=<digest>` also
 requires the downloaded archive to have that SHA256, in addition to the
 `.sha256` published beside it, so a pinned install refuses an asset replaced
@@ -122,26 +122,30 @@ binary. Check `omnigraph version` and the [release notes](../releases/).
 
 ## Client compatibility
 
-Upgrade the CLI, server, and HTTP integrations together. Omnigraph 0.14 requires
-HTTP contract `0.14`; the npm `0.13.0` clients are not compatible with it.
-Both `@modernrelay/omnigraph@0.14.0` and
-`@modernrelay/omnigraph-mcp@0.14.0` are published on npm. Install the 0.14.0
-clients alongside the 0.14 server; see the
-[SDK release](https://github.com/ModernRelay/omnigraph-ts/releases/tag/v0.14.0).
-For an existing deployment, follow the
-[0.13 → 0.14 checklist](operations/upgrade-0.14.md), including configuration
-and command replacements.
+Upgrade the CLI, server and HTTP integrations together. Compare
+`omnigraph version` with the server's `GET /healthz` response. The
+[HTTP contract](operations/server.md#http-contract) must match exactly.
+This source tree uses contract `0.15`. Omnigraph 0.18.1 speaks contract `0.14`. Neither the header nor a
+health check guarantees that the backend handling the next request supports
+every option. The 0.18.0 and 0.18.1 CLIs can **write data** during a remote
+`load --check` against a pre-0.18 server. Upgrade both ends to use the
+[validation-only routes](mutations/load-check-and-report.md#check-a-load-without-writing).
 
-The Python client is [`omnigraph`](https://pypi.org/project/omnigraph/) on
-PyPI ([source](https://github.com/ModernRelay/omnigraph-python)). Its
-major.minor is the HTTP contract it speaks, and it refuses any other; its patch
-number is its own and does not track the server's. For the 0.14 server, install
-it with `pip install "omnigraph>=0.14,<0.15"`.
+Choose an SDK by the server release it targets. Check the published package
+before installing, since SDK releases can follow the server release.
 
-You can use the released CLI, the [HTTP API](operations/server.md), or the
-server's built-in [MCP endpoint and CLI stdio bridge](operations/mcp.md)
-without any of these client packages. The MCP protocol has its own negotiation; refresh
-cached tool schemas when upgrading a client.
+| Client | Package | Where to check the target |
+|---|---|---|
+| TypeScript | [`@modernrelay/omnigraph` on npm](https://www.npmjs.com/package/@modernrelay/omnigraph) | [SDK server pin](https://github.com/ModernRelay/omnigraph-ts#server-version-pin) |
+| Python | [`omnigraph` on PyPI](https://pypi.org/project/omnigraph/) | [SDK README](https://github.com/ModernRelay/omnigraph-python#readme). Its major and minor follow the server release. The SDK has its own patch number. |
+
+For MCP, use the server's [`/mcp` endpoint or the CLI stdio bridge](operations/mcp.md).
+The npm wrapper `@modernrelay/omnigraph-mcp` ended at 0.17.1. See the
+[migration guide](https://github.com/ModernRelay/omnigraph-ts/blob/main/docs/migrating-from-omnigraph-mcp.md)
+and refresh cached tool schemas after upgrading.
+
+For a deployment still on 0.13, follow the
+[0.13 → 0.14 checklist](operations/upgrade-0.14.md) first.
 
 ## Build from source
 
@@ -187,14 +191,14 @@ omnigraph-azure-admission --help
 ```
 
 `omnigraph version` reports what the binary itself speaks, without opening a
-graph or contacting a server. For example, the `v0.16.0` release archive
+graph or contacting a server. For example, the `v0.18.1` release archive
 prints:
 
 ```text
-omnigraph 0.16.0
-internal-schema 17 (serves v14 to v17)
+omnigraph 0.18.1
+internal-schema 20 (serves v14 to v20)
 http-contract 0.14
-commit 00b8cca842f2bf009bebeefcf765672b5ff64b26
+commit d0d3d7ea56faafbd8ec3edf9993180b1239fc961
 ```
 
 `omnigraph-server --version` prints the same report under its own name, so a
@@ -204,20 +208,20 @@ CLI and a server can be compared before either connects to the other.
 
 ```json
 {
-  "version": "0.16.0",
+  "version": "0.18.1",
   "channel": "stable",
-  "commit": "00b8cca842f2bf009bebeefcf765672b5ff64b26",
+  "commit": "d0d3d7ea56faafbd8ec3edf9993180b1239fc961",
   "http_contract": "0.14",
-  "protocols": { "studio": 1, "target": 2, "credential": 2, "access": 2 },
+  "protocols": { "studio": 2, "target": 2, "credential": 2, "access": 2 },
   "internal_schema": {
-    "writes": 17,
-    "serves": [14, 17]
+    "writes": 20,
+    "serves": [14, 20]
   }
 }
 ```
 
 An edge build reports a SemVer pre-release of the package version, such as
-`0.16.0-edge+9c2b367`. Edge builds are published only while the package version
+`0.18.2-edge+a544031`. Edge builds are published only while the package version
 is above the latest stable release, so an edge version sorts after every
 published stable release and before the release it precedes. `channel` is `stable`
 or `edge` for a GitHub release archive and null for any other build. `commit`
@@ -252,8 +256,7 @@ select one of them. Use protocol 2 for the [current format](cli/targets.md).
 An incompatible change to either contract requires its discovery number to change.
 `protocols.access` identifies the `omnigraph access --json` shape: protocol 2
 uses `actor_id` in place of protocol 1's `actor`. `protocols.studio` identifies
-the [Studio link](cli/studio.md#the-link), `studio --json`, and the `home` and
-`binding` digests `target inspect --json` reports for checking a link.
+the [Studio link](cli/studio.md#the-link) and `studio --json`.
 
 Release archives from v0.14.0 on, and every `edge-<date>-<commit>` build, carry
 a build provenance attestation. When the GitHub CLI (2.49 or later) is installed

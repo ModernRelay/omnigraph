@@ -1,6 +1,7 @@
 //! Graph operations execute through one captured direct or served target.
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
@@ -15,7 +16,7 @@ use omnigraph_api_types::{
     ChangeBaselineOutput, ChangeBaselineRecord, ChangeBaselineRequest, ChangeFeedOutput, ChangeOp,
     ChangeOutput, ChangeRequest, CommitChangesOutput, CommitListOutput, CommitOutput, DiffOutput,
     EntityKind, ExportRequest, GraphDiscoveryOutput, GraphListOutput, InvokeStoredQueryRequest,
-    LoadReportOutput, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
+    LoadReportOutput, LoadStatus, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
     SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
     change_scope, commit_changes_output, commit_output, diff_output, load_executed_output,
@@ -35,7 +36,6 @@ use crate::blob_cli::{
     external_response_headers, managed_response_headers, map_embedded_blob_error,
     remote_blob_error, whole_external_uri,
 };
-use crate::cli::CliLoadMode;
 use crate::command_outcome::{EngineWrite as _, EngineWriteError};
 #[cfg(test)]
 use crate::graph_http::ApiContractError;
@@ -48,6 +48,7 @@ use crate::helpers::{
 };
 use crate::operator::InvocationConfig;
 use crate::targets::{ResolvedTarget, TargetBinding};
+use omnigraph::loader::LoadMode;
 
 /// What a load does beyond its mode: a dry run, and bounded skipping of
 /// record-level faults.
@@ -194,6 +195,73 @@ fn load_request(request: reqwest::RequestBuilder, data: String) -> reqwest::Requ
         .body(data)
 }
 
+/// Only a verified native body timeout proves that this attempt could not
+/// have created a branch or committed data. Keep the captured request and
+/// bound all attempts, discovery and receipt reads by the managed load budget.
+async fn send_load(
+    http: &GraphHttpClient,
+    request: reqwest::RequestBuilder,
+    token: Option<&str>,
+    response_limit: Option<usize>,
+) -> Result<LoadReportOutput> {
+    use omnigraph_api_types::{
+        DispositionAction, DispositionEffects, DispositionOutput, ErrorCode,
+    };
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    if response_limit.is_none() {
+        return remote_response_json_bounded(http.send(request).await?, token, response_limit)
+            .await;
+    }
+    let deadline = Instant::now() + RequestDeadline::Data.managed();
+    let mut backoffs = [Duration::from_millis(250), Duration::from_millis(500)].into_iter();
+    loop {
+        let attempt = request
+            .try_clone()
+            .ok_or_else(|| eyre!("load request body could not be retained"))?;
+        let response = timeout_at(deadline, http.send(attempt)).await??;
+        let retry_after: Vec<_> = response
+            .headers()
+            .get_all(reqwest::header::RETRY_AFTER)
+            .iter()
+            .cloned()
+            .collect();
+        let result = timeout_at(
+            deadline,
+            remote_response_json_bounded(response, token, response_limit),
+        )
+        .await?;
+        let Err(error) = &result else { return result };
+        let Some(refusal) = error.downcast_ref::<crate::helpers::RemoteErrorCli>() else {
+            return result;
+        };
+        if refusal.status != StatusCode::REQUEST_TIMEOUT
+            || refusal.output.code != Some(ErrorCode::RequestTimeout)
+            || refusal.output.disposition
+                != Some(DispositionOutput {
+                    effects: DispositionEffects::None,
+                    action: DispositionAction::Retry,
+                })
+            || refusal.output.error.trim().is_empty()
+            || !crate::command_outcome::is_plain_refusal(&refusal.output)
+        {
+            return result;
+        }
+        let Some(delay) = backoffs
+            .next()
+            .and_then(|backoff| crate::command_outcome::retry_delay(&retry_after, backoff))
+        else {
+            return result;
+        };
+        let now = Instant::now();
+        if delay >= deadline.saturating_duration_since(now) {
+            return result;
+        }
+        crate::command_outcome::settle_refused_retry();
+        sleep_until(now + delay).await;
+    }
+}
+
 fn blob_transport_error(error: color_eyre::Report) -> color_eyre::Report {
     if error.downcast_ref::<reqwest::Error>().is_some() {
         eyre!("Blob server request failed")
@@ -202,8 +270,8 @@ fn blob_transport_error(error: color_eyre::Report) -> color_eyre::Report {
     }
 }
 
-/// Why a served `load` refuses a `--set`: neither load route's request
-/// type carries a `settings` field, so a value could only be dropped.
+/// No served load route carries a `settings` field. Refuse a `--set`
+/// here so its value can never be silently dropped.
 const SETTINGS_AT_SERVED_LOAD: &str = "load takes --set only on an embedded store; \
                                        the served load routes carry no settings field";
 
@@ -1357,7 +1425,7 @@ impl GraphClient {
         branch: &str,
         from: Option<&str>,
         data: &str,
-        mode: CliLoadMode,
+        mode: LoadMode,
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<LoadReportOutput> {
@@ -1381,7 +1449,7 @@ impl GraphClient {
         branch: &str,
         from: Option<&str>,
         data: &str,
-        mode: CliLoadMode,
+        mode: LoadMode,
         settings: &[(SettingId, SettingValue)],
         options: LoadRequestOptions,
         stderr: &mut dyn Write,
@@ -1403,28 +1471,44 @@ impl GraphClient {
                     query.push(("from", from));
                 }
                 let max_rejected = options.skip_max.map(|max| max.to_string());
-                if options.check {
-                    query.push(("check", "true"));
-                }
                 if let Some(max) = &max_rejected {
                     query.push(("on_error", "skip"));
                     query.push(("max_rejected", max));
                 }
+                // A server can ignore an unknown query parameter and publish.
+                // A check must never target a route that can write.
+                let path: &[&str] = if options.check {
+                    &["load", "ndjson", "check"]
+                } else {
+                    &["load", "ndjson"]
+                };
                 let request = load_request(
                     apply_bearer_token(
                         http.request_within(
                             Method::POST,
-                            remote_url(base_url, &["load", "ndjson"], &query)?,
+                            remote_url(base_url, path, &query)?,
                             RequestDeadline::Data,
                         )?,
                         token.as_deref(),
                     ),
                     data,
                 );
-                // One attempt only. A lost response may follow a committed
-                // load or a created branch; neither can be replayed blindly.
-                let response = http.send(request).await?;
-                remote_response_json_bounded(response, token.as_deref(), *response_limit).await
+                let report = send_load(http, request, token.as_deref(), *response_limit).await?;
+                if options.check
+                    && (report.status != LoadStatus::Checked
+                        || report.commit.is_some()
+                        || report.branch_created
+                        || report.indexes_not_current.is_some()
+                        || report.index_check_error.is_some()
+                        || report.branch != branch
+                        || report.base_branch.as_deref() != from
+                        || report.mode != mode)
+                {
+                    return Err(ContradictoryReply::report(
+                        "invalid load check response. Effects are unknown. Check branch history before retrying.",
+                    ));
+                }
+                Ok(report)
             }
             GraphClient::Embedded {
                 uri: _,
@@ -1469,7 +1553,7 @@ impl GraphClient {
                         branch,
                         from,
                         &data,
-                        mode.into(),
+                        mode,
                         actor.as_deref(),
                         engine_options,
                     )
@@ -1479,7 +1563,7 @@ impl GraphClient {
                     None,
                     &outcome,
                     &session.catalog(),
-                    mode.into(),
+                    mode,
                     actor.clone(),
                 ))
             }
@@ -1492,8 +1576,8 @@ impl GraphClient {
     /// `expected_head` is the `--if-commit` compare-and-swap precondition:
     /// the write runs only if the branch head commit still equals it. A
     /// mismatch preserves typed precondition details on both transports.
-    /// The command boundary reserves exit 4 for verified remote refusals
-    /// without earlier whole-command effects.
+    /// The command boundary reserves exit 4 for verified refusals, served or
+    /// embedded, without earlier whole-command effects.
     ///
     /// A `--set` value travels in the `settings` field of `POST /mutate`.
     #[allow(clippy::too_many_arguments)]
@@ -3529,12 +3613,13 @@ mod tests {
 
         let target = IntentApiFixture::new(vec![]);
         crate::operator_routing::test_transport_scope(&[&target.origin], async {
-            let cases: [(u16, Vec<(String, String)>); 10] = [
+            let cases: [(u16, Vec<(String, String)>); 11] = [
                 (200, vec![]),
                 (200, vec![(HEADER.into(), "0.11".into())]),
                 (200, vec![(HEADER.into(), "0.12".into())]),
                 (200, vec![(HEADER.into(), "0.13".into())]),
-                (200, vec![(HEADER.into(), "0.15".into())]),
+                (200, vec![(HEADER.into(), "0.14".into())]),
+                (200, vec![(HEADER.into(), "0.16".into())]),
                 (
                     200,
                     vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
@@ -3900,7 +3985,7 @@ mod tests {
                                 "main",
                                 None,
                                 file.path().to_str().unwrap(),
-                                CliLoadMode::Append,
+                                LoadMode::Append,
                                 &[],
                                 &mut std::io::sink(),
                             )

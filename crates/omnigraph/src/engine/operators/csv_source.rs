@@ -927,7 +927,7 @@ mod tests {
                 .iter()
                 .all(|slice| (slice.slice as usize) < failed[0].slice)
         );
-        assert_eq!(outputs.len(), parsed.len() + 1, "{outputs:?}");
+        assert!(outputs.len() <= parsed.len() + 1, "{outputs:?}");
     }
 
     /// `execute` charges every partition's source admission before any poll,

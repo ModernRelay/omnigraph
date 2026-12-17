@@ -261,15 +261,30 @@ fn typed_scalar(literal: &Literal, scalar: ScalarType) -> Result<ScalarValue> {
 }
 
 /// Execute only a compiler-recorded cast, refusing failed scalar or list elements.
-pub(super) fn cast_array(array: &ArrayRef, source: &IRExpr, target: &ExprType) -> Result<ArrayRef> {
-    if !omnigraph_compiler::ir::coerce::cast_expr_allowed(source, target) {
+pub(super) fn evaluate_cast(
+    batch: &RecordBatch,
+    source: &IRExpr,
+    target: &ExprType,
+    params: &ParamMap,
+) -> Result<ArrayRef> {
+    use omnigraph_compiler::ir::coerce::{cast_allowed, cast_expr_allowed};
+
+    if !cast_expr_allowed(source, target) {
         return Err(OmniError::manifest_internal(format!(
             "invalid recorded cast from {} to {}",
             source.ty().spelling(),
             target.spelling()
         )));
     }
-    cast_recorded_array(array, source.ty(), target)
+    // Narrow directly from the values the compiler proved exact. Building
+    // a mixed list at F64 first would lose integer bits before the cast.
+    if let IRExpr::Literal(value, _) = source
+        && !cast_allowed(source.ty(), target)
+    {
+        return typed_literal_to_array(value, target, batch.num_rows());
+    }
+    let array = evaluate_expr(batch, source, params)?;
+    cast_recorded_array(&array, source.ty(), target)
 }
 
 /// A block aggregate/count is not a literal; its recorded casts only widen.

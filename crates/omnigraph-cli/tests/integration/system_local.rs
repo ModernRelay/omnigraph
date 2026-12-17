@@ -395,7 +395,7 @@ fn local_cli_ingest_creates_review_branch_and_keeps_it_readable() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&ingest_data)
             .arg("--branch")
@@ -412,7 +412,7 @@ fn local_cli_ingest_creates_review_branch_and_keeps_it_readable() {
     assert_eq!(ingest_payload["branch_created"], true);
     assert!(ingest_payload["commit"]["graph_commit_id"].is_string());
     assert!(ingest_payload["commit"]["graph_manifest_version"].is_number());
-    assert_eq!(ingest_payload["mode"], "merge");
+    assert_eq!(ingest_payload["mode"], "replace");
     assert_eq!(ingest_payload["nodes"][0]["name"], "Person");
     assert_eq!(ingest_payload["nodes"][0]["entities_loaded"], 2);
     assert_eq!(ingest_payload["total_entities"], 2);
@@ -422,7 +422,7 @@ fn local_cli_ingest_creates_review_branch_and_keeps_it_readable() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&ingest_data)
             .arg("--branch")
@@ -498,7 +498,7 @@ fn local_cli_load_from_forks_branch_and_missing_branch_errors_without_from() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&extra)
             .arg("--branch")
@@ -516,7 +516,7 @@ fn local_cli_load_from_forks_branch_and_missing_branch_errors_without_from() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&extra)
             .arg("--branch")
@@ -530,7 +530,7 @@ fn local_cli_load_from_forks_branch_and_missing_branch_errors_without_from() {
     assert_eq!(payload["branch"], "feature-load");
     assert_eq!(payload["base_branch"], "main");
     assert_eq!(payload["branch_created"], true);
-    assert_eq!(payload["mode"], "merge");
+    assert_eq!(payload["mode"], "replace");
     assert_eq!(payload["nodes"][0]["name"], "Person");
     assert_eq!(payload["nodes"][0]["entities_loaded"], 1);
     assert_eq!(payload["total_entities"], 1);
@@ -559,18 +559,31 @@ fn local_cli_load_requires_mode_flag() {
         r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#,
     );
 
-    let failure = output_failure(
-        cli()
-            .arg("load")
-            .arg("--data")
-            .arg(&extra)
-            .arg("--target")
-            .arg(graph.path()),
-    );
-    assert!(
-        String::from_utf8_lossy(&failure.stderr).contains("--mode"),
-        "clap should demand the missing --mode flag"
-    );
+    for check in [false, true] {
+        let load = || {
+            let mut command = cli();
+            command
+                .args(["load", "--data"])
+                .arg(&extra)
+                .arg("--target")
+                .arg(graph.path());
+            if check {
+                command.arg("--check");
+            }
+            command
+        };
+        let failure = output_failure(&mut load());
+        assert!(
+            String::from_utf8_lossy(&failure.stderr).contains("--mode"),
+            "clap should demand the missing --mode flag"
+        );
+        let failure = output_failure(load().args(["--mode", "merge"]));
+        let text = String::from_utf8_lossy(&failure.stderr);
+        assert!(
+            text.contains("replace") && text.contains("upsert"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -1587,7 +1600,7 @@ fn local_cli_ingest_enforces_engine_layer_policy() {
         .envs(server.credential("bruno-tok"))
         .arg("load")
         .arg("--mode")
-        .arg("merge")
+        .arg("replace")
         .arg("--target")
         .fixture_target(&server.base_url)
         .arg("--graph")
@@ -1615,7 +1628,7 @@ fn local_cli_ingest_enforces_engine_layer_policy() {
             .envs(server.credential("ragnor-tok"))
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .fixture_target(&server.base_url)
             .arg("--graph")

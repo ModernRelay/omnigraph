@@ -1,6 +1,7 @@
 # CLI reference
 
 Use `omnigraph --help` or `omnigraph <command> --help` for exact installed flags.
+Top-level help opens with how to answer a question: `schema show`, `query`, `skill show`.
 
 ## Addressing a graph
 
@@ -33,7 +34,7 @@ at `URI`: a read falls through to the base where the target has no object of its
 own, every write lands in the target, and the base is never written. Both are
 local directories or `s3://` prefixes of one endpoint (an S3 pair reads the
 standard `AWS_*` environment, and the clone's `s3://` prefix is named inline as
-the target, the one inline `s3://` graph the CLI admits); a target that contains
+the target); a target that contains
 its base, or lies inside it, is refused, also when the two `s3://` bucket names
 address one bucket or the target's bucket holds a copy of the base under the
 base's key. An `s3://` target or base must name one object key in one
@@ -63,15 +64,15 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `init` | Create an empty graph from a `.pg` schema | direct |
 | `catalogue` | Query this binary's engine registries with `-e` or `--query`; optional `--json` | local, no operator config or graph storage |
 | `query` | Run a read query, or a branch read (`branch list`, `diff`, `merge-base`, `merge … dry run`), `show`, or `explain` statement | direct or served |
-| `mutate` | Run an insert/update/delete query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create` (refused with `branch_exists` when a branch holds the name), `branch delete` (also removes a [not-ready branch](../branching/index.md#branch-workflow) and finishes a pending retirement), `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |
-| `load` | Load graph JSONL in `overwrite`, `append`, or `merge` mode | direct or served |
+| `mutate` | Run a mutation query (`as commit` leaves it unpublished; `as unattached branch [on "<id>"]` records a snapshot that never publishes), or a `branch create` (refused with `branch_exists` when a branch holds the name), `branch delete` (also removes a [not-ready branch](../branching/index.md#branch-workflow) and finishes a pending retirement), `branch merge`, `commit publish`, `commit drop`, or [`load csv`](../mutations/index.md#csv-loading) statement | direct or served |
+| `load` | Load graph JSONL in `overwrite`, `append`, `upsert` or `replace` mode | direct or served |
 | `blob get/stat/put/clear` | Read, inspect, replace or clear one Blob cell | direct or served |
 | `branch create/list/delete/merge/diff/merge-base` | Manage graph branches; `create --from-commit` starts a branch at a commit, `list --detailed` adds each branch's head, start, times, writer epoch and whether the process holds it, `merge --as-commit` leaves the merge unpublished, `merge --dry-run` reports the outcome or conflicts and writes nothing, `diff` reviews what a branch changed since its merge base, `merge-base` prints that base | direct or served |
 | `snapshot` | Show a branch snapshot: `internal_schema_version`, `graph_manifest_version`, and the datasets of one captured graph version | direct or served |
 | `commit list/show/changes/publish/drop` | Inspect history (`list --limit`/`--page-token` for one page of it, `list --unpublished` for a branch's unpublished commits, `list --unattached` for its live unattached snapshots; the two flags exclude each other and paging) or one commit's entity changes; publish an unpublished commit onto its recorded target branch (an unattached snapshot refuses with `unattached_cannot_publish`), or drop it (an unattached snapshot takes every descendant with it); `publish` and `drop` take `--as`, the reads refuse it | direct or served |
 | `diff` | Net entity changes between two points: branches or commit ids (`--from`, `--to`) | direct or served |
 | `changes poll/baseline` | Consume a branch change feed or establish a new baseline | direct or served |
-| `export` | Stream a branch as JSONL | direct or served |
+| `export` | Stream a branch as JSONL, for backup or moving a graph; query to answer a question | direct or served |
 | `schema show` | Read the accepted schema | direct or served |
 | `schema apply` | Apply a schema to a standalone graph | direct |
 | `schema plan` | Preview a schema migration | direct |
@@ -97,13 +98,13 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `config recover-operations --source DIR` | Preserve legacy folder lifecycle evidence; no operation submission | profile, local evidence |
 | `access` | Say who you are at a target and which actions its policy grants, graph-wide and on a branch ([access](targets.md#what-you-may-do-at-a-target)) | direct, server or managed |
 | `mcp` | Relay an agent's stdio MCP to the target's `/mcp` with its resource credential, bound to one graph; write tools need `--write` ([stdio agents](../operations/mcp.md#connect-a-stdio-agent)) | server or managed |
-| `studio` | Open Omnigraph Studio on a server target through an `omnigraph-studio://open` link and print it; no request or credential; `--json` adds the `binding` and `home` digests ([Open Studio](studio.md)) | server |
+| `studio` | Open Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link that names the graph by its address, and print it; no request or credential; `--json` adds the target and graph ([Open Studio](studio.md)) | server or managed |
 | `alias` | Invoke a personal stored-query alias bound to one target | served |
 | `organization list` | List the organizations you are an active member of, marking the profile's ([your organizations](managed-team.md#find-your-organizations)) | profile |
 | `organization members/invitations` | List members, set service roles, offboard and manage invitations; see [team access](managed-team.md) | profile |
 | `organization m2m-applications list/create/secret rotate/delete` | List, create and delete M2M applications; deliver and rotate their client secrets only to a file ([M2M applications](managed-m2m-applications.md)) | profile |
 | `skill export/show` | Export the agent skill built into this binary, or print one of its files ([matching skill](index.md#give-an-agent-the-matching-skill)) | local |
-| `version` | Print the package version, HTTP contract and storage formats; `--json` includes `version`, `http_contract`, `protocols` (`studio: 1`, `target: 2`, `credential: 2`, `access: 2`) and `internal_schema` (`writes`, `serves`) ([Verify](../install.md#verify)) | local |
+| `version` | Print the package version, HTTP contract and storage formats; `--json` includes `version`, `http_contract`, `protocols` (`studio: 2`, `target: 2`, `credential: 2`, `access: 2`) and `internal_schema` (`writes`, `serves`) ([Verify](../install.md#verify)) | local |
 
 ## Query inputs and output
 
@@ -179,11 +180,11 @@ rows share one pinned snapshot; use that id for a later conditional mutation. A 
 returns `ranking` on that document, and in the `--format jsonl` metadata line too
 ([what a ranked read reports](../search/index.md#what-a-ranked-read-reports)).
 
-Successful `mutate --json` and `load --json` responses include `commit`, the exact commit published by
-that attempt: `graph_commit_id`, optional `graph_branch`, `graph_manifest_version`, optional parent and
-merged-parent ids, optional `actor_id`, and `created_at` in Unix microseconds. A successful mutation
-that changes no entities returns `"commit": null`. On every target `load --json` prints the body of
-`POST /graphs/{id}/load/ndjson`, with the write's `actor_id` and a `base_branch` that is `null` without `--from`.
+For `mutate --json` and `load --json`, a published `commit` includes `graph_commit_id`,
+`graph_manifest_version`, `created_at` in Unix microseconds and optional `graph_branch`,
+parent and merged-parent ids and `actor_id`. No-op mutations, checks and loads that reject
+every record return `"commit": null`. The [load report](../mutations/load-check-and-report.md#the-load-report)
+includes `actor_id` and `base_branch` (`null` without `--from`) on all targets.
 
 `--json`, read `--format json`, and read `--format toon` preserve structured errors on stdout. `--format toon` encodes the same error document as `--format json`. Data-write and read failures
 report [whole-command outcomes and exits](../operations/troubleshooting.md#failed-data-write-commands); a refused command line exits 64.
@@ -228,24 +229,24 @@ address. See [storage upgrade](../operations/upgrade.md#storage-upgrade).
 
 ## Load modes
 
-`load --mode` is required:
-
 | Mode | Existing entities | Typical use |
 |---|---|---|
 | `overwrite` | Each node or edge type represented in the batch is replaced; other types remain | Initial load or import of a complete export |
 | `append` | Kept; duplicate IDs fail | Strict batch insertion |
-| `merge` | Updated by ID | Idempotent synchronization |
+| `upsert` | Only supplied properties change | Partial keyed edits |
+| `replace` | Omitted nullable properties become null | Complete row replay by id |
 
-`--branch <NAME>` selects an existing branch. Add `--from <BASE>` to create a
-missing branch from an explicit base. Overwrite is destructive and may require
-`--yes` for non-local storage.
+`--branch <NAME>` selects a branch. Add `--from <BASE>` to create it if missing.
+Overwrite is destructive and may require `--yes` for non-local storage.
 
-For a managed cluster target, `load --target NAME --graph <ID>` uses the separate
-cached data credential. It requires `change`, plus `branch_create` when
-`--from` is present. Managed loads bound input to 32 MiB, responses to 8 MiB,
-and one request to 300 seconds; uncertain writes are never automatically
-retried. See [managed bulk loading](managed-data.md#bulk-loading) for limits,
-permissions, ordinary addressing, and reconciliation.
+**Upgrade the CLI and server before [checking a remote load](../mutations/load-check-and-report.md#check-a-load-without-writing).**
+The 0.18.0 and 0.18.1 CLIs can publish the batch on servers older than 0.18.0.
+The updated CLI sends remote `--check` requests only to `POST /graphs/{graph_id}/load/ndjson/check`.
+Servers through 0.18.1 refuse this route without writing.
+
+[Managed loads](managed-data.md#bulk-loading) use the cached data credential and require
+`change`, plus `branch_create` when `--from` would create a branch. Limits are 32 MiB of
+input, 8 MiB of response and 300 seconds per request. The CLI never retries uncertain writes.
 
 Diffs, branch review and change feeds: [Changes, Diffs and Change Feeds](../branching/changes.md).
 

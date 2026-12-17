@@ -6,11 +6,9 @@ finishes it is in [recovery.md](recovery.md)
 
 Every successful graph-content write has one visibility point: a conditional
 `__manifest` publication. Table effects happen earlier, but as detached Lance
-commits of the pinned base that nothing references until that publication
-([RFC 0067](../rfcs/0067-detached-table-commits.md)). A detached commit is
+commits of the pinned base that nothing references until that publication. A detached commit is
 the table's version for its whole life: nothing replays it onto the table's
-linear history, and a graph table's linear HEAD stays at its creation version
-([RFC: Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md)).
+linear history, and a graph table's linear HEAD stays at its creation version.
 
 ## The protocol
 
@@ -487,11 +485,10 @@ head, so an update or delete reads its rows as they are when it publishes,
 the write a caller resubmitting the request would make. A caller whose write
 must apply to the head it read names it (`--if-commit`), and a moved head is
 then a terminal `PreconditionFailed`. A later attempt of a write that selects
-existing rows (an update, a delete, an overwrite load, a Blob write) that sees
+existing rows (an upsert, an update, a delete, an overwrite load or a Blob write) that sees
 a branch incarnation or accepted schema other than its first attempt saw
 returns `ReadSetChanged` for that member (`WriteAttempt::admit`): the request
-no longer means what it meant. An insert-only mutation and an append or merge
-load go on. The next attempt holds the branch's writer
+no longer means what it meant. Inserts, replacements and append loads can retry. The next attempt holds the branch's writer
 gates, the shared schema permit and the branch gate, from its
 capture through its publication (`db::reprepare::PreEffectReprepares`, the
 one owner of the mutation, load and Blob write loops). Every publisher on the
@@ -516,7 +513,7 @@ makes every request for the exclusive side wait (a branch create, a schema
 apply and a system-column upgrade among them), and the schema gate is fair: while such a
 request waits, new shared requests wait behind it, so writers on every branch
 wait too. Each wait lasts one preparation, as a branch merge's planning under
-the same permit already does. For a large merge load on object storage that
+the same permit already does. For a large keyed load on object storage that
 can be seconds.
 
 Optimize captures its write authority before it takes the shared schema,
@@ -748,8 +745,8 @@ Existing-table constructive transactions stage independently with bounded
 concurrency. The `stage_write_concurrency` session setting (`process` scope,
 range `1..=64`; process default `OMNIGRAPH_LOAD_CONCURRENCY`, an invalid or
 `0` value refusing startup instead of running the default) selects that
-width for both Load and
-ordinary insert/update mutations (default 8), and inside one `load csv`
+width for both loads and constructive mutations
+(default 8), and inside one `load csv`
 overwrite the number of Lance writers (`TableStore::stage_overwrite_batches`
 cuts the batches at Lance's file target into contiguous chunks, runs one
 `execute_uncommitted` per chunk with that many in flight, and joins the
@@ -765,8 +762,8 @@ Delete transactions remain serial. The setting changes only
 fragment preparation: every participant still commits detached and crosses
 one graph-manifest publication.
 
-The D2 rule keeps one mutation query constructive (insert/update) or
-destructive (delete), never both. Compose mixed work through separate
+The D2 rule keeps one mutation query constructive (insert, upsert, replace
+or update) or destructive (delete). Compose mixed work through separate
 mutations, or through a branch when a later merge must expose one combined
 result.
 
@@ -805,7 +802,7 @@ exact-`id`, filter-bearing MergeInsert adapter:
 - one table's keyed input is bounded to 8,192 rows and the effective
   `write_max_bytes` (default 32 MiB) before its data is staged.
 
-Insert/update mutations and keyed Append/Merge loads also cap the sum of
+Constructive mutations and incremental loads also cap the sum of
 retained row data across tables at `write_max_bytes`
 (`retained keyed batch bytes per operation`). Admission starts with
 `get_array_memory_size`, subtracting only typed logical Blob payload buffer
@@ -883,6 +880,23 @@ shape are proven. Branch merge accepts the shortcut only across a complete,
 contiguous, structurally valid history. The certificate is an optimization
 capability, not an authenticity mechanism; unfamiliar or cleaned history falls
 back to the general merge.
+
+### Keyed input and omitted properties
+
+The write contract (`write:1`, `write:2` and `write:5`) distinguishes an
+absent field from an explicit null. The loader and mutation executor record
+presence before normalizing sparse input. `exec::upsert` selects missing
+cells by exact id from the attempt’s pinned table. Ordered statements first
+consult the pending row. A full input avoids this lookup. Load records share
+a probe unless they replace different sets of Blob columns, so a replacement
+never reads the Blob it discards. Required fields are checked on the result.
+A whole-row fill refuses a stored external reference before payload I/O.
+
+The final image goes through the ordinary judge and one staged transaction
+per table. Strict inserts check earlier pending rows. When another statement
+makes the table use the upsert adapter, one batched probe of the original
+strict ids checks the pinned base too. A retry recomputes the fill and the
+probes. A single node upsert can use the column patch below on a match.
 
 ### Column-patch updates
 

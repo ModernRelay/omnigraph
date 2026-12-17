@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::Path;
 
 /// Build serving settings from a cluster directory's applied revision
-/// (RFC-005 §D2): graphs at their recorded roots, stored queries from verified
+/// (RFC 0005): graphs at their recorded roots, stored queries from verified
 /// catalog blob content, policy bundles from blob paths with their applied
 /// bindings. Always multi-graph routing.
 pub(crate) async fn load_cluster_settings(
@@ -1258,6 +1258,51 @@ mod tests {
         assert_eq!(
             hex,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[tokio::test]
+    async fn admitted_startup_accepts_applied_invariants() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("cluster.yaml"),
+            "version: 1\npolicies:\n  management:\n    file: policy.yaml\n    applies_to: [cluster]\n").unwrap();
+        fs::write(
+            dir.path().join("policy.yaml"),
+            "version: 1\ninvariants: [no_indirect_reads]\nrules: []\n",
+        )
+        .unwrap();
+        let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);
+        omnigraph_cluster::apply_deployment(dir.path(), None, &caller, |_, _, _| {})
+            .await
+            .unwrap();
+        let settings =
+            super::load_server_settings(Some(&dir.path().to_owned()), None, false, false)
+                .await
+                .unwrap();
+        let ServerConfigMode::Multi {
+            graphs,
+            config_path,
+            server_policy,
+            ..
+        } = settings.mode;
+        let state = super::open_multi_graph_state_admitted(
+            graphs,
+            Vec::new(),
+            server_policy.as_ref(),
+            config_path,
+            false,
+            settings.cluster_admission,
+        )
+        .await
+        .unwrap();
+        let snapshot = state.routing.registry.snapshot_ref();
+        assert!(
+            snapshot
+                .server_policy
+                .as_ref()
+                .unwrap()
+                .invariants()
+                .contains(&omnigraph_policy::PolicyInvariant::NoIndirectReads)
         );
     }
 

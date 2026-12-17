@@ -119,12 +119,80 @@ async fn deployment_policies(
             return AppliedPolicies::load_optional(store, state).await;
         }
     }
-    if let DeploymentCaller::StorageOwner { .. } = caller {
-        return AppliedPolicies::load_optional(store, state).await;
+    let applied = match caller {
+        DeploymentCaller::StorageOwner { .. } => {
+            AppliedPolicies::load_optional(store, state).await?
+        }
+        DeploymentCaller::AuthenticatedIdentity(identity) => {
+            let policies = AppliedPolicies::load(store, state).await?;
+            policies.check_deployment(identity.actor(), state, bundle)?;
+            policies
+        }
+    };
+    if !pristine_bootstrap_state(state) {
+        policy_analysis::enforce_captured(bundle, Some((state, &applied)))?;
     }
-    let applied = AppliedPolicies::load(store, state).await?;
-    applied.check_cluster(caller.actor().unwrap())?;
     Ok(applied)
+}
+
+/// A failed first installation can install the cluster freeze before
+/// creating all graphs. Only fresh attempts at the exact same input can
+/// finish that baseline. Losing any receipt or admitting another input
+/// ends the exception. No receipt conveys authority to deploy.
+pub(crate) fn unfinished_initial_graphs<'a>(
+    state: &'a ClusterState,
+    bundle: &CapturedDeployment,
+) -> Result<BTreeSet<&'a str>, Diagnostic> {
+    let results = state.deployment_results.as_deref().unwrap_or_default();
+    let Some(first) = results.first() else {
+        return Ok(BTreeSet::new());
+    };
+    if state.outstanding.is_some()
+        || state.applied_revision.config_digest.is_some()
+        || state.next_sequence != Some(results.len() as u64 + 1)
+        || !first.base.resource_digests.is_empty()
+        || !first.base.schema_contracts.is_empty()
+        || !first.base.graph_roots.is_empty()
+    {
+        return Ok(BTreeSet::new());
+    }
+    let mut revision = 0;
+    for (index, result) in results.iter().enumerate() {
+        if DeploymentId::parse(&result.id)?.sequence != index as u64 + 1
+            || result.base.result_revision != revision
+            || result.converged
+            || result.config_digest.is_some()
+            || result.input_digest != first.input_digest
+        {
+            return Ok(BTreeSet::new());
+        }
+        revision = result.result_revision;
+    }
+    if state.applied_revision.result_revision != Some(revision)
+        || bundle.input_digest()? != first.input_digest
+    {
+        return Ok(BTreeSet::new());
+    }
+    Ok(first
+        .graphs
+        .keys()
+        .filter(|graph| {
+            !state
+                .applied_revision
+                .resources
+                .contains_key(&graph_address(graph))
+                && results.iter().all(|result| {
+                    matches!(
+                        result.graphs.get(*graph),
+                        Some(
+                            GraphDeploymentResult::NotAttempted
+                                | GraphDeploymentResult::Refused { .. }
+                        )
+                    )
+                })
+        })
+        .map(String::as_str)
+        .collect())
 }
 
 // Before first convergence there is no applied management policy. Only the
@@ -160,6 +228,42 @@ async fn lookup_policies(
         }
     }
     policies(store, state, caller).await
+}
+
+/// A deployer needs the target and sequence before submitting, and may
+/// observe its own retries. Recovery separately requires owner authority.
+async fn authorize_observation(
+    store: &ClusterStore,
+    state: &ClusterState,
+    caller: &DeploymentCaller,
+    id: Option<&str>,
+) -> Result<(), Diagnostic> {
+    if let DeploymentCaller::AuthenticatedIdentity(identity) = caller
+        && !identity.has_bootstrap_authority()
+    {
+        let policy = AppliedPolicies::load(store, state).await?;
+        if policy.deployment_authority(identity.actor())? == PolicyAction::Deploy
+            && let Some(id) = id
+            && !initiated_by(state, id, identity)
+            // A poll may race acceptance or lose the sequence to another
+            // submitter. Only an exact retained match carries a payload.
+            && !matches!(
+                lookup(state, id)?,
+                DeploymentLookup::NotRecorded
+                    | DeploymentLookup::DifferentLedger
+                    | DeploymentLookup::IdentityMismatch
+                    | DeploymentLookup::ResultExpired { .. }
+            )
+        {
+            return Err(refusal(
+                "policy_denied",
+                "only a cluster owner or the authenticated initiator may inspect a recorded deployment",
+            ));
+        }
+    } else {
+        lookup_policies(store, state, caller, id).await?;
+    }
+    Ok(())
 }
 
 fn graph_ids(state: &ClusterState) -> Vec<String> {
@@ -210,7 +314,7 @@ async fn deployment_status_in_store(
 ) -> Result<DeploymentStatus, Diagnostic> {
     let (state, _) = read_existing(&store).await?;
     require_deployment_ledger(&state)?;
-    lookup_policies(&store, &state, caller, id).await?;
+    authorize_observation(&store, &state, caller, id).await?;
     let mut observations = store.observations();
     let mut diagnostics = Vec::new();
     store
@@ -232,9 +336,9 @@ async fn deployment_status_in_store(
 }
 
 /// Read one durable invocation without disclosing the current cluster status.
-/// Current management permission or the exact authenticated initiating actor
-/// authorizes this receipt only. Missing/expired ownership evidence grants no
-/// fallback permission, and storage-owner attribution is never authentication.
+/// Only an owner or the authenticated initiator may read a retained payload.
+/// A current deployer may also observe outcomes without a payload. Expired
+/// evidence and storage-owner attribution never prove who initiated a request.
 pub async fn deployment_receipt(
     root: &str,
     id: &str,
@@ -260,6 +364,24 @@ async fn deployment_receipt_in_store(
 ) -> Result<(DeploymentLookup, u64), Diagnostic> {
     let (state, _) = read_existing(&store).await?;
     require_deployment_ledger(&state)?;
+    // The original initiator can still fetch this exact retained receipt
+    // after revocation. All other polls require current authority.
+    if !initiated_by(&state, id, identity) {
+        authorize_observation(
+            &store,
+            &state,
+            &DeploymentCaller::AuthenticatedIdentity(identity.clone()),
+            Some(id),
+        )
+        .await?;
+    }
+    Ok((
+        lookup(&state, id)?,
+        state.applied_revision.result_revision.unwrap(),
+    ))
+}
+
+fn initiated_by(state: &ClusterState, id: &str, identity: &IdentityAuthorization) -> bool {
     let authority = state
         .outstanding
         .as_ref()
@@ -273,21 +395,10 @@ async fn deployment_receipt_in_store(
                 .find(|result| result.id == id)
                 .map(|result| &result.authority)
         });
-    if !authority.is_some_and(|authority| {
+    authority.is_some_and(|authority| {
         authority.kind == AuthorityKind::AuthenticatedIdentity
             && authority.actor.as_deref() == Some(identity.actor())
-    }) {
-        policies(
-            &store,
-            &state,
-            &DeploymentCaller::AuthenticatedIdentity(identity.clone()),
-        )
-        .await?;
-    }
-    Ok((
-        lookup(&state, id)?,
-        state.applied_revision.result_revision.unwrap(),
-    ))
+    })
 }
 
 fn lookup(state: &ClusterState, requested: &str) -> Result<DeploymentLookup, Diagnostic> {
@@ -613,6 +724,7 @@ pub(super) async fn bootstrap_ledger(
             &BTreeMap::new(),
             &id,
             &input_digest,
+            None,
         ))
         .await?;
         Ok::<_, Diagnostic>(state)
@@ -960,7 +1072,9 @@ fn validate_bundle_with_root(
             }
         }
     }
-    Ok(())
+    // Source-only validation cannot compare two deployments, but it can
+    // reject an unsafe initial configuration or an untrusted captured bundle.
+    policy_analysis::enforce_captured(bundle, None)
 }
 
 pub(crate) fn preview_deployment_scope(
@@ -1067,7 +1181,10 @@ fn affected_graphs(
     graphs
 }
 
-fn source_for<'a>(bundle: &'a DeploymentBundle, address: &str) -> Result<&'a str, Diagnostic> {
+pub(super) fn source_for<'a>(
+    bundle: &'a DeploymentBundle,
+    address: &str,
+) -> Result<&'a str, Diagnostic> {
     bundle
         .resources
         .get(address)
@@ -1505,7 +1622,7 @@ pub async fn prepare_deployment_preview(
     admission: &ClusterAdmission,
     caller: &DeploymentCaller,
 ) -> Result<DeploymentPreview, Diagnostic> {
-    let (store, state, cas, affected_graphs) =
+    let (store, state, cas, affected_graphs, _) =
         capture_deployment_preview(bundle, admission, caller).await?;
     let serving = serve::preview_snapshot_with_store(&store, bundle, &affected_graphs, state, cas)
         .await
@@ -1520,7 +1637,16 @@ async fn capture_deployment_preview(
     bundle: &CapturedDeployment,
     admission: &ClusterAdmission,
     caller: &DeploymentCaller,
-) -> Result<(ClusterStore, ClusterState, String, Vec<String>), Diagnostic> {
+) -> Result<
+    (
+        ClusterStore,
+        ClusterState,
+        String,
+        Vec<String>,
+        AppliedPolicies,
+    ),
+    Diagnostic,
+> {
     if bundle.canonical_root() != admission.canonical_root() {
         return Err(refusal(
             "cluster_admission_root_mismatch",
@@ -1548,7 +1674,7 @@ async fn capture_deployment_preview(
     for graph in &affected_graphs {
         authorize_graph_change(&state, bundle, caller, &policy, graph)?;
     }
-    Ok((store, state, cas, affected_graphs))
+    Ok((store, state, cas, affected_graphs, policy))
 }
 
 /// Observe a captured deployment through the serving owner's existing handles.
@@ -1560,7 +1686,7 @@ pub async fn plan_captured_deployment(
     caller: &DeploymentCaller,
     live_graphs: &BTreeMap<String, std::sync::Arc<Omnigraph>>,
 ) -> Result<PlanOutput, Diagnostic> {
-    let (store, state, cas, affected) =
+    let (store, state, cas, affected, policy) =
         capture_deployment_preview(bundle, admission, caller).await?;
     // Verify the same control payloads and candidate bindings used by preview.
     // This projection reads no graph datasets or source paths on the client.
@@ -1570,6 +1696,7 @@ pub async fn plan_captured_deployment(
     let mut changes =
         crate::diff::diff_state_resources(&state.applied_revision.resources, &bundle.resources);
     let mut diagnostics = Vec::new();
+    let mut review = policy_analysis::PolicyReview::new(&policy, &state, bundle, caller);
     for graph in &affected {
         if !state
             .applied_revision
@@ -1626,8 +1753,26 @@ pub async fn plan_captured_deployment(
             }
             change.migration = Some(migration);
         }
+        if bundle.resources.contains_key(&graph_address(graph)) {
+            review.observe(graph, db).await;
+        }
     }
     annotate_plan_changes(&store, Some(&state), &mut changes, diagnostics.first())?;
+    if !has_errors(&diagnostics) {
+        review.finish(&mut diagnostics);
+        // Cedar compilation and evaluation are CPU work. Keep the serving
+        // executor available while the bounded, already captured input is checked.
+        let bundle = bundle.clone();
+        diagnostics.extend(
+            tokio::task::spawn_blocking(move || {
+                let mut findings = Vec::new();
+                policy_analysis::captured(&bundle, &mut findings);
+                findings
+            })
+            .await
+            .map_err(|e| refusal("policy_analysis_failed", e.to_string()))?,
+        );
+    }
     let mut dependencies = BTreeSet::new();
     for (address, resource) in &bundle.resources {
         match resource_kind(address) {
@@ -1833,7 +1978,7 @@ async fn apply_direct_bundle(
         let (state, _) = read_existing(&store).await?;
         let found = lookup(&state, id)?;
         if !matches!(found, DeploymentLookup::NotRecorded) {
-            lookup_policies(&store, &state, caller, Some(id)).await?;
+            authorize_observation(&store, &state, caller, Some(id)).await?;
             verify_recorded_input(&state, id, &bundle)?;
             return Ok(found);
         }
@@ -1853,7 +1998,7 @@ async fn apply_direct_bundle(
             if let Some(id) = requested_id
                 && !matches!(lookup(state, id)?, DeploymentLookup::NotRecorded)
             {
-                lookup_policies(&store, state, caller, Some(id)).await?;
+                authorize_observation(&store, state, caller, Some(id)).await?;
                 verify_recorded_input(state, id, &bundle)?;
                 return Err(refusal(
                     "deployment_changed",
@@ -1863,7 +2008,7 @@ async fn apply_direct_bundle(
             let id = deployment_id_at(state, requested_id)?;
             prepared = Some(Box::pin(prepare_deployment(
                 &store, &bundle, caller, (state.clone(), cas.to_owned()),
-                &BTreeMap::new(), &id, &input_digest,
+                &BTreeMap::new(), &id, &input_digest, None,
             )).await?);
             Ok(())
         },
@@ -2009,7 +2154,7 @@ pub(super) async fn execute_captured_deployment_in_store(
     if let Some(id) = requested_id {
         let existing = lookup(&before, id)?;
         if !matches!(existing, DeploymentLookup::NotRecorded) {
-            lookup_policies(store, &before, caller, Some(id)).await?;
+            authorize_observation(store, &before, caller, Some(id)).await?;
             let recorded_digest = before
                 .outstanding
                 .as_ref()
@@ -2044,6 +2189,7 @@ pub(super) async fn execute_captured_deployment_in_store(
         live_graphs,
         &id,
         &input_digest,
+        None,
     )
     .await?;
     *effects_started = true;
@@ -2275,6 +2421,7 @@ async fn prepare_deployment(
     live_graphs: &BTreeMap<String, std::sync::Arc<Omnigraph>>,
     id: &str,
     input_digest: &str,
+    plan_diagnostics: Option<&mut Vec<Diagnostic>>,
 ) -> Result<PreparedDeployment, Diagnostic> {
     let (mut state, cas) = captured_state;
     require_deployment_ledger(&state)?;
@@ -2300,6 +2447,11 @@ async fn prepare_deployment(
             "new deployment must use this ledger's exact next sequence",
         ));
     }
+    // Only a plan inspects live forks. Keep observations private until
+    // every affected graph and the complete preparation have succeeded.
+    let mut review = plan_diagnostics
+        .as_ref()
+        .map(|_| policy_analysis::PolicyReview::new(&policy, &state, bundle, caller));
     let (graphs, migrations) = Box::pin(prepare_graphs(
         store,
         &state,
@@ -2308,6 +2460,7 @@ async fn prepare_deployment(
         &policy,
         live_graphs,
         &effects,
+        review.as_mut(),
     ))
     .await?;
     let authorization = DeploymentAuthorization {
@@ -2336,6 +2489,9 @@ async fn prepare_deployment(
     });
     reserve_completion(&mut state, bundle)?;
     validate_state(&state)?;
+    if let (Some(review), Some(diagnostics)) = (review, plan_diagnostics) {
+        review.finish(diagnostics);
+    }
     Ok(PreparedDeployment {
         state,
         cas,
@@ -2353,7 +2509,7 @@ pub async fn preflight_deployment(
     let store = ClusterStore::for_storage_root(bundle.canonical_root())?;
     validate_bundle(bundle, &store.canonical_root()?)?;
     let snapshot = store.read_state(&mut store.observations()).await?;
-    preflight_deployment_at(bundle, caller, snapshot, &store).await
+    preflight_deployment_at(bundle, caller, snapshot, &store, None).await
 }
 
 pub(crate) async fn preflight_deployment_at(
@@ -2361,6 +2517,7 @@ pub(crate) async fn preflight_deployment_at(
     caller: &DeploymentCaller,
     snapshot: crate::store::StateSnapshot,
     store: &ClusterStore,
+    plan_diagnostics: Option<&mut Vec<Diagnostic>>,
 ) -> Result<BTreeMap<String, SchemaMigrationPlan>, Diagnostic> {
     validate_bundle(bundle, &store.canonical_root()?)?;
     let state = match snapshot.state {
@@ -2390,6 +2547,7 @@ pub(crate) async fn preflight_deployment_at(
         &BTreeMap::new(),
         &id,
         &input_digest,
+        plan_diagnostics,
     )
     .await?;
 
@@ -2404,6 +2562,7 @@ async fn prepare_graphs(
     policy: &AppliedPolicies,
     live_graphs: &BTreeMap<String, std::sync::Arc<Omnigraph>>,
     effects: &[AuthorizedEffect],
+    mut review: Option<&mut policy_analysis::PolicyReview>,
 ) -> Result<
     (
         BTreeMap<String, GraphDeployment>,
@@ -2590,6 +2749,9 @@ async fn prepare_graphs(
             migrations.insert(graph.clone(), migration);
         } else {
             entry.observed_manifest_version = snapshot.graph_manifest_version();
+        }
+        if let Some(review) = review.as_deref_mut() {
+            review.observe(&graph, &db).await;
         }
         graphs.insert(graph, entry);
     }
