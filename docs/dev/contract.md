@@ -213,7 +213,7 @@ Operation names are those of the shared inventory in
 
 | Kind | Operations |
 |---|---|
-| `read` | `query`, `query invoke` of a stored read, `queries list`, `export`, `blob get`, `blob stat`, `schema show`, `schema plan`, `lint`, `snapshot`, `index status`, `commit list`, `commit show`, `commit changes`, `diff`, `branch list`, `branch diff`, `branch merge base`, `changes poll`, `changes baseline` |
+| `read` | `query`, `query invoke` of a stored read, `queries list`, `export`, `fingerprint` (embedded Rust), `blob get`, `blob stat`, `schema show`, `schema plan`, `lint`, `snapshot`, `index status`, `commit list`, `commit show`, `commit changes`, `diff`, `branch list`, `branch diff`, `branch merge base`, `changes poll`, `changes baseline` |
 | `write` | `mutate`, `query invoke` of a stored mutation, `load`, `blob put`, `blob clear`, `commit publish`; a mutation written `as commit` or `as unattached branch` stores its commit on no branch |
 | `merge` | `branch merge` |
 | `schema` | `schema apply` |
@@ -370,7 +370,7 @@ and where a wait is long today is in `D7` and `D8`.
 
 | Pair | One side is refused when |
 |---|---|
-| `read+schema`, `read+branch`, `read+maintain`, `read+reclaim` | An export or a `changes baseline` runs beside a schema apply, a branch create or delete, `optimize` or `cleanup`: each refuses the other. Two exports refuse each other `D7` |
+| `read+schema`, `read+branch`, `read+maintain`, `read+reclaim` | An export, `fingerprint` or `changes baseline` and a schema apply, a branch create or delete, `optimize` or `cleanup` refuse each other. Only one of those three reads can run at a time on a root in one process `D7` |
 | `read+reclaim` | The read names a commit that `cleanup` removes `G5` |
 | `write+schema` | The write selects rows and was prepared on the old schema `D8` |
 | `write+branch` | The write lands after its branch was deleted |
@@ -430,7 +430,9 @@ the guide has the full rules and this page keeps the promise.
    identity, a whole node with the properties it had then. A read that names
    a property that did not exist at that commit, added later or dropped and
    created again as a new identity, is refused before it runs, naming the
-   commit `G16`.
+   commit `G16`. A fingerprint checks historical access through today's
+   catalog and describes the complete schema accepted at the selected
+   commit. It refuses the read if that schema is unavailable.
 4. `read:4` `nearest` takes the number of targets `k` and a declared
    `recall` target, applies the query's filters before it ranks, and says
    whether it searched everything (`exhaustive`); only a result that is not
@@ -456,7 +458,10 @@ the guide has the full rules and this page keeps the promise.
    A change is the net change of its commit against its first parent: the
    entity after an insert, before and after an update, before a delete.
 6. `read:6` Any two commits can be compared, except across a schema change
-   over tables that hold rows, which is refused.
+   over tables that hold rows, which is refused. A fingerprint independently
+   describes one commit. Under the same algorithm, equal accepted schemas,
+   logical IDs, typed values and directed endpoints give equal graph digests
+   even on different roots. External Blobs compare by reference.
 7. `read:7` `changes baseline` returns an exact snapshot of one commit and a
    cursor that resumes the feed with the first commit after it. A consumer
    installs the snapshot before it saves the cursor.
@@ -775,7 +780,7 @@ says so in its contract line.
 | `D4` † | `write.sees` | A named head is refused by any commit in between, related or not | A condition as narrow as what the caller read, so that an unrelated commit does not refuse a decision. How narrow: an entity, a property, a search? |
 | `D5` † | `merge.refuses` | Two agents that changed different properties of one entity conflict | Merge by property? It can build an entity neither branch wrote, so the merge would have to check per-entity constraints too |
 | `D6` † | `schema.refuses`, `schema+branch` | Schema apply runs on `main` only, with no other branch live | A schema change made on a branch and merged, under the same review as data? The test would be that each side's schema reads the other's data: additions optional or defaulted, no identity reused |
-| `D7` | `read+schema`, `read+branch`, `read+maintain` | On one server a read can wait behind schema apply, branch create or `schema upgrade-system-columns`. The refusals between an export or `changes baseline` and other kinds hold on one server only; nothing excludes them across servers | Reads never wait or refuse? |
+| `D7` | `read+schema`, `read+branch`, `read+maintain` | On one server a read can wait behind schema apply, branch create or `schema upgrade-system-columns`. The refusals between an export, `fingerprint` or `changes baseline` and other kinds hold in one process only; nothing excludes them across servers | Reads never wait or refuse? |
 | `D8` † | `write+schema`, `write+maintain`, `write+reclaim` | Writers wait while schema apply or `cleanup` runs, and writers on `main` wait while `optimize` runs, for a time a run started without the server does not bound | Reads and writes served without pause through maintenance? |
 | `D9` | `E6` | Reads are checked at the server only. Policy scope stops at the branch class. A write with no `match` needs no permission to read, so a refusal such as `key_conflict` can name an entity on a branch its caller cannot read. A denial is recorded in server logs only | Check reads at every door? Scope by type and property? Require read for a write with no `match` that can still reveal? Record denials where an operator can read them? |
 | `D11` | `reclaim:4` | `optimize` does not rewrite every file that holds a deleted value | An erasure path? |

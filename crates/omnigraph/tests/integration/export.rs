@@ -299,10 +299,13 @@ async fn export_jsonl_round_trips_branch_snapshot() {
     assert_ne!(imported_feature_domain, source_identity_domain);
     assert_ne!(imported_main_domain, imported_feature_domain);
 
-    for (name, rebuilt) in [
-        ("main snapshot", &imported_main),
-        ("feature snapshot", &imported_feature),
-    ] {
+    for (name, rebuilt) in [("main", &imported_main), ("feature", &imported_feature)] {
+        let source = checked_fingerprint(&db, name).await;
+        let copy = checked_fingerprint(rebuilt, "main").await;
+        assert_ne!(source.commit_id, copy.commit_id);
+        assert_eq!(source.schema_digest, copy.schema_digest);
+        assert_eq!(source.types, copy.types);
+        assert_eq!(source.graph_digest, copy.graph_digest);
         let commits = rebuilt.list_commits(Some("main")).await.unwrap();
         let rebuilt_ids = commits
             .iter()
@@ -364,6 +367,23 @@ node Document {
     db.load_jsonl(&small, LoadMode::Insert).await.unwrap();
     let expected = db.export_jsonl("main", &[]).await.unwrap();
     let cut = db.capture_served_export_cut("main", &[]).await.unwrap();
+    let reader = Omnigraph::open(db.uri()).await.unwrap();
+    let assert_busy = |err: OmniError| {
+        assert!(
+            matches!(
+                err,
+                OmniError::ResourceLimitExceeded { ref resource, limit: 1, actual: 2 }
+                if resource == "stream_export_slots"
+            ),
+            "{err:?}"
+        );
+    };
+    assert_busy(
+        reader
+            .fingerprint(ReadTarget::branch("main"))
+            .await
+            .unwrap_err(),
+    );
     let mut chunks = Vec::new();
     let (cut, result) = cut
         .write_chunks(|chunk| {
@@ -376,6 +396,16 @@ node Document {
         .await;
     result.unwrap();
     drop(cut);
+
+    // Cancel an in-flight fingerprint. A different handle must be excluded
+    // during the read and regain access as soon as the future is dropped.
+    let mut pending = Box::pin(reader.fingerprint(ReadTarget::branch("main")));
+    assert!(futures::poll!(&mut pending).is_pending());
+    assert_busy(db.export_jsonl("main", &[]).await.unwrap_err());
+    assert!(omnigraph::db::reserve_export_root_exclusion(db.uri()).is_err());
+    drop(pending);
+    drop(omnigraph::db::reserve_export_root_exclusion(db.uri()).unwrap());
+    checked_fingerprint(&reader, "main").await;
 
     assert!(chunks.len() > 1, "wide row must exercise chunk splitting");
     assert_eq!(
@@ -988,6 +1018,180 @@ async fn export_jsonl_preserves_explicit_ids_for_non_key_graphs() {
         .unwrap();
     assert_eq!(srcs.value(0), "note-1");
     assert_eq!(dsts.value(0), "note-2");
+
+    #[cfg(feature = "failpoints")]
+    {
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let legacy = helpers::session(
+            Omnigraph::init_with_legacy_system_columns_for_tests(
+                legacy_dir.path().to_str().unwrap(),
+                NOTE_SCHEMA,
+            )
+            .await
+            .unwrap(),
+        );
+        legacy
+            .load_jsonl(&exported, LoadMode::Overwrite)
+            .await
+            .unwrap();
+        let current = checked_fingerprint(&db, "main").await;
+        let old = checked_fingerprint(&legacy, "main").await;
+        assert_eq!(current.schema_digest, old.schema_digest);
+        assert_eq!(current.types, old.types);
+        assert_eq!(current.graph_digest, old.graph_digest);
+
+        // Legacy schemas can still declare _row_ user fields. The exact
+        // Lance virtual columns are excluded from row hashes.
+        let with_label =
+            NOTE_SCHEMA.replace("text: String", "text: String\n    _row_label: String?");
+        legacy.apply_schema(&with_label).await.unwrap();
+        let before = checked_fingerprint(&legacy, "main").await;
+        let edited = NOTE_DATA.replace(r#""text":"Alpha""#, r#""text":"Alpha","_row_label":"λ""#);
+        legacy
+            .load_jsonl(&edited, LoadMode::Overwrite)
+            .await
+            .unwrap();
+        let after = checked_fingerprint(&legacy, "main").await;
+        assert_eq!(before.schema_digest, after.schema_digest);
+        assert_ne!(
+            before.types[0].content_digest,
+            after.types[0].content_digest
+        );
+        assert_ne!(before.graph_digest, after.graph_digest);
+    }
+}
+
+#[tokio::test]
+async fn fingerprint_distinguishes_single_changes_in_a_reordered_rebuild() {
+    use omnigraph::changes::EntityKind::{Edge, Node};
+    use serde_json::json;
+
+    const SCHEMA: &str = r#"
+node Empty { name: String @key }
+node Note {
+    id: String?
+    label: String?
+    revision: U64?
+    active: Bool?
+    score: F64?
+    born: Date?
+    seen: DateTime?
+    tags: [String]?
+    embedding: Vector(2)?
+    payload: Blob?
+}
+edge References: Note -> Note
+"#;
+    let rows = json!([
+        {"type":"Note","id":"note-1","data":{
+            "id":"user key", "label":"λ", "revision":u64::MAX, "active":true,
+            "score":-0.0, "born":"1969-12-31", "seen":"1969-12-31T23:59:59.999Z",
+            "tags":["a","b"], "embedding":[1.25,2.5], "payload":"base64:QQ=="
+        }},
+        {"type":"Note","id":"note-2","data":{"id":null,"tags":null,"payload":null}},
+        {"edge":"References","id":"edge-56","from":"note-1","to":"note-2","data":{}},
+        {"edge":"References","id":"edge-282","from":"note-1","to":"note-2","data":{}}
+    ]);
+    // Construct both inputs from the fixture, independent of the exporter.
+    let jsonl =
+        |rows: &serde_json::Value, order: [usize; 4]| order.map(|i| rows[i].to_string()).join("\n");
+    let source_dir = tempfile::tempdir().unwrap();
+    let copy_dir = tempfile::tempdir().unwrap();
+    let source = helpers::session(
+        Omnigraph::init(source_dir.path().to_str().unwrap(), SCHEMA)
+            .await
+            .unwrap(),
+    );
+    let copy = helpers::session(
+        Omnigraph::init(copy_dir.path().to_str().unwrap(), SCHEMA)
+            .await
+            .unwrap(),
+    );
+    source
+        .load_jsonl(&jsonl(&rows, [0, 1, 2, 3]), LoadMode::Overwrite)
+        .await
+        .unwrap();
+    copy.load_jsonl(&jsonl(&rows, [1, 0, 3, 2]), LoadMode::Overwrite)
+        .await
+        .unwrap();
+    let expected = checked_fingerprint(&source, "main").await;
+    assert_eq!(
+        expected
+            .types
+            .iter()
+            .map(|t| (t.kind, t.name.as_str(), t.row_count))
+            .collect::<Vec<_>>(),
+        [
+            (Node, "Empty", 0),
+            (Node, "Note", 2),
+            (Edge, "References", 2)
+        ]
+    );
+    // Fixed v1 vector computed separately with Python hashlib and struct.pack.
+    // Both edges route to bucket 0x967f. Their UTF-8 order starts with edge-282.
+    let hex = |digest: [u8; 32]| digest.map(|byte| format!("{byte:02x}")).concat();
+    assert_eq!(
+        hex(expected.schema_digest),
+        "a8f7f3283a0fd48efe39d587360311bdd02d361017106dbbe815dcebd2631fba"
+    );
+    assert_eq!(
+        hex(expected.types[0].content_digest),
+        "eb3b2495a84f4214f7745c35db28cb090200f1f7b2184b2faedafd6c23103d4f"
+    );
+    assert_eq!(
+        hex(expected.types[1].content_digest),
+        "b5eeb2a96129e22790cd50f6b54513e1230fe80e2c0188cc5219d0a6b752c299"
+    );
+    assert_eq!(
+        hex(expected.types[2].content_digest),
+        "b1e206617f58e590375fe4042b5aa143b68dfc2e5227bacf3f9c5cc4f8f2b152"
+    );
+    assert_eq!(
+        hex(expected.graph_digest),
+        "bd336f7205a99d33e28f055910843242841d59a360d3c814c081c4a76d87067a"
+    );
+
+    let rebuilt = checked_fingerprint(&copy, "main").await;
+    assert_eq!(expected.types, rebuilt.types);
+    assert_eq!(expected.graph_digest, rebuilt.graph_digest);
+
+    // One change per rebuild, preserving all type counts.
+    for (path, value, affected) in [
+        ("/2/from", json!("note-2"), Edge),
+        ("/2/to", json!("note-1"), Edge),
+        ("/2/id", json!("edge-3"), Edge),
+        ("/0/data/revision", json!(u64::MAX - 1), Node),
+        ("/0/data/embedding/1", json!(2.75), Node),
+        ("/0/data/payload", json!("base64:Qg=="), Node),
+        ("/0/data/id", json!("changed"), Node),
+        ("/0/data/label", json!("μ"), Node),
+        ("/0/data/active", json!(false), Node),
+        ("/0/data/score", json!(0.0), Node),
+        ("/0/data/born", json!("1970-01-01"), Node),
+        ("/0/data/seen", json!("1969-12-31T23:59:59.998Z"), Node),
+        ("/0/data/tags", json!(["b", "a"]), Node),
+        ("/1/data/tags", json!([]), Node),
+        ("/1/data/id", json!(""), Node),
+        ("/1/data/payload", json!("base64:"), Node),
+    ] {
+        let mut fault = rows.clone();
+        *fault.pointer_mut(path).unwrap() = value;
+        copy.load_jsonl(&jsonl(&fault, [1, 0, 3, 2]), LoadMode::Overwrite)
+            .await
+            .unwrap();
+        let actual = checked_fingerprint(&copy, "main").await;
+        assert_eq!(expected.schema_digest, actual.schema_digest, "{path}");
+        assert_ne!(expected.graph_digest, actual.graph_digest, "{path}");
+        assert_eq!(expected.types.len(), actual.types.len());
+        for (old, new) in expected.types.iter().zip(&actual.types) {
+            assert_eq!(old.row_count, new.row_count, "{path}");
+            if old.kind == affected && old.name != "Empty" {
+                assert_ne!(old.content_digest, new.content_digest, "{path}");
+            } else {
+                assert_eq!(old, new, "{path}");
+            }
+        }
+    }
 }
 
 // ─── Regression: export with blob columns ────────────────────────────────────
@@ -1012,6 +1216,8 @@ node Document {
     .await
     .unwrap();
     helpers::seed_ranged_external_blob_row(&db, uri).await;
+    // Fingerprinting can encode the complete descriptor without widening it.
+    assert_eq!(checked_fingerprint(&db, "main").await.types[0].row_count, 1);
 
     let mut unordered = Vec::new();
     for (order, error) in [
@@ -1123,6 +1329,8 @@ node Document {
     // Export is descriptor-first for external references: reproducing the
     // stored URI must not depend on the caller-owned target still existing.
     std::fs::remove_file(&external_path).unwrap();
+    // The fresh reader also has no external access policy.
+    let original = checked_fingerprint(&db, "main").await;
     let exported = db.export_jsonl("main", &[]).await.unwrap();
     let rows = exported
         .lines()
@@ -1193,6 +1401,29 @@ node Document {
         .await
         .unwrap();
 
+    let rebuilt = checked_fingerprint(&imported, "main").await;
+    assert_eq!(original.graph_digest, rebuilt.graph_digest);
+    assert_eq!(original.types, rebuilt.types);
+
+    // Equal external bytes at a different URI are a different reference.
+    let alternate = external_dir.path().join("alternate.bin");
+    std::fs::copy(&external_path, &alternate).unwrap();
+    let update = serde_json::json!({
+        "type": "Document", "data": {
+            "title": "external", "content": url::Url::from_file_path(alternate).unwrap().to_string()
+        }
+    });
+    db.load_jsonl(&update.to_string(), LoadMode::Replace)
+        .await
+        .unwrap();
+    let moved = checked_fingerprint(&db, "main").await;
+    assert_eq!(original.types[0].row_count, moved.types[0].row_count);
+    assert_ne!(
+        original.types[0].content_digest,
+        moved.types[0].content_digest
+    );
+    assert_ne!(original.graph_digest, moved.graph_digest);
+
     let bytes = read_managed_blob_bytes(
         &imported,
         ReadTarget::branch("main"),
@@ -1253,6 +1484,49 @@ node Document {
     )
     .await;
     assert_eq!(&later[..], &[0, 1, 2, 3, 255]);
+}
+
+/// Thirty-two columns would exhaust the 256 MiB batch allowance if each
+/// one-byte selection were charged the full 8 MiB scheduler ceiling.
+#[tokio::test]
+async fn fingerprint_charges_small_blob_columns_by_request() {
+    use omnigraph::db::FingerprintMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fields = (0..32).map(|i| format!("b{i}: Blob?")).collect::<Vec<_>>();
+    let schema = format!("node Document {{ {} }}", fields.join("\n"));
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), &schema)
+            .await
+            .unwrap(),
+    );
+    let mut row = serde_json::json!({"type": "Document", "id": "d", "data": {}});
+    for i in 0..32 {
+        row["data"][format!("b{i}")] = "base64:QQ==".into();
+    }
+    db.load_jsonl(&row.to_string(), LoadMode::Insert)
+        .await
+        .unwrap();
+    let target = ReadTarget::branch("main");
+    let original = db.fingerprint(target.clone()).await.unwrap();
+    assert_eq!(original.types[0].row_count, 1);
+
+    row["data"]["b0"] = "base64:".into();
+    row["data"]["b1"] = serde_json::Value::Null;
+    db.load_jsonl(&row.to_string(), LoadMode::Replace)
+        .await
+        .unwrap();
+    let (updated, stats) = db
+        .fingerprint_for_bench(target.clone(), FingerprintMode::Reuse)
+        .await
+        .unwrap();
+    assert_eq!(stats.incremental_types, 1);
+    assert_ne!(updated.graph_digest, original.graph_digest);
+    let (full, _) = db
+        .fingerprint_for_bench(target, FingerprintMode::Full)
+        .await
+        .unwrap();
+    assert_eq!(updated, full);
 }
 
 /// Export reads the managed Blob cells of a batch through one batched read per

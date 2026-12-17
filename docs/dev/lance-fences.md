@@ -522,21 +522,32 @@ Every complete managed Blob read goes through
 `TableStore::managed_blob_payloads`, the one
 `Dataset::read_blobs(column).with_row_ids(..).preserve_order(true)` call, and
 consumes `try_into_stream`, never `execute`. Materializing rewrites
-(`TableStore::rebuild_blob_column`) take one batch's values; export and the
-change-feed baseline (`BlobRowReader`) open one call per Blob column per batch
-of rows and take its values row by row as they render; change-feed images, the
-change comparator's payload tie-break and entity reads open a one-row reader.
-Callers pass managed row ids only: given an external row, `read_blobs` opens and
-reads the referenced object. Every call sets
-`with_io_buffer_size_bytes(BLOB_READ_IO_BUFFER_BYTES)` (8 MiB); Lance's default
-is `SchedulerConfig::max_bandwidth`, 32 MiB times the store's I/O parallelism (2
-GiB at the cloud default of 64). Lance plans the reads in request-order batches
-no larger than that buffer (a larger value alone) and reads a batch only when
-the stream reaches it, so a reader that holds a stream across rows keeps one
-batch per column resident. The stream yields one `ReadBlob` per requested id in
-order, with duplicates, `None` for null and empty bytes for a valid empty value;
-the engine checks each length against the descriptor. Only the single-cell read
-facade keeps `take_blobs`, for bounded ranges of one value.
+(`TableStore::rebuild_blob_column`) take one batch's values. Export, fingerprints
+and the change-feed baseline (`BlobRowReader`) open one call per Blob column
+per batch of rows and consume values row by row before rendering or hashing.
+Change-feed images, the change comparator's payload tie-break and entity reads
+open a one-row reader. Callers pass managed row IDs only because `read_blobs`
+would open and read an external object if given its row ID.
+
+Every call sets `with_io_buffer_size_bytes` to at
+most `BLOB_READ_IO_BUFFER_BYTES` (8 MiB). Lance's default is
+`SchedulerConfig::max_bandwidth`, 32 MiB times the store's I/O parallelism
+(2 GiB at the cloud default of 64). Lance plans the reads in request-order
+batches no larger than that buffer (a larger value alone) and reads a batch
+only when the stream reaches it, so a reader that holds a stream across rows
+keeps one batch per column resident.
+
+Fingerprints lower the buffer to the column's selected managed bytes if
+smaller. A selection of empty values needs a positive setting of one byte
+and reads no payload. Admission charges the larger of the bounded batch
+and the largest selected cell, plus descriptor and row ID storage. Applying
+the same bound to the Lance scheduler accounts for gaps it may read when
+coalescing nearby physical ranges.
+
+The stream yields one `ReadBlob` per requested ID in order, with duplicates,
+`None` for null and empty bytes for a valid empty value. The engine checks each
+length against the descriptor. Only the single-cell read facade keeps
+`take_blobs`, for bounded ranges of one value.
 
 **Owners:** `lance_surface_guards.rs::compact_files_succeeds_on_blob_columns`
 (Guard 10: every managed placement, small-buffer stream equals `execute`, a
@@ -545,7 +556,8 @@ taken value leaves the next batch unread, external rows are read),
 production `read_blobs` and one `with_io_buffer_size_bytes` call, both in
 `table_store.rs`; the helper's callers in `table_store.rs` and `export.rs`;
 `take_blobs` in `blob.rs` alone; no `read_blob_ranges`),
-`integration/export.rs::export_reads_each_batch_of_managed_blobs_in_one_read_per_column`
+`integration/export.rs::export_reads_each_batch_of_managed_blobs_in_one_read_per_column`,
+`integration/export.rs::fingerprint_charges_small_blob_columns_by_request`
 
 ### Hydration reads
 

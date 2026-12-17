@@ -316,7 +316,7 @@ pub(super) fn check_output_schema(actual: &Schema, declared: &Schema, hidden: bo
 /// and a consumed property must be the declared property lifetime
 /// ([`stored_field`]); `contract_covers` is the view's
 /// `Snapshot::contract_covers` for `table`.
-pub(super) fn check_stored_schema<'a>(
+pub(crate) fn check_stored_schema<'a>(
     dataset: &Dataset,
     declared: &Schema,
     table: &str,
