@@ -311,8 +311,10 @@ JSONL, is never returned by `return { $n }`, and is read and written with
 `omnigraph version` prints the CLI version, the HTTP contract (`0.15`) and the
 storage format, `internal-schema 20 (serves v20 to v20)`. This build requires
 schema IR v5 and cluster ledger v5. For incompatible data, see
-`references/migrations.md` before switching binaries. Each command
-prints its resolved target on stderr and results on stdout.
+`references/migrations.md` before switching binaries.
+Use `omnigraph formats --json` to list the versions this binary reads and
+writes by operation without a target, operator configuration or credentials.
+Commands that select a target print it on stderr and results on stdout.
 
 | Family | Operations and applicability |
 |---|---|
@@ -326,14 +328,14 @@ prints its resolved target on stderr and results on stdout.
 | Deployment | `cluster plan/apply --config DIR` on a direct root or server; `cluster status` uses only the target |
 | Managed account | `cluster create/list`, `organization list`, `organization members/invitations/m2m-applications`; `--profile NAME` |
 | Managed cluster | `cluster members/pull/push/plan/apply/status/operation/history/cancel/token/delete/undo-delete`; complete cluster target |
-| Local configuration | `config validate/rename-profile/rename-target/recover-rename`, `target list/inspect/add/refresh/remove`, `skill export/show`, `version`, `embed`; `alias NAME` owns its target and graph |
+| Local configuration | `config validate/rename-profile/rename-target/recover-rename`, `target list/inspect/add/refresh/remove`, `skill export/show`, `formats`, `version`, `embed`; `alias NAME` owns its target and graph |
 | Authentication | `login --create-profile NAME`, `login --profile NAME`, or `logout --profile NAME` for platform sessions; `credentials set/status/remove/export` requires explicit profile or standalone target |
 | Access | `access [--branch B [--target-branch T]]`; the actor and the actions the graph's policy grants it, from a server or managed target's access route or, for a direct graph or root target, the installed policy; catalogue targets refuse |
 | Agent MCP | `mcp --target NAME [--graph G] [--write]` relays an agent's stdio MCP to an existing server or managed target's `/mcp` with that target's credential, bound to one graph, read-only tools unless `--write` (the server's policy still decides every call); a cancelled write gets no answer and may still have landed; direct targets refuse |
 | Studio | `studio --target NAME [--graph G] [--json]` opens Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link and prints it, sending no request; the graph is `--graph`, else `default_graph`, else it refuses `graph_required`; direct targets refuse; without Studio it refuses `studio_unavailable` |
 
 `init --schema schema.pg ./graph.omni` is the one command that takes its graph
-address as a positional argument; every other command uses `--target`. Every
+address as a positional argument. Other graph commands use `--target`. Every
 command and flag: `references/commands.md`. Targets, storage and credentials: `references/targets.md`.
 
 ## Common gotchas
