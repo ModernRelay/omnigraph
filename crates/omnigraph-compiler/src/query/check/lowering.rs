@@ -73,8 +73,8 @@ fn earlier_group_change(
         ),
     );
     d.fix = Some(
-        "run the group in a second write after this one publishes, or select every row the \
-         statements need in one group and write its statements after that one `match`"
+        "use a second write to read the new values. Share one `match` only if every \
+         statement can use the original selected rows"
             .to_string(),
     );
     let span = group_pattern(decl, change.group)

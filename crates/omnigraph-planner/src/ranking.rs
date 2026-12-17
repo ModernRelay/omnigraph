@@ -244,6 +244,7 @@ mod tests {
             }],
             limit: Some(2),
             limit_param: None,
+            inherited_order: false,
             written_columns: Vec::new(),
             made_up: Default::default(),
             work: Default::default(),

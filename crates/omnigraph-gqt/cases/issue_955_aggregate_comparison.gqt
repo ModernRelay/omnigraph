@@ -321,3 +321,32 @@ query constant_edge_type_still_orders_groups() {
     order { $e.@type }
 }
 --- expect error: T42
+
+--- query
+query grouped_arithmetic() {
+    match { $p: Person }
+    return { $p.age, count($p) + $p.age as $next_age }
+}
+
+--- expect unordered
+{"p.age":30,"next_age":31}
+{"p.age":50,"next_age":51}
+{}
+
+--- expect shape
+p.age: I64?
+next_age: I64?
+
+--- query
+query grouped_test() {
+    match { $f: Forum, $p: Person, $f hasMember $p }
+    return { $f.min_members <= count($p) as $enough, $f.min_members as $needed }
+}
+
+--- expect unordered
+{"needed":1,"enough":true}
+{"needed":2,"enough":true}
+
+--- expect shape
+enough: Bool?
+needed: I64

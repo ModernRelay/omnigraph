@@ -42,13 +42,16 @@ A write body is one or more groups. A group selects its rows with a read's
 `match { ... }`, tests included, and its statements run once per row: `update $x
 set { ... }` and `delete $x` name a bound node or edge variable (another is
 `T77`), and `insert`, `upsert` and `replace` write one entity per row, once with no `match`.
-A later group opens with its own `match`, and every group selects on the graph
-the write started from, never on an earlier group's effects, so a group whose
-selection reads a type an earlier group of the write changes is refused
-(`T91`): write it as a second write, or as statements after one `match`, which
-each see the statements before them. A statement takes no `where`: `delete T
-where ...` is refused (`Q008`) with the group form as the fix, and elements
-written without `match { }` are refused (`Q013`).
+Each new `match` starts a group on the original snapshot. A group that reads
+a type an earlier group changes is refused (`T91`). Use a second write to read new values.
+
+Statements sharing a `match` apply in order. An edge can use a newly inserted
+node, and updates keep earlier changes to properties they leave alone. Expressions
+read the original selected row. If `$c.n` was 7, two updates setting `n: $c.n + 1`
+both write 8. Use `n: $c.n + 2` to get 9.
+
+A statement takes no `where`. `delete T where ...` is refused (`Q008`) with the group
+form as the fix. Elements written without `match { }` are refused (`Q013`).
 
 The selection takes everything a [read's match](../queries/index.md#match-patterns)
 does: traversals and edge bindings (`$p $k:worksAt $c` then `delete $k`),

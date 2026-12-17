@@ -57,6 +57,7 @@ fn dump_failure_child() {
         order_by: vec![],
         limit: None,
         limit_param: None,
+        inherited_order: false,
         written_columns: Vec::new(),
         made_up: Default::default(),
         work: Default::default(),

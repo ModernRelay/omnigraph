@@ -235,8 +235,8 @@ value, so ascending puts nulls last and descending first, as in Cypher and Postg
 traversal's destination before its edge; an edge over several types by its type, then its id), then a `from`'s value columns, all
 ascending with nulls last; group rows use their keys, bare nodes (by id) first. Ids are read
 only when they can change the order. A bare `limit` takes the prefix of an ordered input.
-On unordered input, it sorts all matches by the tie rule first. An outer `order`
-breaks ties on the columns the inner read exports. On ungrouped,
+Filtering a single ordered `from` keeps its order. A join loses it. On unordered input,
+`limit` sorts all matches by the tie rule. An outer `order` breaks ties on the columns the inner read exports. On ungrouped,
 non-DISTINCT rows an order key need not be projected, as in `order { $p.age > 30 }`. A reference key sorts by identity:
 `$p` by `$p.@id`, a multi-type edge by its type, then `@id`, returned whole or not; an identity's type compares by its stable type id, which a rename keeps, so a rename never reorders rows (`order { $e.@type }` orders the name, a `String`). Tie order is the same on the same data and release, but a graph rebuilt by export and load, which numbers its types afresh, or a later change of identity scheme can reorder ties, within one type or across types, and so change which rows a `limit` without `order` keeps. Over grouped rows,
 an aggregated or DISTINCT return, an order key must be a return item or its

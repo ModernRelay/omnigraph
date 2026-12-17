@@ -173,6 +173,7 @@ pub(super) fn collect_node_bindings(pipeline: &[PatternStep], out: &mut HashMap<
                 ..
             }
             | PatternStep::Correlate {
+                inherited_order: _,
                 outer_var: _,
                 inner,
                 read: _,

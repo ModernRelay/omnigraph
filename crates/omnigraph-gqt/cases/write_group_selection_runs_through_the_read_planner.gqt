@@ -299,3 +299,44 @@ query repeated_edges() {
 
 --- expect shape
 copies: I64
+
+--- mutate
+query counters() {
+    insert Person { name: "first", age: 7 }
+    insert Person { name: "second", age: 7 }
+}
+
+--- expect affected: nodes=2 edges=0
+
+--- mutate
+query twice() {
+    match { $p: Person, $p.name = "first" }
+    update $p set { age: $p.age + 1 }
+    update $p set { age: $p.age + 1 }
+}
+
+--- expect affected: nodes=2 edges=0
+
+--- mutate
+query staged_effects() {
+    match { $p: Person, $p.name = "second" }
+    upsert Person { name: "second", age: 100, city: "oslo" }
+    update $p set { age: $p.age + 1 }
+}
+
+--- expect affected: nodes=2 edges=0
+
+--- query
+query counters_after() {
+    match { $p: Person, $p.name in ["first", "second"] }
+    return { $p.name, $p.age, $p.city }
+}
+
+--- expect unordered
+{"p.name":"first","p.age":8}
+{"p.name":"second","p.age":8,"p.city":"oslo"}
+
+--- expect shape
+p.name: String
+p.age: I32?
+p.city: String?
