@@ -706,6 +706,7 @@ LiveNet == {r \in net : ~Inert(r)}
 View == <<log, ctl, LiveNet, clk, landTick, ghostV, cntV, wV, crV, fV, gcV>>
 
 \* ------------------------------------------------------------ properties
+\* contract: none.  The variables' ranges: a check of the model, not a promise.
 TypeOK ==
   /\ DOMAIN log \subseteq (Epochs \X (1..MaxPos))
   /\ \A k \in DOMAIN log : log[k].rec.kind \in
@@ -717,7 +718,7 @@ TypeOK ==
   \* every operation sends at most MaxPuts creates, each at most MaxRetries + 1 times
   /\ Cardinality(net) <= Cardinality(Writers) * MaxSeq * MaxPuts * (MaxRetries + 1)
 
-\* Model self-check: the store always folds, and the fold is the landed history.
+\* contract: none.  Model self-check: the store always folds, and the fold is the landed history.
 StoreFoldWellFormed == \A b \in Branches : StoreFold(b).ok
 StoreFoldIsTruth == \A b \in Branches : StoreFold(b).f = truth[b]
 
@@ -736,12 +737,15 @@ NoLostAck ==
 \*     newest entry it read.
 ColdFoldExact ==
   \A x \in returned : x[1] <= Len(truth[RB]) /\ x[2] = SubSeq(truth[RB], 1, x[1])
-\* (b) folds computed later (by newest entry) extend folds computed earlier.
+\* contract: E1, read:2.  (b) folds computed later (by newest entry) extend folds computed
+\* earlier.
 ColdMonotone ==
   \A x, y \in returned : x[1] <= y[1] => IsPrefix(x[2], y[2])
+\* contract: E1, read:2.
 \* (c) a refreshing reader's incremental state is a prefix of the landed history,
 \*     hence of any later cold fold.
 RefreshPrefix == \A f \in Refreshers : IsPrefix(fHist[f], truth[RB])
+\* contract: E1, read:2.
 \* (d) a refreshing reader never applies an entry whose map is older than the
 \*     map it already holds (epoch or head going backward).
 RefreshNoRegress == \A f \in Refreshers : ~fReg[f]
@@ -766,7 +770,7 @@ AppliedOnce ==
 \* that landed.  This is the step before a duplicate.  contract: E4
 NoFalseConflict == ~falseLost
 
-\* ----- Sanity: each is EXPECTED to be violated, proving the state is reachable.
+\* contract: none.  Sanity: each is EXPECTED to be violated, proving the state is reachable.
 SanityNoTakeover      == \A b \in Branches : gEpoch[b] < 1
 SanityNoSecondEpoch   == \A b \in Branches : gEpoch[b] < 2
 SanityNoDelete        == ~deleted
@@ -776,6 +780,7 @@ SanityNoRefusedAck    == refused = 0
 SanityNoColdReturn    == returned = {}
 SanityNoAckAfterTakeoverAndGc == \A a \in acked : ~a.post
 SanityNoHoleAfterTakeoverGc == ~(holeTry /\ deleted /\ \E b \in Branches : gEpoch[b] >= 1)
+\* contract: none.  Probes, each expected to be violated.
 \* The reader paths that a passing configuration under FixTombstone relies on: a cold reader that
 \* returns a fold, a cold reader about to read a tombstone, a refreshing reader that applied an
 \* entry, and a refreshing reader about to apply a tombstone.  Without them a pass could mean

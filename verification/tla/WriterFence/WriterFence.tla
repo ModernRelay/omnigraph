@@ -292,6 +292,7 @@ Spec == Init /\ [][Next]_vars /\ \A p \in Procs : WF_vars(Fair(p))
 \* checker reports Progress when it does not hold.
 SpecUnfair == Init /\ [][Next]_vars
 
+\* contract: none.  The variables' ranges: a check of the model, not a promise.
 TypeOK ==
   /\ lockSt \in {"absent", "held"} /\ ledgerGen \in 0..MaxGen /\ mver \in 1..MaxVer
   /\ restarts \in 0..MaxRestart /\ late \in 0..MaxLate
@@ -322,12 +323,13 @@ SingleEpochHolder == \A p, q \in Procs : (held[p] > 0 /\ held[p] = held[q]) => p
 \* owner that lost its admission cannot claim again.
 RowsMonotone == [][epochRow' >= epochRow /\ admRow' >= admRow]_vars
 
-\* Not a promise.  It fails, which shows the model reaches a write that takes effect after its
+\* contract: none.  Not a promise.  It fails, which shows the model reaches a write that takes effect after its
 \* sender crashed, restarted or stopped waiting (the failures of ObjectStore.tla).
 NothingLandsUnheard == ~unheard
 
+Serving(p) == alive[p] /\ pc[p] = "claimed" /\ held[p] = epochRow /\ epochRow > 0
+
 \* contract: E5 (liveness, while the store answers).  With a bounded number of crashes and fair
 \* steps, some live process is eventually and repeatedly the epoch holder.
-Serving(p) == alive[p] /\ pc[p] = "claimed" /\ held[p] = epochRow /\ epochRow > 0
 Progress == []<>(\E p \in Procs : Serving(p))
 =============================================================================
