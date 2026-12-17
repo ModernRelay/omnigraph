@@ -38,11 +38,10 @@ five more changes like this one?**
 
 3. **Every operation uses one coherent accepted view.** A read holds one
    immutable snapshot for its lifetime. A writer captures schema, catalog,
-   branch, graph head, branch identity (the identifier of the branch's row in
-   `main`'s catalog at or above format 18, of its native ref below), and table
-   baselines from one attempt, then revalidates that complete authority before
-   effects. A retry
-   starts a new attempt; it never combines fresh and stale facts.
+   branch, graph head, branch identity and table baselines from one attempt.
+   A named branch's identifier comes from its registration on `main`. The writer
+   revalidates the complete authority before effects. Each retry starts a new
+   attempt.
 
 4. **A mutation publishes once.** `mutate`, `load`, schema apply, merge, and
    equivalent multi-table operations stage all participants and publish once.
@@ -209,12 +208,14 @@ different:
   admission claims each graph's `main` before opening it to writes. Its
   admission generation fences a delayed claim from an earlier owner.
   Direct publishers can explicitly claim under their own admission.
-  Branch create and delete are fenced through `main`'s
-  epoch. the branch row and the retired row are
-  publications on `main`, and the tombstone on the branch's chain asserts no
-  epoch. Cleanup checks `main` before it sweeps. Each delete and the removal
-  of a retired row's entry carry no epoch assertion, so a later takeover
-  can overlap the sweep. At format 20 cleanup commits its retention decision before deleting historical versions. A new fork or merge cannot use a snapshot that decision released. `optimize`'s configuration commit is not fenced. The process that holds its handle's bound branch
+  The writer epoch on `main` fences the publication of a branch registration
+  and its retirement. The tombstone on the branch's chain asserts no epoch.
+  Cleanup commits its retention decision before deleting historical versions.
+  A new fork or merge cannot use a snapshot that decision released.
+  Cleanup checks `main` before it sweeps. Individual deletes and the removal
+  of a retired entry carry no epoch assertion, so a takeover can overlap the
+  sweep. The configuration commit of `optimize` has no fence.
+  The process that holds its handle's bound branch
   reads it, and opens and revalidates its writes on
   it, with no head probe ([writes](writes.md#writer-epoch) lists the sites and
   the captures that still probe), so the reads of an owner another process

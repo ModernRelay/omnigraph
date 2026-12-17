@@ -1230,7 +1230,6 @@ crates/omnigraph-planner/src/cost.rs#AntiJoinStrategy [plan.bound, plan.replay, 
 
 crates/omnigraph-planner/src/cost.rs#CoverageProvenance [plan.bound, plan.replay, plan.rules, plan.semantics]
 #[serde(rename_all = "snake_case")] enum CoverageProvenance {
-  LegacyAssumed,
   PinnedIndexFacts,
 }
 
@@ -1249,7 +1248,7 @@ struct ExpandCostInputs {
   max_hops_cap: u32,
   max_frontier_cap: u64,
   coverage: IndexCoverage,
-  #[serde(default)] coverage_provenance: CoverageProvenance,
+  coverage_provenance: CoverageProvenance,
   csr_cached: bool,
   probe_factor: f64,
 }
@@ -1779,7 +1778,7 @@ crates/omnigraph-planner/src/mirror.rs#NodeMirror [plan.bound, plan.replay, plan
     input: NodeId,
     table: String,
     checks: Vec<ValidateSpec>,
-    #[serde(default)] removal: ValidateRemoval,
+    removal: ValidateRemoval,
     max_workers: u32,
   },
   FragmentWrite {
@@ -1868,7 +1867,7 @@ struct ProjectionMirror {
 crates/omnigraph-planner/src/mirror.rs#PropertiesMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
 struct PropertiesMirror {
   schema: Vec<FieldMirror>,
-  #[serde(default)] schema_metadata: HashMap<String, String>,
+  schema_metadata: HashMap<String, String>,
   ordering: Option<Vec<OrderKeyMirror>>,
   rows: Estimate,
   work_bytes: Estimate,
@@ -1959,7 +1958,7 @@ crates/omnigraph-planner/src/physical.rs#Assumptions [plan.bound, plan.replay, p
 struct Assumptions {
   params: BTreeSet<String>,
   settings: BTreeMap<String, String>,
-  #[serde(default)] env: BTreeMap<String, String>,
+  env: BTreeMap<String, String>,
   datasets: BTreeMap<String, Option<DatasetPin>>,
   gate_policy: GatePolicy,
   memory_limit: u64,

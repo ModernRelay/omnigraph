@@ -247,9 +247,9 @@ frontier, the CSR this run built); the report row's
 `ran` names the mode the traversal ended on.
 
 `coverage_provenance: pinned_index_facts` means coverage was derived from the
-pinned catalog and is never probed again. Accepted saved plans without this
-field default to `legacy_assumed` and retain the runtime coverage correction.
-Explain statistics do not select this compatibility behavior. The [index-facts
+pinned catalog and is never probed again. A costed expansion that omits
+this field or claims assumed coverage fails replay. Regenerate the plan
+from the original query. The [index-facts
 contract](architecture.md#index-facts-in-read-planning) owns catalog normalization.
 
 | Setting | Default | Effect |
@@ -1190,10 +1190,9 @@ so every door, replay included, reports the same ranking for one run, and
 engine builds is IVF_FLAT (`forbidden_apis.rs::vector_indexes_are_ivf_flat`),
 which is what makes a search of every partition exact.
 
-Lance 13 V2 row-stream payload hydration preserves input order and the valid
+Lance V2 row-stream payload hydration preserves input order and the valid
 prefixes of its ordering metadata. `WorkMemory` uses that metadata for the final
-sorted merge, so nearest keeps parallel output. Supported graph writers and
-upgrade sources use V2_2 data files.
+sorted merge, so nearest keeps parallel output. Graph writers use V2_2 data files.
 `lance_surface_guards.rs::flat_knn_v2_late_payload_preserves_order` pins native
 ordering through payload hydration, and `search.rs` owns the engine's complete
 ranked-result check.

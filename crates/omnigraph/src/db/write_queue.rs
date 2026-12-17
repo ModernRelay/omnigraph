@@ -17,10 +17,9 @@
 //!
 //! A pass that only reads the accepted schema takes the shared side. A pass that
 //! can change which view is accepted takes the exclusive side. Branch creation
-//! also takes it. Below format 18, no CAS covers both the check for overlapping
-//! names and the creation of the native ref (RFC 2026-09-18-shared-schema-gate).
-//! From format 18 on, the manifest CAS on `main` registers the branch before the
-//! engine installs the native ref.
+//! and writer claims also take the exclusive side. Branch creation checks
+//! overlapping names against the branch rows on `main`. The manifest CAS
+//! registers the branch before the engine installs its native ref and tree.
 //!
 //! ## Seams
 //!
@@ -271,8 +270,8 @@ pub(crate) struct SchemaSharedPermit {
     slot: Arc<SchemaGateSlot>,
 }
 
-/// Held by a pass that changes the accepted view: schema apply, the system-column
-/// upgrade, contract install, discard and reload, and branch create.
+/// Held for schema apply, contract installation, discard and reload,
+/// branch creation and writer claims.
 #[must_use = "dropping the permit releases the exclusive schema gate"]
 pub(crate) struct SchemaExclusivePermit {
     inner: Option<OwnedRwLockWriteGuard<()>>,
