@@ -204,7 +204,7 @@ impl Credential {
     fn validate(&self, context: &Context) -> Result<()> {
         let now = OffsetDateTime::now_utc();
         let expires = OffsetDateTime::parse(&self.expires_at, &Rfc3339).map_err(|_| invalid())?;
-        if self.version != 2
+        if self.version != omnigraph_formats::cli::credential::V2
             || self.api != context.api
             || self.cluster_id != context.cluster
             || !canonical_origin(&self.endpoint).is_ok_and(|o| o == self.endpoint)
@@ -381,7 +381,7 @@ async fn issue_for_principal(
             .ok_or_else(Failure::protocol)
     };
     let credential = Credential {
-        version: 2,
+        version: omnigraph_formats::cli::credential::V2,
         api: context.api.clone(),
         cluster_id: context.cluster.clone(),
         endpoint: string("endpoint")?,

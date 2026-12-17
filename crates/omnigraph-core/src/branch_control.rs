@@ -327,7 +327,7 @@ pub async fn list_all_branch_contents(
     list_branch_contents(dataset).await
 }
 
-const RETIRED_MANIFEST_BRANCH_KEY: &str = "omnigraph.retired_manifest_branch";
+const RETIRED_MANIFEST_BRANCH_KEY: &str = omnigraph_formats::catalog::RETIRED_BRANCH_KEY;
 pub const RETIRED_BRANCH_ARCHIVE: &str = "_omnigraph_retired_branch.json";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -347,7 +347,7 @@ pub fn manifest_branch_is_live(branch: &str, contents: &BranchContents) -> Resul
             "native manifest branch '{branch}' has invalid retirement metadata: {error}"
         ))
     })?;
-    if record.version != 1
+    if record.version != omnigraph_formats::catalog::retired_branch::V1
         || branch == "main"
         || record.native_branch != branch
         || record.identifier != contents.identifier
@@ -727,7 +727,7 @@ pub async fn retire_branch_recoverably(
         }).before_effect());
     }
     let record = RetiredManifestBranch {
-        version: 1,
+        version: omnigraph_formats::catalog::retired_branch::V1,
         native_branch: branch.to_string(),
         identifier: expected_identifier.clone(),
     };

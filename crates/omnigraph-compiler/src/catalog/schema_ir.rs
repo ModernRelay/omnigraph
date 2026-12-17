@@ -28,19 +28,19 @@ use super::schema_shape::{
 /// The base `ir_version`: an IR whose feature set is empty. Graphs at this
 /// number keep the legacy system column spellings (`id`, `src`, `dst`) and the
 /// legacy reservation of those three property names.
-pub const SCHEMA_IR_VERSION: u32 = 2;
+pub const SCHEMA_IR_VERSION: u32 = omnigraph_formats::engine::schema_ir::V2;
 
 /// RFC 0044's edge-key number as merged: accepted on load for keyed schemas
 /// stamped before RFC 0040's feature set existed, never emitted again (a keyed
 /// accept now stamps [`SCHEMA_IR_VERSION_FEATURES`] with `edge-keys` in the
 /// set). 3 is burned: the withdrawn actor-provenance build stamped it and RFC
 /// 0054 refuses it before recovery.
-pub const SCHEMA_IR_VERSION_EDGE_KEYS: u32 = 4;
+pub const SCHEMA_IR_VERSION_EDGE_KEYS: u32 = omnigraph_formats::engine::schema_ir::V4;
 
 /// The scalar's last value (RFC 0040): an IR at this number carries
 /// `features`, a set of feature names, and every later schema feature adds a
 /// name, never a number.
-pub const SCHEMA_IR_VERSION_FEATURES: u32 = 5;
+pub const SCHEMA_IR_VERSION_FEATURES: u32 = omnigraph_formats::engine::schema_ir::V5;
 
 /// Feature name: system columns spelled `__id`/`__src`/`__dst`, with `id`,
 /// `src`, `dst` free for user properties. Recorded at graph creation or added

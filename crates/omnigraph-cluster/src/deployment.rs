@@ -9,6 +9,10 @@ use omnigraph::db::{
     GraphCreateReconciliation, PreparedGraphCreate, PreparedSchemaApply, PreparedSchemaSettlement,
     SchemaApplySettlement,
 };
+use omnigraph_formats::cluster::{
+    LEDGER_WITH_ROOT_LOCATIONS, LEDGER_WITHOUT_ROOT_INCARNATIONS, deployment_authorization,
+};
+use omnigraph_formats::engine::schema_identity;
 
 mod execution;
 pub use execution::*;
@@ -29,7 +33,7 @@ pub(crate) const GRAPH_COMPLETION_RESERVE_BYTES: usize = 8192;
 
 /// Exact first-initialization base, shared by planning and execution.
 pub(crate) fn pristine_bootstrap_state(state: &ClusterState) -> bool {
-    matches!(state.version, 2 | crate::types::STAMPED_LEDGER_VERSION)
+    matches!(state.version, ledger::V2 | ledger::STAMPED)
         && state.state_revision == 1
         && state.next_sequence == Some(1)
         && state.outstanding.is_none()
@@ -435,7 +439,7 @@ fn valid_graph_creation(state: &ClusterState, graph: &str, entry: &GraphDeployme
         return !matches!(settled, Some(GraphDeploymentResult::Created { .. }));
     };
     create.validate().is_ok()
-        && (state.version != crate::types::STAMPED_LEDGER_VERSION
+        && (state.version != ledger::STAMPED
             || (exact_root_name(graph, create.root()).is_some()
                 && !state.applied_revision.graph_roots.contains_key(graph)))
         && entry.intent.is_none()
@@ -468,7 +472,7 @@ fn valid_graph_roots(
 fn valid_base(base: &AchievedDeploymentBase, version: u32) -> bool {
     valid_digests(&base.resource_digests)
         && valid_contracts(&base.schema_contracts, &base.resource_digests)
-        && (version != crate::types::STAMPED_LEDGER_VERSION
+        && (version != ledger::STAMPED
             || valid_graph_roots(&base.graph_roots, &base.schema_contracts))
         && base
             .capture_cas
@@ -502,7 +506,7 @@ fn valid_contract(contract: &omnigraph::db::SchemaContractDigest) -> bool {
             .schema_identity_domain
             .parse::<Ulid>()
             .is_ok_and(|id| id.to_string() == contract.schema_identity_domain)
-        && contract.schema_identity_version == 2
+        && contract.schema_identity_version == schema_identity::V2
 }
 
 fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
@@ -587,23 +591,22 @@ fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
 }
 
 pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
-    use crate::types::STAMPED_LEDGER_VERSION;
     match (state.version, &state.admission_stamp) {
-        (1 | 2, None) => {}
-        (STAMPED_LEDGER_VERSION, Some(stamp)) if stamp.is_valid() => {}
-        (1 | 2 | STAMPED_LEDGER_VERSION, _) => {
+        (ledger::V1 | ledger::V2, None) => {}
+        (ledger::STAMPED, Some(stamp)) if stamp.is_valid() => {}
+        (ledger::V1 | ledger::V2 | ledger::STAMPED, _) => {
             return Err(refusal(
                 "invalid_state_version",
                 "the admission stamp is missing, invalid or incompatible with the ledger version",
             ));
         }
-        (3, _) => {
+        (LEDGER_WITHOUT_ROOT_INCARNATIONS, _) => {
             return Err(refusal(
                 "unsupported_state_version",
                 "ledger v3 has no graph root incarnations; initialize a fresh cluster for this release",
             ));
         }
-        (4, _) => {
+        (LEDGER_WITH_ROOT_LOCATIONS, _) => {
             return Err(refusal(
                 "unsupported_state_version",
                 "ledger v4 records each graph root by location; initialize a fresh cluster for this release",
@@ -616,7 +619,7 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
             ));
         }
     }
-    if state.version == 1 {
+    if state.version == ledger::V1 {
         if state.ledger_id.is_some()
             || state.next_sequence.is_some()
             || state.outstanding.is_some()
@@ -655,7 +658,7 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
             "invalid deployment ledger identity or bounds",
         ));
     }
-    let current = state.version == STAMPED_LEDGER_VERSION;
+    let current = state.version == ledger::STAMPED;
     if current
         && !valid_graph_roots(
             &state.applied_revision.graph_roots,
@@ -766,7 +769,7 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
             || id.sequence.checked_add(1) != Some(next)
             || seen.contains(&id.sequence)
             || pending.authorization.ledger_id != ledger_id
-            || pending.authorization.version != 2
+            || pending.authorization.version != deployment_authorization::V2
             || pending.authorization.input_digest != pending.input_digest
             || !authorization::valid_digest(&pending.input_digest)
             || pending.graphs.len() > MAX_RESOURCES

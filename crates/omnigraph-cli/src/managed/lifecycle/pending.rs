@@ -39,7 +39,7 @@ struct Accepted {
 
 impl Pending {
     fn valid(&self) -> bool {
-        self.version == 1
+        self.version == omnigraph_formats::cli::lifecycle::V1
             && canonical_origin(&self.api).is_ok()
             && organization_id(&self.account_id).is_ok()
             && !self.principal_id.is_empty()
@@ -213,7 +213,7 @@ pub(super) fn prepare(
         Sha256::digest(serde_json::to_vec(body).map_err(|_| failure())?)
     );
     let same_request = |existing: &Pending| {
-        existing.version == 1
+        existing.version == omnigraph_formats::cli::lifecycle::V1
             && existing.api == api
             && existing.path == path
             && existing.request_digest == request_digest
@@ -280,7 +280,7 @@ pub(super) fn prepare(
         ));
     }
     let pending = Pending {
-        version: 1,
+        version: omnigraph_formats::cli::lifecycle::V1,
         api: api.into(),
         path: path.into(),
         request_digest,
@@ -353,7 +353,7 @@ struct LegacyAccepted {
 
 impl LegacyAccepted {
     fn valid(&self) -> bool {
-        self.version == 1
+        self.version == omnigraph_formats::cli::legacy_accepted::V1
             && canonical_origin(&self.api).is_ok()
             && [&self.cluster_id, &self.incarnation, &self.operation_id]
                 .into_iter()
@@ -407,7 +407,7 @@ fn legacy(
     };
     if pending.as_ref().is_some_and(|p| !p.valid())
         || context.as_ref().is_some_and(|c| {
-            c.version != 2
+            c.version != omnigraph_formats::cli::legacy_context::V2
                 || canonical_origin(&c.api).is_err()
                 || organization_id(&c.organization_id).is_err()
                 || identifier(&c.cluster).is_err()
@@ -439,7 +439,7 @@ fn legacy_evidence(source: &Path) -> Result<Option<LegacyEvidence>> {
     let (pending, accepted, context) = legacy(&directory)?;
     let marker = read::<CustodyMigration>(&directory, "target-custody-migrated.json")?;
     if marker.as_ref().is_some_and(|marker| {
-        marker.version != 1
+        marker.version != omnigraph_formats::cli::custody_migration::V1
             || canonical_origin(&marker.api).is_err()
             || organization_id(&marker.organization_id).is_err()
     }) {
@@ -579,7 +579,7 @@ pub(crate) fn import(source: &Path, home: &Path, binding: &Binding) -> color_eyr
             &source_dir,
             "target-custody-migrated.json",
             &CustodyMigration {
-                version: 1,
+                version: omnigraph_formats::cli::custody_migration::V1,
                 api,
                 organization_id: organization,
             },

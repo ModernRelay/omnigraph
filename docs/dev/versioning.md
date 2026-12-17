@@ -13,6 +13,26 @@ version axes. Never derive one axis from another.
 | Graph storage | Closed stamp range `[MIN_SUPPORTED, CURRENT]`, independent of system column vintage; explicit offline conversion, stamp-only upgrade and rebuild routes follow the [support matrix](#storage-upgrade-support-matrix), never open-time migration. | Main-manifest stamp guard on both bounds. |
 | Lance dependency and file format | One deliberately pinned Lance family and explicit stable file version. | Lockfile, write parameters, and Lance surface guards. |
 
+## Internal formats
+
+The [generated inventory](../../crates/omnigraph-formats/README.md) lists
+the versions each operation reads and writes, their locations, owners and
+evidence gaps. The owning crate still checks compatibility and decides
+which transitions are valid. A reader that recognizes an old encoding
+may still refuse a particular operation, such as settling a claim with
+an incompatible creation token.
+
+Edit the [registry](../../crates/omnigraph-formats/src/lib.rs) for version
+numbers. Reference its constants from the owner, preserving wire widths
+and public names. The
+[source scan](../../crates/omnigraph-formats/tests/integration/source_scan.rs) checks
+production declarations and literal uses. Classify new sites in its
+[inventory](../../crates/omnigraph-formats/tests/integration/source_scan/inventory.toml)
+under a format id or a specific reason for exclusion. Custom encodings and
+macros outside the scan's grammar still need tests in the owning crate.
+Run `cargo test --locked -p omnigraph-formats` to check the inventory and
+the generated table.
+
 ## Current storage contract
 
 The current binary serves **internal manifest schema v14 to v20**, with v20

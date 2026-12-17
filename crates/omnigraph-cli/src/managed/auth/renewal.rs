@@ -232,7 +232,7 @@ fn parse(raw: &str, origin: &str) -> Result<Session> {
     let expiry = timestamp(&saved.expires_at)?;
     let refresh_expiry = timestamp(&saved.refresh_expires_at)?;
     let now = OffsetDateTime::now_utc();
-    if saved.version != 2 {
+    if saved.version != omnigraph_formats::cli::session::V2 {
         return Err(invalid("a saved session has another format version"));
     }
     if saved.origin != origin || canonical_origin(origin)? != origin {
@@ -298,7 +298,7 @@ struct Index {
 fn index(store: &dyn Store, origin: &str) -> Result<Index> {
     let Some(raw) = store.get(origin)? else {
         return Ok(Index {
-            version: 2,
+            version: omnigraph_formats::cli::session_index::V2,
             sessions: Default::default(),
         });
     };
@@ -307,7 +307,7 @@ fn index(store: &dyn Store, origin: &str) -> Result<Index> {
     }
     let index: Index = serde_json::from_str(&raw)
         .map_err(|_| invalid("the saved session index is not in the format this CLI reads"))?;
-    if index.version != 2
+    if index.version != omnigraph_formats::cli::session_index::V2
         || index.sessions.len() > 128
         || index.sessions.iter().any(|(org, key)| {
             super::super::organization_id(org).is_err()
@@ -660,7 +660,7 @@ pub(super) async fn accept(
     output["data"]["refresh_expires_at"] = json!(refresh_expires_at);
     scrub_value(&mut output, &refresh);
     let saved = Session {
-        version: 2,
+        version: omnigraph_formats::cli::session::V2,
         origin: origin.into(),
         config,
         identity,

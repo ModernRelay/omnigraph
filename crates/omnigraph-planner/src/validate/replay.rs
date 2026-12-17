@@ -22,17 +22,17 @@ use crate::bound::BoundPlan;
 /// The replay envelope's format. A change to its fields or their meaning
 /// bumps it; an old envelope is then refused as replan-required, never
 /// reinterpreted.
-pub const REPLAY_VERSION: u32 = 1;
+pub const REPLAY_VERSION: u32 = omnigraph_formats::engine::replay::V1;
 
 /// The catalogue of checks and rewrite rules acceptance applies. A rule id
 /// keeps its meaning within one version.
-pub const RULES_VERSION: u32 = 2;
+pub const RULES_VERSION: u32 = omnigraph_formats::engine::rules::V2;
 
 /// The compiler and operator semantics a plan was built under. A plan
 /// records its expressions, not their meaning: a change to what a recorded
 /// plan evaluates to on the same snapshot bumps it, so an old plan is refused
 /// as replan-required instead of replaying to other rows.
-pub const SEMANTICS_VERSION: u32 = 4;
+pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V4;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.

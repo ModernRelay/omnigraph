@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::manifest::{GraphHeadExpectation, LineageIntent};
+use omnigraph_formats::cluster::prepared_schema_apply;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -90,7 +91,7 @@ impl PreparedSchemaApply {
     }
 
     pub(super) fn validate_structure(&self, db: &Omnigraph) -> Result<()> {
-        if self.version != 2
+        if self.version != prepared_schema_apply::V2
             || self.root != write_queue_root_identity(&db.root_uri)?
             || self.authority.branch.is_some()
             || self.authority.branch_identifier != lance::dataset::refs::BranchIdentifier::main()
@@ -194,7 +195,7 @@ impl CapturedSchemaApply {
             )?)
         };
         Ok(PreparedSchemaApply {
-            version: 2,
+            version: prepared_schema_apply::V2,
             root: write_queue_root_identity(&db.root_uri)?,
             authority: GraphHeadExpectation::new(
                 None,

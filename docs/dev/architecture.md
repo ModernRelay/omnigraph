@@ -100,6 +100,7 @@ alias is reused. See [invariants.md](invariants.md) and
 
 | Layer | Owns |
 |---|---|
+| `omnigraph-formats` | [Internal encoding versions and their uses](../../crates/omnigraph-formats/README.md). Owners keep the codecs and enforce the checks. The registry has no runtime dependencies. |
 | `omnigraph-compiler` | `.pg` and `.gq` parsing, catalog, type checking, lint, migration planning, and typed IR lowering. It has no Lance dependency. |
 | `omnigraph-planner` | Logical and physical plans, optimizer passes, cost estimates and explain documents; metadata enters through `PlanSource`, with no Lance dependency. |
 | `omnigraph` (`omnigraph-engine`) | The public facade (`Omnigraph`, `Snapshot`), the graph coordinator, query and mutation execution, the table store, graph topology, validation, and recovery. |

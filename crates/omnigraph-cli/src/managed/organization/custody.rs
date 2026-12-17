@@ -117,7 +117,7 @@ impl Journal {
         let mut keys = BTreeSet::new();
         if records.len() > MAX_RECORDS
             || records.iter().any(|record| {
-                record.version != 1
+                record.version != omnigraph_formats::cli::organization::V1
                     || canonical_origin(&record.api).is_err()
                     || organization_id(&record.organization_id).is_err()
                     || !plain(&record.principal_id, 1024)
@@ -195,7 +195,7 @@ impl Journal {
             return Err(failure());
         }
         self.records.push(Record {
-            version: 1,
+            version: omnigraph_formats::cli::organization::V1,
             api: self.api.clone(),
             organization_id: self.organization.clone(),
             principal_id: self.principal.clone(),

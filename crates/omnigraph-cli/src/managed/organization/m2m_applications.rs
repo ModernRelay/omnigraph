@@ -702,7 +702,7 @@ impl Journal {
         let mut keys = BTreeSet::new();
         if records.len() > MAX_RECORDS
             || records.iter().any(|record| {
-                record.version != 1
+                record.version != omnigraph_formats::cli::m2m::V1
                     || canonical_origin(&record.api).is_err()
                     || organization_id(&record.organization_id).is_err()
                     || !plain(&record.principal_id, 1024)
@@ -754,7 +754,7 @@ impl Journal {
         match self.records.iter_mut().find(|r| r.idempotency_key == key) {
             Some(record) => record.progress = progress.clone(),
             None => self.records.push(Record {
-                version: 1,
+                version: omnigraph_formats::cli::m2m::V1,
                 api,
                 organization_id: organization,
                 principal_id: principal,

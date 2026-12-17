@@ -27,9 +27,9 @@ pub(super) const SCHEMA_FILENAMES: [&str; 3] = [
 ];
 /// The stamp from which a 0.11.x root may spell its system columns
 /// `__id`/`__src`/`__dst`.
-const SYSTEM_COLUMNS_STAMP: u32 = 9;
+const SYSTEM_COLUMNS_STAMP: u32 = omnigraph_formats::catalog::manifest::V9;
 
-const SCHEMA_STATE_FORMAT_VERSION: u32 = 2;
+const SCHEMA_STATE_FORMAT_VERSION: u32 = omnigraph_formats::engine::schema_state::V2;
 
 const MISSING_SCHEMA_CONTRACT_MESSAGE: &str = "graph is missing the mandatory identity-bearing schema contract (_schema.ir.json and __schema_state.json); automatic bootstrap is not supported";
 const INCOMPLETE_SCHEMA_CONTRACT_MESSAGE: &str = "graph schema contract is incomplete: _schema.ir.json and __schema_state.json must both be present";

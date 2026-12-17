@@ -2,8 +2,8 @@
 //! version that was authorized. An unanswered PUT cannot start another PUT.
 
 use super::*;
-use crate::types::STAMPED_LEDGER_VERSION;
 use crate::{CLUSTER_OPERATIONS_FILE, OperationRecord, OperationWrite};
+use omnigraph_formats::cluster::ledger::STAMPED as STAMPED_LEDGER_VERSION;
 
 const MAX_SUBMISSIONS: u8 = 6;
 

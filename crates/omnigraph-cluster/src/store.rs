@@ -12,6 +12,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use omnigraph_formats::cluster::{ledger, recovery_sidecar};
 use omnigraph_storage::{
     LocalRoot, StorageAdapter, StorageError, StorageHandle, StorageKind, join_uri,
     normalize_root_uri, redacted_storage_uri, storage_handle_for_uri, storage_kind_for_uri,
@@ -124,7 +125,7 @@ fn decode_ledger(text: &str, upgrade: bool) -> Result<(ClusterState, bool), Diag
     }
     let mut value =
         omnigraph::loader::parse_unique_json(text).map_err(|error| invalid(error.to_string()))?;
-    if value.get("version").and_then(serde_json::Value::as_u64) != Some(2) {
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(ledger::V2)) {
         return Err(invalid(strict_error.to_string()));
     }
     if value
@@ -875,7 +876,7 @@ impl ClusterStore {
             diagnostics,
             "recovery_sidecar_read_error",
             "invalid_recovery_sidecar",
-            |sidecar: &RecoverySidecar| sidecar.schema_version == 1,
+            |sidecar: &RecoverySidecar| sidecar.schema_version == recovery_sidecar::V1,
             "unsupported_recovery_sidecar_version",
         )
         .await
@@ -1596,7 +1597,7 @@ impl ClusterStore {
 fn encode_ledger(state: &ClusterState, legacy_upgrade: bool) -> Result<String, Diagnostic> {
     validate_state(state)?;
     if legacy_upgrade {
-        if state.version != 2 {
+        if state.version != ledger::V2 {
             return Err(Diagnostic::error(
                 "unsupported_state_version",
                 CLUSTER_STATE_FILE,

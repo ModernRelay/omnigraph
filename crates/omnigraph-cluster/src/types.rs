@@ -3,6 +3,8 @@
 
 use super::*;
 pub(crate) use crate::state_lock::StateLockFile;
+#[cfg(test)]
+pub(crate) use omnigraph_formats::cluster::ledger::STAMPED as STAMPED_LEDGER_VERSION;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -602,12 +604,6 @@ pub(crate) struct PolicyConfig {
     pub(crate) file: PathBuf,
     pub(crate) applies_to: Vec<String>,
 }
-
-/// Current writable format: admission stamps and per-creation graph roots,
-/// each recorded by name. v4 recorded each root's location under the same
-/// field, so the two take different versions: a build refuses the other's
-/// ledger before it changes it.
-pub(crate) const STAMPED_LEDGER_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

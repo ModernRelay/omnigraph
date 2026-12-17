@@ -37,13 +37,14 @@ use crate::retention::{ManifestTagInventory, list_native_tag_names, read_native_
 use crate::seams::{decide_seam, fail};
 use crate::state::{GraphLineageRow, read_manifest_rows_projected};
 use crate::unpublished::{
-    UNPUBLISHED_COMMIT_PROPERTY, UnpublishedCommitProperty, resolve_recorded_target,
+    UNPUBLISHED_COMMIT_PROPERTY, UNPUBLISHED_PROPERTY_VERSION, UnpublishedCommitProperty,
+    resolve_recorded_target,
 };
 use crate::{ManifestCoordinator, open_manifest_dataset_native_with_session};
 
 /// The layout version of [`UnattachedCommitProperty`]; version 1 is the
 /// publishable proposal, any other is refused.
-pub const UNATTACHED_PROPERTY_VERSION: u32 = 2;
+pub const UNATTACHED_PROPERTY_VERSION: u32 = omnigraph_formats::catalog::candidate_property::V2;
 
 /// The transaction property of an unattached snapshot's detached version:
 /// its place in its chain and the target authority its root captured.
@@ -180,16 +181,20 @@ impl CandidateProperty {
             OmniError::manifest_internal(format!("the candidate property does not decode: {error}"))
         })?;
         match peeked.get("version").and_then(serde_json::Value::as_u64) {
-            Some(1) => UnpublishedCommitProperty::decode_value(value).map(Self::Unpublished),
-            Some(2) => serde_json::from_str(value)
-                .map(Self::Unattached)
-                .map_err(|error| {
-                    OmniError::manifest_internal(format!(
-                        "the unattached commit property does not decode: {error}"
-                    ))
-                }),
+            Some(version) if version == u64::from(UNPUBLISHED_PROPERTY_VERSION) => {
+                UnpublishedCommitProperty::decode_value(value).map(Self::Unpublished)
+            }
+            Some(version) if version == u64::from(UNATTACHED_PROPERTY_VERSION) => {
+                serde_json::from_str(value)
+                    .map(Self::Unattached)
+                    .map_err(|error| {
+                        OmniError::manifest_internal(format!(
+                            "the unattached commit property does not decode: {error}"
+                        ))
+                    })
+            }
             other => Err(OmniError::manifest_internal(format!(
-                "candidate property version {} is neither the proposal layout 1 nor the \
+                "candidate property version {} is neither the proposal layout {UNPUBLISHED_PROPERTY_VERSION} nor the \
                  unattached layout {UNATTACHED_PROPERTY_VERSION} this binary reads",
                 other.map_or_else(|| "(absent)".to_string(), |version| version.to_string())
             ))),

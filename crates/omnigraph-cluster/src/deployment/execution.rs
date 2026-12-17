@@ -1,5 +1,6 @@
 use super::*;
 use crate::authorization::AppliedPolicies;
+use omnigraph_formats::cluster::deployment_bundle;
 use omnigraph_policy::PolicyAction;
 use omnigraph_seams::decide_seam;
 
@@ -18,12 +19,12 @@ pub(super) async fn read_existing(
 }
 
 fn require_deployment_ledger(state: &ClusterState) -> Result<(), Diagnostic> {
-    if !matches!(state.version, 2 | crate::types::STAMPED_LEDGER_VERSION) {
+    if !matches!(state.version, ledger::V2 | ledger::STAMPED) {
         return Err(refusal(
             "ledger_upgrade_required",
             format!(
                 "deployment inspection requires ledger v2 or v{}; for a v1 root, stop writers and run cluster upgrade-ledger --writers-stopped for read-only inspection",
-                crate::types::STAMPED_LEDGER_VERSION
+                ledger::STAMPED
             ),
         ));
     }
@@ -558,7 +559,7 @@ async fn upgrade_deployment_ledger_in_store(
             "complete the outstanding deployment with its originating build before ledger conversion",
         ));
     }
-    if before.version >= 2 && !conversion {
+    if before.version >= ledger::V2 && !conversion {
         return deployment_status_in_store(store, None, caller).await;
     }
     // Refuse unauthorized conversion before acquiring durable admission; a
@@ -582,7 +583,7 @@ async fn upgrade_deployment_ledger_in_store(
             .ok_or_else(|| refusal("state_missing", "cluster ledger is missing"))?;
         if state.version != before.version
             || state.outstanding.is_some()
-            || (state.version == 2 && !conversion)
+            || (state.version == ledger::V2 && !conversion)
         {
             return Err(refusal(
                 "ledger_changed",
@@ -590,14 +591,14 @@ async fn upgrade_deployment_ledger_in_store(
             ));
         }
         policies(&store, &state, caller).await?;
-        if state.version == 1 {
+        if state.version == ledger::V1 {
             authorization::refuse_pending_recovery(&store).await?;
             serve::read_snapshot_for_ledger_upgrade(&store)
                 .await
                 .map_err(|mut diagnostics| diagnostics.remove(0))?;
             state.applied_revision.schema_contracts =
                 Some(capture_applied_graph_contracts(&store, &state).await?);
-            state.version = 2;
+            state.version = ledger::V2;
             state.ledger_id = Some(Ulid::new().to_string());
             state.next_sequence = Some(1);
             state.applied_revision.result_revision = Some(0);
@@ -633,7 +634,7 @@ async fn upgrade_deployment_ledger_in_store(
 
 pub(super) fn empty_ledger() -> ClusterState {
     ClusterState {
-        version: 2,
+        version: ledger::V2,
         admission_stamp: None,
         ledger_id: Some(Ulid::new().to_string()),
         next_sequence: Some(1),
@@ -658,7 +659,7 @@ pub(super) fn empty_ledger() -> ClusterState {
 /// older creates and records its owner before any deployment effect.
 pub(super) fn bootstrap_state(stamp: crate::types::AdmissionStamp) -> ClusterState {
     ClusterState {
-        version: crate::types::STAMPED_LEDGER_VERSION,
+        version: ledger::STAMPED,
         admission_stamp: Some(stamp),
         ..empty_ledger()
     }
@@ -807,7 +808,7 @@ fn bundle_from_capture(
         resources.insert(address.clone(), resource);
     }
     DeploymentBundle {
-        version: 2,
+        version: deployment_bundle::V2,
         canonical_root: root,
         config_digest: desired.config_digest.clone(),
         config_semantics: desired.config_semantics.clone(),
@@ -861,7 +862,7 @@ fn validate_bundle_with_root(
     root: &str,
     root_identity: impl Fn(&str) -> Result<String, Diagnostic>,
 ) -> Result<(), Diagnostic> {
-    if bundle.version != 2
+    if bundle.version != deployment_bundle::V2
         || bundle.canonical_root != root
         || root.len() > 4096
         || bundle.resources.len() > MAX_RESOURCES
@@ -2464,7 +2465,7 @@ async fn prepare_deployment(
     ))
     .await?;
     let authorization = DeploymentAuthorization {
-        version: 2,
+        version: deployment_authorization::V2,
         ledger_id: state.ledger_id.clone().unwrap(),
         authority: caller.authority()?,
         base: AchievedDeploymentBase {
