@@ -1,0 +1,117 @@
+name: Native workspace pilot
+'on':
+  pull_request:
+    types:
+    - opened
+    branches:
+    - main
+env:
+  FAILPOINT_FEATURES: omnigraph-engine/failpoints,omnigraph-cluster/failpoints
+jobs:
+  test:
+    name: Workspace pilot ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.runner == 'ubuntu-latest' && 60 || 30 }}
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_MIN_STACK: 16777216
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+    steps:
+    - name: Checkout source
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        ref: 1310c3d2398562780ce7b4c8ffdba4e8347dcab6
+        persist-credentials: false
+    - name: Measure runner
+      run: nproc && free -h && df -h / && stat -fc %T /sys/fs/cgroup
+    - name: Free the runner's disk of unused toolchains
+      run: "set -euo pipefail\ndf -h /\nsudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \\\n  /opt/hostedtoolcache/CodeQL /usr/share/swift\ndf -h /\n"
+    - name: Install system dependencies
+      uses: ./.github/actions/build-deps
+    - name: Install pinned toolchain
+      run: rustup toolchain install
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@ab6895351a88b908e96a4697860d4ffea5e57dbe
+      with:
+        tool: cargo-nextest@0.9.143
+    - name: Cache Rust build data
+      uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      with:
+        workspaces: '. -> target
+
+          '
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+        cache-on-failure: true
+    - name: Run sccache
+      uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad
+      with:
+        version: v0.16.0
+    - name: Compile the workspace and failpoint test graph
+      run: "cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked --no-run --timings \\\n  --features \"$FAILPOINT_FEATURES\"\
+        \n"
+    - name: Report the disk headroom after the build
+      if: always()
+      run: 'df -h /
+
+        if [ -d target ]; then du -sh target; fi
+
+        '
+    - name: Verify catalogue inventories against the built CLI
+      run: python3 scripts/check-catalogue-docs.py --binary target/debug/omnigraph
+    - name: Run workspace and failpoint tests once
+      run: "set -euo pipefail\n# A pull request and a merge-queue entry are gates: stop at the\n# first red suite. Main, tag, and dispatch runs are detection\n# channels: --no-fail-fast,\
+        \ so every independent failure is reported.\nno_fail_fast=()\nif [[ \"$GITHUB_EVENT_NAME\" != \"pull_request\" && \"$GITHUB_EVENT_NAME\" != \"merge_group\" ]]; then\n  no_fail_fast+=(--no-fail-fast)\n\
+        fi\n# nextest runs every test of every binary through one scheduler, a\n# process per test, so the process-bound journeys overlap instead of\n# draining one binary at a time.\
+        \ The `ci` profile\n# (.config/nextest.toml) writes the JUnit report with captured\n# output; the owner check below reads it in place of a log.\n# Warm the executables built\
+        \ by the preceding debug test build.\ntarget/debug/omnigraph-bench --version\ntarget/debug/omnigraph --version\ncargo nextest run --workspace --exclude omnigraph-gqt --exclude\
+        \ omnigraph-gqt-served --exclude omnigraph-dst --locked \\\n  --profile ci ${no_fail_fast[@]+\"${no_fail_fast[@]}\"} \\\n  --features \"$FAILPOINT_FEATURES\"\n# nextest runs\
+        \ no doctest; `cargo test` did. Keep that owner on the\n# same graph so a future doctest still runs here.\ncargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served\
+        \ --exclude omnigraph-dst --locked --doc \\\n  ${no_fail_fast[@]+\"${no_fail_fast[@]}\"} \\\n  --features \"$FAILPOINT_FEATURES\"\n# These CLI/server/proxy journeys must execute\
+        \ in the workspace\n# gate. A removed, filtered or re-ignored owner fails the check.\n# The live-apply journey\n# (`cluster_e2e_live_apply_changes_schema_queries_and_adds_graph_without_restart`)\n\
+        # waits on the CLI's real 500 ms poll interval for about 30 s, so it\n# is a `nightly:` owner of `tests-slow-nightly.yml` instead. The\n# owners are modules of the CLI's `integration`\
+        \ binary, so nextest\n# reports each as `<module>::<name>`.\nowners=()\nfor test_name in \\\n  system_remote::remote_server_and_cli_end_to_end_flow \\\n  system_remote::remote_schema_apply_refuses_additive_change_for_cluster_backed_graph\
+        \ \\\n  system_remote::remote_schema_apply_refuses_incompatible_change_for_cluster_backed_graph \\\n  system_remote::remote_schema_apply_refuses_branched_cluster_backed_graph\
+        \ \\\n  system_remote::remote_read_preserves_projection_order_in_json_and_csv \\\n  system_remote::remote_branch_create_list_merge_flow \\\n  system_remote::remote_merge_delivery_loss_never_replays_committed_effect\
+        \ \\\n  system_remote::remote_blob_write_delivery_loss_never_replays_committed_effect \\\n  system_remote::remote_merge_statement_delivery_loss_never_replays_committed_effect\
+        \ \\\n  system_remote::remote_deployment_delivery_loss_preserves_owned_completion \\\n  system_remote::remote_branch_delete_removes_branch \\\n  system_remote::remote_export_round_trips_full_branch_graph\
+        \ \\\n  system_remote::remote_ingest_creates_review_branch_and_keeps_it_readable \\\n  system_remote::remote_load_round_trips_and_requires_from_for_new_branches \\\n  system_remote::remote_ingest_reuses_existing_branch_and_merges_updates\
+        \ \\\n  system_remote::remote_policy_enforces_branch_first_cli_workflow \\\n  system_remote::graphs_list_against_multi_graph_server \\\n  system_remote::mutate_if_commit_lost_cas_exits_4_issue_365\n\
+        do\n  owners+=(--passed \"$test_name\")\ndone\npython3 scripts/check-workspace-test-owners.py target/nextest/ci/junit.xml \"${owners[@]}\"\n"
+    - name: Verify policy proofs and compare Rust and HTTP decisions
+      env:
+        LEAN_LINUX_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+      run: "set -euo pipefail\npin=$(cat verification/lean/lean-toolchain)\nversion=${pin##*:v}\ntools=$(mktemp -d \"$RUNNER_TEMP/lean.XXXXXXXX\")\ntrap 'rm -rf \"$tools\"' EXIT\ncurl\
+        \ --fail --silent --show-error --location --retry 5 --retry-all-errors \\\n  --output \"$tools/lean.tar.zst\" \\\n  \"https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst\"\
+        \necho \"$LEAN_LINUX_SHA256  $tools/lean.tar.zst\" | sha256sum --check\ntar --zstd -xf \"$tools/lean.tar.zst\" --strip-components=1 -C \"$tools\"\nrm \"$tools/lean.tar.zst\"\n\
+        PATH=\"$tools/bin:$PATH\" verification/lean/check.sh\n"
+    - name: Retain the nextest JUnit report
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: test-workspace-junit-${{ matrix.runner }}
+        path: target/nextest/ci/junit.xml
+        if-no-files-found: warn
+        retention-days: 14
+        overwrite: true
+    - name: Retain Cargo build timings
+      if: always()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: test-workspace-build-timings-${{ matrix.runner }}
+        path: target/cargo-timings/*.html
+        if-no-files-found: warn
+        retention-days: 14
+        overwrite: true
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+        - ubuntu-latest
+        - og-pilot-16
+        - og-pilot-32
+    if: github.repository == 'ModernRelay/omnigraph' && github.event.pull_request.head.repo.full_name == 'ragnorc/omnigraph' && github.head_ref == 'ci/github-pilot-1310c3d' && github.run_attempt
+      == 1 && github.actor == 'ragnorc'
