@@ -3228,11 +3228,11 @@ async fn plan_embeds_migration_preview_for_schema_update() {
         .collect();
     assert_eq!(
         named,
-        [("full_text_index", "Person", Some("bio"), "0.18.0")]
+        [("full_text_index", "Person", Some("bio"), "0.18.2")]
     );
     assert_eq!(
         migration.one_way_note,
-        omnigraph_compiler::schema::one_way::one_way_note(["0.18.0"])
+        omnigraph_compiler::schema::one_way::one_way_note(["0.18.2"])
     );
 
     fs::write(dir.path().join("people.pg"), additive).unwrap();
