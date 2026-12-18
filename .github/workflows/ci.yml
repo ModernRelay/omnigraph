@@ -866,11 +866,9 @@ jobs:
     # input is the corpus and the engine both.
     if: needs.classify_changes.outputs.run_gqt == 'true'
     runs-on: ubuntu-latest
-    # Two runner builds share one target directory (the pinned GQ 2
-    # commit's `omnigraph-gqt`, then this tree's), then every case pair runs
-    # under the deterministic simulation twice per side. Measured cold on the
-    # first hosted run (2026-11-18): the two builds 45 minutes, each
-    # comparison pass 6.
+    # Select the CLI and GQT together on both sides so Cargo can reuse
+    # dependencies across versions. Run both integration suites in one
+    # invocation too: separate selections rebuild DataFusion and Lance.
     timeout-minutes: 120
     permissions:
       contents: read
@@ -942,13 +940,17 @@ jobs:
             --target-dir "$GITHUB_WORKSPACE/target"
           cargo clean --workspace --locked \
             --target-dir "$GITHUB_WORKSPACE/target"
-          echo "GQ_2_SOURCE_COMMIT=$GQ_2_SOURCE_COMMIT" >> "$GITHUB_ENV"
-          echo "OMNIGRAPH_GQ_2_GQT_BIN=$gq2_bin" >> "$GITHUB_ENV"
-          echo "OMNIGRAPH_GQ_2_BIN=$gq2_cli" >> "$GITHUB_ENV"
-          echo "OMNIGRAPH_GQ_2_TREE=$gq2_source" >> "$GITHUB_ENV"
+          {
+            echo "GQ_2_SOURCE_COMMIT=$GQ_2_SOURCE_COMMIT"
+            echo "OMNIGRAPH_GQ_2_GQT_BIN=$gq2_bin"
+            echo "OMNIGRAPH_GQ_2_BIN=$gq2_cli"
+            echo "OMNIGRAPH_GQ_2_TREE=$gq2_source"
+          } >> "$GITHUB_ENV"
 
-      - name: Build the current GQT runner
-        run: cargo build --locked --package omnigraph-gqt --bin omnigraph-gqt
+      - name: Build the current GQT runner and CLI
+        run: |
+          cargo build --locked -p omnigraph-cli -p omnigraph-gqt \
+            --bin omnigraph-gqt --bin omnigraph
 
       - name: Compare every case both versions hold
         run: |
@@ -975,40 +977,18 @@ jobs:
             --jobs "$(nproc)" \
             --measure
 
-      - name: Check schema changes and full-text rollback against GQ 2
+      - name: Check GQ 2 rollback, generated reads and migration suggestions
         env:
           OMNIGRAPH_REQUIRE_GQ_2: '1'
         run: |
           set -euo pipefail
-          cargo test --locked -p omnigraph-cli --test integration \
-            gq_compat:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/gq-compat.log"
-          grep -F "test gq_compat::gq_2_names_every_one_way_schema_construct ... ok" "$RUNNER_TEMP/gq-compat.log"
-          grep -F "test gq_compat::gq_2_full_text_rebuild_is_undone_by_the_predecessor ... ok" "$RUNNER_TEMP/gq-compat.log"
-
-      # The generated reads both versions express, run through the GQ 2
-      # CLI and this tree's engine (docs/dev/test-ownership.md, Generated laws).
-      - name: Run the two-version law
-        env:
-          OMNIGRAPH_REQUIRE_GQ_2: '1'
-        run: |
-          set -euo pipefail
-          cargo test --locked -p omnigraph-gqt --test integration \
-            law_two_versions:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/two-versions.log"
-          grep -F "test law_two_versions::gq_2_and_gq_3_answer_generated_reads_alike ... ok" "$RUNNER_TEMP/two-versions.log"
-
-      # Apply suggested edits in memory to each GQ 2 text in the pinned
-      # tree. The edits must converge and the result must have the typed
-      # IR of the hand rewrite in this tree or a row of
-      # crates/omnigraph-gqt/lint-fix-gq-2.tsv (docs/dev/test-ownership.md,
-      # Cross-version comparison).
-      - name: Respell the GQ 2 corpus with the printed fixes
-        env:
-          OMNIGRAPH_REQUIRE_GQ_2: '1'
-        run: |
-          set -euo pipefail
-          cargo test --locked -p omnigraph-gqt --test integration \
-            fix_gq_2:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/lint-fix-gq-2.log"
-          grep -F "test fix_gq_2::printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite ... ok" "$RUNNER_TEMP/lint-fix-gq-2.log"
+          log="$RUNNER_TEMP/two-versions.log"
+          cargo test --locked -p omnigraph-cli -p omnigraph-gqt --test integration -- \
+            gq_compat:: law_two_versions:: fix_gq_2:: --nocapture 2>&1 | tee "$log"
+          grep -F "test gq_compat::gq_2_names_every_one_way_schema_construct ... ok" "$log"
+          grep -F "test gq_compat::gq_2_full_text_rebuild_is_undone_by_the_predecessor ... ok" "$log"
+          grep -F "test law_two_versions::gq_2_and_gq_3_answer_generated_reads_alike ... ok" "$log"
+          grep -F "test fix_gq_2::printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite ... ok" "$log"
 
       - name: Retain the cross-version report
         if: always()
