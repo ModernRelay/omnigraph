@@ -42,6 +42,7 @@ in [lance.md](lance.md).
 | A CLI command, its output or its delivery | `crates/omnigraph-cli/tests/`, by plane | [Server and CLI ownership](test-ownership.md#server-and-cli-ownership) |
 | An internal format or storage stamp | `omnigraph-formats` registry and source checks, plus the owning crate's reader and writer tests | [Versioning](versioning.md) |
 | A bound plan reproducing its run | `integration/engine_v2_plan_replay.rs`, `engine_v2_scrubbed_replay.rs` | [Plan replay](test-ownership.md#plan-replay) |
+| Whether the code does what a [TLA+ model](../../verification/tla/README.md) allows | Trace validation: a recording source in `omnigraph-dst` (`writer_fence_trace.rs`), the model's `trace/` directory (mapping and trace spec) and `verification/tla/trace.py`. A new protocol step or a changed store write extends the recording and the mapping, never a parallel fixture | [Trace validation](../../verification/tla/README.md#trace-validation) |
 | What an operation reads or writes in storage | The DST golden and the engine `integration/*_cost.rs` curve tests | [DST storage-cost golden](#dst-storage-cost-golden) |
 | Wall time or memory | `omnigraph-bench`; evidence, never a pass/fail assertion | [Benchmark harness](test-ownership.md#benchmark-harness) |
 
@@ -153,6 +154,14 @@ cargo test -p omnigraph-server --test integration data_routes::
 cargo test -p omnigraph-cli --test integration cli_data::
 cargo test -p omnigraph-cluster --test failpoints --features failpoints
 cargo test -p omnigraph-gqt --test gq_logic_tests issue_563             # matching case names
+```
+
+The writer-fence recordings and their validation against the TLA+ model
+(needs `everystate`; [README](../../verification/tla/README.md#trace-validation)):
+
+```bash
+(cd crates/omnigraph-dst && cargo test --test integration writer_fence_trace)   # the recording source alone
+verification/tla/trace.sh check WriterFence --seeds 16
 ```
 
 Run one test with `--test integration <name>::<test> -- --exact`. The

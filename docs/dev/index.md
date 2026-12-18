@@ -30,7 +30,7 @@ change boundaries, and test ownership. Design history and proposals belong in
 | Managed and external Blob boundaries | [Blob internals](blob.md) |
 | Cluster apply, serving snapshots, and writer ownership | [Control plane](control-plane.md) |
 | Bounded graph-batch ingestion | [Ingestion](ingestion.md) |
-| Model-checked protocols: the record gate and the writer fence | [TLA+ models](tla/README.md) |
+| Model-checked protocols: the record gate and the writer fence, and the code checked against the writer fence | [TLA+ models](../../verification/tla/README.md) |
 | Policy decisions and branch visibility | [Lean policy audit](lean/README.md) and [upgrade proposal](lean/lean-upgrade-proposal.md) |
 | Release, wire, storage, and dependency compatibility | [Versioning](versioning.md) and [internal formats](../../crates/omnigraph-formats/README.md) |
 | Lance behaviors Omnigraph depends on, works around or forbids | [Lance compatibility fences](lance-fences.md) |
