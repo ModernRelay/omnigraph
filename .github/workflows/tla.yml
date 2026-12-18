@@ -23,6 +23,7 @@ on:
       - "crates/omnigraph-cluster/src/operations.rs"
       - "crates/omnigraph-cluster/src/state_lock.rs"
       - "crates/omnigraph-server/src/recorded_operations.rs"
+      - "docs/rfcs/2026-11-26-graph-writes-through-one-log.md"
   push:
     branches: [main]
     paths:
@@ -40,6 +41,7 @@ on:
       - "crates/omnigraph-cluster/src/operations.rs"
       - "crates/omnigraph-cluster/src/state_lock.rs"
       - "crates/omnigraph-server/src/recorded_operations.rs"
+      - "docs/rfcs/2026-11-26-graph-writes-through-one-log.md"
   schedule:
     - cron: "45 4 * * *"
   workflow_dispatch:

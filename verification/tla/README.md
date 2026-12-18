@@ -16,7 +16,7 @@ here.
 |---|---|---|
 | [`RecordGate`](RecordGate/RecordGate.tla) | A cancel answered 202 is on the operation's terminal record (`E4`, #1554) | The recorded-operation gate ([`MIRRORS`](RecordGate/MIRRORS)) |
 | [`WriterFence`](WriterFence/WriterFence.tla) | Never two writers publishing to one graph root; a stale writer's publish is rejected (Boundary, Processes; `G2`; #1589, #1590, #1597, #1600) | Lease takeover, the admission stamp and the writer epoch ([`MIRRORS`](WriterFence/MIRRORS)) |
-| [`RfcLog`](RfcLog/RfcLog.tla) | An acknowledged commit is never lost, a read is a prefix of the landed history, a fenced writer is not acknowledged, and a request is applied once (`E1`, `E2`, `E4`, `read:2`; `G2`, `G7`) | A design, not code: the RFC "Graph writes through one log" (draft, [#1714](https://github.com/ModernRelay/omnigraph/pull/1714)) |
+| [`GraphLog`](GraphLog/GraphLog.tla) | An acknowledged commit is never lost, a read is a prefix of the landed history, a fenced writer is not acknowledged, and a request is applied once (`E1`, `E2`, `E4`, `read:2`; `G2`, `G7`) | A design, not code: the RFC "Graph writes through one log" (draft, [#1714](https://github.com/ModernRelay/omnigraph/pull/1714)) |
 
 The header comment of each module lists what it abstracts and what it leaves
 out.
@@ -109,13 +109,13 @@ What `both` compares:
 | Fails an invariant, an action property or a temporal property | Both fail, and name the same property. TLC does not name a violated temporal property, so `check.py` runs TLC again once for each `PROPERTY` alone and compares the set of those that fail | The counts and the trace: a run stops at its first violation, and which state that is depends on the order of the search |
 | Random simulation | Both pass, or both name the same invariant or action property | Everything else: the two checkers share no random generator, so they walk different behaviours, and a simulation has no state count. A pass only says that neither found a violation in its walks. TLC checks no temporal property in simulation |
 
-TLC 1.7.4 does not read the `ALIAS` line of a configuration (RfcLog's compact
+TLC 1.7.4 does not read the `ALIAS` line of a configuration (GraphLog's compact
 trace view), so `check.py` gives TLC a copy without it. That changes how a
 counterexample prints, not what is checked.
 
 A configuration has a `VIEW` or a `SYMMETRY`, not both, and `check.py` refuses
 a configuration that has both. This is a difference between the checkers, found
-on `RfcLog_tomb_lossy_digest` at its former bounds (two writers, four
+on `GraphLog_tomb_lossy_digest` at its former bounds (two writers, four
 positions, two commits, two operations each, no takeover):
 
 | Reduction | everystate, distinct states | TLC, distinct states |
@@ -131,7 +131,7 @@ configuration uses one reduction. With a `VIEW` the number of generated states
 differs too (99,313 and 103,723 on the same configuration): the state that
 stands for a class of equal views is the first one reached, and the members of
 a class have different successors. So with a `VIEW` only the number of distinct
-states is compared. `RfcLog.tla` defines the one `VIEW` of this directory
+states is compared. `GraphLog.tla` defines the one `VIEW` of this directory
 (`View`) and says why it is sound.
 
 A configuration marked `\* tlc: skip <why>` is not run with TLC, and `check.py`
@@ -156,7 +156,7 @@ Measured on the models of this directory, with the nightly job's four cores
   in 6.1 GB and 408 s on four cores, with 3,242,297 distinct states and
   9,849,016 generated: the number of distinct states everystate reports. So the
   nightly job runs it with `--manual --checker tlc`.
-- Every `RfcLog` configuration (28) gives the same result in both checkers, and
+- Every `GraphLog` configuration (28) gives the same result in both checkers, and
   each of the six that pass and enumerate has the same number of distinct
   states: `tomb` 780,738, `tomb_stale` 3,698,090, `tomb_cold` 3,163,424,
   `tomb_refresh` 567,296, `tomb_lossy_digest` 3,170,265 and
@@ -166,15 +166,15 @@ Measured on the models of this directory, with the nightly job's four cores
   the `ObjectStore.tla` of the RFC log model as without it. **The one
   difference between the checkers found is `SYMMETRY` with a `VIEW`.**
 - `check.sh --full --checker both` takes 3 minutes on `RecordGate` and
-  `WriterFence` and 24 minutes on `RfcLog` (everystate 10 minutes, TLC 14), on
-  four cores; the nightly job stops at 120. TLC takes up to 5.9 GB (`RfcLog_tomb_stale`,
+  `WriterFence` and 24 minutes on `GraphLog` (everystate 10 minutes, TLC 14), on
+  four cores; the nightly job stops at 120. TLC takes up to 5.9 GB (`GraphLog_tomb_stale`,
   190 s) and its slowest run is `tomb_lossy_digest_3commits` (328 s, 4.6 GB).
 
 
 ## What a run costs
 
 The sizes in this file are for everystate with four workers on four cores
-(`taskset -c 0-3`), the size of a CI runner. The `RfcLog` configurations of
+(`taskset -c 0-3`), the size of a CI runner. The `GraphLog` configurations of
 the pull-request tier take 230 s together and peak at 3.0 GB
 (`floor_noClaimCheck`). Four things decide them.
 
@@ -182,13 +182,13 @@ the pull-request tier take 230 s together and peak at 3.0 GB
    new states of a level until it has merged them, so peak memory follows the
    widest level and the number of workers, not the number of states. A run
    that stops at its first violation stops with a wide level in memory. The same
-   run, `RfcLog_drafted_cold` at its former bounds (750,555 states): 483 MB with
+   run, `GraphLog_drafted_cold` at its former bounds (750,555 states): 483 MB with
    one worker (43 s) and 5,949 MB with four (20 s). `drafted_epoch` (52,034
    states) takes 533 MB with four workers and 1,114 MB with 32. So "memory per
    state" has no meaning across worker counts: the 9 KB a state of a failing
    run seemed to need was this effect, and a machine with more cores needs more
    memory.
-2. **The size of one state.** The text of a `RfcLog` state in a `tomb` run
+2. **The size of one state.** The text of a `GraphLog` state in a `tomb` run
    (45,972 states at small bounds, with `Probes = FALSE`) averages 3.3 KB. The
    writers' requests are 28% of it, the log 27%, the last reply kept for each
    name 9%, the writers' replies 7%, the requests in flight 6%, the writers'
@@ -215,7 +215,7 @@ the pull-request tier take 230 s together and peak at 3.0 GB
    name that exists, or a replacement of `ctl` that expects a value `ctl` has
    left, only leaves the set when it lands: it changes nothing else. Two states
    that differ only in such requests have the same futures, but each
-   combination was a state of its own. `View` in `RfcLog.tla` leaves them out,
+   combination was a state of its own. `View` in `GraphLog.tla` leaves them out,
    and the lost-reply configurations name it with `VIEW View`. Checked: with and
    without the `VIEW`, on two writers, one commit, one operation each, one
    takeover and three positions, the states projected on every variable except
@@ -272,7 +272,7 @@ stops waiting, unless stated.
 | `unheard` | `NothingLandsUnheard` fails | not a promise: shows the model reaches a write that takes effect after its sender crashed or stopped waiting |
 | `unfair` | `Progress` fails | with no fairness nothing is promised to happen |
 
-`RfcLog`: one collector and one branch. Three writers, except in the lost-reply
+`GraphLog`: one collector and one branch. Three writers, except in the lost-reply
 configurations and the reader configurations, which have two. The names say
 which protocol runs: `drafted` is the RFC as first drafted (the collector
 deletes entries below a watermark), `floor` adds a floor record in the log,
@@ -319,7 +319,7 @@ no delete, a `__manifest` version name is never free again, which is why a
 late create cannot land there. A model that adds `cleanup` of `__manifest`
 versions must check that again.
 
-`RfcLog` describes a design, so it has no `MIRRORS` path and no code to
+`GraphLog` describes a design, so it has no `MIRRORS` path and no code to
 compare with. It sends every create and every conditional write of a writer as
 an `ObjectStore.tla` request, and keeps two stores (`log`, the entries by key,
 and `ctl`, the one object of the compare-and-swap fix) and one set of
