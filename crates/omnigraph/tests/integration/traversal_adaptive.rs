@@ -83,7 +83,9 @@ async fn clique_db(dir: &tempfile::TempDir) -> Session {
         .unwrap();
     // The endpoint BTREEs must exist, or dispatch prices a degraded scan and
     // takes CSR outright — the switch under test would never arm.
-    db.optimize().await.unwrap();
+    db.optimize_as(None, omnigraph::db::OptimizeRequest::default())
+        .await
+        .unwrap();
     db
 }
 
@@ -131,6 +133,44 @@ async fn adaptive_switch_returns_identical_rows() {
 // The switch under an UNDIRECTED traversal (Direction::Both — two endpoint
 // probes per hop, the probe-factor case, CSR+CSC merge after the swap). Same
 // clique, so the hop-2 policy check sees the same explosive growth.
+/// The same switch from a seed whose dense id differs between the walk's
+/// interner and the graph index's dictionary: a hop-1 chunk still buffered
+/// when hop 2 swaps the source must leave as the ids it was found under.
+#[tokio::test]
+async fn adaptive_switch_from_a_later_seed_returns_identical_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = clique_db(&dir).await;
+    let p = params(&[("$name", "p5")]);
+
+    let csr_db = with_traversal(&db, Traversal::Csr);
+    let indexed_db = with_traversal(&db, Traversal::Indexed);
+    let csr = first_column_sorted(&query_main(&csr_db, REACH_3, "reach", &p).await.unwrap());
+    let indexed =
+        first_column_sorted(&query_main(&indexed_db, REACH_3, "reach", &p).await.unwrap());
+    let switches = Arc::new(AtomicU64::new(0));
+    let probes = QueryIoProbes {
+        traversal_mid_switches: Arc::clone(&switches),
+        ..Default::default()
+    };
+    let auto = first_column_sorted(
+        &with_query_io_probes(probes, query_main(&db, REACH_3, "reach", &p))
+            .await
+            .unwrap(),
+    );
+
+    assert_eq!(csr.len(), 49, "p5 reaches every other clique member");
+    assert!(csr.iter().any(|name| name == "p0") && !csr.iter().any(|name| name == "p5"));
+    assert_eq!(indexed, csr, "forced modes agree");
+    assert_eq!(
+        auto, csr,
+        "auto (dispatch + mid-traversal re-decision) must match the forced paths"
+    );
+    assert!(
+        switches.load(Ordering::Relaxed) >= 1,
+        "the mid-traversal Indexed→CSR switch must actually fire on this shape"
+    );
+}
+
 #[tokio::test]
 async fn adaptive_switch_undirected_returns_identical_rows() {
     const REACH_3_UNDIRECTED: &str = r#"
@@ -189,7 +229,9 @@ query far($name: String) {
     jsonl.push('\n');
     let db = session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
     db.load_jsonl(&jsonl, LoadMode::Overwrite).await.unwrap();
-    db.optimize().await.unwrap();
+    db.optimize_as(None, omnigraph::db::OptimizeRequest::default())
+        .await
+        .unwrap();
 
     let p = params(&[("$name", "p0")]);
     let csr_db = with_traversal(&db, Traversal::Csr);
@@ -322,7 +364,9 @@ async fn corrupt_artifact_falls_back_to_the_scan_build() {
 async fn stale_artifact_is_rejected_after_an_edge_write() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
-    db.optimize().await.unwrap();
+    db.optimize_as(None, omnigraph::db::OptimizeRequest::default())
+        .await
+        .unwrap();
     let artifact = dir.path().join("__graph_index/csr-current.bin");
     assert!(artifact.is_file());
 

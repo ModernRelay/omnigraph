@@ -1,8 +1,10 @@
 //! Server settings loading and mode inference (single vs multi).
 //! Moved verbatim from tests/server.rs in the modularization.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
 use std::fs;
+use std::path::Path;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -14,6 +16,29 @@ use tower::ServiceExt;
 
 mod support;
 use support::*;
+
+/// Serving takes both stamps and preserves the deployed state, even when a
+/// later settings or graph-open check refuses.
+fn assert_serving_stamp(root: &Path, previous: &[u8], lock_id: &str) -> Vec<u8> {
+    let mut expected: Value = serde_json::from_slice(previous).unwrap();
+    let previous_stamp = &expected["admission_stamp"];
+    assert_ne!(previous_stamp["lock_id"], lock_id);
+    let generation = previous_stamp["generation"].as_u64().unwrap() + 1;
+    expected["admission_stamp"] = serde_json::json!({"lock_id": lock_id, "generation": generation});
+    let bytes = fs::read(root.join("__cluster/state.json")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+    let operations: Value =
+        serde_json::from_slice(&fs::read(root.join("__cluster/operations.json")).unwrap()).unwrap();
+    assert_eq!(operations["ledger_id"], expected["ledger_id"]);
+    assert_eq!(operations["admission_stamp"], expected["admission_stamp"]);
+    bytes
+}
+
+fn held_lock_id(root: &Path) -> String {
+    let lock: Value =
+        serde_json::from_slice(&fs::read(root.join("__cluster/lock.json")).unwrap()).unwrap();
+    lock["lock_id"].as_str().unwrap().to_owned()
+}
 
 #[tokio::test]
 async fn cluster_management_policy_can_boot_beside_legacy_catalog_rules() {
@@ -43,20 +68,182 @@ async fn cluster_management_policy_can_boot_beside_legacy_catalog_rules() {
 }
 
 #[tokio::test]
-async fn v2_settings_capture_holds_admission_across_drop_and_refuses_another_server() {
-    let temp = converged_cluster_dir("").await;
-    let root = format!("file://{}", temp.path().display());
-    omnigraph_cluster::upgrade_deployment_ledger(
-        &root,
-        true,
-        &omnigraph_cluster::DeploymentCaller::storage_owner(None),
+async fn standalone_server_refuses_deployment_invariants() {
+    use omnigraph_server::{PolicySource, workload::WorkloadController};
+    let temp = tempfile::tempdir().unwrap();
+    let yaml = "version: 1\ninvariants: [no_indirect_reads]\nrules: []\n";
+    let path = temp.path().join("server.yaml");
+    fs::write(&path, yaml).unwrap();
+    for source in [PolicySource::Inline(yaml.into()), PolicySource::File(path)] {
+        let error = omnigraph_server::open_multi_graph_state(
+            Vec::new(),
+            Vec::new(),
+            Some(&source),
+            temp.path().join("cluster.yaml"),
+            false,
+        )
+        .await
+        .err()
+        .expect("standalone startup accepted unenforced constraints");
+        assert!(error.to_string().contains("invariants"), "{error}");
+    }
+    // Discovering a cluster for locking cannot turn a caller-supplied
+    // override into the policy that cluster actually applies.
+    fs::write(temp.path().join("cluster.yaml"), "version: 1\ngraphs: {}\n").unwrap();
+    support::apply_cluster_fixture(temp.path()).await;
+    let error = omnigraph_server::open_multi_graph_state(
+        Vec::new(),
+        Vec::new(),
+        Some(&PolicySource::Inline(yaml.into())),
+        temp.path().to_owned(),
+        false,
     )
     .await
-    .unwrap();
+    .err()
+    .expect("unapplied cluster override accepted");
+    assert!(error.to_string().contains("invariants"), "{error}");
+    assert!(!temp.path().join("__cluster/lock.json").exists());
+    let policy = omnigraph_policy::PolicyEngine::load_cluster_from_source(yaml).unwrap();
+    let error = AppState::new_multi(
+        Vec::new(),
+        Vec::new(),
+        Some(policy),
+        WorkloadController::from_env(),
+        None,
+    )
+    .err()
+    .expect("embedded state accepted unenforced constraints");
+    assert!(error.to_string().contains("invariants"), "{error}");
+}
+
+/// Deployment routes refuse with the error body: a server that resolves no
+/// actor refuses before anything else, and a body that does not decode keeps
+/// its own status and code once authorization admits the caller.
+#[tokio::test]
+async fn deployment_routes_refuse_with_the_error_body() {
+    let temp = tempfile::tempdir().unwrap();
+    let request = |method: Method,
+                   path: &str,
+                   token: Option<&str>,
+                   content_type: &str,
+                   body: &'static str| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header("content-type", content_type);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        request.body(Body::from(body)).unwrap()
+    };
+    let open = build_app(
+        omnigraph_server::open_multi_graph_state(
+            Vec::new(),
+            Vec::new(),
+            None,
+            temp.path().join("open.yaml"),
+            false,
+        )
+        .await
+        .unwrap(),
+    );
+    for (method, path) in [
+        (Method::GET, "/cluster/deployments"),
+        (Method::GET, "/cluster/deployments/some-id"),
+        (Method::POST, "/cluster/plan"),
+        (Method::POST, "/cluster/deployments"),
+    ] {
+        let (status, body) = json_response(
+            &open,
+            request(method.clone(), path, None, "application/json", "{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+        assert_eq!(body["code"], "forbidden", "{method} {path}: {body}");
+        assert_eq!(
+            body["disposition"],
+            serde_json::json!({"effects": "none", "action": "refresh"}),
+            "{method} {path}"
+        );
+    }
+
+    let source = omnigraph_server::PolicySource::Inline(
+        "version: 1\ngroups:\n  operators: [operator]\nrules:\n  - id: configuration\n    allow:\n      actors: {group: operators}\n      actions: [config_manage]\n".into(),
+    );
+    let managed = build_app(
+        omnigraph_server::open_multi_graph_state(
+            Vec::new(),
+            vec![("operator".into(), "static-token".into())],
+            Some(&source),
+            temp.path().join("cluster.yaml"),
+            false,
+        )
+        .await
+        .unwrap(),
+    );
+    let signed = data_tokens::DataTokens::new();
+    let unconfigured = build_app(
+        omnigraph_server::open_multi_graph_state(
+            Vec::new(),
+            vec![("operator".into(), "static-token".into())],
+            None,
+            temp.path().join("no-policy.yaml"),
+            false,
+        )
+        .await
+        .unwrap()
+        .with_data_token_trust(signed.trust.clone()),
+    );
+    for path in ["/cluster/plan", "/cluster/deployments"] {
+        // An authenticated caller still needs an applied cluster grant,
+        // even before a malformed request gets its own error.
+        for token in ["static-token", &signed.identity_token()] {
+            let (code, body) = json_response(
+                &unconfigured,
+                request(Method::POST, path, Some(token), "application/json", "{"),
+            )
+            .await;
+            assert_forbidden(code, body, path);
+        }
+        for (content_type, body, status, code) in [
+            (
+                "text/plain",
+                "{}",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+            ),
+            (
+                "application/json",
+                "{",
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+            ),
+        ] {
+            let (answered, refusal) = json_response(
+                &managed,
+                request(Method::POST, path, Some("static-token"), content_type, body),
+            )
+            .await;
+            assert_eq!(answered, status, "{path} {content_type}: {refusal}");
+            assert_eq!(refusal["code"], code, "{path} {content_type}: {refusal}");
+            assert_eq!(
+                refusal["disposition"],
+                serde_json::json!({"effects": "none", "action": "fix"}),
+                "{path} {content_type}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn settings_capture_holds_admission_across_drop_and_refuses_another_server() {
+    let temp = converged_cluster_dir("").await;
     let state_before = fs::read(temp.path().join("__cluster/state.json")).unwrap();
     let settings = cluster_settings(temp.path()).await.unwrap();
     let owner = settings.cluster_admission.as_ref().unwrap();
     let lock_id = owner.lock_id().to_string();
+    let admitted = assert_serving_stamp(temp.path(), &state_before, &lock_id);
     assert_eq!(
         owner.canonical_root(),
         format!(
@@ -67,15 +254,8 @@ async fn v2_settings_capture_holds_admission_across_drop_and_refuses_another_ser
     let blocked = cluster_settings(temp.path()).await.unwrap_err();
     assert!(blocked.to_string().contains("state_lock_held"), "{blocked}");
     drop(settings);
-    let lock: Value =
-        serde_json::from_slice(&fs::read(temp.path().join("__cluster/lock.json")).unwrap())
-            .unwrap();
-    assert_eq!(lock["lock_id"], lock_id);
-    assert_eq!(
-        fs::read(temp.path().join("__cluster/state.json")).unwrap(),
-        state_before
-    );
-    let graph = temp.path().join("graphs/knowledge.omni");
+    assert_eq!(held_lock_id(temp.path()), lock_id);
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let blocked = AppState::open_with_bearer_tokens(graph.to_string_lossy(), Vec::new()).await;
     assert!(
         blocked
@@ -84,23 +264,36 @@ async fn v2_settings_capture_holds_admission_across_drop_and_refuses_another_ser
             .to_string()
             .contains("state_lock_held")
     );
+    assert_eq!(
+        fs::read(temp.path().join("__cluster/state.json")).unwrap(),
+        admitted
+    );
 }
 
 #[tokio::test]
-async fn v2_direct_server_open_keeps_the_lock_after_all_router_clones_drop() {
+async fn direct_server_open_keeps_the_lock_after_all_router_clones_drop() {
     let temp = converged_cluster_dir("").await;
-    let root = format!("file://{}", temp.path().display());
-    omnigraph_cluster::upgrade_deployment_ledger(
-        &root,
-        true,
-        &omnigraph_cluster::DeploymentCaller::storage_owner(None),
-    )
-    .await
-    .unwrap();
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
+    let observe = || async {
+        let db = Omnigraph::open_read_only(graph.to_str().unwrap())
+            .await
+            .unwrap();
+        let snapshot = db
+            .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
+            .await
+            .unwrap();
+        (
+            snapshot.graph_manifest_version(),
+            db.list_commits(None).await.unwrap(),
+        )
+    };
+    let (version, history) = observe().await;
     let state = AppState::open_with_bearer_tokens(graph.to_string_lossy(), Vec::new())
         .await
         .unwrap();
+    let (claimed, after) = observe().await;
+    assert_eq!(claimed, version + 1);
+    assert_eq!(after, history);
     let app = build_app(state.clone());
     drop(state);
     let blocked = cluster_settings(temp.path()).await.unwrap_err();
@@ -110,19 +303,51 @@ async fn v2_direct_server_open_keeps_the_lock_after_all_router_clones_drop() {
 }
 
 #[tokio::test]
-async fn v2_startup_blocks_only_graphs_with_unavailable_or_changed_accepted_contracts() {
+async fn newer_main_claim_stops_the_whole_admission_during_startup_issue_1528() {
+    use omnigraph_server::ServerConfigMode;
+    let temp = converged_cluster_dir("  healthy:\n    schema: ./people.pg\n").await;
+    let mut settings = cluster_settings(temp.path()).await.unwrap();
+    let owner = settings.cluster_admission.take().unwrap();
+    let next_generation = owner.writer_generation() + 1;
+    owner.release_after_settlement().await.unwrap();
+    let graph = applied_graph_path(temp.path(), "knowledge");
+    // Model a delayed startup seeing the claim of an already admitted successor.
+    let successor = Omnigraph::open(graph.to_str().unwrap())
+        .await
+        .unwrap()
+        .with_writer_admission(next_generation + 1);
+    successor.claim_branch_writer("main").await.unwrap();
+    let ServerConfigMode::Multi {
+        graphs,
+        server_policy,
+        config_path,
+        ..
+    } = settings.mode;
+    let error = omnigraph_server::open_multi_graph_state(
+        graphs,
+        Vec::new(),
+        server_policy.as_ref(),
+        config_path,
+        false,
+    )
+    .await
+    .err()
+    .expect("a superseded admission cannot keep serving its healthy peer");
+    let cause = error.downcast_ref::<omnigraph::error::OmniError>().unwrap();
+    assert!(cause.is_writer_admission_superseded(), "{cause}");
+}
+
+#[tokio::test]
+async fn startup_blocks_only_graphs_with_unavailable_or_changed_accepted_contracts() {
     use omnigraph_server::{GraphId, GraphKey, RegistryLookup, ServerConfigMode};
 
     for fault in ["missing", "replacement", "source_change"] {
         let temp = converged_cluster_dir("  healthy:\n    schema: ./people.pg\n").await;
         let root = format!("file://{}", temp.path().display());
         let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);
-        omnigraph_cluster::upgrade_deployment_ledger(&root, true, &caller)
-            .await
-            .unwrap();
         // Model a storage holder outside supported admission. Only knowledge
         // is damaged; the achieved healthy graph must remain serviceable.
-        let graph = temp.path().join("graphs/knowledge.omni");
+        let graph = applied_graph_path(temp.path(), "knowledge");
         let db = Omnigraph::open(graph.to_str().unwrap()).await.unwrap();
         let original = db.schema_contract_digest();
         if fault == "source_change" {
@@ -150,13 +375,9 @@ async fn v2_startup_blocks_only_graphs_with_unavailable_or_changed_accepted_cont
         let mut settings = cluster_settings(temp.path()).await.unwrap();
         // Metadata-only settings capture has opened no engine. Explicitly
         // release that test owner so the public startup helper acquires its own.
-        settings
-            .cluster_admission
-            .take()
-            .unwrap()
-            .release_after_settlement()
-            .await
-            .unwrap();
+        let admission = settings.cluster_admission.take().unwrap();
+        let ledger = assert_serving_stamp(temp.path(), &ledger, admission.lock_id());
+        admission.release_after_settlement().await.unwrap();
         let ServerConfigMode::Multi {
             graphs,
             config_path,
@@ -210,7 +431,9 @@ async fn v2_startup_blocks_only_graphs_with_unavailable_or_changed_accepted_cont
         let status = omnigraph_cluster::deployment_status(&root, None, &caller)
             .await
             .unwrap();
-        omnigraph_cluster::force_unlock_storage_root(&root, status.lock_id.as_deref().unwrap())
+        let lock_id = status.lock_id.as_deref().unwrap();
+        let ledger = assert_serving_stamp(temp.path(), &ledger, lock_id);
+        omnigraph_cluster::force_unlock_storage_root(&root, lock_id)
             .await
             .unwrap();
 
@@ -231,18 +454,17 @@ async fn v2_startup_blocks_only_graphs_with_unavailable_or_changed_accepted_cont
         let status = omnigraph_cluster::deployment_status(&root, None, &caller)
             .await
             .unwrap();
-        omnigraph_cluster::force_unlock_storage_root(&root, status.lock_id.as_deref().unwrap())
+        let lock_id = status.lock_id.as_deref().unwrap();
+        let ledger = assert_serving_stamp(temp.path(), &ledger, lock_id);
+        omnigraph_cluster::force_unlock_storage_root(&root, lock_id)
             .await
             .unwrap();
-        let healthy = temp.path().join("graphs/healthy.omni");
+        let healthy = applied_graph_path(temp.path(), "healthy");
         let direct = AppState::open_with_bearer_tokens(healthy.to_string_lossy(), Vec::new())
             .await
             .unwrap();
         drop(direct);
-        assert_eq!(
-            fs::read(temp.path().join("__cluster/state.json")).unwrap(),
-            ledger
-        );
+        assert_serving_stamp(temp.path(), &ledger, &held_lock_id(temp.path()));
     }
 }
 
@@ -260,6 +482,7 @@ fn legacy_public_struct_literals_and_destructuring_compile() {
         mode,
         bind,
         allow_unauthenticated,
+        allow_reads_without_policy,
         require_all_graphs,
         witness,
         shutdown_grace,
@@ -273,6 +496,7 @@ fn legacy_public_struct_literals_and_destructuring_compile() {
         },
         bind: "127.0.0.1:0".into(),
         allow_unauthenticated: true,
+        allow_reads_without_policy: false,
         require_all_graphs: false,
         witness: BootWitness::default(),
         shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
@@ -280,7 +504,7 @@ fn legacy_public_struct_literals_and_destructuring_compile() {
     };
     assert!(matches!(mode, ServerConfigMode::Multi { .. }));
     assert_eq!(bind, "127.0.0.1:0");
-    assert!(allow_unauthenticated && !require_all_graphs);
+    assert!(allow_unauthenticated && !allow_reads_without_policy && !require_all_graphs);
     assert!(witness.booted_serving_digest.is_none() && witness.state_cas.is_none());
     assert_eq!(witness.state_revision, 0);
     assert_eq!(shutdown_grace, DEFAULT_SHUTDOWN_GRACE);
@@ -331,43 +555,44 @@ fn legacy_public_struct_literals_and_destructuring_compile() {
 
 #[tokio::test]
 async fn data_trust_root_mismatch_refuses_before_recovery_open() {
-    for v2 in [false, true] {
-        let tokens = data_tokens::DataTokens::new();
-        let temp = converged_cluster_dir("").await;
-        if v2 {
-            omnigraph_cluster::upgrade_deployment_ledger(
-                &format!("file://{}", temp.path().display()),
-                true,
-                &omnigraph_cluster::DeploymentCaller::storage_owner(None),
-            )
-            .await
+    let tokens = data_tokens::DataTokens::new();
+    let temp = converged_cluster_dir("").await;
+    let graph = applied_graph_path(temp.path(), "knowledge");
+    let recovery = graph.join("__recovery");
+    fs::create_dir_all(&recovery).unwrap();
+    fs::write(recovery.join("unresolved.json"), "malformed sidecar").unwrap();
+    assert!(matches!(
+        Omnigraph::open(graph.to_str().unwrap()).await,
+        Err(omnigraph::error::OmniError::RecoveryRequired { .. })
+    ));
+    let trust_path = temp.path().join("trust.json");
+    fs::write(&trust_path, serde_json::to_vec(&tokens.document).unwrap()).unwrap();
+    let ledger = fs::read(temp.path().join("__cluster/state.json")).unwrap();
+    let result = omnigraph_server::load_server_settings_with_data_token_trust(
+        Some(&temp.path().to_path_buf()),
+        Some("127.0.0.1:0".into()),
+        true,
+        true,
+        &trust_path,
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("serving-root binding")
+    );
+    // The settings check runs after the transfer but before engine open.
+    assert!(!temp.path().join("__cluster/lock.json").exists());
+    let operations: Value =
+        serde_json::from_slice(&fs::read(temp.path().join("__cluster/operations.json")).unwrap())
             .unwrap();
-        }
-        let graph = temp.path().join("graphs/knowledge.omni");
-        let recovery = graph.join("__recovery");
-        fs::create_dir_all(&recovery).unwrap();
-        fs::write(recovery.join("unresolved.json"), "malformed sidecar").unwrap();
-        assert!(matches!(
-            Omnigraph::open(graph.to_str().unwrap()).await,
-            Err(omnigraph::error::OmniError::RecoveryRequired { .. })
-        ));
-        let trust_path = temp.path().join("trust.json");
-        fs::write(&trust_path, serde_json::to_vec(&tokens.document).unwrap()).unwrap();
-        let result = omnigraph_server::load_server_settings_with_data_token_trust(
-            Some(&temp.path().to_path_buf()),
-            Some("127.0.0.1:0".into()),
-            true,
-            true,
-            &trust_path,
-        )
-        .await;
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("serving-root binding")
-        );
-    }
+    let lock_id = operations["admission_stamp"]["lock_id"].as_str().unwrap();
+    assert_serving_stamp(temp.path(), &ledger, lock_id);
+    assert_eq!(
+        fs::read(recovery.join("unresolved.json")).unwrap(),
+        b"malformed sidecar"
+    );
 }
 
 #[tokio::test]
@@ -377,7 +602,7 @@ async fn oidc_root_mismatch_refuses_even_beside_valid_native_trust_before_recove
     use serde_json::json;
 
     let temp = converged_cluster_dir("").await;
-    let graph = temp.path().join("graphs/knowledge.omni");
+    let graph = applied_graph_path(temp.path(), "knowledge");
     let recovery = graph.join("__recovery");
     fs::create_dir_all(&recovery).unwrap();
     fs::write(recovery.join("unresolved.json"), "malformed sidecar").unwrap();
@@ -427,6 +652,8 @@ async fn oidc_root_mismatch_refuses_even_beside_valid_native_trust_before_recove
 
 #[tokio::test]
 async fn managed_settings_bind_the_applied_store_not_the_config_directory() {
+    use sha2::{Digest, Sha256};
+
     let mut tokens = data_tokens::DataTokens::new();
     let store = converged_cluster_dir("").await;
     let config = tempfile::tempdir().unwrap();
@@ -460,6 +687,22 @@ async fn managed_settings_bind_the_applied_store_not_the_config_directory() {
         .contains("serving-root binding")
     );
 
+    let check_witness = |config: &omnigraph_server::ServerConfig, previous: &[u8]| {
+        let owner = config.cluster_admission.as_ref().unwrap();
+        let ledger = assert_serving_stamp(store.path(), previous, owner.lock_id());
+        let state: Value = serde_json::from_slice(&ledger).unwrap();
+        assert_eq!(
+            config.witness.state_revision,
+            state["state_revision"].as_u64().unwrap()
+        );
+        let expected_cas = format!("sha256:{:x}", Sha256::digest(&ledger));
+        assert_eq!(
+            config.witness.state_cas.as_deref(),
+            Some(expected_cas.as_str())
+        );
+        ledger
+    };
+    let ledger = fs::read(store.path().join("__cluster/state.json")).unwrap();
     tokens.document["canonical_root"] = serde_json::json!(canonical_root);
     fs::write(&trust_path, serde_json::to_vec(&tokens.document).unwrap()).unwrap();
     let managed = omnigraph_server::load_server_settings_with_data_token_trust(
@@ -472,7 +715,7 @@ async fn managed_settings_bind_the_applied_store_not_the_config_directory() {
     .await
     .unwrap()
     .with_shutdown_grace(std::time::Duration::from_secs(7));
-    let witnessed = managed.config().witness.state_cas.clone();
+    let ledger = check_witness(managed.config(), &ledger);
     assert_eq!(managed.canonical_root(), canonical_root);
     assert_eq!(
         managed.config().shutdown_grace,
@@ -481,12 +724,17 @@ async fn managed_settings_bind_the_applied_store_not_the_config_directory() {
     let omnigraph_server::ServerConfigMode::Multi { graphs, .. } = &managed.config().mode;
     assert_eq!(graphs.len(), 1);
     assert_eq!(graphs[0].graph_id, "knowledge");
-    assert!(graphs[0].uri.contains("/graphs/knowledge.omni"));
+    assert_eq!(
+        graphs[0].uri,
+        applied_graph_path(store.path(), "knowledge")
+            .to_str()
+            .unwrap()
+    );
     let admission = managed.config().cluster_admission.clone().unwrap();
     drop(managed);
     admission.release_after_settlement().await.unwrap();
     let mut legacy = cluster_settings(&config_path).await.unwrap();
-    assert_eq!(witnessed, legacy.witness.state_cas);
+    let ledger = check_witness(&legacy, &ledger);
     legacy
         .cluster_admission
         .take()
@@ -505,7 +753,8 @@ async fn managed_settings_bind_the_applied_store_not_the_config_directory() {
     .await
     .unwrap();
     assert_eq!(direct.canonical_root(), canonical_root);
-    assert_eq!(direct.config().witness.state_cas, witnessed);
+    check_witness(direct.config(), &ledger);
+    assert!(!config.path().join("__cluster").exists());
 }
 
 #[tokio::test]
@@ -642,18 +891,23 @@ mod multi_graph_startup {
         // Listing permission reveals availability but grants no data access.
         let (status, _) = json_response(&app, get_request("/graphs/alpha/snapshot", &token)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
-        let hidden = tokens.identity_token_for("unlisted");
+        // Discovery names a blocked graph to every admitted identity, so one
+        // without the listing permission is told it is unavailable too. Only
+        // an unregistered graph is not found.
+        let unlisted = tokens.identity_token_for("unlisted");
         for id in ["ghost-allowed", "ghost-hidden"] {
-            let (status, _) =
-                json_response(&app, get_request(&format!("/graphs/{id}/snapshot"), &token)).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            let (status, _) = json_response(
-                &app,
-                get_request(&format!("/graphs/{id}/snapshot"), &hidden),
-            )
-            .await;
-            assert_eq!(status, StatusCode::NOT_FOUND);
+            for credential in [&token, &unlisted] {
+                let (status, _) = json_response(
+                    &app,
+                    get_request(&format!("/graphs/{id}/snapshot"), credential),
+                )
+                .await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            }
         }
+        let (status, _) =
+            json_response(&app, get_request("/graphs/absent/snapshot", &unlisted)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         let retired = tokens.token(serde_json::json!([{"graph_id":"alpha","actions":["read"]}]));
         let (status, _) = json_response(&app, get_request("/graphs", &retired)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -747,7 +1001,11 @@ mod multi_graph_startup {
                 "/graphs/alpha/export",
                 Some(r#"{"branch":"main"}"#),
             ),
-            (Method::POST, "/graphs/alpha/load", Some(r#"{"data":""}"#)),
+            (
+                Method::POST,
+                "/graphs/alpha/load",
+                Some(r#"{"mode":"append","data":""}"#),
+            ),
             (
                 Method::POST,
                 "/graphs/alpha/branches/merge",
@@ -1013,7 +1271,6 @@ mod multi_graph_startup {
         );
     }
 
-    /// `GET /graphs` requires bearer auth when tokens are configured.
     #[tokio::test(flavor = "multi_thread")]
     async fn get_graphs_requires_bearer_auth_when_configured() {
         use omnigraph_server::{GraphHandle, GraphId, GraphKey};
@@ -1159,7 +1416,6 @@ rules:
         );
         assert_eq!(graphs[1]["graph_id"].as_str().unwrap(), "beta");
 
-        // Viewer → 403
         let resp_viewer = app
             .oneshot(
                 Request::builder()
@@ -1444,7 +1700,7 @@ mod owned_shutdown {
                     "OMNIGRAPH_SERVER_BEARER_TOKENS_JSON",
                     if mode.starts_with("startup-") {
                         r#"{"startup-operator":"startup-secret"}"#
-                    } else if mode == "v2-finish" {
+                    } else if mode == "cluster-finish" {
                         r#"{"restart-operator":"restart-secret"}"#
                     } else {
                         "{}"
@@ -1453,6 +1709,9 @@ mod owned_shutdown {
                 .env_remove("OMNIGRAPH_SERVER_BEARER_TOKEN")
                 .env_remove("OMNIGRAPH_SERVER_BEARER_TOKENS_FILE")
                 .env_remove("OMNIGRAPH_SERVER_BEARER_TOKENS_AWS_SECRET")
+                // The owned graphs carry no policy; a journey that boots from
+                // the environment reads them through the operator opt-in.
+                .env("OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY", "1")
                 .env("OMNIGRAPH_PER_ACTOR_INFLIGHT_MAX", "1")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::inherit())
@@ -1564,6 +1823,9 @@ mod owned_shutdown {
             },
             bind: "127.0.0.1:0".into(),
             allow_unauthenticated: true,
+            // The owned graphs carry no policy; these journeys read them with
+            // a static token through the operator opt-in.
+            allow_reads_without_policy: true,
             require_all_graphs: true,
             witness: Default::default(),
             shutdown_grace: grace,
@@ -1661,7 +1923,7 @@ mod owned_shutdown {
             drop(guard);
             std::process::exit(i32::from(result.is_err()));
         }
-        if mode.starts_with("v2-") {
+        if mode.starts_with("cluster-") {
             let mut config = omnigraph_server::load_server_settings(
                 Some(&root),
                 Some("127.0.0.1:0".into()),
@@ -1671,7 +1933,7 @@ mod owned_shutdown {
             .await
             .unwrap();
             config.shutdown_grace = Duration::from_secs(5);
-            if mode == "v2-swallowed-error" {
+            if mode == "cluster-swallowed-error" {
                 let scope = config
                     .cluster_admission
                     .as_ref()
@@ -1891,7 +2153,8 @@ mod owned_shutdown {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert!(!response.headers().contains_key("retry-after"));
+            // An unavailable graph asks for a retry, and says when.
+            assert_eq!(response.headers()["retry-after"], "60");
             let unknown = client
                 .get(format!("http://{address}/graphs/unknown/snapshot"))
                 .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
@@ -2023,27 +2286,19 @@ mod owned_shutdown {
     async fn disconnected_write_and_shutdown_share_ownership(mode: &str) {
         let cutoff = mode == "cutoff";
         let panic = mode.starts_with("panic-");
-        let v2 = mode.starts_with("v2-");
-        let temp = if v2 {
-            let temp = converged_cluster_dir("").await;
-            omnigraph_cluster::upgrade_deployment_ledger(
-                &format!("file://{}", temp.path().display()),
-                true,
-                &omnigraph_cluster::DeploymentCaller::storage_owner(None),
-            )
-            .await
-            .unwrap();
-            temp
+        let cluster = mode.starts_with("cluster-");
+        let temp = if cluster {
+            converged_cluster_dir("").await
         } else {
             init_loaded_graph().await
         };
         let root = temp.path();
-        let graph = if v2 {
-            root.join("graphs/knowledge.omni")
+        let graph = if cluster {
+            applied_graph_path(root, "knowledge")
         } else {
             graph_path(root)
         };
-        let ledger_before = v2.then(|| fs::read(root.join("__cluster/state.json")).unwrap());
+        let ledger_before = cluster.then(|| fs::read(root.join("__cluster/state.json")).unwrap());
         let before = Omnigraph::open_read_only(graph.to_str().unwrap())
             .await
             .unwrap()
@@ -2053,22 +2308,25 @@ mod owned_shutdown {
             .len();
         let (mut child, address, output_thread) = spawn_owned_child(root, mode);
         wait_ready(&address, &mut child.0, "serving").await;
+        let admitted_ledger = ledger_before
+            .as_deref()
+            .map(|before| assert_serving_stamp(root, before, &held_lock_id(root)));
         // Keep the authenticated MCP connection pool alive across shutdown;
         // its server-side owners must drain before the native lock is released.
         let mcp_client = reqwest::Client::new();
-        let schema_before = if mode == "v2-finish" {
+        let schema_before = if mode == "cluster-finish" {
             Some(mcp_schema(&mcp_client, &address).await)
         } else {
             None
         };
         let fault_started = Instant::now();
-        let retained_lock = v2.then(|| fs::read(root.join("__cluster/lock.json")).unwrap());
-        if v2 {
-            if mode == "v2-swallowed-error" {
+        let retained_lock = cluster.then(|| fs::read(root.join("__cluster/lock.json")).unwrap());
+        if cluster {
+            if mode == "cluster-swallowed-error" {
                 fs::write(root.join("inject-error"), b"inject").unwrap();
                 wait_marker(&root.join("fault-reached"), &mut child.0);
             }
-            let signal = if mode == "v2-crash" {
+            let signal = if mode == "cluster-crash" {
                 libc::SIGKILL
             } else {
                 libc::SIGTERM
@@ -2124,22 +2382,23 @@ mod owned_shutdown {
             );
             std::thread::sleep(Duration::from_millis(10));
         };
-        if v2 {
-            if mode == "v2-finish" {
+        if cluster {
+            if mode == "cluster-finish" {
                 assert_eq!(status.code(), Some(0));
                 assert!(root.join("serve-returned").exists());
-            } else if mode == "v2-crash" {
+            } else if mode == "cluster-crash" {
                 use std::os::unix::process::ExitStatusExt;
                 assert_eq!(status.signal(), Some(libc::SIGKILL));
             } else {
                 assert_eq!(status.code(), Some(2));
             }
             output_thread.join().unwrap();
+            let admitted_ledger = admitted_ledger.unwrap();
             assert_eq!(
                 fs::read(root.join("__cluster/state.json")).unwrap(),
-                ledger_before.unwrap()
+                admitted_ledger
             );
-            if mode == "v2-finish" {
+            if mode == "cluster-finish" {
                 assert!(!root.join("__cluster/lock.json").exists());
                 // Ordinary boot, without a repair command, must reopen the
                 // same populated graph under a newly acquired lifetime.
@@ -2152,6 +2411,8 @@ mod owned_shutdown {
                 );
                 let successor_lock = fs::read(root.join("__cluster/lock.json")).unwrap();
                 assert_ne!(Some(successor_lock), retained_lock);
+                let successor_ledger =
+                    assert_serving_stamp(root, &admitted_ledger, &held_lock_id(root));
                 assert_eq!(
                     unsafe { libc::kill(successor.0.id() as libc::pid_t, libc::SIGTERM) },
                     0
@@ -2167,6 +2428,10 @@ mod owned_shutdown {
                 assert_eq!(status.code(), Some(0));
                 output_thread.join().unwrap();
                 assert!(!root.join("__cluster/lock.json").exists());
+                assert_eq!(
+                    fs::read(root.join("__cluster/state.json")).unwrap(),
+                    successor_ledger
+                );
             } else {
                 assert_eq!(
                     fs::read(root.join("__cluster/lock.json")).unwrap(),
@@ -2174,6 +2439,10 @@ mod owned_shutdown {
                 );
                 let refusal = cluster_settings(root).await.unwrap_err();
                 assert!(refusal.to_string().contains("state_lock_held"), "{refusal}");
+                assert_eq!(
+                    fs::read(root.join("__cluster/state.json")).unwrap(),
+                    admitted_ledger
+                );
             }
             return;
         }
@@ -2251,18 +2520,169 @@ mod owned_shutdown {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn disconnected_write_and_shutdown_share_ownership_v2_finish() {
-        disconnected_write_and_shutdown_share_ownership("v2-finish").await;
+    async fn disconnected_write_and_shutdown_share_ownership_cluster_finish() {
+        disconnected_write_and_shutdown_share_ownership("cluster-finish").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn disconnected_write_and_shutdown_share_ownership_v2_crash() {
-        disconnected_write_and_shutdown_share_ownership("v2-crash").await;
+    async fn disconnected_write_and_shutdown_share_ownership_cluster_crash() {
+        disconnected_write_and_shutdown_share_ownership("cluster-crash").await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn disconnected_write_and_shutdown_share_ownership_v2_swallowed_error() {
-        disconnected_write_and_shutdown_share_ownership("v2-swallowed-error").await;
+    async fn disconnected_write_and_shutdown_share_ownership_cluster_swallowed_error() {
+        disconnected_write_and_shutdown_share_ownership("cluster-swallowed-error").await;
+    }
+
+    /// A raw request to the cluster fixture's `knowledge` graph, whose
+    /// schema is `node Person { name: String @key }`.
+    fn send_knowledge_request(address: &str, route: &str, body: &Value) -> TcpStream {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let body = body.to_string();
+        write!(socket,
+            "POST /graphs/knowledge/{route} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Type: application/json\r\n{HTTP_API_CONTRACT_HEADER}: {HTTP_API_CONTRACT}\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+        ).unwrap();
+        socket.flush().unwrap();
+        socket
+    }
+
+    fn knowledge_response(address: &str, route: &str, body: &Value) -> String {
+        let mut response = String::new();
+        send_knowledge_request(address, route, body)
+            .read_to_string(&mut response)
+            .unwrap();
+        response
+    }
+
+    /// A served write whose storage request fails on one of Lance's
+    /// write-once table files is a definite failure: the caller gets its
+    /// 500, the next write on the same server publishes, reads keep serving,
+    /// readiness stays `serving`, and a clean SIGTERM still releases the
+    /// native lock. Nothing contains the process and nothing poisons the
+    /// storage scope. So is a failure of the publication's own transaction
+    /// file, which precedes the conditional manifest put: no manifest request
+    /// was sent, so the publication is not in doubt. The faults are real
+    /// backend I/O: a file planted where the Person table's `data/` directory
+    /// goes makes its first data-file write fail, and one planted where the
+    /// graph's `__manifest/_transactions/` goes makes the publisher's
+    /// transaction-file write fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn definite_write_failure_keeps_serving_and_releases_the_lock_issue_1067() {
+        let temp = converged_cluster_dir("").await;
+        let root = temp.path();
+        let graph = applied_graph_path(root, "knowledge");
+        let (commits_before, person_table) = {
+            let db = Omnigraph::open_read_only(graph.to_str().unwrap())
+                .await
+                .unwrap();
+            let commits = db.list_commits(None).await.unwrap().len();
+            let snapshot = db
+                .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
+                .await
+                .unwrap();
+            let table = snapshot
+                .dataset("node:Person")
+                .unwrap()
+                .dataset_path
+                .clone();
+            (commits, graph.join(table.trim_start_matches('/')))
+        };
+        let data_blocker = person_table.join("data");
+        assert!(
+            !data_blocker.exists(),
+            "the empty Person table has no data directory yet: {}",
+            data_blocker.display()
+        );
+        let (mut child, address, output_thread) =
+            spawn_owned_child(root, "cluster-definite-failure");
+        wait_ready(&address, &mut child.0, "serving").await;
+        let held_lock = fs::read(root.join("__cluster/lock.json")).unwrap();
+
+        let insert = |name: &str| {
+            serde_json::json!({
+                "query": "query insert_person($name: String) { insert Person { name: $name } }",
+                "name": "insert_person",
+                "params": {"name": name}
+            })
+        };
+        fs::write(&data_blocker, b"not a directory").unwrap();
+        let failed = knowledge_response(&address, "mutate", &insert("stranded"));
+        assert!(failed.starts_with("HTTP/1.1 500"), "{failed}");
+        assert!(
+            failed.contains("\"code\":\"internal\""),
+            "a storage failure is the caller's 500: {failed}"
+        );
+        fs::remove_file(&data_blocker).unwrap();
+
+        let transactions = graph.join("__manifest/_transactions");
+        let parked = graph.join("__manifest/_transactions.parked");
+        fs::rename(&transactions, &parked).unwrap();
+        fs::write(&transactions, b"not a directory").unwrap();
+        let unpublished = knowledge_response(&address, "mutate", &insert("unsent"));
+        assert!(unpublished.starts_with("HTTP/1.1 500"), "{unpublished}");
+        fs::remove_file(&transactions).unwrap();
+        fs::rename(&parked, &transactions).unwrap();
+
+        let published = knowledge_response(&address, "mutate", &insert("after"));
+        assert!(
+            published.starts_with("HTTP/1.1 200"),
+            "the next write on the same server must publish: {published}"
+        );
+        let names = knowledge_response(
+            &address,
+            "query",
+            &serde_json::json!({
+                "query": "query names() { match { $p: Person } return { $p.name } }",
+                "name": "names",
+                "params": {}
+            }),
+        );
+        assert!(names.starts_with("HTTP/1.1 200"), "{names}");
+        assert!(names.contains("after"), "{names}");
+        assert!(
+            !names.contains("stranded") && !names.contains("unsent"),
+            "a failed write published: {names}"
+        );
+        wait_ready(&address, &mut child.0, "serving").await;
+
+        assert_eq!(
+            unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "clean shutdown timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "a definite failure never contains the process"
+        );
+        assert!(root.join("serve-returned").exists());
+        output_thread.join().unwrap();
+        assert!(
+            !root.join("__cluster/lock.json").exists(),
+            "clean shutdown releases the lock {}",
+            String::from_utf8_lossy(&held_lock)
+        );
+        let commits_after = Omnigraph::open_read_only(graph.to_str().unwrap())
+            .await
+            .unwrap()
+            .list_commits(None)
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(commits_after, commits_before + 1);
     }
 }
 
@@ -2299,6 +2719,35 @@ async fn live_deployment_installs_updates_preserves_and_removes_catalogue_policy
     live_deployment_fixture("catalogue").await;
 }
 
+// E6. The server checks the currently applied grants before resolving a
+// candidate provider's credentials or accepting an execution identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_deployment_checks_each_effect_before_serving_preflight() {
+    live_deployment_fixture("delegated").await;
+}
+
+// contract: E6, branch:1, branch:4, read:5. Compare new admissions after each
+// acknowledged cutover with Lean. Keep the same router, graph and bearer token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lean_policy_changes_over_time() {
+    live_deployment_fixture("temporal").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn superseded_preview_retires_healthy_graph_writes_issue_1592() {
+    live_deployment_fixture("superseded_preview").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn superseded_operation_lookup_retires_healthy_graph_writes_issue_1592() {
+    live_deployment_fixture("superseded_lookup").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_observes_new_owner_and_retires_healthy_graph_writes_issue_1592() {
+    live_deployment_fixture("superseded_lock").await;
+}
+
 async fn live_deployment_fixture(mode: &str) {
     use omnigraph_cluster::{CapturedDeployment, DeploymentStatus};
     use omnigraph_server::{GraphId, GraphKey, RegistryLookup, ServerConfigMode};
@@ -2315,6 +2764,17 @@ async fn live_deployment_fixture(mode: &str) {
                     "deployment_id": id, "deployment": deployment,
                 }))
                 .unwrap(),
+            ))
+            .unwrap()
+    }
+
+    fn preview(deployment: &CapturedDeployment, token: &str) -> Request<Body> {
+        Request::post("/cluster/plan")
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&serde_json::json!({"deployment": deployment})).unwrap(),
             ))
             .unwrap()
     }
@@ -2376,6 +2836,404 @@ async fn live_deployment_fixture(mode: &str) {
         (status, active, in_progress)
     }
 
+    async fn delegated(root: &Path, app: &Router, signed: &data_tokens::DataTokens) {
+        let publisher = signed.identity_token_for("publisher");
+        let publisher = publisher.as_str();
+        let editor = "editor-token";
+        let infrastructure = "infrastructure-token";
+        let ledger = || fs::read(root.join("__cluster/state.json")).unwrap();
+        let before = ledger();
+        let status_path = "/cluster/deployments";
+        let legacy = signed.token(serde_json::json!([{"action": "deploy"}]));
+        let (code, body) = json_response(app, get_request(status_path, &legacy)).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED, "{body}");
+        let (code, body) =
+            json_response(app, get_request(status_path, &signed.identity_token())).await;
+        assert_forbidden(code, body, "signed identity without a deployment grant");
+        let (code, body) = json_response(app, get_request(status_path, publisher)).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        let initial: DeploymentStatus = serde_json::from_value(body["status"].clone()).unwrap();
+        let id = initial.next_deployment_id();
+        let missing = format!("OG_UNSET_DELEGATED_{}", initial.ledger_id);
+        let candidate = |file: &str, from: &str, to: &str| {
+            let path = root.join(file);
+            let original = fs::read_to_string(&path).unwrap();
+            assert!(original.contains(from));
+            fs::write(&path, original.replace(from, to)).unwrap();
+            let captured = omnigraph_cluster::capture_deployment(root).unwrap();
+            fs::write(&path, original).unwrap();
+            captured
+        };
+        let self_grant = candidate("cluster-policy.yaml", "[operator]", "[operator, editor]");
+        let graph_grant = candidate("policy.yaml", "[reader]", "[reader, principal:publisher]");
+        let provider = candidate(
+            "cluster.yaml",
+            "kind: mock",
+            &format!("kind: openai-compatible\n      api_key: ${{{missing}}}"),
+        );
+        // Only an authorized actor reaches serving preflight and discovers
+        // the provider is unavailable. No response exposes the reference.
+        for (token, proposal, expected) in [
+            (editor, &self_grant, StatusCode::FORBIDDEN),
+            (publisher, &graph_grant, StatusCode::FORBIDDEN),
+            (infrastructure, &graph_grant, StatusCode::FORBIDDEN),
+            (infrastructure, &self_grant, StatusCode::FORBIDDEN),
+            (publisher, &provider, StatusCode::FORBIDDEN),
+            (editor, &provider, StatusCode::FORBIDDEN),
+            (infrastructure, &provider, StatusCode::CONFLICT),
+            ("operator-token", &provider, StatusCode::CONFLICT),
+        ] {
+            for request in [preview(proposal, token), submit(&id, proposal, token)] {
+                let (code, body) = json_response(app, request).await;
+                assert_eq!(code, expected, "{body}");
+                assert!(!body.to_string().contains(&missing), "{body}");
+                assert_eq!(ledger(), before);
+            }
+        }
+
+        let query = candidate(
+            "people.gq",
+            "query find_person",
+            "// new query\nquery find_person",
+        );
+        let (code, plan) = json_response(app, preview(&query, publisher)).await;
+        assert_eq!(code, StatusCode::OK, "{plan}");
+        assert_eq!(plan["ok"], true);
+        assert_eq!(ledger(), before);
+        let (code, result) = json_response(app, submit(&id, &query, publisher)).await;
+        assert_eq!(code, StatusCode::OK, "{result}");
+        assert_eq!(result["active"], true);
+        assert_eq!(
+            result["deployment"]["result"]["graphs"]["knowledge"]["outcome"],
+            "query_only"
+        );
+        let after = ledger();
+        let receipt = format!("/cluster/deployments/{id}");
+        for token in [publisher, editor] {
+            for request in [get_request(&receipt, token), submit(&id, &query, token)] {
+                let (code, observed) = json_response(app, request).await;
+                if token == publisher {
+                    assert_eq!(code, StatusCode::OK, "{observed}");
+                    assert_eq!(observed["deployment"], result["deployment"]);
+                } else {
+                    assert_forbidden(code, observed, "another deployer's receipt");
+                }
+                assert_eq!(ledger(), after);
+            }
+        }
+        // Keep each successful proposal as the base for the next one, so
+        // each delegate changes only the resource it has permission to edit.
+        let replace = |file: &str, from: &str, to: &str| {
+            let path = root.join(file);
+            let original = fs::read_to_string(&path).unwrap();
+            assert!(original.contains(from));
+            fs::write(path, original.replace(from, to)).unwrap();
+        };
+        replace(
+            "people.gq",
+            "query find_person",
+            "// new query\nquery find_person",
+        );
+        let snapshot = || get_request("/graphs/knowledge/snapshot", publisher);
+        assert_eq!(
+            json_response(app, snapshot()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        for (token, file, from, to) in [
+            (
+                editor,
+                "policy.yaml",
+                "[reader]",
+                "[reader, principal:publisher]",
+            ),
+            (
+                infrastructure,
+                "cluster.yaml",
+                "kind: mock",
+                "kind: mock\n      model: mock:second",
+            ),
+        ] {
+            replace(file, from, to);
+            let proposal = omnigraph_cluster::capture_deployment(root).unwrap();
+            let next = status(app, None).await.0.next_deployment_id();
+            let (code, plan) = json_response(app, preview(&proposal, token)).await;
+            assert_eq!(code, StatusCode::OK, "{plan}");
+            assert_eq!(plan["ok"], true, "{plan}");
+            let (code, applied) = json_response(app, submit(&next, &proposal, token)).await;
+            assert_eq!(code, StatusCode::OK, "{applied}");
+            assert_eq!(applied["active"], true, "{applied}");
+            assert_eq!(applied["deployment"]["result"]["id"], next);
+            assert_eq!(
+                applied["deployment"]["result"]["input_digest"],
+                plan["input_digest"]
+            );
+            assert_eq!(json_response(app, snapshot()).await.0, StatusCode::OK);
+        }
+    }
+
+    async fn changes_over_time(root: &Path, app: &Router, db: &Omnigraph) {
+        use serde_json::json;
+
+        // Groups cannot be empty. The operator already has every action used
+        // here, so only the member's effective grants and protection vary.
+        let deploy = async |groups: &[&str], protected: &[&str], warning: Option<&str>| {
+            let before = branch_heads(db).await;
+            let members = |group| {
+                if groups.contains(&group) {
+                    "operator, member"
+                } else {
+                    "operator"
+                }
+            };
+            let policy = format!(
+                "version: 1
+groups:
+  admins: [operator]
+  readers: [{}]
+  creators: [{}]
+  exporters: [{}]
+  alternate: [{}]
+protected_branches: [{}]
+rules:
+  - id: admins
+    allow: {{actors: {{group: admins}}, actions: [schema_apply, read, change, export, branch_create, branch_delete]}}
+  - id: readers
+    allow: {{actors: {{group: readers}}, actions: [read], branch_scope: unprotected}}
+  - id: creators
+    allow: {{actors: {{group: creators}}, actions: [branch_create], target_branch_scope: unprotected}}
+  - id: exporters
+    allow: {{actors: {{group: exporters}}, actions: [export], branch_scope: unprotected}}
+  - id: alternate
+    allow: {{actors: {{group: alternate}}, actions: [export], branch_scope: unprotected}}
+",
+                members("readers"), members("creators"), members("exporters"),
+                members("alternate"), protected.join(", ")
+            );
+            let engine =
+                omnigraph_policy::PolicyEngine::load_graph_from_source(&policy, "knowledge")
+                    .unwrap();
+            assert_eq!(
+                engine.indirect_read().unwrap().map(|witness| witness.actor),
+                warning,
+                "static advisory for {groups:?}"
+            );
+            fs::write(root.join("policy.yaml"), policy).unwrap();
+            let deployment = omnigraph_cluster::capture_deployment(root).unwrap();
+            let (next, _, _) = status(app, None).await;
+            let (code, result) = json_response(
+                app,
+                submit(&next.next_deployment_id(), &deployment, "operator-token"),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{result}");
+            assert_eq!(result["active"], true, "{result}");
+            assert_eq!(before, branch_heads(db).await, "policy change moved a head");
+        };
+        let post = |actor: &str, path: &str, body: Value| {
+            Request::post(format!("/graphs/knowledge/{path}"))
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header("authorization", format!("Bearer {actor}-token"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let insert = async |name: &str| {
+            let request = post(
+                "operator",
+                "mutate",
+                json!({
+                    "query": "query add($name: String) { insert Person { name: $name } }",
+                    "name": "add", "params": {"name": name}
+                }),
+            );
+            let (code, body) = json_response(app, request).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let commit = body["commit"]["graph_commit_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(branch_heads(db).await["main"], commit);
+            commit
+        };
+
+        deploy(&["readers", "creators"], &["main"], Some("member")).await;
+        let initial = insert("Alice").await;
+        enum Operation {
+            Query,
+            Create,
+            Export,
+        }
+        use Operation::*;
+
+        let observe = async |stage: &str,
+                             actor: &str,
+                             operation: Operation,
+                             branch: &str,
+                             expected: Option<&str>| {
+            let mut heads = branch_heads(db).await;
+            let (action, endpoint, payload) = match operation {
+                Query => (
+                    "query",
+                    "query",
+                    json!({
+                        "query": "query people() { match { $p: Person } return { $p.name } }",
+                        "name": "people", "branch": branch
+                    }),
+                ),
+                Create => ("create", "branches", json!({"name":branch, "from":"main"})),
+                Export => (
+                    "export",
+                    "export",
+                    json!({"branch":branch, "type_names":["Person"]}),
+                ),
+            };
+            let (code, body) = json_response(app, post(actor, endpoint, payload)).await;
+            let snapshot = if let Some(commit) = expected {
+                assert_eq!(code, StatusCode::OK, "{stage} {action}: {body}");
+                match operation {
+                    Create => {
+                        assert_eq!(body["from_commit_id"], commit);
+                        assert!(heads.insert(branch.into(), commit.into()).is_none());
+                    }
+                    Query => {
+                        assert_eq!(body["graph_commit_id"], commit);
+                        let mut rows: Vec<_> = body["rows"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|row| row["p.name"].as_str().unwrap())
+                            .collect();
+                        rows.sort_unstable();
+                        if commit == initial {
+                            assert_eq!(rows, ["Alice"]);
+                        } else {
+                            assert_eq!(rows, ["Alice", "Bob"]);
+                        }
+                    }
+                    Export => {
+                        // Export has no commit envelope. The one original row
+                        // must be the entire JSONL body at the retained head.
+                        assert_eq!(body["type"], "Person");
+                        assert_eq!(body["data"]["name"], "Alice");
+                    }
+                }
+                assert_eq!(heads[branch], commit);
+                if heads[branch] == initial {
+                    "initial"
+                } else {
+                    "advanced"
+                }
+            } else {
+                assert_forbidden(code, body, action);
+                "-"
+            };
+            assert_eq!(heads, branch_heads(db).await, "{stage} {action}");
+            let decision = if code.is_success() { "allow" } else { "deny" };
+            println!("OMNIGRAPH_TRACE {stage} {actor} {action}-{branch} {decision} {snapshot}");
+        };
+        let original = Some(initial.as_str());
+        observe("initial", "member", Query, "main", None).await;
+        observe("initial", "member", Create, "scratch", original).await;
+        observe("initial", "member", Query, "scratch", original).await;
+        let advanced = insert("Bob").await;
+        assert_ne!(initial, advanced);
+        observe("advanced", "operator", Query, "main", Some(&advanced)).await;
+        observe("advanced", "member", Query, "scratch", original).await;
+
+        deploy(&["readers"], &["main"], None).await;
+        observe("revoked", "member", Create, "again", None).await;
+        observe("revoked", "member", Query, "main", None).await;
+        observe("revoked", "member", Query, "scratch", original).await;
+        deploy(&["readers"], &["main", "scratch"], None).await;
+        observe("reclassified", "member", Query, "scratch", None).await;
+        deploy(&["readers"], &["main"], None).await;
+        observe("restored", "member", Query, "scratch", original).await;
+        deploy(&["exporters"], &["main"], None).await;
+        observe("export-only", "member", Query, "scratch", None).await;
+        observe("export-only", "member", Export, "scratch", original).await;
+        deploy(&["alternate"], &["main"], None).await;
+        observe("alternate", "member", Export, "scratch", original).await;
+        deploy(&[], &["main"], None).await;
+        observe("removed", "member", Query, "scratch", None).await;
+        observe("removed", "member", Export, "scratch", None).await;
+
+        // Creation and observation can also be authorized at different
+        // times. Neither policy grants both actions to this member.
+        deploy(&["creators"], &["main"], None).await;
+        observe("blind", "member", Create, "sealed", Some(&advanced)).await;
+        observe("blind", "member", Query, "sealed", None).await;
+        deploy(&["readers"], &["main"], None).await;
+        observe("later", "member", Query, "main", None).await;
+        observe("later", "member", Query, "sealed", Some(&advanced)).await;
+
+        // The grant follows the name's current class. An operator can
+        // publish a different snapshot by reusing that name.
+        observe("retained", "member", Query, "scratch", original).await;
+        let mut heads = branch_heads(db).await;
+        let delete = Request::delete("/graphs/knowledge/branches/scratch")
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header("authorization", "Bearer operator-token")
+            .body(Body::empty())
+            .unwrap();
+        let (code, body) = json_response(app, delete).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "scratch");
+        assert_eq!(heads.remove("scratch").as_deref(), original);
+        assert_eq!(branch_heads(db).await, heads);
+        observe("reused", "operator", Create, "scratch", Some(&advanced)).await;
+        observe("reused", "member", Query, "scratch", Some(&advanced)).await;
+
+        // The reused fork inherits both main commits. A saved cursor pins
+        // progress, never permission to read the next commit.
+        let heads = branch_heads(db).await;
+        let poll = async |position: &str| {
+            let path = format!("/graphs/knowledge/changes?branch=scratch&limit=1&{position}");
+            json_response(app, get_request(&path, "member-token")).await
+        };
+        let read = async |stage: &str, position: &str, expected: &str| {
+            let (code, body) = poll(position).await;
+            assert_eq!(code, StatusCode::OK, "{stage}: {body}");
+            let page: omnigraph_server::api::ChangeFeedOutput =
+                serde_json::from_value(body).unwrap();
+            assert!(page.next_page_token.is_none());
+            assert_eq!(page.blocks.len(), 1);
+            let block = &page.blocks[0];
+            assert_eq!(block.cause.authored_branch, "main");
+            assert_eq!(block.cause.graph_commit_id, expected);
+            assert_eq!(block.changes.len(), 1);
+            let snapshot = if block.cause.graph_commit_id == initial {
+                assert_eq!(block.changes[0].id, "Alice");
+                assert_eq!(page.caught_up, Some(false));
+                "initial"
+            } else {
+                assert_eq!(block.changes[0].id, "Bob");
+                assert_eq!(page.caught_up, Some(true));
+                "advanced"
+            };
+            println!("OMNIGRAPH_TRACE {stage} member feed-scratch allow {snapshot}");
+            page.cursor.unwrap()
+        };
+        deploy(&["readers"], &[], None).await;
+        let cursor = read("feed-open", "start=beginning", &initial).await;
+        let resume = format!("cursor={cursor}");
+        deploy(&["readers"], &["main"], None).await;
+        // The requested branch remains readable while main is protected.
+        let (code, now) = poll("start=now").await;
+        assert_eq!(code, StatusCode::OK, "{now}");
+        assert_eq!(now["caught_up"], true);
+        assert_eq!(now["blocks"], json!([]));
+        let (code, body) = poll(&resume).await;
+        for field in ["blocks", "cursor", "next_page_token", "caught_up"] {
+            assert!(body.get(field).is_none(), "{body}");
+        }
+        assert_forbidden(code, body, "feed after source revocation");
+        println!("OMNIGRAPH_TRACE feed-revoked member feed-scratch deny -");
+        deploy(&["readers"], &[], None).await;
+        let next = read("feed-restored", &resume, &advanced).await;
+        assert_eq!(now["cursor"], next);
+        assert_eq!(branch_heads(db).await, heads);
+    }
+
     let temp = tempfile::tempdir().unwrap();
     fs::write(
         temp.path().join("people.pg"),
@@ -2391,6 +3249,67 @@ async fn live_deployment_fixture(mode: &str) {
     fs::write(temp.path().join("policy.yaml"), "version: 1\ngroups:\n  admins: [operator]\n  readers: [reader]\nrules:\n  - id: admins\n    allow:\n      actors: { group: admins }\n      actions: [schema_apply, read, invoke_query]\n  - id: readers\n    allow:\n      actors: { group: readers }\n      actions: [read]\n").unwrap();
     fs::write(temp.path().join("cluster-policy.yaml"), "version: 1\ngroups:\n  admins: [operator]\nrules:\n  - id: manage\n    allow:\n      actors: { group: admins }\n      actions: [config_manage]\n").unwrap();
     fs::write(temp.path().join("cluster.yaml"), "version: 1\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries:\n      find_person:\n        file: ./people.gq\n  peer:\n    schema: ./peer.pg\npolicies:\n  access:\n    file: ./policy.yaml\n    applies_to: [knowledge, peer]\n  management:\n    file: ./cluster-policy.yaml\n    applies_to: [cluster]\n").unwrap();
+    if mode == "delegated" {
+        fs::write(
+            temp.path().join("cluster-policy.yaml"),
+            r#"version: 1
+groups:
+  admins: [operator]
+  publishers: [principal:publisher, editor, infrastructure]
+  editors: [editor]
+  operators: [infrastructure]
+rules:
+  - id: manage
+    allow: { actors: { group: admins }, actions: [config_manage] }
+  - id: publish
+    allow: { actors: { group: publishers }, actions: [deploy] }
+  - id: edit
+    allow: { actors: { group: editors }, actions: [policy_manage] }
+  - id: host
+    allow: { actors: { group: operators }, actions: [infrastructure_manage] }
+"#,
+        )
+        .unwrap();
+        let config = temp.path().join("cluster.yaml");
+        let bound = fs::read_to_string(&config).unwrap().replace(
+            "    schema: ./people.pg\n",
+            "    schema: ./people.pg\n    embedding_provider: selected\n",
+        );
+        fs::write(
+            config,
+            format!("{bound}providers:\n  embedding:\n    selected:\n      kind: mock\n"),
+        )
+        .unwrap();
+    }
+    if mode == "journey" {
+        let policy = temp.path().join("policy.yaml");
+        fs::write(
+            &policy,
+            fs::read_to_string(&policy)
+                .unwrap()
+                .replace("[operator]", "[operator, delegate]"),
+        )
+        .unwrap();
+        let management = temp.path().join("cluster-policy.yaml");
+        let source = fs::read_to_string(&management)
+            .unwrap()
+            .replace("groups:\n", "groups:\n  publishers: [delegate]\n");
+        fs::write(
+            management,
+            source + "  - id: publish\n    allow: { actors: { group: publishers }, actions: [deploy] }\n",
+        ).unwrap();
+    }
+    if mode.starts_with("superseded_") {
+        let policy = fs::read_to_string(temp.path().join("policy.yaml")).unwrap();
+        fs::write(
+            temp.path().join("policy.yaml"),
+            policy.replace(
+                "[schema_apply, read, invoke_query]",
+                "[schema_apply, read, invoke_query, maintain, branch_create]",
+            ),
+        )
+        .unwrap();
+    }
     if mode == "merge" {
         let policy = fs::read_to_string(temp.path().join("policy.yaml")).unwrap();
         fs::write(temp.path().join("policy.yaml"), policy.replace("[schema_apply, read, invoke_query]", "[schema_apply, read, invoke_query, change, branch_create, branch_merge, branch_delete]")).unwrap();
@@ -2411,24 +3330,50 @@ async fn live_deployment_fixture(mode: &str) {
         ..
     } = settings.mode;
     if mode == "blocked_peer" {
-        fs::remove_dir_all(temp.path().join("graphs/peer.omni")).unwrap();
+        fs::rename(
+            applied_graph_path(temp.path(), "peer"),
+            temp.path().join("peer-backup"),
+        )
+        .unwrap();
     } else if mode == "missing_peer" {
         // An embedding supplied an incomplete registry: refuse deletion before
         // touching the managed root rather than fail activation after purge.
         graphs.retain(|graph| graph.graph_id != "peer");
     }
+    let mut tokens = vec![
+        ("operator".into(), "operator-token".into()),
+        ("reader".into(), "reader-token".into()),
+    ];
+    if mode == "temporal" {
+        tokens.push(("member".into(), "member-token".into()));
+    }
+    if mode == "journey" {
+        tokens.push(("delegate".into(), "delegate-token".into()));
+    }
+    let signed = (mode == "delegated").then(|| {
+        tokens.push(("infrastructure".into(), "infrastructure-token".into()));
+        tokens.push(("editor".into(), "editor-token".into()));
+        data_tokens::DataTokens::new()
+    });
     let state = omnigraph_server::open_multi_graph_state(
         graphs,
-        vec![
-            ("operator".into(), "operator-token".into()),
-            ("reader".into(), "reader-token".into()),
-        ],
+        tokens,
         server_policy.as_ref(),
         config_path,
         false,
     )
     .await
     .unwrap();
+    let state = if let Some(signed) = &signed {
+        state.with_data_token_trust(signed.trust.clone())
+    } else if mode == "superseded_lookup" {
+        state.with_operation_settings(omnigraph_server::OperationSettings {
+            enabled: true,
+            ..Default::default()
+        })
+    } else {
+        state
+    };
     let app = build_app(state.clone());
     let key = GraphKey::cluster(GraphId::try_from("knowledge").unwrap());
     let RegistryLookup::Ready(original) = state.routing().registry.get(&key) else {
@@ -2459,6 +3404,93 @@ async fn live_deployment_fixture(mode: &str) {
     assert_eq!(code, StatusCode::FORBIDDEN);
     let (initial_status, _, _) = status(&app, None).await;
     let id = initial_status.next_deployment_id();
+
+    if let Some(signed) = signed {
+        Box::pin(delegated(temp.path(), &app, &signed)).await;
+        return;
+    }
+
+    if mode == "temporal" {
+        Box::pin(changes_over_time(temp.path(), &app, &original_engine)).await;
+        return;
+    }
+
+    if mode.starts_with("superseded_") {
+        let post = |path: &str, body: Value| {
+            Request::post(path)
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header("authorization", "Bearer operator-token")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap()
+        };
+        let lock_observation = mode == "superseded_lock";
+        let preview = mode == "superseded_preview";
+        let candidate = omnigraph_cluster::capture_deployment(temp.path()).unwrap();
+        let observe = || {
+            if preview {
+                post(
+                    "/cluster/plan",
+                    serde_json::json!({"deployment": candidate}),
+                )
+            } else if lock_observation {
+                get_request("/cluster/deployments", "operator-token")
+            } else {
+                get_request(
+                    "/graphs/knowledge/operations/01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                    "operator-token",
+                )
+            }
+        };
+        let (status, body) = json_response(&app, observe()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let write_peer = |name| post("/graphs/peer/branches", serde_json::json!({"name": name}));
+        let (status, body) = json_response(&app, write_peer("healthy")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Change one exact control object. The peer graph remains writable
+        // until this process acts on the observed replacement.
+        let object = if lock_observation {
+            "lock.json"
+        } else if preview {
+            "state.json"
+        } else {
+            "operations.json"
+        };
+        let path = temp.path().join("__cluster").join(object);
+        let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let replacement = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        if lock_observation {
+            value["lock_id"] = serde_json::json!(replacement);
+        } else {
+            let generation = value["admission_stamp"]["generation"].as_u64().unwrap();
+            value["admission_stamp"] = serde_json::json!({
+                "lock_id": replacement, "generation": generation + 1
+            });
+        }
+        fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+
+        let (status, answer) = json_response(&app, observe()).await;
+        if lock_observation {
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["status"]["lock_id"], replacement);
+            assert_eq!(answer["active"], false);
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["code"], "conflict");
+            assert!(
+                answer["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cluster_admission_superseded"),
+                "{answer}"
+            );
+        }
+        let (status, peer) = json_response(&app, write_peer("displaced")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{peer}");
+        assert!(state.operation_runtime().snapshot().startup_uncertain);
+        return;
+    }
 
     if mode == "catalogue" {
         let config_path = temp.path().join("cluster.yaml");
@@ -2511,10 +3543,20 @@ async fn live_deployment_fixture(mode: &str) {
             );
             assert_eq!(receipt["active"], true, "{receipt}");
             assert_eq!(state.routing().registry.len(), original_inventory);
-            assert!(!temp.path().join("graphs/og_catalog.omni").exists());
+            assert!(
+                !fs::read_dir(temp.path().join("graphs"))
+                    .unwrap()
+                    .any(|entry| entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("og_catalog."))
+            );
+            // Without its bound policy the catalogue denies every token, as
+            // any graph without a policy does.
             for (token, allowed) in [
-                ("reader-token", change != "update"),
-                ("operator-token", matches!(change, "update" | "remove")),
+                ("reader-token", !matches!(change, "update" | "remove")),
+                ("operator-token", change == "update"),
             ] {
                 let (code, body) =
                     json_response(&app, get_request("/graphs/og_catalog/schema", token)).await;
@@ -2654,17 +3696,7 @@ async fn live_deployment_fixture(mode: &str) {
             .expect("completed read producers must release their observers")
         };
         let owners_before_plan = settled_owners().await;
-        let plan_request = Request::post("/cluster/plan")
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-            .header("authorization", "Bearer operator-token")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                serde_json::to_vec(&serde_json::json!({
-                    "deployment": candidate,
-                }))
-                .unwrap(),
-            ))
-            .unwrap();
+        let plan_request = preview(&candidate, "operator-token");
         let (code, plan) =
             tokio::time::timeout(Duration::from_secs(5), json_response(&app, plan_request))
                 .await
@@ -2833,16 +3865,7 @@ async fn live_deployment_fixture(mode: &str) {
             .await
             .expect("owned executor must reach its next boundary");
         }
-        let plan_request = |token: &str| {
-            Request::post("/cluster/plan")
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    serde_json::to_vec(&serde_json::json!({"deployment": deployment})).unwrap(),
-                ))
-                .unwrap()
-        };
+        let plan_request = |token: &str| preview(&deployment, token);
         let (code, plan) = json_response(&app, plan_request("operator-token")).await;
         assert_eq!(code, StatusCode::OK, "{plan}");
         assert_eq!(plan["ok"], true, "{plan}");
@@ -3015,6 +4038,54 @@ async fn live_deployment_fixture(mode: &str) {
             "unrelated availability is not activation"
         );
         assert!(status(&app, Some(&id)).await.1);
+
+        // Restore the graph at its achieved identity, still unavailable in the
+        // registry. Preview must leave it untouched. The apply must claim main
+        // before preparing its exact schema version and putting it into service.
+        let peer = applied_graph_path(temp.path(), "peer");
+        fs::rename(temp.path().join("peer-backup"), &peer).unwrap();
+        let reader = Omnigraph::open_read_only(peer.to_str().unwrap())
+            .await
+            .unwrap();
+        let main = || omnigraph::db::ReadTarget::branch("main");
+        let version = reader.graph_manifest_version_of(main()).await.unwrap();
+        let schema = "node Peer { name: String @key\n age: I32? }";
+        fs::write(temp.path().join("peer.pg"), schema).unwrap();
+        let restored = omnigraph_cluster::capture_deployment(temp.path()).unwrap();
+        let plan_request = preview(&restored, "operator-token");
+        let (code, plan) = json_response(&app, plan_request).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{plan}");
+        assert!(
+            plan["error"]
+                .as_str()
+                .unwrap()
+                .contains("graph_unavailable")
+        );
+        assert_eq!(
+            reader.graph_manifest_version_of(main()).await.unwrap(),
+            version
+        );
+        let next_id = status(&app, None).await.0.next_deployment_id();
+        let (code, result) =
+            json_response(&app, submit(&next_id, &restored, "operator-token")).await;
+        assert_eq!(code, StatusCode::OK, "{result}");
+        assert_eq!(result["active"], true, "{result}");
+        let RegistryLookup::Ready(view) = state
+            .routing()
+            .registry
+            .get(&GraphKey::cluster(GraphId::try_from("peer").unwrap()))
+        else {
+            panic!("restored graph was not activated")
+        };
+        assert_eq!(view.engine.schema_source().as_str(), schema);
+        assert_eq!(
+            view.engine.graph_manifest_version_of(main()).await.unwrap(),
+            version + 2
+        );
+        assert_eq!(
+            view.engine.writer_admission(),
+            boot_ledger["admission_stamp"]["generation"].as_u64()
+        );
         return;
     }
     if mode == "missing_peer" {
@@ -3035,7 +4106,7 @@ async fn live_deployment_fixture(mode: &str) {
                 .unwrap()
                 .contains("absent from the serving registry")
         );
-        assert!(temp.path().join("graphs/peer.omni").exists());
+        assert!(applied_graph_path(temp.path(), "peer").exists());
         assert_eq!(
             fs::read(temp.path().join("__cluster/state.json")).unwrap(),
             before
@@ -3065,7 +4136,15 @@ async fn live_deployment_fixture(mode: &str) {
     let (code, refusal) = json_response(&app, submit(&id, &blocked, "operator-token")).await;
     assert_eq!(code, StatusCode::CONFLICT, "{refusal}");
     assert!(!state.operation_runtime().snapshot().closed);
-    assert!(!temp.path().join("graphs/blocked.omni").exists());
+    assert!(
+        !fs::read_dir(temp.path().join("graphs"))
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("blocked."))
+    );
     assert_eq!(
         fs::read(temp.path().join("__cluster/state.json")).unwrap(),
         before
@@ -3095,6 +4174,8 @@ async fn live_deployment_fixture(mode: &str) {
     );
 
     // Park an already admitted invocation before it reaches the engine.
+    let removed_peer = applied_graph_path(temp.path(), "peer");
+    let removed_knowledge = applied_graph_path(temp.path(), "knowledge");
     let (polled, body_polled) = tokio::sync::oneshot::channel();
     let (release, body_released) = tokio::sync::oneshot::channel();
     let body = Body::from_stream(futures::stream::once(async move {
@@ -3117,7 +4198,7 @@ async fn live_deployment_fixture(mode: &str) {
         .unwrap()
         .unwrap();
     let deployment_app = app.clone();
-    let request = submit(&id, &deployment, "operator-token");
+    let request = submit(&id, &deployment, "delegate-token");
     let observer = tokio::spawn(async move { json_response(&deployment_app, request).await });
     tokio::time::timeout(Duration::from_secs(10), async {
         while !matches!(
@@ -3156,6 +4237,13 @@ async fn live_deployment_fixture(mode: &str) {
     );
     observer.abort();
     let _ = observer.await;
+    // The POST response was lost before acceptance. Polling the exact ID
+    // must work even though the ledger cannot yet identify the initiator.
+    let poll = || get_request(&format!("/cluster/deployments/{id}"), "delegate-token");
+    let (code, observed) = json_response(&app, poll()).await;
+    assert_eq!(code, StatusCode::OK, "{observed}");
+    assert_eq!(observed, preparing);
+    assert!(observed.get("status").is_none());
     release.send(()).unwrap();
     let (code, old_result) = invocation.await.unwrap();
     assert_eq!(code, StatusCode::OK, "{old_result}");
@@ -3174,6 +4262,11 @@ async fn live_deployment_fixture(mode: &str) {
     })
     .await
     .expect("server-owned deployment completes after caller disconnect");
+    let (code, recovered) = json_response(&app, poll()).await;
+    assert_eq!(code, StatusCode::OK, "{recovered}");
+    assert_eq!(recovered["deployment"]["result"]["id"], id);
+    assert_eq!(recovered["active"], true);
+    assert_eq!(recovered["in_progress"], false);
     let RegistryLookup::Ready(current) = state.routing().registry.get(&key) else {
         panic!("ready")
     };
@@ -3493,7 +4586,7 @@ async fn live_deployment_fixture(mode: &str) {
     })
     .await
     .expect("deletion must close admission before waiting for the held request");
-    assert!(temp.path().join("graphs/peer.omni").exists());
+    assert!(removed_peer.exists());
     assert_eq!(
         fs::read(temp.path().join("__cluster/state.json")).unwrap(),
         ledger_before
@@ -3536,7 +4629,7 @@ async fn live_deployment_fixture(mode: &str) {
         deleted["result"]["graphs"]["peer"]["contract"],
         serde_json::to_value(deleted_contract).unwrap()
     );
-    assert!(!temp.path().join("graphs/peer.omni").exists());
+    assert!(!removed_peer.exists());
     assert!(matches!(
         state.routing().registry.get(&peer_key),
         RegistryLookup::Gone
@@ -3557,7 +4650,7 @@ async fn live_deployment_fixture(mode: &str) {
         fs::read(temp.path().join("__cluster/state.json")).unwrap(),
         after
     );
-    assert!(!temp.path().join("graphs/peer.omni").exists());
+    assert!(!removed_peer.exists());
 
     // Removing the final graph leaves an applied, ready empty cluster. The
     // management policy remains usable for future deployments.
@@ -3582,7 +4675,7 @@ async fn live_deployment_fixture(mode: &str) {
         body["deployment"]["result"]["graphs"]["knowledge"]["outcome"],
         "deleted"
     );
-    assert!(!temp.path().join("graphs/knowledge.omni").exists());
+    assert!(!removed_knowledge.exists());
     assert!(state.routing().registry.is_empty());
     let (code, body) = json_response(&app, get_request("/readyz", "operator-token")).await;
     assert_eq!(code, StatusCode::OK, "{body}");

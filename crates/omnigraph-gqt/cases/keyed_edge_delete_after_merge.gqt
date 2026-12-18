@@ -1,5 +1,5 @@
 # issue: none
-# notes: Keyed twin of unkeyed_edge_dup_delete_after_merge.gqt: re-insertion upserts.
+# notes: Keyed twin of unkeyed_edge_dup_delete_after_merge.gqt: upsert retains the pair.
 # notes: Both branches stay writable; deleting by source removes each keyed pair across restart.
 
 --- runner
@@ -31,7 +31,7 @@ branch create b0
 --- expect ok
 
 --- mutate branch: b0
-query upsert_inherited_edge() { insert Knows { from: "Alice", to: "Bob" } }
+query upsert_inherited_edge() { upsert Knows { from: "Alice", to: "Bob" } }
 
 --- expect affected: nodes=0 edges=1
 

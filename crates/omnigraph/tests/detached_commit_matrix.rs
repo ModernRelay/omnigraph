@@ -33,10 +33,7 @@ use helpers::{
     init_and_load_with_schema, mixed_params, mutate_main, read_table,
 };
 use omnigraph::BlobCell;
-use omnigraph::db::{
-    CleanupPolicyOptions, Omnigraph, PreparedSchemaApply, ReadTarget, SystemColumnUpgradeOptions,
-    SystemColumnUpgradeOutcome,
-};
+use omnigraph::db::{CleanupPolicyOptions, Omnigraph, PreparedSchemaApply, ReadTarget};
 use omnigraph::error::{ManifestErrorKind, OmniError};
 use omnigraph::loader::LoadMode;
 use omnigraph::seams::FailScenario;
@@ -55,7 +52,7 @@ const PARK_HIT_ENV: &str = "OMNIGRAPH_RFC0067_PARK_HIT";
 const PREPARED_SCHEMA_FILE: &str = "matrix-prepared-schema.json";
 /// What the child runs: one of the `Writer::child_op` strings (`insert`,
 /// `insert_and_friend`, `cleanup`, `ensure_indices`, `merge`, `schema_apply`,
-/// `prepared_schema_apply`, `optimize`, `load`, `fts_rebuild`, `system_column_upgrade`,
+/// `prepared_schema_apply`, `optimize`, `load`, `fts_rebuild`,
 /// `blob_put`, `blob_clear`).
 const OP_ENV: &str = "OMNIGRAPH_RFC0067_OP";
 
@@ -89,16 +86,19 @@ enum Writer {
     /// replaces the segments from rows through the index-maintenance
     /// machinery, so it parks on the ensure-indices seams.
     FtsRebuild,
-    /// The system-column upgrade (RFC 0040) on a graph born with the legacy
-    /// spellings: one rename-only detached Project per table, staged and
-    /// published through the schema-apply seams.
-    SystemColumnUpgrade,
     /// A Blob put replacing Alice's `photo` by exact id: one detached upsert
     /// of the carried row through the mutation seams.
     BlobPut,
     /// A Blob clear of Alice's seeded `photo`: the same single-row upsert
     /// carrying a null value.
     BlobClear,
+    /// An insert into Person that an optimize run on the writer's own handle,
+    /// on another thread, overtakes between its staging and its writer gates
+    /// ([`optimize_beside`]): the run compacts
+    /// Person and publishes, and the insert is carried over that
+    /// row-preserving publication (its staged transaction rebased onto the
+    /// compacted version) instead of preparing again.
+    CarriedInsert,
 }
 
 fn photo_schema() -> String {
@@ -169,10 +169,8 @@ impl Writer {
             Writer::Optimize => vec![PostDetached(1), PrePublish],
             Writer::Load => vec![PostDetached(1), PrePublish],
             Writer::FtsRebuild => vec![PostDetached(1), PrePublish],
-            // The upgrade stages one detached commit per table; park after
-            // the first and the second to leave a half-staged tail.
-            Writer::SystemColumnUpgrade => vec![PostDetached(1), PostDetached(2), PrePublish],
             Writer::BlobPut | Writer::BlobClear => vec![PostDetached(1), PrePublish],
+            Writer::CarriedInsert => vec![PostDetached(1), PrePublish],
         }
     }
 
@@ -188,9 +186,9 @@ impl Writer {
             Writer::Optimize => "optimize",
             Writer::Load => "load",
             Writer::FtsRebuild => "fts_rebuild",
-            Writer::SystemColumnUpgrade => "system_column_upgrade",
             Writer::BlobPut => "blob_put",
             Writer::BlobClear => "blob_clear",
+            Writer::CarriedInsert => "carried_insert",
         }
     }
 }
@@ -200,10 +198,7 @@ impl Window {
     fn seam(self, writer: Writer) -> (&'static str, u64) {
         let index = matches!(writer, Writer::EnsureIndices | Writer::FtsRebuild);
         let merge = writer == Writer::Merge;
-        let schema = matches!(
-            writer,
-            Writer::SchemaApply | Writer::PreparedSchemaApply | Writer::SystemColumnUpgrade
-        );
+        let schema = matches!(writer, Writer::SchemaApply | Writer::PreparedSchemaApply);
         let optimize = writer == Writer::Optimize;
         match self {
             Window::PostDetached(n) if optimize => {
@@ -347,6 +342,58 @@ async fn observe_photo(db: &Omnigraph) -> Option<Vec<u8>> {
     }
 }
 
+/// Run optimize to completion on the writer's own handle, on another thread
+/// and runtime, while the writer's thread waits: the overtaking run of the
+/// CarriedInsert writer, as a server's maintenance runs on the handle its
+/// writes use. (A publication by another handle or process after the write's
+/// beside-staging probe, on a branch the process does not hold, is the
+/// publisher's CAS to refuse; the write then prepares again under the writer
+/// gates. The carry covers what the revalidation under the gates sees.)
+fn optimize_beside(db: Session) {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let stats = db
+                        .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+                        .await
+                        .unwrap()
+                        .datasets;
+                    assert!(
+                        stats
+                            .iter()
+                            .any(|stat| stat.type_key == "node:Person" && stat.committed()),
+                        "the overtaking optimize must compact Person: {stats:?}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Overtake the next write that reaches its writer gates with an optimize
+/// run on `db`, once.
+fn overtake_next_write_with_optimize(db: &Session) -> impl Sized {
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let db = db.clone();
+    catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE.observe(move || {
+        if !fired.swap(true, Ordering::SeqCst) {
+            optimize_beside(db.clone());
+        }
+    })
+}
+
+/// The CarriedInsert writer's op.
+async fn carried_insert(db: &Session, name: &str) -> omnigraph::error::Result<()> {
+    let _overtaken = overtake_next_write_with_optimize(db);
+    insert(db, name).await
+}
+
 /// The Load writer's op: two fresh rows through the loader's staging.
 async fn load_two(db: &Session, name: &str) -> omnigraph::error::Result<()> {
     let payload = format!(
@@ -354,10 +401,6 @@ async fn load_two(db: &Session, name: &str) -> omnigraph::error::Result<()> {
          {{\"type\": \"Person\", \"data\": {{\"name\": \"{name}_b\", \"age\": 31}}}}"
     );
     db.load_jsonl(&payload, LoadMode::Append).await.map(|_| ())
-}
-
-fn upgrade_execute() -> SystemColumnUpgradeOptions {
-    SystemColumnUpgradeOptions { check: false }
 }
 
 fn reclaim_everything() -> CleanupPolicyOptions {
@@ -414,15 +457,18 @@ fn rfc0067_matrix_child_process() {
         .block_on(async move {
             let db = helpers::session(Omnigraph::open(&uri).await.unwrap());
             let outcome: omnigraph::error::Result<()> = match op.as_str() {
-                "cleanup" => db.cleanup(reclaim_everything()).await.map(|_| ()),
+                "cleanup" => db.cleanup_as(reclaim_everything(), None).await.map(|_| ()),
                 "cleanup_keep" => db
-                    .cleanup(CleanupPolicyOptions {
-                        keep_versions: Some(1),
-                        older_than: None,
-                    })
+                    .cleanup_as(
+                        CleanupPolicyOptions {
+                            keep_versions: Some(1),
+                            older_than: None,
+                        },
+                        None,
+                    )
                     .await
                     .map(|_| ()),
-                "ensure_indices" => db.ensure_indices().await.map(|_| ()),
+                "ensure_indices" => db.ensure_indices_as(None).await.map(|_| ()),
                 "merge" => db
                     .branch_merge(&format!("src_{name}"), "main")
                     .await
@@ -437,15 +483,18 @@ fn rfc0067_matrix_child_process() {
                     .unwrap();
                     db.apply_prepared_schema_as(&intent, None).await.map(|_| ())
                 }
-                "optimize" => db.optimize().await.map(|_| ()),
+                "optimize" => db
+                    .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+                    .await
+                    .map(|_| ()),
                 "load" => load_two(&db, &name).await,
-                "fts_rebuild" => db.rebuild_full_text_indices_on("main").await.map(|_| ()),
-                "system_column_upgrade" => db
-                    .upgrade_system_columns(upgrade_execute())
+                "fts_rebuild" => db
+                    .rebuild_full_text_indices_on_as("main", None)
                     .await
                     .map(|_| ()),
                 "blob_put" => put_photo(&db, &name).await,
                 "blob_clear" => clear_photo(&db).await,
+                "carried_insert" => carried_insert(&db, &name).await,
                 _ => insert(&db, &name).await,
             };
             if let Err(error) = outcome {
@@ -547,7 +596,7 @@ async fn cleanup_retains_live_branch_staging_until_owner_recreation() {
             "feature",
             None,
             r#"{"type":"Person","data":{"name":"Grace","age":37}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
             None,
         )
         .await;
@@ -631,19 +680,7 @@ async fn run_cell(
     let cell = format!("cell {index}: {writer:?} {window:?} {fault:?} {recovery:?}");
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap().to_string();
-    // The upgrade writer needs a graph born with the legacy system-column
-    // spellings; every other writer starts from the standard fixture.
-    let db = if writer == Writer::SystemColumnUpgrade {
-        let db = helpers::session(
-            Omnigraph::init_with_legacy_system_columns_for_tests(&root, helpers::TEST_SCHEMA)
-                .await
-                .unwrap(),
-        );
-        db.load_jsonl(helpers::TEST_DATA, LoadMode::Overwrite)
-            .await
-            .unwrap();
-        db
-    } else if matches!(writer, Writer::BlobPut | Writer::BlobClear) {
+    let db = if matches!(writer, Writer::BlobPut | Writer::BlobClear) {
         init_and_load_with_schema(&dir, &photo_schema()).await
     } else {
         init_and_load(&dir).await
@@ -674,7 +711,7 @@ async fn run_cell(
     }
     // An optimize cell needs compaction work: three more single-row commits
     // leave Person with four small fragments.
-    if writer == Writer::Optimize {
+    if matches!(writer, Writer::Optimize | Writer::CarriedInsert) {
         for seed in 0..3 {
             insert(&db, &format!("m{index}_seed{seed}")).await.unwrap();
         }
@@ -692,11 +729,11 @@ async fn run_cell(
             &format!(
                 "{{\"type\": \"Person\", \"data\": {{\"name\": \"m{index}_fts\", \"city\": \"machine learning\"}}}}"
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
-        db.ensure_indices().await.unwrap();
+        db.ensure_indices_as(None).await.unwrap();
     }
     // A clear cell clears a photo a put stored first.
     if writer == Writer::BlobClear {
@@ -733,11 +770,14 @@ async fn run_cell(
     match fault {
         Fault::Return => {
             let _fault = catalog::decide(seam).unwrap().fail_once_at(hit);
+            let probes = omnigraph::instrumentation::QueryIoProbes::default();
             let outcome: omnigraph::error::Result<()> = match writer {
                 Writer::Insert => insert(&db, &write_name).await,
                 Writer::MultiTable => insert_and_friend(&db, &write_name).await,
-                Writer::Cleanup => Box::pin(db.cleanup(reclaim_everything())).await.map(|_| ()),
-                Writer::EnsureIndices => db.ensure_indices().await.map(|_| ()),
+                Writer::Cleanup => Box::pin(db.cleanup_as(reclaim_everything(), None))
+                    .await
+                    .map(|_| ()),
+                Writer::EnsureIndices => db.ensure_indices_as(None).await.map(|_| ()),
                 Writer::Merge => db
                     .branch_merge(&format!("src_{write_name}"), "main")
                     .await
@@ -747,18 +787,70 @@ async fn run_cell(
                     .apply_prepared_schema_as(prepared.as_ref().unwrap(), None)
                     .await
                     .map(|_| ()),
-                Writer::Optimize => db.optimize().await.map(|_| ()),
+                Writer::Optimize => db
+                    .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+                    .await
+                    .map(|_| ()),
                 Writer::Load => load_two(&db, &write_name).await,
-                Writer::FtsRebuild => db.rebuild_full_text_indices_on("main").await.map(|_| ()),
-                Writer::SystemColumnUpgrade => db
-                    .upgrade_system_columns(upgrade_execute())
+                Writer::FtsRebuild => db
+                    .rebuild_full_text_indices_on_as("main", None)
                     .await
                     .map(|_| ()),
                 Writer::BlobPut => put_photo(&db, &write_name).await,
                 Writer::BlobClear => clear_photo(&db).await,
+                Writer::CarriedInsert => {
+                    omnigraph::instrumentation::with_query_io_probes(
+                        probes.clone(),
+                        carried_insert(&db, &write_name),
+                    )
+                    .await
+                }
             };
+            if writer == Writer::CarriedInsert {
+                assert_eq!(
+                    probes
+                        .writes_carried_over_row_preserving
+                        .load(Ordering::Relaxed),
+                    1,
+                    "{cell}: the insert must be carried over the optimize publication"
+                );
+                assert_eq!(
+                    probes.mutation_reprepares.load(Ordering::Relaxed),
+                    0,
+                    "{cell}: the carried insert must not prepare again"
+                );
+            }
             acknowledged = outcome.is_ok();
+            // A failure after one table's detached effect fails only that
+            // table, so the run itself succeeds.
+            if writer == Writer::Optimize && matches!(window, Window::PostDetached(_)) {
+                assert!(
+                    acknowledged,
+                    "{cell}: a table-local failure does not fail the run: {outcome:?}"
+                );
+            }
             if let Err(error) = outcome {
+                // A data writer that fails after a detached effect and before
+                // its publication never reports an outcome it cannot
+                // establish: the injected refusal is typed, and an opaque
+                // failure in the same window carries `Unpublished`. The
+                // maintenance and schema writers do not carry that mark yet.
+                if matches!(
+                    writer,
+                    Writer::Insert
+                        | Writer::CarriedInsert
+                        | Writer::MultiTable
+                        | Writer::Load
+                        | Writer::Merge
+                        | Writer::BlobPut
+                        | Writer::BlobClear
+                ) {
+                    assert_ne!(
+                        error.completion_evidence(),
+                        Some(omnigraph::error::CompletionEvidence::Uncertain),
+                        "{cell}: a failure before publication is definite: {error}"
+                    );
+                }
                 note = format!("err: {}", error.to_string().lines().next().unwrap_or(""));
             }
         }
@@ -790,10 +882,7 @@ async fn run_cell(
                 std::fs::write(barrier.join("go"), b"1").unwrap();
                 let out = child.wait_with_output().unwrap();
                 acknowledged = out.status.success();
-                if matches!(
-                    writer,
-                    Writer::SchemaApply | Writer::PreparedSchemaApply | Writer::SystemColumnUpgrade
-                ) {
+                if matches!(writer, Writer::SchemaApply | Writer::PreparedSchemaApply) {
                     assert!(
                         !acknowledged,
                         "{cell}: the schema writer must lose to the concurrent publication"
@@ -818,7 +907,7 @@ async fn run_cell(
     }
     let visible = acknowledged;
     match writer {
-        Writer::Insert | Writer::Merge if visible => {
+        Writer::Insert | Writer::CarriedInsert | Writer::Merge if visible => {
             model.names.insert(write_name.clone());
         }
         Writer::MultiTable if visible => {
@@ -859,7 +948,7 @@ async fn run_cell(
         }
         Recovery::Cleanup => {
             let fresh = helpers::session(Omnigraph::open(&root).await.unwrap());
-            Box::pin(fresh.cleanup(reclaim_everything()))
+            Box::pin(fresh.cleanup_as(reclaim_everything(), None))
                 .await
                 .unwrap_or_else(|error| panic!("{cell}: recovery cleanup failed: {error}"));
         }
@@ -954,9 +1043,12 @@ async fn run_cell(
     if writer == Writer::Optimize && recovery != Recovery::ReadOnly {
         let fresh = helpers::session(Omnigraph::open(&root).await.unwrap());
         for run in 1..=2 {
-            fresh.optimize().await.unwrap_or_else(|error| {
-                panic!("{cell}: optimize run {run} after recovery failed: {error}")
-            });
+            fresh
+                .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{cell}: optimize run {run} after recovery failed: {error}")
+                });
             assert_pin_detached_and_head_unmoved(&cell, &fresh, &person_uri, head_before).await;
         }
         drop(fresh);
@@ -964,12 +1056,12 @@ async fn run_cell(
     if writer == Writer::EnsureIndices && recovery != Recovery::ReadOnly {
         let fresh = helpers::session(Omnigraph::open(&root).await.unwrap());
         fresh
-            .ensure_indices()
+            .ensure_indices_as(None)
             .await
             .unwrap_or_else(|error| panic!("{cell}: index pass after recovery failed: {error}"));
         assert_pin_detached_and_head_unmoved(&cell, &fresh, &person_uri, head_before).await;
         fresh
-            .ensure_indices()
+            .ensure_indices_as(None)
             .await
             .unwrap_or_else(|error| panic!("{cell}: second index pass failed: {error}"));
         drop(fresh);
@@ -978,7 +1070,7 @@ async fn run_cell(
         let fresh = helpers::session(Omnigraph::open(&root).await.unwrap());
         for run in 1..=2 {
             let rebuilt = fresh
-                .rebuild_full_text_indices_on("main")
+                .rebuild_full_text_indices_on_as("main", None)
                 .await
                 .unwrap_or_else(|error| {
                     panic!("{cell}: full-text rebuild run {run} after recovery failed: {error}")
@@ -994,48 +1086,6 @@ async fn run_cell(
             assert_pin_detached_and_head_unmoved(&cell, &fresh, &person_uri, head_before).await;
         }
         drop(fresh);
-    }
-    if writer == Writer::SystemColumnUpgrade {
-        // The check preflight names the graph's vintage: AlreadyCurrent
-        // exactly when the upgrade's publication became visible.
-        let check = fresh
-            .upgrade_system_columns(SystemColumnUpgradeOptions { check: true })
-            .await
-            .unwrap_or_else(|error| panic!("{cell}: upgrade check failed: {error}"));
-        assert_eq!(
-            check.outcome == SystemColumnUpgradeOutcome::AlreadyCurrent,
-            visible,
-            "{cell}: check outcome {:?} vs visible={visible}",
-            check.outcome
-        );
-        if recovery != Recovery::ReadOnly {
-            // Whatever the window left, a fresh execute converges to the
-            // current vintage and a second check finds nothing to do.
-            let converge = helpers::session(Omnigraph::open(&root).await.unwrap());
-            let executed = converge
-                .upgrade_system_columns(upgrade_execute())
-                .await
-                .unwrap_or_else(|error| panic!("{cell}: upgrade after recovery failed: {error}"));
-            assert!(
-                matches!(
-                    executed.outcome,
-                    SystemColumnUpgradeOutcome::Completed
-                        | SystemColumnUpgradeOutcome::AlreadyCurrent
-                ),
-                "{cell}: converging upgrade outcome {:?}",
-                executed.outcome
-            );
-            let again = converge
-                .upgrade_system_columns(SystemColumnUpgradeOptions { check: true })
-                .await
-                .unwrap_or_else(|error| panic!("{cell}: post-converge check failed: {error}"));
-            assert_eq!(
-                again.outcome,
-                SystemColumnUpgradeOutcome::AlreadyCurrent,
-                "{cell}: the converged graph must be current"
-            );
-            drop(converge);
-        }
     }
     format!(
         "{cell}: ack={acknowledged} visible={visible} person pin {person_pin} head {person_head}, knows pin {knows_pin} head {knows_head} {note}"
@@ -1106,13 +1156,12 @@ matrix_points! {
     rfc_0067_failure_window_matrix_load_pre_publish: Load, Window::PrePublish, ALL_FAULTS;
     rfc_0067_failure_window_matrix_fts_rebuild_post_detached_1: FtsRebuild, Window::PostDetached(1), ALL_FAULTS;
     rfc_0067_failure_window_matrix_fts_rebuild_pre_publish: FtsRebuild, Window::PrePublish, ALL_FAULTS;
-    rfc_0067_failure_window_matrix_system_column_upgrade_post_detached_1: SystemColumnUpgrade, Window::PostDetached(1), ALL_FAULTS;
-    rfc_0067_failure_window_matrix_system_column_upgrade_post_detached_2: SystemColumnUpgrade, Window::PostDetached(2), ALL_FAULTS;
-    rfc_0067_failure_window_matrix_system_column_upgrade_pre_publish: SystemColumnUpgrade, Window::PrePublish, ALL_FAULTS;
     rfc_0067_failure_window_matrix_blob_put_post_detached_1: BlobPut, Window::PostDetached(1), ALL_FAULTS;
     rfc_0067_failure_window_matrix_blob_put_pre_publish: BlobPut, Window::PrePublish, ALL_FAULTS;
     rfc_0067_failure_window_matrix_blob_clear_post_detached_1: BlobClear, Window::PostDetached(1), ALL_FAULTS;
     rfc_0067_failure_window_matrix_blob_clear_pre_publish: BlobClear, Window::PrePublish, ALL_FAULTS;
+    rfc_0067_failure_window_matrix_carried_insert_post_detached_1_issue_1331: CarriedInsert, Window::PostDetached(1), ALL_FAULTS;
+    rfc_0067_failure_window_matrix_carried_insert_pre_publish_issue_1331: CarriedInsert, Window::PrePublish, ALL_FAULTS;
 }
 
 /// Every window of every writer is one point of `POINTS`, each fault exactly
@@ -1130,9 +1179,9 @@ fn every_writer_window_is_a_matrix_point() {
         Writer::Optimize,
         Writer::Load,
         Writer::FtsRebuild,
-        Writer::SystemColumnUpgrade,
         Writer::BlobPut,
         Writer::BlobClear,
+        Writer::CarriedInsert,
     ];
     let mut covered: Vec<(Writer, Window, Fault)> = POINTS
         .iter()

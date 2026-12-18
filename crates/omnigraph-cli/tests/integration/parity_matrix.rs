@@ -1,18 +1,17 @@
-//! RFC-009 Phase 1 — the embedded/remote parity referee.
+//! The embedded/remote parity referee (RFC-009).
 //!
 //! For every CLI verb with an `is_remote` fork, run the identical
 //! invocation against (a) the local graph directly and (b) a spawned
 //! server on a twin copy of the same graph. Actor-bearing operations use the
-//! SAME actor on both arms (local `--as act-parity`; remote bearer token
-//! resolving to `act-parity`); read-only Blob commands reject `--as`.
+//! SAME actor on both arms (explicit local `--as act-parity` where supported;
+//! remote bearer token resolving to `act-parity`).
 //! Scrub the declared-volatile allowlist
 //! (`support::scrub_volatile` — ids, wall-clock, transport locations);
 //! everything else must match exactly.
 //!
 //! This test PINS behavior; it does not idealize it. Genuine divergences
 //! discovered here are recorded in `KNOWN_DIVERGENCES` below (and filed),
-//! never silently repaired — repairs are Phase 3's job, gated by this
-//! referee staying green through the refactor.
+//! never silently repaired.
 
 use tempfile::TempDir;
 
@@ -26,11 +25,13 @@ const KNOWN_DIVERGENCES: &[&str] = &[
 ];
 
 /// One matched setup per row: twin graphs + the parity Cedar bundle on the
-/// served arm. The local (`--store`) arm carries no policy (RFC-011); the
+/// served arm. The local (`--target`) arm carries no policy (RFC-011); the
 /// bundle is permissive for `act-parity`, so the arms still agree.
 struct Parity {
     _temp: TempDir,
     local: std::path::PathBuf,
+    cluster_dir: std::path::PathBuf,
+    local_operator_home: std::path::PathBuf,
     server: TestServer,
     blob_external_uri: Option<String>,
 }
@@ -42,16 +43,24 @@ fn parity() -> Parity {
     // cluster directory (one graph, id `parity`), seeded with the same
     // fixture data as the local twin.
     let cluster_dir = parity_configs(temp.path(), &local);
+    // The engine catalogue has no bound policy; the served arm reads it
+    // through the operator opt-in.
     let server = spawn_server_with_cluster_env(
         &cluster_dir,
-        &[(
-            "OMNIGRAPH_SERVER_BEARER_TOKENS_JSON",
-            r#"{"act-parity":"parity-tok"}"#,
-        )],
+        &[
+            (
+                "OMNIGRAPH_SERVER_BEARER_TOKENS_JSON",
+                r#"{"act-parity":"parity-tok"}"#,
+            ),
+            ("OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY", "1"),
+        ],
     );
+    let local_operator_home = parity_operator_home(temp.path());
     Parity {
         _temp: temp,
         local,
+        cluster_dir,
+        local_operator_home,
         server,
         blob_external_uri: None,
     }
@@ -68,32 +77,30 @@ fn blob_parity() -> Parity {
             r#"{"act-parity":"parity-tok"}"#,
         )],
     );
+    let local_operator_home = parity_operator_home(temp.path());
     Parity {
         _temp: temp,
         local,
+        cluster_dir,
+        local_operator_home,
         server,
         blob_external_uri: Some(blob_external_uri),
     }
 }
 
-/// The Blob fixture with an independent byte copy as the local arm, so each
-/// arm's writes land in its own files and never in the hard-linked read twin.
+/// Copy the read twin from before server boot so standalone Blob writes use
+/// independent files and the server's writer claim stays on the served arm.
 fn blob_write_parity() -> Parity {
-    let p = blob_parity();
-    let served = p
-        ._temp
-        .path()
-        .join("blob-parity-cluster")
-        .join("graphs")
-        .join(format!("{PARITY_GRAPH_ID}.omni"));
-    std::fs::remove_dir_all(&p.local).unwrap();
-    copy_dir(&served, &p.local);
+    let mut p = blob_parity();
+    let local = p._temp.path().join("blob-write.omni");
+    copy_dir(&p.local, &local);
+    p.local = local;
     p
 }
 
 impl Parity {
     fn run(&self, args: &[&str]) -> (std::process::Output, std::process::Output) {
-        run_both(&self.local, &self.server, args)
+        run_both(&self.local, &self.local_operator_home, &self.server, args)
     }
 }
 
@@ -111,6 +118,13 @@ fn assert_parity(verb: &str, local: &std::process::Output, remote: &std::process
             "{verb}: scrubbed JSON diverges (left=local, right=remote)"
         );
     }
+}
+
+/// Boot publishes one control fact after the twins are seeded. A named branch
+/// forked after boot inherits that manifest version too.
+fn account_for_server_boot_claim(expected: &mut serde_json::Value) {
+    let local_version = expected["graph_manifest_version"].as_u64().unwrap();
+    expected["graph_manifest_version"] = (local_version + 1).into();
 }
 
 /// Write receipts name the exact commit produced by each independently-run
@@ -156,8 +170,10 @@ fn assert_write_parity(verb: &str, local: &std::process::Output, remote: &std::p
         payload
     };
 
+    let mut expected = normalize_receipt("local", local);
+    account_for_server_boot_claim(&mut expected["commit"]);
     assert_eq!(
-        normalize_receipt("local", local),
+        expected,
         normalize_receipt("remote", remote),
         "{verb}: normalized write JSON diverges (left=local, right=remote)"
     );
@@ -190,6 +206,7 @@ fn assert_blob_stat_parity(
     case: &str,
     local: &std::process::Output,
     remote: &std::process::Output,
+    snapshot: &str,
 ) -> serde_json::Value {
     assert_eq!(
         local.status.code(),
@@ -208,10 +225,9 @@ fn assert_blob_stat_parity(
     let local_json: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
     let remote_json: serde_json::Value = serde_json::from_slice(&remote.stdout).unwrap();
     for (arm, value) in [("local", &local_json), ("remote", &remote_json)] {
-        let resolved = value["target"]["resolved_snapshot"].as_str().unwrap();
-        assert!(
-            !resolved.is_empty(),
-            "{case}: {arm} stat omitted its exact resolved target"
+        assert_eq!(
+            value["target"]["resolved_snapshot"], snapshot,
+            "{case}: {arm} stat resolved a different snapshot than requested"
         );
     }
 
@@ -222,12 +238,64 @@ fn assert_blob_stat_parity(
     local_json
 }
 
-fn normalized_blob_error(output: &std::process::Output) -> &str {
+/// A stat of the branch head resolves each arm's own head, and the server's
+/// boot claim puts its `main` one manifest version past the local twin's. The
+/// two arms agree on everything but the snapshot they resolved, and on the
+/// Blob they answer as `at_snapshot`, the stat of the seeded snapshot, did.
+fn assert_blob_stat_head_parity(
+    case: &str,
+    local: &std::process::Output,
+    remote: &std::process::Output,
+    at_snapshot: &serde_json::Value,
+    heads: &[String; 2],
+) {
+    assert!(
+        local.status.success() && remote.status.success(),
+        "{case}: a head stat failed\nlocal: {local:?}\nremote: {remote:?}"
+    );
+    let mut local_json: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
+    let mut remote_json: serde_json::Value = serde_json::from_slice(&remote.stdout).unwrap();
+    for ((arm, value), head) in [("local", &mut local_json), ("remote", &mut remote_json)]
+        .into_iter()
+        .zip(heads)
+    {
+        assert_eq!(
+            value["target"]["resolved_snapshot"].take(),
+            head.as_str(),
+            "{case}: {arm} stat did not resolve its main manifest"
+        );
+    }
+    assert_eq!(
+        local_json, remote_json,
+        "{case}: head stat metadata diverges beyond the resolved snapshot"
+    );
+    for field in ["kind", "size", "etag", "uri"] {
+        assert_eq!(
+            local_json.get(field),
+            at_snapshot.get(field),
+            "{case}: `{field}` at the head differs from the seeded snapshot's"
+        );
+    }
+}
+
+/// A failure's message: the `error` of its JSON envelope on stdout, or the
+/// first line of its human report, before its status lines.
+fn normalized_blob_error(output: &std::process::Output) -> String {
+    if !output.stdout.is_empty() {
+        let failure = parse_stdout_json(output);
+        return failure["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("Blob failure omitted its error: {failure}"))
+            .to_string();
+    }
     let stderr = std::str::from_utf8(&output.stderr).unwrap();
+    // The resolved destination line differs between the arms by design.
     stderr
         .lines()
-        .find_map(|line| line.trim().strip_prefix("0: "))
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("target "))
         .unwrap_or_else(|| panic!("Blob failure omitted its primary diagnostic: {stderr}"))
+        .to_string()
 }
 
 #[test]
@@ -246,8 +314,39 @@ fn parity_query() {
     assert_parity("query", &l, &r);
 }
 
+/// A ranked read reports its ranking alike on both arms: the remote arm
+/// prints the ranking it decoded from the server.
+#[test]
+fn parity_ranked_query_ranking() {
+    let p = parity();
+    let queries = p._temp.path().join("ranked.gq");
+    std::fs::write(
+        &queries,
+        "query ranked($q: String) {\n    match { $p: Person }\n    return { $p.name, bm25($p.name, $q) as relevance }\n    order { bm25($p.name, $q) }\n    limit 2\n}\n",
+    )
+    .unwrap();
+    let (l, r) = p.run(&[
+        "query",
+        "--query",
+        queries.to_str().unwrap(),
+        "ranked",
+        "--params",
+        r#"{"q":"Alice"}"#,
+        "--json",
+    ]);
+    assert_parity("ranked query", &l, &r);
+    let local: serde_json::Value = serde_json::from_slice(&l.stdout).unwrap();
+    assert_eq!(local["ranking"]["by"], "bm25", "{local}");
+    assert_eq!(
+        local["ranking"]["score_columns"],
+        serde_json::json!(["relevance"]),
+        "{local}"
+    );
+}
+
 #[test]
 fn parity_schema_show() {
+    let ca = tls_gateway::ca_path().display();
     let p = parity();
     let (l, r) = p.run(&["schema", "show", "--json"]);
     assert_parity("schema show", &l, &r);
@@ -267,15 +366,14 @@ fn parity_schema_show() {
     std::fs::write(
         home.join("config.yaml"),
         format!(
-            "servers:\n  local:\n    url: '{}'\nprofiles:\n  catalogue:\n    server: local\n    default_graph: og_catalog\n",
+            "version: 1\ntargets:\n  local:\n    kind: server\n    transport:\n      tls:\n        ca: {{mode: replace, file: '{ca}'}}\n    endpoint: '{}'\n    auth:\n      provider: token\n      source:\n        env: OMNIGRAPH_TOKEN_LOCAL\n    default_graph: og_catalog\n",
             p.server.base_url
         ),
     )
     .unwrap();
     for addressing in [
-        vec!["--store", "og_catalog"],
-        vec!["--server", &p.server.base_url, "--graph", "og_catalog"],
-        vec!["--profile", "catalogue"],
+        vec!["--target", "local", "--graph", "og_catalog"],
+        vec!["--target", "local"],
     ] {
         let output = output_success(
             cli()
@@ -296,7 +394,10 @@ fn parity_schema_show() {
 fn parity_snapshot() {
     let p = parity();
     let (l, r) = p.run(&["snapshot", "--json"]);
-    assert_parity("snapshot", &l, &r);
+    assert!(l.status.success() && r.status.success(), "{l:?} {r:?}");
+    let mut expected = parse_stdout_json(&l);
+    account_for_server_boot_claim(&mut expected);
+    assert_eq!(expected, parse_stdout_json(&r));
 }
 
 #[test]
@@ -304,6 +405,17 @@ fn parity_branch_list() {
     let p = parity();
     let (l, r) = p.run(&["branch", "list", "--json"]);
     assert_parity("branch list", &l, &r);
+    let (l, r) = p.run(&["branch", "list", "--detailed", "--json"]);
+    assert!(l.status.success() && r.status.success(), "{l:?} {r:?}");
+    let mut expected = parse_stdout_json(&l);
+    let main = &mut expected["details"][0];
+    assert_eq!(main["name"], "main");
+    assert!(main["head"]["graph_commit_id"].is_string());
+    assert_eq!(main["writer_epoch"], 0);
+    assert_eq!(main["held"], false);
+    main["writer_epoch"] = 1.into();
+    main["held"] = true.into();
+    assert_eq!(expected, parse_stdout_json(&r));
 }
 
 #[test]
@@ -320,6 +432,43 @@ fn parity_commit_list_branch() {
     let p = parity();
     let (l, r) = p.run(&["commit", "list", "--branch", "main", "--json"]);
     assert_parity("commit list --branch", &l, &r);
+}
+
+#[test]
+fn parity_branch_create_at_a_commit() {
+    // The twins share their history, so one commit id names the same commit
+    // on both arms: the embedded arm starts the branch in the engine, the
+    // remote arm through `from_commit` on `POST /branches`.
+    let p = parity();
+    let (listed, _) = p.run(&["commit", "list", "--branch", "main", "--json"]);
+    let head = parse_stdout_json(&listed)["commits"][0]["graph_commit_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (l, r) = p.run(&[
+        "branch",
+        "create",
+        "--from-commit",
+        &head,
+        "at-head",
+        "--json",
+    ]);
+    assert_parity("branch create at a commit", &l, &r);
+    for (arm, output) in [("local", &l), ("remote", &r)] {
+        let payload = parse_stdout_json(output);
+        assert_eq!(payload["from"], "main", "{arm}");
+        assert_eq!(payload["from_commit_id"], head, "{arm}");
+    }
+    let (l, r) = p.run(&[
+        "branch",
+        "create",
+        "--from-commit",
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "nowhere",
+        "--json",
+    ]);
+    assert_parity("branch create at an unknown commit", &l, &r);
+    assert!(!l.status.success(), "{l:?}");
 }
 
 #[test]
@@ -409,15 +558,17 @@ fn parity_mutate() {
             command.args(args);
             if arm == "local" {
                 command
-                    .arg("--store")
-                    .arg(&p.local)
-                    .arg("--as")
-                    .arg(PARITY_ACTOR);
+                    .env("OMNIGRAPH_HOME", &p.local_operator_home)
+                    .arg("--target")
+                    .arg(&p.local);
+                if parity_accepts_actor(args) {
+                    command.args(["--as", PARITY_ACTOR]);
+                }
             } else {
                 command
                     .envs(p.server.credential(PARITY_TOKEN))
-                    .arg("--server")
-                    .arg(&p.server.base_url)
+                    .arg("--target")
+                    .fixture_target(&p.server.base_url)
                     .arg("--graph")
                     .arg(PARITY_GRAPH_ID);
             }
@@ -671,6 +822,7 @@ fn parity_verb_and_statement_agree() {
         assert_eq!(verb["name"], "via-verb", "{arm}: verb name");
         assert_eq!(stmt["outcome"]["name"], "via_stmt", "{arm}: statement name");
         assert_eq!(verb["actor_id"], stmt["actor_id"], "{arm}: create actor");
+        assert_eq!(verb["actor_id"], PARITY_ACTOR, "{arm}: create actor");
     }
 
     let (verb_l, verb_r) = p.run(&["branch", "list", "--json"]);
@@ -708,6 +860,7 @@ fn parity_verb_and_statement_agree() {
             "{arm}: nothing to merge"
         );
         assert_eq!(verb["actor_id"], stmt["actor_id"], "{arm}: merge actor");
+        assert_eq!(verb["actor_id"], PARITY_ACTOR, "{arm}: merge actor");
     }
 
     let (verb_l, verb_r) = p.run(&["branch", "delete", "via-verb", "--yes", "--json"]);
@@ -721,6 +874,7 @@ fn parity_verb_and_statement_agree() {
             "{arm}: statement delete"
         );
         assert_eq!(verb["actor_id"], stmt["actor_id"], "{arm}: delete actor");
+        assert_eq!(verb["actor_id"], PARITY_ACTOR, "{arm}: delete actor");
     }
     let (verb_l, _) = p.run(&["branch", "list", "--json"]);
     assert_eq!(
@@ -742,15 +896,29 @@ fn parity_load() {
     let (l, r) = p.run(&[
         "load",
         "--mode",
-        "merge",
+        "replace",
         "--data",
         data.to_str().unwrap(),
         "--json",
     ]);
     assert_write_parity("load", &l, &r);
+    // Both arms print the load route's body: the write's actor, an explicit
+    // null base branch without `--from`, and no field the route lacks.
+    for (arm, output) in [("local", &l), ("remote", &r)] {
+        let payload = parse_stdout_json(output);
+        assert_eq!(payload["actor_id"], PARITY_ACTOR, "{arm}");
+        assert_eq!(
+            payload.get("base_branch"),
+            Some(&serde_json::Value::Null),
+            "{arm}"
+        );
+        let body: omnigraph_api_types::LoadReportOutput =
+            serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&body).unwrap(), payload, "{arm}");
+    }
 
-    // Canonical load is strict graph-batch syntax, but Overwrite uses Lance's
-    // replacement transaction rather than RFC-023's keyed Append/Merge adapter.
+    // Overwrite uses Lance's replacement transaction. Only append, replace
+    // and upsert go through the bounded keyed adapter.
     // Keep this one row above that adapter's ceiling so local and served CLI
     // routing cannot accidentally impose the keyed limit on bulk replacement.
     const KEYED_LIMIT: usize = 8192;
@@ -799,11 +967,11 @@ fn parity_load() {
         "--json",
     ]);
     for (arm, output) in [("local", &l), ("remote", &r)] {
-        assert_eq!(output.status.code(), Some(1), "{arm}: {output:?}");
+        assert_eq!(output.status.code(), Some(2), "{arm}: {output:?}");
         let output = parse_stdout_json(output);
-        assert_eq!(output["command_outcome"]["execution"], "unknown", "{arm}");
-        assert_eq!(output["command_outcome"]["effects"], "unknown", "{arm}");
-        assert_ne!(output["command_outcome"]["action"], "retry", "{arm}");
+        // The branch was created and the refused rows were not: part.
+        assert_eq!(output["disposition"]["effects"], "partial", "{arm}");
+        assert_ne!(output["disposition"]["action"], "retry", "{arm}");
     }
     let (l, r) = p.run(&["branch", "list", "--json"]);
     assert_parity("compound load retained the created branch", &l, &r);
@@ -840,9 +1008,12 @@ fn parity_load_embedding_diagnostics() {
             r#"{"act-parity":"parity-tok"}"#,
         )],
     );
+    let local_operator_home = parity_operator_home(temp.path());
     let p = Parity {
         _temp: temp,
         local,
+        cluster_dir,
+        local_operator_home,
         server,
         blob_external_uri: None,
     };
@@ -860,7 +1031,7 @@ fn parity_load_embedding_diagnostics() {
                 "--branch",
                 "main",
                 "--mode",
-                "merge",
+                "replace",
                 "--data",
                 data.to_str().unwrap(),
             ];
@@ -921,7 +1092,7 @@ fn parity_load_embedding_diagnostics() {
             "--branch",
             "main",
             "--mode",
-            "merge",
+            "replace",
             "--data",
             data.to_str().unwrap(),
             "--json",
@@ -997,19 +1168,20 @@ fn assert_slow_export_and_baseline_complete(p: &Parity) {
     let (local, remote) = p.run(&[
         "load",
         "--mode",
-        "merge",
+        "replace",
         "--data",
         data.to_str().unwrap(),
         "--json",
     ]);
     assert_write_parity("slow export fixture", &local, &remote);
-    let expected = output_success(cli().args(["export", "--store", p.local.to_str().unwrap()]));
+    let expected = output_success(cli().args(["export", "--target", p.local.to_str().unwrap()]));
     assert!(
         expected.stdout.len() > 8 * 1024 * 1024,
         "fixture must exceed socket buffers"
     );
 
-    let address = p.server.base_url.strip_prefix("http://").unwrap();
+    let upstream = tls_gateway::http_upstream(&p.server.base_url);
+    let address = upstream.strip_prefix("http://").unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .build()
@@ -1182,11 +1354,50 @@ fn parity_blob_get_is_byte_exact_for_full_range_empty_edge_and_snapshot_reads() 
 #[test]
 fn parity_blob_stat_preserves_exact_managed_and_external_metadata() {
     let p = blob_parity();
+    // Both roots retain the same seeded snapshot and its exact native proof.
+    let snapshot = resolved_snapshot_id(&p.local, "main");
+    // A branch stat identifies the native manifest version and ETag, including
+    // the served arm's boot claim, which leaves the seeded graph commit alone.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let heads = [&p.local, &parity_served_graph(&p.cluster_dir)].map(|root| {
+        runtime.block_on(async {
+            let manifest = lance::Dataset::open(root.join("__manifest").to_str().unwrap())
+                .await
+                .unwrap();
+            let location = manifest.manifest_location();
+            // Lance discovers the local file by inode. Its object store returns
+            // the wire ETag for that same file, including the quotes.
+            let store = manifest.object_store(None).await.unwrap();
+            let object = store
+                .inner
+                .get_opts(&location.path, Default::default())
+                .await
+                .unwrap();
+            let tag = object.meta.e_tag.expect("the local manifest has an ETag");
+            format!("manifest:main:v{}:etag:{tag}", location.version)
+        })
+    });
+    assert_ne!(
+        heads[0], heads[1],
+        "server boot must advance its main manifest"
+    );
 
+    let (local, remote) = p.run(&[
+        "blob",
+        "stat",
+        "node",
+        "Document",
+        "readme",
+        "content",
+        "--snapshot",
+        &snapshot,
+        "--json",
+    ]);
+    let local_managed = assert_blob_stat_parity("managed Blob stat", &local, &remote, &snapshot);
     let (local, remote) = p.run(&[
         "blob", "stat", "node", "Document", "readme", "content", "--json",
     ]);
-    let local_managed = assert_blob_stat_parity("managed Blob stat", &local, &remote);
+    assert_blob_stat_head_parity("managed Blob stat", &local, &remote, &local_managed, &heads);
     assert_eq!(local_managed["kind"], "managed");
     assert_eq!(local_managed["size"], BLOB_NODE_BYTES.len());
     assert!(
@@ -1196,9 +1407,27 @@ fn parity_blob_stat_preserves_exact_managed_and_external_metadata() {
     );
 
     let (local, remote) = p.run(&[
+        "blob",
+        "stat",
+        "node",
+        "Document",
+        "external",
+        "content",
+        "--snapshot",
+        &snapshot,
+        "--json",
+    ]);
+    let local_external = assert_blob_stat_parity("external Blob stat", &local, &remote, &snapshot);
+    let (local, remote) = p.run(&[
         "blob", "stat", "node", "Document", "external", "content", "--json",
     ]);
-    let local_external = assert_blob_stat_parity("external Blob stat", &local, &remote);
+    assert_blob_stat_head_parity(
+        "external Blob stat",
+        &local,
+        &remote,
+        &local_external,
+        &heads,
+    );
     assert_eq!(local_external["kind"], "external");
     assert_eq!(
         local_external["uri"],
@@ -1340,13 +1569,21 @@ fn parity_blob_put_and_clear_share_receipts_and_refusals() {
         ("blob clear of a null cell", with("clear", &[])),
     ] {
         let (local, remote) = p.run(&args);
+        let mut expected = normalized_blob_receipt(verb, "local", &local);
+        if expected["commit"].is_object() {
+            account_for_server_boot_claim(&mut expected["commit"]);
+        }
         assert_eq!(
-            normalized_blob_receipt(verb, "local", &local),
+            expected,
             normalized_blob_receipt(verb, "remote", &remote),
             "{verb}: normalized receipts diverge (left=local, right=remote)"
         );
-        if verb == "blob put" {
-            assert_eq!(parse_stdout_json(&local)["actor_id"], PARITY_ACTOR);
+        for (arm, output) in [("local", &local), ("remote", &remote)] {
+            assert_eq!(
+                parse_stdout_json(output)["actor_id"],
+                PARITY_ACTOR,
+                "{verb}: {arm}"
+            );
         }
         if verb.ends_with("null cell") {
             assert!(parse_stdout_json(&local)["commit"].is_null());
@@ -1354,19 +1591,19 @@ fn parity_blob_put_and_clear_share_receipts_and_refusals() {
     }
 
     // A stale validator: the same Blob precondition detail on both arms. As
-    // for a graph-commit precondition, the served arm's verified 412 exits 4
-    // and the embedded arm, which opened storage for writing, exits 1.
+    // for a graph-commit precondition, both arms exit 4: the served arm's
+    // verified 412 and the embedded engine's own refusal both precede effects.
     let (local, remote) = p.run(&with(
         "put",
         &["--file", payload, "--if-match", "\"stale\""],
     ));
     assert_eq!(
         (local.status.code(), remote.status.code()),
-        (Some(1), Some(4))
+        (Some(4), Some(4))
     );
     let (local, remote) = (parse_stdout_json(&local), parse_stdout_json(&remote));
     for (arm, refused) in [("local", &local), ("remote", &remote)] {
-        assert_eq!(refused["code"], "conflict", "{arm}: {refused}");
+        assert_eq!(refused["code"], "precondition_failed", "{arm}: {refused}");
         assert!(
             refused.get("precondition_failure").is_none(),
             "{arm}: {refused}"
@@ -1376,7 +1613,7 @@ fn parity_blob_put_and_clear_share_receipts_and_refusals() {
             serde_json::json!({}),
             "{arm}: a null cell has no validator"
         );
-        assert_eq!(refused["command_outcome"]["action"], "refresh", "{arm}");
+        assert_eq!(refused["disposition"]["action"], "refresh", "{arm}");
     }
     assert_eq!(local["error"], remote["error"]);
 
@@ -1389,10 +1626,7 @@ fn parity_blob_put_and_clear_share_receipts_and_refusals() {
     let (local, remote) = p.run(&with("put", &["--file", oversized.to_str().unwrap()]));
     assert_eq!(local.status.code(), remote.status.code());
     assert_eq!(parse_stdout_json(&local), parse_stdout_json(&remote));
-    assert_eq!(
-        parse_stdout_json(&local)["command_outcome"]["execution"],
-        "not_started"
-    );
+    assert_eq!(parse_stdout_json(&local)["disposition"]["effects"], "none");
 }
 
 // ---- error parity: exit codes must match for shared failure cases ----
@@ -1447,12 +1681,12 @@ fn parity_errors_share_exit_codes() {
     );
 }
 
-// ---- documented exclusions (not bugs; the Phase 4 capability table) ----
+// ---- documented exclusions (not bugs) ----
 //
 // - `graphs list`: server-only today; becomes Both-capability when the
 //   embedded arm enumerates the cluster catalog (RFC-009 open Q3, answered).
-// - `init`, `optimize`, `repair`, `cleanup`, `cluster *`: storage-plane by
-//   design (must work with the server down); Phase 4 declares this.
+// - `init`, `optimize`, `cleanup`, `cluster *`: storage-plane by
+//   design (must work with the server down).
 #[allow(dead_code)]
 const EXCLUSIONS_DOCUMENTED: () = ();
 

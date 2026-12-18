@@ -48,7 +48,7 @@ edge Knows: Person -> Person {}
             r#"{"type":"Person","data":{"name":"a"}}
 {"type":"Person","data":{"name":"b"}}
 {"type":"Person","data":{"name":"c"}}"#,
-            crate::loader::LoadMode::Merge,
+            crate::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -60,7 +60,7 @@ edge Knows: Person -> Person {}
             "left",
             r#"{"type":"Person","data":{"name":"d"}}
 {"edge":"Knows","from":"a","to":"b"}"#,
-            crate::loader::LoadMode::Merge,
+            crate::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -70,7 +70,7 @@ edge Knows: Person -> Person {}
             r#"{"type":"Person","data":{"name":"e"}}
 {"type":"Person","data":{"name":"f"}}
 {"edge":"Knows","from":"b","to":"c"}"#,
-            crate::loader::LoadMode::Merge,
+            crate::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -125,11 +125,11 @@ edge Knows: Person -> Person {}
         ("Person".to_string(), "Person".to_string()),
     )]);
     let left_index = reader
-        .graph_index_for_resolved(&left, &scope, catalog.system_columns)
+        .graph_index_for_snapshot(&left.snapshot, &scope, catalog.system_columns)
         .await
         .unwrap();
     let right_index = reader
-        .graph_index_for_resolved(&right, &scope, catalog.system_columns)
+        .graph_index_for_snapshot(&right.snapshot, &scope, catalog.system_columns)
         .await
         .unwrap();
     assert!(!Arc::ptr_eq(&left_index, &right_index));
@@ -147,12 +147,12 @@ edge Knows: Person -> Person {}
     .unwrap()
     .unwrap();
     assert!(
-        crate::graph_index::persist::load(&left.snapshot, &scope, Some(reader.storage_adapter()))
+        crate::graph_index::persist::load(&left.snapshot, &scope, reader.storage_adapter())
             .await
             .is_some()
     );
     assert!(
-        crate::graph_index::persist::load(&right.snapshot, &scope, Some(reader.storage_adapter()))
+        crate::graph_index::persist::load(&right.snapshot, &scope, reader.storage_adapter())
             .await
             .is_none(),
         "a cold artifact must reject another detached pin at the same counter"
@@ -213,7 +213,7 @@ async fn detached_commit_over_an_unpinned_detached_base_stacks_on_it() {
             r#"{"type":"Person","data":{"name":"a"}}
 {"type":"Person","data":{"name":"b"}}
 {"type":"Person","data":{"name":"c"}}"#,
-            crate::loader::LoadMode::Merge,
+            crate::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -371,20 +371,14 @@ fn entity_batch(
 #[tokio::test]
 async fn open_refuses_a_stamp_below_the_served_floor_before_any_effect() {
     let _scenario = crate::seams::FailScenario::setup();
-    for legacy in [false, true] {
+    for stamp in [9, 14, 16, 19, 21] {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let schema = "node Person { name: String }\n";
-        let db = if legacy {
-            Omnigraph::init_with_legacy_system_columns_for_tests(uri, schema)
-                .await
-                .unwrap()
-        } else {
-            Omnigraph::init(uri, schema).await.unwrap()
-        };
+        let db = Omnigraph::init(uri, schema).await.unwrap();
         drop(db);
         let mut manifest = open_manifest_dataset(uri, None).await.unwrap();
-        crate::db::manifest::migrations::set_stamp_for_test(&mut manifest, 9)
+        crate::db::manifest::migrations::set_stamp_for_test(&mut manifest, stamp)
             .await
             .unwrap();
         let before_version = manifest.version().version;
@@ -410,22 +404,9 @@ async fn open_refuses_a_stamp_below_the_served_floor_before_any_effect() {
                 crate::db::OpenMode::ReadOnly => Omnigraph::open_read_only(uri).await,
                 crate::db::OpenMode::ReadWrite => Omnigraph::open(uri).await,
             };
-            let error = result.err().expect("a v9 stamp is below the served floor");
-            assert!(
-                error.to_string().contains(&format!(
-                    "reads only v{} to v{}",
-                    crate::db::manifest::MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
-                    crate::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION,
-                )),
-                "{error}"
-            );
-            assert!(error.to_string().contains("omnigraph export"), "{error}");
-            assert!(
-                error
-                    .to_string()
-                    .contains("omnigraph upgrade <graph> --check"),
-                "{error}"
-            );
+            let error = result.err().expect("only the current stamp may open");
+            assert!(error.to_string().contains("reads only v20"), "{error}");
+            assert!(!error.to_string().contains("omnigraph upgrade"), "{error}");
             assert_eq!(
                 reached_effects.load(std::sync::atomic::Ordering::SeqCst),
                 0,
@@ -447,7 +428,12 @@ async fn open_refuses_a_stamp_below_the_served_floor_before_any_effect() {
 #[tokio::test]
 async fn open_refuses_unknown_schema_features_before_recovery() {
     let _scenario = crate::seams::FailScenario::setup();
-    {
+    for (version, expected) in [
+        (None, "unknown to this build"),
+        (Some(3), "unsupported ir_version 3"),
+        (Some(4), "unsupported ir_version 4"),
+        (Some(999), "unsupported ir_version 999"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         drop(
@@ -458,10 +444,15 @@ async fn open_refuses_unknown_schema_features_before_recovery() {
         let mut manifest = ManifestCoordinator::open(uri).await.unwrap();
         let live_row = manifest.read_schema_contract().await.unwrap();
         let mut ir: serde_json::Value = serde_json::from_str(&live_row.ir).unwrap();
-        ir["features"]
-            .as_array_mut()
-            .unwrap()
-            .push(serde_json::Value::String("time-travel".into()));
+        if let Some(version) = version {
+            ir["ir_version"] = version.into();
+            ir["features"] = serde_json::json!({"unfamiliar": true});
+        } else {
+            ir["features"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::Value::String("time-travel".into()));
+        }
         let tampered = serde_json::to_string(&ir).unwrap();
         manifest
             .commit_changes(&[ManifestChange::SchemaContract(SchemaContractRow {
@@ -497,17 +488,15 @@ async fn open_refuses_unknown_schema_features_before_recovery() {
                 crate::db::OpenMode::ReadOnly => Omnigraph::open_read_only(uri).await,
                 crate::db::OpenMode::ReadWrite => Omnigraph::open(uri).await,
             };
-            let error = result
-                .err()
-                .expect("an unknown feature name must refuse open");
-            assert!(
-                error.to_string().contains("unknown to this build"),
-                "{error}"
-            );
+            let error = result.err().expect("an unsupported IR must refuse open");
+            assert!(error.to_string().contains(expected), "{error}");
+            if version.is_some() {
+                assert!(error.to_string().contains("graph.schema_ir"), "{error}");
+            }
             assert_eq!(
                 reached_effects.load(std::sync::atomic::Ordering::SeqCst),
                 0,
-                "unknown feature names must refuse before the local write probe or recovery"
+                "unsupported IR must refuse before the local write probe or recovery"
             );
             let planted = ManifestCoordinator::open(uri)
                 .await
@@ -624,6 +613,7 @@ async fn snapshot_dataset_proves_index_inventory_from_raw_manifest_section() {
                 column: "id".to_string(),
                 name: None,
             }],
+            &crate::table_store::MaintenanceBudget::default(),
         )
         .await
         .unwrap();
@@ -647,7 +637,7 @@ async fn test_post_publish_fold_reflects_owner_branch_handoff() {
     let catalog = build_test_catalog();
 
     let mut main_mc = ManifestCoordinator::init(uri, &catalog).await.unwrap();
-    main_mc.create_branch("feature").await.unwrap();
+    main_mc.create_branch("feature", None).await.unwrap();
 
     // Fork Person onto `feature` at version Vf (owner = feature).
     let snap = main_mc.snapshot();
@@ -687,7 +677,7 @@ async fn test_post_publish_fold_reflects_owner_branch_handoff() {
     let mut feature_mc = ManifestCoordinator::open_at_branch(uri, "feature")
         .await
         .unwrap();
-    feature_mc.create_branch("experiment").await.unwrap();
+    feature_mc.create_branch("experiment", None).await.unwrap();
     feature_ds
         .create_branch("experiment", feature_version, None)
         .await
@@ -817,8 +807,8 @@ async fn future_stamp_is_refused_in_both_open_modes() {
             Err(err) => err,
         };
         assert!(
-            err.to_string().contains("upgrade omnigraph"),
-            "{mode:?}: expected an upgrade-omnigraph refusal, got: {err}",
+            err.to_string().contains("reads only v20"),
+            "{mode:?}: expected a current-format refusal, got: {err}",
         );
     }
 }
@@ -842,7 +832,6 @@ async fn sub_current_graph_is_refused_on_open_with_rebuild_hint() {
             .unwrap();
     }
 
-    // Read-write open is refused with the rebuild hint.
     let rw_err = match Omnigraph::open(uri).await {
         Ok(_) => panic!("read-write open of a sub-CURRENT graph must be refused"),
         Err(err) => err,
@@ -852,7 +841,6 @@ async fn sub_current_graph_is_refused_on_open_with_rebuild_hint() {
         "read-write refusal must point at `omnigraph export`, got: {rw_err}",
     );
 
-    // Read-only open is refused identically.
     let ro_err = match Omnigraph::open_read_only(uri).await {
         Ok(_) => panic!("read-only open of a sub-CURRENT graph must be refused"),
         Err(err) => err,
@@ -906,11 +894,7 @@ async fn sub_current_graph_is_refused_then_rebuilt_via_export_import() {
         msg.contains("export"),
         "the refusal must nudge the operator to `omnigraph export`, got: {err}",
     );
-    assert!(
-        msg.contains("0.8.x"),
-        "the refusal must name the release that wrote this stamp (v4 → 0.8.x) so the \
-         operator knows which binary to use, got: {err}",
-    );
+    assert!(msg.contains("reads only v20"), "{err}");
 
     // Rebuild with this binary: fresh init + load the export.
     let dir_new = tempfile::tempdir().unwrap();

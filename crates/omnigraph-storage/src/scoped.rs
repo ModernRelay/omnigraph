@@ -1,12 +1,30 @@
-//! Explicit accounting for one owner's storage mutations.
+//! Accounting for one owner's storage mutations.
 //!
-//! This is process-local settlement evidence, never a writer fence. Every
-//! wrapped remote client must disable retries before construction: a successful
-//! retry cannot establish what happened to an earlier, unacknowledged request.
+//! A scope tracks requests that could overwrite a newer value if they land late.
+//! A lost answer or cancellation on a mutable key ([`KeyClass`]) leaves it unsettled
+//! even if the caller consumes the error. Until it settles, the scope refuses
+//! conflicting mutations on that key and the owner cannot release cleanly.
+//!
+//! This is evidence inside one process, never a writer fence. Nor does a settled
+//! request show that a graph was not published: the catalog owns the result of an
+//! unacknowledged numbered-manifest publication, and that uncertainty must reach the
+//! logical owner independently of this scope.
+//!
+//! The rules live with the items that enforce them:
+//!
+//! - which keys settle whatever happens: [`KeyClass`];
+//! - the owner's re-issue of a conditional request: [`Precondition`];
+//! - transaction files a late manifest may name:
+//!   `ScopeState::hold_transaction_deletes`;
+//! - which client carries a request: `ScopedObjectStore::client`;
+//! - an owner that lost its right to write: [`StorageIoScope::fence`] and
+//!   [`StorageIoScope::fence_at`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -18,13 +36,11 @@ use object_store::{
     ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
 };
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
-/// Shared mutation accounting for an explicitly owned storage lifetime.
-///
-/// Failed or abandoned requests permanently make the scope uncertain. Closing
-/// it refuses new mutations, while already admitted multipart uploads may still
-/// finish or abort. Reads remain available. An idle scope is not proof of
-/// settlement unless it is also unpoisoned and its logical owners have drained.
+/// One owner's mutation accounting (see the module documentation). Reads are always
+/// admitted. An idle scope proves settlement only if it is not uncertain and its
+/// logical owners have drained.
 #[derive(Clone, Debug, Default)]
 pub struct StorageIoScope {
     inner: Arc<ScopeInner>,
@@ -34,13 +50,80 @@ pub struct StorageIoScope {
 struct ScopeInner {
     state: Mutex<ScopeState>,
     changed: Notify,
+    /// Wakes every admitted request when the scope is fenced.
+    fence: Notify,
 }
 
 #[derive(Debug, Default)]
 struct ScopeState {
     pending: usize,
     closed: bool,
-    uncertain: bool,
+    fenced: bool,
+    /// When the owner's right to write ends, if it is leased.
+    deadline: Option<Instant>,
+    /// Mutable keys with a request of unknown outcome, each with that request's
+    /// precondition (`None` for an unconditional one).
+    unsettled: BTreeMap<Path, Option<Precondition>>,
+    unsettled_overflow: bool,
+    /// Set by a manifest write the store did not acknowledge, and never cleared. Lance
+    /// may read that manifest back as absent and try to delete its transaction file,
+    /// and the manifest can still land after that. So this scope refuses every deletion
+    /// of a transaction file, as a rename's source or under a recursive delete too.
+    ///
+    /// One flag keeps the state bounded. Its cost is that other datasets' transaction
+    /// files stay as well. A replacement scope reclaims them, through the collector's
+    /// ordinary reachability, authority and age checks.
+    hold_transaction_deletes: bool,
+}
+
+/// How many unsettled keys one scope remembers. A store that leaves this many requests
+/// unanswered is failing, so past the bound the scope refuses every mutation rather
+/// than grow. Reads continue.
+pub const MAX_UNSETTLED_KEYS: usize = 4096;
+
+impl ScopeState {
+    /// Whether `request` touches an unsettled key: its own, or for a recursive delete
+    /// any key under its prefix. The owner's re-issue does not conflict
+    /// ([`Precondition`]).
+    fn unsettled_conflict(&self, request: &Request) -> bool {
+        if request.op == "delete_prefix" {
+            let prefix = request.path.as_ref();
+            return self.unsettled.keys().any(|key| {
+                key.as_ref() == prefix || key.as_ref().starts_with(&format!("{prefix}/"))
+            });
+        }
+        match self.unsettled.get(&request.path) {
+            None => false,
+            Some(Some(precondition)) => request.precondition.as_ref() != Some(precondition),
+            Some(None) => true,
+        }
+    }
+
+    /// Fence if the deadline has passed. True only for the call that fenced, which must
+    /// then wake the waiters.
+    fn reached_deadline(&mut self) -> bool {
+        if self.fenced
+            || !self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return false;
+        }
+        self.closed = true;
+        self.fenced = true;
+        true
+    }
+
+    fn unsettle(&mut self, path: &Path, precondition: Option<Precondition>) {
+        if self.unsettled.contains_key(path) {
+            return;
+        }
+        if self.unsettled.len() < MAX_UNSETTLED_KEYS {
+            self.unsettled.insert(path.clone(), precondition);
+        } else {
+            self.unsettled_overflow = true;
+        }
+    }
 }
 
 impl StorageIoScope {
@@ -48,22 +131,151 @@ impl StorageIoScope {
         Self::default()
     }
 
+    /// Whether some mutable key has a request with an unknown outcome. A clean release
+    /// requires this to be false; serving does not.
     pub fn is_uncertain(&self) -> bool {
-        self.inner.state.lock().unwrap().uncertain
+        let state = self.inner.state.lock().unwrap();
+        !state.unsettled.is_empty() || state.unsettled_overflow
+    }
+
+    pub fn unsettled_keys(&self) -> usize {
+        self.inner.state.lock().unwrap().unsettled.len()
+    }
+
+    /// A read of `path` observed the object at `observed`, its CAS token (the ETag, or
+    /// the generation on Google Cloud Storage), or found none (`None`). A conditional
+    /// request left unsettled there can never apply once its precondition no longer
+    /// holds, so this settles it. An unconditional request stays unsettled.
+    ///
+    /// Another ETag stands for another version only while an object's ETag never
+    /// returns to an earlier value. On S3 a single-part ETag is a hash of the bytes, so
+    /// content that goes from A to B and back to A gets A's ETag again, and a late copy
+    /// conditioned on A could then apply. The keys settled here are records that change
+    /// on every write (ids, times). A key whose bytes can repeat must not rely on this.
+    /// A GCS generation is new on every write.
+    pub(crate) fn settle_superseded(&self, path: &Path, observed: Option<&str>) {
+        let mut state = self.inner.state.lock().unwrap();
+        let superseded = match (state.unsettled.get(path), observed) {
+            (Some(Some(Precondition::Matches(expected))), Some(token)) => {
+                // The precondition names its version by ETag or by version id
+                // (`Precondition::update`) and still holds when the observed token is
+                // either.
+                !expected.rsplit_once('/').is_some_and(|(tag, version)| {
+                    (!tag.is_empty() && tag == token) || (!version.is_empty() && version == token)
+                })
+            }
+            (Some(Some(Precondition::Matches(_))), None) => true,
+            (Some(Some(Precondition::Absent)), Some(_)) => true,
+            _ => false,
+        };
+        if superseded {
+            state.unsettled.remove(path);
+        }
+    }
+
+    /// An unconditional replacement of `path` on a local filesystem returned an error.
+    /// A local write cannot land after it returns, so the key is settled whatever the
+    /// error; its owner reads the file to learn the outcome. Only the local emulation
+    /// of a conditional update calls this, under its caller's lock on the key, so the
+    /// request it settles is its own.
+    pub(crate) fn settle_returned_local_write(&self, path: &Path) {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.unsettled.get(path) == Some(&None) {
+            state.unsettled.remove(path);
+        }
     }
 
     pub fn pending(&self) -> usize {
         self.inner.state.lock().unwrap().pending
     }
 
-    /// Irreversibly refuse new mutation admission.
+    /// Irreversibly refuse new mutations. An admitted multipart upload may still finish
+    /// or abort.
     pub fn close(&self) {
         self.inner.state.lock().unwrap().closed = true;
     }
 
-    /// Wait until all admitted requests and multipart lifetimes have settled
-    /// or poisoned the scope. The caller owns the shutdown deadline and must
-    /// separately check [`Self::is_uncertain`].
+    /// Irreversibly stop sending, for an owner that lost its right to write while a
+    /// successor may act. Stronger than [`Self::close`]: it refuses every later
+    /// request, including the parts, completion and abort of an admitted upload, and
+    /// cancels every admitted request still running.
+    ///
+    /// A cancelled request's future is dropped, so its client sends no further attempt.
+    /// A request already sent may still apply, as after a crash, and its caller gets an
+    /// ambiguous error rather than this scope's definite refusal.
+    pub fn fence(&self) {
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.closed = true;
+            state.fenced = true;
+        }
+        self.inner.fence.notify_waiters();
+    }
+
+    /// Fence the scope at `deadline`, the end of its owner's lease, unless a later call
+    /// moves it. Returns false, and moves nothing, once the scope is fenced.
+    ///
+    /// After a pause of the whole process any task may resume first. So admission, each
+    /// multipart part and every poll of an admitted request check the deadline before
+    /// they send anything, and the first to find it passed fences the scope.
+    pub fn fence_at(&self, deadline: Instant) -> bool {
+        let mut state = self.inner.state.lock().unwrap();
+        if state.fenced {
+            return false;
+        }
+        state.deadline = Some(deadline);
+        true
+    }
+
+    /// Whether the scope is fenced. The first call past the deadline fences it.
+    pub fn is_fenced(&self) -> bool {
+        let (fenced, reached) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let reached = state.reached_deadline();
+            (state.fenced, reached)
+        };
+        if reached {
+            self.inner.fence.notify_waiters();
+        }
+        fenced
+    }
+
+    async fn fenced(&self) {
+        loop {
+            let fence = self.inner.fence.notified();
+            tokio::pin!(fence);
+            fence.as_mut().enable();
+            if self.is_fenced() {
+                return;
+            }
+            fence.await;
+        }
+    }
+
+    /// Run an admitted request until it answers or the scope is fenced. Every poll
+    /// checks the fence before it polls the request, so one that resumes past the
+    /// deadline sends no further attempt.
+    async fn until_fenced<T>(
+        &self,
+        request: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let checked = std::future::poll_fn(|_| {
+            if self.is_fenced() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        tokio::select! {
+            biased;
+            () = checked => Err(fenced_in_flight_error()),
+            result = request => result,
+            () = self.fenced() => Err(fenced_in_flight_error()),
+        }
+    }
+
+    /// Wait until no admitted request or multipart upload is pending. The caller owns
+    /// the shutdown deadline and must check [`Self::is_uncertain`] separately.
     pub async fn wait_idle(&self) {
         loop {
             let changed = self.inner.changed.notified();
@@ -76,58 +288,293 @@ impl StorageIoScope {
         }
     }
 
-    /// Wrap a client whose mutating requests perform at most one attempt.
-    ///
-    /// The caller must configure that client (and any outer retry layer) before
-    /// wrapping it. Scoped adapter constructors do so for their own clients.
+    /// Wrap one client for every request. It must be single-attempt, as
+    /// [`Self::wrap_object_stores`] says of `single`.
     pub fn wrap_object_store(&self, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+        self.wrap_object_stores(Arc::clone(&inner), inner)
+    }
+
+    /// Wrap two clients of one store. `retrying` serves reads and unconditional writes
+    /// of fresh immutable keys, with its own bounded retries. `single` serves the rest
+    /// and must send each request at most once: the caller disables its retries, and
+    /// any outer retry layer's, first. A retry that succeeds cannot show what happened
+    /// to the earlier, unacknowledged request.
+    pub fn wrap_object_stores(
+        &self,
+        retrying: Arc<dyn ObjectStore>,
+        single: Arc<dyn ObjectStore>,
+    ) -> Arc<dyn ObjectStore> {
         Arc::new(ScopedObjectStore {
-            inner,
+            inner: retrying,
+            single,
             scope: self.clone(),
         })
     }
 
-    pub(crate) fn begin(&self) -> Result<Mutation> {
+    pub(crate) fn begin(&self, request: Request) -> Result<Mutation> {
         let mut state = self.inner.state.lock().unwrap();
+        if state.reached_deadline() {
+            drop(state);
+            self.inner.fence.notify_waiters();
+            return Err(fenced_error());
+        }
         if state.closed {
             return Err(closed_error());
         }
-        if state.uncertain {
-            return Err(uncertain_error());
+        if state.unsettled_overflow {
+            return Err(unsettled_overflow_error());
         }
+        if state.unsettled_conflict(&request) {
+            return Err(unsettled_error(&request.path));
+        }
+        if state.hold_transaction_deletes && request.deletes_transactions() {
+            // Lance's best-effort cleanup logs this refusal and returns the commit's
+            // own error.
+            tracing::warn!(
+                path = %request.path,
+                "refusing to delete a transaction file a late manifest may name"
+            );
+            return Err(transaction_file_held_error());
+        }
+        let reissue = state.unsettled.contains_key(&request.path);
         state.pending += 1;
         Ok(Mutation {
             scope: self.clone(),
             settled: false,
+            hold_transactions: request.writes_manifest,
+            reissue,
+            request,
         })
     }
 
-    fn begin_child(&self, cleanup: bool) -> Result<Mutation> {
-        // Only an admitted multipart lifetime can call this. Its outstanding
-        // guard prevents an idle observation before the child is registered.
+    fn begin_child(&self, request: Request, cleanup: bool) -> Result<Mutation> {
+        // Only an admitted multipart upload calls this, and its own pending count
+        // prevents an idle observation before the child is registered.
         let mut state = self.inner.state.lock().unwrap();
-        if state.uncertain && !cleanup {
-            return Err(uncertain_error());
+        // `closed` is not checked: an admitted upload may still finish or abort.
+        if state.reached_deadline() {
+            drop(state);
+            self.inner.fence.notify_waiters();
+            return Err(fenced_error());
+        }
+        if state.fenced {
+            return Err(fenced_error());
+        }
+        if !cleanup && state.unsettled_overflow {
+            return Err(unsettled_overflow_error());
+        }
+        if !cleanup && state.unsettled_conflict(&request) {
+            return Err(unsettled_error(&request.path));
         }
         state.pending += 1;
         Ok(Mutation {
             scope: self.clone(),
             settled: false,
+            // Completion can publish before it returns or is cancelled, and a later
+            // successful abort does not erase that.
+            hold_transactions: request.writes_manifest && request.op == "multipart complete",
+            reissue: false,
+            request,
         })
     }
 }
 
+fn file_in_directory(path: &Path, directory: &str, suffix: &str) -> bool {
+    let parts: Vec<_> = path.parts().collect();
+    matches!(parts.as_slice(), [.., parent, name]
+        if parent.as_ref() == directory && name.as_ref().ends_with(suffix))
+}
+
+/// Whether an unknown outcome leaves this key unsettled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyClass {
+    /// A fresh Lance file has a name no other writer reuses. A numbered manifest
+    /// written put-if-absent can still win and publish late, but cannot overwrite a
+    /// winner. Both settle in this scope even after an error or cancellation.
+    Immutable,
+    /// A key a later owner may read or rewrite in place: refs, version hints, control
+    /// objects and every unknown path.
+    Mutable,
+}
+
+/// What a conditional request requires of its key.
+///
+/// Two requests with one key and one precondition are one request sent twice. So a key
+/// that a conditional request left unsettled admits a request with the same
+/// precondition, its owner's re-issue, and refuses every other. The re-issue's success
+/// settles the key, because the precondition then keeps any earlier copy from applying.
+///
+/// The re-issue's conflict or refusal settles nothing, since the earlier copy may be
+/// what conflicted: S3 answers 409 while another conditional write to the key is in
+/// flight. The owner's read of the key then settles it, once the precondition no longer
+/// holds there ([`StorageIoScope::settle_superseded`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Precondition {
+    Absent,
+    /// The version named: its ETag and version id joined by `/`, either of them empty.
+    Matches(String),
+}
+
+impl Precondition {
+    pub(crate) fn update(version: &object_store::UpdateVersion) -> Self {
+        Self::Matches(format!(
+            "{}/{}",
+            version.e_tag.as_deref().unwrap_or_default(),
+            version.version.as_deref().unwrap_or_default()
+        ))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Request {
+    op: &'static str,
+    path: Path,
+    /// `None` for an unconditional request.
+    precondition: Option<Precondition>,
+    class: KeyClass,
+    writes_manifest: bool,
+}
+
+impl Request {
+    pub(crate) fn new(op: &'static str, path: &Path, conditional: bool) -> Self {
+        Self {
+            op,
+            path: path.clone(),
+            precondition: conditional.then_some(Precondition::Absent),
+            class: if op == "delete_prefix" {
+                // A directory name never proves its descendants immutable.
+                KeyClass::Mutable
+            } else {
+                key_class(path, conditional)
+            },
+            writes_manifest: matches!(op, "put" | "copy" | "rename" | "multipart")
+                && file_in_directory(path, "_versions", ".manifest"),
+        }
+    }
+
+    fn conditional(&self) -> bool {
+        self.precondition.is_some()
+    }
+
+    fn deletes_transactions(&self) -> bool {
+        self.op == "delete_prefix"
+            || (matches!(self.op, "delete" | "rename source delete")
+                && file_in_directory(&self.path, "_transactions", ".txn"))
+    }
+}
+
+/// Classify a key by Lance's table layout, anchored at the tail of the path so a root
+/// prefix never matches. A numbered manifest is immutable only through a conditional
+/// request.
+pub(crate) fn key_class(path: &Path, conditional: bool) -> KeyClass {
+    let owned: Vec<String> = path.parts().map(|part| part.as_ref().to_owned()).collect();
+    let parts: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let [.., parent, name] = parts.as_slice() else {
+        return KeyClass::Mutable;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let immutable = match *parent {
+        "data" => name.ends_with(".lance"),
+        "_transactions" => name.ends_with(".txn"),
+        "_deletions" => name.ends_with(".arrow") || name.ends_with(".bin"),
+        "_versions" => match name.strip_suffix(".manifest") {
+            Some(version) => match version.strip_prefix('d') {
+                Some(detached) => digits(detached),
+                None => conditional && digits(version),
+            },
+            None => false,
+        },
+        _ => false,
+    };
+    if immutable {
+        return KeyClass::Immutable;
+    }
+    if let [.., grandparent, _, _] = parts.as_slice() {
+        // Blob v2 sidecars: `data/<data file key>/<blob id>.blob`.
+        if *grandparent == "data" && name.ends_with(".blob") {
+            return KeyClass::Immutable;
+        }
+        // Lance writes an index's files directly in its UUID directory. A nested path
+        // stays mutable: a root prefix can itself contain `_indices/<uuid>/` before an
+        // unrelated control object.
+        if *grandparent == "_indices" && is_uuid(parent) {
+            return KeyClass::Immutable;
+        }
+    }
+    KeyClass::Mutable
+}
+
+fn is_uuid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(group, len)| group.len() == len && group.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The `store` of every error for a request the scope refused before sending it. A
+/// caller may read such an error as definite: this request cannot land.
+pub const OWNED_STORE_NAME: &str = "owned storage";
+
 fn closed_error() -> object_store::Error {
     object_store::Error::Generic {
-        store: "owned storage",
+        store: OWNED_STORE_NAME,
         source: std::io::Error::other("storage mutation admission is closed").into(),
     }
 }
 
-fn uncertain_error() -> object_store::Error {
+fn fenced_error() -> object_store::Error {
     object_store::Error::Generic {
-        store: "owned storage",
-        source: std::io::Error::other("a prior storage mutation has an uncertain outcome").into(),
+        store: OWNED_STORE_NAME,
+        source: std::io::Error::other("storage mutation is fenced; nothing more is sent").into(),
+    }
+}
+
+/// The `store` of the error for a request that a fence cancelled. Not
+/// [`OWNED_STORE_NAME`]: the request may already have been sent, so its outcome is
+/// unknown.
+const FENCED_REQUEST_STORE_NAME: &str = "fenced storage request";
+
+fn fenced_in_flight_error() -> object_store::Error {
+    object_store::Error::Generic {
+        store: FENCED_REQUEST_STORE_NAME,
+        source: std::io::Error::other(
+            "storage mutation was fenced while this request was in flight; it may still land",
+        )
+        .into(),
+    }
+}
+
+fn unsettled_overflow_error() -> object_store::Error {
+    object_store::Error::Generic {
+        store: OWNED_STORE_NAME,
+        source: std::io::Error::other(format!(
+            "more than {MAX_UNSETTLED_KEYS} keys in this storage scope have requests with unknown \
+             outcomes; it refuses every mutation until a replacement scope"
+        ))
+        .into(),
+    }
+}
+
+fn unsettled_error(path: &Path) -> object_store::Error {
+    object_store::Error::Generic {
+        store: OWNED_STORE_NAME,
+        source: std::io::Error::other(format!(
+            "a prior request to '{path}' has an unknown outcome and could still land; \
+             this key stays refused until a replacement scope"
+        ))
+        .into(),
+    }
+}
+
+fn transaction_file_held_error() -> object_store::Error {
+    object_store::Error::Generic {
+        store: OWNED_STORE_NAME,
+        source: std::io::Error::other(
+            "a manifest write with an unknown outcome may name this transaction file; it stays until cleanup from a replacement scope",
+        )
+        .into(),
     }
 }
 
@@ -135,22 +582,113 @@ fn uncertain_error() -> object_store::Error {
 pub(crate) struct Mutation {
     scope: StorageIoScope,
     settled: bool,
+    /// Set for a manifest write until the store acknowledges it or definitively refuses
+    /// it. On drop it sets the scope's `hold_transaction_deletes`.
+    hold_transactions: bool,
+    /// This is the owner's re-issue ([`Precondition`]).
+    reissue: bool,
+    request: Request,
+}
+
+/// Whether the store refused a request before it could apply, or this scope before
+/// sending it, which leaves nothing to settle on any key. The single-attempt rule
+/// applies because every request that can leave a key unsettled goes to a
+/// single-attempt client, so no earlier copy of it was sent.
+fn refused_before_applying(error: &object_store::Error) -> bool {
+    crate::conditional::classify_failed_request(
+        error,
+        crate::conditional::RequestClient::SingleAttempt,
+    ) == crate::conditional::FailedRequest::Refused
 }
 
 impl Mutation {
-    pub(crate) fn finish<T>(mut self, result: Result<T>, conditional: bool) -> Result<T> {
-        self.settled = result.is_ok()
-            || (conditional
-                && matches!(
-                    result,
-                    Err(object_store::Error::AlreadyExists { .. }
-                        | object_store::Error::Precondition { .. })
-                ));
+    /// Settle the request if its outcome is known or its key is immutable. An unknown
+    /// outcome is logged here because the error may be swallowed above, and later
+    /// refusals do not repeat it.
+    pub(crate) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        let Err(error) = &result else {
+            self.settled = true;
+            self.hold_transactions = false;
+            self.settle_earlier_copy();
+            return result;
+        };
+        let conflict = self.request.conditional()
+            && match error {
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. } => true,
+                // An if-match request on an absent key can never apply.
+                object_store::Error::NotFound { .. } => {
+                    matches!(self.request.precondition, Some(Precondition::Matches(_)))
+                }
+                _ => false,
+            };
+        let already_gone = matches!(self.request.op, "delete" | "rename source delete")
+            && matches!(error, object_store::Error::NotFound { .. });
+        let refused = refused_before_applying(error);
+        self.settled =
+            conflict || already_gone || refused || self.request.class == KeyClass::Immutable;
+        // A definite refusal is the caller's own outcome and is not logged.
+        if conflict || already_gone || refused {
+            self.hold_transactions = false;
+            return result;
+        }
+        if self.settled {
+            tracing::warn!(
+                op = self.request.op,
+                path = %self.request.path,
+                conditional = self.request.conditional(),
+                error = %error,
+                "storage request failed on an immutable key; the physical scope remains settled"
+            );
+        } else {
+            tracing::error!(
+                op = self.request.op,
+                path = %self.request.path,
+                conditional = self.request.conditional(),
+                error = %error,
+                "storage request outcome unknown on a mutable key; this key is now unsettled"
+            );
+        }
         result
     }
 
     pub(crate) fn settle(mut self) {
         self.settled = true;
+        self.hold_transactions = false;
+    }
+
+    fn settle_earlier_copy(&self) {
+        if self.reissue {
+            self.scope
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .unsettled
+                .remove(&self.request.path);
+        }
+    }
+
+    /// The previous request was acknowledged. Account for the next one before it can be
+    /// polled, even if the scope closed in between.
+    fn with_request(mut self, request: Request) -> Result<Self> {
+        self.settled = true;
+        self.hold_transactions = false;
+        if self
+            .scope
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .hold_transaction_deletes
+            && request.deletes_transactions()
+        {
+            return Err(transaction_file_held_error());
+        }
+        self.hold_transactions = request.writes_manifest;
+        self.request = request;
+        self.settled = false;
+        Ok(self)
     }
 }
 
@@ -158,8 +696,23 @@ impl Drop for Mutation {
     fn drop(&mut self) {
         let mut state = self.scope.inner.state.lock().unwrap();
         if !self.settled {
-            state.uncertain = true;
+            // The request was cancelled in flight, or `finish` could not settle it.
+            if self.request.class == KeyClass::Immutable {
+                tracing::warn!(
+                    op = self.request.op,
+                    path = %self.request.path,
+                    "storage request abandoned on an immutable key; the physical scope remains settled"
+                );
+            } else {
+                tracing::error!(
+                    op = self.request.op,
+                    path = %self.request.path,
+                    "storage request abandoned on a mutable key; this key is now unsettled"
+                );
+                state.unsettle(&self.request.path, self.request.precondition.clone());
+            }
         }
+        state.hold_transaction_deletes |= self.hold_transactions;
         state.pending -= 1;
         drop(state);
         self.scope.inner.changed.notify_waiters();
@@ -169,7 +722,27 @@ impl Drop for Mutation {
 #[derive(Debug)]
 struct ScopedObjectStore {
     inner: Arc<dyn ObjectStore>,
+    single: Arc<dyn ObjectStore>,
     scope: StorageIoScope,
+}
+
+impl ScopedObjectStore {
+    /// The client that carries `request`.
+    ///
+    /// A retry of a read, or of an unconditional write to a fresh immutable key,
+    /// re-sends the same bytes to a name only this request uses, so its late copies are
+    /// the ones a lost acknowledgement already allows. The owner resolves a conditional
+    /// request by re-issue and read-back, which needs every attempt to be its own, and
+    /// a late landing on a mutable key matters. So both of those go to the
+    /// single-attempt client. A multipart upload follows its key's class, and its
+    /// parts, completion and abort follow the upload.
+    fn client(&self, request: &Request) -> &Arc<dyn ObjectStore> {
+        if request.conditional() || request.class == KeyClass::Mutable {
+            &self.single
+        } else {
+            &self.inner
+        }
+    }
 }
 
 impl fmt::Display for ScopedObjectStore {
@@ -188,8 +761,20 @@ impl ObjectStore for ScopedObjectStore {
         opts: PutOptions,
     ) -> Result<PutResult> {
         let conditional = !matches!(opts.mode, object_store::PutMode::Overwrite);
-        let mutation = self.scope.begin()?;
-        mutation.finish(self.inner.put_opts(path, payload, opts).await, conditional)
+        let mut request = Request::new("put", path, conditional);
+        if let object_store::PutMode::Update(version) = &opts.mode {
+            // If-match can replace existing bytes, at a numbered manifest too. Only
+            // Create makes that key immutable.
+            request.class = KeyClass::Mutable;
+            request.precondition = Some(Precondition::update(version));
+        }
+        let client = Arc::clone(self.client(&request));
+        let mutation = self.scope.begin(request)?;
+        mutation.finish(
+            self.scope
+                .until_fenced(client.put_opts(path, payload, opts))
+                .await,
+        )
     }
 
     async fn put_multipart_opts(
@@ -197,14 +782,21 @@ impl ObjectStore for ScopedObjectStore {
         path: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        let lifetime = self.scope.begin()?;
-        match self.inner.put_multipart_opts(path, opts).await {
+        let request = Request::new("multipart", path, false);
+        let client = Arc::clone(self.client(&request));
+        let lifetime = self.scope.begin(request.clone())?;
+        match self
+            .scope
+            .until_fenced(client.put_multipart_opts(path, opts))
+            .await
+        {
             Ok(inner) => Ok(Box::new(ScopedUpload {
                 inner,
                 lifetime: Some(lifetime),
                 scope: self.scope.clone(),
+                request,
             })),
-            Err(error) => lifetime.finish(Err(error), false),
+            Err(error) => lifetime.finish(Err(error)),
         }
     }
 
@@ -220,18 +812,25 @@ impl ObjectStore for ScopedObjectStore {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        let inner = self.inner.clone();
+        let retrying = self.inner.clone();
+        let single = self.single.clone();
         let scope = self.scope.clone();
-        // Track each one-key request to its acknowledgement. In particular,
-        // ObjectStoreExt::delete consumes one item then drops this stream.
+        // Each key is its own request, tracked to its answer: `ObjectStoreExt::delete`
+        // consumes one item and then drops this stream.
         locations
             .map(move |path| {
-                let inner = inner.clone();
+                let retrying = retrying.clone();
+                let single = single.clone();
                 let scope = scope.clone();
                 async move {
                     let path = path?;
-                    let mutation = scope.begin()?;
-                    mutation.finish(inner.delete(&path).await, false)?;
+                    let request = Request::new("delete", &path, false);
+                    let client = match request.class {
+                        KeyClass::Immutable => retrying,
+                        KeyClass::Mutable => single,
+                    };
+                    let mutation = scope.begin(request)?;
+                    mutation.finish(scope.until_fenced(client.delete(&path)).await)?;
                     Ok(path)
                 }
             })
@@ -257,38 +856,92 @@ impl ObjectStore for ScopedObjectStore {
 
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> Result<()> {
         let conditional = matches!(opts.mode, object_store::CopyMode::Create);
-        let mutation = self.scope.begin()?;
-        mutation.finish(self.inner.copy_opts(from, to, opts).await, conditional)
+        let request = Request::new("copy", to, conditional);
+        let client = Arc::clone(self.client(&request));
+        let mutation = self.scope.begin(request)?;
+        mutation.finish(
+            self.scope
+                .until_fenced(client.copy_opts(from, to, opts))
+                .await,
+        )
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> Result<()> {
-        let mutation = self.scope.begin()?;
+        if self
+            .scope
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .hold_transaction_deletes
+            && file_in_directory(from, "_transactions", ".txn")
+        {
+            return Err(transaction_file_held_error());
+        }
         if opts.target_mode == object_store::RenameTargetMode::Create {
-            // The standard conditional rename is copy-Create then delete.
-            // Keep its phases visible: a copy conflict is known no-effect,
-            // whereas an error after a successful copy must not inherit that
-            // classification. The outer owner spans both requests, even if
-            // new admission closes between them.
+            // A conditional rename is copy-Create, then delete. The two are accounted
+            // separately: a copy conflict is known to have no effect, and an error
+            // after a successful copy must not inherit that. One `Mutation` spans both,
+            // even if the scope closes in between.
+            let mutation = self.scope.begin(Request::new("rename", to, true))?;
             let copy = CopyOptions {
                 mode: object_store::CopyMode::Create,
                 extensions: opts.extensions,
             };
-            match self.inner.copy_opts(from, to, copy).await {
-                Err(error) => mutation.finish(Err(error), true),
-                Ok(()) => mutation.finish(self.inner.delete(from).await, false),
+            match self
+                .scope
+                .until_fenced(self.single.copy_opts(from, to, copy))
+                .await
+            {
+                Err(error) => mutation.finish(Err(error)),
+                Ok(()) => {
+                    if self.scope.is_fenced() {
+                        // The copy landed, so this is no refusal; the source delete is
+                        // never sent.
+                        return mutation.finish(Err(fenced_in_flight_error()));
+                    }
+                    let mutation =
+                        mutation.with_request(Request::new("rename source delete", from, false))?;
+                    mutation.finish(self.scope.until_fenced(self.single.delete(from)).await)
+                }
             }
         } else {
-            // Preserve the backend's optimized atomic overwrite rename.
-            mutation.finish(self.inner.rename_opts(from, to, opts).await, false)
+            // Not split, because the backend's own overwrite rename may be atomic.
+            let mut request = Request::new("rename", to, false);
+            if key_class(from, false) == KeyClass::Mutable {
+                // The rename also removes its source, which an immutable destination
+                // does not settle.
+                request.class = KeyClass::Mutable;
+            }
+            let client = Arc::clone(self.client(&request));
+            let mutation = self.scope.begin(request)?;
+            mutation.finish(
+                self.scope
+                    .until_fenced(client.rename_opts(from, to, opts))
+                    .await,
+            )
         }
     }
 }
 
+/// A multipart object exists whole or not at all, so an upload to an immutable key
+/// settles even if its completion or abort fails or the handle is dropped. Leftover
+/// parts are the bucket's to expire.
 #[derive(Debug)]
 struct ScopedUpload {
     inner: Box<dyn MultipartUpload>,
     lifetime: Option<Mutation>,
     scope: StorageIoScope,
+    request: Request,
+}
+
+impl ScopedUpload {
+    fn child(&self, op: &'static str) -> Request {
+        Request {
+            op,
+            ..self.request.clone()
+        }
+    }
 }
 
 #[async_trait]
@@ -297,22 +950,25 @@ impl MultipartUpload for ScopedUpload {
         if self.lifetime.is_none() {
             return Box::pin(async { Err(closed_error()) });
         }
-        // Register before invoking the synchronous backend method: a backend
-        // may start work there, before its returned future is first polled.
-        let mutation = match self.scope.begin_child(false) {
+        // Register before the call: a backend may start work in `put_part` itself,
+        // before its returned future is first polled.
+        let mutation = match self.scope.begin_child(self.child("multipart part"), false) {
             Ok(mutation) => mutation,
             Err(error) => return Box::pin(async move { Err(error) }),
         };
         let part = self.inner.put_part(payload);
-        Box::pin(async move { mutation.finish(part.await, false) })
+        let scope = self.scope.clone();
+        Box::pin(async move { mutation.finish(scope.until_fenced(part).await) })
     }
 
     async fn complete(&mut self) -> Result<PutResult> {
         if self.lifetime.is_none() {
             return Err(closed_error());
         }
-        let mutation = self.scope.begin_child(false)?;
-        let result = mutation.finish(self.inner.complete().await, false);
+        let mutation = self
+            .scope
+            .begin_child(self.child("multipart complete"), false)?;
+        let result = mutation.finish(self.scope.until_fenced(self.inner.complete()).await);
         if result.is_ok() {
             self.lifetime.take().unwrap().settle();
         }
@@ -323,8 +979,10 @@ impl MultipartUpload for ScopedUpload {
         if self.lifetime.is_none() {
             return Err(closed_error());
         }
-        let mutation = self.scope.begin_child(true)?;
-        let result = mutation.finish(self.inner.abort().await, false);
+        let mutation = self
+            .scope
+            .begin_child(self.child("multipart abort"), true)?;
+        let result = mutation.finish(self.scope.until_fenced(self.inner.abort()).await);
         if result.is_ok() {
             self.lifetime.take().unwrap().settle();
         }
@@ -355,6 +1013,8 @@ mod tests {
     struct Fault {
         point: Point,
         lost_ack: bool,
+        /// Refuse a put at `point` before it applies, as a permission error.
+        refuse: bool,
         entered: Notify,
         resume: Notify,
     }
@@ -395,6 +1055,12 @@ mod tests {
             data: PutPayload,
             opts: PutOptions,
         ) -> Result<PutResult> {
+            if self.fault.refuse && self.fault.point == Point::Put {
+                return Err(object_store::Error::PermissionDenied {
+                    path: p.to_string(),
+                    source: "refused by the fault fixture".into(),
+                });
+            }
             self.fault
                 .after(Point::Put, self.inner.put_opts(p, data, opts).await)
                 .await
@@ -491,10 +1157,24 @@ mod tests {
         point: Point,
         lost_ack: bool,
     ) -> (StorageIoScope, Arc<dyn ObjectStore>, Arc<Fault>) {
+        let (scope, store, fault, _) = fixture_with_inner(point, lost_ack).await;
+        (scope, store, fault)
+    }
+
+    async fn fixture_with_inner(
+        point: Point,
+        lost_ack: bool,
+    ) -> (
+        StorageIoScope,
+        Arc<dyn ObjectStore>,
+        Arc<Fault>,
+        Arc<InMemory>,
+    ) {
         let scope = StorageIoScope::new();
         let fault = Arc::new(Fault {
             point,
             lost_ack,
+            refuse: false,
             entered: Notify::new(),
             resume: Notify::new(),
         });
@@ -504,10 +1184,10 @@ mod tests {
             .await
             .unwrap();
         let store = scope.wrap_object_store(Arc::new(FaultStore {
-            inner,
+            inner: inner.clone(),
             fault: fault.clone(),
         }));
-        (scope, store, fault)
+        (scope, store, fault, inner)
     }
 
     async fn mutate(store: Arc<dyn ObjectStore>, point: Point) -> Result<()> {
@@ -570,17 +1250,1277 @@ mod tests {
             scope.wait_idle().await;
             assert!(
                 scope.is_uncertain(),
-                "lost {point:?} acknowledgement must poison"
+                "lost {point:?} acknowledgement must leave its key unsettled"
             );
-            // A higher layer cannot turn its retry into apparent success.
+            let key = Path::from(if point == Point::Delete {
+                "source"
+            } else {
+                "target"
+            });
+            let before = store.get(&key).await.is_ok();
+            let refused = store.put(&key, "retried".into()).await.unwrap_err();
+            assert!(
+                refused.to_string().contains("unknown outcome"),
+                "{point:?}: {refused}"
+            );
+            assert_eq!(
+                store.get(&key).await.is_ok(),
+                before,
+                "{point:?}: the refused retry wrote nothing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unsettled_key_refuses_only_itself_issue_1067() {
+        let (scope, store, _) = fixture(Point::Delete, true).await;
+        let tag = Path::from("g/__manifest/_refs/tags/t.json");
+        store.put(&tag, "tag".into()).await.unwrap();
+        assert!(
+            store.delete(&tag).await.is_err(),
+            "the delete's answer is lost"
+        );
+        assert!(scope.is_uncertain());
+        assert_eq!(scope.unsettled_keys(), 1);
+
+        let refused = store.put(&tag, "recreated".into()).await.unwrap_err();
+        assert!(refused.to_string().contains("unknown outcome"), "{refused}");
+        let deleted = store
+            .delete_stream(futures::stream::iter(vec![Ok(tag.clone())]).boxed())
+            .next()
+            .await
+            .unwrap();
+        assert!(deleted.is_err(), "a delete of the same key is refused too");
+
+        let other = Path::from("g/__manifest/_refs/tags/u.json");
+        store
+            .put(&other, "another key".into())
+            .await
+            .expect("another mutable key is admitted");
+        store
+            .put(&Path::from("g/node_Person/data/f.lance"), "data".into())
+            .await
+            .expect("an immutable key is admitted");
+        assert!(store.get(&other).await.is_ok(), "reads continue");
+        scope.close();
+        scope.wait_idle().await;
+        assert!(scope.is_uncertain(), "a clean release still refuses");
+    }
+
+    #[tokio::test]
+    async fn a_conditional_reissue_is_admitted_issue_1067() {
+        let (scope, store, _) = fixture(Point::Put, true).await;
+        let lock = Path::from("__cluster/lock.json");
+        let create = || PutOptions::from(object_store::PutMode::Create);
+        assert!(
+            store
+                .put_opts(&lock, "owner-a".into(), create())
+                .await
+                .is_err(),
+            "the create's answer is lost"
+        );
+        assert_eq!(scope.unsettled_keys(), 1);
+
+        for (what, refused) in [
+            ("an unconditional put", store.put(&lock, "x".into()).await),
+            (
+                "an if-match put",
+                store
+                    .put_opts(
+                        &lock,
+                        "x".into(),
+                        object_store::PutMode::Update(object_store::UpdateVersion {
+                            e_tag: Some("etag".into()),
+                            version: None,
+                        })
+                        .into(),
+                    )
+                    .await,
+            ),
+        ] {
+            let refused = refused.unwrap_err();
+            assert!(
+                refused.to_string().contains("unknown outcome"),
+                "{what}: {refused}"
+            );
+        }
+
+        let conflict = store
+            .put_opts(&lock, "owner-a".into(), create())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(conflict, object_store::Error::AlreadyExists { .. }),
+            "the re-issue is sent and meets the first copy: {conflict}"
+        );
+        assert_eq!(scope.unsettled_keys(), 1, "a conflict settles nothing");
+        scope.settle_superseded(&lock, None);
+        assert_eq!(
+            scope.unsettled_keys(),
+            1,
+            "an absent object leaves a create unsettled"
+        );
+        scope.settle_superseded(&lock, Some("etag"));
+        assert!(!scope.is_uncertain(), "the object exists: the key settles");
+        store
+            .delete(&lock)
+            .await
+            .expect("the settled key admits every request again");
+
+        // A conditional copy whose request was lost before it applied.
+        let (scope, store, _, inner) = fixture_with_inner(Point::Copy, true).await;
+        let target = Path::from("target");
+        assert!(
+            store
+                .copy_if_not_exists(&Path::from("source"), &target)
+                .await
+                .is_err()
+        );
+        inner.delete(&target).await.unwrap();
+        assert_eq!(scope.unsettled_keys(), 1);
+        store
+            .put_opts(&target, "data".into(), create())
+            .await
+            .expect("the re-issue applies");
+        assert!(!scope.is_uncertain(), "its success settled the key");
+    }
+
+    #[test]
+    fn a_read_that_observes_another_generation_settles_the_key() {
+        let path = Path::from("__cluster/operations.json");
+        let scope = StorageIoScope::new();
+        let unsettle = |precondition| {
+            scope
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .unsettle(&path, precondition);
+        };
+
+        unsettle(Some(Precondition::Matches("\"e1\"/".into())));
+        scope.settle_superseded(&path, Some("\"e1\""));
+        assert_eq!(scope.unsettled_keys(), 1, "the precondition still holds");
+        scope.settle_superseded(&path, Some("\"e2\""));
+        assert_eq!(scope.unsettled_keys(), 0, "another generation settles it");
+
+        // A GCS request names its version in the version-id half.
+        unsettle(Some(Precondition::Matches("/1700000000000001".into())));
+        scope.settle_superseded(&path, Some("1700000000000001"));
+        assert_eq!(scope.unsettled_keys(), 1, "the generation still holds");
+        scope.settle_superseded(&path, Some("1700000000000002"));
+        assert_eq!(scope.unsettled_keys(), 0, "another generation settles it");
+
+        unsettle(Some(Precondition::Matches("\"e1\"/".into())));
+        scope.settle_superseded(&path, None);
+        assert_eq!(
+            scope.unsettled_keys(),
+            0,
+            "an if-match cannot apply to a gone object"
+        );
+
+        unsettle(Some(Precondition::Absent));
+        scope.settle_superseded(&path, None);
+        assert_eq!(
+            scope.unsettled_keys(),
+            1,
+            "a create can still land on an absent key"
+        );
+        scope.settle_superseded(&path, Some("\"e1\""));
+        assert_eq!(
+            scope.unsettled_keys(),
+            0,
+            "a create cannot apply over an object"
+        );
+
+        unsettle(None);
+        scope.settle_superseded(&path, Some("\"e9\""));
+        assert_eq!(
+            scope.unsettled_keys(),
+            1,
+            "an unconditional request stays unsettled"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_leaves_its_key_settled_issue_1067() {
+        let scope = StorageIoScope::new();
+        let refusing = |refuse: bool| {
+            scope.wrap_object_store(Arc::new(FaultStore {
+                inner: Arc::new(InMemory::new()),
+                fault: Arc::new(Fault {
+                    point: Point::Put,
+                    lost_ack: !refuse,
+                    refuse,
+                    entered: Notify::new(),
+                    resume: Notify::new(),
+                }),
+            }))
+        };
+        let key = Path::from("__cluster/state.json");
+        let create = || PutOptions::from(object_store::PutMode::Create);
+
+        let store = refusing(true);
+        for mode in [
+            object_store::PutMode::Overwrite,
+            object_store::PutMode::Create,
+        ] {
+            let refused = store
+                .put_opts(&key, "state".into(), mode.into())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(refused, object_store::Error::PermissionDenied { .. }),
+                "{refused}"
+            );
+        }
+        assert!(!scope.is_uncertain(), "a refusal settles its key");
+
+        // The scope keys by path, so one scope over two clients of one key
+        // space models a lost answer followed by a refused re-issue.
+        let lost = refusing(false);
+        assert!(lost.put_opts(&key, "a".into(), create()).await.is_err());
+        assert_eq!(scope.unsettled_keys(), 1);
+        let refused = store
+            .put_opts(&key, "a".into(), create())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, object_store::Error::PermissionDenied { .. }),
+            "the re-issue is admitted and refused: {refused}"
+        );
+        assert_eq!(
+            scope.unsettled_keys(),
+            1,
+            "the first copy can still land after a refused re-issue"
+        );
+    }
+
+    #[derive(Debug)]
+    struct Counted {
+        inner: Arc<InMemory>,
+        served: Arc<Mutex<Vec<String>>>,
+        name: &'static str,
+    }
+
+    impl fmt::Display for Counted {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.name)
+        }
+    }
+
+    impl Counted {
+        fn note(&self, op: &str, path: &Path) {
+            self.served
+                .lock()
+                .unwrap()
+                .push(format!("{} {op} {path}", self.name));
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for Counted {
+        async fn put_opts(&self, p: &Path, d: PutPayload, o: PutOptions) -> Result<PutResult> {
+            self.note("put", p);
+            self.inner.put_opts(p, d, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            p: &Path,
+            o: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.note("multipart", p);
+            self.inner.put_multipart_opts(p, o).await
+        }
+        async fn get_opts(&self, p: &Path, o: GetOptions) -> Result<GetResult> {
+            self.note("get", p);
+            self.inner.get_opts(p, o).await
+        }
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            let served = Arc::clone(&self.served);
+            let name = self.name;
+            self.inner.delete_stream(
+                paths
+                    .inspect(move |path| {
+                        if let Ok(path) = path {
+                            served.lock().unwrap().push(format!("{name} delete {path}"));
+                        }
+                    })
+                    .boxed(),
+            )
+        }
+        fn list(&self, p: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy_opts(&self, from: &Path, to: &Path, o: CopyOptions) -> Result<()> {
+            self.note("copy", to);
+            self.inner.copy_opts(from, to, o).await
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_route_by_class_issue_1067() {
+        let inner = Arc::new(InMemory::new());
+        let served = Arc::new(Mutex::new(Vec::new()));
+        let client = |name| {
+            Arc::new(Counted {
+                inner: Arc::clone(&inner),
+                served: Arc::clone(&served),
+                name,
+            }) as Arc<dyn ObjectStore>
+        };
+        let scope = StorageIoScope::new();
+        let store = scope.wrap_object_stores(client("retrying"), client("single"));
+        let data = Path::from("g/node_Person/data/f.lance");
+        let txn = Path::from("g/node_Person/_transactions/1-0c41.txn");
+        let manifest = Path::from("g/__manifest/_versions/2.manifest");
+        let lock = Path::from("g/__cluster/lock.json");
+        let tag = Path::from("g/__manifest/_refs/tags/t.json");
+        store.put(&data, "data".into()).await.unwrap();
+        store.put(&txn, "txn".into()).await.unwrap();
+        store
+            .put_opts(
+                &manifest,
+                "manifest".into(),
+                object_store::PutMode::Create.into(),
+            )
+            .await
+            .unwrap();
+        store.put(&lock, "lock".into()).await.unwrap();
+        store.put(&tag, "tag".into()).await.unwrap();
+        store.get(&lock).await.unwrap();
+        store.delete(&txn).await.unwrap();
+        store.delete(&tag).await.unwrap();
+        assert_eq!(
+            *served.lock().unwrap(),
+            [
+                "retrying put g/node_Person/data/f.lance",
+                "retrying put g/node_Person/_transactions/1-0c41.txn",
+                "single put g/__manifest/_versions/2.manifest",
+                "single put g/__cluster/lock.json",
+                "single put g/__manifest/_refs/tags/t.json",
+                "retrying get g/__cluster/lock.json",
+                "retrying delete g/node_Person/_transactions/1-0c41.txn",
+                "single delete g/__manifest/_refs/tags/t.json",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unsettled_keys_are_bounded_issue_1067() {
+        let (scope, store, _) = fixture(Point::Put, true).await;
+        for n in 0..MAX_UNSETTLED_KEYS {
+            let key = Path::from(format!("g/__cluster/key-{n}.json"));
+            assert!(store.put(&key, "x".into()).await.is_err());
+        }
+        assert_eq!(scope.unsettled_keys(), MAX_UNSETTLED_KEYS);
+        let fresh = Path::from("g/node_Person/data/fresh.lance");
+        let admitted = store.put(&fresh, "x".into()).await.unwrap_err();
+        assert!(
+            admitted.to_string().contains("acknowledgement lost"),
+            "below the bound other keys are admitted: {admitted}"
+        );
+        assert!(
+            store
+                .put(&Path::from("g/__cluster/one-more.json"), "x".into())
+                .await
+                .is_err()
+        );
+        let refused = store
+            .put(&Path::from("g/node_Person/data/next.lance"), "x".into())
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("unknown outcomes"),
+            "past the bound every mutation is refused: {refused}"
+        );
+        assert!(store.get(&fresh).await.is_ok(), "reads continue");
+    }
+
+    #[test]
+    fn key_class_follows_lance_table_layout_issue_1067() {
+        let immutable = [
+            ("g/node_Person/data/3f2c4d9e-1a2b.lance", false),
+            ("g/node_Person/data/3f2c4d9e-1a2b/7.blob", false),
+            (
+                "g/node_Person/_transactions/12770445047132701458-0c41-c45b.txn",
+                false,
+            ),
+            ("g/node_Person/_deletions/4-1733.arrow", false),
+            ("g/node_Person/_deletions/4-1733.bin", false),
+            (
+                "g/node_Person/_indices/1b4e28ba-2fa1-11d2-883f-0016d3cca427/index.idx",
+                false,
+            ),
+            (
+                "g/node_Person/_versions/d12770445047132701458.manifest",
+                false,
+            ),
+            ("g/__manifest/_versions/18446744073709551602.manifest", true),
+            ("g/__manifest/_versions/14.manifest", true),
+        ];
+        for (key, conditional) in immutable {
+            assert_eq!(
+                key_class(&Path::from(key), conditional),
+                KeyClass::Immutable,
+                "{key}"
+            );
+        }
+        let mutable = [
+            (
+                "g/node_Person/_bt/root/1b4e28ba-2fa1-11d2-883f-0016d3cca427.root",
+                false,
+            ),
+            (
+                "g/node_Person/_bt/node/1b4e28ba-2fa1-11d2-883f-0016d3cca427.node",
+                false,
+            ),
+            (
+                "g/node_Person/_bt/leaf/1b4e28ba-2fa1-11d2-883f-0016d3cca427.lance",
+                false,
+            ),
+            (
+                "g/node_Person/_blobs/1b4e28ba-2fa1-11d2-883f-0016d3cca427.blob",
+                false,
+            ),
+            (
+                "g/node_Person/_indices/1b4e28ba-2fa1-11d2-883f-0016d3cca427/part/0.idx",
+                false,
+            ),
+            (
+                "_indices/1b4e28ba-2fa1-11d2-883f-0016d3cca427/cluster/__cluster/lock.json",
+                true,
+            ),
+            ("g/__manifest/_versions/14.manifest", false),
+            ("g/__manifest/_versions/latest_version_hint.json", false),
+            ("g/__manifest/_refs/branches/main", true),
+            ("g/__manifest/_refs/tags/unpublished_01J.json", false),
+            ("g/__cluster/lock.json", true),
+            ("g/__cluster/state.json", true),
+            ("g/__graph_index/csr-current.bin", false),
+            ("data/graphs/g/node_Person/schema.pg", false),
+            ("data/x.lance/state.json", false),
+            ("g/node_Person/_indices/not-a-uuid/index.idx", false),
+            (
+                "g/node_Person/_indices/zzzzzzzz-2fa1-11d2-883f-0016d3cca427/index.idx",
+                false,
+            ),
+            (
+                "g/node_Person/_bt/other/1b4e28ba-2fa1-11d2-883f-0016d3cca427.root",
+                false,
+            ),
+            ("g/node_Person/_versions/dx.manifest", false),
+            ("g/node_Person/_versions/d.manifest", false),
+            ("lance", false),
+        ];
+        for (key, conditional) in mutable {
+            assert_eq!(
+                key_class(&Path::from(key), conditional),
+                KeyClass::Mutable,
+                "{key}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_ack_on_an_immutable_key_fails_without_poison_issue_1067() {
+        let immutable_puts = [
+            (
+                "g/node_Person/data/3f2c4d9e.lance",
+                object_store::PutMode::Overwrite,
+            ),
+            (
+                "g/node_Person/_transactions/12770445047132701458-0c41.txn",
+                object_store::PutMode::Overwrite,
+            ),
+            (
+                "g/node_Person/_versions/d12770445047132701458.manifest",
+                object_store::PutMode::Create,
+            ),
+            (
+                "g/__manifest/_versions/18446744073709551602.manifest",
+                object_store::PutMode::Create,
+            ),
+        ];
+        for (key, mode) in immutable_puts {
+            let (scope, store, _) = fixture(Point::Put, true).await;
+            let error = store
+                .put_opts(&Path::from(key), "bytes".into(), mode.into())
+                .await
+                .expect_err("the lost acknowledgement is still the caller's error");
+            assert!(error.to_string().contains("acknowledgement lost"), "{key}");
+            scope.wait_idle().await;
+            assert!(!scope.is_uncertain(), "{key} must not poison the scope");
+            // The fixture loses every put's acknowledgement, so that error shows the
+            // scope admitted the request.
+            let later = store
+                .put(
+                    &Path::from("g/node_Person/data/later.lance"),
+                    "later".into(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                later.to_string().contains("acknowledgement lost"),
+                "{key}: later mutations stay admitted: {later}"
+            );
+            scope.close();
+            scope.wait_idle().await;
+            assert!(!scope.is_uncertain(), "{key}: clean release still holds");
+        }
+        for key in [
+            "g/node_Person/data/3f2c4d9e.lance",
+            "g/node_Person/_versions/d12770445047132701458.manifest",
+        ] {
+            let (scope, store, _) = fixture(Point::Delete, true).await;
+            store.put(&Path::from(key), "bytes".into()).await.unwrap();
+            assert!(store.delete(&Path::from(key)).await.is_err());
+            scope.wait_idle().await;
+            assert!(!scope.is_uncertain(), "a lost delete of {key} settles");
+        }
+        {
+            let (scope, store, _) = fixture(Point::Part, true).await;
+            let mut upload = store
+                .put_multipart(&Path::from("g/node_Person/data/3f2c4d9e.lance"))
+                .await
+                .unwrap();
+            assert!(upload.put_part("data".into()).await.is_err());
+            assert!(!scope.is_uncertain(), "a lost data-file part settles");
+            upload.abort().await.unwrap();
+            scope.wait_idle().await;
+            assert!(!scope.is_uncertain());
+        }
+        for (key, mode) in [
+            (
+                "g/__manifest/_versions/14.manifest",
+                object_store::PutMode::Overwrite,
+            ),
+            (
+                "g/__manifest/_versions/latest_version_hint.json",
+                object_store::PutMode::Overwrite,
+            ),
+            (
+                "g/__manifest/_refs/branches/main",
+                object_store::PutMode::Create,
+            ),
+            ("g/__cluster/lock.json", object_store::PutMode::Create),
+            (
+                "_indices/1b4e28ba-2fa1-11d2-883f-0016d3cca427/cluster/__cluster/lock.json",
+                object_store::PutMode::Create,
+            ),
+        ] {
+            let (scope, store, _) = fixture(Point::Put, true).await;
             assert!(
                 store
-                    .put(&Path::from("later"), "later".into())
+                    .put_opts(&Path::from(key), "bytes".into(), mode.into())
                     .await
                     .is_err()
             );
-            assert!(store.get(&Path::from("later")).await.is_err());
+            scope.wait_idle().await;
+            assert!(
+                scope.is_uncertain(),
+                "a lost acknowledgement on {key} leaves it unsettled"
+            );
+            let refused = store
+                .put(&Path::from(key), "again".into())
+                .await
+                .unwrap_err();
+            assert!(
+                refused.to_string().contains("unknown outcome"),
+                "{key}: a later request to the unsettled key is refused: {refused}"
+            );
+            let admitted = store
+                .put(
+                    &Path::from("g/node_Person/data/later.lance"),
+                    "later".into(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                admitted.to_string().contains("acknowledgement lost"),
+                "{key}: other keys stay admitted: {admitted}"
+            );
         }
+        let (scope, store, _) = fixture(Point::Delete, true).await;
+        store
+            .put(&Path::from("g/__manifest/_refs/tags/t.json"), "tag".into())
+            .await
+            .unwrap();
+        assert!(
+            store
+                .delete(&Path::from("g/__manifest/_refs/tags/t.json"))
+                .await
+                .is_err()
+        );
+        scope.wait_idle().await;
+        assert!(scope.is_uncertain(), "a lost ref delete poisons");
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_manifest_put_holds_the_transaction_file_issue_1067() {
+        let manifest = Path::from("g/node_Person/_versions/d12770445047132701458.manifest");
+        let transaction = Path::from("g/node_Person/_transactions/12770445047132701457-0c41.txn");
+        let other = Path::from("g/node_Knows/_transactions/7-abcd.txn");
+        for mode in [
+            object_store::PutMode::Create,
+            object_store::PutMode::Overwrite,
+        ] {
+            let (scope, store, _) = fixture(Point::Put, true).await;
+            // The fixture loses every put's acknowledgement; the objects exist.
+            assert!(store.put(&transaction, "txn".into()).await.is_err());
+            assert!(store.put(&other, "txn".into()).await.is_err());
+            assert!(
+                store
+                    .put_opts(&manifest, "manifest".into(), mode.clone().into())
+                    .await
+                    .is_err()
+            );
+            assert!(!scope.is_uncertain(), "{mode:?}: the manifest put settles");
+            let refused = store.delete(&transaction).await.unwrap_err();
+            assert!(
+                refused.to_string().contains("transaction file"),
+                "{mode:?}: {refused}"
+            );
+            assert!(
+                store.get(&transaction).await.is_ok(),
+                "{mode:?}: the file stays"
+            );
+            let refused = store.delete(&other).await.unwrap_err();
+            assert!(refused.to_string().contains("transaction file"));
+            assert!(
+                store.get(&other).await.is_ok(),
+                "the bounded hold covers every dataset"
+            );
+            assert!(
+                !scope.is_uncertain(),
+                "{mode:?}: a held delete is a settled refusal"
+            );
+            scope.close();
+            scope.wait_idle().await;
+            assert!(!scope.is_uncertain(), "{mode:?}: clean release still holds");
+        }
+
+        let scope = StorageIoScope::new();
+        let store = scope.wrap_object_store(Arc::new(InMemory::new()));
+        store.put(&transaction, "txn".into()).await.unwrap();
+        store
+            .put_opts(
+                &manifest,
+                "first".into(),
+                object_store::PutMode::Create.into(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .put_opts(
+                    &manifest,
+                    "second".into(),
+                    object_store::PutMode::Create.into()
+                )
+                .await,
+            Err(object_store::Error::AlreadyExists { .. })
+        ));
+        store
+            .delete(&transaction)
+            .await
+            .expect("a definite conflict holds nothing");
+        assert!(!scope.is_uncertain());
+    }
+
+    async fn rename_to_immutable_file_keeps_mutable_source_uncertainty(conditional: bool) {
+        for lost_ack in [false, true] {
+            let point = if conditional {
+                Point::Delete
+            } else {
+                Point::Rename
+            };
+            let (scope, store, fault) = fixture(point, lost_ack).await;
+            let target = Path::from("g/node_Person/data/renamed.lance");
+            let task = {
+                let store = store.clone();
+                let target = target.clone();
+                tokio::spawn(async move {
+                    store
+                        .rename_opts(
+                            &Path::from("source"),
+                            &target,
+                            RenameOptions {
+                                target_mode: if conditional {
+                                    object_store::RenameTargetMode::Create
+                                } else {
+                                    object_store::RenameTargetMode::Overwrite
+                                },
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                })
+            };
+            if lost_ack {
+                assert!(task.await.unwrap().is_err());
+            } else {
+                tokio::time::timeout(Duration::from_secs(2), fault.entered.notified())
+                    .await
+                    .unwrap();
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+            scope.wait_idle().await;
+            assert!(
+                scope.is_uncertain(),
+                "conditional={conditional}, lost_ack={lost_ack}: a mutable source delete stays uncertain"
+            );
+            assert!(store.get(&target).await.is_ok(), "the target copy landed");
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_rename_keeps_mutable_source_uncertainty_issue_1067() {
+        rename_to_immutable_file_keeps_mutable_source_uncertainty(true).await;
+    }
+
+    #[tokio::test]
+    async fn overwrite_rename_keeps_mutable_source_uncertainty_issue_1067() {
+        rename_to_immutable_file_keeps_mutable_source_uncertainty(false).await;
+    }
+
+    /// Lance's `RenameCommitHandler`, used on Windows, publishes a manifest with a
+    /// conditional rename, which the scope sends as a conditional copy and a delete.
+    #[tokio::test]
+    async fn unacknowledged_manifest_copy_or_rename_holds_transactions_issue_1067() {
+        for rename in [false, true] {
+            for lost_ack in [false, true] {
+                for name in ["14.manifest", "d12770445047132701458.manifest"] {
+                    let (scope, store, fault, inner) =
+                        fixture_with_inner(Point::Copy, lost_ack).await;
+                    let manifest = Path::from(format!("g/node_Person/_versions/{name}"));
+                    let transaction = Path::from("g/node_Person/_transactions/13-attempt.txn");
+                    store.put(&transaction, "transaction".into()).await.unwrap();
+                    let task = {
+                        let store = store.clone();
+                        let manifest = manifest.clone();
+                        tokio::spawn(async move {
+                            if rename {
+                                store
+                                    .rename_opts(
+                                        &Path::from("source"),
+                                        &manifest,
+                                        RenameOptions {
+                                            target_mode: object_store::RenameTargetMode::Create,
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await
+                            } else {
+                                store
+                                    .copy_opts(
+                                        &Path::from("source"),
+                                        &manifest,
+                                        CopyOptions {
+                                            mode: object_store::CopyMode::Create,
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await
+                            }
+                        })
+                    };
+                    if lost_ack {
+                        assert!(task.await.unwrap().is_err());
+                    } else {
+                        tokio::time::timeout(Duration::from_secs(2), fault.entered.notified())
+                            .await
+                            .unwrap();
+                        task.abort();
+                        assert!(task.await.unwrap_err().is_cancelled());
+                    }
+                    scope.wait_idle().await;
+                    assert!(
+                        !scope.is_uncertain(),
+                        "rename={rename}, lost_ack={lost_ack}, {name}"
+                    );
+                    assert!(
+                        store.get(&manifest).await.is_ok(),
+                        "the copied manifest landed"
+                    );
+                    let refused = store.delete(&transaction).await.unwrap_err();
+                    assert!(
+                        refused.to_string().contains("transaction file"),
+                        "{refused}"
+                    );
+                    assert!(store.get(&transaction).await.is_ok());
+                    scope.close();
+                    scope.wait_idle().await;
+                    assert!(!scope.is_uncertain(), "the retention refusal is settled");
+
+                    // The hold is local to the old scope. A replacement owner deletes
+                    // the file once its collector's checks allow it; here the manifest
+                    // that names it goes first.
+                    let fresh_scope = StorageIoScope::new();
+                    let fresh = fresh_scope.wrap_object_store(inner);
+                    fresh.delete(&manifest).await.unwrap();
+                    fresh.delete(&transaction).await.unwrap();
+                    assert!(fresh.get(&transaction).await.is_err());
+                    assert!(!fresh_scope.is_uncertain());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_a_numbered_manifest_is_not_create_only_issue_1067() {
+        let (scope, store, _) = fixture(Point::Put, true).await;
+        let manifest = Path::from("g/__manifest/_versions/14.manifest");
+        assert!(
+            store
+                .put_opts(
+                    &manifest,
+                    "first".into(),
+                    object_store::PutMode::Create.into()
+                )
+                .await
+                .is_err()
+        );
+        assert!(!scope.is_uncertain());
+        let version = store.head(&manifest).await.unwrap();
+        let update = object_store::PutMode::Update(object_store::UpdateVersion {
+            e_tag: version.e_tag,
+            version: version.version,
+        });
+        assert!(
+            store
+                .put_opts(&manifest, "replacement".into(), update.into())
+                .await
+                .is_err()
+        );
+        assert!(
+            scope.is_uncertain(),
+            "if-match can replace an existing publication key"
+        );
+    }
+
+    #[test]
+    fn recursive_delete_never_inherits_a_file_key_class_issue_1067() {
+        let scope = StorageIoScope::new();
+        let mutation = scope
+            .begin(Request::new(
+                "delete_prefix",
+                &Path::from("data/x.lance"),
+                false,
+            ))
+            .unwrap();
+        drop(mutation);
+        assert!(
+            scope.is_uncertain(),
+            "a recursive removal can also delete mutable descendants"
+        );
+    }
+
+    #[tokio::test]
+    async fn held_transaction_delete_cannot_hide_inside_rename_issue_1067() {
+        let (scope, store, _) = fixture(Point::Put, true).await;
+        let transaction = Path::from("g/node_Person/_transactions/13-attempt.txn");
+        let manifest = Path::from("g/node_Person/_versions/d12770445047132701458.manifest");
+        assert!(store.put(&transaction, "transaction".into()).await.is_err());
+        assert!(store.put(&manifest, "manifest".into()).await.is_err());
+        assert!(!scope.is_uncertain());
+        for target_mode in [
+            object_store::RenameTargetMode::Create,
+            object_store::RenameTargetMode::Overwrite,
+        ] {
+            let target = Path::from("g/node_Person/data/moved.lance");
+            let refused = store
+                .rename_opts(
+                    &transaction,
+                    &target,
+                    RenameOptions {
+                        target_mode,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                refused.to_string().contains("transaction file"),
+                "{refused}"
+            );
+            assert!(store.get(&transaction).await.is_ok());
+            assert!(
+                store.get(&target).await.is_err(),
+                "refusal precedes the copy"
+            );
+            assert!(!scope.is_uncertain());
+        }
+        let refused = scope
+            .begin(Request::new(
+                "delete_prefix",
+                &Path::from("g/node_Person"),
+                false,
+            ))
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("transaction file"),
+            "{refused}"
+        );
+        assert!(
+            !scope.is_uncertain(),
+            "retention refusals do not poison the scope"
+        );
+    }
+
+    #[tokio::test]
+    async fn definite_manifest_copy_or_rename_conflict_holds_nothing_issue_1067() {
+        for rename in [false, true] {
+            let (scope, store, _) = fixture(Point::Copy, true).await;
+            let manifest = Path::from("g/node_Person/_versions/14.manifest");
+            let transaction = Path::from("g/node_Person/_transactions/13-attempt.txn");
+            store.put(&transaction, "transaction".into()).await.unwrap();
+            store
+                .put_opts(
+                    &manifest,
+                    "winner".into(),
+                    object_store::PutMode::Create.into(),
+                )
+                .await
+                .unwrap();
+            let result = if rename {
+                store
+                    .rename_opts(
+                        &Path::from("source"),
+                        &manifest,
+                        RenameOptions {
+                            target_mode: object_store::RenameTargetMode::Create,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            } else {
+                store
+                    .copy_opts(
+                        &Path::from("source"),
+                        &manifest,
+                        CopyOptions {
+                            mode: object_store::CopyMode::Create,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            };
+            assert!(matches!(
+                result,
+                Err(object_store::Error::AlreadyExists { .. })
+            ));
+            store
+                .delete(&transaction)
+                .await
+                .expect("a definite conflict never holds transaction cleanup");
+            assert!(!scope.is_uncertain());
+        }
+    }
+
+    #[tokio::test]
+    async fn unacknowledged_manifest_completion_holds_transactions_after_abort_issue_1067() {
+        for lost_ack in [false, true] {
+            let (scope, store, fault) = fixture(Point::Complete, lost_ack).await;
+            let manifest = Path::from("g/node_Person/_versions/d12770445047132701458.manifest");
+            let transaction = Path::from("g/node_Person/_transactions/13-attempt.txn");
+            store.put(&transaction, "transaction".into()).await.unwrap();
+            let mut upload = store.put_multipart(&manifest).await.unwrap();
+            upload.put_part("manifest".into()).await.unwrap();
+            if lost_ack {
+                assert!(upload.complete().await.is_err());
+            } else {
+                let complete = upload.complete();
+                tokio::pin!(complete);
+                tokio::select! {
+                    result = &mut complete => panic!("completion acknowledgement should be parked: {result:?}"),
+                    reached = tokio::time::timeout(Duration::from_secs(2), fault.entered.notified()) => reached.unwrap(),
+                }
+                // Dropping the completion future cancels it and keeps the upload
+                // handle, so abort can still succeed.
+            }
+            upload.abort().await.unwrap();
+            drop(upload);
+            scope.wait_idle().await;
+            assert!(!scope.is_uncertain());
+            assert!(
+                store.get(&manifest).await.is_ok(),
+                "complete published the object"
+            );
+            let refused = store.delete(&transaction).await.unwrap_err();
+            assert!(
+                refused.to_string().contains("transaction file"),
+                "{refused}"
+            );
+            assert!(store.get(&transaction).await.is_ok());
+            assert!(
+                !scope.is_uncertain(),
+                "successful abort cannot erase a prior unknown completion"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_to_an_immutable_key_settles_on_every_outcome_issue_1067() {
+        let path = Path::from("g/node_Person/data/3f2c4d9e.lance");
+        {
+            let (scope, store, _) = fixture(Point::Complete, true).await;
+            let mut upload = store.put_multipart(&path).await.unwrap();
+            upload.put_part("data".into()).await.unwrap();
+            let lost = upload.complete().await.unwrap_err();
+            assert!(lost.to_string().contains("acknowledgement lost"), "{lost}");
+            drop(upload);
+            scope.wait_idle().await;
+            assert!(!scope.is_uncertain(), "a lost complete settles");
+            assert_eq!(
+                store.get(&path).await.unwrap().bytes().await.unwrap(),
+                "data",
+                "the object the store completed is whole"
+            );
+        }
+        {
+            let (scope, store, _) = fixture(Point::Abort, true).await;
+            let mut upload = store.put_multipart(&path).await.unwrap();
+            upload.put_part("data".into()).await.unwrap();
+            assert!(upload.abort().await.is_err());
+            drop(upload);
+            scope.wait_idle().await;
+            assert!(!scope.is_uncertain(), "a lost abort settles");
+        }
+        {
+            let scope = StorageIoScope::new();
+            let store = scope.wrap_object_store(Arc::new(InMemory::new()));
+            let mut upload = store.put_multipart(&path).await.unwrap();
+            upload.put_part("data".into()).await.unwrap();
+            drop(upload);
+            scope.wait_idle().await;
+            assert_eq!(scope.pending(), 0);
+            assert!(!scope.is_uncertain(), "an abandoned upload settles");
+        }
+        {
+            let (scope, store, fault) = fixture(Point::Put, false).await;
+            let task = tokio::spawn(async move { store.put(&path, "data".into()).await });
+            tokio::time::timeout(Duration::from_secs(2), fault.entered.notified())
+                .await
+                .unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            scope.wait_idle().await;
+            assert!(!scope.is_uncertain(), "a cancelled immutable put settles");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fence_stops_admitted_requests_and_later_parts_issue_1067() {
+        for point in POINTS {
+            let (scope, store, fault) = fixture(point, false).await;
+            let task = tokio::spawn(mutate(store, point));
+            tokio::time::timeout(Duration::from_secs(2), fault.entered.notified())
+                .await
+                .unwrap();
+            scope.fence();
+            let error = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap_or_else(|_| panic!("{point:?}: a fence ends an admitted request"))
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    object_store::Error::Generic { store, .. } if store == FENCED_REQUEST_STORE_NAME
+                ),
+                "{point:?}: {error}"
+            );
+            scope.wait_idle().await;
+            assert!(scope.is_fenced());
+        }
+
+        let scope = StorageIoScope::new();
+        let inner = Arc::new(InMemory::new());
+        inner
+            .put(&Path::from("source"), "original".into())
+            .await
+            .unwrap();
+        let store = scope.wrap_object_store(inner);
+        let path = Path::from("g/node_Person/data/3f2c4d9e.lance");
+        let mut upload = store.put_multipart(&path).await.unwrap();
+        upload.put_part("data".into()).await.unwrap();
+        scope.fence();
+        let refusals = [
+            upload.put_part("more".into()).await.unwrap_err(),
+            upload.complete().await.map(|_| ()).unwrap_err(),
+            upload.abort().await.unwrap_err(),
+            store
+                .put(&path, "data".into())
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+        ];
+        for refused in refusals {
+            assert!(
+                matches!(
+                    refused,
+                    object_store::Error::Generic { store, .. } if store == OWNED_STORE_NAME
+                ),
+                "nothing is sent after a fence: {refused}"
+            );
+        }
+        drop(upload);
+        scope.wait_idle().await;
+        assert!(
+            store.get(&path).await.is_err(),
+            "the upload never completed"
+        );
+        assert_eq!(
+            store
+                .get(&Path::from("source"))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+            "original",
+            "reads continue"
+        );
+    }
+
+    /// A put that sends a first attempt and, after a backoff, a second, as a retrying
+    /// client does.
+    #[derive(Debug, Default)]
+    struct Resending {
+        inner: InMemory,
+        sent: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Resending {
+        fn sent(&self) -> usize {
+            self.sent.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl fmt::Display for Resending {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Resending")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for Resending {
+        async fn put_opts(&self, p: &Path, d: PutPayload, o: PutOptions) -> Result<PutResult> {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put_opts(p, d, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            p: &Path,
+            o: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(p, o).await
+        }
+        async fn get_opts(&self, p: &Path, o: GetOptions) -> Result<GetResult> {
+            self.inner.get_opts(p, o).await
+        }
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            self.inner.delete_stream(paths)
+        }
+        fn list(&self, p: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy_opts(&self, from: &Path, to: &Path, o: CopyOptions) -> Result<()> {
+            self.inner.copy_opts(from, to, o).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scope_fences_itself_at_its_deadline_issue_1067() {
+        let refused_unsent = |error: object_store::Error| {
+            assert!(
+                matches!(
+                    error,
+                    object_store::Error::Generic { store, .. } if store == OWNED_STORE_NAME
+                ),
+                "refused before it is sent: {error}"
+            );
+        };
+
+        let scope = StorageIoScope::new();
+        let resending = Arc::new(Resending::default());
+        let store = scope.wrap_object_store(resending.clone());
+        let start = Instant::now();
+        assert!(scope.fence_at(start + Duration::from_secs(3)));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(scope.fence_at(start + Duration::from_secs(6)));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!scope.is_fenced(), "the deadline moved before it passed");
+        let path = Path::from("g/node_Person/data/3f2c4d9e.lance");
+        let mut upload = store.put_multipart(&path).await.unwrap();
+        upload.put_part("data".into()).await.unwrap();
+        // The first attempt goes now. The second would go after the deadline, when
+        // nothing else has run to fence the scope.
+        let error = store
+            .put(&Path::from("target"), "data".into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                object_store::Error::Generic { store, .. } if store == FENCED_REQUEST_STORE_NAME
+            ),
+            "{error}"
+        );
+        assert_eq!(resending.sent(), 1, "no attempt is sent past the deadline");
+        assert!(scope.is_fenced());
+        assert!(!scope.fence_at(Instant::now() + Duration::from_secs(60)));
+        refused_unsent(upload.put_part("more".into()).await.unwrap_err());
+        refused_unsent(upload.complete().await.map(|_| ()).unwrap_err());
+        drop(upload);
+        scope.wait_idle().await;
+
+        // Here the request itself is the first to run after the deadline.
+        let scope = StorageIoScope::new();
+        let resending = Arc::new(Resending::default());
+        let store = scope.wrap_object_store(resending.clone());
+        assert!(scope.fence_at(Instant::now() + Duration::from_secs(1)));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        refused_unsent(
+            store
+                .put(&Path::from("target"), "data".into())
+                .await
+                .map(|_| ())
+                .unwrap_err(),
+        );
+        assert_eq!(resending.sent(), 0);
+        assert!(scope.is_fenced());
+    }
+
+    /// A local root answers "not found" for a missing file.
+    #[tokio::test]
+    async fn not_found_delete_is_definite_on_a_mutable_key_issue_1067() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = StorageIoScope::new();
+        let handle =
+            crate::storage_handle_for_uri_scoped(root.path().to_str().unwrap(), scope.clone())
+                .unwrap();
+        let adapter = handle.adapter();
+        let missing = format!("{}/__cluster/missing.json", root.path().display());
+        let outcome = adapter.delete(&missing).await;
+        scope.wait_idle().await;
+        assert!(!scope.is_uncertain(), "{outcome:?}");
     }
 
     #[tokio::test]
@@ -764,6 +2704,26 @@ mod tests {
             "original"
         );
         scope.wait_idle().await;
+
+        // `InMemory` answers success for a missing delete, so pass `NotFound` to the
+        // source-delete guard directly.
+        let scope = StorageIoScope::new();
+        let result: Result<()> = scope
+            .begin(Request::new(
+                "rename source delete",
+                &Path::from("source"),
+                false,
+            ))
+            .unwrap()
+            .finish(Err(object_store::Error::NotFound {
+                path: "source".into(),
+                source: std::io::Error::from(std::io::ErrorKind::NotFound).into(),
+            }));
+        assert!(matches!(result, Err(object_store::Error::NotFound { .. })));
+        assert!(
+            !scope.is_uncertain(),
+            "the missing source is a definite delete outcome"
+        );
     }
 
     async fn single_attempt_http(fail_status: Option<u16>) {
@@ -826,15 +2786,15 @@ mod tests {
                 requests += 1;
                 if requests == 1 {
                     deadline = Instant::now() + Duration::from_millis(500);
-                    // Both cases represent a request whose body was accepted.
-                    // Any illicit second request would receive apparent success.
+                    // The server accepted the request's body in both cases. A second
+                    // request, which must not come, would see success.
                     if let Some(status) = fail_status {
                         write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     }
                 } else {
                     write!(socket, "HTTP/1.1 200 OK\r\nETag: \"second-attempt\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 }
-                // None deliberately drops the connection without an ack.
+                // `None` drops the connection without an acknowledgement.
             }
             requests
         });

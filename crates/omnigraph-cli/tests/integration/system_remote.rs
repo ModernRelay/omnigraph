@@ -1,10 +1,11 @@
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 
 use serde_json::json;
 
 use crate::support::*;
 
-/// Graph id every served test addresses (`--server <url> --graph GRAPH_ID`).
+/// Graph id every served test addresses (`--target <url> --graph GRAPH_ID`).
 /// RFC-011: the server is cluster-only, so a graph selector is always required
 /// — even for a single-graph cluster.
 const GRAPH_ID: &str = "knowledge";
@@ -59,10 +60,7 @@ fn remote_server_and_cli_end_to_end_flow() {
     let cluster = converged_loaded_cluster(GRAPH_ID, None);
     let server = spawn_server_with_cluster(cluster.path());
     // The served graph's storage root — used for embedded-side cross checks.
-    let served_root = cluster
-        .path()
-        .join("graphs")
-        .join(format!("{GRAPH_ID}.omni"));
+    let served_root = applied_graph_path(cluster.path(), GRAPH_ID);
     let temp = tempfile::tempdir().unwrap();
     let mutation_file = temp.path().join("system-remote-change.gq");
     fs::write(
@@ -87,13 +85,17 @@ query insert_person($name: String, $age: I32) {
     assert_eq!(health["status"], "ok");
 
     let local_snapshot = parse_stdout_json(&output_success(
-        cli().arg("snapshot").arg(&served_root).arg("--json"),
+        cli()
+            .arg("snapshot")
+            .arg("--target")
+            .arg(&served_root)
+            .arg("--json"),
     ));
     let snapshot = parse_stdout_json(&output_success(
         cli()
             .arg("snapshot")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--json"),
@@ -104,7 +106,7 @@ query insert_person($name: String, $age: I32) {
     let local_read = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--store")
+            .arg("--target")
             .arg(&served_root)
             .arg("--query")
             .arg(fixture("test.gq"))
@@ -116,8 +118,8 @@ query insert_person($name: String, $age: I32) {
     let read_payload = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -140,8 +142,8 @@ query insert_person($name: String, $age: I32) {
     let change_payload = parse_stdout_json(&output_success(
         cli()
             .arg("mutate")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -179,7 +181,7 @@ query insert_person($name: String, $age: I32) {
     let local_verify = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--store")
+            .arg("--target")
             .arg(&served_root)
             .arg("--query")
             .arg(fixture("test.gq"))
@@ -191,14 +193,14 @@ query insert_person($name: String, $age: I32) {
     assert_eq!(local_verify["row_count"], 1);
     assert_eq!(local_verify["rows"][0]["p.name"], "Mina");
 
-    // CLI inline source over the HTTP transport (--server). Confirms inline
+    // CLI inline source over the HTTP transport (--target). Confirms inline
     // source survives the remote-execution path identically to file-based
     // queries.
     let inline_remote_read = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("-e")
@@ -213,8 +215,8 @@ query insert_person($name: String, $age: I32) {
     let inline_remote_change = parse_stdout_json(&output_success(
         cli()
             .arg("mutate")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query-string")
@@ -264,7 +266,9 @@ fn assert_cluster_schema_apply_refused(server: &TestServer, schema: &std::path::
     let read = |arguments: &[&str]| {
         parse_stdout_json(&output_success(
             cli()
-                .args(["--server", &server.base_url, "--graph", GRAPH_ID])
+                .args(["--target"])
+                .fixture_target(&server.base_url)
+                .args(["--graph", GRAPH_ID])
                 .args(arguments)
                 .arg("--json"),
         ))
@@ -288,23 +292,21 @@ fn assert_cluster_schema_apply_refused(server: &TestServer, schema: &std::path::
     let before = state();
     let output = output_failure(
         cli()
-            .args(["--server", &server.base_url, "--graph", GRAPH_ID])
+            .args(["--target"])
+            .fixture_target(&server.base_url)
             .args(["schema", "apply", "--schema"])
             .arg(schema)
             .arg("--json"),
     );
     let refusal = parse_stdout_json(&output);
-    assert_eq!(
-        refusal["command_outcome"]["execution"], "not_started",
-        "{refusal}"
-    );
-    assert_eq!(refusal["command_outcome"]["effects"], "none", "{refusal}");
+    assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
+    assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
     assert!(refusal.get("http_status").is_none(), "{refusal}");
     assert!(
         refusal["error"]
             .as_str()
             .unwrap()
-            .contains("`schema apply` is a direct (storage-native) command"),
+            .contains("schema apply is not available for this target kind and scope"),
         "{refusal}"
     );
     assert_eq!(
@@ -359,8 +361,8 @@ fn remote_schema_apply_refuses_branched_cluster_backed_graph() {
         cli()
             .arg("branch")
             .arg("create")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--from")
@@ -404,8 +406,8 @@ query ordered_person($name: String) {
     let json_payload = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -426,8 +428,8 @@ query ordered_person($name: String) {
     let csv = stdout_string(&output_success(
         cli()
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -463,8 +465,8 @@ query insert_person($name: String, $age: I32) {
         cli()
             .arg("branch")
             .arg("list")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--json"),
@@ -475,8 +477,8 @@ query insert_person($name: String, $age: I32) {
         cli()
             .arg("branch")
             .arg("create")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--from")
@@ -491,8 +493,8 @@ query insert_person($name: String, $age: I32) {
         cli()
             .arg("branch")
             .arg("list")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--json"),
@@ -502,8 +504,8 @@ query insert_person($name: String, $age: I32) {
     let changed = parse_stdout_json(&output_success(
         cli()
             .arg("mutate")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -521,8 +523,8 @@ query insert_person($name: String, $age: I32) {
         cli()
             .arg("branch")
             .arg("merge")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("feature")
@@ -537,8 +539,8 @@ query insert_person($name: String, $age: I32) {
     let verify = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -629,17 +631,11 @@ fn assert_merge_delivery_loss_never_replays_committed_effect(statement: bool) {
             vec!["branch".into(), "merge".into(), source.clone()]
         };
         args.extend(
-            [
-                "--server",
-                proxy.origin.as_str(),
-                "--graph",
-                GRAPH_ID,
-                "--json",
-            ]
-            .map(String::from),
+            ["--target", KEYED_SERVER_NAME, "--graph", GRAPH_ID, "--json"].map(String::from),
         );
         let output = if matches!(fault, MergeDeliveryFault::CallerWait) {
             let mut caller = cli_process()
+                .env("OMNIGRAPH_HOME", tls_gateway::anonymous_home(&proxy.origin))
                 .args(&args)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -664,14 +660,20 @@ fn assert_merge_delivery_loss_never_replays_committed_effect(statement: bool) {
             caller.kill().unwrap();
             caller.wait_with_output().unwrap()
         } else {
-            output_failure(cli().args(&args).timeout(Duration::from_secs(15)))
+            output_failure(
+                cli()
+                    .env("OMNIGRAPH_HOME", tls_gateway::anonymous_home(&proxy.origin))
+                    .args(&args)
+                    .timeout(Duration::from_secs(15)),
+            )
         };
         assert!(
             !output.status.success(),
             "{statement}/{fault:?}: lost delivery must not report success"
         );
         if !matches!(fault, MergeDeliveryFault::CallerWait) {
-            assert_eq!(output.status.code(), Some(1), "{statement}/{fault:?}");
+            // A lost delivery leaves effects unknown.
+            assert_eq!(output.status.code(), Some(2), "{statement}/{fault:?}");
         }
         if !output.stdout.is_empty() {
             let error = parse_stdout_json(&output);
@@ -683,9 +685,12 @@ fn assert_merge_delivery_loss_never_replays_committed_effect(statement: bool) {
                 error.get("commit").is_none(),
                 "lost delivery is not success"
             );
-            assert!(
-                error.get("outcome").is_none(),
-                "lost delivery is not success"
+            // A merge's success body names its merge `outcome`; a failure's
+            // `disposition` is the whole command's, and a lost delivery's
+            // effects are unknown.
+            assert_eq!(
+                error["disposition"]["effects"], "unknown",
+                "lost delivery is not success: {error}"
             );
         }
 
@@ -828,8 +833,8 @@ fn remote_commit_delivery_loss_never_replays_committed_effect() {
                 "commit",
                 operation,
                 commit_id,
-                "--server",
-                &proxy.origin,
+                "--target",
+                KEYED_SERVER_NAME,
                 "--graph",
                 GRAPH_ID,
                 "--json",
@@ -837,6 +842,7 @@ fn remote_commit_delivery_loss_never_replays_committed_effect() {
             ];
             let output = if matches!(fault, MergeDeliveryFault::CallerWait) {
                 let mut caller = cli_process()
+                    .env("OMNIGRAPH_HOME", tls_gateway::anonymous_home(&proxy.origin))
                     .args(args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -862,19 +868,25 @@ fn remote_commit_delivery_loss_never_replays_committed_effect() {
                 );
                 output
             } else {
-                output_failure(cli().args(args).timeout(Duration::from_secs(15)))
+                output_failure(
+                    cli()
+                        .env("OMNIGRAPH_HOME", tls_gateway::anonymous_home(&proxy.origin))
+                        .args(args)
+                        .timeout(Duration::from_secs(15)),
+                )
             };
             assert!(!output.status.success(), "{operation}/{fault:?}");
             if !matches!(fault, MergeDeliveryFault::CallerWait) {
-                assert_eq!(output.status.code(), Some(1), "{operation}/{fault:?}");
+                // A lost delivery leaves effects unknown.
+                assert_eq!(output.status.code(), Some(2), "{operation}/{fault:?}");
                 let error = parse_stdout_json(&output);
                 assert!(
                     error.get("error").is_some(),
                     "{operation}/{fault:?}: {error}"
                 );
                 assert_eq!(
-                    error["command_outcome"],
-                    json!({"execution":"unknown", "effects":"unknown", "action":"reconcile"}),
+                    error["disposition"],
+                    json!({"effects":"unknown", "action":"reconcile"}),
                     "{operation}/{fault:?}"
                 );
                 assert!(
@@ -918,7 +930,7 @@ fn remote_commit_delivery_loss_never_replays_committed_effect() {
                 );
             }
             assert_eq!(
-                get_json("commits?branch=main&unpublished=true")["commits"],
+                get_json("commits?branch=main&listing=unpublished")["commits"],
                 json!([])
             );
             let rows = client
@@ -1041,8 +1053,8 @@ fn remote_blob_write_delivery_loss_never_replays_committed_effect() {
             }
             args.extend(
                 [
-                    "--server",
-                    proxy.origin.as_str(),
+                    "--target",
+                    KEYED_SERVER_NAME,
                     "--graph",
                     PARITY_GRAPH_ID,
                     "--json",
@@ -1091,7 +1103,8 @@ fn remote_blob_write_delivery_loss_never_replays_committed_effect() {
                 "{put}/{fault:?}: lost delivery must not report success"
             );
             if !matches!(fault, MergeDeliveryFault::CallerWait) {
-                assert_eq!(output.status.code(), Some(1), "{put}/{fault:?}");
+                // A lost delivery leaves effects unknown.
+                assert_eq!(output.status.code(), Some(2), "{put}/{fault:?}");
             }
             if !output.stdout.is_empty() {
                 let error = parse_stdout_json(&output);
@@ -1218,7 +1231,7 @@ fn remote_deployment_delivery_loss_preserves_owned_completion() {
         // 100 Continue only when admission starts polling this incomplete body;
         // no sleep or production test hook decides when deployment may proceed.
         let held = before_acceptance.then(|| {
-            let url = url::Url::parse(&server.base_url).unwrap();
+            let url = url::Url::parse(&tls_gateway::http_upstream(&server.base_url)).unwrap();
             let mut socket = TcpStream::connect((url.host_str().unwrap(), url.port().unwrap())).unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             socket.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1239,9 +1252,9 @@ fn remote_deployment_delivery_loss_preserves_owned_completion() {
             .envs(operator.env(TOKEN))
             .args(["cluster", "apply", "--config"])
             .arg(cluster.path())
+            .args(["--target"])
+            .fixture_target(&proxy.origin)
             .args([
-                "--server",
-                &proxy.origin,
                 "--deployment-id",
                 &id,
                 "--timeout",
@@ -1335,11 +1348,9 @@ fn remote_deployment_delivery_loss_preserves_owned_completion() {
             parse_stdout_json(&output_success(
                 cli()
                     .envs(operator.env(TOKEN))
+                    .args(["cluster", "status", "--target"])
+                    .fixture_target(&proxy.origin)
                     .args([
-                        "cluster",
-                        "status",
-                        "--server",
-                        &proxy.origin,
                         "--deployment-id",
                         &id,
                         "--wait",
@@ -1424,8 +1435,8 @@ fn remote_branch_delete_removes_branch() {
         cli()
             .arg("branch")
             .arg("create")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--from")
@@ -1438,8 +1449,8 @@ fn remote_branch_delete_removes_branch() {
         cli()
             .arg("branch")
             .arg("delete")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("feature")
@@ -1453,8 +1464,8 @@ fn remote_branch_delete_removes_branch() {
         cli()
             .arg("branch")
             .arg("list")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--json"),
@@ -1486,8 +1497,8 @@ query add_friend($from: String, $to: String) {
         cli()
             .arg("branch")
             .arg("create")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--from")
@@ -1498,8 +1509,8 @@ query add_friend($from: String, $to: String) {
     output_success(
         cli()
             .arg("mutate")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -1514,8 +1525,8 @@ query add_friend($from: String, $to: String) {
     output_success(
         cli()
             .arg("mutate")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -1531,8 +1542,8 @@ query add_friend($from: String, $to: String) {
     let exported = stdout_string(&output_success(
         cli()
             .arg("export")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--branch")
@@ -1556,11 +1567,16 @@ query add_friend($from: String, $to: String) {
             .arg("overwrite")
             .arg("--data")
             .arg(&export_path)
+            .arg("--target")
             .arg(&imported_graph),
     );
 
     let snapshot = parse_stdout_json(&output_success(
-        cli().arg("snapshot").arg(&imported_graph).arg("--json"),
+        cli()
+            .arg("snapshot")
+            .arg("--target")
+            .arg(&imported_graph)
+            .arg("--json"),
     ));
     assert_eq!(
         snapshot["datasets"]
@@ -1586,7 +1602,7 @@ query add_friend($from: String, $to: String) {
     let eve = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--store")
+            .arg("--target")
             .arg(&imported_graph)
             .arg("--query")
             .arg(fixture("test.gq"))
@@ -1616,9 +1632,9 @@ fn remote_ingest_creates_review_branch_and_keeps_it_readable() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("replace")
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--data")
@@ -1634,7 +1650,7 @@ fn remote_ingest_creates_review_branch_and_keeps_it_readable() {
     assert_eq!(ingest_payload["branch_created"], true);
     assert!(ingest_payload["commit"]["graph_commit_id"].is_string());
     assert!(ingest_payload["commit"]["graph_manifest_version"].is_number());
-    assert_eq!(ingest_payload["mode"], "merge");
+    assert_eq!(ingest_payload["mode"], "replace");
     assert_eq!(ingest_payload["nodes"][0]["name"], "Person");
     assert_eq!(ingest_payload["nodes"][0]["entities_loaded"], 2);
     assert_eq!(ingest_payload["total_entities"], 2);
@@ -1642,8 +1658,8 @@ fn remote_ingest_creates_review_branch_and_keeps_it_readable() {
     let feature_snapshot = parse_stdout_json(&output_success(
         cli()
             .arg("snapshot")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--branch")
@@ -1655,8 +1671,8 @@ fn remote_ingest_creates_review_branch_and_keeps_it_readable() {
     let zoe = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -1691,12 +1707,12 @@ fn remote_load_round_trips_and_requires_from_for_new_branches() {
     let failure = output_failure(
         cli()
             .arg("load")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&extra)
             .arg("--branch")
@@ -1707,24 +1723,37 @@ fn remote_load_round_trips_and_requires_from_for_new_branches() {
         "error should name the missing branch"
     );
 
-    // With --from, the remote load forks and lands the rows.
-    let payload = parse_stdout_json(&output_success(
-        cli()
+    let load_from_main = || {
+        let mut command = cli();
+        command
             .arg("load")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&extra)
             .arg("--branch")
             .arg("feature-load")
             .arg("--from")
             .arg("main")
-            .arg("--json"),
-    ));
+            .arg("--json");
+        command
+    };
+
+    // Checking a proposed fork validates the rows against the base. Only
+    // the subsequent load can create the branch and publish the rows.
+    let check = parse_stdout_json(&output_success(load_from_main().arg("--check")));
+    assert_eq!(check["status"], "checked");
+    assert_eq!(check["branch"], "feature-load");
+    assert_eq!(check["base_branch"], "main");
+    assert_eq!(check["branch_created"], false);
+    assert_eq!(check["total_entities"], 1);
+    assert!(check["commit"].is_null());
+
+    let payload = parse_stdout_json(&output_success(&mut load_from_main()));
     assert_eq!(payload["branch"], "feature-load");
     assert_eq!(payload["base_branch"], "main");
     assert_eq!(payload["branch_created"], true);
@@ -1737,8 +1766,8 @@ fn remote_load_round_trips_and_requires_from_for_new_branches() {
     let snapshot = parse_stdout_json(&output_success(
         cli()
             .arg("snapshot")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--branch")
@@ -1757,8 +1786,8 @@ fn remote_ingest_reuses_existing_branch_and_merges_updates() {
         cli()
             .arg("branch")
             .arg("create")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--from")
@@ -1767,7 +1796,7 @@ fn remote_ingest_reuses_existing_branch_and_merges_updates() {
     );
 
     let temp = tempfile::tempdir().unwrap();
-    let ingest_data = temp.path().join("system-remote-ingest-merge.jsonl");
+    let ingest_data = temp.path().join("system-remote-ingest-upsert.jsonl");
     fs::write(
         &ingest_data,
         r#"{"type":"Person","data":{"name":"Bob","age":26}}
@@ -1779,9 +1808,9 @@ fn remote_ingest_reuses_existing_branch_and_merges_updates() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("upsert")
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--data")
@@ -1795,7 +1824,7 @@ fn remote_ingest_reuses_existing_branch_and_merges_updates() {
     assert_eq!(ingest_payload["branch"], "feature-ingest");
     assert_eq!(ingest_payload["base_branch"], "missing-base");
     assert_eq!(ingest_payload["branch_created"], false);
-    assert_eq!(ingest_payload["mode"], "merge");
+    assert_eq!(ingest_payload["mode"], "upsert");
     assert_eq!(ingest_payload["nodes"][0]["name"], "Person");
     assert_eq!(ingest_payload["nodes"][0]["entities_loaded"], 2);
     assert_eq!(ingest_payload["total_entities"], 2);
@@ -1803,8 +1832,8 @@ fn remote_ingest_reuses_existing_branch_and_merges_updates() {
     let bob = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -1822,8 +1851,8 @@ fn remote_ingest_reuses_existing_branch_and_merges_updates() {
     let zoe = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -1870,8 +1899,8 @@ query insert_person($name: String, $age: I32) {
             cli()
                 .envs(server.credential("team-token"))
                 .arg("snapshot")
-                .arg("--server")
-                .arg(&server.base_url)
+                .arg("--target")
+                .fixture_target(&server.base_url)
                 .arg("--graph")
                 .arg(GRAPH_ID)
                 .arg("--json"),
@@ -1881,14 +1910,16 @@ query insert_person($name: String, $age: I32) {
     assert_eq!(snapshot["graph_branch"], "main");
 
     // Authentication and policy refuse before admission or staging, so the CLI
-    // reports a write that never started and leaves no reconciliation to do.
+    // reports a write that never started and leaves no reconciliation to do: a
+    // credential to fix, or a policy to read again.
     let refused_before_effects = |output: &std::process::Output, status: u16| {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let body = parse_stdout_json(output);
         assert_eq!(body["http_status"], status, "{body}");
+        let action = if status == 401 { "fix" } else { "refresh" };
         assert_eq!(
-            body["command_outcome"],
-            serde_json::json!({"execution":"not_started","effects":"none","action":"refresh"}),
+            body["disposition"],
+            serde_json::json!({"effects":"none","action":action}),
             "{body}"
         );
         body
@@ -1899,8 +1930,8 @@ query insert_person($name: String, $age: I32) {
         cli()
             .envs(server.credential("team-token"))
             .arg("mutate")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -1930,8 +1961,8 @@ query insert_person($name: String, $age: I32) {
         cli()
             .envs(server.credential("team-token"))
             .arg("load")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--data")
@@ -1950,8 +1981,8 @@ query insert_person($name: String, $age: I32) {
         cli()
             .envs(server.credential("unknown-token"))
             .arg("mutate")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -1972,8 +2003,8 @@ query insert_person($name: String, $age: I32) {
             .envs(server.credential("team-token"))
             .arg("branch")
             .arg("create")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--from")
@@ -1988,8 +2019,8 @@ query insert_person($name: String, $age: I32) {
         cli()
             .envs(server.credential("team-token"))
             .arg("mutate")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -2010,8 +2041,8 @@ query insert_person($name: String, $age: I32) {
             .envs(server.credential("team-token"))
             .arg("branch")
             .arg("delete")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("feature")
@@ -2030,8 +2061,8 @@ query insert_person($name: String, $age: I32) {
             .envs(server.credential("team-token"))
             .arg("branch")
             .arg("merge")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("feature")
@@ -2055,8 +2086,8 @@ query insert_person($name: String, $age: I32) {
             .envs(server.credential("admin-token"))
             .arg("branch")
             .arg("merge")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("feature")
@@ -2103,8 +2134,8 @@ query insert_person($name: String, $age: I32) {
         cli()
             .envs(server.credential("team-token"))
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--query")
@@ -2118,7 +2149,7 @@ query insert_person($name: String, $age: I32) {
     assert_eq!(verify["rows"][0]["p.name"], "PolicyRemote");
 }
 
-// ─── MR-668 PR 8 — omnigraph graphs list end-to-end ────────────────────────
+// ─── omnigraph graphs list end-to-end ──────────────────────────────────────
 
 /// Multi-graph server + CLI `omnigraph graphs list` end-to-end (RFC-011
 /// cluster-only serving).
@@ -2126,9 +2157,9 @@ query insert_person($name: String, $age: I32) {
 /// Steps:
 ///   1. Build a converged cluster serving one graph `alpha` with a
 ///      server-scoped policy granting `act-admin` the `graph_list` action.
-///   2. Spawn the server with `--cluster` + a bearer-token map.
-///   3. `omnigraph graphs list --server <url>` (admin token) — expect `alpha`.
-///   4. Addressing the server via `--server <url>` with NO `--graph` errors and
+///   2. Spawn the server with `--target` + a bearer-token map.
+///   3. `omnigraph graphs list --target <url>` (admin token) — expect `alpha`.
+///   4. Addressing the server via `--target <url>` with NO `--graph` errors and
 ///      lists the candidate graphs (RFC-011 D7).
 ///
 /// Runs real server processes over loopback in the ordinary workspace gate.
@@ -2163,8 +2194,8 @@ fn graphs_list_against_multi_graph_server() {
             .envs(server.credential("admin-token"))
             .arg("graphs")
             .arg("list")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--json"),
     ));
     let ids: Vec<&str> = payload["graphs"]
@@ -2175,14 +2206,13 @@ fn graphs_list_against_multi_graph_server() {
         .collect();
     assert_eq!(ids, vec!["alpha"]);
 
-    // RFC-011 D7: addressing the multi-graph server via `--server <url>` with no
-    // `--graph` errors and lists the candidate graphs (the resolver probes
-    // GET /graphs; the server's keyed token authorizes it).
+    // Target resolution requires explicit graph selection without discovering
+    // a candidate or changing the destination from the server inventory.
     let no_graph = cli()
         .envs(server.credential("admin-token"))
         .arg("query")
-        .arg("--server")
-        .arg(&server.base_url)
+        .arg("--target")
+        .fixture_target(&server.base_url)
         .arg("-e")
         .arg("query q { match { $p: Person { name: \"x\" } } return { $p.name } }")
         .output()
@@ -2193,8 +2223,8 @@ fn graphs_list_against_multi_graph_server() {
     );
     let stderr = String::from_utf8_lossy(&no_graph.stderr);
     assert!(
-        stderr.contains("alpha") && stderr.contains("--graph <id>"),
-        "expected a candidate-listing error naming alpha; got: {stderr}"
+        stderr.contains("graph_required") && stderr.contains("--graph ID"),
+        "expected an explicit graph selection error; got: {stderr}"
     );
 
     drop(server);
@@ -2213,8 +2243,8 @@ fn mutate_if_commit_lost_cas_exits_4_issue_365() {
     fn mutate_cmd(base_url: &str, name: &str, if_commit: Option<&str>) -> std::process::Output {
         let mut cmd = cli();
         cmd.arg("mutate")
-            .arg("--server")
-            .arg(base_url)
+            .arg("--target")
+            .fixture_target(base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("-e")
@@ -2236,8 +2266,8 @@ fn mutate_if_commit_lost_cas_exits_4_issue_365() {
     let read = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("-e")
@@ -2272,16 +2302,16 @@ fn mutate_if_commit_lost_cas_exits_4_issue_365() {
     assert_eq!(body["precondition_failure"]["expected"], json!(stale_id));
     assert_eq!(body["http_status"], 412);
     assert_eq!(
-        body["command_outcome"],
-        json!({"execution":"not_started","effects":"none","action":"refresh"})
+        body["disposition"],
+        json!({"effects":"none","action":"refresh"})
     );
 
     // An id from a fresh read passes with exit 0.
     let read = parse_stdout_json(&output_success(
         cli()
             .arg("query")
-            .arg("--server")
-            .arg(&server.base_url)
+            .arg("--target")
+            .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("-e")
@@ -2304,10 +2334,9 @@ fn mutate_if_commit_lost_cas_exits_4_issue_365() {
     drop(server);
 }
 
-/// A Unix-domain socket in front of the server carries every CLI data path:
-/// a JSON read, a mutation, the raw NDJSON load body, the streamed export
-/// response and Blob delivery. Each command reaches the server through the
-/// socket, and reads over it match the same reads over TCP.
+/// Every credential-bearing data path refuses Unix transport before connecting;
+/// the same JSON read, mutation, NDJSON load, export and Blob delivery remain
+/// exercised through the supported TLS gateway.
 #[cfg(unix)]
 #[test]
 fn remote_unix_socket_serves_query_mutate_load_export_and_blob_get_issue_979() {
@@ -2323,7 +2352,9 @@ fn remote_unix_socket_serves_query_mutate_load_export_and_blob_get_issue_979() {
         )],
     );
     let gateway = UnixGateway::new(&server.base_url);
-    let socket = gateway.url();
+    // Keep the space-bearing socket fixture, but use a valid escaped URL so
+    // refusal exercises the transport rule rather than URL lexical validation.
+    let socket = gateway.url().replace(' ', "%20");
     let socket_operator = KeyedServer::new(&socket);
     let served = |server_url: &str, args: &[&str]| {
         let credential = if server_url == socket {
@@ -2333,22 +2364,25 @@ fn remote_unix_socket_serves_query_mutate_load_export_and_blob_get_issue_979() {
         };
         let mut command = cli();
         command.envs(credential).args(args).args([
-            "--server",
-            server_url,
+            "--target",
+            KEYED_SERVER_NAME,
             "--graph",
             PARITY_GRAPH_ID,
         ]);
         command
     };
-    let mut connections = 0;
-    let mut over_socket = |args: &[&str]| {
-        let output = output_success(&mut served(&socket, args));
-        assert!(
-            gateway.connections() > connections,
-            "{args:?} did not reach the server through the socket"
+    let over_socket = |args: &[&str]| {
+        // Credential-bearing Unix routes are refused by the clean-slate grammar.
+        // Exercise every original body/stream path over the supported TLS route.
+        let refused = output_failure(&mut served(&socket, args));
+        let diagnostic = format!(
+            "{}{}",
+            stdout_string(&refused),
+            String::from_utf8_lossy(&refused.stderr)
         );
-        connections = gateway.connections();
-        output
+        assert!(diagnostic.contains("HTTPS"), "{args:?}: {diagnostic}");
+        assert_eq!(gateway.connections(), 0);
+        output_success(&mut served(&server.base_url, args))
     };
 
     let read = [
@@ -2384,7 +2418,7 @@ fn remote_unix_socket_serves_query_mutate_load_export_and_blob_get_issue_979() {
     let load = parse_stdout_json(&over_socket(&[
         "load",
         "--mode",
-        "merge",
+        "replace",
         "--data",
         rows.to_str().unwrap(),
         "--json",

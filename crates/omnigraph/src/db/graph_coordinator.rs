@@ -12,11 +12,13 @@ use super::commit_graph::{
     CommitGraph, FirstParentPage, GraphCommit, HistoryCache, Lineage,
     graph_commit_from_manifest_row,
 };
+#[cfg(any(test, feature = "failpoints"))]
+use super::manifest::DatasetUpdate;
 use super::manifest::{
-    BranchRecords, CapturedManifestProbe, CommitBuffer, DatasetUpdate, ExpectedTableVersions,
+    BranchRecords, CapturedManifestProbe, ClaimPublication, CommitBuffer, ExpectedTableVersions,
     GenesisManifestAttempt, GraphHeadExpectation, HistoryRecord, HistoryReleaseBytes,
     LineageIntent, ManifestChange, ManifestCoordinator, ManifestIncarnation, ManifestInitError,
-    PublishPrecondition, SchemaContractRow, UnattachedCommit, UnattachedIntent,
+    PublishPrecondition, RefreshOutcome, SchemaContractRow, UnattachedCommit, UnattachedIntent,
     UnattachedWriteBase, UnpublishedCommit, UnpublishedMergeInputs,
 };
 use super::omnigraph::normalize_branch_name;
@@ -110,6 +112,20 @@ pub(crate) struct GraphCoordinator {
     bound_branch: Option<String>,
 }
 
+/// An operation-local copy of the exact immutable view: table state and head
+/// copied (O(tables)), history cache and Lance session shared; a publish or
+/// refresh runs on the copy and installs it (`Omnigraph::install_coordinator`).
+impl Clone for GraphCoordinator {
+    fn clone(&self) -> Self {
+        Self {
+            root_uri: self.root_uri.clone(),
+            storage: Arc::clone(&self.storage),
+            manifest: self.manifest.capture(),
+            bound_branch: self.bound_branch.clone(),
+        }
+    }
+}
+
 /// What a merge reads of one captured branch beside its write transaction: the
 /// captured head's record, the buffer of the `__manifest` version that holds
 /// it, and the commit graph that can load that exact head's lineage if needed.
@@ -140,6 +156,9 @@ impl CapturedLineage {
 pub(crate) struct CommitState {
     pub commit: GraphCommit,
     pub snapshot: Snapshot,
+    /// First parents held by another manifest version that supplied the
+    /// record. Kept only for this read, never in the fingerprint cache.
+    pub buffer: Option<CommitBuffer>,
 }
 
 decide_seam! {
@@ -163,7 +182,7 @@ impl GraphCoordinator {
         let root = normalize_root_uri(root_uri)?;
         // The genesis graph commit is folded into the manifest init write, so
         // `__manifest` is the single source of graph lineage from version one
-        // (RFC-013 Phase 7).
+        // (RFC-013).
         ManifestCoordinator::init_commit(&root, catalog, contract, control_session, attempt).await
     }
 
@@ -311,7 +330,20 @@ impl GraphCoordinator {
             }
             None => Self::open_with_session(self.root_uri(), storage, &session).await?,
         };
-        Ok(sibling.sharing_history(self.history().clone()))
+        Ok(sibling
+            .with_writer_admission(self.writer_admission())
+            .sharing_history(self.history().clone()))
+    }
+
+    pub(crate) fn writer_admission(&self) -> Option<u64> {
+        self.manifest.writer_admission()
+    }
+
+    pub(crate) fn with_writer_admission(mut self, generation: Option<u64>) -> Self {
+        if let Some(generation) = generation {
+            self.manifest.bind_writer_admission(generation);
+        }
+        self
     }
 
     /// This coordinator reading settled commits through `history`.
@@ -328,12 +360,7 @@ impl GraphCoordinator {
     /// state and the head are copied; the history cache and the Lance session
     /// are shared. Callers must first probe the complete manifest incarnation.
     pub(crate) fn capture_for_branch_control(&self) -> Self {
-        Self {
-            root_uri: self.root_uri.clone(),
-            storage: Arc::clone(&self.storage),
-            manifest: self.manifest.capture(),
-            bound_branch: self.bound_branch.clone(),
-        }
+        self.clone()
     }
 
     pub fn root_uri(&self) -> &str {
@@ -357,6 +384,15 @@ impl GraphCoordinator {
     /// is deleted and recreated.
     pub(crate) async fn branch_identifier(&self) -> Result<lance::dataset::refs::BranchIdentifier> {
         self.manifest.branch_identifier().await
+    }
+
+    /// The identifier of `branch`'s live row on the main this coordinator
+    /// holds, at or above the branch-row stamp; `None` when no row is live.
+    pub(crate) fn live_row_identifier(
+        &self,
+        branch: &str,
+    ) -> Result<Option<lance::dataset::refs::BranchIdentifier>> {
+        self.manifest.live_row_identifier(branch)
     }
 
     /// The exact head of the active branch: the head commit when this branch
@@ -393,13 +429,31 @@ impl GraphCoordinator {
 
     /// Install the latest version of the branch's `__manifest`: the table
     /// state and the head, from one read of that version.
-    pub async fn refresh(&mut self) -> Result<()> {
+    pub async fn refresh(&mut self) -> Result<RefreshOutcome> {
         self.manifest.refresh().await
     }
 
     pub(crate) async fn probe_latest_incarnation(&self) -> Result<ManifestIncarnation> {
         crate::instrumentation::record_probe();
         self.manifest.probe_latest_incarnation().await
+    }
+
+    /// Whether the head this coordinator holds is the branch's latest: no
+    /// request while this process holds the branch, whose head no other
+    /// process can move, and the probe otherwise.
+    pub(crate) async fn head_is_current(&self) -> Result<bool> {
+        if let Some(landed) = self.manifest.held_writer_version() {
+            return Ok(self.manifest.version() >= landed);
+        }
+        let held = self.manifest_incarnation();
+        Ok(self.probe_latest_incarnation().await?.matches(&held))
+    }
+
+    /// The version of this process's last publication on this branch while
+    /// it holds the branch with that publication on record, so
+    /// [`Self::head_is_current`] answers without a probe.
+    pub(crate) fn held_head(&self) -> Option<u64> {
+        self.manifest.held_writer_version()
     }
 
     /// The lineage of the head this coordinator holds. Every operation that
@@ -480,6 +534,61 @@ impl GraphCoordinator {
         self.manifest.held_commit(commit_id).is_some()
     }
 
+    /// Prove a bounded interval ending at the admitted commit. Use the
+    /// buffer that supplied it, or the captured coordinator's for a held
+    /// or settled commit. A merge can archive the source while its common
+    /// base remains buffered on the target. Exact parent IDs connect them.
+    pub(crate) async fn descends_in_interval(
+        &self,
+        commit: &GraphCommit,
+        buffer: Option<&CommitBuffer>,
+        ancestor: &str,
+        generation: u64,
+        max_distance: u64,
+    ) -> Result<bool> {
+        let distance = commit.generation.saturating_sub(generation);
+        if !commit.published || distance == 0 || distance > max_distance {
+            return Ok(false);
+        }
+        let parents = buffer.unwrap_or_else(|| self.manifest.buffer()).commits();
+        let start = parents.partition_point(|row| row.generation < generation);
+        let end = parents.partition_point(|row| row.generation < commit.generation);
+        CommitGraph::from_commit(
+            self.root_uri(),
+            self.manifest.control_session(),
+            commit.clone(),
+            &parents[start..end],
+            self.history().clone(),
+        )
+        .descends_linearly_from(
+            &commit.graph_commit_id,
+            ancestor,
+            Some(generation),
+            // Include the base itself, never a full page below it.
+            distance as usize + 1,
+        )
+        .await
+    }
+
+    /// Whether `descendant`, a commit of this coordinator's branch, descends
+    /// from `commit_id` through first parents with no merge commit after it:
+    /// the head and the buffered commits answer with no read,
+    /// [`descends_linearly_from_in`] walks the chain below them.
+    pub(crate) async fn descends_linearly_from(
+        &self,
+        descendant: &str,
+        commit_id: &str,
+        generation: u64,
+    ) -> Result<bool> {
+        descends_linearly_from_in(
+            &self.manifest.commit_graph(),
+            descendant,
+            commit_id,
+            Some(generation),
+        )
+        .await
+    }
+
     pub async fn branch_list(&self) -> Result<Vec<String>> {
         self.manifest.list_graph_branches().await
     }
@@ -494,7 +603,9 @@ impl GraphCoordinator {
         self.manifest.native_branch()
     }
 
-    pub(crate) async fn branch_create(&mut self, name: &str) -> Result<()> {
+    /// Create `name` from the `__manifest` version this coordinator holds and
+    /// return the commit the new branch starts at: that version's head.
+    pub(crate) async fn branch_create(&mut self, name: &str) -> Result<String> {
         let branch = normalize_branch_name(name)?
             .ok_or_else(|| OmniError::manifest("cannot create branch 'main'".to_string()))?;
 
@@ -502,23 +613,45 @@ impl GraphCoordinator {
         // it in two physical phases (shallow clone, then BranchContents); the
         // manifest coordinator classifies/reclaims a clone-only zombie before
         // a bounded retry. No graph-lineage branch is created or rolled back.
-        self.manifest.create_branch(&branch).await
+        self.manifest
+            .create_branch(&branch, self.storage.binding().as_ref())
+            .await?;
+        Ok(self.manifest.head().graph_commit_id.clone())
     }
 
-    /// Delete the branch represented by an operation-local post-gate capture.
-    ///
-    /// The disposable coordinator may be bound to `name`. Its captured BranchIdentifier fences
-    /// delete/recreate ABA; the caller discards this coordinator after the
-    /// native authority change.
-    pub(crate) async fn branch_delete_captured(
+    /// Create `name` at the published commit `record` names, which this
+    /// coordinator's branch incarnation wrote: the new branch's first
+    /// `__manifest` version is a clone of the version that published it.
+    pub(crate) async fn branch_create_at(
+        &mut self,
+        name: &str,
+        record: &HistoryRecord,
+    ) -> Result<()> {
+        let branch = normalize_branch_name(name)?
+            .ok_or_else(|| OmniError::manifest("cannot create branch 'main'".to_string()))?;
+        self.manifest
+            .create_branch_at(
+                &branch,
+                record.commit.graph_manifest_version,
+                &record.commit.graph_commit_id,
+                self.storage.binding().as_ref(),
+            )
+            .await
+    }
+
+    /// Delete through main's registration and the captured target publisher.
+    pub(crate) async fn branch_delete_through_rows(
         &mut self,
         name: &str,
         expected_identifier: &lance::dataset::refs::BranchIdentifier,
+        expected_head: Option<&str>,
+        held: Option<&GraphCoordinator>,
     ) -> Result<()> {
         let branch = normalize_branch_name(name)?
             .ok_or_else(|| OmniError::manifest("cannot delete branch 'main'".to_string()))?;
+        let chain = held.map(|held| held.manifest.publisher());
         self.manifest
-            .delete_branch_with_expected(&branch, expected_identifier)
+            .delete_branch_through(&branch, expected_identifier, expected_head, chain)
             .await
     }
 
@@ -526,11 +659,11 @@ impl GraphCoordinator {
         &self,
         graph_manifest_version: u64,
     ) -> Result<Snapshot> {
-        ManifestCoordinator::snapshot_at_in(
+        ManifestCoordinator::snapshot_at_with_session(
             self.root_uri(),
             self.current_branch(),
             graph_manifest_version,
-            self.history(),
+            &self.manifest.control_session(),
         )
         .await
         .map(Snapshot::wrap)
@@ -539,35 +672,13 @@ impl GraphCoordinator {
     pub async fn resolve_snapshot_id(&self, branch: &str) -> Result<SnapshotId> {
         let normalized = normalize_branch_name(branch)?;
         let opened;
-        let coordinator = if normalized.as_deref() == self.current_branch()
-            && self
-                .probe_latest_incarnation()
-                .await?
-                .matches(&self.manifest_incarnation())
-        {
-            self
-        } else {
-            opened = match normalized.as_deref() {
-                Some(branch) => {
-                    GraphCoordinator::open_branch_with_session(
-                        self.root_uri(),
-                        branch,
-                        Arc::clone(&self.storage),
-                        &self.manifest.control_session(),
-                    )
-                    .await?
-                }
-                None => {
-                    GraphCoordinator::open_with_session(
-                        self.root_uri(),
-                        Arc::clone(&self.storage),
-                        &self.manifest.control_session(),
-                    )
-                    .await?
-                }
+        let coordinator =
+            if normalized.as_deref() == self.current_branch() && self.head_is_current().await? {
+                self
+            } else {
+                opened = self.open_sibling(normalized.as_deref()).await?;
+                &opened
             };
-            &opened
-        };
 
         Ok(coordinator
             .effective_graph_head()
@@ -607,7 +718,9 @@ impl GraphCoordinator {
                 })
             }
             ReadTarget::Snapshot(snapshot_id) => {
-                let CommitState { commit, snapshot } = self.commit_state(snapshot_id).await?;
+                let CommitState {
+                    commit, snapshot, ..
+                } = self.commit_state(snapshot_id).await?;
                 Ok(ResolvedTarget {
                     requested: target.clone(),
                     branch: commit.graph_branch.clone(),
@@ -619,43 +732,125 @@ impl GraphCoordinator {
         }
     }
 
+    /// The state of a settled commit, from the `table` rows of its record,
+    /// admitted by [`admit_commit`] against every live branch.
+    async fn settled_commit_state(
+        &self,
+        control_session: &Arc<lance::session::Session>,
+        record: HistoryRecord,
+        buffer: Option<CommitBuffer>,
+        snapshot_id: &SnapshotId,
+    ) -> Result<CommitState> {
+        let root_uri = self.root_uri();
+        let retired = Box::pin(admit_commit(
+            root_uri,
+            control_session,
+            &record.commit,
+            Retention::LiveBranches(self),
+            snapshot_id.as_str(),
+        ))
+        .await?;
+        let mut snapshot = Snapshot::wrap(record.snapshot(root_uri, control_session)?);
+        if retired {
+            snapshot = snapshot.retired_incarnation();
+        }
+        Ok(CommitState {
+            commit: graph_commit_from_manifest_row(record.commit),
+            snapshot,
+            buffer,
+        })
+    }
+
+    /// Whether the history of a live branch (main first) reaches `commit_id`
+    /// through parents and merged parents. Read only when a commit's writing
+    /// incarnation is gone, so the live-branch read pays nothing for it.
+    async fn retained_by_live_branch(&self, commit_id: &str) -> Result<bool> {
+        let mut branches = vec![None];
+        branches.extend(self.all_branches().await?.into_iter().map(Some));
+        for branch in branches {
+            let other = self.open_sibling(branch.as_deref()).await?;
+            let lineage = other.lineage().await?;
+            let mut seen = std::collections::HashSet::new();
+            let mut pending = vec![lineage.head().graph_commit_id.clone()];
+            while let Some(id) = pending.pop() {
+                if id == commit_id {
+                    return Ok(true);
+                }
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                if let Some(commit) = lineage.get_commit(&id) {
+                    pending.extend(commit.parent_commit_id.clone());
+                    pending.extend(commit.merged_parent_commit_id.clone());
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// The commit `snapshot_id` names and the graph as of it, from its record:
-    /// held by this coordinator, else in `__history`, else in a live branch.
-    /// Refused once the branch incarnation that wrote it is not live.
-    async fn commit_state(&self, snapshot_id: &SnapshotId) -> Result<CommitState> {
+    /// held by this coordinator, else on the branch a lookup last found its
+    /// block on, else in `__history`, else in a live branch. A retired
+    /// writer incarnation is read only through [`admit_commit`].
+    pub(crate) async fn commit_state(&self, snapshot_id: &SnapshotId) -> Result<CommitState> {
         let session = self.manifest.control_session();
         let id = snapshot_id.as_str();
         if self.exact_graph_head().as_deref() == Some(id) {
-            ManifestCoordinator::ensure_incarnation_live(
+            // The captured head is retention only while this branch is still
+            // that incarnation; a retired writer goes through the one door.
+            let retired = Box::pin(admit_commit(
                 self.root_uri(),
                 &session,
                 self.manifest.head(),
-            )
+                Retention::LiveBranches(self),
+                id,
+            ))
             .await?;
+            let mut snapshot = self.snapshot();
+            if retired {
+                snapshot = snapshot.retired_incarnation();
+            }
             return Ok(CommitState {
                 commit: self.head_commit(),
-                snapshot: self.snapshot(),
+                buffer: None,
+                snapshot,
             });
         }
-        let record = match self.manifest.held_record(id) {
-            Some(record) => Some(record),
+        let located = match self.manifest.held_record(id) {
+            Some(record) => Some((record, None)),
+            // The order of `record_held_elsewhere`, written out: awaiting
+            // that method here (or `published_record`), even boxed or behind
+            // a trait object, overflows the compiler's query depth limit in
+            // the cluster crate's `bootstrap_serving` from a clean build.
+            // `resolve_commit` writes the same order; a new step goes in all
+            // three.
             None => match self
-                .history()
-                .read_record(self.root_uri(), &session, id)
+                .manifest
+                .record_in_hinted_branch_with_buffer(id)
                 .await?
             {
-                Some(record) => Some(record),
-                None => self.record_in_live_branches(id).await?,
+                Some((record, buffer)) => Some((record, Some(buffer))),
+                None => match self
+                    .history()
+                    .read_record(self.root_uri(), &session, id)
+                    .await?
+                {
+                    Some(record) => Some((record, None)),
+                    None => self.record_in_live_branches(id).await?,
+                },
             },
         };
-        match record {
-            Some(record) => settled_commit_state(self.root_uri(), &session, record).await,
+        match located {
+            Some((record, buffer)) => {
+                Box::pin(self.settled_commit_state(&session, record, buffer, snapshot_id)).await
+            }
             None => {
                 if let Some(candidate) = self.unpublished_commit(id).await? {
                     candidate.require_readable()?;
                     return Ok(CommitState {
                         commit: candidate.graph_commit(),
-                        snapshot: Snapshot::wrap(candidate.snapshot(self.root_uri())?),
+                        buffer: None,
+                        snapshot: Snapshot::wrap(candidate.snapshot(self.root_uri(), &session)?),
                     });
                 }
                 match self.unattached_commit(id).await? {
@@ -663,12 +858,51 @@ impl GraphCoordinator {
                         candidate.require_readable()?;
                         Ok(CommitState {
                             commit: candidate.graph_commit(),
-                            snapshot: Snapshot::wrap(candidate.snapshot(self.root_uri())?),
+                            buffer: None,
+                            snapshot: Snapshot::wrap(
+                                candidate.snapshot(self.root_uri(), &session)?,
+                            ),
                         })
                     }
                     None => Err(commit_not_found(snapshot_id)),
                 }
             }
+        }
+    }
+
+    /// The record of the published commit `id`: held by this coordinator,
+    /// else on the branch a lookup last found its block on, else in
+    /// `__history`, else in a live branch. `None` for an id no published
+    /// commit has.
+    pub(crate) async fn published_record(&self, id: &str) -> Result<Option<HistoryRecord>> {
+        if let Some(record) = self.manifest.held_record(id) {
+            return Ok(Some(record));
+        }
+        self.record_held_elsewhere(id).await
+    }
+
+    /// The record of a published commit this coordinator does not hold: on
+    /// the branch a lookup last found a commit of its history block on, else
+    /// in `__history`, else in a live branch. The first answers a branch's
+    /// commits read one after another, as a history list or a review does,
+    /// with one branch scan instead of a scan of every live branch each.
+    /// `commit_state` and `resolve_commit` write the same order out; a new
+    /// step goes in all three.
+    async fn record_held_elsewhere(&self, id: &str) -> Result<Option<HistoryRecord>> {
+        if let Some(record) = self.manifest.record_in_hinted_branch(id).await? {
+            return Ok(Some(record));
+        }
+        let session = self.manifest.control_session();
+        match self
+            .history()
+            .read_record(self.root_uri(), &session, id)
+            .await?
+        {
+            Some(record) => Ok(Some(record)),
+            None => Ok(self
+                .record_in_live_branches(id)
+                .await?
+                .map(|(record, _)| record)),
         }
     }
 
@@ -698,18 +932,30 @@ impl GraphCoordinator {
     /// The record of a commit a read of `__history` did not find: held by the
     /// latest `__manifest` version of a live branch, the bound one first,
     /// else appended to `__history` since, which a second read finds.
-    async fn record_in_live_branches(&self, id: &str) -> Result<Option<HistoryRecord>> {
-        if let Some(record) = self.manifest.record_in_live_branches(id).await? {
-            return Ok(Some(record));
+    async fn record_in_live_branches(
+        &self,
+        id: &str,
+    ) -> Result<Option<(HistoryRecord, Option<CommitBuffer>)>> {
+        if let Some((record, buffer)) = self
+            .manifest
+            .record_in_live_branches_with_buffer(id)
+            .await?
+        {
+            return Ok(Some((record, Some(buffer))));
         }
-        self.history()
+        Ok(self
+            .history()
             .read_record(self.root_uri(), &self.manifest.control_session(), id)
-            .await
+            .await?
+            .map(|record| (record, None)))
     }
 
     /// The commit `snapshot_id` names: the head of the active branch or a
-    /// commit its `__manifest` buffers, a settled commit of `__history`, or
-    /// what [`Self::record_in_live_branches`] finds.
+    /// commit its `__manifest` buffers, a commit buffered on the branch a
+    /// lookup last found its block on, a settled commit of `__history`, or
+    /// what [`Self::record_in_live_branches`] finds. The order after the
+    /// held commits is `record_held_elsewhere`'s, which `commit_state` also
+    /// writes out; a new step goes in all three.
     pub async fn resolve_commit(&self, snapshot_id: &SnapshotId) -> Result<GraphCommit> {
         let id = snapshot_id.as_str();
         if let Some(commit) = self.manifest.held_commit(id) {
@@ -717,6 +963,9 @@ impl GraphCoordinator {
         }
         if let Some(commit) = self.history().get_commit(id) {
             return Ok(commit);
+        }
+        if let Some(record) = self.manifest.record_in_hinted_branch(id).await? {
+            return Ok(graph_commit_from_manifest_row(record.commit));
         }
         let session = self.manifest.control_session();
         if let Some(commit) = self
@@ -726,7 +975,7 @@ impl GraphCoordinator {
         {
             return Ok(graph_commit_from_manifest_row(commit));
         }
-        if let Some(record) = self.record_in_live_branches(id).await? {
+        if let Some((record, _)) = self.record_in_live_branches(id).await? {
             return Ok(graph_commit_from_manifest_row(record.commit));
         }
         if let Some(candidate) = self.unpublished_commit(id).await? {
@@ -788,16 +1037,8 @@ impl GraphCoordinator {
         // fences cursor ABA. This is the identifier captured with the head and
         // lineage above, never a fresh ref read that could name a replacement.
         let witness = match self.current_branch() {
-            None => crate::changes::token::hashed_identity("branch:main"),
-            Some(_) => {
-                let identifier = self.branch_identifier().await?;
-                let encoded = serde_json::to_string(&identifier).map_err(|error| {
-                    OmniError::manifest_internal(format!(
-                        "failed to encode Lance branch identifier: {error}"
-                    ))
-                })?;
-                crate::changes::token::hashed_identity(&encoded)
-            }
+            None => branch_witness(None)?,
+            Some(_) => branch_witness(Some(&self.branch_identifier().await?))?,
         };
         // One walk finds genesis AND builds the forward first-parent child
         // index (chain member → its unique on-chain child), so a poll can walk
@@ -850,7 +1091,10 @@ impl GraphCoordinator {
     /// each immutable table identity matches what the caller observed before
     /// writing; the diagnostic alias is checked as part of the expectation.
     /// Mismatches surface as `OmniError::Manifest` with
-    /// `ManifestConflictDetails::PublishedDatasetVersionMismatch`.
+    /// `ManifestConflictDetails::PublishedDatasetVersionMismatch`. It publishes
+    /// over whatever head the branch has (`PublishPrecondition::Any`), so no
+    /// production writer uses it; tests and failpoint fixtures do.
+    #[cfg(any(test, feature = "failpoints"))]
     pub(crate) async fn commit_updates_with_actor_with_expected(
         &mut self,
         updates: &[DatasetUpdate],
@@ -863,12 +1107,13 @@ impl GraphCoordinator {
     }
 
     /// Publish `changes` and record one graph commit in the SAME manifest CAS
-    /// (RFC-013 Phase 7). The lineage intent (a freshly minted commit id, the
+    /// (RFC-013). The lineage intent (a freshly minted commit id, the
     /// branch, the actor) rides the publish so the `graph_commit` + `graph_head`
     /// rows land atomically with the table-version rows — one manifest version,
     /// no separate write, no `commit_graph.refresh()` to pick a parent (the
     /// publisher resolves it under the CAS). The in-memory commit cache is then
     /// updated from the intent + the resolved parent without a re-read.
+    #[cfg(any(test, feature = "failpoints"))]
     async fn commit_changes_with_actor_with_expected(
         &mut self,
         changes: &[ManifestChange],
@@ -993,11 +1238,42 @@ impl GraphCoordinator {
         })
     }
 
+    /// Claim this coordinator's branch for the process, on the incarnation
+    /// this view captured when it opened.
+    pub(crate) async fn claim_writer_epoch(&mut self) -> Result<(u64, ClaimPublication)> {
+        self.manifest.claim_writer_epoch().await
+    }
+
+    /// Check this handle's writer authority before cleanup starts any sweep.
+    pub(crate) async fn check_main_writer(&self) -> Result<()> {
+        self.manifest
+            .main_publisher()
+            .refuse_if_fenced()
+            .await
+            .map_err(OmniError::before_effect)
+    }
+
+    /// Publish the collector's control decision on the exact version of main
+    /// whose roots it captured, using the same writer authority as ordinary
+    /// main-row publications.
+    pub(crate) async fn publish_cleanup_release(
+        &self,
+        current: &super::manifest::cleanup_release::CleanupRelease,
+        version: u64,
+        next: &super::manifest::cleanup_release::CleanupRelease,
+    ) -> Result<()> {
+        current
+            .cas(self.manifest.main_publisher().as_ref(), version, next)
+            .await?;
+        Ok(())
+    }
+
     /// Mint a [`LineageIntent`] for the next commit on the current branch: a
     /// fresh intent nonce (stable across CAS retries) and a timestamp. The returned
     /// publication carries the actual addressed graph commit ID.
     /// The parent is NOT chosen here — the publisher resolves it per attempt
     /// against the manifest it commits against.
+    #[cfg(any(test, feature = "failpoints"))]
     pub(crate) fn new_lineage_intent(
         &self,
         actor_id: Option<&str>,
@@ -1036,21 +1312,106 @@ impl GraphCoordinator {
     }
 }
 
+/// Whether `descendant` descends from `commit_id` through first parents with
+/// no merge commit after it, walked in `graph`
+/// ([`CommitGraph::descends_linearly_from`]) a page of
+/// [`FIRST_PARENT_WALK_COMMITS`] at a time; a commit `__history` no longer
+/// holds answers `false`, and the caller takes the exact merge.
+pub(crate) async fn descends_linearly_from_in(
+    graph: &CommitGraph,
+    descendant: &str,
+    commit_id: &str,
+    generation: Option<u64>,
+) -> Result<bool> {
+    graph
+        .descends_linearly_from(descendant, commit_id, generation, FIRST_PARENT_WALK_COMMITS)
+        .await
+}
+
 /// Commits one step of a whole-chain walk reads before the next.
 const FIRST_PARENT_WALK_COMMITS: usize = 1024;
 
-/// The state of a settled commit, from the `table` rows of its record.
-async fn settled_commit_state(
+/// The change-feed witness of a branch: a hash of its Lance identifier
+/// (`None`: main, which cannot be deleted or recreated).
+pub(crate) fn branch_witness(
+    identifier: Option<&lance::dataset::refs::BranchIdentifier>,
+) -> Result<String> {
+    let Some(identifier) = identifier else {
+        return Ok(crate::changes::token::hashed_identity("branch:main"));
+    };
+    let encoded = serde_json::to_string(identifier).map_err(|error| {
+        OmniError::manifest_internal(format!("failed to encode Lance branch identifier: {error}"))
+    })?;
+    Ok(crate::changes::token::hashed_identity(&encoded))
+}
+
+/// What retains a commit whose writing incarnation is gone.
+pub(crate) enum Retention<'a> {
+    /// Any live branch whose parents or merged parents reach it.
+    LiveBranches(&'a GraphCoordinator),
+    /// The polled branch (`None`: main), while it is still the incarnation
+    /// `witness` names.
+    PolledBranch {
+        branch: Option<&'a str>,
+        witness: &'a str,
+    },
+}
+
+/// The one decision for reading a settled commit. `Ok(false)`: its writing
+/// incarnation is live, the existing path. `Ok(true)`: the writer is retired,
+/// something in `retention` still reaches the commit, and the retired native
+/// ref matching that exact commit opens (a reclaimed manifest is that open's
+/// loud gap); the caller marks its snapshot retired. Otherwise the commit is
+/// the not-found of `spelling`, the id the caller used and never the deleted
+/// branch, or the incarnation-witness refusal of a recreated name.
+pub(crate) async fn admit_commit(
     root_uri: &str,
     control_session: &Arc<lance::session::Session>,
-    record: HistoryRecord,
-) -> Result<CommitState> {
-    ManifestCoordinator::ensure_incarnation_live(root_uri, control_session, &record.commit).await?;
-    let snapshot = Snapshot::wrap(record.snapshot(root_uri)?);
-    Ok(CommitState {
-        commit: graph_commit_from_manifest_row(record.commit),
-        snapshot,
-    })
+    commit: &omnigraph_catalog::GraphLineageRow,
+    retention: Retention<'_>,
+    spelling: &str,
+) -> Result<bool> {
+    if ManifestCoordinator::incarnation_is_live(root_uri, control_session, commit).await? {
+        return Ok(false);
+    }
+    let retained = match retention {
+        Retention::LiveBranches(coordinator) => {
+            // Boxed: the walk's future would otherwise deepen every caller's
+            // layout past the crate dependents' recursion limit.
+            Box::pin(coordinator.retained_by_live_branch(&commit.graph_commit_id)).await?
+        }
+        Retention::PolledBranch {
+            branch: None,
+            witness: _,
+        } => true,
+        Retention::PolledBranch {
+            branch: Some(branch),
+            witness,
+        } => {
+            let fresh =
+                ManifestCoordinator::live_branch_identifier(root_uri, control_session, branch)
+                    .await;
+            match fresh {
+                Ok(identifier) => branch_witness(Some(&identifier))? == witness,
+                Err(OmniError::BranchNotFound { .. }) => false,
+                Err(error) => return Err(error),
+            }
+        }
+    };
+    if !retained {
+        return match ManifestCoordinator::ensure_incarnation_live(root_uri, control_session, commit)
+            .await
+        {
+            Ok(()) => Ok(false),
+            Err(OmniError::BranchNotFound { .. }) => Err(OmniError::ReadTargetNotFound {
+                target: spelling.to_string(),
+            }),
+            Err(error) => Err(error),
+        };
+    }
+    ManifestCoordinator::ensure_retired_incarnation_opens(root_uri, control_session, commit)
+        .await?;
+    Ok(true)
 }
 
 pub(crate) fn commit_not_found(snapshot_id: &SnapshotId) -> OmniError {
@@ -1058,6 +1419,7 @@ pub(crate) fn commit_not_found(snapshot_id: &SnapshotId) -> OmniError {
 }
 
 /// Wrap each `DatasetUpdate` as a `ManifestChange::Update` for the publisher.
+#[cfg(any(test, feature = "failpoints"))]
 fn updates_to_changes(updates: &[DatasetUpdate]) -> Vec<ManifestChange> {
     updates
         .iter()
@@ -1135,7 +1497,7 @@ mod tests {
                             assert_eq!(error.kind, crate::error::ManifestErrorKind::Internal);
                             assert_eq!(error.message, CAPTURE_ERROR);
                             assert!(error.details.is_none());
-                            assert!(!error.publication_in_doubt);
+                            assert!(error.publication_in_doubt.is_none());
                         }
                         error => panic!("unexpected capture error: {error:?}"),
                     }
@@ -1362,14 +1724,13 @@ mod tests {
         );
         assert!(
             error.message.contains(&format!(
-                "reads only v{} to v{}",
-                crate::db::manifest::MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
+                "reads only v{}",
                 crate::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION,
             )),
             "{}",
             error.message
         );
         assert!(error.details.is_none());
-        assert!(!error.publication_in_doubt);
+        assert!(error.publication_in_doubt.is_none());
     }
 }

@@ -13,12 +13,22 @@ use async_trait::async_trait;
 use crate::error::Result;
 
 pub use omnigraph_storage::{
-    ListDirBounds, StorageIoScope, StorageKind, join_uri, redacted_storage_uri,
+    CapturedStorageBinding, FrozenDirectory, ListDirBounds, LocalRoot, ReadThroughMount,
+    StorageDestination, StorageIoScope, StorageKind, join_uri, redacted_storage_uri,
 };
 
 #[async_trait]
 pub trait StorageAdapter: Debug + Send + Sync {
+    fn binding(&self) -> Option<CapturedStorageBinding> {
+        None
+    }
     fn io_scope(&self) -> Option<StorageIoScope> {
+        None
+    }
+    /// The mount this adapter reads through. A handle opened with such an
+    /// adapter builds its Lance stores over the same mount, so a wrapper
+    /// around the adapter must forward this.
+    fn read_through_mount(&self) -> Option<ReadThroughMount> {
         None
     }
     async fn read_text(&self, uri: &str) -> Result<String>;
@@ -118,6 +128,7 @@ pub trait StorageAdapter: Debug + Send + Sync {
 #[derive(Debug)]
 pub struct ObjectStorageAdapter {
     inner: omnigraph_storage::ObjectStorageAdapter,
+    binding: Option<CapturedStorageBinding>,
 }
 
 impl ObjectStorageAdapter {
@@ -127,6 +138,7 @@ impl ObjectStorageAdapter {
     pub fn local() -> Self {
         Self {
             inner: omnigraph_storage::ObjectStorageAdapter::local(),
+            binding: None,
         }
     }
 
@@ -147,6 +159,7 @@ impl ObjectStorageAdapter {
     pub fn s3_from_root_uri(root_uri: &str) -> Result<Self> {
         Ok(Self {
             inner: omnigraph_storage::ObjectStorageAdapter::s3_from_root_uri(root_uri)?,
+            binding: None,
         })
     }
 
@@ -156,6 +169,18 @@ impl ObjectStorageAdapter {
     pub fn azure_from_root_uri(root_uri: &str) -> Result<Self> {
         Ok(Self {
             inner: omnigraph_storage::ObjectStorageAdapter::azure_from_root_uri(root_uri)?,
+            binding: None,
+        })
+    }
+
+    /// Google Cloud Storage backend scoped to the bucket named in `root_uri`.
+    /// Credentials come from the `GOOGLE_*` environment and Google's
+    /// application-default chain, the same configuration Lance reads for its
+    /// `gs://` datasets.
+    pub fn gcs_from_root_uri(root_uri: &str) -> Result<Self> {
+        Ok(Self {
+            inner: omnigraph_storage::ObjectStorageAdapter::gcs_from_root_uri(root_uri)?,
+            binding: None,
         })
     }
 
@@ -164,14 +189,34 @@ impl ObjectStorageAdapter {
     pub fn in_memory() -> Self {
         Self {
             inner: omnigraph_storage::ObjectStorageAdapter::in_memory(),
+            binding: None,
+        }
+    }
+
+    /// The in-memory backend over a frozen directory mounted at `prefix`:
+    /// a prepared store under DST, read through and never written.
+    #[cfg(feature = "dst")]
+    pub fn read_through(
+        frozen: std::sync::Arc<FrozenDirectory>,
+        prefix: object_store::path::Path,
+    ) -> Self {
+        Self {
+            inner: omnigraph_storage::ObjectStorageAdapter::read_through(frozen, prefix),
+            binding: None,
         }
     }
 }
 
 #[async_trait]
 impl StorageAdapter for ObjectStorageAdapter {
+    fn binding(&self) -> Option<CapturedStorageBinding> {
+        self.binding.clone()
+    }
     fn io_scope(&self) -> Option<StorageIoScope> {
         omnigraph_storage::StorageAdapter::io_scope(&self.inner)
+    }
+    fn read_through_mount(&self) -> Option<ReadThroughMount> {
+        omnigraph_storage::StorageAdapter::read_through_mount(&self.inner)
     }
     async fn read_text(&self, uri: &str) -> Result<String> {
         Ok(omnigraph_storage::StorageAdapter::read_text(&self.inner, uri).await?)
@@ -290,6 +335,7 @@ pub fn storage_for_uri(uri: &str) -> Result<Arc<dyn StorageAdapter>> {
         StorageKind::Local => Ok(Arc::new(ObjectStorageAdapter::local())),
         StorageKind::S3 => Ok(Arc::new(ObjectStorageAdapter::s3_from_root_uri(uri)?)),
         StorageKind::Azure => Ok(Arc::new(ObjectStorageAdapter::azure_from_root_uri(uri)?)),
+        StorageKind::Gcs => Ok(Arc::new(ObjectStorageAdapter::gcs_from_root_uri(uri)?)),
     }
 }
 
@@ -303,8 +349,87 @@ pub fn storage_for_uri_scoped(uri: &str, scope: StorageIoScope) -> Result<Arc<dy
         StorageKind::Azure => {
             omnigraph_storage::ObjectStorageAdapter::azure_from_root_uri_scoped(uri, scope)?
         }
+        StorageKind::Gcs => {
+            omnigraph_storage::ObjectStorageAdapter::gcs_from_root_uri_scoped(uri, scope)?
+        }
     };
-    Ok(Arc::new(ObjectStorageAdapter { inner }))
+    Ok(Arc::new(ObjectStorageAdapter {
+        inner,
+        binding: None,
+    }))
+}
+
+/// Storage for the graph root `root_uri` read through the base `base_uri`,
+/// two root URIs of one backend, local directories or `s3://` prefixes of
+/// one endpoint: the graph starts as the one the base holds, every write
+/// lands under the root, and the base is never written. A handle opened
+/// with it reads its Lance datasets through the same mount.
+///
+/// # Errors
+/// When the two roots are not of one kind or that kind is neither local nor
+/// S3, when one lies inside the other, or when the base or the root's delete
+/// markers cannot be listed.
+pub async fn storage_read_through(
+    base_uri: &str,
+    root_uri: &str,
+) -> Result<Arc<dyn StorageAdapter>> {
+    Ok(Arc::new(ObjectStorageAdapter {
+        inner: omnigraph_storage::ObjectStorageAdapter::durable_read_through(base_uri, root_uri)
+            .await?,
+        binding: None,
+    }))
+}
+
+/// [`storage_read_through`] whose mutations belong to the supplied owner; a
+/// handle opened with it carries the scope over the mount in its Lance stores
+/// too, so a clone and a scoped local root differ in the mount alone.
+pub async fn storage_read_through_scoped(
+    base_uri: &str,
+    root_uri: &str,
+    scope: StorageIoScope,
+) -> Result<Arc<dyn StorageAdapter>> {
+    Ok(Arc::new(ObjectStorageAdapter {
+        inner: omnigraph_storage::ObjectStorageAdapter::durable_read_through_scoped(
+            base_uri, root_uri, scope,
+        )
+        .await?,
+        binding: None,
+    }))
+}
+
+/// Construct control storage from the invocation's immutable provider selection.
+pub fn storage_for_binding(binding: &CapturedStorageBinding) -> Result<Arc<dyn StorageAdapter>> {
+    bound_storage(binding, None)
+}
+
+pub fn storage_for_binding_scoped(
+    binding: &CapturedStorageBinding,
+    scope: StorageIoScope,
+) -> Result<Arc<dyn StorageAdapter>> {
+    bound_storage(binding, Some(scope))
+}
+
+fn bound_storage(
+    binding: &CapturedStorageBinding,
+    scope: Option<StorageIoScope>,
+) -> Result<Arc<dyn StorageAdapter>> {
+    Ok(Arc::new(ObjectStorageAdapter {
+        inner: binding.adapter(scope)?,
+        binding: Some(binding.clone()),
+    }))
+}
+
+/// Session-owned providers already carry exact native options. Do not consult
+/// environment configuration while preparing a dataset on that registry.
+pub fn lance_store_params_for_session(
+    uri: &str,
+    session: &Arc<lance::session::Session>,
+) -> Result<lance::io::ObjectStoreParams> {
+    if crate::lance_access::has_captured_provider(session) {
+        Ok(lance::io::ObjectStoreParams::default())
+    } else {
+        lance_store_params_for_uri(uri)
+    }
 }
 
 /// Exact Lance object-store parameters for one physical dataset URI.
@@ -312,15 +437,21 @@ pub fn storage_for_uri_scoped(uri: &str, scope: StorageIoScope) -> Result<Arc<dy
 /// Azure's public URI deliberately omits the storage account. Passing the
 /// canonical, process-captured selection explicitly keeps Lance's dataset
 /// client on the same account and endpoint as the control-object adapter.
-/// Local and S3 retain Lance's existing provider defaults.
+/// Google Cloud Storage passes the process-captured `GOOGLE_*` options the
+/// control-object client is built from, so both clients sign in and connect
+/// alike. Local and S3 retain Lance's existing provider defaults.
 pub fn lance_store_params_for_uri(uri: &str) -> Result<lance::io::ObjectStoreParams> {
     let mut params = lance::io::ObjectStoreParams::default();
-    if storage_kind_for_uri(uri)? == StorageKind::Azure {
-        let azure_root = omnigraph_storage::CanonicalAzureRoot::from_env(uri)?;
+    let options = match storage_kind_for_uri(uri)? {
+        StorageKind::Azure => {
+            Some(omnigraph_storage::CanonicalAzureRoot::from_env(uri)?.lance_storage_options()?)
+        }
+        StorageKind::Gcs => Some(omnigraph_storage::gcs_lance_storage_options()?),
+        StorageKind::Local | StorageKind::S3 => None,
+    };
+    if let Some(options) = options {
         params.storage_options_accessor = Some(Arc::new(
-            lance::io::StorageOptionsAccessor::with_static_options(
-                azure_root.lance_storage_options()?,
-            ),
+            lance::io::StorageOptionsAccessor::with_static_options(options),
         ));
     }
     Ok(params)

@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod data_tokens;
+pub mod oidc;
 
 use omnigraph_server::api::{HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
 use std::env;
@@ -266,6 +267,30 @@ pub fn get_request(uri: &str, token: &str) -> Request<Body> {
         .unwrap()
 }
 
+// Inspect the fixture independently of the tested actor, who may lack even
+// permission to list branches. A refusal must preserve every head (E6).
+pub async fn branch_heads(db: &Omnigraph) -> std::collections::BTreeMap<String, String> {
+    let listing = Box::pin(db.branch_list_detailed(&mut |_| true))
+        .await
+        .unwrap();
+    assert_eq!(listing.branches.len(), listing.details.len());
+    listing
+        .details
+        .into_iter()
+        .map(|d| (d.name, d.head.unwrap().graph_commit_id))
+        .collect()
+}
+
+pub fn assert_forbidden(status: StatusCode, body: Value, what: &str) {
+    assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+    let error: omnigraph_server::api::ErrorOutput = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        error.code,
+        Some(omnigraph_server::api::ErrorCode::Forbidden),
+        "{what}"
+    );
+}
+
 pub async fn manifest_dataset_version(graph: &Path) -> u64 {
     Omnigraph::open(graph.to_string_lossy().as_ref())
         .await
@@ -436,6 +461,16 @@ pub async fn app_for_graph_with_auth_tokens_only(
     schema: &str,
     tokens: &[(&str, &str)],
 ) -> (tempfile::TempDir, Router) {
+    app_for_graph_with_auth_tokens_only_reading(schema, tokens, false).await
+}
+
+/// [`app_for_graph_with_auth_tokens_only`], with the server's
+/// `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY` opt-in set as `allow_reads` says.
+pub async fn app_for_graph_with_auth_tokens_only_reading(
+    schema: &str,
+    tokens: &[(&str, &str)],
+    allow_reads: bool,
+) -> (tempfile::TempDir, Router) {
     let temp = init_graph_with_schema(schema).await;
     let graph = graph_path(temp.path());
     let state = AppState::open_with_bearer_tokens_and_policy(
@@ -447,7 +482,8 @@ pub async fn app_for_graph_with_auth_tokens_only(
         None,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .with_reads_without_policy(allow_reads);
     (temp, build_app(state))
 }
 
@@ -645,6 +681,7 @@ pub mod matrix {
         pub async fn create_branch(&self, from: &str, name: &str) {
             let body = serde_json::to_vec(&BranchCreateRequest {
                 from: Some(from.to_string()),
+                from_commit: None,
                 name: name.to_string(),
             })
             .unwrap();
@@ -950,6 +987,7 @@ pub mod matrix {
                 barrier.wait().await;
                 let body = serde_json::to_vec(&BranchCreateRequest {
                     from: Some(from),
+                    from_commit: None,
                     name,
                 })
                 .unwrap();
@@ -1182,7 +1220,7 @@ pub async fn http_merge_decision(
     }
 }
 
-/// Bootstrap through the production v2 protocol and hand off a fully settled
+/// Bootstrap through the production deployment protocol and hand off a fully settled
 /// fixture to the server. These tests own every writer of the temporary root.
 pub async fn apply_cluster_fixture(config_dir: &Path) {
     let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);

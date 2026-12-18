@@ -24,7 +24,7 @@ Load and mutation input use one String representation:
 ```
 
 New external references are denied by default. A cluster-served graph must list
-allowed URI bases in its graph configuration. Direct `--store` CLI access has no
+allowed URI bases in its graph configuration. Direct `--target` CLI access has no
 external-source allowlist, so it accepts managed `base64:` input but rejects new
 external references. Credentials must not appear in stored URIs. An allowed
 base must lie outside the cluster's storage root and every graph root; see
@@ -37,21 +37,38 @@ Write mode determines ownership:
 
 - `load --mode overwrite` preserves an allowed external URI as an external
   reference;
-- incremental inserts, upserts, updates, append/merge loads, and branch merges
-  that write entities copy allowed source bytes into graph-managed storage;
+- mutations, incremental loads and branch merges that write rows copy
+  supplied external data into graph-managed storage. An `upsert` keeps
+  an omitted external reference or fails before publishing;
 - an existing external reference remains readable even when new external
   ingress is disabled, and exportable when it names its whole object (see
   below).
 
-An `update` never reads the old value of a Blob it assigns. It carries every
-other Blob cell of a matched row: it reads the cell and rewrites it as managed
-bytes. Carrying a stored external reference therefore needs the graph's
-external Blob policy to admit the reference's source. Otherwise the update
-fails with a 400 that names the type, id, and property; assign that property in
-the same update, to a new value or to null, to replace or clear the reference
-without reading it.
+An `update` never reads the old value of a Blob it assigns. When it assigns no
+Blob and is the only statement of its mutation that writes the type, it can
+write just the assigned properties into the rows' existing storage: the row's
+Blob and vector values are neither read nor rewritten, and a stored external
+reference stays as it is. It does so whenever a matched row holds a stored
+external reference, and otherwise when it writes fewer bytes than rewriting
+the matched rows whole. That is the usual case when the rows hold large Blobs
+or vectors. A one-row update in a large table of small rows rewrites the row.
+Such an update is never refused for the Blobs it does not assign: when
+rewriting the rows would exceed `write_max_bytes`, or when the mutation also
+writes another type, it writes just the assigned properties. Whether it is
+admitted never depends on an index, and only the matched rows count toward
+`write_max_bytes`, not the other rows stored beside them.
 
-Only a graph written outside OmniGraph can hold a stored reference to a byte
+An update that rewrites whole rows carries every Blob cell of a matched row it
+does not assign: it reads the cell and rewrites it as managed bytes, and those
+bytes count toward `write_max_bytes`. Carrying a stored external reference
+therefore needs the graph's external Blob policy to admit the reference's
+source. Otherwise the update fails with a 400 that names the type, id, and
+property. Assign that property in the same update, to a new value or to null,
+to replace or clear the reference without reading it. An update rewrites whole
+rows when it assigns a Blob, or when another statement of the same mutation
+writes the type.
+
+Only a graph written outside Omnigraph can hold a stored reference to a byte
 range of an object. Export writes an external reference as a bare URI, which
 reloads as the whole object, so export refuses a ranged reference instead of
 widening it. Change-feed images, the change-feed baseline and entity reads by
@@ -61,7 +78,7 @@ holds it like any other, and a baseline taken while the row exists succeeds;
 that baseline does not reload with `load`. A stored descriptor with an offset
 but no length is refused as a Blob integrity error.
 
-OmniGraph never deletes the object named by an external reference.
+Omnigraph never deletes the object named by an external reference.
 
 ### Replacing one Blob value
 
@@ -72,7 +89,7 @@ cell:
 
 ```http
 PUT /graphs/knowledge/blob?entity=node&type=Document&id=manual&property=content&branch=main
-Omnigraph-Http-Api: 0.13
+Omnigraph-Http-Api: 0.15
 Content-Type: application/octet-stream
 If-Match: "<current ETag>"
 
@@ -97,14 +114,14 @@ HTTP an `If-Match` field, embedded a `BlobPrecondition`. A list of entity tags
 (`BlobPrecondition::Tags`) holds when the current ETag is one of them; weak tags
 never match. `*` (`BlobPrecondition::AnyExisting`) holds when the cell is not
 null. When it fails, the write changes nothing and returns
-`BlobWritePreconditionFailed`, over HTTP a `412` whose
+`BlobWritePreconditionFailed`, over HTTP a `412` `precondition_failed` whose
 `blob_precondition_failure.current_etag` and `ETag` header carry the cell's
 current ETag when it holds a managed value. A malformed `If-Match` is a `400`. A commit that
 lands while the write is in flight makes it start again from the new head and
 check again, so a stale ETag fails instead of overwriting the newer value; a
 write without a precondition replaces whatever is current. A schema apply or a
 delete and recreate of the branch landing in that window refuses the write
-with a conflict instead.
+instead, over HTTP a `409` `read_set_conflict`.
 
 The returned ETag is the one a read at the returned commit reports. When a call
 fails after its commit became durable, for example because its acknowledgement
@@ -135,16 +152,16 @@ receipt the server returns:
 
 ```bash
 omnigraph blob put node Document manual content --file manual.pdf \
-  --if-match '"<current ETag>"' --store graph.omni
-omnigraph blob clear node Document manual content --server prod --graph knowledge
+  --if-match '"<current ETag>"' --target ./graph.omni
+omnigraph blob clear node Document manual content --target prod --graph knowledge
 ```
 
 The CLI refuses input over 32 MiB and a malformed `--if-match` before it
 addresses the graph. The value must also fit `write_max_bytes`: the process's
-`OMNIGRAPH_WRITE_MAX_BYTES` for a `--store` write, the server's for a served
-one. `--as` names the actor of a `--store` write; a served
-write takes its actor from the bearer token. A served Blob `412` exits 4, as a
-graph-commit precondition does; an embedded one exits 1. Each write is sent
+`OMNIGRAPH_WRITE_MAX_BYTES` for a `--target` write, the server's for a served
+one. `--as` names the actor of a `--target` write; a served
+write takes its actor from the bearer token, and `--as` there only asserts it. A Blob precondition failure exits 4,
+embedded or served, as a graph-commit precondition does. Each write is sent
 once: after an unknown outcome, read the cell before writing again.
 
 ## Query behavior
@@ -161,17 +178,16 @@ commit.
 ## CLI reads
 
 The selector is `ENTITY TYPE ID PROPERTY`, where `ENTITY` is `node` or `edge`.
-Blob commands address the graph with `--store`, `--server`, or a matching
-profile; they do not take a positional graph URI.
+Blob commands address the graph with `--target NAME|ADDRESS`; they do not take a positional graph URI.
 
 ```bash
 # Stream managed bytes to a file.
 omnigraph blob get node Document manual content \
-  --out manual.bin --store graph.omni
+  --out manual.bin --target ./graph.omni
 
 # Inspect the value without reading payload bytes.
 omnigraph blob stat node Document manual content \
-  --json --store graph.omni
+  --json --target ./graph.omni
 ```
 
 Reads default to `main`. `--branch <name>` and `--snapshot <commit-id>` are
@@ -197,7 +213,7 @@ to null.
 The CLI never follows an external URI. `blob get` refuses a whole-object
 reference and points to `blob stat`, which returns it without opening the
 target. A persisted ranged external descriptor is rejected by both commands;
-OmniGraph never widens it to the complete target object.
+Omnigraph never widens it to the complete target object.
 
 ## HTTP reads
 
@@ -205,7 +221,7 @@ Servers expose the same logical selector with GET and HEAD:
 
 ```http
 GET /graphs/knowledge/blob?entity=node&type=Document&id=manual&property=content&branch=main
-Omnigraph-Http-Api: 0.13
+Omnigraph-Http-Api: 0.15
 ```
 
 Both methods follow the [HTTP contract](operations/server.md#http-contract),
@@ -242,8 +258,8 @@ and retry.
 |---|---|---|
 | `write_max_bytes` decoded bytes | Each node or edge type in one load, in every mode, including `overwrite` | `decoded blob input bytes for <table>` |
 | `write_max_bytes` decoded bytes | One `base64:` value in an insert or update mutation; a statement's values add up across its Blob properties and an update's matched rows. A load reports its decoded bytes under the `for <table>` and `per operation` names | `decoded blob input bytes per operation` |
-| `write_max_bytes` row bytes per type and across all touched types | Incremental writes: `append` and `merge` loads, inserts and updates. Counts ordinary columns, Blob descriptors and Arrow bookkeeping; excludes logical Blob payload buffers | `keyed write bytes for <table>`, `keyed entity bytes for <table>`, `retained keyed batch bytes per operation`, `keyed parsed entity bytes for <table>`, `keyed parsed entity bytes per operation` |
-| `write_max_bytes` logical Blob payload bytes | One incremental write across all types: inline payloads, copied external payloads and Blob values carried by updates or by a Blob put count together | `materialized blob payload bytes`, `decoded blob input bytes per operation` |
+| `write_max_bytes` row bytes per type and across all touched types | Incremental writes: `append`, `upsert` and `replace` loads, inserts and updates. Counts ordinary columns, Blob descriptors and Arrow bookkeeping; excludes logical Blob payload buffers | `keyed write bytes for <table>`, `keyed entity bytes for <table>`, `retained keyed batch bytes per operation`, `keyed parsed entity bytes for <table>`, `keyed parsed entity bytes per operation` |
+| `write_max_bytes` logical Blob payload bytes | One incremental write across all types: inline payloads, copied external payloads and Blob values carried by updates, upserts or a Blob put count together | `materialized blob payload bytes`, `decoded blob input bytes per operation` |
 | `write_max_bytes` bytes, inclusive | The bytes of one Blob put, embedded or the body of an HTTP `PUT`, checked before the write opens a table | `Blob write payload bytes` |
 | `write_max_bytes` Blob payload bytes | One branch merge that writes rows, across all types, managed and external bytes together | `materialized blob payload bytes` |
 | 8,192 external references | One write operation or merge | `external Blob reference cells` |
@@ -251,11 +267,11 @@ and retry.
 | 64 KiB | One external URI | `external Blob URI bytes` |
 | 4 MiB | One embedded managed range read | `Blob read range bytes` |
 
-Superseded versions of a key written in one operation count as input
-(`decoded blob input bytes per operation`) until the last-write-wins fold.
-An update of a row inserted earlier in the same mutation is such a version:
-it carries the pending row's Blob, so that payload counts twice, the carried
-copy as `materialized blob payload bytes`.
+A later write of a row in the same mutation replaces its pending version, so
+a superseded version's Blob does not count. While an update rewrites a row the
+mutation already wrote, it holds the pending row and the rewritten copy at
+once, so that row's carried Blob counts twice as `materialized blob payload
+bytes` until the rewrite replaces it.
 
 [`write_max_bytes`](queries/settings.md) defaults to 32 MiB and accepts any
 integer of at least `1`; a Blob put stays bounded at 32 MiB by the put limit
@@ -267,12 +283,11 @@ External-only admission can also report `materialized external blob payload byte
 `<table>` names the type as `node:<Type>` or `edge:<Type>`, for example
 `keyed entity bytes for node:Document`.
 
-The HTTP load request body is also capped at 32 MiB. That cap counts the
-encoded request, so one request carries about 24 MiB of decoded `base64:`
-data. A Blob `PUT` carries raw bytes, not `base64:` text, so its 32 MiB body
-holds a full 32 MiB value. Every HTTP request other than a load (`/load` and
-`/load/ndjson`) or a Blob `PUT` is bounded by the default 1 MiB request body
-limit, so a `base64:` literal in an HTTP mutation hits that limit first.
+HTTP loads and [load checks](mutations/load-check-and-report.md#check-a-load-without-writing)
+have a 32 MiB request body limit. That cap counts the encoded request, so one
+request carries about 24 MiB of decoded `base64:` data. A Blob `PUT` carries
+raw bytes, so its 32 MiB body holds a full 32 MiB value. A `base64:` literal
+in an HTTP mutation hits the default 1 MiB request body limit first.
 
 Values larger than these limits stay readable. The CLI and the HTTP server
 read managed values in 4 MiB ranges, so a large value streams without a
@@ -290,6 +305,6 @@ those readers first when they must finish reliably.
 Historical reads are fail-closed. Type renames remain addressable through the
 current type name, but a historical property rename, drop/re-add, or branch
 incarnation may be refused when the selected snapshot does not carry enough
-identity information to prove it is the same logical Blob property. OmniGraph
+identity information to prove it is the same logical Blob property. Omnigraph
 returns an error rather than guessing from a reused name or physical field
 position.

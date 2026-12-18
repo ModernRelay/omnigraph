@@ -17,14 +17,11 @@ use omnigraph_compiler::query::ast::Literal;
 
 use crate::helpers::*;
 
-// ─── Snapshot data-level isolation ──────────────────────────────────────────
-
 #[tokio::test]
 async fn snapshot_returns_stale_data_after_write() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
-    // Snapshot BEFORE mutation
     let snap_before = snapshot_main(&db).await.unwrap();
 
     // Insert a new person
@@ -37,7 +34,6 @@ async fn snapshot_returns_stale_data_after_write() {
     .await
     .unwrap();
 
-    // Snapshot AFTER mutation
     let snap_after = snapshot_main(&db).await.unwrap();
 
     // Old snapshot should still see 4 persons
@@ -73,7 +69,7 @@ async fn snapshot_returns_stale_data_after_write() {
     assert!(ids_after.contains(&"Eve".to_string()));
 }
 
-// ─── LoadMode::Merge ────────────────────────────────────────────────────────
+// ─── LoadMode::Replace ────────────────────────────────────────────────────────
 
 /// Append is strict insert, not an unchecked physical append. Reusing an
 /// existing logical id must return the typed RFC-023 conflict and leave both
@@ -153,7 +149,7 @@ async fn load_append_rejects_existing_id_without_update() {
 }
 
 /// RFC-023's in-memory keyed adapter has a hard 8,192-row ceiling per
-/// Append/Merge attempt. The boundary is inclusive; one row over must fail
+/// Append/Replace attempt. The boundary is inclusive; one row over must fail
 /// before recovery is armed or either graph/table visibility moves. Overwrite
 /// uses Lance's replacement transaction rather than the keyed adapter, so the
 /// canonical strict graph-batch boundary must not impose that row ceiling.
@@ -247,7 +243,7 @@ async fn write_max_bytes_load_boundaries_are_independent_and_atomic() {
     use base64::Engine as _;
     use omnigraph::settings::{SettingId, SettingValue, Source};
     for strict in [false, true] {
-        for mode in [LoadMode::Append, LoadMode::Merge] {
+        for mode in [LoadMode::Append, LoadMode::Replace] {
             let dir = tempfile::tempdir().unwrap();
             let mut db = helpers::session(
                 Omnigraph::init(
@@ -299,6 +295,93 @@ async fn write_max_bytes_load_boundaries_are_independent_and_atomic() {
                     before
                 );
                 assert_eq!(count_rows(&db, "node:Doc").await, 1);
+            }
+        }
+    }
+}
+
+/// A vector's admission estimates match its Arrow layout (issue #484): a
+/// FixedSizeList has no offsets and one validity bit per child slot. Rows
+/// whose Arrow batch fits `write_max_bytes` load, whether their vectors are
+/// present or null, through every keyed load door; rows that do not fit still
+/// refuse with the typed limit and publish nothing. Before the fix, the parse
+/// estimate charged an offset per element (about twice a Float32 vector's
+/// bytes) and the strict projection a byte per validity bit, so both loads
+/// below were refused at about half and four fifths of the allowance.
+#[tokio::test]
+async fn wide_vector_loads_fit_write_max_bytes_by_their_arrow_size_issue_484() {
+    use omnigraph::settings::{SettingId, SettingValue, Source};
+    const LIMIT: u64 = 1024 * 1024;
+    const DIMENSION: usize = 256;
+    const FITTING_ROWS: usize = 850;
+    const OVER_ROWS: usize = 1100;
+    let rows = |count: usize, present: bool| {
+        let vector = vec![0.5_f32; DIMENSION];
+        let mut input = String::new();
+        for row in 0..count {
+            let data = if present {
+                serde_json::json!({"slug": format!("c{row:04}"), "embedding": vector})
+            } else {
+                serde_json::json!({"slug": format!("c{row:04}")})
+            };
+            writeln!(
+                input,
+                "{}",
+                serde_json::json!({"type": "Chunk", "data": data})
+            )
+            .unwrap();
+        }
+        input
+    };
+    for present in [true, false] {
+        for strict in [false, true] {
+            for mode in [LoadMode::Append, LoadMode::Replace] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut db = helpers::session(
+                    Omnigraph::init(
+                        dir.path().to_str().unwrap(),
+                        "node Chunk { slug: String @key embedding: Vector(256)? }",
+                    )
+                    .await
+                    .unwrap(),
+                );
+                db.set(
+                    SettingId::WriteMaxBytes,
+                    &SettingValue::Integer(LIMIT as i64),
+                    Source::File,
+                )
+                .unwrap();
+                let load = |input: String| {
+                    let db = &db;
+                    async move {
+                        if strict {
+                            db.load_graph_batch("main", &input, mode).await
+                        } else {
+                            db.load_jsonl(&input, mode).await
+                        }
+                    }
+                };
+                load(rows(FITTING_ROWS, present))
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "present={present}, strict={strict}, mode={mode:?}: rows whose Arrow \
+                         batch fits write_max_bytes must load: {error:?}"
+                        )
+                    });
+                assert_eq!(count_rows(&db, "node:Chunk").await, FITTING_ROWS);
+
+                let before = snapshot_main(&db).await.unwrap().graph_manifest_version();
+                let error = load(rows(OVER_ROWS, present)).await.unwrap_err();
+                assert!(
+                    matches!(error, OmniError::ResourceLimitExceeded { limit: LIMIT, .. }),
+                    "present={present}, strict={strict}, mode={mode:?}: {error:?}"
+                );
+                assert_eq!(
+                    snapshot_main(&db).await.unwrap().graph_manifest_version(),
+                    before
+                );
+                assert_eq!(count_rows(&db, "node:Chunk").await, FITTING_ROWS);
             }
         }
     }
@@ -992,22 +1075,22 @@ node Thing {
 }
 
 #[tokio::test]
-async fn load_merge_upserts_existing_and_inserts_new() {
+async fn load_replace_replaces_existing_and_inserts_new() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = helpers::session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
 
-    // Load Alice(30) and Bob(25) via Overwrite
     let initial = r#"{"type": "Person", "data": {"name": "Alice", "age": 30}}
 {"type": "Person", "data": {"name": "Bob", "age": 25}}"#;
     db.load_jsonl(initial, LoadMode::Overwrite).await.unwrap();
 
     assert_eq!(count_rows(&db, "node:Person").await, 2);
 
-    // Merge: Alice updated to age=31, Charlie is new
-    let merge_data = r#"{"type": "Person", "data": {"name": "Alice", "age": 31}}
+    let replace_data = r#"{"type": "Person", "data": {"name": "Alice", "age": 31}}
 {"type": "Person", "data": {"name": "Charlie", "age": 35}}"#;
-    db.load_jsonl(merge_data, LoadMode::Merge).await.unwrap();
+    db.load_jsonl(replace_data, LoadMode::Replace)
+        .await
+        .unwrap();
 
     // Should have 3 persons total (not 4)
     assert_eq!(count_rows(&db, "node:Person").await, 3);
@@ -1038,22 +1121,17 @@ async fn load_merge_upserts_existing_and_inserts_new() {
     }
 }
 
-/// Regression: two sequential `LoadMode::Merge` invocations against the
+/// Regression: two sequential `LoadMode::Replace` invocations against the
 /// same set of keys must both succeed. Pre-fix, the second one failed
 /// with `Ambiguous merge inserts are prohibited: multiple source rows
 /// match the same target row on (id = "TEST-1")` even though every
 /// source batch had one row per key.
 ///
-/// Triggered by Lance's `processed_row_ids: Mutex<HashSet<u64>>`
-/// (lance-6.0.1 `src/dataset/write/merge_insert.rs:2099`) double-
-/// processing the same source/target match against datasets previously
-/// rewritten by merge_insert. Worked around by opting
-/// `MergeInsertBuilder` into `SourceDedupeBehavior::FirstSeen` in
-/// `crates/omnigraph/src/table_store.rs` — see that file for the full
-/// rationale and the safety pin (`loader_rejects_intra_batch_duplicate_keys`).
-/// Tracked at MR-957; upstream: lance-format/lance#6877.
+/// Regression for lance-format/lance#6877. Repeated loads retain their
+/// semantics with strict native duplicate matching; genuine source duplicates
+/// remain rejected by `loader_rejects_intra_batch_duplicate_keys`.
 #[tokio::test]
-async fn load_merge_repeated_against_overlapping_keys_succeeds() {
+async fn load_replace_repeated_against_overlapping_keys_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let schema = r#"
@@ -1085,36 +1163,20 @@ node Thing {
         ));
     }
 
-    db.load_jsonl(&delta, LoadMode::Merge)
+    db.load_jsonl(&delta, LoadMode::Replace)
         .await
-        .expect("first merge must succeed");
+        .expect("first replacement must succeed");
     assert_eq!(count_rows(&db, "node:Thing").await, 55);
 
-    db.load_jsonl(&delta, LoadMode::Merge)
+    db.load_jsonl(&delta, LoadMode::Replace)
         .await
-        .expect("second merge against same keys must succeed");
+        .expect("second replacement against same keys must succeed");
     assert_eq!(count_rows(&db, "node:Thing").await, 55);
 }
 
-/// Safety pin for the `SourceDedupeBehavior::FirstSeen` workaround in
-/// `crates/omnigraph/src/table_store.rs`. FirstSeen tells Lance to
-/// silently skip a duplicate source row instead of erroring. Our use of
-/// it depends on user-provided duplicates being rejected *before* the
-/// batch reaches Lance — otherwise FirstSeen could silently drop user
-/// data.
-///
-/// Defense in depth:
-/// 1. The loader's `enforce_unique_constraints_intra_batch`
-///    (`loader/mod.rs:1442`), invoked unconditionally on any node type
-///    with a `@key`, errors on intra-batch duplicate `@key` values at
-///    intake — pinned by this test across every `LoadMode`.
-/// 2. The `check_batch_unique_by_keys` precondition at the top of
-///    `merge_insert_batch` and `stage_merge_insert` is the final
-///    fail-fast guard: even if a future caller bypasses the loader path
-///    (e.g. branch-merge's `publish_rewritten_merge_table` builds its
-///    own source batch directly), a real duplicate id reaches Lance
-///    only after surfacing as an `OmniError::Manifest`, never silently
-///    via FirstSeen. Pinned by the unit tests in `table_store::tests`.
+/// Duplicate public keys are rejected at intake in every load mode before
+/// rows persist. The storage adapter separately validates unique physical IDs
+/// and preserves typed key conflicts; its staged-table tests own that boundary.
 #[tokio::test]
 async fn loader_rejects_intra_batch_duplicate_keys() {
     let dir = tempfile::tempdir().unwrap();
@@ -1131,7 +1193,7 @@ node Thing {
 {"type":"Thing","data":{"key":"DUP","value":"second"}}
 "#;
 
-    for mode in [LoadMode::Overwrite, LoadMode::Append, LoadMode::Merge] {
+    for mode in [LoadMode::Overwrite, LoadMode::Append, LoadMode::Replace] {
         let err = db.load_jsonl(dupes, mode).await.unwrap_err();
         let msg = err.to_string();
         assert!(
@@ -1248,7 +1310,7 @@ node Thing {
     }
 }
 
-/// Regression for MR-983: a node-level composite `@unique(a, b)` must be
+/// A node-level composite `@unique(a, b)` must be
 /// enforced as a true composite key, not degraded into independent
 /// single-field checks. Pre-fix, `unique_property_names_for_node` flattened
 /// every constraint group into one property list, so `@unique(source,
@@ -1270,7 +1332,7 @@ node ExternalID {
     let db = helpers::session(Omnigraph::init(uri, schema).await.unwrap());
 
     // Same `source`, different `external_id` → unique on the composite key.
-    // This is the exact repro from MR-983 and must be accepted.
+    // This must be accepted.
     let composite_ok = r#"{"type":"ExternalID","data":{"slug":"a","source":"whatsapp","external_id":"+E.164"}}
 {"type":"ExternalID","data":{"slug":"b","source":"whatsapp","external_id":"pn:12345"}}
 "#;
@@ -1363,25 +1425,12 @@ query insert_item($slug: String, $a: String, $b: String) {
     assert_eq!(count_rows(&reopened, "node:Item").await, 2);
 }
 
-/// Canary for the upstream Lance gap that the `FirstSeen` workaround
-/// in `table_store.rs` masks. The bug class is "Window 2": load →
-/// indices built explicitly → merge → merge. Even with the engine
-/// fully aligned to the "indexes are derived state" invariant
-/// (MR-848), as long as an `id` index has been built between the
-/// first and second merge_insert, the Lance internal that triggers
-/// the bug remains reachable.
-///
-/// This test runs the Window-2 sequence under the FirstSeen workaround.
-/// It is expected to pass today. If a future Lance upgrade or local
-/// change makes it START failing, the workaround has lost effectiveness
-/// (upstream Lance changed something, or the FirstSeen setter was
-/// dropped from `table_store.rs`). If a future Lance upgrade fixes the
-/// bug class, this test continues to pass and the FirstSeen setter can
-/// be retired.
-///
-/// Tracked at MR-957; upstream: lance-format/lance#6877.
+/// Repeated replace loads remain valid after explicit index reconciliation.
+/// The stale-index native route behind lance-format/lance#6877 is pinned by
+/// the staged-table known-present-update owner; load upserts use the sealed
+/// adapter's filter-bearing route even when an index exists.
 #[tokio::test]
-async fn load_merge_window_2_documents_upstream_lance_gap() {
+async fn load_replace_repeated_with_index_rebuilds_succeeds() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let schema = r#"
@@ -1402,12 +1451,8 @@ node Thing {
     }
     db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
 
-    // Explicit ensure_indices between seed and the merges — the Window
-    // 2 trigger. The eager-build behavior (MR-583) means the BTREE on
-    // `id` is already present here, but calling explicitly pins the
-    // invariant for the post-MR-848 future where the eager build is
-    // gone.
-    db.ensure_indices().await.unwrap();
+    // Build the key index explicitly before exercising the replace loads.
+    db.ensure_indices_as(None).await.unwrap();
 
     let mut delta = String::new();
     for i in (1..=25).chain(51..=55) {
@@ -1417,18 +1462,13 @@ node Thing {
         ));
     }
 
-    // Both merges must succeed under the FirstSeen workaround.
-    // `processed_row_ids` re-processes the same target row_id under
-    // the default `SourceDedupeBehavior::Fail`; FirstSeen tolerates it.
-    db.load_jsonl(&delta, LoadMode::Merge)
+    db.load_jsonl(&delta, LoadMode::Replace)
         .await
-        .expect("first merge after ensure_indices must succeed");
-    db.ensure_indices().await.unwrap();
-    db.load_jsonl(&delta, LoadMode::Merge).await.expect(
-        "second merge after ensure_indices must succeed \
-             (Window 2 canary: drop the FirstSeen setter in table_store.rs \
-             only when this stays green WITHOUT it)",
-    );
+        .expect("first replacement after ensure_indices must succeed");
+    db.ensure_indices_as(None).await.unwrap();
+    db.load_jsonl(&delta, LoadMode::Replace)
+        .await
+        .expect("second replacement after ensure_indices must succeed");
     assert_eq!(count_rows(&db, "node:Thing").await, 55);
 }
 
@@ -1463,8 +1503,6 @@ query company($name: String) {
         .unwrap();
     assert_eq!(result.num_rows(), 1);
 }
-
-// ─── Multi-writer refresh ───────────────────────────────────────────────────
 
 #[tokio::test]
 async fn explicit_target_query_sees_other_writer_commits_without_refresh() {
@@ -1554,15 +1592,12 @@ async fn explicit_target_query_rebuilds_graph_index_after_external_edge_write() 
     assert!(values.contains(&"Diana"));
 }
 
-// ─── Null handling ──────────────────────────────────────────────────────────
-
 #[tokio::test]
 async fn null_values_in_filter_and_projection() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = helpers::session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
 
-    // Load data: Alice has age, Bob has null age, Charlie has age
     let data = r#"{"type": "Person", "data": {"name": "Alice", "age": 30}}
 {"type": "Person", "data": {"name": "Bob"}}
 {"type": "Person", "data": {"name": "Charlie", "age": 35}}"#;
@@ -1621,8 +1656,6 @@ query all_persons() {
     }
 }
 
-// ─── Graph index after node+edge insert ─────────────────────────────────────
-
 #[tokio::test]
 async fn traversal_works_after_node_then_edge_insert() {
     let dir = tempfile::tempdir().unwrap();
@@ -1676,8 +1709,6 @@ async fn traversal_works_after_node_then_edge_insert() {
         .unwrap();
     assert_eq!(names.value(0), "Alice");
 }
-
-// ─── Edge property insert ───────────────────────────────────────────────────
 
 #[tokio::test]
 async fn insert_edge_with_property() {
@@ -1770,8 +1801,6 @@ async fn delete_nonexistent_returns_zero_affected() {
     assert_eq!(count_rows(&db, "node:Person").await, 4);
 }
 
-// ─── Large batch load ───────────────────────────────────────────────────────
-
 #[tokio::test]
 async fn large_batch_load_and_query() {
     let dir = tempfile::tempdir().unwrap();
@@ -1798,7 +1827,6 @@ node Item {
 
     assert_eq!(count_rows(&db, "node:Item").await, 500);
 
-    // Query with filter — value > 490
     let queries = r#"
 query high_value() {
     match {
@@ -1824,8 +1852,6 @@ query high_value() {
     assert_eq!(values.value(0), 491);
     assert_eq!(values.value(8), 499);
 }
-
-// ─── Long-lived strict handle refreshes before preparation ───────────────
 
 #[tokio::test]
 async fn long_lived_handle_prepares_strict_mutation_from_current_head() {

@@ -1,44 +1,24 @@
-//! Candidate-pruning optimization for the per-commit change enumerator
-//! (RFC-030 §4.2/§4.3).
+//! Finds the changed rows of one interval from Lance fragment metadata, so the change
+//! enumerator can skip the full merge (RFC-030 §4.2 and §4.3).
 //!
-//! The authority path in [`super::enumerate`] derives one commit's changes by a
-//! full ordered-by-id merge of both pinned dataset versions — O(dataset
-//! extent). When one adjacent Lance transaction has a mature,
-//! row-set-preserving insert/update shape, the same logical changes can be
-//! derived from that transaction's physical footprint: candidate rows come
-//! from the newly assigned child-fragment suffix and before-images come from
-//! only the parent fragments the transaction updated or removed. Both sides
-//! are merged as ordered streams. This module decides, per interval, whether
-//! that optimization is available; the caller falls back to the exact full
-//! merge on any doubt.
+//! [`super::enumerate`] can always derive the changes between two pinned versions by an
+//! ordered merge of both, at a cost of the whole dataset. This module decides, per
+//! interval, whether the one transaction between them shows the same changes: candidate
+//! rows are in the child fragments it added, and before-images are in the parent
+//! fragments it updated or removed. On any doubt the caller runs the full merge.
 //!
 //! **Two proofs admit an interval** ([`IntervalProof`]). On the stamp path the
-//! endpoints are linear versions one apart and the `_row_last_updated_at_version`
-//! window drops the rows a fragment rewrite carried along. On the commit path
-//! (RFC "Detached-only tables", Change discovery) the `to` side is a detached
-//! pin whose recorded transaction names the `from` side's opened version as its
-//! base; every row of a new fragment was written by that commit, so no window
-//! is needed, and a `Delete` whose transaction records the removed ids
-//! (`omnigraph.deleted_ids`) is derived from those ids and the parent
-//! fragments it touched. The parse-time D2 rule keeps inserts/updates and
-//! deletes out of the same mutation, so one engine-authored transaction is
-//! either a row-set-preserving insert/update or a delete, never both. Any
-//! wider interval, a delete without the record, or an operation that can
-//! remove, reuse, or re-stamp rows (`Overwrite`, `Restore`, compaction
-//! `Rewrite`, …) falls back to the exact merge, which classifies deletes
-//! correctly.
+//! endpoints are linear versions one apart, and a window over
+//! `_row_last_updated_at_version` drops the rows that a fragment rewrite carried along.
+//! On the commit path (RFC "Detached-only tables", Change discovery) the `to` side is a
+//! detached pin whose recorded transaction names the opened `from` version as its base.
+//! Every row of a new fragment was written by that commit, so it needs no window, and a
+//! `Delete` can be derived when its transaction records the removed ids
+//! (`omnigraph.deleted_ids`).
 //!
-//! A `RewriteRows` `Update` is trusted as row-set-preserving only with a
-//! **durable per-transaction provenance proof** — the `omnigraph.no_by_source_delete`
-//! marker every general keyed MergeInsert update stamps, or the RFC-023
-//! `insert_absence` certificate that proven strict inserts carry instead. The
-//! op shape alone is not enough: `repair --force --confirm` can
-//! adopt an external Lance merge whose delete-capable by-source arm persists as
-//! `Update { RewriteRows }`, and its child-only candidate scan has no delete
-//! pass. The source-walk guard (`no_delete_capable_merge_arm_in_engine_source`)
-//! proves only that *current engine code* builds no such arm; the marker
-//! authenticates the *persisted* transaction. An unproven `Update` falls back.
-//! See [`transaction_is_row_set_preserving`].
+//! One engine transaction never both writes and deletes rows, because the D2 rule
+//! refuses such a mutation when it is parsed. [`transaction_is_row_set_preserving`]
+//! says which transactions can be trusted to delete nothing.
 
 use std::collections::HashSet;
 
@@ -50,6 +30,7 @@ use lance_table::format::Fragment;
 use super::enumerate::{Emit, next_emit};
 use super::model::{ChangeFeedScope, ChangeOpKind};
 use super::row_compare::{OrderedRows, ScanTargets, rows_equal_across_vintages};
+use super::row_identity::{row_id_filter, row_identity_plan, verify_emit_agreement};
 use crate::db::DatasetEntry;
 use crate::error::Result;
 use crate::staging::is_detached_version;
@@ -59,32 +40,21 @@ use crate::table_store::{
 };
 use omnigraph_compiler::SystemColumns;
 
-/// Above this many recorded ids the delete emitter relies on its id set alone
-/// instead of also pushing an `IN` list into the parent scan.
+/// With more recorded ids than this, the delete emitter filters by its id set alone and
+/// pushes no `IN` list into the parent scan.
 const DELETE_ID_FILTER_MAX: usize = 1024;
 
-/// Whether one Lance transaction's operation preserves the live logical row set
-/// — i.e. can only add or modify rows in place, never remove, reuse, or re-stamp
-/// a logical id. Only such operations are safe to derive from candidate and
-/// transaction-touched parent fragments; everything else forces the exact
-/// ordered merge.
+/// Whether the operation can only add rows or modify them in place, never remove, reuse
+/// or re-stamp a logical id.
 ///
-/// The match is exhaustive with **no wildcard arm**: a new Lance `Operation`
-/// variant is a compile error that forces this classification to be reviewed
-/// (RFC-030 §9 — new variants must fall back until reviewed).
+/// The match has no wildcard arm, so a new Lance `Operation` does not compile until
+/// someone classifies it (RFC-030 §9).
 pub(crate) fn operation_is_row_set_preserving(operation: &Operation) -> bool {
     match operation {
-        // Append only adds fragments; it never removes or reuses a logical id.
         Operation::Append { .. } => true,
-        // OmniGraph's keyed writes (strict-insert / upsert / known-present
-        // update) are all `RewriteRows` merge_insert and never delete an
-        // unmatched-by-source row — no delete-capable by-source merge arm exists
-        // in the engine (locked by the write-path guard in forbidden_apis.rs). A
-        // different update mode is a foreign or unknown shape, so fall back.
+        // Every keyed write of the engine is a `RewriteRows` merge. Another mode is a
+        // column patch, which the caller handles, or foreign.
         Operation::Update { update_mode, .. } => update_mode == &Some(UpdateMode::RewriteRows),
-        // Everything that can remove, reuse, or re-stamp rows falls back to the
-        // exact ordered merge. Listed explicitly so a new variant fails to
-        // compile here.
         Operation::Delete { .. }
         | Operation::Overwrite { .. }
         | Operation::CreateIndex { .. }
@@ -98,25 +68,37 @@ pub(crate) fn operation_is_row_set_preserving(operation: &Operation) -> bool {
         | Operation::UpdateConfig { .. }
         | Operation::UpdateMemWalState { .. }
         | Operation::Clone { .. }
-        | Operation::UpdateBases { .. } => false,
+        | Operation::UpdateBases { .. }
+        | Operation::Unknown { .. }
+        | Operation::CompositeOperation(_) => false,
     }
 }
 
-/// Whether one transaction is safe to derive by the touched-fragment candidate
-/// path.
+/// A column patch, as an `update` stages for issue #1264: data files attached to
+/// existing fragments, with no fragment added or removed.
+fn is_column_patch(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::Update {
+            removed_fragment_ids,
+            new_fragments,
+            update_mode: Some(UpdateMode::RewriteColumns),
+            ..
+        } if removed_fragment_ids.is_empty() && new_fragments.is_empty()
+    )
+}
+
+/// Whether one transaction can be derived from its candidate fragments, which have no
+/// delete pass.
 ///
-/// It must have a row-set-preserving operation SHAPE
-/// ([`operation_is_row_set_preserving`]) AND, for a `RewriteRows` `Update`, a
-/// durable OmniGraph provenance proof that it removed no rows: either the
-/// no-by-source-delete marker every keyed write stamps, or the RFC-023
-/// `insert_absence` certificate (a pure insert deletes nothing). `Append` is
-/// unconditionally additive and needs no marker.
-///
-/// The shape check alone is NOT sufficient: `repair --force --confirm` can adopt
-/// an external Lance merge whose delete-capable by-source arm persists as
-/// `Operation::Update { RewriteRows }`. Such a transaction carries neither proof,
-/// so it falls back to the exact ordered merge — whose delete pass reports the
-/// removed rows the child-only candidate scan would miss.
+/// The operation's shape is not enough for an `Update`. An external Lance merge that
+/// deletes the target rows its source lacks persists as the same
+/// `Update { RewriteRows }`, and earlier releases could adopt one into a table's
+/// history. So an `Update` also needs durable proof from its writer that it removed no
+/// row: the `omnigraph.no_by_source_delete` marker of the general keyed writes, or the
+/// `insert_absence` certificate (RFC-023) of a proven strict insert. The
+/// `no_delete_capable_merge_arm_in_engine_source` guard covers only the current
+/// engine's code, not a transaction that is already stored.
 pub(crate) fn transaction_is_row_set_preserving(transaction: &Transaction) -> bool {
     if !operation_is_row_set_preserving(&transaction.operation) {
         return false;
@@ -127,43 +109,45 @@ pub(crate) fn transaction_is_row_set_preserving(transaction: &Transaction) -> bo
             has_no_by_source_delete_marker(transaction)
                 || has_insert_absence_certificate(transaction)
         }
-        // Unreachable: the shape guard above already rejected every other
-        // variant. Keeping the match total means a future variant that
-        // `operation_is_row_set_preserving` starts accepting must be classified
-        // here too, rather than silently pruning.
+        // The shape check rejected every other variant. One it starts to accept must be
+        // classified here too.
         _ => false,
     }
 }
 
-/// One adjacent transaction's candidate interval: touched fragments or
-/// deleted IDs admitted under the encoded record limit.
+/// What one interval's emitter scans.
 #[derive(Debug, Clone)]
 pub(crate) enum CandidatePlan {
-    /// A row-set-preserving insert/update: candidate rows from the new child
-    /// fragments, before-images from the touched parent fragments.
+    /// Candidate rows from the new child fragments, before-images from the touched
+    /// parent fragments.
     Upserts {
         child_fragments: Vec<Fragment>,
         parent_fragments: Vec<Fragment>,
-        /// The `_row_last_updated_at_version` window `(from, to]` of the stamp
-        /// path; `None` on the commit path, where every row of a new fragment
-        /// was written by the commit.
+        /// The `_row_last_updated_at_version` window `(from, to]`. `None` on the commit
+        /// path.
         stamp_window: Option<(u64, u64)>,
     },
-    /// A delete whose transaction records the removed ids: before-images by
-    /// id from the parent fragments the delete touched.
+    /// Before-images by recorded id, from the parent fragments the delete touched.
     Deletes {
         parent_fragments: Vec<Fragment>,
         ids: Vec<String>,
     },
+    /// Rows paired by `_rowid` across the two versions. Each side scans the fragments
+    /// whose files differ, narrowed to the row ids whose stamp differs or that are live
+    /// on that side only (`None`: every live row).
+    RowIdentity {
+        from_fragments: Vec<Fragment>,
+        from_row_ids: Option<Vec<u64>>,
+        to_fragments: Vec<Fragment>,
+        to_row_ids: Option<Vec<u64>>,
+    },
 }
 
-/// How an interval is proven before its one transaction is read.
+/// How an interval is proven before its one transaction is read. The module docs
+/// describe both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IntervalProof {
-    /// Linear endpoints one Lance version apart.
     Stamp { from: u64, to: u64 },
-    /// A detached `to` opened at its pin's staged version whose recorded
-    /// transaction names the `from` side's opened version as its base.
     Commit,
 }
 
@@ -176,33 +160,27 @@ impl IntervalProof {
     }
 }
 
-/// Return the candidate plan for one adjacent Lance transaction, or `None`
-/// to use the exact ordered merge.
+/// The candidate plan of one interval, or `None` for the exact ordered merge.
 ///
-/// The adjacency requirement is deliberate. A stateless page may be resumed
-/// many times; walking up to 1,024 historical transactions on every page would
-/// multiply history work by page count. An interval wider than one version
-/// falls back *before any transaction read*. For the accepted shape we read
-/// only the already-open child's one transaction and require its `read_version`
-/// to name the opened parent exactly.
+/// An interval with no proof reads no transaction: it pairs rows by identity when
+/// `pair_rows_by_identity` allows it. A stateless page can be resumed many times, so
+/// walking the history on each page would multiply that work by the number of pages. A
+/// proven interval reads one transaction, the child's own.
 ///
-/// Fragment discovery uses Lance's manifest invariants: fragments are sorted
-/// by id, ids never recycle, and one Append/Update assigns every new fragment
-/// consecutively above the parent's high-water mark. The child suffix is found
-/// by binary search; affected parent fragments are found by one binary search
-/// per transaction-reported id. Work is therefore
-/// O(log(manifest) + touched_fragments log(manifest)), with allocations bounded
-/// by touched fragments rather than total dataset extent.
+/// Fragment discovery relies on Lance's manifest: fragments are sorted by id, ids are
+/// never reused, and one Append or Update gives its new fragments consecutive ids above
+/// the parent's highest. So binary searches find them, and the cost follows the touched
+/// fragments and not the dataset.
 ///
-/// `read_transaction` follows the transaction reference already captured in
-/// the pinned child manifest; Lance transaction objects are UUID-named. The
-/// feed caller nevertheless stores the complete plan before the final
-/// named-branch head witness, and emission performs no later history lookup.
+/// The transaction file is the one the pinned child manifest names, and the caller
+/// stores the whole plan before its final check of the branch head. Emission reads no
+/// history.
 pub(crate) async fn interval_candidate_plan(
     from_entry: &DatasetEntry,
     to_entry: &DatasetEntry,
     from_dataset: &Dataset,
     to_dataset: &Dataset,
+    pair_rows_by_identity: bool,
 ) -> Result<Option<CandidatePlan>> {
     if from_entry.native_dataset_branch != to_entry.native_dataset_branch
         || from_entry.identity != to_entry.identity
@@ -215,7 +193,10 @@ pub(crate) async fn interval_candidate_plan(
     let to_opened = to_dataset.version().version;
     let Some(proof) = interval_proof(from_entry, to_entry, from_opened, to_opened, to_dataset)
     else {
-        return Ok(None);
+        if !pair_rows_by_identity {
+            return Ok(None);
+        }
+        return row_identity_plan(from_dataset, to_dataset).await;
     };
 
     crate::instrumentation::record_candidate_transaction_read();
@@ -232,6 +213,15 @@ pub(crate) async fn interval_candidate_plan(
             to_dataset,
             proof.stamp_window(),
         ));
+    }
+    if is_column_patch(&transaction.operation) {
+        // A column patch adds no fragment, so there is no candidate suffix. It
+        // re-stamps exactly the rows it updated and names the opened `from` as its
+        // parent, which is the lineage that pairing rows by identity needs.
+        if !pair_rows_by_identity {
+            return Ok(None);
+        }
+        return row_identity_plan(from_dataset, to_dataset).await;
     }
     if proof != IntervalProof::Commit {
         return Ok(None);
@@ -255,8 +245,8 @@ pub(crate) async fn interval_candidate_plan(
     ))
 }
 
-/// The proof an interval offers from its registrations and the opened
-/// manifests alone, before any transaction read.
+/// The proof an interval offers from its registrations and opened manifests, before any
+/// transaction read.
 fn interval_proof(
     from_entry: &DatasetEntry,
     to_entry: &DatasetEntry,
@@ -289,8 +279,7 @@ fn interval_proof(
     })
 }
 
-/// The delete plan over the parent fragments a recorded delete touched, or
-/// `None` when the base manifest lacks one of them.
+/// `None` when the base manifest lacks a fragment the delete touched.
 fn delete_plan(
     from_dataset: &Dataset,
     updated_fragments: &[Fragment],
@@ -392,16 +381,10 @@ fn upsert_plan_from_transaction(
         parent_fragments.push(fragment.clone());
     }
 
-    // Row-version metadata is correctness-bearing on the pruned path: the
-    // candidate scan filters on `_row_last_updated_at_version`, and pinned
-    // Lance 11 silently fills that column with 1 for a fragment whose sequence
-    // is missing OR fails to load ("Default to version 1 if sequence not
-    // provided" in lance-table's stream reader — a failed `load_sequence()` is
-    // swallowed the same way). For any interval with `begin > 1` such rows
-    // fall outside the candidate window and real updates vanish without an
-    // error. Require every changed fragment to carry loadable, structurally
-    // valid last-updated metadata; any gap is a normal miss that falls back to
-    // the exact ordered merge (which does not consume the version column).
+    // The scan filters on `_row_last_updated_at_version`, and Lance fills that
+    // column with 1 when a fragment has no sequence for it. With a window that starts
+    // above 1, such rows would fall outside it and real updates would vanish without an
+    // error. The exact merge does not read the column.
     if stamp_window.is_some()
         && !child_fragments
             .iter()
@@ -418,8 +401,7 @@ fn upsert_plan_from_transaction(
     })
 }
 
-/// Binary-search the first manifest fragment above `high_water`, counting the
-/// metadata comparisons for the checked-in fragment-scaling cost gate.
+/// Binary search, counting its comparisons for the fragment-scaling cost test.
 fn first_fragment_after(fragments: &[Fragment], high_water: Option<u64>) -> (usize, u64) {
     let Some(high_water) = high_water else {
         return (0, 0);
@@ -455,20 +437,10 @@ fn find_fragment(fragments: &[Fragment], id: u64) -> (Option<&Fragment>, u64) {
     (None, steps)
 }
 
-/// Whether one changed fragment's `_row_last_updated_at_version` sequence is
-/// present, decodable, and complete — the §4.2 "genuinely active" requirement
-/// at the fragment level. `uses_stable_row_ids()` alone is a dataset-level
-/// flag and cannot prove a specific fragment's sequence survives loading.
-///
-/// The Inline bytes are decoded directly rather than through
-/// `load_sequence()`: pinned Lance 11's External arm of that method is
-/// `todo!()` (it panics, it does not `Err`), so the variant must be
-/// structurally unreachable here. And a clean decode alone does not prove the
-/// sequence covers the fragment — Lance's single-run fast path stamps its one
-/// version across every requested row without consulting the encoded length —
-/// so the sequence must be exactly `physical_rows` long. Absent, external,
-/// undecodable, short, or unmeasurable all mean "not provably complete" and
-/// route the interval to the exact ordered merge.
+/// Whether the fragment's `_row_last_updated_at_version` sequence is present, decodable
+/// and as long as `physical_rows`. `uses_stable_row_ids()` is a flag of the dataset and
+/// proves nothing about one fragment. A spilled sequence would need dataset IO, so it
+/// counts as not loadable.
 fn fragment_version_metadata_is_loadable(fragment: &Fragment) -> bool {
     let Some(lance_table::rowids::version::RowDatasetVersionMeta::Inline(data)) =
         fragment.last_updated_at_version_meta.as_ref()
@@ -483,12 +455,11 @@ fn fragment_version_metadata_is_loadable(fragment: &Fragment) -> bool {
         .is_some_and(|rows| sequence.len() == rows as u64)
 }
 
-/// Emitter for a proven adjacent row-set-preserving interval. Candidate child
-/// rows and the transaction-touched parent fragments are both scanned in id
-/// order and merged one row at a time. No BTREE is required, so a missing or
-/// partially covered index cannot turn the parent lookup into a hidden
-/// full-dataset scan. At most one prepared row from either stream is retained;
-/// scanner batch targets come from the current page budget.
+/// Emits the inserts and updates of one interval by merging two scans in id order.
+/// Parent payloads are read only for the ids that also appear in the current chunk of
+/// candidates. No BTREE is used, so a missing or partial index cannot turn the parent
+/// lookup into a hidden scan of the whole dataset. At most one prepared row of each
+/// side is held.
 pub(crate) struct CandidateUpserts {
     parent_dataset: Dataset,
     parents: Option<OrderedRows>,
@@ -518,10 +489,8 @@ impl CandidateUpserts {
             scan_targets.rows(),
             scan_targets.bytes(),
         );
-        // Scan only the new fragments this commit wrote, and within them
-        // keep rows whose last update lands in (begin, end] — this drops the
-        // carried-over rows a fragment rewrite pulled along, leaving exactly the
-        // inserted and updated rows (the touched-parent merge classifies which).
+        // The window drops the rows a fragment rewrite carried over, which leaves the
+        // inserted and updated ones.
         let window = stamp_window.map(|(from, to)| {
             col("_row_last_updated_at_version")
                 .gt(lit(from))
@@ -577,24 +546,14 @@ impl CandidateUpserts {
             };
             crate::instrumentation::record_candidate_row_examined();
 
-            let mut before = None;
-            if let Some(parents) = self.parents.as_mut() {
-                loop {
-                    let parent_id = parents.peek().await?.map(|row| row.id.clone());
-                    match parent_id {
-                        Some(parent_id) if parent_id < candidate.id => {
-                            // An unrelated row carried by a touched source
-                            // fragment; it cannot be this candidate's before image.
-                            parents.pop().await?;
-                        }
-                        Some(parent_id) if parent_id == candidate.id => {
-                            before = parents.pop().await?;
-                            break;
-                        }
-                        _ => break,
-                    }
+            let before = match &mut self.parents {
+                Some(parents) => {
+                    parents
+                        .pop_matching(&candidate.id, &mut self.candidates)
+                        .await?
                 }
-            }
+                None => None,
+            };
 
             let emit = match before {
                 None => Emit::Insert(candidate),
@@ -625,9 +584,8 @@ impl CandidateUpserts {
     }
 }
 
-/// Emitter for a delete whose transaction records the removed ids (commit
-/// path): the parent fragments the delete touched are scanned in id order
-/// and each recorded id yields `Emit::Delete` with its before-image row.
+/// Emits the deletes of one interval: the touched parent fragments in id order, kept to
+/// the recorded ids.
 pub(crate) struct CandidateDeletes {
     child_dataset: Dataset,
     parents: OrderedRows,
@@ -686,11 +644,6 @@ impl CandidateDeletes {
     }
 }
 
-/// Per-interval change emitter: the touched-fragment candidate path when the
-/// interval is provably row-set-preserving or a recorded delete, else the
-/// exact full ordered merge. All yield the same id-ordered `Emit` stream;
-/// before-images come from the parent handle and after-images from the child
-/// handle.
 pub(crate) struct FullMergeRows {
     from: OrderedRows,
     to: OrderedRows,
@@ -700,18 +653,35 @@ pub(crate) struct FullMergeRows {
     is_edge: bool,
 }
 
+/// The change emitter of one interval. Every variant yields the same `Emit` stream in
+/// id order, with before-images from the parent handle and after-images from the child
+/// handle.
 pub(crate) enum EmitSource {
     FullMerge(Box<FullMergeRows>),
     Pruned(Box<CandidateUpserts>),
     Deleted(Box<CandidateDeletes>),
+    /// `change_lineage = verify`: the row-identity emitter answers, and the exact merge
+    /// of the same interval runs beside it. The page is refused at the first change on
+    /// which they disagree.
+    Verified {
+        primary: Box<EmitSource>,
+        oracle: Box<EmitSource>,
+        type_key: String,
+    },
 }
 
 impl EmitSource {
-    /// Open the emitter for one interval. `candidate_plan` is the pruning
-    /// decision [`interval_candidate_plan`] computed in `plan_intervals` before
-    /// (and therefore covered by) the final head witness. This constructor
-    /// performs no live history read, so a branch delete/recreate after the
-    /// witness cannot reroute the interval.
+    pub(crate) fn verified(primary: EmitSource, oracle: EmitSource, type_key: &str) -> Self {
+        Self::Verified {
+            primary: Box::new(primary),
+            oracle: Box::new(oracle),
+            type_key: type_key.to_string(),
+        }
+    }
+
+    /// Open the emitter for the plan that [`interval_candidate_plan`] made. It reads no
+    /// live history, so a branch deleted and created again after the caller's final
+    /// head check cannot change the route.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn plan(
         from_entry: &DatasetEntry,
@@ -761,6 +731,43 @@ impl EmitSource {
                 )
                 .await?,
             ))),
+            Some(CandidatePlan::RowIdentity {
+                from_fragments,
+                from_row_ids,
+                to_fragments,
+                to_row_ids,
+            }) => {
+                crate::instrumentation::record_candidate_scan_targets(
+                    scan_targets.rows(),
+                    scan_targets.bytes(),
+                );
+                let from = OrderedRows::open_scan(
+                    from_dataset,
+                    after_id,
+                    row_id_filter(from_row_ids),
+                    Some(from_fragments),
+                    scan_targets,
+                    from_columns.id,
+                )
+                .await?;
+                let to = OrderedRows::open_scan(
+                    to_dataset,
+                    after_id,
+                    row_id_filter(to_row_ids),
+                    Some(to_fragments),
+                    scan_targets,
+                    to_columns.id,
+                )
+                .await?;
+                Ok(Self::FullMerge(Box::new(FullMergeRows {
+                    from,
+                    to,
+                    scope: scope.clone(),
+                    from_columns,
+                    to_columns,
+                    is_edge: from_entry.type_key.starts_with("edge:"),
+                })))
+            }
             None => {
                 let from = OrderedRows::open(from_dataset, after_id, from_columns.id).await?;
                 let to = OrderedRows::open(to_dataset, after_id, to_columns.id).await?;
@@ -791,6 +798,23 @@ impl EmitSource {
             }
             Self::Pruned(candidates) => candidates.next().await,
             Self::Deleted(deletes) => deletes.next().await,
+            Self::Verified {
+                primary,
+                oracle,
+                type_key,
+            } => {
+                let expected = Box::pin(oracle.next()).await?;
+                let actual = Box::pin(primary.next()).await?;
+                verify_emit_agreement(
+                    type_key,
+                    primary.parent_dataset(),
+                    primary.child_dataset(),
+                    expected.as_ref(),
+                    actual.as_ref(),
+                )
+                .await?;
+                Ok(actual)
+            }
         }
     }
 
@@ -799,6 +823,7 @@ impl EmitSource {
             Self::FullMerge(full) => full.from.dataset(),
             Self::Pruned(candidates) => candidates.parent_dataset(),
             Self::Deleted(deletes) => deletes.parents.dataset(),
+            Self::Verified { primary, .. } => primary.parent_dataset(),
         }
     }
 
@@ -807,6 +832,7 @@ impl EmitSource {
             Self::FullMerge(full) => full.to.dataset(),
             Self::Pruned(candidates) => candidates.child_dataset(),
             Self::Deleted(deletes) => &deletes.child_dataset,
+            Self::Verified { primary, .. } => primary.child_dataset(),
         }
     }
 }
@@ -826,6 +852,7 @@ mod tests {
             new_fragments: vec![Fragment::new(0)],
             fields_modified: Vec::new(),
             compacted_sstables: Vec::new(),
+            mem_wal_dir_id: None,
             fields_for_preserving_frag_bitmap: Vec::new(),
             update_mode: mode,
             inserted_rows_filter: None,
@@ -838,9 +865,7 @@ mod tests {
         assert!(operation_is_row_set_preserving(&Operation::Append {
             fragments: vec![Fragment::new(7)],
         }));
-        // A merge Update that also modifies existing rows (non-empty
-        // updated_fragments / removed_fragment_ids) is still row-set-preserving —
-        // unlike the pure-insert certificate, this classifier accepts updates.
+        // An Update that also touches existing fragments still deletes no row.
         let mut upsert = update(Some(UpdateMode::RewriteRows));
         if let Operation::Update {
             updated_fragments,
@@ -856,12 +881,10 @@ mod tests {
 
     #[test]
     fn foreign_update_mode_and_removing_ops_fall_back() {
-        // A non-RewriteRows update mode is a foreign/unknown shape.
         assert!(!operation_is_row_set_preserving(&update(Some(
             UpdateMode::RewriteColumns
         ))));
         assert!(!operation_is_row_set_preserving(&update(None)));
-        // Operations that can remove, reuse, or re-stamp rows.
         assert!(!operation_is_row_set_preserving(&Operation::Delete {
             updated_fragments: Vec::new(),
             deleted_fragment_ids: Vec::new(),
@@ -899,29 +922,22 @@ mod tests {
             INSERT_ABSENCE_PROPERTY, INSERT_ABSENCE_V1, NO_BY_SOURCE_DELETE_PROPERTY,
             NO_BY_SOURCE_DELETE_V1,
         };
-        // Append is unconditionally additive — no marker required.
         assert!(transaction_is_row_set_preserving(&txn(
             Operation::Append {
                 fragments: vec![Fragment::new(1)],
             },
             &[],
         )));
-        // A RewriteRows Update prunes with the keyed-write no-delete marker ...
         assert!(transaction_is_row_set_preserving(&txn(
             update(Some(UpdateMode::RewriteRows)),
             &[(NO_BY_SOURCE_DELETE_PROPERTY, NO_BY_SOURCE_DELETE_V1)],
         )));
-        // ... or the RFC-023 insert_absence certificate (a pure insert deletes
-        // nothing) ...
         assert!(transaction_is_row_set_preserving(&txn(
             update(Some(UpdateMode::RewriteRows)),
             &[(INSERT_ABSENCE_PROPERTY, INSERT_ABSENCE_V1)],
         )));
-        // ... but NOT without a durable proof. An external Lance merge with a
-        // delete-capable by-source arm, adopted via `repair --force`, persists
-        // this exact `Update{RewriteRows}` shape and carries no marker — this is
-        // the data-loss regression the fix closes (the op-shape classifier alone
-        // returns true here).
+        // An external Lance merge that deletes rows has this shape and no marker.
+        // Pruning it would lose its deletes.
         assert!(operation_is_row_set_preserving(&update(Some(
             UpdateMode::RewriteRows
         ))));
@@ -929,13 +945,11 @@ mod tests {
             update(Some(UpdateMode::RewriteRows)),
             &[],
         )));
-        // An unrelated property is not a no-delete proof.
         assert!(!transaction_is_row_set_preserving(&txn(
             update(Some(UpdateMode::RewriteRows)),
             &[("lance.something", "x")],
         )));
-        // The shape guard still fences a delete even if a marker were spoofed
-        // onto it, so a stray marker can never make a removing op prune.
+        // A marker on a removing operation must not make it prune.
         assert!(!transaction_is_row_set_preserving(&txn(
             Operation::Delete {
                 updated_fragments: Vec::new(),
@@ -967,45 +981,23 @@ mod tests {
 
     #[test]
     fn missing_row_version_metadata_is_not_loadable() {
-        // Pinned Lance 11 fills `_row_last_updated_at_version` with 1 when a
-        // fragment's sequence is missing or fails to load, which would silently
-        // empty the candidate window for begin > 1. A fragment without the
-        // metadata (Lance's `Fragment::new` default) must therefore fail the
-        // loadability gate so the interval falls back to the exact merge. The
-        // positive case — every real OmniGraph-written changed fragment carries
-        // a loadable sequence — is proven end-to-end by the pruned cost/image
-        // tests staying flat/green (they would fall back and fail otherwise).
+        // The default of `Fragment::new` has no sequence. Real fragments with one are
+        // covered by the pruned cost tests, which would fail if the interval fell back.
         assert!(!fragment_version_metadata_is_loadable(&Fragment::new(7)));
     }
 
     #[test]
-    fn external_row_version_metadata_is_not_loadable() {
-        // Pinned Lance 11's `RowDatasetVersionMeta::External` arm of
-        // `load_sequence()` is `todo!()` — it panics rather than returning
-        // `Err`. The gate must classify the variant structurally instead of
-        // probing it, so an externally-stored sequence routes the interval to
-        // the exact ordered merge instead of aborting the poll.
+    fn spilled_row_version_metadata_is_not_loadable() {
         let mut fragment = Fragment::new(7);
-        fragment.last_updated_at_version_meta = Some(
-            lance_table::rowids::version::RowDatasetVersionMeta::External(
-                lance_table::format::ExternalFile {
-                    path: "external.versions".to_string(),
-                    offset: 0,
-                    size: 64,
-                },
-            ),
-        );
+        fragment.last_updated_at_version_meta =
+            Some(lance_table::rowids::version::RowDatasetVersionMeta::Column);
         assert!(!fragment_version_metadata_is_loadable(&fragment));
     }
 
     #[test]
     fn short_row_version_sequence_is_not_loadable() {
-        // A sequence can decode cleanly yet cover fewer rows than the fragment
-        // holds; pinned Lance 11's single-run fast path then stamps that run's
-        // version across every requested row without consulting the encoded
-        // length. Loadable therefore means decodable AND exactly
-        // `physical_rows` long — anything shorter (or a fragment that does not
-        // even record its physical row count) falls back to the exact merge.
+        // Lance takes a sequence with a single run as covering every row it is asked
+        // for, without checking its length.
         use lance_table::rowids::version::{
             RowDatasetVersionMeta, RowDatasetVersionSequence, write_dataset_versions,
         };

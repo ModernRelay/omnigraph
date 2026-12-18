@@ -5,7 +5,7 @@ use std::fs;
 use omnigraph::db::{
     GraphCreateReconciliation, InitOptions, Omnigraph, PreparedGraphCreate, ReadTarget,
 };
-use omnigraph_compiler::schema::parser::{parse_persisted_schema_contract, parse_schema};
+use omnigraph_compiler::schema::parser::parse_schema;
 use omnigraph_compiler::{
     SchemaIR, SchemaIdentityDomain, compile_schema_shape, resolve_schema_ir, schema_ir_hash,
     schema_ir_pretty_json,
@@ -15,10 +15,6 @@ use crate::helpers::*;
 
 fn compile_shape(source: &str) -> omnigraph_compiler::SchemaShape {
     compile_schema_shape(&parse_schema(source).unwrap()).unwrap()
-}
-
-fn compile_persisted_shape(source: &str) -> omnigraph_compiler::SchemaShape {
-    compile_schema_shape(&parse_persisted_schema_contract(source).unwrap()).unwrap()
 }
 
 /// Replace the `schema_contract` row of main's `__manifest` with `source` and
@@ -448,13 +444,13 @@ async fn init_creates_graph() {
         db.internal_schema_version_of(ReadTarget::branch("main"))
             .await
             .unwrap(),
-        16,
-        "fresh graphs are stamped v16: current state in `__manifest`, settled commits in `__history`"
+        omnigraph::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION,
+        "init writes the current format on main"
     );
     assert_eq!(
         omnigraph::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION,
-        16,
-        "the writer's stamp constant is the released format number"
+        20,
+        "fresh graphs use the durable cleanup release format"
     );
     assert_eq!(contract_row.source, TEST_SCHEMA);
     assert!(snap.dataset("node:Person").is_some());
@@ -511,56 +507,85 @@ async fn init_creates_graph() {
 }
 
 #[tokio::test]
-async fn open_accepts_historical_body_unique_blob_but_init_rejects_it() {
-    const BASE_SCHEMA: &str = r#"
+async fn init_and_open_reject_unenforceable_body_unique_issue_1305() {
+    // Body-level `@unique` was admitted on Blob, list and vector members, none
+    // of which the write path can enforce (issue 1305 for list and vector).
+    // Check the same rule for fresh and stored schema sources.
+    const CASES: [(&str, &str, &str); 3] = [
+        (
+            r#"
 node Document {
     title: String @key
     content: Blob?
 }
-"#;
-    const HISTORICAL_SCHEMA: &str = r#"
+"#,
+            r#"
 node Document {
     title: String @key
     content: Blob?
     @unique(content)
 }
-"#;
+"#,
+            "@unique is not supported on blob property Document.content",
+        ),
+        (
+            r#"
+node Document {
+    title: String @key
+    tags: [String]?
+}
+"#,
+            r#"
+node Document {
+    title: String @key
+    tags: [String]?
+    @unique(tags)
+}
+"#,
+            "@unique is not supported on list property Document.tags",
+        ),
+        (
+            r#"
+node Document {
+    title: String @key
+    embedding: Vector(2)?
+}
+"#,
+            r#"
+node Document {
+    title: String @key
+    embedding: Vector(2)?
+    @unique(embedding)
+}
+"#,
+            "@unique is not supported on vector property Document.embedding",
+        ),
+    ];
 
-    let rejected_dir = tempfile::tempdir().unwrap();
-    let rejected_uri = rejected_dir.path().to_str().unwrap();
-    let error = match Omnigraph::init(rejected_uri, HISTORICAL_SCHEMA).await {
-        Ok(_) => panic!("new init must reject body-level @unique(Blob)"),
-        Err(error) => error,
-    };
-    assert!(
-        error
-            .to_string()
-            .contains("@unique is not supported on blob property Document.content")
-    );
+    for (base_schema, historical_schema, refusal) in CASES {
+        let rejected_dir = tempfile::tempdir().unwrap();
+        let rejected_uri = rejected_dir.path().to_str().unwrap();
+        let error = match Omnigraph::init(rejected_uri, historical_schema).await {
+            Ok(_) => panic!("new init must refuse: {refusal}"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(refusal), "{error}");
 
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap();
-    let db = Omnigraph::init(uri, BASE_SCHEMA).await.unwrap();
-    let accepted = db.catalog().bound_schema_ir().unwrap().clone();
-    drop(db);
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = Omnigraph::init(uri, base_schema).await.unwrap();
+        let accepted = db.catalog().bound_schema_ir().unwrap().clone();
+        drop(db);
 
-    let historical_ir = resolve_schema_ir(&accepted, &compile_persisted_shape(HISTORICAL_SCHEMA))
-        .unwrap()
-        .schema_ir;
-    publish_schema_contract_row(uri, HISTORICAL_SCHEMA, &historical_ir).await;
-
-    let reopened = Omnigraph::open(uri)
-        .await
-        .expect("historically admitted v6 schema must remain openable");
-    assert_eq!(reopened.schema_source().as_str(), HISTORICAL_SCHEMA);
-    assert!(
-        reopened
-            .snapshot_of(ReadTarget::branch("main"))
-            .await
-            .unwrap()
-            .dataset("node:Document")
-            .is_some()
-    );
+        publish_schema_contract_row(uri, historical_schema, &accepted).await;
+        for result in [
+            Omnigraph::open(uri).await,
+            Omnigraph::open_read_only(uri).await,
+        ] {
+            let error = result.err().expect("reject unsupported stored constraint");
+            assert!(error.to_string().contains(refusal), "{error}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -857,7 +882,7 @@ async fn write_capture_rejects_schema_ir_tables_missing_from_manifest() {
     let err = db
         .load_jsonl(
             r#"{"type":"Person","data":{"name":"blocked"}}"#,
-            omnigraph::loader::LoadMode::Merge,
+            omnigraph::loader::LoadMode::Replace,
         )
         .await
         .expect_err("write preparation must reject schema/manifest identity drift");
@@ -904,10 +929,85 @@ async fn refresh_detects_identity_aba_when_source_bytes_are_unchanged() {
     );
 }
 
+/// An open of a root without a graph is refused as a typed not-found, in both
+/// open modes, while the open of a graph whose live manifest names a missing
+/// object stays a storage failure. The open and `exists` agree: only a root
+/// without a `__manifest` dataset is absent, so a damaged graph never reads
+/// as a missing one. The bound form answers as the unbound one does.
 #[tokio::test]
-async fn open_nonexistent_fails() {
-    let result = Omnigraph::open("/tmp/nonexistent_omnigraph_test_xyz").await;
-    assert!(result.is_err());
+async fn open_nonexistent_is_refused_as_not_found_and_exists_reports_only_dataset_absence() {
+    use omnigraph::error::StorageFailureKind;
+    use omnigraph::storage::{CapturedStorageBinding, StorageDestination, storage_for_binding};
+    let not_found = |error: omnigraph::error::OmniError| {
+        assert_eq!(
+            error.storage_failure().map(|failure| failure.kind),
+            Some(StorageFailureKind::NotFound),
+            "{error}"
+        );
+    };
+    let bound = |uri: &str| {
+        storage_for_binding(
+            &CapturedStorageBinding::capture(uri, &StorageDestination::Local).unwrap(),
+        )
+        .unwrap()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent");
+    let absent = absent.to_str().unwrap();
+    assert!(!Omnigraph::exists(absent).await.unwrap());
+    assert!(
+        !Omnigraph::exists_with_storage(absent, bound(absent))
+            .await
+            .unwrap()
+    );
+    let no_graph = |error: omnigraph::error::OmniError| {
+        assert!(
+            matches!(
+                &error,
+                omnigraph::error::OmniError::Manifest(manifest)
+                    if manifest.kind == omnigraph::error::ManifestErrorKind::NotFound
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("no graph at"), "{error}");
+    };
+    no_graph(Omnigraph::open(absent).await.err().unwrap());
+    no_graph(Omnigraph::open_read_only(absent).await.err().unwrap());
+    no_graph(
+        Omnigraph::open_with_storage(absent, bound(absent))
+            .await
+            .err()
+            .unwrap(),
+    );
+    assert!(
+        !std::path::Path::new(absent).exists(),
+        "a refused open creates nothing"
+    );
+
+    let root = dir.path().join("graph");
+    let uri = root.to_str().unwrap();
+    drop(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
+    assert!(Omnigraph::exists(uri).await.unwrap());
+    assert!(
+        Omnigraph::exists_with_storage(uri, bound(uri))
+            .await
+            .unwrap()
+    );
+
+    fs::remove_dir_all(root.join("__manifest").join("data")).unwrap();
+    assert!(Omnigraph::exists(uri).await.unwrap());
+    assert!(
+        Omnigraph::exists_with_storage(uri, bound(uri))
+            .await
+            .unwrap()
+    );
+    not_found(
+        Omnigraph::open_read_only_with_storage(uri, bound(uri))
+            .await
+            .err()
+            .unwrap(),
+    );
 }
 
 #[tokio::test]

@@ -77,10 +77,13 @@ async fn server_opens_object_store_graph_directly_and_serves_snapshot_and_read(u
     .await
     .unwrap();
 
+    // The graph has no policy; the token reads it through the operator
+    // opt-in, since this test is about object-store serving, not policy.
     let app = build_app(
         AppState::open_with_bearer_token(uri.clone(), Some("object-store-token".to_string()))
             .await
-            .unwrap(),
+            .unwrap()
+            .with_reads_without_policy(true),
     );
 
     let (snapshot_status, snapshot_body) = json_response(
@@ -175,7 +178,9 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
         .unwrap();
         support::apply_cluster_fixture(dir.path()).await;
 
-        let graph_uri = format!("{root}/graphs/knowledge.omni");
+        let graph_uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "knowledge")
+            .await
+            .unwrap();
         let db = session(Omnigraph::open(&graph_uri).await.unwrap());
         db.load_jsonl(
             "{\"type\":\"Person\",\"data\":{\"name\":\"Ada\"}}\n",
@@ -226,9 +231,10 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
     // server's shared object-store registry, and copied into managed Blob
     // storage by keyed Append.
     let load = IngestRequest {
+        check: None,
         branch: None,
         from: None,
-        mode: Some(LoadMode::Append),
+        mode: LoadMode::Append,
         data: json!({
             "type": "Person",
             "data": {
@@ -252,21 +258,23 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
     assert_eq!(load_status, StatusCode::OK, "{load_body}");
     assert_eq!(load_body["nodes"][0]["entities_loaded"], 1, "{load_body}");
 
-    let graph_uri = format!("{root}/graphs/knowledge.omni");
+    let graph_uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "knowledge")
+        .await
+        .unwrap();
     let reopened = Omnigraph::open(&graph_uri).await.unwrap();
     let copied = read_managed_blob_bytes(&reopened, "Person", "Grace", "avatar").await;
     assert_eq!(copied, external_blob_payload.as_bytes());
 
     // A missing object beneath that same admitted base is a dependency
     // failure, not a policy refusal or generic server error. The response
-    // carries the normalized, credential-free URI without extending the
-    // closed ErrorCode enum.
+    // carries its own code and the normalized, credential-free URI.
     let missing_input_uri = format!("{external_blob_base}/missing%7Easset.bin");
     let normalized_missing_uri = format!("{external_blob_base}/missing~asset.bin");
     let missing = IngestRequest {
+        check: None,
         branch: None,
         from: None,
-        mode: Some(LoadMode::Append),
+        mode: LoadMode::Append,
         data: json!({
             "type": "Person",
             "data": {
@@ -292,9 +300,14 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
         StatusCode::FAILED_DEPENDENCY,
         "missing allowed source must be HTTP 424, not a generic 500: {missing_body}"
     );
-    assert!(
-        missing_body.get("code").is_none(),
-        "the closed ErrorCode enum must remain absent: {missing_body}"
+    assert_eq!(
+        missing_body["code"], "external_blob_source",
+        "{missing_body}"
+    );
+    assert_eq!(
+        missing_body["disposition"],
+        json!({"effects": "none", "action": "refresh"}),
+        "an unreadable source refuses the load before its publication: {missing_body}"
     );
     assert_eq!(
         missing_body["external_blob_source"]["uri"], normalized_missing_uri,
@@ -366,7 +379,9 @@ async fn server_boots_azure_cluster_from_bare_storage_uri_and_serves_query() {
         .unwrap();
         support::apply_cluster_fixture(dir.path()).await;
 
-        let graph_uri = format!("{root}/graphs/knowledge.omni");
+        let graph_uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "knowledge")
+            .await
+            .unwrap();
         let db = session(Omnigraph::open(&graph_uri).await.unwrap());
         db.load_jsonl(
             "{\"type\":\"Person\",\"data\":{\"name\":\"Ada\"}}\n",

@@ -1,6 +1,6 @@
 # Changes, Diffs and Change Feeds
 
-OmniGraph can describe what one commit changed, compare any two points in
+Omnigraph can describe what one commit changed, compare any two points in
 history, review what a branch changed, or deliver an ordered feed of changes
 on a branch. Every surface reports logical nodes and edges, not storage
 details, in one change shape.
@@ -12,7 +12,7 @@ JSON or streamed body.
 ## Inspect one commit
 
 ```bash
-omnigraph commit changes <commit-id> --store graph.omni --json
+omnigraph commit changes <commit-id> --target ./graph.omni --json
 ```
 
 The equivalent HTTP route is
@@ -45,10 +45,57 @@ that crosses a schema boundary returns `409` with reason
 `schema_boundary`; take a new baseline instead of treating either response
 as an empty change.
 
+## Compare copies in Rust
+
+The embedded Rust SDK can check a rebuilt graph against its source, even
+when they have different commit histories. Open each root separately.
+
+```rust
+use omnigraph::db::{ReadTarget, SnapshotId};
+
+let source = original.fingerprint(ReadTarget::branch("main")).await?;
+let copy = rebuilt.fingerprint(ReadTarget::branch("main")).await?;
+assert_eq!(source.algorithm, copy.algorithm);
+assert_eq!(source.graph_digest, copy.graph_digest);
+
+let pinned = ReadTarget::snapshot(SnapshotId::new(&source.commit_id));
+let again = original.fingerprint(pinned).await?;
+assert_eq!(source.graph_digest, again.graph_digest);
+```
+
+Compare the algorithm first. Different algorithms are incomparable. For
+`og-logical-v1`, a matching graph digest gives cryptographic evidence that
+the accepted schema and every logical row agree. On a mismatch, compare
+`schema_digest` and the entries in `types`. Each entry gives the kind,
+name, live row count and content digest, including for empty types.
+
+Generated IDs, key order, edge direction and managed Blob bytes matter.
+An external Blob contributes only its URI, offset and length. The read
+never opens the external object. Keep reports private because they reveal
+row counts and content equality.
+
+Each result names the captured commit. A branch selection also records
+its name and the lifetime ID when available. A later write can advance the
+branch during the read. For multiple branches, check the branch inventory,
+lifetimes and heads separately. There is no atomic cut across roots or
+branches. A historical read uses the schema accepted at that commit and
+fails if the complete view is unavailable.
+
+Each handle can reuse earlier reads by branch or commit ID. For a set of
+related branches, fingerprint their common base first on each root, then
+read the pinned commits on those same handles. Allow for a full scan when
+the engine cannot prove which rows changed.
+
+A fingerprint shares the local export slot with exports and change
+baselines. The operation returns a resource error on contention, after
+15 minutes, or above the memory budgets of 256 MiB per decoded batch
+including Blob buffers and 512 MiB per fingerprint tree across all types.
+A failed read returns no report.
+
 ## Compare two points
 
 ```bash
-omnigraph diff --from <commit-id> --to main --store graph.omni --json
+omnigraph diff --from <commit-id> --to main --target ./graph.omni --json
 ```
 
 Each side is a branch name, meaning its head when the diff starts, or a commit
@@ -82,15 +129,31 @@ across a
 schema change returns `409` with reason `schema_boundary`, and a side whose
 history was reclaimed returns `410` with `change_feed_gap`.
 
-Cost grows with the size of each changed type, not with the number of
-changes: apart from a single commit, every changed type is compared in full.
-Types unchanged between the two points are skipped.
+Types unchanged between the two points are skipped. A changed type is
+compared row by row. For a single commit the engine reads the fragments that
+commit wrote. Across several commits it pairs the two versions' live rows by
+Lance's stable row id and reads only the rows whose version stamp differs or
+that exist on one side alone, so the cost follows the changed rows and the
+fragments that hold them, not the table's size, and stays flat across a
+compaction. That pairing applies when the `from` side is on the `to` side's
+history with no merge commit after it: a branch review whose merge base is on
+the source's first-parent history, and a two-point diff whose `to` names a
+branch whose first-parent chain holds `from`. A merge, a fast forward included,
+can give a type the merged branch's rows, whose history never passed through
+`from`. A diff of two diverged heads compares every row of each changed type,
+and so do a review of a branch that has merged its target since the fork, a
+window that crosses a merge commit, and a merge commit's own changes, except
+for a type the merge wrote in one step. The `change_lineage`
+[session setting](../queries/settings.md) selects the comparison for every
+change read: `on` (the default) pairs rows by id, `off` compares every row,
+and `verify` runs both and fails the page where they disagree, which a debug
+build does by default.
 
 ## Review a branch
 
 ```bash
-omnigraph branch diff feature --into main --store graph.omni --json
-omnigraph branch merge-base feature --into main --store graph.omni --json
+omnigraph branch diff feature --into main --target ./graph.omni --json
+omnigraph branch merge-base feature --into main --target ./graph.omni --json
 ```
 
 `branch diff` reports what `feature` changed since its merge base with `main`
@@ -124,14 +187,14 @@ the merge would succeed, run it as a [dry run](merge.md#preview-a-merge).
 
 ```bash
 # Start at the current head. Existing history is not replayed.
-omnigraph changes poll --start now --store graph.omni --json
+omnigraph changes poll --start now --target ./graph.omni --json
 
 # Replay the branch's first-parent history.
-omnigraph changes poll --start beginning --store graph.omni --json
+omnigraph changes poll --start beginning --target ./graph.omni --json
 
 # Continue after a known commit, or resume from a saved cursor.
-omnigraph changes poll --start after:<commit-id> --store graph.omni --json
-omnigraph changes poll --cursor <cursor> --store graph.omni --json
+omnigraph changes poll --start after:<commit-id> --target ./graph.omni --json
+omnigraph changes poll --cursor <cursor> --target ./graph.omni --json
 ```
 
 `now` is the default when neither `--start` nor `--cursor` is supplied.
@@ -160,6 +223,31 @@ with a different scope, or using a page token as a cursor, returns `400`.
 The HTTP route is `GET /graphs/{graph_id}/changes`. Its `cursor`, `start`,
 and `page_token` parameters are mutually exclusive.
 
+### Resume after a permission change
+
+A new fork starts at its source's snapshot. Replaying the fork's history
+can also reveal values deleted before the fork. For HTTP polls and the MCP
+`changes_poll` tool, the server checks `read` on the requested branch and
+on the branch that wrote each commit before computing its changes.
+
+If the first commit requires a permission you lack, the poll fails with
+`403`. If the server already completed blocks, it returns them with
+`caught_up: false` and a cursor just before the denied commit. The next poll
+with that cursor fails with `403` while access remains denied. No commit is
+skipped. A saved cursor can reach this boundary after an upgrade or a policy
+change.
+
+- **To keep a replica in sync**, request the missing permission and resume
+  from the saved cursor, or install a [new baseline](#recover-from-a-retention-gap)
+  for the same branch and filters. The baseline requires `export`. If you
+  have only `read`, ask an authorized operator for the snapshot and its
+  matching `resume_cursor`. Starting further ahead would leave a gap.
+- **To follow only changes since the fork**, use `--start after:<commit-id>`
+  with the `from_commit_id` from that branch's creation receipt. You can also
+  find it in [`branch list --detailed`](index.md) if you have graph-wide
+  `read` for the listing. Otherwise ask the creator. A branch name can be
+  reused, so the name on an older commit cannot identify the fork point.
+
 ## Recover from a retention gap
 
 A cursor does not prevent `cleanup` from reclaiming old history. When a feed,
@@ -169,7 +257,7 @@ available, the rejected `cursor`. Retrying the same cursor cannot close the
 gap; install a new baseline:
 
 ```bash
-omnigraph changes baseline --out snapshot.jsonl --store graph.omni --json
+omnigraph changes baseline --out snapshot.jsonl --target ./graph.omni --json
 ```
 
 If a poll has already accumulated complete readable blocks before it reaches a
@@ -197,10 +285,19 @@ resumed feed begins with commits after the captured snapshot.
 
 Baseline kind and type filters select the snapshot contents. An operation
 filter applies only to the resumed feed. Baselines require the `export`
-policy action; commit changes, diffs and feed polling require `read`. A diff
+policy action. Commit changes, diffs and feed polling require `read`. A diff
 needs `read` on the branch each side resolves to; a side the actor cannot read
 answers `404` exactly as a side that names nothing, whatever the other side
-names. A commit whose branch was deleted answers the same `404`.
+names. The engine reads a commit whose branch was deleted while a live
+branch retains it (a stacked branch's merge base after its parent was merged
+and deleted): diffs, commit changes, reads at the commit and the feed open the
+retired incarnation by its exact commit. The HTTP `commit changes` route still
+needs `read` on the branch that wrote the commit, so a policy that does not
+grant the deleted name answers `404` there. A commit that no live branch retains,
+or whose recorded incarnation was reclaimed, answers the same `404` as a
+commit that names nothing; the error names the spelling the caller used, never
+the deleted branch. Branch creation from such a commit still refuses with
+`branch_deleted`.
 `branch diff` and `branch merge-base` need `read` on both branches, every
 page included, and answer `403` otherwise. On a later page, a commit the
 token names that its side no longer resolves to needs `read` on the branch

@@ -1,8 +1,9 @@
 //! Service-owned lifecycle operations and managed source preparation (RFC 0061).
 use super::*;
+use std::path::Path;
 
 mod capture;
-mod pending;
+pub(super) mod pending;
 mod source;
 
 pub(super) fn outcome_exit(state: &str) -> Result<Option<i32>> {
@@ -40,38 +41,22 @@ pub(super) fn handles(command: &ClusterCommand) -> bool {
     )
 }
 
-async fn client(origin: &str, organization: Option<&str>) -> Result<Api> {
-    Api::authenticated(origin.into(), organization).await
-}
-
-fn context_required(config: &Path) -> Result<Context> {
-    read_context(config)?.ok_or_else(|| {
-        Failure::refused(
-            "managed_context_required",
-            "this command requires the selected folder's .omnigraph/context",
-        )
-    })
-}
-
 pub(super) async fn dispatch(
+    binding: &Binding,
+    input: &crate::operator::InvocationConfig,
     command: &ClusterCommand,
     stderr: &mut dyn Write,
 ) -> Result<(Value, i32)> {
-    let (config, _) = config_and_json(command);
+    binding.organization()?;
     match command {
-        ClusterCommand::List {
-            api, organization, ..
-        } => source::list(config, api, organization.as_deref()).await,
-        ClusterCommand::Pull { out, revision, .. } => {
-            source::pull(config, out, revision.as_deref()).await
+        ClusterCommand::List { .. } => {
+            binding.account()?;
+            source::list(binding).await
         }
-        ClusterCommand::Create {
-            name,
-            api,
-            organization,
-            run,
-            ..
-        } => {
+        ClusterCommand::Pull { out, revision, .. } => {
+            source::pull(&binding.context()?, out, revision.as_deref()).await
+        }
+        ClusterCommand::Create { name, run, .. } => {
             if name.is_empty()
                 || name.len() > 64
                 || name.trim() != name
@@ -82,19 +67,17 @@ pub(super) async fn dispatch(
                     "name must contain 1–64 bytes without surrounding whitespace or control characters",
                 ));
             }
-            let origin = canonical_origin(api)?;
+            binding.account()?;
+            let recovery = pending::directory(input, binding, run.idempotency_key.as_deref())?;
             let body = json!({"name":name});
-            let context = read_context(config)?;
-            let selected =
-                selected_organization(context.as_ref(), &origin, organization.as_deref())?;
             submit(
-                &client(&origin, selected).await?,
+                &binding.client().await?,
                 Submission {
-                    config,
+                    config: &recovery,
                     path: "/v1/clusters".into(),
                     body,
                     kind: "create",
-                    context,
+                    context: None,
                     incarnation: None,
                     run,
                     tombstone: false,
@@ -110,7 +93,14 @@ pub(super) async fn dispatch(
             incarnation, run, ..
         } => {
             identifier(incarnation)?;
-            let context = context_required(config)?;
+            let context = binding.context()?;
+            if incarnation != &context.incarnation {
+                return Err(Failure::refused(
+                    "target_mismatch",
+                    "--incarnation must equal the selected target's cluster_incarnation",
+                ));
+            }
+            let recovery = pending::directory(input, binding, run.idempotency_key.as_deref())?;
             let (kind, body, tombstone) = match command {
                 ClusterCommand::Delete {
                     retention_seconds, ..
@@ -131,9 +121,9 @@ pub(super) async fn dispatch(
             };
             let path = format!("/v1/clusters/{}:{kind}", context.cluster);
             submit(
-                &client(&context.api, Some(&context.organization_id)).await?,
+                &context.client().await?,
                 Submission {
-                    config,
+                    config: &recovery,
                     path,
                     body,
                     kind,
@@ -148,58 +138,53 @@ pub(super) async fn dispatch(
         }
         ClusterCommand::Operation {
             operation_id: id,
-            api,
-            organization,
             wait,
             timeout,
             ..
         } => {
             identifier(id)?;
-            let context = read_context(config)?;
-            let origin = match (api, &context) {
-                (Some(api), context) => {
-                    let origin = canonical_origin(api)?;
-                    if context.as_ref().is_some_and(|c| c.api != origin) {
-                        return Err(Failure::refused(
-                            "context_mismatch",
-                            "--api differs from the selected folder context",
-                        ));
-                    }
-                    origin
-                }
-                (None, Some(context)) => context.api.clone(),
-                _ => {
-                    return Err(Failure::refused(
-                        "managed_context_required",
-                        "operation status requires --api or a managed folder context",
-                    ));
+            let deadline = Instant::now() + Duration::from_secs(timeout.unwrap_or(300));
+            let context = binding
+                .cluster
+                .as_ref()
+                .map(|_| binding.context())
+                .transpose()?;
+            let client = async {
+                match &context {
+                    Some(context) => context.client().await,
+                    None => binding.client().await,
                 }
             };
-            let selected =
-                selected_organization(context.as_ref(), &origin, organization.as_deref())?;
-            let api = client(&origin, selected).await?;
+            let wait_timeout = || {
+                let mut error = Failure::new(
+                    "wait_timeout",
+                    &format!(
+                        "wait deadline reached before reading operation {id}; run cluster operation {id} --wait with the same profile or target"
+                    ),
+                    5,
+                );
+                error.body["operation_id"] = json!(id);
+                error
+            };
+            let api = if *wait {
+                tokio::time::timeout_at(deadline, client)
+                    .await
+                    .map_err(|_| wait_timeout())??
+            } else {
+                client.await?
+            };
             let options = ClusterRunArgs {
                 no_wait: !wait,
                 timeout: *timeout,
                 idempotency_key: None,
             };
-            let deadline = Instant::now() + Duration::from_secs(timeout.unwrap_or(300));
-            let path = format!("/v1/operations/{id}");
-            let request = api.request(Method::GET, &path, None, None);
             let body = if *wait {
-                tokio::time::timeout_at(deadline, request)
-                    .await
-                    .map_err(|_| {
-                        let mut error = Failure::new(
-                            "wait_timeout",
-                            "operation status exceeded the local wait deadline",
-                            5,
-                        );
-                        error.body["operation_id"] = json!(id);
-                        error
-                    })??
+                observe_operation(&api, id, deadline, Duration::ZERO)
+                    .await?
+                    .ok_or_else(wait_timeout)?
             } else {
-                request.await?
+                api.request(Method::GET, &format!("/v1/operations/{id}"), None, None)
+                    .await?
             };
             let identity = Identity::read(&body, None)?;
             identity.matches(context.as_ref(), None, Some(id))?;
@@ -208,6 +193,7 @@ pub(super) async fn dispatch(
         ClusterCommand::Push {
             expected_revision,
             message,
+            config,
             ..
         } => {
             if expected_revision.len() != 40
@@ -223,9 +209,10 @@ pub(super) async fn dispatch(
                     "supply a full lowercase Git revision and a message of 1–1024 bytes without control characters",
                 ));
             }
-            let context = context_required(config)?;
+            let context = binding.context()?;
             let body = capture::request(config, expected_revision, message)?;
-            let body = client(&context.api, Some(&context.organization_id))
+            let body = context
+                .client()
                 .await?
                 .request(
                     Method::POST,
@@ -234,7 +221,7 @@ pub(super) async fn dispatch(
                     None,
                 )
                 .await?;
-            cluster_matches(&body, &context.cluster)?;
+            context.verify(&body)?;
             if body["data"]["cluster_id"].as_str() != Some(context.cluster.as_str())
                 || !body["data"]["revision"].as_str().is_some_and(|r| {
                     r.len() == 40
@@ -250,7 +237,8 @@ pub(super) async fn dispatch(
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Identity {
     cluster_id: String,
     incarnation: String,
@@ -303,7 +291,8 @@ impl Identity {
         incarnation: Option<&str>,
         operation: Option<&str>,
     ) -> Result<()> {
-        if context.is_some_and(|c| c.cluster != self.cluster_id)
+        if context
+            .is_some_and(|c| c.cluster != self.cluster_id || c.incarnation != self.incarnation)
             || incarnation.is_some_and(|i| i != self.incarnation)
             || operation.is_some_and(|o| o != self.operation_id)
         {
@@ -384,28 +373,8 @@ fn definitive_refusal(response: &Response) -> bool {
     )
 }
 
-async fn submit(
-    api: &Api,
-    mut intent: Submission<'_>,
-    stderr: &mut dyn Write,
-) -> Result<(Value, i32)> {
+async fn submit(api: &Api, intent: Submission<'_>, stderr: &mut dyn Write) -> Result<(Value, i32)> {
     let lock = pending::lock(intent.config)?;
-    let current = read_context(intent.config)?;
-    if intent.kind == "create" {
-        intent.context = current;
-    } else if current
-        .as_ref()
-        .map(|c| (&c.api, &c.cluster, &c.organization_id))
-        != intent
-            .context
-            .as_ref()
-            .map(|c| (&c.api, &c.cluster, &c.organization_id))
-    {
-        return Err(Failure::refused(
-            "context_mismatch",
-            "folder context changed before submission",
-        ));
-    }
     if intent.context.as_ref().is_some_and(|c| {
         c.api != api.origin || !api.account_id().is_ok_and(|org| org == c.organization_id)
     }) {
@@ -425,7 +394,6 @@ async fn submit(
         &intent.body,
         &principal,
         intent.run.idempotency_key.as_deref(),
-        intent.kind == "create" && intent.context.is_some(),
         stderr,
     )?;
     let response = tokio::time::timeout_at(
@@ -453,6 +421,7 @@ async fn submit(
         }
         return Err(Failure {
             body: response.body,
+            response_status: Some(response.status),
             exit: if response.status.is_client_error() {
                 2
             } else {
@@ -463,21 +432,10 @@ async fn submit(
     let response = response.body;
     let identity = Identity::read(&response, Some(intent.kind))?;
     identity.matches(intent.context.as_ref(), intent.incarnation, None)?;
-    // Save the operation before changing context or clearing recovery state. If
+    // Save the operation before clearing recovery state. If
     // local persistence fails, the error still carries the accepted identity.
     let accepted = || -> Result<()> {
-        pending::record(intent.config, &api.origin, &identity)?;
-        if intent.kind == "create" {
-            pending::bind(
-                intent.config,
-                &Context {
-                    version: 2,
-                    organization_id: principal.account_id.clone(),
-                    cluster: identity.cluster_id.clone(),
-                    api: api.origin.clone(),
-                },
-            )?;
-        }
+        pending::record(intent.config, &pending, &identity)?;
         pending::clear(intent.config)?;
         Ok(())
     }();
@@ -499,6 +457,52 @@ async fn submit(
     .await
 }
 
+pub(super) fn transient_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// Only the status GET can repeat. None means the caller's wait deadline expired.
+async fn observe_operation(
+    api: &Api,
+    id: &str,
+    deadline: Instant,
+    mut delay: Duration,
+) -> Result<Option<Value>> {
+    loop {
+        let now = Instant::now();
+        if !delay.is_zero() {
+            tokio::time::sleep_until(now + delay.min(deadline.saturating_duration_since(now)))
+                .await;
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let Ok(result) = tokio::time::timeout_at(deadline, api.operation_status(id)).await else {
+            return Ok(None);
+        };
+        delay = match result {
+            Ok(response) => {
+                if transient_status(response.status)
+                    && let Some(next) = auth::retry_delay(&response.retry_after, POLL_INTERVAL)
+                {
+                    next
+                } else {
+                    return response.into_result().map(Some);
+                }
+            }
+            Err(error)
+                if error.body["type"] == "transport_failed"
+                    && error
+                        .response_status
+                        .is_none_or(|s| s.is_success() || transient_status(s)) =>
+            {
+                POLL_INTERVAL
+            }
+            Err(error) => return Err(error),
+        };
+    }
+}
+
 async fn wait_operation(
     api: &Api,
     mut body: Value,
@@ -512,7 +516,10 @@ async fn wait_operation(
         return Ok((body, 0));
     }
     loop {
-        if let Some(exit) = operation_exit(&body)? {
+        let state = body["data"]["state"]
+            .as_str()
+            .ok_or_else(Failure::protocol)?;
+        if let Some(exit) = outcome_exit(state)? {
             return Ok((body, exit));
         }
         let phase = body
@@ -521,11 +528,7 @@ async fn wait_operation(
             .unwrap_or("pending");
         identity.diagnostic(
             stderr,
-            format_args!(
-                "operation {}: {} ({phase})\n",
-                identity.operation_id,
-                body["data"]["state"].as_str().unwrap_or("pending")
-            ),
+            format_args!("operation {}: {state} ({phase})\n", identity.operation_id),
         )?;
         if tombstone && phase == "tombstoned" {
             identity.diagnostic(
@@ -539,29 +542,14 @@ async fn wait_operation(
             )?;
             return Ok((body, 0));
         }
-        let next = Instant::now() + POLL_INTERVAL;
-        if next >= deadline {
-            tokio::time::sleep_until(deadline).await;
+        let Some(next_body) =
+            observe_operation(api, &identity.operation_id, deadline, POLL_INTERVAL).await?
+        else {
             identity.diagnostic(stderr, format_args!(
-                "wait deadline reached; operation {} continues; use cluster operation --managed {}\n",
-                identity.operation_id, identity.operation_id
+                "wait deadline reached; last observed state: {state} ({phase}); run cluster operation {} --wait with the same profile or target\n",
+                identity.operation_id
             ))?;
             return Ok((body, 5));
-        }
-        tokio::time::sleep_until(next).await;
-        let response = tokio::time::timeout_at(
-            deadline,
-            api.request(
-                Method::GET,
-                &format!("/v1/operations/{}", identity.operation_id),
-                None,
-                None,
-            ),
-        )
-        .await;
-        let next_body = match response {
-            Ok(result) => result?,
-            Err(_) => return Ok((body, 5)),
         };
         let next_identity = Identity::read(&next_body, Some(&identity.kind))?;
         if next_identity.cluster_id != identity.cluster_id {
@@ -589,38 +577,41 @@ mod tests {
     async fn undelivered_operation_progress_retains_identity_without_polling() {
         for fault in [OutputFault::PartialWrite, OutputFault::Flush] {
             let server = IntentApiFixture::new(vec![]);
-            let api =
-                Api::new(server.origin.clone(), Some("automation-secret".to_owned())).unwrap();
-            let identity = Identity {
-                cluster_id: "cluster-original".to_owned(),
-                incarnation: "incarnation-original".to_owned(),
-                operation_id: "operation-original".to_owned(),
-                kind: "create".to_owned(),
-            };
-            let options = ClusterRunArgs {
-                no_wait: false,
-                timeout: Some(30),
-                idempotency_key: None,
-            };
-            let error = wait_operation(
-                &api,
-                json!({"data":{"state":"running"}}),
-                &identity,
-                &options,
-                Instant::now() + Duration::from_secs(30),
-                false,
-                &mut FailedOutput::new(fault, 0),
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(error.body["type"], "output_delivery_failed");
-            assert_eq!(error.exit, 1);
-            assert_eq!(
-                error.body["accepted_operation"],
-                serde_json::to_value(&identity).unwrap()
-            );
-            assert!(server.requests().is_empty());
-            server.assert_complete();
+            crate::operator_routing::test_transport_scope(&[&server.origin], async {
+                let api =
+                    Api::new(server.origin.clone(), Some("automation-secret".to_owned())).unwrap();
+                let identity = Identity {
+                    cluster_id: "cluster-original".to_owned(),
+                    incarnation: "incarnation-original".to_owned(),
+                    operation_id: "operation-original".to_owned(),
+                    kind: "create".to_owned(),
+                };
+                let options = ClusterRunArgs {
+                    no_wait: false,
+                    timeout: Some(30),
+                    idempotency_key: None,
+                };
+                let error = wait_operation(
+                    &api,
+                    json!({"data":{"state":"running"}}),
+                    &identity,
+                    &options,
+                    Instant::now() + Duration::from_secs(30),
+                    false,
+                    &mut FailedOutput::new(fault, 0),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.body["type"], "output_delivery_failed");
+                assert_eq!(error.exit, 1);
+                assert_eq!(
+                    error.body["accepted_operation"],
+                    serde_json::to_value(&identity).unwrap()
+                );
+                assert!(server.requests().is_empty());
+                server.assert_complete();
+            })
+            .await;
         }
     }
 
@@ -642,12 +633,11 @@ mod tests {
                 &request,
                 &principal,
                 Some("original-key"),
-                false,
                 &mut delivered,
             )
             .unwrap();
             assert_eq!(delivered, b"Idempotency-Key: original-key\n");
-            let path = temp.path().join(".omnigraph/pending-lifecycle.json");
+            let path = temp.path().join("pending-lifecycle.json");
             let before = std::fs::read(&path).unwrap();
             let error = pending::prepare(
                 temp.path(),
@@ -656,7 +646,6 @@ mod tests {
                 &request,
                 &principal,
                 None,
-                false,
                 &mut FailedOutput::new(fault, 0),
             )
             .err()

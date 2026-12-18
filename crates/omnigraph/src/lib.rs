@@ -15,6 +15,9 @@ pub mod changes;
 #[cfg(test)]
 mod core_tests;
 pub mod db;
+#[cfg(test)]
+#[path = "../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
 #[cfg(feature = "dst")]
 pub use omnigraph_core::dst_clock;
 #[cfg(not(feature = "dst"))]
@@ -27,6 +30,10 @@ pub(crate) use omnigraph_core::dst_gate;
 pub use omnigraph_core::dst_ids;
 #[cfg(not(feature = "dst"))]
 pub(crate) use omnigraph_core::dst_ids;
+/// The full-text analyzer generation this engine certifies indexes with: a
+/// term of the storage format a frozen benchmark fixture is keyed by (RFC
+/// 0039 §Fixture), beside the internal schema version it writes.
+pub use omnigraph_core::fts_compat::ANALYZER_GENERATION as FTS_ANALYZER_GENERATION;
 pub mod embedding;
 pub(crate) mod engine;
 pub mod error;
@@ -36,9 +43,12 @@ pub mod graph_index;
 pub(crate) use omnigraph_core::handle_cache;
 pub mod instrumentation;
 pub(crate) use omnigraph_core::lance_access;
+pub(crate) use omnigraph_core::lance_commit;
 pub(crate) use omnigraph_core::{dataset_index, staging};
 pub mod loader;
 pub(crate) mod ordered_cursor;
+#[cfg(feature = "dst")]
+pub mod publisher_seam;
 pub(crate) mod runtime_cache;
 pub mod seams;
 pub mod session;
@@ -56,7 +66,7 @@ pub use blob::{
 pub use changes::EntityKind;
 pub use omnigraph_compiler::settings;
 pub use session::Session;
-pub use table_store::IndexCoverage;
+pub use table_store::{ExternalSourceProbe, IndexCoverage};
 
 /// Result of one mutation together with the exact commit published by it.
 /// `commit` is absent when the mutation changed no entities and published nothing.
@@ -68,6 +78,9 @@ pub struct MutationReceipt {
     /// unattached write the recorded target its base inherits (`"main"` for
     /// main).
     pub branch: String,
+    /// The planner's document per table the write validated, in table order;
+    /// empty when the mutation staged nothing.
+    pub plans: Vec<omnigraph_planner::explain::Explain>,
 }
 
 // DST seam: registry access for the harness's Lance-realm fault injector.
@@ -78,6 +91,13 @@ pub struct MutationReceipt {
 #[cfg(feature = "dst")]
 #[doc(hidden)]
 pub use lance_access::store_registry as dst_lance_store_registry;
+
+/// How many times a manifest request with an ambiguous answer is re-issued;
+/// see `omnigraph_core::manifest_request`.
+#[cfg(feature = "dst")]
+pub fn manifest_request_reissues() -> usize {
+    omnigraph_core::manifest_request::CONDITIONAL_REQUEST_REISSUES as usize
+}
 
 /// The Lance-realm object-store seam; see `lance_access::object_store_seam`.
 #[cfg(feature = "dst")]

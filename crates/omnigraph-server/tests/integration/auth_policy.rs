@@ -7,7 +7,7 @@ use std::fs;
 use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
-use axum::http::header::AUTHORIZATION;
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::http::{HeaderValue, Method, Request, StatusCode};
 use omnigraph::db::{Omnigraph, ReadTarget};
 use omnigraph::error::OmniError;
@@ -21,6 +21,16 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use crate::support::*;
+
+mod operations;
+
+// contract: E6, branch:1. Compare the observed trace with OperationTable.lean.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lean_operation_table() {
+    operations::transfers().await;
+    operations::groups().await;
+    operations::invocations().await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() {
@@ -50,9 +60,29 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
             failure: omnigraph_server::api::GraphStartupFailure::InvalidConfiguration,
         },
     )));
+    let open_entries = entries.clone();
+    // `loading` lets `writer` change unprotected branches and read nothing.
+    entries.push(omnigraph_server::GraphEntry::Loading(Arc::new(
+        omnigraph_server::LoadingGraph {
+            key: omnigraph_server::GraphKey::cluster(
+                omnigraph_server::GraphId::try_from("loading").unwrap(),
+            ),
+            uri: temp.path().join("loading").to_string_lossy().into_owned(),
+            policy: Some(Arc::new(
+                omnigraph_server::PolicyEngine::load_graph_from_source(
+                    "version: 1\nprotected_branches: [main]\ngroups:\n  writers: [writer]\nrules:\n  - id: write\n    allow: {actors: {group: writers}, actions: [change], branch_scope: unprotected}\n",
+                    "loading",
+                )
+                .unwrap(),
+            )),
+        },
+    )));
     let state = AppState::new_multi_entries(
         entries,
-        vec![("breakglass".into(), "static-token".into())],
+        vec![
+            ("breakglass".into(), "static-token".into()),
+            ("writer".into(), "writer-token".into()),
+        ],
         None,
         omnigraph_server::workload::WorkloadController::with_defaults(),
         None,
@@ -63,7 +93,7 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
     // open-mode read defaults, and does not disable healthy public graphs.
     let open = build_app(
         AppState::new_multi_entries(
-            state.routing().registry.entries(),
+            open_entries,
             vec![],
             None,
             omnigraph_server::workload::WorkloadController::with_defaults(),
@@ -86,6 +116,7 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
         catalog,
         json!({"graphs":[
             {"graph_id":"default","display_name":"default"},
+            {"graph_id":"loading","display_name":"loading"},
             {"graph_id":"unavailable","display_name":"unavailable"}
         ]})
     );
@@ -110,6 +141,36 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
             StatusCode::FORBIDDEN,
             "existence is not permission: {path}"
         );
+    }
+    // A graph that is not ready answers 503 to every caller that may know it
+    // exists: an admitted identity, which discovery names it to, and a holder
+    // of any grant on it, here `change` with no read of `main`. A refused
+    // configuration grants nothing, and any other caller gets the unknown
+    // graph's answer, so discovery names no graph that a route calls missing.
+    let (_, missing) =
+        json_response(&app, get_request("/graphs/missing/snapshot", &identity)).await;
+    for (token, path, unavailable) in [
+        (&identity[..], "/graphs/unavailable/snapshot", true),
+        (&identity[..], "/graphs/unavailable/access", true),
+        (&identity[..], "/graphs/loading/snapshot", true),
+        ("writer-token", "/graphs/loading/snapshot", true),
+        ("writer-token", "/graphs/unavailable/snapshot", false),
+        ("static-token", "/graphs/loading/snapshot", false),
+        ("static-token", "/graphs/unavailable/snapshot", false),
+    ] {
+        let caller = if token == identity { "identity" } else { token };
+        let (status, body) = json_response(&app, get_request(path, token)).await;
+        if unavailable {
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{caller} {path}: {body}"
+            );
+            assert_eq!(body["code"], "graph_unavailable", "{caller} {path}");
+        } else {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{caller} {path}: {body}");
+            assert_eq!(body, missing, "{caller} {path}");
+        }
     }
     let (status, _) = json_response(
         &app,
@@ -144,6 +205,23 @@ async fn identity_discovery_exposes_only_existence_and_policy_controls_schema() 
         let (status, _) =
             json_response(&app, get_request("/graphs/default/schema", &identity)).await;
         assert_eq!(status, expected, "the same token follows activated policy");
+        // The same admitted identity can name this graph in either case.
+        // A data request reaches the parser only with a grant on the graph.
+        let request = Request::post(g("/query"))
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(AUTHORIZATION, format!("Bearer {identity}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"query":"not gq at all"}).to_string()))
+            .unwrap();
+        let (status, body) = json_response(&app, request).await;
+        if actors[0] == tokens.actor {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["diagnostic"]["code"], "Q001", "{body}");
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert_eq!(body["code"], "forbidden", "{body}");
+            assert!(body.get("diagnostic").is_none(), "{body}");
+        }
     }
 }
 
@@ -305,6 +383,13 @@ async fn signed_identities_obey_current_policy_and_attribute_writes() {
             "load requires change and fork authority on the same graph",
         );
     }
+    // A read-only credential is denied a load on the target before and after
+    // its creation. A caller with change still gets the missing-branch error.
+    let (status, denied_before_create) =
+        json_response(&app, signed_load_request(&read, false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = json_response(&app, signed_load_request(&write, false)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     let (_, after_load_branches) = json_response(&app, get_request(&g("/branches"), &read)).await;
     let (_, after_load_commits) =
         json_response(&app, get_request(&g("/commits?branch=main"), &read)).await;
@@ -329,13 +414,17 @@ async fn signed_identities_obey_current_policy_and_attribute_writes() {
         "existing branch only needs change: {loaded_again}"
     );
     assert_eq!(loaded_again["branch_created"], false);
+    let (status, denied_after_create) =
+        json_response(&app, signed_load_request(&read, false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(denied_before_create, denied_after_create);
 }
 
 fn signed_load_request(token: &str, fork: bool) -> Request<Body> {
     let path = if fork {
-        "/load/ndjson?branch=load_review&from=main&mode=merge"
+        "/load/ndjson?branch=load_review&from=main&mode=replace"
     } else {
-        "/load/ndjson?branch=load_review&mode=merge"
+        "/load/ndjson?branch=load_review&mode=replace"
     };
     Request::builder()
         .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
@@ -369,12 +458,21 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
         StatusCode::FORBIDDEN,
         "JWT must not inherit static no-policy read default"
     );
+    // The access route says the same: the credential resolves, and allows
+    // nothing with no branch named or on `main`.
+    let (status, body) = json_response(&app, get_request(&g("/access?branch=main"), &token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["actor_id"].is_string(), "{body}");
+    assert!(body.get("actor").is_none(), "{body}");
+    assert_eq!(body["graph_wide"], json!([]), "{body}");
+    assert_eq!(body["actions"], json!([]), "{body}");
+    // A static token gets nothing on a graph without a policy either.
     let (status, _) = json_response(
         &app,
         get_request(&g("/snapshot?branch=main"), "static-token"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let policy_path = temp.path().join("other-principal.yaml");
     fs::write(&policy_path, permit_all_policy_yaml(&["someone-else"])).unwrap();
     let unknown_actor_app = build_app(
@@ -407,6 +505,24 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
             body,
             "signed load cannot bypass missing Cedar permission",
         );
+
+        // The JSON collector follows graph admission. This one-chunk request
+        // must be rejected before the collector polls its first byte.
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&polled);
+        let body = Body::from_stream(futures::stream::once(async move {
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{}"))
+        }));
+        let request = Request::post(g("/load"))
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header(AUTHORIZATION, format!("Bearer {load_token}"))
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let (status, _) = json_response(denied_app, request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
     }
     let (_, after_load) = json_response(&app, get_request(&g("/branches"), "static-token")).await;
     assert_eq!(
@@ -422,6 +538,7 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
     let app = build_app(state);
     for (method, path) in [
         (Method::GET, "/snapshot"),
+        (Method::GET, "/index-status"),
         (Method::GET, "/blob"),
         (Method::HEAD, "/blob"),
         (Method::PUT, "/blob"),
@@ -435,7 +552,9 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
         (Method::POST, "/queries/find_person/if-graph-commit"),
         (Method::GET, "/schema"),
         (Method::POST, "/load"),
+        (Method::POST, "/load/check"),
         (Method::POST, "/load/ndjson"),
+        (Method::POST, "/load/ndjson/check"),
         (Method::GET, "/branches"),
         (Method::POST, "/branches"),
         (Method::DELETE, "/branches/feature"),
@@ -448,6 +567,7 @@ async fn signed_data_requires_cedar_and_rejects_forgery_on_every_protected_route
         (Method::GET, "/branches/merge-base"),
         (Method::GET, "/changes"),
         (Method::POST, "/changes/baseline"),
+        (Method::GET, "/access"),
     ] {
         for rejected in ["invalid.jwt.signature", &retired] {
             let response = app
@@ -633,14 +753,15 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
         "params": {"name": "contract-write", "age": 27}
     })
     .to_string();
-    let expected_message = format!(
-        "exactly one {HTTP_API_CONTRACT_HEADER} header with value {HTTP_API_CONTRACT} is required"
-    );
+    let expected_message =
+        format!("exactly one Omnigraph-Http-Api header with value {HTTP_API_CONTRACT} is required");
     let cases = [
         Vec::new(),
         vec![HeaderValue::from_static("0.11")],
         vec![HeaderValue::from_static("0.12")],
+        vec![HeaderValue::from_static("0.13")],
         vec![HeaderValue::from_static("0.14")],
+        vec![HeaderValue::from_static("0.16")],
         vec![HeaderValue::from_str(&format!("{HTTP_API_CONTRACT}, {HTTP_API_CONTRACT}")).unwrap()],
         vec![
             HeaderValue::from_static(HTTP_API_CONTRACT),
@@ -748,7 +869,7 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
         .clone()
         .oneshot(
             Request::post(g("/mutate"))
-                .header("Omnigraph-Http-Api", "0.13")
+                .header("Omnigraph-Http-Api", HTTP_API_CONTRACT)
                 .header("authorization", "Bearer demo-token")
                 .header("content-type", "application/json")
                 .body(Body::from(payload))
@@ -781,6 +902,215 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
     }
 }
 
+/// A request refused before any handler runs, because no route or method
+/// matches or its body, query string or path parameter does not decode,
+/// answers the error body every other refusal does.
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_and_unrouted_requests_answer_the_error_body() {
+    use omnigraph_server::api::{
+        DispositionAction, DispositionEffects, DispositionOutput, ErrorCode,
+    };
+
+    let (temp, app) = app_for_loaded_graph_with_auth("demo-token").await;
+    let graph = graph_path(temp.path());
+    let before = manifest_dataset_version(&graph).await;
+    let request = |method: Method, path: &str, body: &'static str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header("authorization", "Bearer demo-token")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+    let cases = [
+        // A body that is not JSON, and JSON of the wrong shape.
+        (
+            request(Method::POST, &g("/load"), "{"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            request(Method::POST, &g("/load"), r#"{"data":5}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            request(Method::POST, &g("/branches"), r#"{"name":5}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            request(Method::POST, &g("/changes/baseline"), "{"),
+            StatusCode::BAD_REQUEST,
+        ),
+        // Query strings that do not decode.
+        (
+            request(Method::GET, &g("/snapshot?branch=a&branch=b"), ""),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            request(Method::POST, &g("/load/ndjson?mode=sideways"), ""),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            request(Method::GET, &g("/commits?limit=many"), ""),
+            StatusCode::BAD_REQUEST,
+        ),
+        // Path parameters that are not UTF-8.
+        (
+            request(Method::DELETE, &g("/branches/%FF"), ""),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            request(Method::GET, &g("/commits/%FF"), ""),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            request(Method::DELETE, &g("/commits/%FF"), ""),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            request(Method::POST, &g("/commits/%FF/publish"), ""),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            request(Method::GET, &g("/commits/%FF/changes"), ""),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            request(Method::GET, "/cluster/deployments/%FF", ""),
+            StatusCode::BAD_REQUEST,
+        ),
+        // No route, inside and outside a graph, and a method a route does
+        // not serve.
+        (
+            Request::get("/no-such-route").body(Body::empty()).unwrap(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            request(Method::GET, &g("/no-such-route"), ""),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            request(Method::PUT, &g("/snapshot"), ""),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            request(Method::POST, "/healthz", ""),
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+    ];
+    for (request, status) in cases {
+        let what = format!("{} {}", request.method(), request.uri());
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{what}");
+        assert_eq!(
+            response.headers()[HTTP_API_CONTRACT_HEADER],
+            HTTP_API_CONTRACT,
+            "{what}"
+        );
+        if status == StatusCode::METHOD_NOT_ALLOWED {
+            assert_eq!(response.headers()["allow"], "GET,HEAD", "{what}");
+        }
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: ErrorOutput = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| panic!("{what}: {}", String::from_utf8_lossy(&body)));
+        let code = match status {
+            StatusCode::NOT_FOUND => ErrorCode::NotFound,
+            StatusCode::METHOD_NOT_ALLOWED => ErrorCode::MethodNotAllowed,
+            _ => ErrorCode::BadRequest,
+        };
+        assert_eq!(error.code, Some(code), "{what}: {}", error.error);
+        assert_eq!(
+            error.disposition,
+            Some(DispositionOutput {
+                effects: DispositionEffects::None,
+                action: DispositionAction::Fix,
+            }),
+            "{what}"
+        );
+    }
+    assert_eq!(manifest_dataset_version(&graph).await, before);
+}
+
+/// A method a protected route does not serve is answered by the same guards
+/// as one it serves: authentication, the contract and the actor assertion
+/// refuse first, and only a request they admit learns which methods the path
+/// serves. One route of each protected router; MCP serves its own methods
+/// behind its own guards.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unserved_method_on_a_protected_route_answers_after_every_guard() {
+    use omnigraph_server::api::{
+        DispositionAction, DispositionEffects, DispositionOutput, ErrorCode,
+    };
+
+    let (_temp, app) = app_for_loaded_graph_with_auth("demo-token").await;
+    let routes = [
+        (Method::PUT, g("/snapshot"), "GET,HEAD"),
+        (Method::POST, g("/blob"), "GET,HEAD,PUT,DELETE"),
+        (Method::PUT, g("/branches/feature"), "DELETE"),
+        (Method::PUT, "/graphs".to_string(), "GET,HEAD"),
+        (Method::PUT, "/cluster/plan".to_string(), "POST"),
+        (Method::GET, "/graphs/og_catalog/query".to_string(), "POST"),
+    ];
+    for (method, path, allow) in routes {
+        let what = format!("{method} {path}");
+
+        let (status, body) =
+            json_response(&app, expecting(method.clone(), &path, None, &[], None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}: {body}");
+        assert_code(body, ErrorCode::Unauthorized, &what);
+
+        let mut request = expecting(method.clone(), &path, Some("demo-token"), &[], None);
+        request
+            .headers_mut()
+            .insert(HTTP_API_CONTRACT_HEADER, HeaderValue::from_static("0.11"));
+        let (status, body) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
+        assert_code(body, ErrorCode::ApiContractMismatch, &what);
+
+        let (status, body) = json_response(
+            &app,
+            expecting(
+                method.clone(),
+                &path,
+                Some("demo-token"),
+                &["act-someone-else"],
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{what}: {body}");
+        assert_code(body, ErrorCode::ActorMismatch, &what);
+
+        let response = app
+            .clone()
+            .oneshot(expecting(method, &path, Some("demo-token"), &[], None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{what}");
+        assert_eq!(response.headers()["allow"], allow, "{what}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: ErrorOutput = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| panic!("{what}: {}", String::from_utf8_lossy(&body)));
+        assert_eq!(error.code, Some(ErrorCode::MethodNotAllowed), "{what}");
+        assert_eq!(
+            error.disposition,
+            Some(DispositionOutput {
+                effects: DispositionEffects::None,
+                action: DispositionAction::Fix,
+            }),
+            "{what}"
+        );
+    }
+
+    let response = app
+        .clone()
+        .oneshot(expecting(Method::PUT, "/mcp", None, &[], None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "PUT /mcp");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn protected_routes_require_bearer_token() {
     let (_temp, app) = app_for_loaded_graph_with_auth("demo-token").await;
@@ -801,6 +1131,328 @@ async fn protected_routes_require_bearer_token() {
         error.code,
         Some(omnigraph_server::api::ErrorCode::Unauthorized)
     );
+}
+
+/// A concrete request path for a documented operation: `default` for the
+/// graph, any value for another parameter (authentication precedes lookup).
+fn concrete_path(path: &str) -> String {
+    path.split('/')
+        .map(|segment| match segment {
+            "{graph_id}" => "default",
+            segment if segment.starts_with('{') => "x",
+            segment => segment,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Two OAuth clients acting for one admitted person resolve to the person's
+/// one actor, and the access answer names the client each credential was
+/// issued to. A static token names none.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_1173_the_access_answer_names_the_oidc_client() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path()).to_string_lossy().to_string();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(
+        &policy,
+        permit_all_policy_yaml(&["principal:stable_alice", "default"]),
+    )
+    .unwrap();
+    let app = build_app(
+        AppState::open_with_bearer_tokens_and_policy(
+            graph,
+            vec![("default".into(), "secret".into())],
+            Some(&policy),
+        )
+        .await
+        .unwrap()
+        .with_oidc_identity_trust(oidc::trust(temp.path())),
+    );
+    for client in [
+        "https://studio.example/oauth/client",
+        "https://agent.example/oauth/client",
+    ] {
+        let token = oidc::token_for_client("alice", oidc::RESOURCE, client);
+        let (status, body) =
+            json_response(&app, get_request(&g("/access?branch=main"), &token)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["actor_id"], "principal:stable_alice", "{body}");
+        assert_eq!(body["client_id"], client, "{body}");
+        assert!(
+            body["actions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("change")),
+            "{body}"
+        );
+    }
+    let (status, body) =
+        json_response(&app, get_request(&g("/access?branch=main"), "secret")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["actor_id"], "default", "{body}");
+    assert!(body.get("client_id").is_none(), "{body}");
+}
+
+/// Every protected operation the served OpenAPI document declares answers a
+/// request without a usable credential with 401 and the server's one bearer
+/// challenge, and the document records that header on the 401. `/mcp` and the
+/// engine catalogue, outside the document, answer the same. The operations
+/// come from the document, so a newly declared route is covered as declared.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_1020_every_401_carries_the_one_bearer_challenge() {
+    let doc = serde_json::to_value(omnigraph_server::served_openapi()).unwrap();
+    let mut routes = Vec::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            if operation["security"].as_array().is_none_or(Vec::is_empty) {
+                continue;
+            }
+            assert_eq!(
+                operation["responses"]["401"]["headers"]["WWW-Authenticate"]["schema"]["type"],
+                "string",
+                "{method} {path} documents no challenge on its 401"
+            );
+            routes.push((method.to_uppercase(), concrete_path(path)));
+        }
+    }
+    // The document reaches every router that authenticates.
+    for (method, path) in [
+        ("GET", "/graphs"),
+        ("GET", "/graphs/discovery"),
+        ("POST", "/cluster/plan"),
+        ("GET", "/cluster/deployments"),
+        ("GET", "/graphs/default/snapshot"),
+        ("HEAD", "/graphs/default/blob"),
+    ] {
+        assert!(
+            routes.iter().any(|(m, p)| m == method && p == path),
+            "{method} {path} missing from the protected operations"
+        );
+    }
+    routes.push(("POST".into(), "/graphs/og_catalog/query".into()));
+    routes.push(("POST".into(), "/mcp".into()));
+
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path()).to_string_lossy().to_string();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, permit_all_policy_yaml(&["default"])).unwrap();
+    let open = || async {
+        AppState::open_with_bearer_tokens_and_policy(
+            graph.clone(),
+            vec![("default".into(), "secret".into())],
+            Some(&policy),
+        )
+        .await
+        .unwrap()
+    };
+    let signed = data_tokens::DataTokens::new();
+    let servers = [
+        ("static", build_app(open().await), None),
+        (
+            "signed",
+            build_app(open().await.with_data_token_trust(signed.trust.clone())),
+            None,
+        ),
+        (
+            "oidc",
+            build_app(
+                open()
+                    .await
+                    .with_oidc_identity_trust(oidc::trust(temp.path())),
+            ),
+            Some(oidc::RESOURCE_METADATA),
+        ),
+    ];
+    let wrong_audience = format!(
+        "Bearer {}",
+        oidc::token("alice", "https://data.example/clusters/B/incarnations/one")
+    );
+    // (Authorization values, whether a bearer credential was presented)
+    let credentials: [(Vec<&str>, bool); 6] = [
+        (vec![], false),
+        (vec!["Basic YWxpY2U6eA=="], false),
+        (vec!["Bearer wrong"], true),
+        (vec!["bearer wrong"], true),
+        (vec![wrong_audience.as_str()], true),
+        // Several values are not a single credential: asked for one, not refused.
+        (vec!["Bearer secret", "Bearer secret"], false),
+    ];
+
+    let mut mismatched = Vec::new();
+    for (server, app, metadata) in &servers {
+        for (method, uri) in &routes {
+            for (values, presented) in &credentials {
+                let mut request = Request::builder()
+                    .method(Method::from_bytes(method.as_bytes()).unwrap())
+                    .uri(uri)
+                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .header("content-type", "application/json");
+                for value in values {
+                    request = request.header(AUTHORIZATION, *value);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::from("{}")).unwrap())
+                    .await
+                    .unwrap();
+                let error = if *presented {
+                    "error=\"invalid_token\""
+                } else {
+                    ""
+                };
+                let expected = match metadata {
+                    None if error.is_empty() => "Bearer".to_string(),
+                    None => format!("Bearer {error}"),
+                    Some(url) if error.is_empty() => format!("Bearer resource_metadata=\"{url}\""),
+                    Some(url) => format!("Bearer {error}, resource_metadata=\"{url}\""),
+                };
+                let challenge = response.headers().get(WWW_AUTHENTICATE);
+                if response.status() != StatusCode::UNAUTHORIZED
+                    || challenge.map(HeaderValue::as_bytes) != Some(expected.as_bytes())
+                {
+                    mismatched.push(format!(
+                        "{server} {method} {uri} {values:?}: {} {challenge:?}, expected {expected}",
+                        response.status()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(mismatched.is_empty(), "{mismatched:#?}");
+
+    // The scheme is case-insensitive and spaces separate it from the token, on
+    // every credential source: the same reading accepts what it would refuse.
+    let identity = format!("bearer {}", signed.identity_token());
+    for (server, app, _) in &servers {
+        for value in [
+            "bearer secret",
+            "BEARER secret",
+            "Bearer   secret",
+            identity.as_str(),
+        ] {
+            let request = Request::builder()
+                .uri("/graphs/default/branches")
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .header(AUTHORIZATION, value)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            // The signed identity has no policy grant; it authenticates where
+            // its trust is installed and is refused elsewhere.
+            let expected = if value == identity {
+                if *server == "signed" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(response.status(), expected, "{server} {value}");
+            assert_eq!(
+                response.headers().contains_key(WWW_AUTHENTICATE),
+                expected == StatusCode::UNAUTHORIZED,
+                "{server} {value}"
+            );
+        }
+    }
+
+    // A server without authentication answers discovery, which needs an
+    // identity it can never resolve, with 401 and a challenge too.
+    let (_open_temp, open_app) = app_for_loaded_graph().await;
+    let response = open_app
+        .oneshot(
+            Request::get("/graphs/discovery")
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()[WWW_AUTHENTICATE], "Bearer");
+}
+
+/// A valid OIDC token whose subject the admission file does not name is not an
+/// invalid token: signing in again issues a token for the same subject, so a
+/// challenge would send an OAuth client round a sign-in loop. Tokens that fail
+/// their own checks keep the `invalid_token` challenge.
+#[tokio::test]
+async fn issue_1172_an_unadmitted_subject_is_refused_without_a_sign_in_challenge() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path()).to_string_lossy().to_string();
+    let policy = temp.path().join("policy.yaml");
+    fs::write(&policy, permit_all_policy_yaml(&["default"])).unwrap();
+    let app = build_app(
+        AppState::open_with_bearer_tokens_and_policy(
+            graph,
+            vec![("default".into(), "secret".into())],
+            Some(&policy),
+        )
+        .await
+        .unwrap()
+        .with_oidc_identity_trust(oidc::trust(temp.path())),
+    );
+    let send = |token: String, method: &str, uri: &str| {
+        let app = app.clone();
+        let request = Request::builder()
+            .method(Method::from_bytes(method.as_bytes()).unwrap())
+            .uri(uri)
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("host", "localhost")
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+            ))
+            .unwrap();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let challenge = response.headers().get(WWW_AUTHENTICATE).cloned();
+            let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+            (
+                status,
+                challenge,
+                serde_json::from_slice::<Value>(&body).ok(),
+            )
+        }
+    };
+    let stranger = oidc::token("user_unadmitted", oidc::RESOURCE);
+    for (method, uri) in [("GET", "/graphs/discovery"), ("POST", "/mcp")] {
+        let (status, challenge, body) = send(stranger.clone(), method, uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}");
+        assert!(challenge.is_none(), "{method} {uri}: {challenge:?}");
+        let body = body.unwrap();
+        assert_eq!(body["code"], "not_admitted", "{method} {uri}: {body}");
+        assert_eq!(body["disposition"]["action"], "fix", "{body}");
+        assert_eq!(body["disposition"]["effects"], "none", "{body}");
+        assert!(!body.to_string().contains("user_unadmitted"), "{body}");
+
+        let (status, _, _) = send(oidc::token("alice", oidc::RESOURCE), method, uri).await;
+        assert!(
+            status.is_success(),
+            "{method} {uri}: admitted subject got {status}"
+        );
+
+        let tampered = tamper_signature(&oidc::token("alice", oidc::RESOURCE));
+        for refused in [
+            tampered,
+            oidc::token("alice", "https://data.example/clusters/B/incarnations/one"),
+        ] {
+            let (status, challenge, _) = send(refused, method, uri).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            assert_eq!(
+                challenge.unwrap(),
+                format!(
+                    "Bearer error=\"invalid_token\", resource_metadata=\"{}\"",
+                    oidc::RESOURCE_METADATA
+                ),
+            );
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1335,7 +1987,7 @@ async fn policy_commit_publish_and_drop_denials_are_indistinguishable_from_unkno
         .to_string();
     let (status, body) = json_response(
         &app,
-        get_request(&g("/commits?unpublished=true"), "writer-token"),
+        get_request(&g("/commits?listing=unpublished"), "writer-token"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1396,7 +2048,7 @@ async fn policy_commit_publish_and_drop_denials_are_indistinguishable_from_unkno
     }
     let (status, body) = json_response(
         &app,
-        get_request(&g("/commits?unpublished=true"), "writer-token"),
+        get_request(&g("/commits?listing=unpublished"), "writer-token"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1631,7 +2283,7 @@ async fn policy_commit_diff_forbidden_is_indistinguishable_from_unknown() {
         .load_with_receipt(
             "feature",
             r#"{"type":"Person","data":{"name":"feature-only","age":40}}"#,
-            omnigraph::loader::LoadMode::Merge,
+            omnigraph::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1644,7 +2296,7 @@ async fn policy_commit_diff_forbidden_is_indistinguishable_from_unknown() {
         .load_with_receipt(
             "gone",
             r#"{"type":"Person","data":{"name":"gone-only","age":41}}"#,
-            omnigraph::loader::LoadMode::Merge,
+            omnigraph::loader::LoadMode::Replace,
         )
         .await
         .unwrap()
@@ -1823,7 +2475,7 @@ async fn policy_commit_diff_forbidden_is_indistinguishable_from_unknown() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"later","age":42}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1872,7 +2524,7 @@ async fn policy_merge_dry_run_needs_read_and_not_branch_merge() {
     db.load_with_receipt(
         "feature",
         r#"{"type":"Person","data":{"name":"feature-only","age":40}}"#,
-        omnigraph::loader::LoadMode::Merge,
+        omnigraph::loader::LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1926,6 +2578,230 @@ async fn policy_merge_dry_run_needs_read_and_not_branch_merge() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }
 
+async fn feed_app(root: &std::path::Path) -> axum::Router {
+    let policy_path = root.join("policy.yaml");
+    fs::write(
+        &policy_path,
+        r#"version: 1
+groups:
+  agents: [act-agent]
+  admins: [act-ada]
+protected_branches: [main, review]
+rules:
+  - id: agent-read
+    allow: {actors: {group: agents}, actions: [read], branch_scope: unprotected}
+  - id: admin-read
+    allow: {actors: {group: admins}, actions: [read], branch_scope: any}
+"#,
+    )
+    .unwrap();
+    build_app(
+        AppState::open_with_bearer_tokens_and_policy(
+            graph_path(root).to_string_lossy().to_string(),
+            vec![
+                ("act-agent".into(), "act-agent-token".into()),
+                ("act-ada".into(), "act-ada-token".into()),
+            ],
+            Some(&policy_path),
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+fn assert_feed_denied(status: StatusCode, body: Value) {
+    for field in [
+        "blocks",
+        "cursor",
+        "caught_up",
+        "next_page_token",
+        "change_diff_refusal",
+        "change_feed_gap",
+    ] {
+        assert!(body.get(field).is_none(), "{body}");
+    }
+    assert_forbidden(status, body, "change feed");
+}
+
+// Contract E6, read:5. History alternates between protected and readable
+// branches. Compare real HTTP observations with the Lean feed model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_feed_checks_read_on_the_branch_that_wrote_each_commit() {
+    use omnigraph_server::api::ChangeFeedOutput;
+
+    let temp = init_graph_with_schema_and_data(
+        "node Person { name: String @key }",
+        r#"{"type":"Person","data":{"name":"initial"}}"#,
+    )
+    .await;
+    let graph = graph_path(temp.path());
+    let db = session(Omnigraph::open(graph.to_str().unwrap()).await.unwrap());
+    let fork = async |source: &str, branch: &str, names: &[&str]| {
+        let created = db
+            .branch_create_from(ReadTarget::branch(source), branch)
+            .await
+            .unwrap();
+        let rows = names
+            .iter()
+            .map(|name| json!({"type":"Person","data":{"name":name}}).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        db.load_with_receipt(branch, &rows, LoadMode::Replace)
+            .await
+            .unwrap();
+        created.from_commit_id
+    };
+    let main = fork("main", "public", &["a", "b", "c"]).await;
+    fork("public", "review", &["restricted"]).await;
+    let fork_point = fork("review", "scratch", &["fork-only"]).await;
+    let heads = branch_heads(&db).await;
+    let app = feed_app(temp.path()).await;
+    let poll = async |actor: &str, step: &str, query: &str| {
+        let request = get_request(&g(&format!("/changes?{query}")), &format!("{actor}-token"));
+        let (status, body) = json_response(&app, request).await;
+        if status == StatusCode::FORBIDDEN {
+            let message = body["error"].as_str().unwrap().to_owned();
+            assert_feed_denied(status, body);
+            println!("OMNIGRAPH_TRACE feed {actor} {step} deny -");
+            return Err(message);
+        }
+        assert_eq!(status, StatusCode::OK, "{step}: {body}");
+        let page: ChangeFeedOutput = serde_json::from_value(body).unwrap();
+        let state = match (&page.next_page_token, &page.cursor, page.caught_up) {
+            (Some(_), None, None) => "partial",
+            (None, Some(_), Some(false)) => "boundary",
+            (None, Some(_), Some(true)) => "caught-up",
+            _ => panic!("inconsistent continuation in {page:?}"),
+        };
+        let blocks = page
+            .blocks
+            .iter()
+            .map(|block| {
+                let name = &block.cause.authored_branch;
+                assert_eq!(block.cause.graph_commit_id, heads[name]);
+                format!("{name}:{}", block.changes.len())
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        println!("OMNIGRAPH_TRACE feed {actor} {step} {state} {blocks}");
+        Ok(page)
+    };
+
+    let beginning = "branch=scratch&start=beginning";
+    let denial = poll("act-agent", "beginning", beginning).await.unwrap_err();
+    assert!(denial.contains("'main'"), "{denial}");
+    assert!(!denial.contains(&main), "{denial}");
+    let all = poll("act-ada", "beginning", beginning).await.unwrap();
+    assert_eq!(all.caught_up, Some(true));
+    assert_eq!(
+        all.blocks
+            .iter()
+            .map(|block| (block.cause.authored_branch.as_str(), block.changes.len()))
+            .collect::<Vec<_>>(),
+        [("main", 1), ("public", 3), ("review", 1), ("scratch", 1)]
+    );
+    let public = &all.blocks[1].changes;
+
+    // Two changes fit on the first page. Whether the next page has room
+    // to reach the protected commit must not affect the last readable row.
+    let partial = poll(
+        "act-agent",
+        "after-main",
+        &format!("branch=scratch&start=after:{main}&limit=2"),
+    )
+    .await
+    .unwrap();
+    let token = partial.next_page_token.unwrap();
+    assert_eq!(partial.blocks.len(), 1);
+    assert_eq!(partial.blocks[0].cause.authored_branch, "public");
+    assert_eq!(partial.blocks[0].changes, public[..2]);
+    let resume = async |step: &str, limit: usize| {
+        let page = poll(
+            "act-agent",
+            step,
+            &format!("branch=scratch&page_token={token}&limit={limit}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.blocks.len(), 1);
+        assert_eq!(page.blocks[0].cause.authored_branch, "public");
+        assert_eq!(page.blocks[0].changes, public[2..]);
+        assert_eq!(page.caught_up, Some(false));
+        page.cursor.unwrap()
+    };
+    let cursor = resume("resume-2", 2).await;
+    assert_eq!(cursor, resume("resume-1", 1).await);
+    let denial = poll(
+        "act-agent",
+        "cursor",
+        &format!("branch=scratch&cursor={cursor}"),
+    )
+    .await
+    .unwrap_err();
+    assert!(denial.contains("'review'"), "{denial}");
+    assert!(!denial.contains(&fork_point), "{denial}");
+
+    let tail = poll(
+        "act-agent",
+        "after-fork",
+        &format!("branch=scratch&start=after:{fork_point}"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tail.caught_up, Some(true));
+    assert_eq!(tail.blocks.len(), 1);
+    assert_eq!(tail.blocks[0].cause.authored_branch, "scratch");
+    assert_eq!(tail.blocks[0].changes, all.blocks[3].changes);
+    assert_eq!(tail.blocks[0].changes[0].id, "fork-only");
+    poll("act-agent", "requested-denied", "branch=review&start=now")
+        .await
+        .unwrap_err();
+    assert_eq!(branch_heads(&db).await, heads);
+}
+
+// Authorization precedes schema diffing, including on continuation requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_feed_checks_read_before_exposing_a_schema_boundary() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let db = session(Omnigraph::open(graph.to_str().unwrap()).await.unwrap());
+    let before = branch_heads(&db).await;
+    db.apply_schema(&additive_schema_with_nickname())
+        .await
+        .unwrap();
+    let fork = db
+        .branch_create_from(ReadTarget::branch("main"), "scratch")
+        .await
+        .unwrap();
+    let app = feed_app(temp.path()).await;
+    let poll = async |token: &str, position: &str| {
+        json_response(
+            &app,
+            get_request(&g(&format!("/changes?branch=scratch&{position}")), token),
+        )
+        .await
+    };
+    let after = format!("start=after:{}", before["main"]);
+    let (status, error) = poll("act-ada-token", &after).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["change_diff_refusal"]["reason"], "schema_boundary");
+    assert_eq!(
+        error["change_diff_refusal"]["graph_commit_id"],
+        fork.from_commit_id
+    );
+    let (status, error) = poll("act-agent-token", &after).await;
+    assert!(!error.to_string().contains(&fork.from_commit_id), "{error}");
+    assert_feed_denied(status, error);
+
+    // The original poller can read main. The bearer presenting its mid-block
+    // token must independently pass the same author check.
+    let (status, page) = poll("act-ada-token", "start=beginning&limit=1").await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let token = page["next_page_token"].as_str().unwrap();
+    let (status, error) = poll("act-agent-token", &format!("page_token={token}")).await;
+    assert_feed_denied(status, error);
+}
+
 /// A branch review's endpoints are the merge base and the source head, which
 /// can both be readable while the target is not; the base and the result
 /// would then reveal whether the target has incorporated the source. So the
@@ -1948,7 +2824,7 @@ async fn policy_branch_review_needs_read_on_the_target() {
             "\n",
             r#"{"type":"Person","data":{"name":"feature-two","age":41}}"#,
         ),
-        omnigraph::loader::LoadMode::Merge,
+        omnigraph::loader::LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1956,7 +2832,7 @@ async fn policy_branch_review_needs_read_on_the_target() {
         .load_with_receipt(
             "private",
             r#"{"type":"Person","data":{"name":"private-only","age":42}}"#,
-            omnigraph::loader::LoadMode::Merge,
+            omnigraph::loader::LoadMode::Replace,
         )
         .await
         .unwrap()
@@ -2117,7 +2993,7 @@ async fn policy_diff_continuation_follows_a_moved_inherited_head() {
             "\n",
             r#"{"type":"Person","data":{"name":"other-two","age":41}}"#,
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2167,7 +3043,7 @@ async fn policy_diff_continuation_follows_a_moved_inherited_head() {
         .load_with_receipt(
             "fresh",
             r#"{"type":"Person","data":{"name":"fresh-one","age":42}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2416,16 +3292,6 @@ fn statement_request(path: &str, token: &str, source: &str) -> Request<Body> {
         .unwrap()
 }
 
-fn assert_forbidden(status: StatusCode, body: Value, what: &str) {
-    assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
-    let error: ErrorOutput = serde_json::from_value(body).unwrap();
-    assert_eq!(
-        error.code,
-        Some(omnigraph_server::api::ErrorCode::Forbidden),
-        "{what}"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn branch_statements_take_their_routes_policy_decision() {
     let (_temp, app) = app_for_loaded_graph_with_auth_tokens_and_policy(
@@ -2442,6 +3308,7 @@ async fn branch_statements_take_their_routes_policy_decision() {
     assert_forbidden(status, body, "branch create by a reader");
     let create = BranchCreateRequest {
         from: None,
+        from_commit: None,
         name: "feature".to_string(),
     };
     let (status, body) = json_response(
@@ -2465,6 +3332,43 @@ async fn branch_statements_take_their_routes_policy_decision() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["actor_id"], "act-ragnor");
     assert_eq!(body["outcome"]["kind"], "created");
+    let head = body["outcome"]["from_commit_id"]
+        .as_str()
+        .expect("the receipt names the commit the branch starts at")
+        .to_string();
+
+    // A commit start the actor may not branch from answers the 404 of a
+    // `from` that names nothing, on both doors: the id discloses nothing.
+    let at_head = format!("branch create at_head from commit \"{head}\"");
+    let (status, body) =
+        json_response(&app, statement_request("/mutate", "reader-token", &at_head)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let create_at_head = BranchCreateRequest {
+        from: None,
+        from_commit: Some(head.clone()),
+        name: "at_head".to_string(),
+    };
+    let (status, body) = json_response(
+        &app,
+        Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/branches"))
+            .method(Method::POST)
+            .header("authorization", "Bearer reader-token")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&create_at_head).unwrap()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) =
+        json_response(&app, statement_request("/mutate", "admin-token", &at_head)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["outcome"]["from"], "main",
+        "the branch that wrote the commit"
+    );
+    assert_eq!(body["outcome"]["from_commit_id"], head);
 
     let (status, body) = json_response(
         &app,
@@ -2486,7 +3390,10 @@ async fn branch_statements_take_their_routes_policy_decision() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["rows"], json!([{"name": "feature"}, {"name": "main"}]));
+    assert_eq!(
+        body["rows"],
+        json!([{"name": "at_head"}, {"name": "feature"}, {"name": "main"}])
+    );
     let (status, body) = json_response(
         &app,
         statement_request("/query", "admin-token", "branch list"),
@@ -2550,12 +3457,14 @@ async fn branch_list_is_denied_by_a_branch_scoped_read_rule_as_the_route_is() {
             &format!("{statement} under a protected-only read rule"),
         );
     }
-    let (status, body) = json_response(&app, get_request(&g("/branches"), "team-token")).await;
-    assert_forbidden(
-        status,
-        body,
-        "GET /branches under a protected-only read rule",
-    );
+    for route in ["/branches", "/branches?detailed=true"] {
+        let (status, body) = json_response(&app, get_request(&g(route), "team-token")).await;
+        assert_forbidden(
+            status,
+            body,
+            &format!("GET {route} under a protected-only read rule"),
+        );
+    }
 }
 
 const SHOW_SOURCES: [&str; 1] = ["show all;"];
@@ -2750,6 +3659,7 @@ async fn authenticated_branch_merge_stamps_merge_actor_on_head_commit() {
 
     let create = BranchCreateRequest {
         from: Some("main".to_string()),
+        from_commit: None,
         name: "feature".to_string(),
     };
     let (create_status, _) = json_response(
@@ -3006,26 +3916,47 @@ async fn oversized_request_body_returns_payload_too_large() {
     assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
+/// Tokens are not scoped to graphs, so a `read` permit on a graph without a
+/// policy would reach every such graph on the server: it is refused like every
+/// other action unless the operator sets `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY`.
 #[tokio::test(flavor = "multi_thread")]
-async fn default_deny_mode_allows_read_for_authenticated_actor() {
-    let (_temp, app) = app_for_graph_with_auth_tokens_only(
-        &fs::read_to_string(fixture("test.pg")).unwrap(),
-        &[("act-andrew", "demo-token")],
-    )
-    .await;
-
-    let (status, _body) = json_response(
-        &app,
+async fn default_deny_mode_refuses_read_unless_the_operator_opts_in() {
+    let schema = fs::read_to_string(fixture("test.pg")).unwrap();
+    let read = |path: &str| {
         Request::builder()
             .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-            .uri(g("/snapshot"))
+            .uri(g(path))
             .method(Method::GET)
             .header(AUTHORIZATION, "Bearer demo-token")
             .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+            .unwrap()
+    };
+    for (allow_reads, expected) in [(false, StatusCode::FORBIDDEN), (true, StatusCode::OK)] {
+        let (_temp, app) = app_for_graph_with_auth_tokens_only_reading(
+            &schema,
+            &[("act-andrew", "demo-token")],
+            allow_reads,
+        )
+        .await;
+        for path in ["/snapshot", "/schema", "/branches", "/commits"] {
+            let (status, body) = json_response(&app, read(path)).await;
+            assert_eq!(status, expected, "{path} with opt-in {allow_reads}: {body}");
+        }
+        let query = json!({"query": FIND_PERSON_GQ, "params": {"name": "Alice"}});
+        let (status, body) = json_response(
+            &app,
+            Request::builder()
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .uri(g("/query"))
+                .method(Method::POST)
+                .header(AUTHORIZATION, "Bearer demo-token")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&query).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, expected, "/query with opt-in {allow_reads}: {body}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3329,13 +4260,16 @@ rules:
             ("POST /mutate", post("/mutate", mutate(main))),
             (
                 "POST /load",
-                post("/load", json!({"branch": main, "data": person})),
+                post(
+                    "/load",
+                    json!({"branch": main, "mode": "append", "data": person}),
+                ),
             ),
             (
                 "POST /load from",
                 post(
                     "/load",
-                    json!({"branch": "fresh", "from": main, "data": person}),
+                    json!({"branch": "fresh", "from": main, "mode": "append", "data": person}),
                 ),
             ),
             (
@@ -3441,12 +4375,16 @@ async fn policy_commit_list_continuation_stays_on_a_readable_branch() {
         format!(r#"{{"type":"Person","data":{{"name":"{name}","age":{age}}}}}"#)
     };
     for i in 0..24 {
-        db.load_with_receipt("secret", &person(format!("secret-{i}"), i), LoadMode::Merge)
-            .await
-            .unwrap();
+        db.load_with_receipt(
+            "secret",
+            &person(format!("secret-{i}"), i),
+            LoadMode::Replace,
+        )
+        .await
+        .unwrap();
     }
     for i in 0..4 {
-        db.load_with_receipt("main", &person(format!("main-{i}"), i), LoadMode::Merge)
+        db.load_with_receipt("main", &person(format!("main-{i}"), i), LoadMode::Replace)
             .await
             .unwrap();
     }
@@ -3591,4 +4529,408 @@ fn resign_change_token(token: &str, edit: impl FnOnce(&mut serde_json::Value)) -
     let checksum = sha2::Sha256::digest(&encoded);
     encoded.extend_from_slice(&checksum);
     engine.encode(encoded)
+}
+
+fn expecting(
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    expected: &[&str],
+    body: Option<Value>,
+) -> Request<Body> {
+    let mut request = Request::builder()
+        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .uri(uri)
+        .method(method);
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    for actor in expected {
+        request = request.header(omnigraph_server::api::IF_ACTOR_HEADER, *actor);
+    }
+    match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap(),
+        None => request.body(Body::empty()).unwrap(),
+    }
+}
+
+fn assert_code(body: Value, code: omnigraph_server::api::ErrorCode, what: &str) {
+    let error: ErrorOutput = serde_json::from_value(body.clone()).unwrap();
+    assert_eq!(error.code, Some(code), "{what}: {body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expected_actor_header_narrows_a_request_and_never_supplies_an_actor() {
+    use omnigraph_server::api::ErrorCode;
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let db = Omnigraph::open(graph.to_str().unwrap()).await.unwrap();
+    db.branch_create_from(ReadTarget::branch("main"), "feature")
+        .await
+        .unwrap();
+    drop(db);
+    let policy_path = temp.path().join("policy.yaml");
+    fs::write(&policy_path, POLICY_YAML).unwrap();
+    let app = build_app(
+        AppState::open_with_bearer_tokens_and_policy(
+            graph.to_string_lossy().to_string(),
+            vec![
+                ("act-bruno".to_string(), "bruno-token".to_string()),
+                ("act-ragnor".to_string(), "ragnor-token".to_string()),
+            ],
+            Some(&policy_path),
+        )
+        .await
+        .unwrap(),
+    );
+    let change = json!({
+        "query": MUTATION_QUERIES,
+        "name": "insert_person",
+        "params": {"name": "Mina", "age": 28},
+        "branch": "feature",
+    });
+
+    // A matching assertion changes nothing.
+    let (status, body) = json_response(
+        &app,
+        expecting(
+            Method::GET,
+            &g("/snapshot"),
+            Some("bruno-token"),
+            &["act-bruno"],
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A mismatch refuses the write before it runs, and never makes the
+    // request act as the asserted actor.
+    let before = manifest_dataset_version(&graph).await;
+    let (status, body) = json_response(
+        &app,
+        expecting(
+            Method::POST,
+            &g("/mutate"),
+            Some("bruno-token"),
+            &["act-ragnor"],
+            Some(change.clone()),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert_code(body.clone(), ErrorCode::ActorMismatch, "mutate");
+    assert!(
+        body["error"].as_str().unwrap().contains("act-bruno"),
+        "{body}"
+    );
+    assert_eq!(manifest_dataset_version(&graph).await, before);
+
+    for (what, request) in [
+        (
+            "registry",
+            expecting(
+                Method::GET,
+                "/graphs",
+                Some("bruno-token"),
+                &["act-ragnor"],
+                None,
+            ),
+        ),
+        (
+            "change feed",
+            expecting(
+                Method::GET,
+                &g("/changes?start=beginning"),
+                Some("bruno-token"),
+                &["act-ragnor"],
+                None,
+            ),
+        ),
+    ] {
+        let (status, body) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{what}: {body}");
+        assert_code(body, ErrorCode::ActorMismatch, what);
+    }
+
+    // Refusals before it keep their order: authentication, then the contract.
+    let (status, _) = json_response(
+        &app,
+        expecting(Method::GET, &g("/snapshot"), None, &["act-bruno"], None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let mut no_contract = expecting(
+        Method::GET,
+        &g("/snapshot"),
+        Some("bruno-token"),
+        &["act-ragnor"],
+        None,
+    );
+    no_contract.headers_mut().remove(HTTP_API_CONTRACT_HEADER);
+    let (status, body) = json_response(&app, no_contract).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_code(body, ErrorCode::ApiContractMismatch, "contract first");
+
+    // A repeated, padded or empty assertion is malformed.
+    for expected in [
+        &["act-bruno", "act-bruno"][..],
+        &[" act-bruno"][..],
+        &[""][..],
+    ] {
+        let (status, body) = json_response(
+            &app,
+            expecting(
+                Method::GET,
+                &g("/snapshot"),
+                Some("bruno-token"),
+                expected,
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{expected:?}: {body}");
+        assert_code(body, ErrorCode::BadRequest, "malformed");
+    }
+
+    // Without authentication there is no actor to match.
+    drop(app);
+    let app = build_app(
+        AppState::open(graph.to_string_lossy().to_string())
+            .await
+            .unwrap(),
+    );
+    let (status, body) = json_response(
+        &app,
+        expecting(Method::GET, &g("/snapshot"), None, &["act-bruno"], None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert_code(body, ErrorCode::ActorMismatch, "unauthenticated");
+}
+
+async fn access(app: &axum::Router, query: &str, token: Option<&str>) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .uri(g(&format!("/access{query}")))
+        .method(Method::GET);
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    json_response(app, request.body(Body::empty()).unwrap()).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn access_reports_the_callers_own_actions_as_routes_decide_them() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let policy_path = temp.path().join("policy.yaml");
+    fs::write(&policy_path, POLICY_YAML).unwrap();
+    let app = build_app(
+        AppState::open_with_bearer_tokens_and_policy(
+            graph.to_string_lossy().to_string(),
+            vec![
+                ("act-bruno".to_string(), "bruno-token".to_string()),
+                ("act-ragnor".to_string(), "ragnor-token".to_string()),
+            ],
+            Some(&policy_path),
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Branch-scoped grants count graph-wide only when a rule covers every
+    // branch; a target-scoped grant needs its target named. Branches are
+    // judged by name: `feature` does not exist.
+    for (token, query, expected) in [
+        (
+            "bruno-token",
+            "",
+            json!({"actor_id":"act-bruno","graph_id":"default","graph_wide":["read"],
+                   "branch":null,"target_branch":null,"actions":[]}),
+        ),
+        (
+            "bruno-token",
+            "?branch=main",
+            json!({"actor_id":"act-bruno","graph_id":"default","graph_wide":["read"],
+                   "branch":"main","target_branch":null,"actions":["read"]}),
+        ),
+        (
+            "bruno-token",
+            "?branch=feature&target_branch=main",
+            json!({"actor_id":"act-bruno","graph_id":"default","graph_wide":["read"],
+                   "branch":"feature","target_branch":"main","actions":["read","change"]}),
+        ),
+        (
+            "ragnor-token",
+            "?branch=main",
+            json!({"actor_id":"act-ragnor","graph_id":"default","graph_wide":["read","export"],
+                   "branch":"main","target_branch":null,
+                   "actions":["read","export","branch_delete"]}),
+        ),
+        (
+            "ragnor-token",
+            "?branch=feature&target_branch=main",
+            json!({"actor_id":"act-ragnor","graph_id":"default","graph_wide":["read","export"],
+                   "branch":"feature","target_branch":"main",
+                   "actions":["read","export","change","branch_merge"]}),
+        ),
+    ] {
+        let (status, body) = access(&app, query, Some(token)).await;
+        assert_eq!(status, StatusCode::OK, "{token} {query}: {body}");
+        assert_eq!(body, expected, "{token} {query}");
+    }
+
+    for query in [
+        "?target_branch=main",
+        "?branch=main&branch=feature",
+        "?actor=act-ragnor",
+        "?branch=%20main",
+    ] {
+        let (status, body) = access(&app, query, Some("bruno-token")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        let error: ErrorOutput = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            error.code,
+            Some(omnigraph_server::api::ErrorCode::BadRequest),
+            "{query}"
+        );
+    }
+    let (status, _) = access(&app, "", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Each remaining action behind a scope only its own slot satisfies: a
+    // route that put the branch in the other slot would report otherwise.
+    let temp_slots = init_loaded_graph().await;
+    let slots_policy = temp_slots.path().join("policy.yaml");
+    fs::write(
+        &slots_policy,
+        r#"
+version: 1
+groups:
+  slots: [act-slots]
+protected_branches: [main]
+rules:
+  - id: query
+    allow:
+      actors: { group: slots }
+      actions: [invoke_query]
+  - id: apply-protected
+    allow:
+      actors: { group: slots }
+      actions: [schema_apply]
+      target_branch_scope: protected
+  - id: commits-unprotected
+    allow:
+      actors: { group: slots }
+      actions: [commit_publish, commit_drop]
+      target_branch_scope: unprotected
+  - id: fork-into-unprotected
+    allow:
+      actors: { group: slots }
+      actions: [branch_create]
+      target_branch_scope: unprotected
+  - id: maintain-protected
+    allow:
+      actors: { group: slots }
+      actions: [maintain]
+      branch_scope: protected
+"#,
+    )
+    .unwrap();
+    let slots = build_app(
+        AppState::open_with_bearer_tokens_and_policy(
+            graph_path(temp_slots.path()).to_string_lossy().to_string(),
+            vec![("act-slots".to_string(), "slots-token".to_string())],
+            Some(&slots_policy),
+        )
+        .await
+        .unwrap(),
+    );
+    for (query, actions) in [
+        (
+            "?branch=main&target_branch=feature",
+            json!(["maintain", "schema_apply", "branch_create"]),
+        ),
+        (
+            "?branch=feature&target_branch=main",
+            json!(["commit_publish", "commit_drop"]),
+        ),
+    ] {
+        let (status, body) = access(&slots, query, Some("slots-token")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(body["graph_wide"], json!(["invoke_query"]), "{query}");
+        assert_eq!(body["actions"], actions, "{query}");
+    }
+
+    // Without a graph policy a static token may do nothing, or only read
+    // under the operator opt-in, as `authorize` decides; without
+    // authentication every graph action is open.
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path()).to_string_lossy().to_string();
+    for (allow_reads, expected) in [(false, json!([])), (true, json!(["read"]))] {
+        let app = build_app(
+            AppState::open_with_bearer_tokens(
+                graph.clone(),
+                vec![("act-bruno".to_string(), "bruno-token".to_string())],
+            )
+            .await
+            .unwrap()
+            .with_reads_without_policy(allow_reads),
+        );
+        let (status, body) = access(&app, "?branch=main", Some("bruno-token")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["graph_wide"], expected, "opt-in {allow_reads}");
+        assert_eq!(body["actions"], expected, "opt-in {allow_reads}");
+    }
+
+    let app = build_app(AppState::open(graph).await.unwrap());
+    let (status, body) = access(&app, "?branch=main&target_branch=feature", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["actor_id"], Value::Null);
+    assert_eq!(
+        body["graph_wide"],
+        json!([
+            "read",
+            "export",
+            "change",
+            "schema_apply",
+            "branch_create",
+            "branch_delete",
+            "branch_merge",
+            "commit_publish",
+            "commit_drop",
+            "invoke_query",
+            "maintain"
+        ])
+    );
+    assert_eq!(
+        body["actions"],
+        json!([
+            "read",
+            "export",
+            "change",
+            "maintain",
+            "schema_apply",
+            "branch_delete",
+            "commit_publish",
+            "commit_drop",
+            "branch_create",
+            "branch_merge"
+        ])
+    );
+}
+
+/// The token with one character changed in the middle of its signature. The
+/// last base64url character can carry only padding bits, so changing it may
+/// leave the signature bytes unchanged.
+fn tamper_signature(token: &str) -> String {
+    let (head, signature) = token.rsplit_once('.').unwrap();
+    let mut signature: Vec<char> = signature.chars().collect();
+    let middle = signature.len() / 2;
+    signature[middle] = if signature[middle] == 'A' { 'B' } else { 'A' };
+    format!("{head}.{}", signature.into_iter().collect::<String>())
 }

@@ -19,7 +19,7 @@ pub const TENANT_ID_MAX_LEN: usize = 64;
 /// Cloud-mode tenant identifier. Validated with the same regex as
 /// `GraphId` so the two interchange syntactically.
 ///
-/// `None` in Cluster mode; the Cloud/OAuth work in MR-956 sets `Some(...)` from
+/// `None` in Cluster mode; a Cloud mode would set `Some(...)` from
 /// the OAuth `org_id` claim. Constructed only via `try_from` so callers
 /// cannot bypass validation.
 #[derive(Debug, Clone, Eq, PartialEq, Hash, Serialize)]
@@ -96,7 +96,7 @@ fn tenant_id_regex() -> &'static Regex {
 }
 
 /// Registry HashMap key. Cluster mode populates `tenant_id: None`;
-/// The Cloud/OAuth work in MR-956 populates `tenant_id: Some(...)`.
+/// A Cloud mode would populate `tenant_id: Some(...)`.
 ///
 /// The `Option<TenantId>` field is the **single forward-compatibility seam**
 /// between Cluster and Cloud modes. Every handler reaches the engine via
@@ -117,7 +117,7 @@ impl GraphKey {
         }
     }
 
-    /// Cloud-mode constructor — reserved for MR-956; included here so
+    /// Cloud-mode constructor, reserved; included here so
     /// the seam is visible even though no Cluster-mode code path calls it.
     pub fn cloud(tenant_id: TenantId, graph_id: GraphId) -> Self {
         Self {
@@ -198,12 +198,15 @@ impl ResolvedActor {
 pub struct AuthenticatedActor {
     actor: ResolvedActor,
     data_token: Option<VerifiedDataToken>,
+    /// A static credential the server lets `read` a graph with no applied
+    /// policy (`OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY`); never a signed one.
+    policy_less_reads: bool,
 }
 
 #[derive(Debug, Clone)]
 enum VerifiedDataToken {
     Identity(Arc<crate::data_tokens::IdentityTokenClaims>),
-    Oidc,
+    Oidc { client_id: Arc<str> },
 }
 
 impl std::ops::Deref for AuthenticatedActor {
@@ -223,7 +226,10 @@ impl AuthenticatedActor {
                 scopes: vec![Scope::IdentityToken],
                 source: AuthSource::SignedData,
             },
-            data_token: Some(VerifiedDataToken::Oidc),
+            data_token: Some(VerifiedDataToken::Oidc {
+                client_id: Arc::from(claims.client_id),
+            }),
+            policy_less_reads: false,
         }
     }
 
@@ -232,14 +238,28 @@ impl AuthenticatedActor {
     pub(crate) fn is_identity(&self) -> bool {
         matches!(
             self.data_token,
-            Some(VerifiedDataToken::Identity(_) | VerifiedDataToken::Oidc)
+            Some(VerifiedDataToken::Identity(_) | VerifiedDataToken::Oidc { .. })
         )
     }
     pub(crate) fn cluster_static(actor_id: Arc<str>) -> Self {
         Self {
             actor: ResolvedActor::cluster_static(actor_id),
             data_token: None,
+            policy_less_reads: false,
         }
+    }
+
+    /// Let this static credential `read` a graph with no applied policy, as
+    /// the server's `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY` opt-in says. A
+    /// signed credential never gets it.
+    pub(crate) fn with_policy_less_reads(mut self, allow: bool) -> Self {
+        self.policy_less_reads = allow && self.data_token.is_none();
+        self
+    }
+
+    /// Whether this credential may `read` a graph with no applied policy.
+    pub(crate) fn reads_without_policy(&self) -> bool {
+        self.policy_less_reads
     }
 
     pub(crate) fn signed_identity(claims: crate::data_tokens::IdentityTokenClaims) -> Self {
@@ -251,6 +271,7 @@ impl AuthenticatedActor {
                 source: AuthSource::SignedData,
             },
             data_token: Some(VerifiedDataToken::Identity(Arc::new(claims))),
+            policy_less_reads: false,
         }
     }
 
@@ -263,6 +284,16 @@ impl AuthenticatedActor {
     pub fn identity_claims(&self) -> Option<&crate::data_tokens::IdentityTokenClaims> {
         match &self.data_token {
             Some(VerifiedDataToken::Identity(claims)) => Some(claims),
+            _ => None,
+        }
+    }
+
+    /// The OAuth client a verified OIDC access token was issued to, an
+    /// attribute of this authentication beside the stable principal. Static
+    /// and signed data tokens name no client. Opaque text: render it escaped.
+    pub fn client_id(&self) -> Option<&str> {
+        match &self.data_token {
+            Some(VerifiedDataToken::Oidc { client_id }) => Some(client_id),
             _ => None,
         }
     }

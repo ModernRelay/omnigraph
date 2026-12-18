@@ -4,10 +4,10 @@
 use omnigraph_compiler::ir::{IRExpr, IROrdering, IRProjection};
 use omnigraph_planner::EmptyEligible;
 use omnigraph_planner::{
-    AggregateFields, ColumnRef, ContainsJoinFields, CsvSourceFields, ExpandFields,
-    FragmentWriteFields, HashJoinFields, HydratedBinding, Lower, NodeId, PhysicalNode,
-    PhysicalPlan, PlanError, Prefilter, RankArm, RankFuseFields, RankKind, RankedAccess, ScanInput,
-    ScanSpec, SideId, SortMergeJoinFields, ValidateFields,
+    AggregateFields, ColumnRef, ContainsJoinFields, CsvSourceFields, DeltaSourceFields,
+    ExpandFields, FragmentWriteFields, HashJoinFields, HydratedBinding, Lower, NodeId,
+    PhysicalNode, PhysicalPlan, PlanError, Prefilter, RankArm, RankFuseFields, RankKind,
+    RankedAccess, ScanInput, ScanSpec, SideId, SortMergeJoinFields, ValidateFields,
 };
 
 fn no_prefilter() -> Prefilter {
@@ -215,6 +215,10 @@ impl Lower for Trace {
         self.call("csv_source", id, &[])
     }
 
+    fn delta_source(&mut self, id: NodeId, _: DeltaSourceFields<'_>) -> Result<String, PlanError> {
+        self.call("delta_source", id, &[])
+    }
+
     fn validate(
         &mut self,
         id: NodeId,
@@ -372,6 +376,7 @@ fn an_anti_join_hands_over_its_outer_input_before_the_inner_tree_is_lowered() {
         predicate: omnigraph_compiler::ir::SubqueryPredicate::not_exists(),
         aggregate: None,
         strategy: omnigraph_planner::AntiJoinStrategy::Correlated,
+        fallback: None,
     });
     plan.set_root(anti);
 

@@ -1,0 +1,1 @@
+- The next read or write after a write in the same process reuses the table versions it committed instead of reopening them, and a mutation holds the write gates for less time.

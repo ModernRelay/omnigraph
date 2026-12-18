@@ -4,8 +4,8 @@
 
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequestParts, MatchedPath, Path, Request};
+use axum::http::Method;
 use axum::http::request::Parts;
-use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use futures::Stream;
@@ -18,8 +18,7 @@ use crate::operations::ReadObserver;
 use crate::serving::GraphRequest;
 use crate::workload::IngressLease;
 use crate::{
-    ApiError, AppState, AuthenticatedActor, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
-    INGEST_REQUEST_BODY_LIMIT_BYTES, PolicyAction, PolicyRequest,
+    ApiError, AppState, DEFAULT_REQUEST_BODY_LIMIT_BYTES, INGEST_REQUEST_BODY_LIMIT_BYTES,
 };
 
 #[derive(Clone, Copy)]
@@ -30,10 +29,10 @@ pub(crate) struct BodyDeadline(pub(crate) Instant);
 pub(crate) type McpGraphRequest = Arc<OnceLock<GraphRequest>>;
 
 pub(crate) fn body_timeout() -> ApiError {
-    let mut error =
-        ApiError::bad_request("request body deadline exceeded before operation admission");
-    error.status = StatusCode::REQUEST_TIMEOUT;
-    error
+    ApiError::new(
+        crate::api::ErrorCode::RequestTimeout,
+        "request body deadline exceeded before operation admission",
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -42,37 +41,35 @@ enum AdmissionClass {
     Write,
 }
 
+pub(crate) fn graph_grant(method: &Method, route: &str) -> crate::handlers::GraphGrant {
+    let route = route.strip_prefix("/graphs/{graph_id}").unwrap_or(route);
+    crate::handlers::GraphGrant::for_query(
+        *method == Method::POST
+            && matches!(
+                route,
+                "/queries/{query_name}" | "/queries/{query_name}/if-graph-commit"
+            ),
+    )
+}
+
 async fn classify(parts: &mut Parts, route: &str) -> Result<AdmissionClass, ApiError> {
-    if parts.method == Method::POST
-        && matches!(route, "/queries/{name}" | "/queries/{name}/if-graph-commit")
-    {
+    if matches!(
+        graph_grant(&parts.method, route),
+        crate::handlers::GraphGrant::InvokeQuery
+    ) {
         let handle = parts
             .extensions
             .get::<GraphRequest>()
             .ok_or_else(|| ApiError::internal("stored query admission is missing its graph"))?
             .clone();
-        // Resolve permission before kind: otherwise saturated lanes could
-        // reveal a denied query's existence through a different refusal.
-        let actor = parts.extensions.get::<AuthenticatedActor>();
-        match crate::handlers::authorize(
-            actor,
-            handle.policy.as_deref(),
-            PolicyRequest {
-                action: PolicyAction::InvokeQuery,
-                branch: None,
-                target_branch: None,
-            },
-        )? {
-            crate::handlers::Authz::Allowed => {}
-            crate::handlers::Authz::Denied(_) => {
-                return Err(ApiError::not_found("stored query not found"));
-            }
-        }
-        let Path(crate::handlers::QueryNamePath { name }) = Path::from_request_parts(parts, &())
-            .await
-            .map_err(|error| {
-                ApiError::bad_request(format!("invalid stored query path: {error}"))
-            })?;
+        // Graph admission checked invoke_query against this captured view before
+        // reserving input. Only an admitted caller can learn the query's kind.
+        let Path(crate::handlers::QueryNamePath { query_name: name }) =
+            Path::from_request_parts(parts, &())
+                .await
+                .map_err(|error| {
+                    ApiError::bad_request(format!("invalid stored query path: {error}"))
+                })?;
         return Ok(
             if handle
                 .queries
@@ -122,6 +119,19 @@ pub(crate) async fn admit(
         .unwrap_or(matched.as_str());
     let class = classify(&mut parts, route).await?;
     let graph = parts.extensions.get::<GraphRequest>().cloned();
+    let ndjson = matches!(route, "/load/ndjson" | "/load/ndjson/check");
+    // Only raw NDJSON and Blob writes take URL selectors. A JSON handler
+    // would otherwise ignore e.g. ?branch=probe and write to main.
+    if graph.is_some()
+        && matches!(parts.method, Method::POST | Method::PUT | Method::DELETE)
+        && !ndjson
+        && route != "/blob"
+        && parts.uri.query().is_some_and(|query| !query.is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "this route does not accept URL query parameters",
+        ));
+    }
     let mcp_graph = if route == "/mcp" {
         let slot = McpGraphRequest::default();
         parts.extensions.insert(slot.clone());
@@ -137,7 +147,7 @@ pub(crate) async fn admit(
     // A raw route authorizes before it polls its body, and collects the body
     // itself under the deadline and the lease reserved here.
     let blob_put = parts.method == Method::PUT && route == "/blob";
-    let raw = receives_body && (route == "/load/ndjson" || blob_put);
+    let raw = receives_body && (ndjson || blob_put);
     let limit = if !receives_body {
         0
     } else if blob_put {
@@ -147,7 +157,7 @@ pub(crate) async fn admit(
         crate::deployment::REQUEST_BYTES
     } else if route == "/mcp" {
         crate::mcp::REQUEST_BYTES
-    } else if matches!(route, "/load/ndjson" | "/load") {
+    } else if ndjson || matches!(route, "/load" | "/load/check") {
         INGEST_REQUEST_BODY_LIMIT_BYTES
     } else {
         DEFAULT_REQUEST_BODY_LIMIT_BYTES
@@ -174,17 +184,18 @@ pub(crate) async fn admit(
             .await
             .map_err(|_| body_timeout())?
             .map_err(|error| {
-                let mut failure = ApiError::bad_request(format!("request body refused: {error}"));
                 // The existing extractor limits use 413 for this same bound.
                 // Other body transport failures remain a malformed request.
                 use std::error::Error;
-                if error
+                let code = if error
                     .source()
                     .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
                 {
-                    failure.status = StatusCode::PAYLOAD_TOO_LARGE;
-                }
-                failure
+                    crate::api::ErrorCode::PayloadTooLarge
+                } else {
+                    crate::api::ErrorCode::BadRequest
+                };
+                ApiError::new(code, format!("request body refused: {error}"))
             })?;
         lease
             .shrink(bytes.len() as u64)
@@ -201,6 +212,7 @@ pub(crate) async fn admit(
         AdmissionClass::Read => {
             // Wrap before offering the owned result: even an unpolled oneshot
             // response must retain its graph through the stream's destruction.
+            // Its task also keeps the request's record of submitted writes.
             let response_observer = observer.clone();
             let response_input = lease.clone();
             let response_graph = graph.clone();
@@ -221,7 +233,7 @@ pub(crate) async fn admit(
         // Effectful handlers register through the owned-write boundary once
         // their typed input, actor and operation reservations are captured.
         AdmissionClass::Write => Ok(observe_response(
-            next.run(request).await,
+            crate::operations::scope_request(next.run(request)).await,
             observer,
             lease,
             graph,
@@ -300,6 +312,7 @@ mod tests {
     use super::*;
     use axum::Router;
     use axum::extract::State;
+    use axum::http::StatusCode;
     use axum::middleware;
     use axum::routing::{MethodRouter, get, post};
     use futures::StreamExt;
@@ -598,6 +611,14 @@ mod tests {
         assert_eq!(state.workload.snapshot(), WorkloadSnapshot::default());
     }
 
+    async fn error_code(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        body["code"].as_str().unwrap().to_string()
+    }
+
     #[tokio::test]
     async fn ordinary_body_deadline_refuses_without_dispatch_or_retained_capacity() {
         let (app, state, entered) = router(WorkloadLimits {
@@ -610,6 +631,7 @@ mod tests {
             .expect("the input deadline must bound an incomplete body")
             .unwrap();
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(error_code(response).await, "request_timeout");
         assert_eq!(entered.load(Ordering::SeqCst), 0);
         assert_eq!(state.operations.snapshot().active_reads, 0);
         assert_eq!(state.workload.snapshot(), WorkloadSnapshot::default());
@@ -627,6 +649,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error_code(response).await, "payload_too_large");
         assert_eq!(entered.load(Ordering::SeqCst), 0);
         assert_eq!(state.operations.snapshot().active_reads, 0);
         assert_eq!(state.workload.snapshot(), WorkloadSnapshot::default());

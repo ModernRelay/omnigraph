@@ -18,7 +18,7 @@ use super::operators::{
 use super::*;
 
 /// Bundles the per-handle embedding client cell with the optional injected
-/// config (RFC-012 Phase 5) so the lazy init uses the injected config when
+/// config (RFC-012) so the lazy init uses the injected config when
 /// present, else `EmbeddingClient::from_env()`. Threaded through the query path
 /// in place of the bare cell, preserving laziness (a graph that never embeds
 /// builds no client and needs no key).
@@ -286,80 +286,68 @@ fn build_fused_batch(
 /// Lazily provides the in-memory CSR graph index, building it on first use and
 /// memoizing for the rest of the query. Indexed-mode Expand never asks for it,
 /// so a query that is entirely index-served and has no AntiJoin never pays the
-/// O(|E|) CSR build (the whole point of the indexed path). The `Cached` builder
-/// also reuses the cross-query `RuntimeCache` entry; `Direct` builds against an
-/// arbitrary snapshot (time-travel reads); `None` is for queries with no
-/// traversal at all.
+/// O(|E|) CSR build (the whole point of the indexed path). A traversing query
+/// takes the index from its handle's cross-query `RuntimeCache`, for a live
+/// target and for a historical snapshot alike, so concurrent queries over the
+/// same edge tables share one index; a query with no traversal has no source.
 pub struct GraphIndexHandle {
     cell: tokio::sync::OnceCell<Option<Arc<GraphIndex>>>,
-    builder: GraphIndexBuilder,
+    source: Option<GraphIndexSource>,
 }
 
 /// Owned by the handle: the lowered plan's graph operators hold the handle
 /// for the query, so nothing in it borrows from the doors.
-enum GraphIndexBuilder {
-    None,
-    Cached(
-        Arc<Omnigraph>,
-        crate::db::ResolvedTarget,
-        HashMap<String, (String, String)>,
-        SystemColumns,
-    ),
-    Direct(Snapshot, HashMap<String, (String, String)>, SystemColumns),
+struct GraphIndexSource {
+    db: Arc<Omnigraph>,
+    snapshot: Snapshot,
+    edge_types: HashMap<String, (String, String)>,
+    system_columns: SystemColumns,
 }
 
 impl GraphIndexHandle {
     pub(crate) fn none() -> Self {
         Self {
             cell: tokio::sync::OnceCell::new(),
-            builder: GraphIndexBuilder::None,
+            source: None,
         }
     }
 
     pub(crate) fn cached(
         db: Arc<Omnigraph>,
-        resolved: crate::db::ResolvedTarget,
-        edge_types: HashMap<String, (String, String)>,
-        system_columns: SystemColumns,
-    ) -> Self {
-        Self {
-            cell: tokio::sync::OnceCell::new(),
-            builder: GraphIndexBuilder::Cached(db, resolved, edge_types, system_columns),
-        }
-    }
-
-    pub(crate) fn direct(
         snapshot: Snapshot,
         edge_types: HashMap<String, (String, String)>,
         system_columns: SystemColumns,
     ) -> Self {
         Self {
             cell: tokio::sync::OnceCell::new(),
-            builder: GraphIndexBuilder::Direct(snapshot, edge_types, system_columns),
+            source: Some(GraphIndexSource {
+                db,
+                snapshot,
+                edge_types,
+                system_columns,
+            }),
         }
     }
 
     /// The CSR index, built on first call. `None` only when the query needs no
-    /// traversal (the `None` builder).
+    /// traversal (a handle from [`Self::none`]).
     pub(super) async fn get(&self) -> Result<Option<&GraphIndex>> {
         let built = self
             .cell
             .get_or_try_init(|| async {
-                match &self.builder {
-                    GraphIndexBuilder::None => Ok::<Option<Arc<GraphIndex>>, OmniError>(None),
-                    GraphIndexBuilder::Cached(db, resolved, edge_types, system_columns) => {
-                        Ok(Some(
-                            db.graph_index_for_resolved(resolved, edge_types, *system_columns)
-                                .await?,
-                        ))
-                    }
-                    GraphIndexBuilder::Direct(snapshot, edge_types, system_columns) => {
-                        Ok(Some(Arc::new(
-                            GraphIndex::load_or_build(snapshot, edge_types, None, *system_columns)
-                                .await?,
-                        )))
-                    }
-                }
+                let Some(source) = &self.source else {
+                    return Ok::<Option<Arc<GraphIndex>>, OmniError>(None);
+                };
+                Ok(Some(
+                    source
+                        .db
+                        .graph_index_for_snapshot(
+                            &source.snapshot,
+                            &source.edge_types,
+                            source.system_columns,
+                        )
+                        .await?,
+                ))
             })
             .await?;
         Ok(built.as_deref())
@@ -463,11 +451,71 @@ pub(super) fn endpoint_probes(
     probes
 }
 
-/// At most `batch_size` emitted ID pairs, charged to `_memory`.
+/// At most `batch_size` emitted pairs, charged to `_memory`: the source row
+/// ordinals and the destination ids as one `Utf8` column built from the
+/// walk's dictionary.
 pub(super) struct ExpandedPairs {
     pub(super) source_rows: Vec<u32>,
-    pub(super) destination_ids: Vec<String>,
+    pub(super) destination: ArrayRef,
     _memory: WorkMemory,
+}
+
+/// A per-source set member as one key: the source row in the high half, the
+/// dense node in the low half, so every source's visited and emitted sets
+/// share one table instead of one allocation per source row.
+fn source_node_key(source: usize, node: u32) -> u64 {
+    ((source as u64) << 32) | u64::from(node)
+}
+
+/// The destination column of one chunk: `dense` resolved through `ids`, the
+/// dictionary of the walk's destination space, charged to `memory` first.
+fn destination_column(dense: &[u32], ids: &[String], memory: &WorkMemory) -> Result<ArrayRef> {
+    // One pass checks every id against the dictionary and sums the bytes;
+    // the column is then built straight from the dictionary.
+    let mut bytes = 0usize;
+    for &d in dense {
+        let id = ids.get(d as usize).ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "dense destination id {d} is outside its dictionary of {} ids",
+                ids.len()
+            ))
+        })?;
+        bytes = bytes.saturating_add(id.len());
+    }
+    memory.string(bytes).map_err(|error| memory.error(error))?;
+    memory
+        .grow((dense.len() + 1).saturating_mul(std::mem::size_of::<i32>()))
+        .map_err(|error| memory.error(error))?;
+    Ok(Arc::new(StringArray::from_iter_values(
+        dense.iter().map(|&d| ids[d as usize].as_str()),
+    )))
+}
+
+/// The pending chunk as pairs ready to emit: its destinations resolved
+/// through `ids`, the dictionary of the source that found them, the buffers
+/// and the emission charge swapped for fresh ones.
+fn take_pending_pairs(
+    emitted_src: &mut Vec<u32>,
+    emitted_dst: &mut Vec<u32>,
+    emission_memory: &mut WorkMemory,
+    ids: &[String],
+    memory: &WorkMemory,
+    chunk_rows: usize,
+) -> Result<ExpandedPairs> {
+    let next_emission = memory
+        .child("expand emissions")
+        .map_err(|error| memory.error(error))?;
+    next_emission
+        .entries::<(u32, u32)>(chunk_rows)
+        .map_err(|error| memory.error(error))?;
+    memory.metric("expand_pairs", emitted_src.len());
+    let destination = destination_column(emitted_dst, ids, emission_memory)?;
+    emitted_dst.clear();
+    Ok(ExpandedPairs {
+        source_rows: std::mem::replace(emitted_src, Vec::with_capacity(chunk_rows)),
+        destination,
+        _memory: std::mem::replace(emission_memory, next_emission),
+    })
 }
 
 pub(super) struct PreparedEdge {
@@ -540,7 +588,7 @@ where
                 .iter()
                 .map(|edge| (edge.dataset.clone(), edge.probes.clone()))
                 .collect();
-            (Some(datasets), HopPolicy::Off)
+            (Some((datasets, None)), HopPolicy::Off)
         }
         ExpandExecution::Named(named) => {
             let start = decide_expand_start(
@@ -561,13 +609,17 @@ where
                 ExpandStart::Indexed {
                     edge_ds,
                     hop_policy,
+                    pushdown,
                 } => {
                     Switch::IndexedScan.record(switch);
                     (
-                        Some(vec![(
-                            *edge_ds,
-                            endpoint_probes(named.member.direction, env.catalog.system_columns),
-                        )]),
+                        Some((
+                            vec![(
+                                *edge_ds,
+                                endpoint_probes(named.member.direction, env.catalog.system_columns),
+                            )],
+                            Some(pushdown),
+                        )),
                         hop_policy,
                     )
                 }
@@ -593,6 +645,10 @@ pub(super) enum ExpandStart {
     Indexed {
         edge_ds: Box<Dataset>,
         hop_policy: HopPolicy,
+        /// Whether the key column's BTREE coverage, as the plan's pinned
+        /// index facts or the runtime probe judged it, makes a pushed
+        /// `key IN (keys)` list index lookups (`scan_edges_stream`).
+        pushdown: bool,
     },
 }
 
@@ -608,9 +664,7 @@ impl ModeOrigin {
         &self,
         probe: impl Future<Output = Result<crate::table_store::IndexCoverage>>,
     ) -> Option<Result<crate::table_store::IndexCoverage>> {
-        if matches!(self, Self::Costed(inputs)
-            if inputs.coverage_provenance == omnigraph_planner::CoverageProvenance::PinnedIndexFacts)
-        {
+        if matches!(self, Self::Costed(_)) {
             None
         } else {
             Some(probe.await)
@@ -619,7 +673,7 @@ impl ModeOrigin {
 }
 
 /// Correct the recorded mode for the observed frontier and warm CSR, probing
-/// coverage only for legacy plans. The indexed start retains its per-hop policy.
+/// coverage only when no cost inputs are available. The indexed start retains its per-hop policy.
 pub(super) async fn decide_expand_start(
     frontier_rows: Option<usize>,
     graph_index: &GraphIndexHandle,
@@ -744,6 +798,13 @@ pub(super) async fn decide_expand_start(
     if let Some(coverage) = &coverage {
         warn_on_degraded_coverage(coverage, key_col, edge_type);
     }
+    let pushdown = match &coverage {
+        Some(Ok(crate::table_store::IndexCoverage::Indexed)) => true,
+        Some(_) => false,
+        None => corrected
+            .as_ref()
+            .is_none_or(|inputs| inputs.coverage == omnigraph_planner::IndexCoverage::Indexed),
+    };
     let hop_policy = match corrected {
         Some(inputs) => HopPolicy::Full(inputs),
         None if matches!(named.origin, ModeOrigin::Pinned) => HopPolicy::Off,
@@ -756,6 +817,7 @@ pub(super) async fn decide_expand_start(
     Ok(ExpandStart::Indexed {
         edge_ds: Box::new(edge_ds),
         hop_policy,
+        pushdown,
     })
 }
 
@@ -844,26 +906,52 @@ where
         .ok_or_else(|| {
             OmniError::manifest(format!("wide batch has no Utf8 '{src_name}' column"))
         })?;
+    u32::try_from(src_ids.len())
+        .map_err(|_| OmniError::manifest_internal("expand source ordinal exceeds UInt32"))?;
+    // A bound source is a node the frontier holds, and a node's id is never
+    // null: a null here is an integrity fault, refused rather than dropped.
+    if src_ids.null_count() > 0 {
+        return Err(OmniError::manifest_internal(format!(
+            "bound expand frontier has a null '{src_name}'"
+        )));
+    }
+    // The source groups, each group's wide rows (`group_starts` into
+    // `group_rows`, in row order) and one owned key per group.
+    super::operators::KeyGroups::charge(&source_memory, src_ids.len())
+        .map_err(|error| memory.error(error))?;
     source_memory
-        .entries::<(&str, Vec<u32>, u32, String)>(src_ids.len())
+        .entries::<(u32, u32, String)>(src_ids.len())
         .map_err(|error| memory.error(error))?;
     source_memory
         .string(src_ids.value_data().len())
         .map_err(|error| memory.error(error))?;
-    let mut rows_by_src: HashMap<&str, Vec<u32>> = HashMap::new();
     source_memory
         .charge_traversal(src_ids.len() as u64)
         .map_err(|error| memory.error(error))?;
-    for row in 0..src_ids.len() {
-        source_memory.check().map_err(|error| memory.error(error))?;
-        let ordinal = u32::try_from(row)
-            .map_err(|_| OmniError::manifest_internal("expand source ordinal exceeds UInt32"))?;
-        rows_by_src
-            .entry(src_ids.value(row))
-            .or_default()
-            .push(ordinal);
+    source_memory.check().map_err(|error| memory.error(error))?;
+    let (src_groups, row_groups) = super::operators::KeyGroups::build_numbered(src_ids)
+        .map_err(|error| memory.error(error))?;
+    let mut group_starts = vec![0u32; src_groups.len() + 1];
+    for group in row_groups.iter().flatten() {
+        group_starts[*group as usize + 1] += 1;
     }
-    let keys: Vec<String> = rows_by_src.keys().map(|key| (*key).to_owned()).collect();
+    for group in 0..src_groups.len() {
+        group_starts[group + 1] += group_starts[group];
+    }
+    let mut group_rows = vec![0u32; group_starts[src_groups.len()] as usize];
+    let mut next = group_starts.clone();
+    for (row, group) in row_groups.iter().enumerate() {
+        if let Some(group) = group {
+            let slot = &mut next[*group as usize];
+            group_rows[*slot as usize] = row as u32;
+            *slot += 1;
+        }
+    }
+    drop((row_groups, next));
+    let keys: Vec<String> = (0..src_groups.len() as u32)
+        .map(|group| src_groups.key(group).to_owned())
+        .collect();
+    let (mut probe_hashes, mut probe_groups) = (Vec::new(), Vec::new());
     let attach_columns: Vec<&str> = schema.fields()[2..]
         .iter()
         .map(|field| field.name().as_str())
@@ -899,8 +987,15 @@ where
         let scan_memory = memory
             .child("bound edge scan")
             .map_err(|error| memory.error(error))?;
-        let mut stream =
-            scan_edges_stream(&dataset, orientation, &attach_columns, &keys, &scan_memory).await?;
+        let mut stream = scan_edges_stream(
+            &dataset,
+            orientation,
+            &attach_columns,
+            &keys,
+            None,
+            &scan_memory,
+        )
+        .await?;
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(|error| memory.error(error))?;
             let input_memory = scan_memory
@@ -967,11 +1062,9 @@ where
                 columns,
             )
             .map_err(OmniError::arrow_internal)?;
-            let data: Vec<_> = attach
-                .columns()
-                .iter()
-                .map(|column| column.to_data())
-                .collect();
+            let attach_bytes = memory
+                .row_bytes(&attach)
+                .map_err(|error| memory.error(error))?;
             let mut source_rows = Vec::new();
             let mut edge_rows = Vec::new();
             let mut chunk_bytes = 0usize;
@@ -980,28 +1073,26 @@ where
                     .child("bound edge pairs")
                     .map_err(|error| memory.error(error))?,
             );
-            for row in 0..batch.num_rows() {
+            src_groups
+                .probe(keys, &mut probe_hashes, &mut probe_groups)
+                .map_err(|error| memory.error(error))?;
+            for (row, attached_bytes) in attach_bytes.into_iter().enumerate() {
                 memory
                     .charge_traversal(1)
                     .map_err(|error| memory.error(error))?;
                 if probe == 1 && keys.value(row) == opposites.value(row) {
                     continue;
                 }
-                let Some(wide_rows) = rows_by_src.get(keys.value(row)) else {
+                let Some(group) = probe_groups[row] else {
                     continue;
                 };
+                let group = group as usize;
+                let wide_rows =
+                    &group_rows[group_starts[group] as usize..group_starts[group + 1] as usize];
                 let edge_row = u32::try_from(row).map_err(|_| {
                     OmniError::manifest_internal("edge batch ordinal exceeds UInt32")
                 })?;
-                let row_bytes = data
-                    .iter()
-                    .try_fold(4usize, |size, column| {
-                        column
-                            .slice(row, 1)
-                            .get_slice_memory_size()
-                            .map(|bytes| size.saturating_add(bytes))
-                    })
-                    .map_err(OmniError::arrow_internal)?;
+                let row_bytes = attached_bytes.saturating_add(4);
                 for &source_row in wide_rows {
                     memory
                         .charge_traversal(1)
@@ -1134,7 +1225,7 @@ pub(super) async fn execute_expand_bfs<F>(
     graph_index: &GraphIndexHandle,
     catalog: &Catalog,
     step: &ExpandStep,
-    start_indexed: Option<Vec<(Dataset, Vec<EndpointColumns>)>>,
+    start_indexed: Option<IndexedStart>,
     hop_policy: HopPolicy,
     side: &Gauge,
     memory: &WorkMemory,
@@ -1178,8 +1269,9 @@ where
     let max = step.max_hops;
 
     let mut active = match start_indexed {
-        Some(datasets) => ActiveExpandSource::Indexed(Box::new(IndexedExpandSource {
+        Some((datasets, pushdown)) => ActiveExpandSource::Indexed(Box::new(IndexedExpandSource {
             datasets,
+            pushdown,
             interner: crate::graph_index::TypeIndex::new(),
             neighbor_map: HashMap::new(),
         })),
@@ -1201,11 +1293,13 @@ where
 
     let n = src_ids.len();
     memory
-        .entries::<(Vec<u32>, HashSet<u32>, HashSet<u32>, u32)>(n)
+        .entries::<(Vec<u32>, u64, u32)>(n)
         .map_err(|error| memory.error(error))?;
     let mut frontiers: Vec<Vec<u32>> = Vec::with_capacity(n);
-    let mut visited: Vec<HashSet<u32>> = Vec::with_capacity(n);
-    let mut seen_dst: Vec<HashSet<u32>> = Vec::with_capacity(n);
+    // One table per set over every source row (`source_node_key`): the nodes
+    // a source reached and the destinations it emitted.
+    let mut visited: HashSet<u64, ahash::RandomState> = HashSet::default();
+    let mut seen_dst: HashSet<u64, ahash::RandomState> = HashSet::default();
     for i in 0..n {
         let seed = match &mut active {
             ActiveExpandSource::Indexed(src) => {
@@ -1215,15 +1309,12 @@ where
                 src_idx.to_dense(src_ids.value(i))
             }
         };
-        let mut v = HashSet::new();
         if same_type {
             if let Some(s) = seed {
-                v.insert(s);
+                visited.insert(source_node_key(i, s));
             }
         }
         frontiers.push(seed.map(|s| vec![s]).unwrap_or_default());
-        visited.push(v);
-        seen_dst.push(HashSet::new());
     }
 
     memory.checkpoint().map_err(|error| memory.error(error))?;
@@ -1234,9 +1325,21 @@ where
     let mut frontier_memory = memory
         .child("expand frontier")
         .map_err(|error| memory.error(error))?;
+    emission_memory
+        .entries::<(u32, u32)>(chunk_rows)
+        .map_err(|error| memory.error(error))?;
     let mut emitted_src: Vec<u32> = Vec::with_capacity(chunk_rows);
-    let mut emitted_dst: Vec<String> = Vec::with_capacity(chunk_rows);
+    let mut emitted_dst: Vec<u32> = Vec::with_capacity(chunk_rows);
     let mut prev_union_len: usize = 0;
+    // What one examined neighbour may add: a visited entry, a frontier
+    // entry, an emitted-set entry and a pair. A node admits that bound for
+    // all its neighbours before its slice is walked and settles to what the
+    // walk added once it is done: two pool calls per node, none per edge,
+    // and the held charge is the live state.
+    let per_neighbour_bytes = WorkMemory::entry_bytes::<u64>()
+        .saturating_mul(2)
+        .saturating_add(WorkMemory::entry_bytes::<u32>())
+        .saturating_add(WorkMemory::entry_bytes::<(u32, u32)>());
 
     for hop in 1..=max {
         memory.check().map_err(|error| memory.error(error))?;
@@ -1287,6 +1390,23 @@ where
                 let gi = graph_index.get().await?.ok_or_else(|| {
                     OmniError::manifest("graph index required for CSR traversal".to_string())
                 })?;
+                // The pending chunk's destinations are dense ids of the
+                // interner: they leave now, as strings, before the
+                // dictionaries change. A `Utf8` column has no id space.
+                if !emitted_src.is_empty() {
+                    let ActiveExpandSource::Indexed(src) = &active else {
+                        unreachable!("switch only fires while the Indexed source is active");
+                    };
+                    let pairs = take_pending_pairs(
+                        &mut emitted_src,
+                        &mut emitted_dst,
+                        &mut emission_memory,
+                        src.interner.ids(),
+                        memory,
+                        chunk_rows,
+                    )?;
+                    emit(pairs).await?;
+                }
                 let csr_source = ActiveExpandSource::Csr(resolve_csr(
                     gi,
                     edge_def,
@@ -1305,26 +1425,33 @@ where
                     unreachable!("active source was just replaced with Csr");
                 };
                 hop_memory
-                    .entries::<u32>(
+                    .entries::<u64>(
                         frontiers.iter().map(Vec::len).sum::<usize>()
-                            + visited.iter().map(HashSet::len).sum::<usize>()
-                            + seen_dst.iter().map(HashSet::len).sum::<usize>(),
+                            + visited.len()
+                            + seen_dst.len(),
                     )
                     .map_err(|error| memory.error(error))?;
-                let translate_set =
-                    |set: &HashSet<u32>, idx: &crate::graph_index::TypeIndex| -> HashSet<u32> {
-                        set.iter()
-                            .filter_map(|&d| interner.to_id(d).and_then(|id| idx.to_dense(id)))
-                            .collect()
-                    };
-                for i in 0..n {
-                    frontiers[i] = frontiers[i]
+                let translate_set = |set: &HashSet<u64, ahash::RandomState>,
+                                     idx: &crate::graph_index::TypeIndex|
+                 -> HashSet<u64, ahash::RandomState> {
+                    set.iter()
+                        .filter_map(|&key| {
+                            let (source, dense) = ((key >> 32) as usize, key as u32);
+                            interner
+                                .to_id(dense)
+                                .and_then(|id| idx.to_dense(id))
+                                .map(|dense| source_node_key(source, dense))
+                        })
+                        .collect()
+                };
+                for frontier in frontiers.iter_mut() {
+                    *frontier = frontier
                         .iter()
                         .filter_map(|&d| interner.to_id(d).and_then(|id| src_idx.to_dense(id)))
                         .collect();
-                    visited[i] = translate_set(&visited[i], src_idx);
-                    seen_dst[i] = translate_set(&seen_dst[i], dst_idx);
                 }
+                visited = translate_set(&visited, src_idx);
+                seen_dst = translate_set(&seen_dst, dst_idx);
                 tracing::debug!(
                     target: "omnigraph::traverse",
                     edge = %member.edge_type,
@@ -1362,6 +1489,7 @@ where
                     dataset,
                     probes,
                     &union_keys,
+                    src.pushdown,
                     &mut src.interner,
                     &mut src.neighbor_map,
                     &hop_memory,
@@ -1371,8 +1499,8 @@ where
             }
         }
 
-        for i in 0..n {
-            let cur = std::mem::take(&mut frontiers[i]);
+        for (i, frontier) in frontiers.iter_mut().enumerate() {
+            let cur = std::mem::take(frontier);
             let mut next: Vec<u32> = Vec::new();
             for &node in &cur {
                 let (fwd, rev): (&[u32], &[u32]) = match &active {
@@ -1388,83 +1516,75 @@ where
                         adj_rev.map(|a| a.neighbors(node)).unwrap_or(&[]),
                     ),
                 };
+                let ids: &[String] = match &active {
+                    ActiveExpandSource::Indexed(src) => src.interner.ids(),
+                    ActiveExpandSource::Csr(CsrSource { dst_idx, .. }) => dst_idx.ids(),
+                };
+                // Admit what this node's neighbours can add before the walk.
+                let before = memory.charged();
+                memory
+                    .grow((fwd.len() + rev.len()).saturating_mul(per_neighbour_bytes))
+                    .map_err(|error| memory.error(error))?;
+                let mut added = 0usize;
                 for &neighbor in fwd.iter().chain(rev) {
                     if budgeted {
                         memory
                             .charge_traversal(1)
                             .map_err(|error| memory.error(error))?;
-                    } else {
-                        memory.check().map_err(|error| memory.error(error))?;
                     }
                     let is_self = same_type && hop == 1 && neighbor == node;
                     if !is_self && same_type {
-                        if visited[i].contains(&neighbor) {
+                        if !visited.insert(source_node_key(i, neighbor)) {
                             continue;
                         }
-                        memory
-                            .entries::<u32>(1)
-                            .map_err(|error| memory.error(error))?;
-                        visited[i].insert(neighbor);
+                        added = added.saturating_add(WorkMemory::entry_bytes::<u64>());
                     }
                     if !is_self {
-                        next_memory
-                            .entries::<u32>(1)
-                            .map_err(|error| memory.error(error))?;
                         next.push(neighbor);
+                        added = added.saturating_add(WorkMemory::entry_bytes::<u32>());
                     }
-                    if hop >= min_hops && !seen_dst[i].contains(&neighbor) {
-                        memory
-                            .entries::<u32>(1)
-                            .map_err(|error| memory.error(error))?;
-                        seen_dst[i].insert(neighbor);
-                        let dst_id = match &active {
-                            ActiveExpandSource::Indexed(src) => Some(
-                                src.interner
-                                    .to_id(neighbor)
-                                    .expect("interned dst id must resolve"),
-                            ),
-                            ActiveExpandSource::Csr(CsrSource { dst_idx, .. }) => {
-                                dst_idx.to_id(neighbor)
-                            }
-                        };
-                        if let Some(dst_id) = dst_id {
-                            emission_memory
-                                .entries::<(u32, String)>(1)
-                                .map_err(|error| memory.error(error))?;
-                            emission_memory
-                                .string(dst_id.len())
-                                .map_err(|error| memory.error(error))?;
-                            emitted_src.push(i as u32);
-                            emitted_dst.push(dst_id.to_string());
-                            if emitted_src.len() >= chunk_rows {
-                                let next = memory
-                                    .child("expand emissions")
-                                    .map_err(|error| memory.error(error))?;
-                                memory.metric("expand_pairs", emitted_src.len());
-                                emit(ExpandedPairs {
-                                    source_rows: std::mem::replace(
-                                        &mut emitted_src,
-                                        Vec::with_capacity(chunk_rows),
-                                    ),
-                                    destination_ids: std::mem::replace(
-                                        &mut emitted_dst,
-                                        Vec::with_capacity(chunk_rows),
-                                    ),
-                                    _memory: std::mem::replace(&mut emission_memory, next),
-                                })
-                                .await?;
-                            }
+                    if hop >= min_hops
+                        && (neighbor as usize) < ids.len()
+                        && seen_dst.insert(source_node_key(i, neighbor))
+                    {
+                        added = added.saturating_add(
+                            WorkMemory::entry_bytes::<u64>()
+                                .saturating_add(WorkMemory::entry_bytes::<(u32, u32)>()),
+                        );
+                        emitted_src.push(i as u32);
+                        emitted_dst.push(neighbor);
+                        if emitted_src.len() >= chunk_rows {
+                            let pairs = take_pending_pairs(
+                                &mut emitted_src,
+                                &mut emitted_dst,
+                                &mut emission_memory,
+                                ids,
+                                memory,
+                                chunk_rows,
+                            )?;
+                            emit(pairs).await?;
                         }
                     }
                 }
+                memory.shrink_to(before.saturating_add(added));
+                memory.check().map_err(|error| memory.error(error))?;
             }
-            frontiers[i] = next;
+            *frontier = next;
         }
         drop(std::mem::replace(&mut frontier_memory, next_memory));
         if let ActiveExpandSource::Indexed(src) = &mut active {
             src.neighbor_map = HashMap::new();
         }
     }
+    let destination = if emitted_src.is_empty() {
+        None
+    } else {
+        let ids: &[String] = match &active {
+            ActiveExpandSource::Indexed(src) => src.interner.ids(),
+            ActiveExpandSource::Csr(CsrSource { dst_idx, .. }) => dst_idx.ids(),
+        };
+        Some(destination_column(&emitted_dst, ids, &emission_memory)?)
+    };
     drop(active);
     drop(frontiers);
     drop(visited);
@@ -1472,13 +1592,13 @@ where
     drop(frontier_memory);
     memory.release_work();
 
-    if emitted_src.is_empty() {
+    let Some(destination) = destination else {
         return Ok(());
-    }
+    };
     memory.metric("expand_pairs", emitted_src.len());
     emit(ExpandedPairs {
         source_rows: emitted_src,
-        destination_ids: emitted_dst,
+        destination,
         _memory: emission_memory,
     })
     .await
@@ -1528,9 +1648,9 @@ pub(super) fn bulk_anti_join_mask(
         return Ok(None);
     };
     memory
-        .entries::<bool>(outer_ids.len())
+        .entries::<u64>(outer_ids.len())
         .map_err(|error| memory.error(error))?;
-    let mut keep_mask = Vec::with_capacity(outer_ids.len());
+    let mut counts = Vec::with_capacity(outer_ids.len());
     let mut targets = Vec::new();
     for i in 0..outer_ids.len() {
         memory.check().map_err(|error| memory.error(error))?;
@@ -1548,9 +1668,12 @@ pub(super) fn bulk_anti_join_mask(
             }
             None => 0,
         };
-        keep_mask.push(row_count.holds(matches)?);
+        counts.push(matches);
     }
-    Ok(Some(BooleanArray::from(keep_mask)))
+    memory
+        .entries::<(i64, bool)>(counts.len())
+        .map_err(|error| memory.error(error))?;
+    Ok(Some(row_count.holds_all(&counts)?))
 }
 
 /// Where the shared BFS core reads each hop's neighbors from. The two sources
@@ -1568,8 +1691,15 @@ pub(super) enum ActiveExpandSource<'g> {
     Csr(CsrSource<'g>),
 }
 
+/// An indexed walk's edge datasets with their probes, and the pushdown
+/// verdict the start decision reached (`None`: each scan probes).
+pub(super) type IndexedStart = (Vec<(Dataset, Vec<EndpointColumns>)>, Option<bool>);
+
 pub(super) struct IndexedExpandSource {
     pub(super) datasets: Vec<(Dataset, Vec<EndpointColumns>)>,
+    /// The known coverage verdict for the pushed key list, when the start
+    /// decision judged it; `None` lets each scan probe.
+    pub(super) pushdown: Option<bool>,
     pub(super) interner: crate::graph_index::TypeIndex,
     /// This hop's dense key -> dense neighbors (scan order; duplicates
     /// preserved, like CSR multi-edges). Rebuilt per hop.
@@ -1587,24 +1717,43 @@ pub(super) enum HopPolicy {
 /// One `key IN (keys)` scan per probe, every row's endpoints interned into
 /// `interner` and the opposite appended to `neighbor_map[key]` in scan order
 /// (probe 0's rows, then probe 1's; parallel edges kept, like the CSR).
+///
+/// Each batch is consumed as it streams and held, under its own charge, only
+/// while its rows are interned (issue #1459). A BTREE-answered probe yields
+/// one batch per contiguous row range, each slicing a Lance decode buffer the
+/// pool charges by capacity, so holding the probe whole cost its batch count
+/// times that capacity rather than its rows.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn scan_neighbor_map(
     edge_ds: &Dataset,
     probes: &[EndpointColumns],
     keys: &[String],
+    pushdown: Option<bool>,
     interner: &mut crate::graph_index::TypeIndex,
     neighbor_map: &mut HashMap<u32, Vec<u32>>,
     hop_memory: &WorkMemory,
     memory: &WorkMemory,
 ) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
     for &orientation in probes {
         let EndpointColumns {
             key: key_col,
             opposite: opp_col,
         } = orientation;
-        let batches = scan_edges(edge_ds, orientation, &[], keys, hop_memory).await?;
-        for batch in &batches {
-            let keys = utf8_column(batch, key_col)?;
-            let opposites = utf8_column(batch, opp_col)?;
+        let mut stream =
+            scan_edges_stream(edge_ds, orientation, &[], keys, pushdown, hop_memory).await?;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|error| memory.error(error))?;
+            let batch_memory = hop_memory
+                .child("expand probe batch")
+                .map_err(|error| memory.error(error))?;
+            batch_memory
+                .hold(&batch)
+                .map_err(|error| memory.error(error))?;
+            let keys = utf8_column(&batch, key_col)?;
+            let opposites = utf8_column(&batch, opp_col)?;
             for r in 0..batch.num_rows() {
                 let k = intern(interner, keys.value(r), memory)?;
                 let o = intern(interner, opposites.value(r), memory)?;
@@ -1644,23 +1793,6 @@ pub(super) fn intern(
     Ok(index.get_or_insert(value))
 }
 
-async fn scan_edges(
-    ds: &Dataset,
-    orientation: EndpointColumns,
-    extras: &[&str],
-    keys: &[String],
-    memory: &WorkMemory,
-) -> Result<Vec<RecordBatch>> {
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let stream = scan_edges_stream(ds, orientation, extras, keys, memory).await?;
-    memory
-        .collect(stream)
-        .await
-        .map_err(|error| memory.error(error))
-}
-
 /// The backend has no selective pre-page admission hook. Reserve the
 /// captured dataset's trusted physical rows before each indexed probe.
 fn physical_scan_rows<E: std::fmt::Display>(
@@ -1681,11 +1813,19 @@ fn physical_scan_rows<E: std::fmt::Display>(
     })
 }
 
+/// The longest key list an unindexed edge scan still pushes into Lance; see
+/// the pushdown rule in `scan_edges_stream`. The indexed expand path's
+/// frontier ceiling (`OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER`, 1,024 by
+/// default) is this size: a frontier the plan sends to per-hop scans stays
+/// pushed, a bound edge over a larger source set is sieved.
+const PUSHDOWN_KEYS_MAX: usize = 1024;
+
 async fn scan_edges_stream(
     ds: &Dataset,
     orientation: EndpointColumns,
     extras: &[&str],
     keys: &[String],
+    pushdown: Option<bool>,
     memory: &WorkMemory,
 ) -> Result<SendableRecordBatchStream> {
     if memory.traversal_limited() {
@@ -1715,14 +1855,34 @@ async fn scan_edges_stream(
             .copied()
             .filter(|column| *column != key_col && *column != opposite_col),
     );
-    let filter = id_in_list_expr(keys, key_col);
+    // A `key IN (keys)` filter reaches Lance where a BTREE on the key column
+    // turns it into index lookups, and where the list is small: Lance 13
+    // clones a pushed list for every fragment it reads (`filtered_read.rs`
+    // clones `full_filter` per fragment; the physical expression is built
+    // once per distinct expression), but a pushed filter also lets it read
+    // a fragment's other columns only for the rows the key column admits,
+    // one read fewer per fragment no key is in. Up to `PUSHDOWN_KEYS_MAX`
+    // keys the per-fragment clone is cheaper than that read; past it the
+    // engine sieves the batches itself through one set of the keys.
+    let pushdown = match pushdown {
+        Some(true) => true,
+        _ if keys.len() <= PUSHDOWN_KEYS_MAX => true,
+        Some(false) => false,
+        None => matches!(
+            omnigraph_core::dataset_index::key_column_index_coverage(ds, key_col).await,
+            Ok(omnigraph_core::dataset_index::IndexCoverage::Indexed)
+        ),
+    };
+    let filter = pushdown.then(|| id_in_list_expr(keys, key_col));
     let plan = crate::table_store::TableStore::scan_plan_with(
         ds,
         Some(&projection),
         None,
         false,
         |scanner| {
-            scanner.filter_expr(filter);
+            if let Some(filter) = filter {
+                scanner.filter_expr(filter);
+            }
             scanner.batch_size(memory.batch_rows());
             scanner.batch_size_bytes(memory.batch_bytes() as u64);
             Ok(())
@@ -1730,7 +1890,31 @@ async fn scan_edges_stream(
     )
     .await?;
     let (_, stream) = memory.stream(plan).map_err(|error| memory.error(error))?;
-    Ok(stream)
+    if pushdown {
+        return Ok(stream);
+    }
+    let wanted: hashbrown::HashSet<String> = keys.iter().cloned().collect();
+    let schema = stream.schema();
+    let key_col = key_col.to_string();
+    let sieved = stream.map(move |batch| {
+        let batch = batch?;
+        let keys = batch
+            .column_by_name(&key_col)
+            .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| {
+                datafusion::common::DataFusionError::Internal(format!(
+                    "edge batch has no Utf8 '{key_col}'"
+                ))
+            })?;
+        let mask = arrow_array::BooleanArray::from_iter(
+            keys.iter()
+                .map(|key| Some(key.is_some_and(|key| wanted.contains(key)))),
+        );
+        Ok(arrow_select::filter::filter_record_batch(&batch, &mask)?)
+    });
+    Ok(Box::pin(
+        datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, sieved),
+    ))
 }
 
 #[cfg(test)]
@@ -1782,7 +1966,7 @@ mod coverage_tests {
     #[tokio::test]
     async fn pinned_facts_never_poll_the_runtime_probe() {
         for coverage in [IndexCoverage::Indexed, IndexCoverage::Degraded] {
-            let mut inputs = ExpandCostInputs {
+            let inputs = ExpandCostInputs {
                 frontier_rows: 1,
                 edge_count: 10,
                 src_node_count: 10,
@@ -1795,19 +1979,14 @@ mod coverage_tests {
                 probe_factor: 1.0,
             };
             assert!(
-                ModeOrigin::Costed(inputs.clone())
+                ModeOrigin::Costed(inputs)
                     .runtime_coverage(async {
                         panic!("pinned index facts must not trigger a runtime metadata probe")
                     })
                     .await
                     .is_none()
             );
-            inputs.coverage_provenance = CoverageProvenance::LegacyAssumed;
-            for origin in [
-                ModeOrigin::Costed(inputs),
-                ModeOrigin::Pinned,
-                ModeOrigin::Uncosted,
-            ] {
+            for origin in [ModeOrigin::Pinned, ModeOrigin::Uncosted] {
                 let probe = origin
                     .runtime_coverage(async { Ok(crate::table_store::IndexCoverage::Indexed) })
                     .await;

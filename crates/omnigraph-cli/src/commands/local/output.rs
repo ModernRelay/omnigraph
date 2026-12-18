@@ -1,149 +1,9 @@
-//! Local account, profile and version reports.
+//! Local version and format reports.
 
 use crate::output::write_json;
 use color_eyre::eyre::Result;
 use serde::Serialize;
 use std::io::Write;
-
-pub(crate) fn finish_login(
-    server: &str,
-    credentials_path: &std::path::Path,
-    declared: bool,
-    json: bool,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> Result<()> {
-    if json {
-        write_json(
-            &serde_json::json!({
-                "server": server,
-                "credentials_path": credentials_path.display().to_string(),
-                "declared": declared,
-            }),
-            stdout,
-        )?;
-    } else {
-        writeln!(
-            stdout,
-            "stored credential for '{server}' in {}",
-            credentials_path.display()
-        )?;
-    }
-    if !declared {
-        writeln!(
-            stderr,
-            "note: '{server}' is not declared under servers: in the operator config; the token applies once you add `servers:\n  {server}:\n    url: <server url>` to ~/.omnigraph/config.yaml"
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn finish_logout(
-    server: &str,
-    credentials_path: &std::path::Path,
-    json: bool,
-    stdout: &mut dyn Write,
-) -> Result<()> {
-    if json {
-        write_json(
-            &serde_json::json!({
-                "server": server,
-                "credentials_path": credentials_path.display().to_string(),
-            }),
-            stdout,
-        )?;
-    } else {
-        writeln!(
-            stdout,
-            "removed credential for '{server}' from {}",
-            credentials_path.display()
-        )?;
-    }
-    Ok(())
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct ProfileListItem {
-    pub(crate) name: String,
-    /// `server: <n>` / `cluster: <n>` / `store: <uri>` / `invalid: <reason>`.
-    pub(crate) binding: String,
-    /// `server` | `cluster` | `store` | `invalid`.
-    pub(crate) scope_kind: String,
-    /// The bound server/cluster name, or the store URI. `None` when invalid.
-    pub(crate) target: Option<String>,
-    pub(crate) valid: bool,
-    pub(crate) error: Option<String>,
-    pub(crate) default_graph: Option<String>,
-    pub(crate) active: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct ProfileDetail {
-    /// Profile name, or `(defaults)` for the no-name flat-defaults view.
-    pub(crate) name: String,
-    /// `server` | `cluster` | `store` | `none`.
-    pub(crate) scope_kind: String,
-    /// The bound server/cluster name, or the store URI.
-    pub(crate) target: Option<String>,
-    /// Resolved endpoint: a server's URL / a cluster's root / the store URI;
-    /// `None` if a named server/cluster isn't defined in this config.
-    pub(crate) endpoint: Option<String>,
-    pub(crate) default_graph: Option<String>,
-    pub(crate) output_format: Option<String>,
-}
-
-pub(crate) fn write_profile_list(
-    items: &[ProfileListItem],
-    json: bool,
-    stdout: &mut dyn Write,
-) -> Result<()> {
-    if json {
-        return write_json(&items, stdout);
-    }
-    if items.is_empty() {
-        writeln!(stdout, "no profiles defined in the operator config")?;
-        return Ok(());
-    }
-    for item in items {
-        let active = if item.active { " (active)" } else { "" };
-        let graph = item
-            .default_graph
-            .as_deref()
-            .map(|g| format!(" · graph: {g}"))
-            .unwrap_or_default();
-        writeln!(stdout, "{}{active}  {}{graph}", item.name, item.binding)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn write_profile_detail(
-    detail: &ProfileDetail,
-    json: bool,
-    stdout: &mut dyn Write,
-) -> Result<()> {
-    if json {
-        return write_json(detail, stdout);
-    }
-    writeln!(stdout, "profile: {}", detail.name)?;
-    let target = detail
-        .target
-        .as_deref()
-        .map(|t| format!(" {t}"))
-        .unwrap_or_default();
-    writeln!(stdout, "  scope:   {}{target}", detail.scope_kind)?;
-    if let Some(endpoint) = &detail.endpoint {
-        writeln!(stdout, "  endpoint: {endpoint}")?;
-    } else if matches!(detail.scope_kind.as_str(), "server" | "cluster") {
-        writeln!(stdout, "  endpoint: (undefined — name not in this config)")?;
-    }
-    if let Some(graph) = &detail.default_graph {
-        writeln!(stdout, "  default graph: {graph}")?;
-    }
-    if let Some(format) = &detail.output_format {
-        writeln!(stdout, "  output: {format}")?;
-    }
-    Ok(())
-}
 
 /// The version this binary reports, `omnigraph --version` included
 /// ([`omnigraph_api_types::build`]).
@@ -162,62 +22,119 @@ pub(crate) struct VersionOutput {
     /// The full commit a packaged build was compiled from; null otherwise.
     pub(crate) commit: Option<&'static str>,
     pub(crate) http_contract: &'static str,
+    /// Versions of the machine-readable CLI command contracts.
+    pub(crate) protocols: ProtocolVersionsOutput,
     pub(crate) internal_schema: InternalSchemaOutput,
 }
 
 #[derive(Debug, Serialize)]
+pub(crate) struct ProtocolVersionsOutput {
+    pub(crate) studio: u32,
+    pub(crate) target: u32,
+    pub(crate) credential: u32,
+    pub(crate) access: u32,
+}
+
+#[derive(Debug, Serialize)]
 pub(crate) struct InternalSchemaOutput {
-    /// The stamp this binary's publications write.
+    /// The stamp of a graph this binary creates, the highest it writes.
     pub(crate) writes: u32,
     /// The inclusive range of stamps normal open serves, lowest first.
     pub(crate) serves: [u32; 2],
 }
 
-impl InternalSchemaOutput {
-    /// The line `omnigraph version` prints; the agent skill states it verbatim.
-    pub(crate) fn line(&self) -> String {
-        let [lowest, highest] = self.serves;
-        format!(
-            "internal-schema {} (serves v{lowest} to v{highest})",
-            self.writes
-        )
-    }
-}
-
 impl VersionOutput {
     pub(crate) fn current() -> Self {
-        use omnigraph::db::manifest::{
-            INTERNAL_MANIFEST_SCHEMA_VERSION, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
-        };
         Self {
             version: PACKAGE_VERSION.clone(),
             channel: omnigraph_api_types::build::RELEASE_CHANNEL,
             commit: omnigraph_api_types::build::SOURCE_COMMIT,
             http_contract: omnigraph_api_types::HTTP_API_CONTRACT,
+            protocols: ProtocolVersionsOutput {
+                studio: crate::targets::STUDIO_PROTOCOL,
+                target: crate::targets::TARGET_PROTOCOL,
+                credential: crate::targets::CREDENTIAL_PROTOCOL,
+                access: crate::targets::ACCESS_PROTOCOL,
+            },
             internal_schema: InternalSchemaOutput {
-                writes: INTERNAL_MANIFEST_SCHEMA_VERSION,
-                serves: [
-                    MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
-                    INTERNAL_MANIFEST_SCHEMA_VERSION,
-                ],
+                writes: omnigraph_api_types::build::INTERNAL_SCHEMA_WRITES,
+                serves: omnigraph_api_types::build::INTERNAL_SCHEMA_SERVES,
             },
         }
     }
 }
 
-pub(crate) fn write_version(
-    output: &VersionOutput,
-    json: bool,
-    stdout: &mut dyn Write,
-) -> Result<()> {
+/// `omnigraph version`: the JSON object, or the report
+/// `omnigraph-server --version` prints too.
+pub(crate) fn write_version(json: bool, stdout: &mut dyn Write) -> Result<()> {
     if json {
-        return write_json(output, stdout);
+        return write_json(&VersionOutput::current(), stdout);
     }
-    writeln!(stdout, "omnigraph {}", output.version)?;
-    writeln!(stdout, "{}", output.internal_schema.line())?;
-    writeln!(stdout, "http-contract {}", output.http_contract)?;
-    if let Some(commit) = output.commit {
-        writeln!(stdout, "commit {commit}")?;
+    writeln!(
+        stdout,
+        "omnigraph {}",
+        omnigraph_api_types::build::version_report(env!("CARGO_PKG_VERSION"))
+    )?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct FormatRow {
+    format: &'static str,
+    purpose: &'static str,
+    reads: Vec<u32>,
+    writes: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct FormatsOutput {
+    formats: Vec<FormatRow>,
+}
+
+fn version_list(numbers: &[u32]) -> String {
+    if numbers.is_empty() {
+        return "-".into();
+    }
+    numbers
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The registry supplies one row per operation, in the same order for both outputs.
+pub(crate) fn write_formats(json: bool, stdout: &mut dyn Write) -> Result<()> {
+    let formats = omnigraph_formats::operations()
+        .into_iter()
+        .map(|operation| FormatRow {
+            format: operation.id,
+            purpose: operation.purpose.0,
+            reads: operation.reads,
+            writes: operation.writes,
+        })
+        .collect();
+    let output = FormatsOutput { formats };
+    if json {
+        return write_json(&output, stdout);
+    }
+
+    let mut rows = vec![("FORMAT", "PURPOSE", "READS".to_owned(), "WRITES".to_owned())];
+    rows.extend(output.formats.iter().map(|row| {
+        (
+            row.format,
+            row.purpose,
+            version_list(&row.reads),
+            version_list(&row.writes),
+        )
+    }));
+    let format_width = rows.iter().map(|row| row.0.len()).max().unwrap_or_default();
+    let purpose_width = rows.iter().map(|row| row.1.len()).max().unwrap_or_default();
+    let reads_width = rows.iter().map(|row| row.2.len()).max().unwrap_or_default();
+    for (format, purpose, reads, writes) in rows {
+        writeln!(
+            stdout,
+            "{format:format_width$}  {purpose:purpose_width$}  {reads:reads_width$}  {writes}"
+        )?;
     }
     Ok(())
 }

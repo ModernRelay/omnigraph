@@ -1,14 +1,17 @@
-//! Engine-layer policy enforcement (MR-722 chassis core, PR #2 + PR #3).
+//! Engine-layer policy enforcement.
 //!
 //! These tests exercise `Omnigraph::with_policy()` + every `_as` writer
 //! via the SDK directly — *no HTTP layer involved*. They're the proof
 //! that engine-layer enforcement works for embedded callers and CLI
 //! direct-engine writes, not just server requests.
 //!
-//! PR #2 wired `apply_schema_as`. PR #3 fans the same `enforce()` call
-//! out to the remaining six writers — `mutate_as`, `load_as`,
+//! The same `enforce()` call guards `apply_schema_as` and the other six
+//! writers — `mutate_as`, `load_as`,
 //! `ingest_as`, `branch_create_as` / `branch_create_from_as`,
-//! `branch_delete_as`, `branch_merge_as`. Each writer pair below
+//! `branch_delete_as`, `branch_merge_as`. The maintenance entry points —
+//! `optimize_as`, `ensure_indices_as` / `ensure_indices_on_as`,
+//! `rebuild_full_text_indices_on_as` (`maintain`) and `cleanup_as`
+//! (`reclaim`) — are covered the same way. Each writer pair below
 //! covers allow + deny via the engine-side gate; the allow case proves
 //! the enforce call is correctly scoped (i.e. doesn't reject a legit
 //! actor), the deny case proves it actually denies an unauthorized
@@ -23,7 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use omnigraph::Session;
-use omnigraph::db::{Omnigraph, ReadTarget};
+use omnigraph::db::{Omnigraph, ReadTarget, SnapshotId};
 use omnigraph::error::{ManifestErrorKind, OmniError};
 use omnigraph::loader::LoadMode;
 use omnigraph_policy::{PolicyChecker, PolicyEngine};
@@ -35,15 +38,15 @@ use helpers::*;
 /// reject as unknown) but has no permit rule and is therefore implicitly
 /// denied for every action.
 ///
-/// The rule split mirrors the per-action scope convention: Change uses
-/// `branch_scope`; SchemaApply, BranchCreate, BranchDelete, BranchMerge
-/// use `target_branch_scope` (see `PolicyAction::uses_branch_scope` and
-/// `uses_target_branch_scope` in `omnigraph-policy`).
+/// A seeder may also copy from a protected branch into an unprotected
+/// branch. Both the seeder and the editor may write unprotected branches.
 const POLICY_YAML: &str = r#"
 version: 1
 groups:
   writers: [act-allowed]
   readers: [act-denied]
+  seeders: [act-seed]
+  editors: [act-seed, act-edit]
 protected_branches: [main]
 rules:
   - id: writers-data
@@ -56,6 +59,14 @@ rules:
       actors: { group: writers }
       actions: [schema_apply, branch_create, branch_delete, branch_merge]
       target_branch_scope: any
+  - id: seed
+    allow:
+      actors: { group: seeders }
+      actions: [branch_create, branch_merge]
+      branch_scope: protected
+      target_branch_scope: unprotected
+  - id: edit
+    allow: { actors: { group: editors }, actions: [change], branch_scope: unprotected }
 "#;
 
 fn additive_schema() -> String {
@@ -110,6 +121,31 @@ async fn init_with_policy_and_feature_branch(
 
 /// One JSONL record for `load_as` / `ingest_as` exercises.
 const ONE_PERSON_JSONL: &str = r#"{"type": "Person", "data": {"name": "Eve"}}"#;
+
+/// Every directory and file under `root`, with file bytes: what a refused
+/// call must leave as it found it.
+fn physical_tree(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+    fn visit(
+        root: &Path,
+        path: &Path,
+        entries: &mut std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+    ) {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if entry.file_type().unwrap().is_dir() {
+                entries.insert(relative, None);
+                visit(root, &path, entries);
+            } else {
+                entries.insert(relative, Some(fs::read(path).unwrap()));
+            }
+        }
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    visit(root, root, &mut entries);
+    entries
+}
 
 fn assert_denied(result: Result<impl std::fmt::Debug, OmniError>, what: &str) {
     match result {
@@ -285,7 +321,7 @@ async fn runtime_binding_views_share_engine_authority_and_keep_policy_immutable(
 
 #[tokio::test]
 async fn apply_schema_without_actor_when_policy_is_installed_denies() {
-    // MR-722 footgun guard: if a PolicyChecker is installed AND the
+    // Footgun guard: if a PolicyChecker is installed AND the
     // call site forgets to pass an actor, enforce() fails hard. Silent
     // bypass via "I forgot the actor" is exactly what the gate is
     // here to prevent.
@@ -314,7 +350,7 @@ async fn apply_schema_without_policy_still_works() {
     // Baseline: when no policy is installed (the embedded/dev default),
     // apply_schema and apply_schema_as both work regardless of whether
     // an actor is passed. The enforce() gate is a strict no-op in this
-    // shape — proves PR #2 doesn't regress the no-policy path.
+    // shape.
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
@@ -325,9 +361,9 @@ async fn apply_schema_without_policy_still_works() {
         .expect("no policy → no enforcement → apply succeeds");
 }
 
-// ─── PR #3 writer fan-out ─────────────────────────────────────────────────
+// ─── Writer fan-out ───────────────────────────────────────────────────────
 //
-// One allow + one deny test per newly-wired writer. The allow case
+// One allow + one deny test per writer. The allow case
 // proves the enforce scope is correctly shaped (i.e. doesn't reject a
 // legit actor whose policy permit matches the engine-side scope). The
 // deny case proves the gate actually fires for an unauthorized actor.
@@ -434,11 +470,51 @@ async fn load_as_denies_when_policy_rejects_actor() {
             "main",
             None,
             ONE_PERSON_JSONL,
-            LoadMode::Merge,
+            LoadMode::Replace,
             Some("act-denied"),
         )
         .await;
     assert_denied(result, "load_as");
+}
+
+// contract: E6, write:8. Checking a load on a missing target uses the
+// same source as publishing it. Neither may consult an unauthorized base.
+#[tokio::test]
+async fn forked_loads_check_both_branches_before_validation_or_publication() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = init_with_policy_and_feature_branch(&dir, "team").await;
+    let before = physical_tree(dir.path());
+    let load = async |target: &str, base: &str, actor: &str, check: bool| {
+        db.load_graph_batch_with_options_as(
+            target,
+            Some(base),
+            ONE_PERSON_JSONL,
+            LoadMode::Replace,
+            Some(actor),
+            LoadOptions {
+                check,
+                ..LoadOptions::default()
+            },
+        )
+        .await
+    };
+    for (actor, base) in [("act-edit", "main"), ("act-seed", "team")] {
+        assert_denied(
+            db.load_claim_branch("new", Some(base), Some(actor)).await,
+            "claim",
+        );
+        for check in [false, true] {
+            assert_denied(load("new", base, actor, check).await, "forked load");
+        }
+    }
+    for (target, actor) in [("new", "act-seed"), ("team", "act-edit")] {
+        assert!(matches!(
+            load(target, "main", actor, true).await.unwrap(),
+            LoadOutcome::Checked(_)
+        ));
+    }
+    assert_eq!(physical_tree(dir.path()), before);
 }
 
 #[tokio::test]
@@ -450,7 +526,7 @@ async fn load_as_allows_when_policy_permits_actor() {
         "main",
         None,
         ONE_PERSON_JSONL,
-        LoadMode::Merge,
+        LoadMode::Replace,
         Some("act-allowed"),
     )
     .await
@@ -474,7 +550,7 @@ async fn load_file_as_denies_when_policy_rejects_actor() {
             "main",
             None,
             data_path.to_str().unwrap(),
-            LoadMode::Merge,
+            LoadMode::Replace,
             Some("act-denied"),
         )
         .await;
@@ -492,7 +568,7 @@ async fn load_file_as_allows_when_policy_permits_actor() {
         "main",
         None,
         data_path.to_str().unwrap(),
-        LoadMode::Merge,
+        LoadMode::Replace,
         Some("act-allowed"),
     )
     .await
@@ -510,7 +586,7 @@ async fn ingest_as_denies_when_policy_rejects_actor() {
             "main",
             Some("main"),
             ONE_PERSON_JSONL,
-            LoadMode::Merge,
+            LoadMode::Replace,
             Some("act-denied"),
         )
         .await;
@@ -527,7 +603,7 @@ async fn ingest_as_allows_when_policy_permits_actor() {
         "main",
         Some("main"),
         ONE_PERSON_JSONL,
-        LoadMode::Merge,
+        LoadMode::Replace,
         Some("act-allowed"),
     )
     .await
@@ -551,6 +627,28 @@ async fn branch_create_as_allows_when_policy_permits_actor() {
     db.branch_create_as("feature", Some("act-allowed"))
         .await
         .expect("act-allowed should be able to BranchCreate");
+
+    // The implicit source is the bound branch, here main. The seeder
+    // needs no read grant. Switching to a named unprotected source denies
+    // both forms of transfer, even though the target still matches.
+    let actor = Some("act-seed");
+    db.branch_create_as("seeded", actor).await.unwrap();
+    db.sync_branch("feature").await.unwrap();
+    let before = physical_tree(dir.path());
+    assert_denied(
+        db.branch_create_as("another", actor).await,
+        "create from the bound unprotected branch",
+    );
+    assert_denied(
+        db.branch_create_from_as(ReadTarget::branch("feature"), "another", actor)
+            .await,
+        "create from an unprotected source",
+    );
+    assert_denied(
+        db.branch_merge_as("feature", "seeded", actor).await,
+        "merge from an unprotected source",
+    );
+    assert_eq!(physical_tree(dir.path()), before);
 }
 
 #[tokio::test]
@@ -562,6 +660,24 @@ async fn branch_create_from_as_denies_when_policy_rejects_actor() {
         .branch_create_from_as(ReadTarget::branch("main"), "feature", Some("act-denied"))
         .await;
     assert_denied(result, "branch_create_from_as");
+
+    // A commit start is checked on the branch that wrote the commit, and a
+    // denial is the not-found of an unknown id: the id discloses nothing.
+    let head = db.list_commits(Some("main")).await.unwrap()[0]
+        .graph_commit_id
+        .clone();
+    let result = db
+        .branch_create_from_as(
+            ReadTarget::snapshot(SnapshotId::new(head)),
+            "feature",
+            Some("act-denied"),
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(OmniError::Manifest(error)) if error.kind == ManifestErrorKind::NotFound),
+        "{result:?}"
+    );
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main".to_string()]);
 }
 
 #[tokio::test]
@@ -572,6 +688,20 @@ async fn branch_create_from_as_allows_when_policy_permits_actor() {
     db.branch_create_from_as(ReadTarget::branch("main"), "feature", Some("act-allowed"))
         .await
         .expect("act-allowed should be able to BranchCreate from main");
+
+    let head = db.list_commits(Some("main")).await.unwrap()[0]
+        .graph_commit_id
+        .clone();
+    let created = db
+        .branch_create_from_as(
+            ReadTarget::snapshot(SnapshotId::new(head.clone())),
+            "at-head",
+            Some("act-allowed"),
+        )
+        .await
+        .expect("act-allowed should be able to BranchCreate at a commit of main");
+    assert_eq!(created.from_commit_id, head);
+    assert_eq!(created.from, "main");
 }
 
 #[tokio::test]
@@ -591,6 +721,59 @@ async fn branch_delete_as_allows_when_policy_permits_actor() {
     db.branch_delete_as("feature", Some("act-allowed"))
         .await
         .expect("act-allowed should be able to BranchDelete");
+}
+
+/// `claim_branch_writer_as` is gated by `branch_claim` on the branch it
+/// names: a grant scoped to protected branches lets its actor claim `main`
+/// and not `feature`, and a claim with no actor is refused.
+#[tokio::test]
+async fn branch_claim_is_enforced_on_the_branch_the_claim_names() {
+    const CLAIM_POLICY: &str = r#"
+version: 1
+groups:
+  owners: [act-allowed]
+  readers: [act-denied]
+protected_branches: [main]
+rules:
+  - id: owners-claim-protected
+    allow:
+      actors: { group: owners }
+      actions: [branch_claim]
+      target_branch_scope: protected
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _engine) = {
+        let db = init_and_load(&dir).await;
+        db.branch_create_from(ReadTarget::branch("main"), "feature")
+            .await
+            .unwrap();
+        drop(db);
+        let db = Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap();
+        install_policy_source(db, dir.path(), CLAIM_POLICY)
+    };
+
+    assert_denied(
+        db.claim_branch_writer_as("main", Some("act-denied")).await,
+        "a claim by an actor without the grant",
+    );
+    assert_denied(
+        db.claim_branch_writer_as("feature", Some("act-allowed"))
+            .await,
+        "a claim of a branch outside the grant's scope",
+    );
+    assert!(
+        matches!(
+            db.claim_branch_writer("main").await,
+            Err(OmniError::Policy(_))
+        ),
+        "a claim with no actor under an installed policy"
+    );
+    assert_eq!(
+        db.claim_branch_writer_as("main", Some("act-allowed"))
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -704,7 +887,7 @@ async fn non_canonical_branch_names_cannot_reach_a_protected_branch() {
             protected_state(&db).await,
         );
         let result = db
-            .load_as(main, None, ONE_PERSON_JSONL, LoadMode::Merge, actor)
+            .load_as(main, None, ONE_PERSON_JSONL, LoadMode::Replace, actor)
             .await
             .map(drop);
         check(
@@ -732,7 +915,7 @@ async fn non_canonical_branch_names_cannot_reach_a_protected_branch() {
                 "fresh",
                 Some(main),
                 ONE_PERSON_JSONL,
-                LoadMode::Merge,
+                LoadMode::Replace,
                 actor,
             )
             .await
@@ -744,7 +927,8 @@ async fn non_canonical_branch_names_cannot_reach_a_protected_branch() {
         );
         let result = db
             .branch_create_from_as(ReadTarget::branch(main), "fresh", actor)
-            .await;
+            .await
+            .map(drop);
         check(
             format!("branch_create_from_as({main:?} -> fresh)"),
             result,
@@ -768,51 +952,43 @@ async fn non_canonical_branch_names_cannot_reach_a_protected_branch() {
 }
 
 #[tokio::test]
-async fn full_text_rebuild_enforces_selected_branch_before_effects_and_records_actor() {
-    fn physical_tree(
-        root: &Path,
-    ) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
-        fn visit(
-            root: &Path,
-            path: &Path,
-            entries: &mut std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
-        ) {
-            for entry in fs::read_dir(path).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                let relative = path.strip_prefix(root).unwrap().to_path_buf();
-                if entry.file_type().unwrap().is_dir() {
-                    entries.insert(relative, None);
-                    visit(root, &path, entries);
-                } else {
-                    entries.insert(relative, Some(fs::read(path).unwrap()));
-                }
-            }
-        }
-        let mut entries = std::collections::BTreeMap::new();
-        visit(root, root, &mut entries);
-        entries
-    }
-
+async fn full_text_rebuild_enforces_maintain_on_the_selected_branch_and_records_actor() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
     drop(db);
-    // This actor can change unprotected feature, but not protected main.
-    // A hardcoded main scope or a different maintenance action must fail.
-    let policy = POLICY_YAML.replace("      branch_scope: any", "      branch_scope: unprotected");
+    // `act-allowed` can change unprotected feature but not maintain it, and
+    // `act-maintainer` can maintain it; neither reaches protected main. A
+    // hardcoded main scope or an action other than `maintain` must fail.
+    let policy = format!(
+        "{}  - id: maintainers\n    allow:\n      actors: {{ group: maintainers }}\n      actions: [maintain]\n      branch_scope: unprotected\n",
+        POLICY_YAML
+            .replace("      branch_scope: any", "      branch_scope: unprotected")
+            .replace(
+                "  readers: [act-denied]\n",
+                "  readers: [act-denied]\n  maintainers: [act-maintainer]\n",
+            )
+    );
     let db = Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap();
     let (db, _engine) = install_policy_source(db, dir.path(), &policy);
     let main_before = db.list_commits(None).await.unwrap();
     let feature_before = db.list_commits(Some("feature")).await.unwrap();
     let files_before = physical_tree(dir.path());
 
-    for (branch, actor) in [("feature", "act-denied"), ("main", "act-allowed")] {
-        assert_denied(
-            db.rebuild_full_text_indices_on_as(branch, Some(actor))
-                .await,
-            "rebuild_full_text_indices_on_as",
+    for (branch, actor) in [
+        ("feature", "act-denied"),
+        ("feature", "act-allowed"),
+        ("main", "act-allowed"),
+        ("main", "act-maintainer"),
+    ] {
+        let result = db
+            .rebuild_full_text_indices_on_as(branch, Some(actor))
+            .await;
+        assert!(
+            matches!(&result, Err(OmniError::Policy(message)) if message.contains("'maintain'")),
+            "{actor} on {branch}: {result:?}"
         );
+        assert_denied(result, "rebuild_full_text_indices_on_as");
         assert_eq!(
             physical_tree(dir.path()),
             files_before,
@@ -820,7 +996,7 @@ async fn full_text_rebuild_enforces_selected_branch_before_effects_and_records_a
         );
     }
     let error = db
-        .rebuild_full_text_indices_on("feature")
+        .rebuild_full_text_indices_on_as("feature", None)
         .await
         .unwrap_err();
     assert!(
@@ -830,13 +1006,17 @@ async fn full_text_rebuild_enforces_selected_branch_before_effects_and_records_a
     assert_eq!(
         physical_tree(dir.path()),
         files_before,
-        "the no-actor wrapper must not bypass policy"
+        "a missing actor must not bypass policy"
     );
 
     let result = db
-        .rebuild_full_text_indices_on_as("feature", Some("act-allowed"))
+        .rebuild_full_text_indices_on_as("feature", Some("act-maintainer"))
         .await
-        .expect("Change on the selected unprotected branch must permit a real rebuild");
+        .unwrap_or_else(|error| {
+            panic!(
+                "maintain on the selected unprotected branch must permit a real rebuild: {error}"
+            )
+        });
     assert_eq!(result.branch, "feature");
     assert_eq!(result.rebuilt_indexes.len(), 2);
     let feature_after = db.list_commits(Some("feature")).await.unwrap();
@@ -845,7 +1025,7 @@ async fn full_text_rebuild_enforces_selected_branch_before_effects_and_records_a
         result.graph_commit_id.as_deref(),
         Some(feature_after[0].graph_commit_id.as_str())
     );
-    assert_eq!(feature_after[0].actor_id.as_deref(), Some("act-allowed"));
+    assert_eq!(feature_after[0].actor_id.as_deref(), Some("act-maintainer"));
     assert_eq!(
         feature_after[0].parent_commit_id.as_deref(),
         Some(feature_before[0].graph_commit_id.as_str())
@@ -855,6 +1035,207 @@ async fn full_text_rebuild_enforces_selected_branch_before_effects_and_records_a
     assert_eq!(
         main_after[0].graph_commit_id,
         main_before[0].graph_commit_id
+    );
+}
+
+/// Maintenance grants, apart from data writes: `act-maintainer` may maintain
+/// any branch and `act-branch-maintainer` only unprotected ones;
+/// `act-reclaimer` may reclaim; `act-writer` holds `change` everywhere and no
+/// maintenance grant; `act-denied` holds nothing.
+const MAINTENANCE_POLICY_YAML: &str = r#"
+version: 1
+groups:
+  maintainers: [act-maintainer]
+  branch-maintainers: [act-branch-maintainer]
+  reclaimers: [act-reclaimer]
+  writers: [act-writer]
+  readers: [act-denied]
+protected_branches: [main]
+rules:
+  - id: maintainers
+    allow:
+      actors: { group: maintainers }
+      actions: [maintain]
+      branch_scope: any
+  - id: branch-maintainers
+    allow:
+      actors: { group: branch-maintainers }
+      actions: [maintain]
+      branch_scope: unprotected
+  - id: reclaimers
+    allow:
+      actors: { group: reclaimers }
+      actions: [reclaim]
+  - id: writers
+    allow:
+      actors: { group: writers }
+      actions: [change]
+      branch_scope: any
+"#;
+
+/// A graph with a `feature` branch whose Person identity index lags one
+/// loaded row, so an index build there has work to publish, and two extra
+/// Person fragments on main, so optimize has a compaction to publish, under
+/// [`MAINTENANCE_POLICY_YAML`].
+async fn init_with_maintenance_policy(dir: &tempfile::TempDir) -> Session {
+    let db = init_and_load(dir).await;
+    db.branch_create("feature").await.unwrap();
+    db.load("feature", ONE_PERSON_JSONL, LoadMode::Replace)
+        .await
+        .unwrap();
+    for (name, age) in [("Eve", 40), ("Frank", 41)] {
+        let params = mixed_params(&[("$name", name)], &[("$age", age)]);
+        db.mutate("main", MUTATION_QUERIES, "insert_person", &params)
+            .await
+            .unwrap();
+    }
+    drop(db);
+    let db = Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap();
+    install_policy_source(db, dir.path(), MAINTENANCE_POLICY_YAML).0
+}
+
+fn assert_no_actor(result: Result<impl std::fmt::Debug, OmniError>, what: &str) {
+    match result {
+        Err(OmniError::Policy(message)) if message.contains("no actor") => {}
+        other => panic!("{what}: expected the no-actor refusal, got {other:?}"),
+    }
+}
+
+/// Optimize and index builds require `maintain` on the
+/// branch they maintain, before any effect: `change` does not imply it, a
+/// grant on unprotected branches does not reach main, and a missing actor is
+/// refused. An allowed index build or optimize records its actor on the
+/// commit it publishes, and an index build on a branch leaves main alone.
+#[tokio::test]
+async fn maintenance_entry_points_enforce_maintain_on_their_branch_before_effects_issue_840() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_with_maintenance_policy(&dir).await;
+    let main_before = db.list_commits(None).await.unwrap();
+    let files_before = physical_tree(dir.path());
+
+    for actor in [
+        "act-denied",
+        "act-writer",
+        "act-reclaimer",
+        "act-branch-maintainer",
+    ] {
+        let actor = Some(actor);
+        assert_denied(
+            db.optimize_as(actor, omnigraph::db::OptimizeRequest::default())
+                .await,
+            "optimize_as",
+        );
+        assert_denied(db.ensure_indices_as(actor).await, "ensure_indices_as");
+        assert_denied(
+            db.ensure_indices_on_as("main", actor).await,
+            "ensure_indices_on_as(main)",
+        );
+    }
+    for actor in ["act-denied", "act-writer", "act-reclaimer"] {
+        assert_denied(
+            db.ensure_indices_on_as("feature", Some(actor)).await,
+            "ensure_indices_on_as(feature)",
+        );
+    }
+    assert_no_actor(
+        db.optimize_as(None, omnigraph::db::OptimizeRequest::default())
+            .await,
+        "optimize_as",
+    );
+    assert_no_actor(db.ensure_indices_as(None).await, "ensure_indices_as");
+    assert_no_actor(
+        db.ensure_indices_on_as("feature", None).await,
+        "ensure_indices_on_as",
+    );
+    assert_eq!(
+        physical_tree(dir.path()),
+        files_before,
+        "a refused maintenance call must not write index artifacts, compactions or publications"
+    );
+    assert_eq!(db.list_commits(None).await.unwrap(), main_before);
+
+    let feature_before = db.list_commits(Some("feature")).await.unwrap();
+    let built = db
+        .ensure_indices_on_as("feature", Some("act-branch-maintainer"))
+        .await
+        .expect("maintain on an unprotected branch admits its index builds");
+    assert_eq!(built.branch, "feature");
+    assert!(
+        built
+            .indexes
+            .iter()
+            .any(|index| index.type_key == "node:Person"
+                && index.action == omnigraph::db::BuiltIndexAction::Refreshed),
+        "{built:?}"
+    );
+    let feature_after = db.list_commits(Some("feature")).await.unwrap();
+    assert_eq!(feature_after.len(), feature_before.len() + 1);
+    assert_eq!(
+        built.graph_commit_id.as_deref(),
+        Some(feature_after[0].graph_commit_id.as_str())
+    );
+    assert_eq!(
+        feature_after[0].actor_id.as_deref(),
+        Some("act-branch-maintainer")
+    );
+    assert_eq!(db.list_commits(None).await.unwrap(), main_before);
+    db.ensure_indices_as(Some("act-maintainer"))
+        .await
+        .expect("maintain on main admits index builds");
+
+    let head_before_optimize = db.list_commits(None).await.unwrap()[0]
+        .graph_commit_id
+        .clone();
+    let stats = db
+        .optimize_as(
+            Some("act-maintainer"),
+            omnigraph::db::OptimizeRequest::default(),
+        )
+        .await
+        .expect("maintain on main admits optimize")
+        .datasets;
+    assert!(
+        stats
+            .iter()
+            .any(|stat| stat.type_key == "node:Person" && stat.committed()),
+        "{stats:?}"
+    );
+    let main_after = db.list_commits(None).await.unwrap();
+    assert_eq!(
+        main_after[0].parent_commit_id.as_deref(),
+        Some(head_before_optimize.as_str())
+    );
+    assert_eq!(main_after[0].actor_id.as_deref(), Some("act-maintainer"));
+}
+
+#[tokio::test]
+async fn cleanup_as_enforces_reclaim_before_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_with_maintenance_policy(&dir).await;
+    let keep_one = || omnigraph::db::CleanupPolicyOptions {
+        keep_versions: Some(1),
+        older_than: None,
+    };
+    let files_before = physical_tree(dir.path());
+    for actor in ["act-denied", "act-writer", "act-maintainer"] {
+        assert_denied(db.cleanup_as(keep_one(), Some(actor)).await, "cleanup_as");
+    }
+    assert_no_actor(db.cleanup_as(keep_one(), None).await, "cleanup_as");
+    assert_eq!(
+        physical_tree(dir.path()),
+        files_before,
+        "a refused cleanup must not delete anything"
+    );
+
+    let rows = db
+        .cleanup_as(keep_one(), Some("act-reclaimer"))
+        .await
+        .expect("reclaim admits cleanup");
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    assert_ne!(
+        physical_tree(dir.path()),
+        files_before,
+        "the admitted cleanup reclaims the history keep 1 does not retain"
     );
 }
 

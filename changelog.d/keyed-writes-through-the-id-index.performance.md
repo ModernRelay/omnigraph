@@ -1,0 +1,1 @@
+- A keyed write of a few rows (`insert`, `update ... where <key> = v`, `load --mode merge`) finds them through the identity index, not a scan: 34 requests instead of 212 at 262,144 rows (simulated store).

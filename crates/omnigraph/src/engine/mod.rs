@@ -21,8 +21,8 @@ use omnigraph_compiler::settings::SessionSettings;
 use omnigraph_compiler::types::Direction;
 use omnigraph_compiler::types::ScalarType;
 use omnigraph_planner::{
-    AcceptedBoundPlan, BoundPlan, DatasetPin, Evidence, ExpandMode, ExpandPolicy, NodeId,
-    OverfetchRung, PhysicalNode, PhysicalPlan, Prefilter, RankKind, RankScope,
+    AcceptedBoundPlan, BoundPlan, DatasetPin, Evidence, ExpandMode, ExpandPolicy, GatePolicy,
+    NodeId, OverfetchRung, PhysicalNode, PhysicalPlan, Prefilter, RankKind, RankScope,
 };
 
 use crate::db::{DatasetEntry, Omnigraph, Snapshot};
@@ -47,6 +47,7 @@ mod graph;
 mod lower;
 mod operators;
 pub(crate) mod plan_source;
+mod planned_scans;
 /// The push-based pipeline for change-feed and merge plans; the planner's
 /// registry routes neither operation to it.
 #[expect(
@@ -64,7 +65,7 @@ use expr::*;
 use scan::*;
 use search::*;
 use typed_value::{check_array_type, typed_literal_to_array};
-pub(crate) use typed_value::{fill_declared_params, validate_params};
+pub(crate) use typed_value::{check_stored_schema, fill_declared_params, validate_params};
 
 use bind::bind;
 pub(crate) use constant::evaluate_constant;
@@ -77,10 +78,15 @@ use plan_source::{ExplainedQuery, QuerySource, accept_query, explain_query};
 pub(crate) use plan_source::{
     accept_replay, engine_bounds, replay_refused, replayed_coverage_holds,
 };
+pub(crate) use planned_scans::PlannedScans;
 pub(crate) use report::{Executed, PlanRun};
 use report::{ExecutionReport, ReportRow};
 use run::{pass_rows, run_plan};
-pub(crate) use scan::{id_in_list_expr, ir_expr_to_df_expr};
+#[cfg(test)]
+pub(crate) use scan::lance_filter_support;
+pub(crate) use scan::{
+    MAX_NULL_SPLIT_COLUMNS, exceeds_null_split_columns, id_in_list_expr, ir_expr_to_df_expr,
+};
 pub(crate) use search::referenced_edge_types;
 
 /// What `execute` takes beside the bound plan, each member data and not a
@@ -96,25 +102,47 @@ pub(crate) struct EngineContext<'a> {
     /// A load plan's facts; `None` under a read plan, whose lowering never
     /// reaches a load node.
     pub(crate) load: Option<&'a LoadFacts>,
+    /// The Lance scan plans this query's planning built, for its scans to take;
+    /// empty where nothing was planned first (a replay, a load).
+    pub(crate) planned: PlannedScans,
 }
 
 /// What a load plan's operators need beside the snapshot: the statement as
-/// the loader resolved it, the one captured response its source parses, and
-/// the write verb's facts, `None` where no write runs (an explain).
+/// the loader resolved it, the probed source its partitions read by range,
+/// and the write verb's facts, `None` where no write runs (an explain).
 pub(crate) struct LoadFacts {
     pub(crate) request: crate::loader::csv::CsvLoadRequest,
-    pub(crate) capture: Arc<crate::table_store::CapturedSource>,
+    pub(crate) bytes: Arc<crate::loader::csv::CsvBytes>,
     pub(crate) write: Option<LoadWrite>,
+    /// The bytes one slice of the source is cut at and one piece of it is
+    /// read at: the planner's partition size, or what a test installed with
+    /// `with_csv_slice_bytes`.
+    pub(crate) slice_bytes: usize,
+    /// Run the source as one partition whatever the plan's `max_partitions`:
+    /// the loader's rerun after a partitioned run refused, so the refusal
+    /// numbers its record from the source.
+    pub(crate) single_partition: bool,
+    /// Set by the source when a run of more than one partition refused.
+    pub(crate) source_refused: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The slice size this task's loads cut their sources at.
+pub(crate) fn csv_slice_bytes() -> usize {
+    crate::instrumentation::csv_slice_bytes().unwrap_or_else(|| {
+        usize::try_from(omnigraph_planner::SOURCE_PARTITION_BYTES).unwrap_or(usize::MAX)
+    })
 }
 
 /// The write verb's facts: the graph handle and the open transaction the
-/// sink stages under, the session's write allowance, and the slot the sink
-/// deposits its staged transaction in for the driver to commit.
+/// sink stages under, the session's write allowance, the Lance writers the
+/// sink runs at once (the session's `stage_write_concurrency`), and the slot
+/// the sink deposits its staged transaction in for the driver to commit.
 #[derive(Clone)]
 pub(crate) struct LoadWrite {
     pub(crate) db: Arc<crate::db::Omnigraph>,
     pub(crate) txn: Arc<crate::db::WriteTxn>,
     pub(crate) write_budget: crate::storage_layer::WriteBudget,
+    pub(crate) writers: usize,
     pub(crate) staged: Arc<std::sync::Mutex<Option<crate::exec::staging::StagedMutation>>>,
 }
 
@@ -194,7 +222,6 @@ pub(crate) fn plan_traverses(plan: &PhysicalPlan) -> bool {
         .any(|(_, node)| matches!(node, PhysicalNode::Expand { .. }))
 }
 
-/// The table key of an edge type's dataset.
 pub(crate) fn edge_table_key(edge_type: &str) -> String {
     format!("edge:{edge_type}")
 }
@@ -256,14 +283,18 @@ struct Fusion<'p> {
     prefilter: &'p Prefilter,
 }
 
-/// The ranked scans of `plan` the run's gates and ladder act on.
+/// The ranked scans of `plan` the run's gates and ladder act on; `bm25` is
+/// the standalone `bm25` scan with a declared pre-pass, which gets the gate
+/// and no ladder.
 struct RankedScans<'p> {
     nearest: Option<NearestScan<'p>>,
+    bm25: Option<NearestScan<'p>>,
     fusion: Option<Fusion<'p>>,
 }
 
 fn ranked_scans(plan: &PhysicalPlan) -> RankedScans<'_> {
     let mut nearest = None;
+    let mut bm25 = None;
     let mut arms = [false, false];
     let mut fuse = None;
     for (id, node) in plan.live() {
@@ -286,6 +317,12 @@ fn ranked_scans(plan: &PhysicalPlan) -> RankedScans<'_> {
                         prefilter: ranked.prefilter.as_ref(),
                         overfetch: &ranked.overfetch,
                     });
+                } else if ranked.kind == RankKind::Bm25 && ranked.prefilter.is_some() {
+                    bm25 = Some(NearestScan {
+                        id,
+                        prefilter: ranked.prefilter.as_ref(),
+                        overfetch: &ranked.overfetch,
+                    });
                 }
             }
             RankScope::Primary => arms[0] = true,
@@ -294,11 +331,32 @@ fn ranked_scans(plan: &PhysicalPlan) -> RankedScans<'_> {
     }
     RankedScans {
         nearest,
+        bm25,
         fusion: match (arms, fuse) {
             ([true, true], Some((id, prefilter))) => Some(Fusion { id, prefilter }),
             _ => None,
         },
     }
+}
+
+/// The ids each hop's filtered far scan keeps, one entry per hop of
+/// `prefilter` (`None` for a hop read unfiltered or whose far set outgrew
+/// the policy's id bound), read before the gate decides.
+async fn far_sets(
+    lowering: &Lowering<'_>,
+    prefilter: &Prefilter,
+    ctx: &QueryContext,
+    policy: GatePolicy,
+) -> Result<Vec<Option<Vec<String>>>> {
+    let cap = usize::try_from(policy.max_ids).unwrap_or(usize::MAX);
+    let mut sets = Vec::with_capacity(prefilter.hops.len());
+    for hop in &prefilter.hops {
+        sets.push(match hop.far {
+            Some(node) => Box::pin(lowering.far_scan_ids(node, ctx, cap)).await?,
+            None => None,
+        });
+    }
+    Ok(sets)
 }
 
 /// The rows the query's `limit` clause admits: the `Limit` at the plan's
@@ -340,6 +398,7 @@ pub(crate) async fn execute_query(
         catalog,
         graph_index: Arc::new(graph_index),
         load: None,
+        planned: source.planned(),
     };
     let run = Box::pin(execute(bound, &context)).await?;
     #[cfg(test)]
@@ -366,6 +425,7 @@ pub(crate) async fn execute_query_inspected(
         catalog,
         graph_index: Arc::new(graph_index),
         load: None,
+        planned: source.planned(),
     };
     let PlanRun {
         result,
@@ -471,10 +531,26 @@ pub(crate) async fn execute(
     // fusion row keys; only what depends on this run's admission is left.
     let (bound, evidence) = accepted.into_parts();
     let traversal_limit = validate_traversal_admission(&bound.plan)?;
+    let ranking = omnigraph_planner::planned_ranking(&bound.plan)
+        .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
     let ctx =
         QueryContext::with_traversal_limit(bound.plan.assumptions().memory_limit, traversal_limit)?;
-    ctx.run_owned(execute_with_context(bound, evidence, context, &ctx))
-        .await
+    let (mut run, scans) = ctx
+        .run_owned(execute_with_context(bound, evidence, context, &ctx))
+        .await?;
+    // A nearest scan the run never reached reported nothing and is not
+    // exact; the ranking is exhaustive only on evidence.
+    run.result = run.result.with_ranking(ranking.map(|ranking| {
+        ranking.ranking(|scan| scans.get(&scan).is_some_and(|report| report.exact))
+    }));
+    Ok(run)
+}
+
+/// What a load plan run produced: the sink's count and what each node's
+/// operator did, read from its metrics after the plan ran.
+pub(crate) struct LoadRun {
+    pub(crate) rows: u64,
+    pub(crate) operators: Vec<crate::loader::LoadOperatorExecuted>,
 }
 
 /// A load plan run under the statement's own pool: the sink's one `count`
@@ -483,7 +559,7 @@ pub(crate) async fn execute_load(
     bound: &BoundPlan,
     context: &EngineContext<'_>,
     memory: &LoadMemory,
-) -> Result<u64> {
+) -> Result<LoadRun> {
     let ctx = memory.context();
     ctx.run_owned(async {
         let lowering = Lowering::new(bound, context);
@@ -496,23 +572,34 @@ pub(crate) async fn execute_load(
             .ok_or_else(|| {
                 OmniError::manifest_internal("the load plan's root is not a u64 count")
             })?;
-        Ok(counts.iter().flatten().sum())
+        Ok(LoadRun {
+            rows: counts.iter().flatten().sum(),
+            operators: run::load_operator_rows(&lowered, &bound.plan)?,
+        })
     })
     .await
 }
 
+/// The run, with what each nearest scan reported in the pass whose rows it
+/// returns.
 async fn execute_with_context(
     bound: BoundPlan,
     evidence: Evidence,
     context: &EngineContext<'_>,
     ctx: &QueryContext,
-) -> Result<PlanRun> {
+) -> Result<(PlanRun, ScanReports)> {
     let mut executed = ExecutionReport::default();
     let policy = bound.plan.assumptions().gate_policy;
     let lowering = Lowering::new(&bound, context);
-    let RankedScans { nearest, fusion } = ranked_scans(&bound.plan);
+    let RankedScans {
+        nearest,
+        bm25,
+        fusion,
+    } = ranked_scans(&bound.plan);
     if let Some(Fusion { id, prefilter }) = fusion {
-        let (eligible, verdict) = Box::pin(rrf_prefilter_gate(context, prefilter, policy)).await;
+        let far = far_sets(&lowering, prefilter, ctx, policy).await?;
+        let (eligible, verdict) =
+            Box::pin(rrf_prefilter_gate(context, prefilter, &far, policy)).await;
         let plan = if eligible.is_some() {
             "prefilter"
         } else {
@@ -535,33 +622,31 @@ async fn execute_with_context(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        for (scan, report) in reports {
-            if !report.probes.is_empty() {
-                executed.decide(
-                    scan,
-                    0,
-                    report::Taken::Probes {
-                        attempts: report.probes,
-                    },
-                );
-            }
+        for (scan, report) in &reports {
+            executed.record_probes(*scan, 0, report);
         }
-        return Ok(PlanRun {
+        let run = PlanRun {
             result: QueryResult::new(fused.schema(), vec![fused]),
             plan: bound,
             evidence,
             report: executed,
-        });
+        };
+        return Ok((run, reports));
     }
 
     let mut pass = Pass::default();
-    if let Some(NearestScan {
-        id,
-        prefilter: Some(prefilter),
-        ..
-    }) = &nearest
-    {
-        let (plan, verdict) = Box::pin(nearest_prefilter_gate(context, prefilter, policy)).await;
+    for scan in [&nearest, &bm25] {
+        let Some(NearestScan {
+            id,
+            prefilter: Some(prefilter),
+            ..
+        }) = scan
+        else {
+            continue;
+        };
+        let far = far_sets(&lowering, prefilter, ctx, policy).await?;
+        let (plan, verdict) =
+            Box::pin(nearest_prefilter_gate(context, prefilter, &far, policy)).await;
         let (taken, next) = match plan {
             NearestGatePlan::Prefilter(ids) => ("prefilter", pass.prefiltered(*id, ids)),
             NearestGatePlan::Postfilter => ("postfilter", pass),
@@ -573,26 +658,20 @@ async fn execute_with_context(
 
     let (result_batch, reports, rows) = Box::pin(run_once(&lowering, ctx, &pass, 0)).await?;
     executed.record(rows);
-    let nearest_report = |mut reports: ScanReports| {
+    let nearest_report = |reports: &ScanReports| {
         nearest
             .as_ref()
-            .and_then(|scan| reports.remove(&scan.id))
+            .and_then(|scan| reports.get(&scan.id))
+            .cloned()
             .unwrap_or_default()
     };
-    let report = nearest_report(reports);
-    if let Some(NearestScan { id, .. }) = &nearest
-        && !report.probes.is_empty()
-    {
-        executed.decide(
-            *id,
-            0,
-            report::Taken::Probes {
-                attempts: report.probes.clone(),
-            },
-        );
+    let report = nearest_report(&reports);
+    if let Some(NearestScan { id, .. }) = &nearest {
+        executed.record_probes(*id, 0, &report);
     }
     let mut result_batch = result_batch;
     let mut report = report;
+    let mut reports = reports;
     let aggregate = bound
         .plan
         .live()
@@ -656,18 +735,11 @@ async fn execute_with_context(
                 let (retried, retried_reports, rows) =
                     Box::pin(run_once(&lowering, ctx, &wider, rung)).await?;
                 executed.record(rows);
-                let retried_report = nearest_report(retried_reports);
-                if !retried_report.probes.is_empty() {
-                    executed.decide(
-                        id,
-                        rung,
-                        report::Taken::Probes {
-                            attempts: retried_report.probes.clone(),
-                        },
-                    );
-                }
+                let retried_report = nearest_report(&retried_reports);
+                executed.record_probes(id, rung, &retried_report);
                 result_batch = retried;
                 report = retried_report;
+                reports = retried_reports;
                 if let PassStep::Exact { k } = step {
                     if result_batch.num_rows() > rows_before {
                         tracing::warn!(
@@ -690,12 +762,13 @@ async fn execute_with_context(
         }
     }
 
-    Ok(PlanRun {
+    let run = PlanRun {
         result: QueryResult::new(result_batch.schema(), vec![result_batch]),
         plan: bound,
         evidence,
         report: executed,
-    })
+    };
+    Ok((run, reports))
 }
 
 #[cfg(test)]
@@ -848,6 +921,7 @@ mod traversal_admission_tests {
             hops: vec![Hop {
                 edge_type: "Knows".into(),
                 direction: Direction::Out,
+                far: None,
             }],
             feeds,
             on_empty: omnigraph_planner::EmptyEligible::ProvenEmpty,

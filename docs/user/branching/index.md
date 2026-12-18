@@ -7,29 +7,49 @@ review a multi-step change without exposing intermediate results on `main`.
 
 ```bash
 # Create an isolated branch from main.
-omnigraph branch create review/add-benchmark --from main --store graph.omni
+omnigraph branch create review/add-benchmark --from main --target ./graph.omni
 
 # Write and inspect it.
 omnigraph load --data benchmark.jsonl --mode append \
-  --branch review/add-benchmark graph.omni
+  --branch review/add-benchmark --target ./graph.omni
 omnigraph query sources_for_claim --query queries.gq \
   --params '{"claim":"lower-latency"}' \
-  --branch review/add-benchmark --store graph.omni
+  --branch review/add-benchmark --target ./graph.omni
 
 # Publish its result to main, then remove the source branch.
 omnigraph branch merge review/add-benchmark --into main --delete-branch \
-  --store graph.omni
+  --target ./graph.omni
+
+# List the branches; delete one by name.
+omnigraph branch list --target ./graph.omni
+omnigraph branch delete review/abandoned --target ./graph.omni
 ```
 
-List and delete branches with:
+`branch list --detailed` (served: `GET /branches?detailed=true`; MCP:
+`branches_list` with `detailed`) adds a `details` array with the current epoch (`writer_epoch`), whether the answering process holds it (`held`),
+`head`, the commit a read sees; `from` and `from_commit_id`, the branch and
+commit it started from, as its create receipt named them (a later merge moves
+the merge base, not these); `created_at`, recorded to the second; and
+`updated_at`, the newest commit's time, or `created_at` while the branch has
+written none. Times are Unix microseconds. `main` omits `from`,
+`from_commit_id` and `created_at`. A branch deleted and created again reports
+its new creation. Each branch costs a read of its own manifest, two once it has
+written a commit, whatever its history, and the branches are not read as one
+cut. The served listing needs the `read` that `GET /branches` needs, and has
+details only for branches the caller may `read`.
 
-```bash
-omnigraph branch list --store graph.omni
-omnigraph branch delete review/abandoned --store graph.omni
-```
+A create records the branch in the catalog, then writes its tree. Interrupted
+between the two, it leaves a **not ready** branch, shown by `--detailed` as
+`<name> not_ready from=… created_at=…` and refused on read and write with
+`branch_not_ready` (HTTP 409) until `branch delete` removes it. A delete
+interrupted after ending the tree leaves a **retirement pending** branch, shown
+as `<name> deleted (retirement pending)` (`retirement_pending: true`) and
+refused with `branch_deleted` until the next `branch delete` finishes it. A
+create of a held name, ready or not, refuses with `branch_exists`.
 
-Creating a branch defaults to `main` when `--from` is omitted. A load can create
-a missing target branch by combining `--branch <name>` with `--from <base>`.
+Creating a branch defaults to `main` when `--from` is omitted; `--from-commit`
+starts it at a past commit (see [start a branch at a commit](#start-a-branch-at-a-commit));
+a load creates a missing target branch with `--branch <name>` and `--from <base>`.
 
 Each branch operation is also a GQ statement, so a client that already sends
 `.gq` source needs no second transport. The three control writes go to
@@ -38,6 +58,7 @@ with no request target, name, or parameters:
 
 ```text
 branch create "review/add-benchmark" from main
+branch create "fix/import" from commit "<commit-id>"
 branch merge "review/add-benchmark" into main
 branch delete "review/abandoned"
 branch list
@@ -46,59 +67,54 @@ branch merge-base "review/add-benchmark" into main
 branch merge "review/add-benchmark" into main dry run
 ```
 
-`from` defaults to `main` and `into` defaults to `main`. A name outside the
-identifier alphabet (a lowercase letter or `_`, then letters, digits, or `_`),
-such as one containing `/`, `-`, or `.`, is quoted, as above; `main`, `b0`,
-and `_x` are bare. A control write answers a
-`ChangeOutput` whose `outcome.kind` is `created`, `deleted`, or `merged`
-(`outcome.merge` holds the merge result), with zero affected counts; a merge
-that publishes a commit reports it in `commit`. `branch list` answers one row
-per branch in column `name`, sorted by name. Each statement runs under the same
-policy check as its HTTP route (`POST /branches`, `DELETE /branches/{branch}`,
-`POST /branches/merge`, `GET /branches`), and `branch list` is a read, so it is
-refused on `POST /mutate` as a control write is refused on `POST /query`. The
-branch reads `branch diff`, `branch merge-base` and `branch merge … dry run`
-answer rows as `branch list` does and take their routes' checks; see
-[reviewing a branch](changes.md#review-a-branch) and
+`from` and `into` default to `main`. A name outside the identifier alphabet (a
+lowercase letter or `_`, then letters, digits, or `_`), such as one containing
+`/`, `-`, or `.`, is quoted, as above; `main`, `b0`, and `_x` are bare. A
+control write answers a `ChangeOutput` whose `outcome.kind` is `created`,
+`deleted`, or `merged` (`outcome.merge` holds the merge result), with zero
+affected counts; a merge that publishes a commit reports it in `commit`.
+`branch list` answers one row per branch in column `name`, sorted by name. Each
+statement runs under the same policy check as its HTTP route (`POST /branches`,
+`DELETE /branches/{branch_name}`, `POST /branches/merge`, `GET /branches`);
+`branch list` is a read, refused on `POST /mutate` as a control write is on
+`POST /query`. The branch reads `branch diff`, `branch merge-base` and
+`branch merge … dry run` answer rows as `branch list` does and take their
+routes' checks; see [reviewing a branch](changes.md#review-a-branch) and
 [previewing a merge](merge.md#preview-a-merge). A bare `dry run` after the
 names is the clause, so a branch named `dry` is quoted.
 
-Branches are cheap until written: unchanged data remains shared with the source.
+Branches are cheap until written: unchanged data stays shared with the source.
 A branch remains after a normal merge, so prefer `--delete-branch` or delete it
-when review is complete. Live branches retain the history they depend on and can
-prevent `omnigraph cleanup` from reclaiming old data.
+after review. Live branches keep the history they depend on from `cleanup`.
 
 ## Branch names
 
-Branch names may contain `/`, but live names must not be path prefixes of one
-another. For example, `review` and `review/alice` cannot coexist. `main` is
-reserved. A parent branch can be deleted while descendants remain. A path segment
-may not end in `.` followed by 26 upper-case letters and digits: that shape is
-reserved for OmniGraph's internal per-life branch identity. Ordinary dotted
-names such as `release.1.2` are fine.
+A new branch name holds letters, digits (`é` too), `.`, `-`, `_` and `/` in non-empty segments. A `.` segment, `..` anywhere and a trailing `.` are refused.
+The encoded native name can take 211 bytes including its lifetime suffix, allowing up to 184 ASCII letters or digits.
+Live names must not be path prefixes of one another (`review`, `review/alice`);
+`main` is reserved. Deleting a parent keeps its descendants. A segment with a nonempty prefix followed by `.` and a
+canonical uppercase ULID is reserved, as in `review.01M8EF3NW9Q574XBHNVE3Z54A9`. `release.1.2` is valid.
 
-A branch name is used exactly as written. A name that is empty, has leading or
-trailing whitespace, or contains a control character is refused wherever a
-branch is named: the branch a read or write targets, `from`, merge sources and
-targets, branch create and delete, Blob writes, change feeds and branch
-statements. The server answers `400 Bad Request` before authorization, the
-embedded engine returns a bad-request error before any effect, and the CLI
-reports either error. Names are never trimmed, so `main ` does not name
-`main`.
+A branch name is used exactly as written, never trimmed: `main ` does not name
+`main`. A name that is empty, has leading or trailing whitespace, or contains a
+control character is refused wherever a branch is named (read and write
+targets, `from`, merge sources and targets, create and delete, Blob writes,
+change feeds and branch statements): the server answers `400 Bad Request`
+before authorization, the embedded engine a bad-request error before any
+effect, and the CLI reports either.
 
 Deleting a branch and creating another with the same name yields a fresh
-branch lifetime. Readers that captured the deleted branch fail with a typed
-error rather than seeing the replacement. Deletion retires the logical name
-and leaves native manifest history and table storage for explicit `omnigraph cleanup`; it starts no background table-reclaim work. Cleanup preserves data still needed by
-other branches and their underlying histories.
-
-Branch-control operations are safe across handles in one writer process. Do not
-run branch create/delete control concurrently from separate writer processes
-against the same graph.
+lifetime; readers that captured the deleted branch fail with `branch_deleted`.
+Deletion retires the name in the catalog and leaves its history and table
+storage for explicit `omnigraph cleanup`, which reclaims every tree the catalog
+no longer names and keeps data other branches still need; no background reclaim
+runs. Create and delete publish on `main`: beside a process that claimed its
+writer epoch they are refused `writer_fenced`; a delete of a branch another
+process holds proceeds, and that process's next write is refused `branch_deleted`.
 
 ## Atomicity model
 
-OmniGraph does not provide connection-scoped `BEGIN` and `ROLLBACK`.
+Omnigraph does not provide connection-scoped `BEGIN` and `ROLLBACK`.
 
 | Scope | Guarantee |
 |---|---|
@@ -118,8 +134,8 @@ id, parent, branch, actor when known, and timestamp. Merge commits have two
 parents.
 
 ```bash
-omnigraph commit list graph.omni --branch main
-omnigraph commit show <commit-id> --uri graph.omni
+omnigraph commit list --target ./graph.omni --branch main
+omnigraph commit show <commit-id> --target ./graph.omni
 ```
 
 `commit list` is newest first. Omitting `--branch` shows history reachable from
@@ -129,8 +145,8 @@ own commits.
 A long history can be read a page at a time:
 
 ```bash
-omnigraph commit list graph.omni --branch main --limit 50 --json
-omnigraph commit list graph.omni --branch main --page-token <token> --json
+omnigraph commit list --target ./graph.omni --branch main --limit 50 --json
+omnigraph commit list --target ./graph.omni --branch main --page-token <token> --json
 ```
 
 `--limit` (1 to 1,000) returns one page with `head_commit_id`, the head the
@@ -145,15 +161,55 @@ and is refused with `400` otherwise: a commit the branch still holds, or one a
 branch the caller may read published, costs nothing more, and any other is
 looked for down the branch's history, which costs what the whole listing
 costs. Served, the same listing is
-`GET /commits?branch=<name>&limit=<n>` continued with `page_token=<token>`.
-Paging applies to a branch's history, not to `--unpublished` or
-`--unattached`.
+`GET /commits?listing=history&branch=<name>&limit=<n>` continued with
+`page_token=<token>`; omitting `listing` also selects history. Paging applies
+to a branch's history, not to `--unpublished` or `--unattached`.
+
+HTTP `listing` accepts `history`, `unpublished` or `unattached`; non-history
+listings refuse `limit` and `page_token`. The retired query keys `unpublished`
+and `unattached` return `400 bad_request` even when false or combined with
+`listing`; omit them or use `listing=history` for ordinary history.
+
+### Start a branch at a commit
+
+A branch can start at a published graph commit instead of a branch's head. It
+holds that commit's rows and history, as if it had been created while the
+commit was the head. Use it to try a fix or a revert where a change was made,
+then merge the branch as usual; the commit is its merge base.
+
+```bash
+omnigraph commit list --target ./graph.omni --branch main --json
+omnigraph branch create fix/import --from-commit <commit-id> --target ./graph.omni
+```
+
+The statement is `branch create "fix/import" from commit "<commit-id>"`, and
+`POST /branches` takes the id in `from_commit`, which excludes `from` (a
+request with both answers `400`). An id no commit has answers `404`. The
+receipt names the branch the new
+branch was forked off in `from`, for a commit start the branch that wrote the
+commit, and the commit it starts at in `from_commit_id`. Every receipt carries
+`from_commit_id`: for a start from a branch it is that branch's head when the
+branch was created. A branch starts only at a commit whose whole snapshot is
+available under the graph's current schema. A commit outside the completed cleanup release returns `410 snapshot_released` even while its files still exist. Choose a retained commit. If a cleanup is still deciding whether to release that commit, refresh and retry after cleanup completes. If data is missing for an eligible commit, check the graph and your backup. Other branch-start refusals carry `branch_start_refusal` and `action: fix`.
+
+| `from_commit` names | Answer | `branch_start_refusal.reason` |
+|---|---|---|
+| A commit written under an earlier schema than the graph's | `409` | `schema_changed` |
+| A commit of a branch that was deleted, even if a branch has since been created under its name | `409` | `branch_deleted`, with the branch in `branch` |
+| An [unpublished commit](#unpublished-commits) | `409` | `unpublished_commit`; publish it, then start at the published commit |
+| An [unattached snapshot](#unattached-branches) | `409` | `unattached_snapshot`; it never becomes branch history |
+
+An unsupported [storage format](../operations/upgrade.md#storage-upgrade) prevents the graph from
+opening. The branch API no longer returns `earlier_storage_format`.
+
+While the new branch lives, `cleanup` keeps the commit's table versions, so a
+later start at the same commit succeeds too.
 
 ### Unpublished commits
 
-A mutation or a merge written `as commit` records its result as an unpublished
-commit: the branch head is unchanged, the result is readable at the commit's
-id (`--snapshot <id>`), and the commit lists with `published: false`.
+A mutation or merge written `as commit` records an unpublished commit and leaves the branch head in place.
+Read it with `--snapshot <id>` or find it in the commit list with `published: false`.
+The direct CLI refuses `--claim` during proposal creation. To take ownership when publishing, pass `--claim` to `commit publish`.
 
 ```gq
 query propose_bob() as commit {
@@ -177,15 +233,15 @@ its id (`--snapshot`, `commit show`, `commit changes`) answer `not found`, and
 it leaves the `--unpublished` listing.
 
 ```bash
-omnigraph branch merge feature --into main --as-commit --uri graph.omni
-omnigraph commit list graph.omni --branch main --unpublished
-omnigraph commit publish <commit-id> --uri graph.omni
-omnigraph commit drop <commit-id> --uri graph.omni
+omnigraph branch merge feature --into main --as-commit --target ./graph.omni
+omnigraph commit list --target ./graph.omni --branch main --unpublished
+omnigraph commit publish <commit-id> --target ./graph.omni
+omnigraph commit drop <commit-id> --target ./graph.omni
 ```
 
 Served, the same control writes are `POST /commits/{commit_id}/publish`
 (the published commit), `DELETE /commits/{commit_id}` (204), and
-`GET /commits?unpublished=true&branch=<name>`; `POST /branches/merge` takes
+`GET /commits?listing=unpublished&branch=<name>`; `POST /branches/merge` takes
 `as_commit`, which excludes `delete_branch`. Publishing and dropping run under
 the `commit_publish` and `commit_drop` policy actions on the recorded target
 branch ([Policy](../operations/policy.md)).
@@ -221,9 +277,9 @@ be a live unattached snapshot: a published commit or an unpublished commit is
 refused.
 
 ```bash
-omnigraph commit list graph.omni --branch main --unattached
-omnigraph query people --query queries.gq --snapshot <snapshot-id> --store graph.omni
-omnigraph commit drop <snapshot-id> --uri graph.omni
+omnigraph commit list --target ./graph.omni --branch main --unattached
+omnigraph query people --query queries.gq --snapshot <snapshot-id> --target ./graph.omni
+omnigraph commit drop <snapshot-id> --target ./graph.omni
 ```
 
 `commit list --unattached` shows the branch's live snapshots, newest first,
@@ -237,10 +293,9 @@ first write captured, or when the branch is deleted or recreated: expired
 snapshots answer `not found` to reads and writes and leave the listing. Dropping or expiring
 a snapshot promises no storage reclamation; `cleanup` reports what it retains.
 
-Served, the listing is `GET /commits?unattached=true&branch=<name>`
-(`unattached` and `unpublished` together are refused) and the drop is the same
-`DELETE /commits/{commit_id}` (204). Writing needs `change` on the recorded
-branch; listing and reading a snapshot need `read` on it
+Served, the listing is `GET /commits?listing=unattached&branch=<name>`
+and the drop is the same `DELETE /commits/{commit_id}` (204). Writing needs
+`change` on the recorded branch; listing and reading a snapshot need `read` on it
 ([Policy](../operations/policy.md)).
 
 ## Historical reads
@@ -251,7 +306,7 @@ Every read targets either a live branch or an immutable graph commit. Take a
 ```bash
 omnigraph query sources_for_claim --query queries.gq \
   --params '{"claim":"lower-latency"}' \
-  --snapshot <graph-commit-id> --store graph.omni
+  --snapshot <graph-commit-id> --target ./graph.omni
 ```
 
 A query stays on one snapshot for its entire lifetime. Wildcard traversal is
@@ -279,9 +334,9 @@ Inspect the logical changes made by one commit, compare two points, or review
 what a branch changed since it left `main`:
 
 ```bash
-omnigraph commit changes <commit-id> --store graph.omni --json
-omnigraph diff --from <commit-id> --to main --store graph.omni --json
-omnigraph branch diff feature --store graph.omni --json
+omnigraph commit changes <commit-id> --target ./graph.omni --json
+omnigraph diff --from <commit-id> --to main --target ./graph.omni --json
+omnigraph branch diff feature --target ./graph.omni --json
 ```
 
 For continuous consumption, `omnigraph changes poll` follows complete commits

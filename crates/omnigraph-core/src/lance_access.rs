@@ -46,6 +46,17 @@ impl LanceAccessContext {
         }
     }
 
+    /// Carry the same immutable destination through native data and control IO.
+    pub fn with_storage(storage: &dyn crate::storage::StorageAdapter) -> Self {
+        if let Some(mount) = storage.read_through_mount() {
+            return Self::with_registry(read_through::registry(mount, storage.io_scope()));
+        }
+        match storage.binding() {
+            Some(binding) => Self::with_registry(bound::registry(binding, storage.io_scope())),
+            None => Self::with_io_scope(storage.io_scope()),
+        }
+    }
+
     fn with_registry(registry: Arc<ObjectStoreRegistry>) -> Self {
         Self {
             data_session: Arc::new(Session::new(
@@ -66,7 +77,16 @@ impl LanceAccessContext {
     }
 }
 
+mod bound;
+mod read_through;
 mod scoped;
+
+pub(crate) fn has_captured_provider(session: &Arc<Session>) -> bool {
+    session
+        .store_registry()
+        .get_provider(bound::MARKER)
+        .is_some()
+}
 
 /// Control-plane session for `__manifest` and other mutable-tip metadata.
 ///
@@ -93,6 +113,18 @@ pub fn statement_session(
     ))
 }
 
+/// Source-side store registry after external Blob policy authorization.
+/// A captured graph destination, or a clone's read-through mount, must not
+/// override an external input's provider: both mark their registry (`bound::MARKER`).
+/// Ordinary embedded and scoped sessions retain their existing registry.
+pub fn external_source_registry(session: &Arc<Session>) -> Arc<ObjectStoreRegistry> {
+    if has_captured_provider(session) {
+        Arc::clone(&STORE_REGISTRY)
+    } else {
+        session.store_registry()
+    }
+}
+
 /// DST seam (Lance-realm listing): the process-wide Lance object-store
 /// registry, exposed so the DST harness can list a realm's keys through the
 /// same provider Lance uses. Hidden: a test seam, not public API; production
@@ -111,22 +143,76 @@ pub fn store_registry() -> Arc<ObjectStoreRegistry> {
 /// the installed decorator returns for the base store.
 #[cfg(feature = "dst")]
 pub mod object_store_seam {
+    use std::collections::HashMap;
     use std::fmt;
     use std::ops::Range;
-    use std::sync::Arc;
+    use std::sync::{Arc, LazyLock, RwLock};
 
     use async_trait::async_trait;
     use bytes::Bytes;
     use futures::stream::BoxStream;
     use lance::io::{ObjectStoreParams, ObjectStoreRegistry};
-    use lance_io::object_store::{ObjectStore as LanceObjectStore, ObjectStoreProvider};
+    use lance_io::object_store::{
+        DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_DOWNLOAD_RETRY_COUNT,
+        ObjectStore as LanceObjectStore, ObjectStoreProvider,
+    };
     use object_store::path::Path;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
         PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
     };
     use omnigraph_seams::{Behavior, Global, Op, Seam};
+    use omnigraph_storage::simulated_bucket::{self, Provider};
+    use omnigraph_storage::{FrozenDirectory, ReadThroughStore};
     use url::Url;
+
+    /// A frozen directory and the key prefix it is mounted at.
+    type Mount = (Arc<FrozenDirectory>, Path);
+
+    /// The mount each `shared-memory` authority reads through to, looked up
+    /// per call below the decorator.
+    static READ_THROUGH: LazyLock<RwLock<HashMap<String, Mount>>> = LazyLock::new(RwLock::default);
+
+    /// Mount `frozen` at `prefix` under every store of
+    /// `shared-memory://<authority>`; dropping the guard unmounts it. One
+    /// mount per authority.
+    pub fn mount_read_through(
+        authority: &str,
+        frozen: Arc<FrozenDirectory>,
+        prefix: Path,
+    ) -> Result<ReadThroughMountGuard, String> {
+        let mut mounts = READ_THROUGH
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if mounts.contains_key(authority) {
+            return Err(format!(
+                "a read-through store is already mounted under shared-memory://{authority}"
+            ));
+        }
+        mounts.insert(authority.to_string(), (frozen, prefix));
+        Ok(ReadThroughMountGuard(authority.to_string()))
+    }
+
+    /// The guard of one [`mount_read_through`].
+    #[derive(Debug)]
+    pub struct ReadThroughMountGuard(String);
+
+    impl Drop for ReadThroughMountGuard {
+        fn drop(&mut self) {
+            READ_THROUGH
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.0);
+        }
+    }
+
+    fn read_through_mount(authority: &str) -> Option<Mount> {
+        READ_THROUGH
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(authority)
+            .cloned()
+    }
 
     /// What the seam holds: a decorator over the base store Lance built. It
     /// is asked on every call, so it must be cheap and must not capture
@@ -144,6 +230,11 @@ pub mod object_store_seam {
     /// wrapped store, so that lane sees manifest and listing traffic only.
     const HOOKED_SCHEMES: [&str; 2] = ["shared-memory", "file"];
 
+    /// Hooks the schemes above and, for each provider a simulated bucket can
+    /// stand for, its scheme where Lance has a provider for it (`s3`, `gs`):
+    /// the store of a simulated bucket ([`simulated_bucket`]) routes through
+    /// the seam, and the store of any other bucket is Lance's, untouched.
+    ///
     /// # Panics
     ///
     /// When Lance's default registry lacks a hooked scheme: the seam would
@@ -155,10 +246,14 @@ pub mod object_store_seam {
                 .unwrap_or_else(|| panic!("Lance registry has no `{scheme}` provider to hook"));
             registry.insert(scheme, Arc::new(HookedProvider { inner }));
         }
+        for provider in [Provider::S3, Provider::Gcs] {
+            if let Some(inner) = registry.get_provider(provider.scheme()) {
+                registry.insert(provider.scheme(), Arc::new(HookedProvider { inner }));
+            }
+        }
     }
 
-    /// Same store, same path and prefix semantics; the constructed store's
-    /// `inner` becomes a [`HookedStore`].
+    /// Wraps the constructed store's `inner` in a [`HookedStore`].
     #[derive(Debug)]
     struct HookedProvider {
         inner: Arc<dyn ObjectStoreProvider>,
@@ -171,14 +266,52 @@ pub mod object_store_seam {
             base_path: Url,
             params: &ObjectStoreParams,
         ) -> lance_core::Result<LanceObjectStore> {
+            if let Some(provider) = Provider::for_scheme(base_path.scheme()) {
+                let simulated = base_path.host_str().and_then(|name| {
+                    simulated_bucket::bucket(provider, name)
+                        .map(|bucket| ((provider, name.to_owned()), bucket))
+                });
+                let Some((name, bucket)) = simulated else {
+                    return self.inner.new_store(base_path, params).await;
+                };
+                let base: Arc<dyn ObjectStore> = bucket;
+                let mut store = LanceObjectStore::new(
+                    Arc::clone(&base),
+                    base_path,
+                    None,
+                    None,
+                    false,
+                    true,
+                    DEFAULT_CLOUD_IO_PARALLELISM,
+                    DEFAULT_DOWNLOAD_RETRY_COUNT,
+                    None,
+                );
+                store.inner = Arc::new(HookedStore {
+                    base,
+                    authority: None,
+                    simulated: Some(name),
+                });
+                return Ok(store);
+            }
+            let authority =
+                (base_path.scheme() == "shared-memory").then(|| base_path.authority().to_string());
             let mut store = self.inner.new_store(base_path, params).await?;
             store.inner = Arc::new(HookedStore {
                 base: Arc::clone(&store.inner),
+                authority,
+                simulated: None,
             });
             Ok(store)
         }
 
         fn extract_path(&self, url: &Url) -> lance_core::Result<Path> {
+            if url.scheme() == "shared-memory" {
+                // Lance 15's shared-memory provider re-encodes the escaped URL path.
+                // Decode once, as the cloud providers do, so branch tree keys match
+                // the raw UTF-8 names used by Lance's native ref resolver.
+                return Path::from_url_path(url.path())
+                    .map_err(|error| lance_core::Error::invalid_input(error.to_string()));
+            }
             self.inner.extract_path(url)
         }
 
@@ -192,17 +325,44 @@ pub mod object_store_seam {
         }
     }
 
-    /// Forwards every call through the seam (module doc).
+    /// Forwards every call through the seam (module doc); `authority` is the
+    /// `shared-memory` authority a read-through mount is looked up by, and
+    /// `simulated` the provider and bucket name a simulated bucket is looked
+    /// up by.
     #[derive(Debug)]
     struct HookedStore {
         base: Arc<dyn ObjectStore>,
+        authority: Option<String>,
+        simulated: Option<(Provider, String)>,
     }
 
     impl HookedStore {
+        /// The bucket that answers to the store's name now, else the one it was
+        /// built over: Lance caches the store, and a later run reuses the name.
+        fn named_base(&self) -> Arc<dyn ObjectStore> {
+            let named = self
+                .simulated
+                .as_ref()
+                .and_then(|(provider, name)| simulated_bucket::bucket(*provider, name));
+            match named {
+                Some(bucket) => bucket,
+                None => Arc::clone(&self.base),
+            }
+        }
+
         fn current(&self) -> Arc<dyn ObjectStore> {
+            let base: Arc<dyn ObjectStore> =
+                match self.authority.as_deref().and_then(read_through_mount) {
+                    Some((frozen, prefix)) => Arc::new(ReadThroughStore::new(
+                        Arc::clone(&self.base),
+                        frozen,
+                        prefix,
+                    )),
+                    None => self.named_base(),
+                };
             OBJECT_STORE
-                .with(|decorator| decorator.wrap(Arc::clone(&self.base)))
-                .unwrap_or_else(|| Arc::clone(&self.base))
+                .with(|decorator| decorator.wrap(Arc::clone(&base)))
+                .unwrap_or(base)
         }
     }
 

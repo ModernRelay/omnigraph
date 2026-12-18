@@ -47,6 +47,23 @@ use super::{MUTATION_QUERIES, TEST_DATA, TEST_SCHEMA, init_and_load, mixed_param
 /// every gate's slack, and each gate builds in well under a second.
 pub const DEEP_HISTORY_DEPTH: u64 = 40;
 
+/// These S3 fixtures create thousands of objects. RustFS can exceed the
+/// native request timeout when a single bulk DELETE contains 1,000 keys.
+/// Tear down the fixture in bounded bulk requests, outside the measured run.
+pub async fn remove_s3_cost_fixture(store: &dyn ObjectStore, prefix: &Path) -> OSResult<()> {
+    use futures::TryStreamExt;
+    let paths = store.list(Some(prefix)).map_ok(|object| object.location);
+    let mut batches = paths.try_chunks(64);
+    while let Some(paths) = batches.try_next().await.map_err(|error| error.1)? {
+        let paths = futures::stream::iter(paths.into_iter().map(Ok));
+        store
+            .delete_stream(Box::pin(paths))
+            .try_collect::<Vec<_>>()
+            .await?;
+    }
+    Ok(())
+}
+
 /// Open a Lance dataset with its object-store tracker installed before the
 /// first manifest load. Cost fixtures must use this seam for cold-open evidence;
 /// wrapping an already-open handle misses latest-manifest resolution entirely.
@@ -125,6 +142,15 @@ impl AttemptTracker {
 }
 
 impl WrappingObjectStore for AttemptTracker {
+    fn wrap_paginated(
+        &self,
+        _: &str,
+        _original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        // Keep listings on the wrapped path so faults and request accounting apply.
+        None
+    }
+
     fn wrap(&self, _store_prefix: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
         Arc::new(AttemptTrackingStore {
             target,
@@ -242,7 +268,7 @@ pub struct IoCounts {
     /// domain, not the opener).
     pub data_scan_reads: u64,
     /// `__manifest` registry scans (publish state; includes the graph-lineage rows
-    /// folded into `__manifest` by RFC-013 Phase 7).
+    /// folded into `__manifest`, RFC-013).
     pub manifest_reads: u64,
     /// `__manifest` object-store writes: published versions, transaction files
     /// and tags (merge-input holds and proposals among them).
@@ -278,11 +304,13 @@ pub struct IoCounts {
     pub candidate_scan_target_rows_peak: u64,
     pub candidate_scan_target_bytes_peak: u64,
     pub change_images_materialized: u64,
-    /// Incremental vs full merge-authority projection refreshes and the exact
-    /// number of physical manifest rows hydrated to classify DV additions.
+    /// Change intervals with no adjacency proof, by the route that read them:
+    /// rows paired by stable row id, or the exact ordered merge.
+    pub change_intervals_row_identity: u64,
+    pub change_intervals_exact_merge: u64,
+    /// Incremental vs full merge-authority projection refreshes.
     pub projection_incremental_refreshes: u64,
     pub projection_full_refreshes: u64,
-    pub projection_identity_rows: u64,
 }
 
 impl IoCounts {
@@ -365,6 +393,15 @@ impl PrefixCounter {
 }
 
 impl WrappingObjectStore for PrefixCounter {
+    fn wrap_paginated(
+        &self,
+        _: &str,
+        _original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        // Keep listings on the wrapped path so faults and request accounting apply.
+        None
+    }
+
     fn wrap(&self, _store_prefix: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
         Arc::new(PrefixCountingStore {
             target,
@@ -565,9 +602,10 @@ struct OpProbes {
     candidate_scan_target_rows_peak: Arc<AtomicU64>,
     candidate_scan_target_bytes_peak: Arc<AtomicU64>,
     change_images_materialized: Arc<AtomicU64>,
+    change_intervals_row_identity: Arc<AtomicU64>,
+    change_intervals_exact_merge: Arc<AtomicU64>,
     projection_incremental_refreshes: Arc<AtomicU64>,
     projection_full_refreshes: Arc<AtomicU64>,
-    projection_identity_rows: Arc<AtomicU64>,
 }
 
 impl OpProbes {
@@ -594,9 +632,10 @@ impl OpProbes {
             candidate_scan_target_rows_peak: Arc::new(AtomicU64::new(0)),
             candidate_scan_target_bytes_peak: Arc::new(AtomicU64::new(0)),
             change_images_materialized: Arc::new(AtomicU64::new(0)),
+            change_intervals_row_identity: Arc::new(AtomicU64::new(0)),
+            change_intervals_exact_merge: Arc::new(AtomicU64::new(0)),
             projection_incremental_refreshes: Arc::new(AtomicU64::new(0)),
             projection_full_refreshes: Arc::new(AtomicU64::new(0)),
-            projection_identity_rows: Arc::new(AtomicU64::new(0)),
         };
         let probes = QueryIoProbes {
             manifest_wrapper: Some(Arc::new(h.manifest.clone()) as Arc<dyn WrappingObjectStore>),
@@ -612,9 +651,10 @@ impl OpProbes {
             candidate_scan_target_rows_peak: Arc::clone(&h.candidate_scan_target_rows_peak),
             candidate_scan_target_bytes_peak: Arc::clone(&h.candidate_scan_target_bytes_peak),
             change_images_materialized: Arc::clone(&h.change_images_materialized),
+            change_intervals_row_identity: Arc::clone(&h.change_intervals_row_identity),
+            change_intervals_exact_merge: Arc::clone(&h.change_intervals_exact_merge),
             projection_incremental_refreshes: Arc::clone(&h.projection_incremental_refreshes),
             projection_full_refreshes: Arc::clone(&h.projection_full_refreshes),
-            projection_identity_rows: Arc::clone(&h.projection_identity_rows),
             // graph_build_count / graph_edges_built unused by this harness.
             ..Default::default()
         };
@@ -661,11 +701,14 @@ impl OpProbes {
                 .candidate_scan_target_bytes_peak
                 .load(Ordering::Relaxed),
             change_images_materialized: self.change_images_materialized.load(Ordering::Relaxed),
+            change_intervals_row_identity: self
+                .change_intervals_row_identity
+                .load(Ordering::Relaxed),
+            change_intervals_exact_merge: self.change_intervals_exact_merge.load(Ordering::Relaxed),
             projection_incremental_refreshes: self
                 .projection_incremental_refreshes
                 .load(Ordering::Relaxed),
             projection_full_refreshes: self.projection_full_refreshes.load(Ordering::Relaxed),
-            projection_identity_rows: self.projection_identity_rows.load(Ordering::Relaxed),
         }
     }
 }
@@ -761,7 +804,7 @@ pub async fn measure_insert(db: &omnigraph::Session, tag: &str) -> IoCounts {
 
 /// Like [`measure_insert`] but carries an actor — the authenticated (server/CLI)
 /// write path. The actor is written inline with the graph-lineage rows in
-/// `__manifest` (RFC-013 Phase 7), so its scan is part of `IoCounts::manifest_reads`.
+/// `__manifest` (RFC-013), so its scan is part of `IoCounts::manifest_reads`.
 pub async fn measure_insert_as(db: &omnigraph::Session, tag: &str, actor: &str) -> IoCounts {
     let (res, io) = measure(db.mutate_as(
         "main",
@@ -803,4 +846,304 @@ pub async fn s3_graph(name: &str) -> Option<omnigraph::Session> {
         .await
         .expect("OMNIGRAPH_S3_TEST_BUCKET is set but S3 seed load failed");
     Some(db)
+}
+
+/// The store-agnostic body of the writer epoch cost gate, over two graphs of
+/// one history: an insert on a bound branch its process holds issues the
+/// requests of an insert on a branch nobody claimed, less the head probes it
+/// skips. Byte counts are left out, since a claimed branch's `__manifest`
+/// holds one more row.
+pub async fn assert_branch_claim_adds_no_request_to_a_write(
+    unclaimed: &omnigraph::Session,
+    held: &omnigraph::Session,
+) {
+    let requests = |io: &IoCounts| {
+        [
+            io.data_reads,
+            io.data_writes,
+            io.data_open_count,
+            io.manifest_reads,
+            io.manifest_writes,
+            io.manifest_scan_count,
+            io.internal_open_count,
+        ]
+    };
+    let mut writes = Vec::new();
+    for (db, claims) in [(unclaimed, false), (held, true)] {
+        if claims {
+            assert_eq!(db.claim_branch_writer("main").await.unwrap(), 1);
+        }
+        measure_insert(db, "claim_cost_warm").await;
+        writes.push(measure_insert(db, "claim_cost_measured").await);
+    }
+    let (plain, owned) = (&writes[0], &writes[1]);
+    eprintln!("write requests: unclaimed {plain:?}, held {owned:?}");
+    assert_eq!(
+        requests(owned),
+        requests(plain),
+        "a write on a held branch issues the requests of a write on an unclaimed one"
+    );
+    assert!(
+        plain.version_probes > 0,
+        "an unclaimed branch is probed: {plain:?}"
+    );
+    assert_eq!(
+        owned.version_probes, 0,
+        "a held bound branch is not probed: {owned:?}"
+    );
+}
+
+// ── Delete-request counter (what a sweep sends to the store) ──
+
+/// The store requests a sweep issues, by kind. object_store 0.14 has no
+/// single-object delete in the trait: `ObjectStoreExt::delete` is a
+/// `delete_stream` of one path. `stream_sizes` holds the paths each
+/// `delete_stream` call named; S3 receives one `DeleteObjects` request per
+/// 1,000 of them (`aws::AmazonS3::delete_stream`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeleteRequests {
+    pub stream_sizes: Vec<u64>,
+    pub heads: u64,
+    pub gets: u64,
+    pub lists: u64,
+    pub writes: u64,
+}
+
+impl DeleteRequests {
+    /// Objects named for deletion.
+    pub fn objects_deleted(&self) -> u64 {
+        self.stream_sizes.iter().sum()
+    }
+
+    /// Delete calls that named one object each.
+    pub fn single_deletes(&self) -> u64 {
+        self.stream_sizes.iter().filter(|n| **n == 1).count() as u64
+    }
+
+    /// The delete requests an S3 store receives: one per 1,000 paths of each
+    /// stream.
+    pub fn s3_delete_requests(&self) -> u64 {
+        self.stream_sizes.iter().map(|n| n.div_ceil(1000)).sum()
+    }
+}
+
+/// A `WrappingObjectStore` that tells single deletes from delete streams and
+/// counts the paths each stream names. Install it as a probe's table and
+/// manifest wrapper around the operation under test.
+#[derive(Debug, Default, Clone)]
+pub struct DeleteRequestCounter(Arc<Mutex<DeleteRequests>>);
+
+impl DeleteRequestCounter {
+    pub fn snapshot(&self) -> DeleteRequests {
+        self.0.lock().unwrap().clone()
+    }
+
+    pub fn reset(&self) {
+        *self.0.lock().unwrap() = DeleteRequests::default();
+    }
+}
+
+impl WrappingObjectStore for DeleteRequestCounter {
+    fn wrap_paginated(
+        &self,
+        _: &str,
+        _original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        None
+    }
+
+    fn wrap(&self, _store_prefix: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+        Arc::new(DeleteCountingStore {
+            target,
+            counter: self.clone(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct DeleteCountingStore {
+    target: Arc<dyn ObjectStore>,
+    counter: DeleteRequestCounter,
+}
+
+impl fmt::Display for DeleteCountingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DeleteCountingStore({})", self.target)
+    }
+}
+
+impl DeleteCountingStore {
+    fn tally(&self, record: impl FnOnce(&mut DeleteRequests)) {
+        record(&mut self.counter.0.lock().unwrap());
+    }
+}
+
+#[async_trait]
+impl ObjectStore for DeleteCountingStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> OSResult<PutResult> {
+        self.tally(|c| c.writes += 1);
+        self.target.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> OSResult<Box<dyn MultipartUpload>> {
+        self.tally(|c| c.writes += 1);
+        self.target.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+        if options.head {
+            self.tally(|c| c.heads += 1);
+        } else {
+            self.tally(|c| c.gets += 1);
+        }
+        self.target.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> OSResult<Vec<bytes::Bytes>> {
+        self.tally(|c| c.gets += 1);
+        self.target.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, OSResult<Path>>,
+    ) -> BoxStream<'static, OSResult<Path>> {
+        use futures::StreamExt;
+        let counter = self.counter.clone();
+        let index = {
+            let mut c = counter.0.lock().unwrap();
+            c.stream_sizes.push(0);
+            c.stream_sizes.len() - 1
+        };
+        let counted = locations
+            .inspect(move |location| {
+                if location.is_ok() {
+                    counter.0.lock().unwrap().stream_sizes[index] += 1;
+                }
+            })
+            .boxed();
+        self.target.delete_stream(counted)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.tally(|c| c.lists += 1);
+        self.target.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.tally(|c| c.lists += 1);
+        self.target.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
+        self.tally(|c| c.lists += 1);
+        self.target.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
+        self.tally(|c| c.writes += 1);
+        self.target.copy_opts(from, to, options).await
+    }
+}
+
+/// One `cleanup --keep 1` measurement: the inserts before it, the manifests
+/// it removed and the store requests it issued.
+#[derive(Debug, Clone)]
+pub struct CleanupSweepCost {
+    pub commits: usize,
+    pub manifests_removed: u64,
+    pub requests: DeleteRequests,
+}
+
+/// Commit `commits` one-row inserts on `main`, then run `cleanup --keep 1`
+/// with every table and `__manifest` store it opens counted.
+pub async fn measure_cleanup_after_inserts(
+    db: &omnigraph::Session,
+    commits: usize,
+) -> CleanupSweepCost {
+    for index in 0..commits {
+        super::collector::insert_person(db, "main", &format!("sweep-{index}")).await;
+    }
+    let counter = DeleteRequestCounter::default();
+    let probes = QueryIoProbes {
+        table_wrapper: Some(Arc::new(counter.clone()) as Arc<dyn WrappingObjectStore>),
+        manifest_wrapper: Some(Arc::new(counter.clone()) as Arc<dyn WrappingObjectStore>),
+        ..Default::default()
+    };
+    let window_start = std::time::SystemTime::now();
+    let started = std::time::Instant::now();
+    let stats = with_query_io_probes(
+        probes,
+        Box::pin(db.cleanup_as(super::collector::keep_one(), None)),
+    )
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(stats.iter().all(|row| row.error.is_none()), "{stats:?}");
+    let cost = CleanupSweepCost {
+        commits,
+        manifests_removed: stats.iter().map(|row| row.manifests_removed).sum(),
+        requests: counter.snapshot(),
+    };
+    eprintln!(
+        "cleanup after {commits} commits: manifests removed {}, objects deleted {}, delete calls {}, \
+         single deletes {}, S3 delete requests {}, heads {}, gets {}, lists {}, wall {} ms \
+         from unix ms {}",
+        cost.manifests_removed,
+        cost.requests.objects_deleted(),
+        cost.requests.stream_sizes.len(),
+        cost.requests.single_deletes(),
+        cost.requests.s3_delete_requests(),
+        cost.requests.heads,
+        cost.requests.gets,
+        cost.requests.lists,
+        elapsed.as_millis(),
+        window_start
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    );
+    cost
+}
+
+/// The sweep's delete requests beyond one per removed manifest are flat in
+/// the files it removes: each table's freed files share one delete stream,
+/// while the manifests stay single deletes, oldest first.
+pub fn assert_sweep_delete_requests_flat_in_files(curve: &[CleanupSweepCost]) {
+    let (small, large) = (&curve[0], &curve[curve.len() - 1]);
+    let files = |cost: &CleanupSweepCost| cost.requests.objects_deleted() - cost.manifests_removed;
+    let file_requests =
+        |cost: &CleanupSweepCost| cost.requests.s3_delete_requests() - cost.manifests_removed;
+    assert!(
+        files(large) > files(small),
+        "the fixture must free more files after {} commits than after {}: {curve:?}",
+        large.commits,
+        small.commits
+    );
+    assert_eq!(
+        file_requests(large),
+        file_requests(small),
+        "the delete requests for freed files grew with the files: {curve:?}"
+    );
+    assert!(
+        file_requests(large) < files(large),
+        "freed files must share delete requests: {curve:?}"
+    );
 }

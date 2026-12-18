@@ -8,6 +8,8 @@ what has to happen before code lands?* The practical how-to lives in
 
 ## Roles
 
+OmniGraph is maintained by EQTR, Inc.
+
 - **Maintainers** — triage issues, accept or decline proposals and RFCs,
   review and merge PRs, and set direction. Final decision authority.
 - **Contributors** — everyone else. Report bugs, propose features, author
@@ -80,6 +82,10 @@ statuses, and the template live in
   design is wrong is normal and welcome — stop, amend, then continue. A code
   PR that rewrites an accepted RFC on the way through is rejected regardless
   of the code's quality.
+- **A finished RFC is archived.** Once it is built, rejected or replaced, it is
+  cut to one or two pages and never edited again. A later change to that decision
+  is a new RFC. The rules are in
+  [docs/rfcs/README.md](docs/rfcs/README.md#archive).
 
 ## Pull requests
 

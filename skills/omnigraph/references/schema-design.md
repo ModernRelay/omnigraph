@@ -5,6 +5,43 @@ them: the classic criteria, a design flow, and the principles that matter once
 many agents read and write the same graph. For syntax, decorators and
 evolution mechanics, see [`schema.md`](schema.md).
 
+## In short
+
+Omnigraph schemas are ontologies, and when many agents share one graph the
+schema is their coordinate system: it decides where a fact goes, what a stored
+value means, and which paths agents reason along. Design for **convergence**:
+two agents given the same input should write the same graph and read the same
+meaning back. Decide conservatively what to model; once modeled, constrain
+precisely, because changing a commitment later is a rebuild (adding
+`@key`/`@range`/`@check`, an edge `@unique` or a required edge to an existing
+type, raising an edge's `@card` minimum or lowering its maximum, removing a
+constraint from a property that stays, and `T` → `T?` are refused; `@index`
+additions, nullable additions, enum widening, widening a `@card` range,
+renames, drops, `T?` → `T` and a node `@unique` apply in place, the last two
+only when the stored rows already satisfy them).
+
+In short: Gruber's five criteria (clarity · coherence · extendibility · minimal
+encoding bias · minimal commitment) · neither too loose (one meaning, many
+encodings) nor too tight (a meaning with no encoding): tight where agents must
+converge, open at declared extension points · write the questions as `.gq`
+first ·
+design identity first (`@key`, keyed edges, find before create) · kinds are
+types, roles are edges · put a fact on what determines it · keep attribution,
+justification, confidence and time on separate axes · provenance is structural
+(`Claim` → fact, `Actor`, `Source`), never a free-text `source` field · layer
+extracted and synthesized knowledge over raw spans, with lineage back to them,
+keyed per fact (span + extractor + statement digest) · store decisions, compute
+derived facts · narrow types and closed vocabularies · constraints in the
+schema; rules it cannot express as `GraphPolicy` nodes agents lint the graph
+against, including an orphan check per required link (`@card` counts a node
+only when a write touches it) · compose around shared identities (modules add
+facets, never modify the core) from general primitives that combine · optimize
+retrieval: links for recall, specific edges, filters and answer-sized units for
+precision · write names, `@description` and `@instruction` for a reader without
+context · never repurpose a field · measure convergence with two independent
+encoders. Full text with Omnigraph
+mappings: [`references/schema-design.md`](schema-design.md).
+
 ## Contents
 
 - [Foundations: Gruber's five criteria](#foundations-grubers-five-criteria)
@@ -53,10 +90,13 @@ Ontologies Used for Knowledge Sharing* (Int. J. Human-Computer Studies
    name string) when both matter.
 5. **Minimal ontological commitment**: make as few claims about the world as
    the use case requires. In Omnigraph: no required properties, closed enums or
-   `@card(1..1)` "in case". Tightening later is a rebuild, not an in-place
-   `schema apply`: adding `@key`/`@unique`/`@range`/`@check`, changing
-   cardinality, and `T?` → `T` are refused; only `@index` additions, nullable
-   additions, enum widening, renames and drops apply in place.
+   `@card(1..1)` "in case". Changing a commitment later is a rebuild, not an
+   in-place `schema apply`: adding `@key`/`@range`/`@check`, an edge `@unique` or a
+   required edge to an existing type, raising a `@card` minimum or lowering
+   its maximum, removing a constraint from a property that stays, and `T` →
+   `T?` are refused; `@index` additions, nullable additions, enum widening,
+   widening a `@card` range, renames and drops apply in place, and `T?` → `T`
+   and a node `@unique` only when the stored rows already satisfy them.
 
 The criteria trade off: Clarity wants tight definitions, Minimal Commitment
 wants weak ones. Gruber's resolution is to decide conservatively what to model
@@ -96,10 +136,12 @@ between independent writers given the same input. Tightness shows up as
 content they report they could not express, or both forced into the same
 awkward shape (see [principle 15](#15-measure-convergence)).
 
-**In Omnigraph:** loosening applies in place (enum widening, nullable
-additions); tightening is a rebuild, and loose data written in the meantime
-must be reconciled first. When many agents write, lean tight where convergence
-matters and loosen deliberately when the evidence shows a real need.
+**In Omnigraph:** only some loosening applies in place (enum widening,
+nullable additions, widening a `@card` range, drops); `T` → `T?` and removing
+a constraint from a property that stays are refused like tightening, and both
+are rebuilds. Loose data written in the meantime must be reconciled first. When
+many agents write, lean tight where convergence matters, and add each
+constraint knowing it cannot be removed in place.
 
 ## Design flow
 
@@ -152,8 +194,8 @@ things.
   harder: the same proposition arrives in different words.
 
 **In Omnigraph:** use `@key` on a semantic slug or a composite `@key(a, b)`;
-give edges `@key(@src, @dst[, prop])` so repeated inserts upsert instead of
-duplicating, and load with `--mode merge`. Put an `@embed` vector on text that
+give edges `@key(@src, @dst[, prop])` to make repeated edits address the same pair,
+and load partial records with `--mode upsert`. Put an `@embed` vector on text that
 agents must deduplicate, populate it with `omnigraph embed`, and have writers
 run a `nearest(...)` lookup before inserting. Use `@rename_from` so a rename
 keeps identity and history.
@@ -166,7 +208,7 @@ node Customer {
     name: String
     name_embedding: Vector(3072)? @embed("name")   // writers run nearest() on it before inserting
 }
-edge Attended: Person -> Meeting { @key(@src, @dst) }   // recording the same attendance twice upserts
+edge Attended: Person -> Meeting { @key(@src, @dst) }   // use upsert for repeated attendance records
 ```
 
 ### 2. Kinds are types; roles are edges
@@ -323,8 +365,9 @@ on their source and position; give extracted nodes an edge to their span and
 an `extracted_by` property; link synthesized nodes to what they derive from.
 Drive enrichment from `omnigraph changes poll`, and run a re-extraction on a
 branch so its effect can be reviewed before it replaces the old layer. Declare
-the lineage edges `@card(1..)`, and run an orphan check for each on the branch
-before merging: `@card` does not catch a node written without its edge
+the lineage edges `@card(1..)` and write each extracted node in the same load as
+its lineage edge, which `@card` then requires; run an orphan check for each on
+the branch before merging, for nodes older versions wrote without it
 ([principle 9](#9-enforce-meaning-and-keep-the-rules-in-the-graph)).
 
 **Example:**
@@ -397,7 +440,7 @@ A closed vocabulary with crisp, testable definitions makes agents agree; free
 text guarantees they will not. Use the narrowest type that fits: `Date` over
 `String` for dates, `enum` over `String` for states. Keep a visible catch-all
 in open-ended enums and watch it: when the default bucket fills up, a category
-is missing. Decide optionality deliberately: `T?` → `T` later is a rebuild,
+is missing. Decide optionality deliberately: `T?` ↔ `T` later is a rebuild in either direction,
 and a new required property needs a backfill plan (see
 [`schema.md`](schema.md#required-properties-need-a-backfill-plan)).
 
@@ -472,14 +515,15 @@ server's Cedar policy, which governs who may perform which actions (see
 structure, `GraphPolicy` nodes for everything else, and a stored query per
 mechanical rule.
 
-`@card` has a gap to plan for. It counts a source node's edges only when a
-write adds, moves or removes one of them, so a node written with no edge of
-that type is never counted. A non-zero minimum such as `@card(1..)` refuses a
-write that removes a node's last link, but not a node that arrives without
-one, and a traversal along that link silently misses the node. Give every
-required link an orphan check, the same `not { ... }` shape as the example
-below ([principle 6](#6-layer-derived-knowledge-over-raw-sources) shows one for
-extraction lineage).
+`@card` counts a source node's edges whenever a write inserts or updates the
+node or adds, moves or removes one of its edges, so a non-zero minimum such as
+`@card(1..)` makes a required link arrive with its node, in one mutation or one
+load, and schema apply refuses a new required link from an existing node type.
+It does not count a node until a write touches it, so nodes older versions
+wrote without the link can sit below the minimum, and a traversal along that
+link silently misses them. Give every required link an orphan check, the same `not { ... }`
+shape as the example below ([principle 6](#6-layer-derived-knowledge-over-raw-sources)
+shows one for extraction lineage).
 
 **Example:** "every strategic customer has an owner" is conditional
 cardinality, which `@card` cannot express, so it becomes a policy with a check
@@ -571,9 +615,9 @@ found and what it missed. Search is a schema decision too: decide up front
 which text is embedded and which properties are indexed.
 
 **In Omnigraph:** write the questions first as `.gq` queries and lint them
-against the schema. Declare links that must exist with `@card(1..)` and give
-each an orphan check, because `@card` does not catch a node written without
-any link ([principle 9](#9-enforce-meaning-and-keep-the-rules-in-the-graph)).
+against the schema. Declare links that must exist with `@card(1..)`, which
+refuses a node written without them, and give each an orphan check for nodes
+older versions wrote without them ([principle 9](#9-enforce-meaning-and-keep-the-rules-in-the-graph)).
 Scope with traversal and filters, then rank with `nearest`, `bm25` or `rrf`
 inside the scoped set (see [`search.md`](search.md)), and put `@embed` on the
 unit you want back, not on a whole document.

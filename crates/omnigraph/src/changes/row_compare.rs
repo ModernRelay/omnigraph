@@ -17,17 +17,18 @@ use std::collections::{HashMap, HashSet};
 use arrow_array::{Array, RecordBatch, StringArray, StructArray, UInt64Array};
 use datafusion::prelude::{Expr, col, lit};
 use lance::Dataset;
+use lance_core::is_system_column;
 use lance_table::format::Fragment;
 
 use omnigraph_compiler::{SYSTEM_COLUMNS_META, SystemColumns};
 
-use super::model::{COMMIT_CHANGES_MAX_BYTES, is_reserved_storage_system_column};
+use super::model::COMMIT_CHANGES_MAX_BYTES;
 use crate::blob::{BlobDescriptor, BlobDescriptorDecoder};
 use crate::db::{
     LogicalBlobValue, RangedExternalBlobs, STABLE_PROPERTY_ID_METADATA_KEY, row_blob_values,
 };
 use crate::error::{OmniError, Result};
-use crate::ordered_cursor::{KeyFilter, KeyOrder, OrderedRowCursor, WalkSubject};
+use crate::ordered_cursor::{HydratedRow, KeyFilter, KeyOrder, OrderedRowCursor, WalkSubject};
 
 /// Fingerprint of one table's user-visible schema for the schema-compatibility
 /// proof both change surfaces rely on: per field, its Arrow type, nullability,
@@ -47,7 +48,7 @@ pub(crate) fn user_schema_fingerprint(
         .schema()
         .fields
         .iter()
-        .filter(|field| !is_reserved_storage_system_column(&field.name))
+        .filter(|field| !is_system_column(&field.name))
         .map(|field| {
             (
                 column_name_at_vintage(&field.name, system_columns, SYSTEM_COLUMNS_META, is_edge)
@@ -198,7 +199,7 @@ impl BatchCursor {
             .zip(batch.columns())
             .enumerate()
         {
-            if is_reserved_storage_system_column(field.name()) {
+            if is_system_column(field.name()) {
                 continue;
             }
             let lance_field = lance::datatypes::Field::try_from(field.as_ref())
@@ -396,6 +397,29 @@ impl OrderedRows {
         })
     }
 
+    /// Match the row the other walk just popped, batching any subsequent
+    /// matches already visible in its current chunk.
+    pub(crate) async fn pop_matching(
+        &mut self,
+        target: &str,
+        following: &mut Self,
+    ) -> Result<Option<RawRow>> {
+        if let Some(row) = &self.pending {
+            if row.id.as_str() >= target {
+                return Ok(self.pending.take_if(|row| row.id == target));
+            }
+            self.pending = None;
+        }
+        let Some(row) = self
+            .rows
+            .next_matching(target, following.rows.remaining_ids())
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.prepare(row)
+    }
+
     pub(crate) async fn peek(&mut self) -> Result<Option<&RawRow>> {
         self.fill().await?;
         Ok(self.pending.as_ref())
@@ -413,6 +437,11 @@ impl OrderedRows {
         let Some(row) = self.rows.next().await? else {
             return Ok(());
         };
+        self.pending = self.prepare(row)?;
+        Ok(())
+    }
+
+    fn prepare(&mut self, row: HydratedRow) -> Result<Option<RawRow>> {
         let key = (row.chunk, row.batch_index);
         let cursor = match &mut self.batch {
             Some((prepared, cursor)) if *prepared == key => cursor,
@@ -422,8 +451,7 @@ impl OrderedRows {
             }
         };
         cursor.next_row = row.row_index;
-        self.pending = cursor.next(&self.dataset)?;
-        Ok(())
+        cursor.next(&self.dataset)
     }
 
     pub(crate) fn dataset(&self) -> &Dataset {
@@ -545,7 +573,7 @@ async fn rows_equal_by_column(
         .zip(left.slice.columns())
     {
         let name = field.name();
-        if is_reserved_storage_system_column(name) || blob_columns.contains(name.as_str()) {
+        if is_system_column(name) || blob_columns.contains(name.as_str()) {
             continue;
         }
         let other = right

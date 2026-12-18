@@ -16,7 +16,7 @@ query operators() {
 ```
 
 The declarations, one per type, are in [`catalogue.gq`](catalogue.gq);
-`omnigraph schema show og_catalog` prints them. Ordinary `schema show`
+ordinary `schema show`
 prints only the graph's reusable schema source; `--json` includes the
 built-in declarations in the separate `catalogue_source` field.
 
@@ -24,14 +24,20 @@ built-in declarations in the separate `catalogue_source` field.
 
 | Scope | Command |
 |---|---|
-| no store at all | `omnigraph query --store og_catalog -e '<gq>'` |
-| beside a graph's own types | `omnigraph query --store <uri> -e '<gq>'` |
-| served | `omnigraph query --server <name> --graph og_catalog -e '<gq>'` |
+| local binary, without a store or credentials | `omnigraph catalogue -e '<gq>' --json` |
+| beside a graph's own types | `omnigraph query --target <uri> -e '<gq>'` |
+| served | `omnigraph query --target <name> --graph og_catalog -e '<gq>'` |
 
 `og_catalog` is a reserved scope the binary serves without opening a store:
 no branch, no snapshot, no graph commit in the answer, and `--branch` or
-`--snapshot` is refused. Only the exact token selects it; `./og_catalog`, an
-absolute path and a `file://` URI stay ordinary store addresses. The prefix
+`--snapshot` is refused. The local `catalogue` command accepts `-e '<gq>'` or
+`--query <file>` and optional `--json`. It does not read operator configuration,
+including an explicit `--operator-config`, or access credentials or storage.
+It uses the binary's default table presentation unless `--json` is supplied.
+It accepts no target, profile, authentication profile, actor, graph, branch
+or snapshot selector. Operator version 1 has no catalogue target kind or magic
+`--target og_catalog` selector. Local `./og_catalog` and `file://` paths remain
+ordinary store addresses. The prefix
 `og_` is reserved for system graph ids: a deployment cannot create a graph
 named `og_…`.
 
@@ -51,8 +57,9 @@ query jobs_naming_no_operator() {
 A served read of `og_catalog` is authorized like a graph read: the policy
 bound to `graph.og_catalog` in `cluster.yaml` decides, with the resource
 `og_catalog` and no branch; without a bound policy the ordinary no-policy
-rules apply (static tokens may read, signed data credentials need a
-permit). See [Authorization and actors](../operations/policy.md).
+rules apply: every credential is refused, unless the server sets
+`OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY=1`, which lets static tokens read.
+See [Authorization and actors](../operations/policy.md).
 
 ## What is refused
 
@@ -87,9 +94,11 @@ value `show` reports before any `set`, `scope` whether any caller
 descriptive text of each setting stays in [Session settings](settings.md).
 
 **`@Engine`**: the one row describing the binary: `version` is its release
-version, `current_internal_schema_version` the storage format it writes,
-`min_supported_internal_schema_version` the oldest stored format it still
-serves. A graph's own stored stamp is in `omnigraph snapshot`, not here.
+version, `current_internal_schema_version` the storage format of a graph it
+creates, `min_supported_internal_schema_version` the oldest stored format it still
+serves. Use [`omnigraph formats`](../cli/reference.md#internal-formats)
+for the versions each operation can read and write, and `omnigraph snapshot`
+for a graph's own stored stamp.
 
 **`@LogicalKind`**: one row per logical plan node kind with its routing
 `coverage`: `routable` or `refused_by_name`. Coverage governs change-feed
@@ -111,6 +120,7 @@ binary's rows.
 | ContainsJoin | [2] |
 | CrossJoin | [2] |
 | CsvSource | [0] |
+| DeltaSource | [0] |
 | Expand | [1] |
 | Filter | [1] |
 | FragmentWrite | [1] |
@@ -151,6 +161,7 @@ binary's rows.
 | name | kind | default | scope |
 |---|---|---|---|
 | ann_nprobes | integer(0..) | 20 | request |
+| change_lineage | enum(off, on, verify) | on | request |
 | engine | enum(v2) | v2 | request |
 | explain_dump_dir | text |  | process |
 | history_release_bytes | integer(1024..=262144) | 262144 | request |
@@ -169,6 +180,7 @@ binary's rows.
 | Aggregate | refused_by_name |
 | AntiJoin | refused_by_name |
 | CsvSource | refused_by_name |
+| DeltaSource | refused_by_name |
 | Expand | refused_by_name |
 | Filter | routable |
 | FragmentWrite | refused_by_name |

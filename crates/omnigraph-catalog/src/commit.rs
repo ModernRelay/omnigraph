@@ -41,14 +41,13 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use lance::Dataset;
 use lance::dataset::transaction::{Operation, TransactionBuilder};
-use lance::dataset::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
+use lance::dataset::{InsertBuilder, WriteMode, WriteParams};
 use lance_file::version::LanceFileVersion;
 use lance_table::format::Fragment;
 
 use crate::error::{OmniError, Result};
-use crate::migrations::{
-    INTERNAL_MANIFEST_SCHEMA_VERSION, guard_row_layout, read_stamp, stamp_entry,
-};
+use crate::manifest_request::ManifestRequestProbe;
+use crate::migrations::{guard_stamp, stamp_after_publish, stamp_entry};
 use crate::publisher::map_lance_publish_error;
 use crate::record::{compact_to_storage, manifest_storage_schema};
 use crate::state::{self, LineageRegistry, ManifestRows};
@@ -68,6 +67,13 @@ pub(crate) enum Placement {
     /// only retry is the one around the random version id; the properties ride
     /// the transaction (an unpublished graph commit's record).
     Detached { properties: HashMap<String, String> },
+    /// `dataset`'s version + 1 holding `entries` in its config map over the
+    /// loaded version's fragments by reference, cold ones then the hot one:
+    /// nothing is staged and the version number is the CAS.
+    ConfigOnly {
+        entries: HashMap<String, String>,
+        properties: Option<Arc<HashMap<String, String>>>,
+    },
 }
 
 /// How many random detached ids Lance may try before it gives up; zero
@@ -76,9 +82,7 @@ const DETACHED_VERSION_RETRIES: u32 = 20;
 
 /// Write `rows` as the hot row set of `dataset`'s version + 1, and `cold` as
 /// a cold fragment of that version. The schema metadata carries over from
-/// `dataset`, a served stamp, and the new version is stamped with the format
-/// this binary writes: a branch below it takes the current stamp in the CAS
-/// that writes its first rows. Returns the hot batch beside the new version.
+/// the admitted graph. Returns the hot batch beside the new version.
 pub(crate) async fn overwrite(
     dataset: Dataset,
     rows: &ManifestRows,
@@ -99,66 +103,129 @@ pub(crate) async fn overwrite_detached(
     overwrite_placed(dataset, rows, None, Placement::Detached { properties }).await
 }
 
+/// Write `entries` into the config map of `dataset`'s version + 1 over `rows`,
+/// the row set that version keeps unchanged: a branch row, a retired row or a
+/// tombstone. Returns the hot batch, the one `dataset` holds, beside the new
+/// version.
+pub(crate) async fn overwrite_config(
+    dataset: Dataset,
+    rows: &ManifestRows,
+    entries: HashMap<String, String>,
+    properties: Option<Arc<HashMap<String, String>>>,
+) -> Result<(Dataset, RecordBatch)> {
+    overwrite_placed(
+        dataset,
+        rows,
+        None,
+        Placement::ConfigOnly {
+            entries,
+            properties,
+        },
+    )
+    .await
+}
+
 async fn overwrite_placed(
     dataset: Dataset,
     rows: &ManifestRows,
     cold: Option<&LineageRegistry>,
     placement: Placement,
 ) -> Result<(Dataset, RecordBatch)> {
-    guard_row_layout(&dataset)?;
+    let probe = ManifestRequestProbe::new();
+    overwrite_probed(dataset, rows, cold, placement, probe.clone())
+        .await
+        .map_err(|error| {
+            // Every failure before the conditional manifest create, and one
+            // the store refused outright, publishes nothing: no request for
+            // the version can land. A request that may have applied stays
+            // opaque for the publisher's read-back.
+            if probe.outcome().may_have_landed() {
+                error
+            } else {
+                error.unpublished()
+            }
+        })
+}
+
+async fn overwrite_probed(
+    dataset: Dataset,
+    rows: &ManifestRows,
+    cold: Option<&LineageRegistry>,
+    placement: Placement,
+    probe: ManifestRequestProbe,
+) -> Result<(Dataset, RecordBatch)> {
+    let loaded = guard_stamp(&dataset)?;
+    let written = stamp_after_publish(loaded)?;
+    let config_only = matches!(placement, Placement::ConfigOnly { .. });
     let mut metadata = dataset.schema().metadata.clone();
-    let (stamp_key, stamp_value) = stamp_entry(INTERNAL_MANIFEST_SCHEMA_VERSION);
+    let (stamp_key, stamp_value) = stamp_entry(written);
     metadata.insert(stamp_key, stamp_value);
-    let schema = manifest_storage_schema(metadata);
+    let schema = manifest_storage_schema(metadata.clone());
     let batch = compact_to_storage(&rows.to_batch()?, &schema)?;
     let dataset = Arc::new(dataset);
-    let mut fragments = match read_stamp(&dataset) == Some(INTERNAL_MANIFEST_SCHEMA_VERSION) {
-        true => state::cold_fragments(&dataset),
-        false => Vec::new(),
+    let (fragments, schema) = if config_only {
+        let mut schema = dataset.schema().clone();
+        schema.metadata = metadata;
+        (dataset.fragments().to_vec(), schema)
+    } else {
+        let mut fragments = state::cold_fragments(&dataset);
+        if let Some(cold) = cold {
+            let repacked = fragments_to_repack(&fragments, cold.len());
+            let mut cold = cold.clone();
+            cold.merge(&state::read_cold_registry(&dataset, &repacked).await?);
+            fragments.retain(|kept| !repacked.iter().any(|joined| joined.id == kept.id));
+            let (written, _) = stage(
+                &dataset,
+                compact_to_storage(&cold.to_batch()?, &schema)?,
+                None,
+            )
+            .await?;
+            fragments.extend(written);
+        }
+        let hot_rows = batch.num_rows();
+        if u32::try_from(hot_rows).is_err() {
+            return Err(OmniError::manifest_internal(
+                "manifest hot rows exceed the Lance fragment limit",
+            ));
+        }
+        let (hot, schema) = stage(&dataset, batch.clone(), Some(hot_rows.max(1))).await?;
+        if hot.len() != 1 {
+            return Err(OmniError::manifest_internal(
+                "manifest hot rows must occupy exactly one fragment",
+            ));
+        }
+        fragments.extend(hot);
+        (fragments, schema)
     };
-    if let Some(cold) = cold {
-        let repacked = fragments_to_repack(&fragments, cold.len());
-        let mut cold = cold.clone();
-        cold.merge(&state::read_cold_registry(&dataset, &repacked).await?);
-        fragments.retain(|kept| !repacked.iter().any(|joined| joined.id == kept.id));
-        let (written, _) = stage(
-            &dataset,
-            compact_to_storage(&cold.to_batch()?, &schema)?,
-            None,
-        )
-        .await?;
-        fragments.extend(written);
-    }
-    let hot_rows = batch.num_rows();
-    if u32::try_from(hot_rows).is_err() {
-        return Err(OmniError::manifest_internal(
-            "manifest hot rows exceed the Lance fragment limit",
-        ));
-    }
-    let (hot, schema) = stage(&dataset, batch.clone(), Some(hot_rows.max(1))).await?;
-    if hot.len() != 1 {
-        return Err(OmniError::manifest_internal(
-            "manifest hot rows must occupy exactly one fragment",
-        ));
-    }
-    fragments.extend(hot);
+    let detached = matches!(placement, Placement::Detached { .. });
+    let (config_upsert_values, properties) = match placement {
+        Placement::Linear => (None, None),
+        Placement::Detached { properties } => (None, Some(Arc::new(properties))),
+        Placement::ConfigOnly {
+            entries,
+            properties,
+        } => (Some(entries), properties),
+    };
     let operation = Operation::Overwrite {
         fragments,
         schema,
-        config_upsert_values: None,
+        config_upsert_values,
         initial_bases: None,
     };
-    let mut transaction = TransactionBuilder::new(dataset.version().version, operation).build();
-    let builder = match placement {
-        Placement::Linear => CommitBuilder::new(dataset).with_max_retries(0),
-        Placement::Detached { properties } => {
-            transaction.transaction_properties = Some(Arc::new(properties));
-            CommitBuilder::new(dataset)
-                .with_detached(true)
-                .with_max_retries(DETACHED_VERSION_RETRIES)
-        }
+    let transaction = TransactionBuilder::new(dataset.version().version, operation)
+        .transaction_properties(properties)
+        .build();
+    let handler = crate::lance_clone::probed_commit_handler(&dataset, probe);
+    let builder = crate::lance_commit::commit_builder(dataset);
+    let builder = if detached {
+        builder
+            .with_detached(true)
+            .with_max_retries(DETACHED_VERSION_RETRIES)
+    } else {
+        builder.with_max_retries(0)
     };
     let committed = builder
+        .with_commit_handler(handler)
         .with_skip_auto_cleanup(true)
         .execute(transaction)
         .await
@@ -218,35 +285,9 @@ fn fragments_to_repack(cold: &[Fragment], rows_written: usize) -> Vec<Fragment> 
     repack
 }
 
-/// Create `uri` with `batch` as its first version, stamped by the batch's schema
-/// metadata: the birth of a `__manifest` fixture of an older stamp.
-#[cfg(any(test, feature = "test-util"))]
-pub(crate) async fn create_for_test(uri: &str, batch: RecordBatch) -> Result<Dataset> {
-    let schema = batch.schema();
-    let params = WriteParams {
-        mode: WriteMode::Create,
-        store_params: Some(crate::storage::lance_store_params_for_uri(uri)?),
-        enable_stable_row_ids: true,
-        data_storage_version: Some(LanceFileVersion::V2_2),
-        auto_cleanup: None,
-        skip_auto_cleanup: true,
-        ..Default::default()
-    };
-    let params = crate::lance_clone::write_params(uri, params)
-        .await
-        .map_err(crate::error::OmniError::storage)?;
-    Dataset::write(
-        arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
-        uri,
-        Some(params),
-    )
-    .await
-    .map_err(crate::error::OmniError::storage)
-}
-
 /// Commit `batches` as the whole stored row set at `dataset`'s version + 1, in
 /// one fragment (the module doc: zero retries, the version number is the CAS).
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(test)]
 pub(crate) async fn commit_overwrite(
     dataset: Dataset,
     batches: Vec<RecordBatch>,
@@ -264,7 +305,7 @@ pub(crate) async fn commit_overwrite(
         .execute_uncommitted(batches)
         .await
         .map_err(map_lance_publish_error)?;
-    CommitBuilder::new(dataset)
+    crate::lance_commit::commit_builder(dataset)
         .with_max_retries(0)
         .with_skip_auto_cleanup(true)
         .execute(transaction)

@@ -1,5 +1,5 @@
 //! The full crash-window catalog for the hunt
-//! (`dst_hunt_crash_window_sweep`): 52 of the engine's decision seams
+//! (`dst_hunt_crash_window_sweep`): 56 of the engine's decision seams
 //! (`omnigraph::seams::catalog`) at the pinned engine version. A seam added
 //! to the engine enters here as never-reached until its workload exists.
 //!
@@ -7,11 +7,9 @@
 //! be a name the engine catalog declares, so a typo'd or renamed-away window
 //! fails the suite instead of compiling and silently never firing.
 
-pub const CRASH_WINDOWS: [&str; 52] = [
+pub const CRASH_WINDOWS: [&str; 56] = [
     "blob_read.post_capture",
     "branch_control.pre_gates",
-    "branch_create.post_native",
-    "branch_delete.post_native",
     "branch_delete.post_table_gates",
     "branch_merge.adopt_after_append_pre_upsert",
     "branch_merge.adopt_after_upsert_pre_delete",
@@ -61,12 +59,43 @@ pub const CRASH_WINDOWS: [&str; 52] = [
     "cleanup.sweep_pre_manifest_delete",
     "cleanup.sweep_between_manifests",
     "cleanup.sweep_pre_file_delete",
-    "branch_delete.post_archive",
+    "cleanup.sweep_pre_dead_manifest_delete",
+    "branch_create.post_ref",
+    "branch_create.post_row",
+    "branch_create.post_tree",
+    "branch_delete.pre_tombstone",
+    "branch_delete.post_tombstone",
+    "branch_delete.post_retired_row",
 ];
+
+/// Index-derived seeds identify individual probe runs. Leave the old slots
+/// 2, 3 and 51 vacant after removing the three ref-based branch windows.
+pub fn census_seed_offset(index: usize) -> u64 {
+    match index {
+        0..2 => index as u64,
+        2..49 => index as u64 + 2,
+        _ => index as u64 + 3,
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::CRASH_WINDOWS;
+
+    /// Every window the reach census expects dark is a catalog window, so a
+    /// renamed or removed window cannot linger in that list.
+    #[test]
+    fn expected_dark_windows_are_catalog_windows() {
+        let stale: Vec<&str> = crate::harness::REACH_EXPECTED_DARK
+            .iter()
+            .map(|(window, _)| *window)
+            .filter(|window| !CRASH_WINDOWS.contains(window))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "REACH_EXPECTED_DARK names windows the catalog does not hold: {stale:?}"
+        );
+    }
 
     /// The catalog's names-guard (module doc): every entry must be a seam
     /// the engine catalog declares.

@@ -27,7 +27,7 @@ Run an ad-hoc query with:
 
 ```bash
 omnigraph query engineers --query queries.gq \
-  --params '{"title":"Engineer"}' --store graph.omni
+  --params '{"title":"Engineer"}' --target ./graph.omni
 ```
 
 ## Declarations and parameters
@@ -40,7 +40,8 @@ Parameter types use the schema scalar types. Every non-nullable declared
 parameter must be supplied; omission fails before query execution. A trailing
 `?` accepts `null` or an omitted value. `@description("...")` and
 `@instruction("...")` attach metadata for clients that expose stored queries
-as tools.
+as tools. An integer parameter carries the whole range of its declared type,
+so a `U64` parameter takes every value from `0` to `18446744073709551615`.
 
 ## Match patterns
 
@@ -58,19 +59,20 @@ error. `not {` stays the pattern negation. Operands of `and`, `or` and `not`
 must be `Bool` (`T41`), as in
 `($d.stage = "open" or $d.stage = "paused") and not $d.amount < $cut`.
 
-A comparison (`contains` and `starts_with` included) with a null operand is
-null, and `not null` is null. A filter or mutation `where` keeps only rows
-whose expression is true, so `not ($p.age > 30)` skips rows whose `age` is
-null.
+Comparisons with null (including `contains` and `starts_with`) and `not null` give null.
+A filter or mutation `where` keeps only true rows, so `not ($p.age > 30)` skips null ages.
 
-Numeric comparisons choose their types before execution. A literal may use a
-property's type when its value is exactly representable in that type; otherwise
-both operands use a common numeric type. Parameters use their declared type,
-regardless of the supplied value. An `F32` property storing `0.1` therefore
-differs from the `F64` literal `0.1`, while `0.5` compares exactly. These rules
-also apply to list membership and mutation predicates, whether a filter runs
-in a scan or in memory. Mixed signed and `U64` values compare without losing
-integer precision.
+Numeric comparisons use the property's type for exactly representable literals
+and a common numeric type otherwise. Parameters keep their declared types.
+An `F32` property storing `0.1` differs from the `F64` literal `0.1`, while `0.5`
+compares exactly. Signed integers and `U64` compare without losing precision.
+GQ orders `-0.0` below `0.0` and treats them as unequal. Integer zero equals
+`0.0`, so `delete P where n = -0.0` leaves an integer zero in place.
+For integer properties, `x in [a, b]` and `[a, b] contains x` compare each numeric
+literal as in `x = a or x = b`. Thus `$p.n in [9007199254740993, 0.5]` skips
+`9007199254740992`. These rules apply in scans, in memory and in mutation predicates.
+Numbers can start with a minus (`-1`, `-0.5`). Integer literals range from
+`-9223372036854775808` to `18446744073709551615` (`T3` beyond).
 
 | `x` | `y` | `x and y` | `x or y` |
 |---|---|---|---|
@@ -164,9 +166,8 @@ query prolific($least: I64) {
 
 `NULL` never matches these predicates. `%` and `_` are ordinary characters,
 not wildcards. The predicates remain correct without an index; do not assume a
-free-text String index accelerates exact prefix or substring filters.
-
-Use [full-text search](../search/index.md) for tokenization, fuzzy matching, and
+free-text String index accelerates exact prefix or substring filters. Use
+[full-text search](../search/index.md) for tokenization, fuzzy matching, and
 relevance ranking.
 
 ### System fields
@@ -236,8 +237,8 @@ other keys, except the leading search function, must be return aliases or
 expressions written in return (`T42`), like `count($d)` after `return { count($d) as deals }`.
 
 For ordinary returns, `nearest(...)` orders by ascending distance and `bm25`
-and `rrf` by descending score, including through traversals. The search
-function must lead; subsequent keys precede the identity tiebreak. Projected
+and `rrf` by descending score, including through traversals, ranking the binding named whichever binding `match` declares first ([details](../search/index.md#ranking-a-traversal-reached-binding); `rrf` arms on two connected bindings: `T59`).
+The search function must lead; subsequent keys precede the identity tiebreak. Projected
 scores must repeat that leading function (`T33`); the [Search guide](../search/index.md)
 defines their names and types. Rank expressions under aggregates (`T32`) and
 search predicates in return (`T35`) are refused.
@@ -264,7 +265,7 @@ Reads default to `main`. Select another branch or an immutable commit with
 
 ```bash
 omnigraph query engineers --query queries.gq --branch review \
-  --params '{"title":"Engineer"}' --store graph.omni
+  --params '{"title":"Engineer"}' --target ./graph.omni
 ```
 
 When the snapshot has an effective graph head, `omnigraph query --json`
@@ -272,13 +273,11 @@ includes its `graph_commit_id`, pinned with the returned rows. Use that
 same-snapshot id with a later mutation's `--if-commit` option when implementing
 read-modify-write. On a newly created, unmodified branch, it is the head
 inherited from the source branch and is valid for the branch's first
-conditional mutation.
-
-See [Branches, Commits, and History](../branching/index.md).
+conditional mutation. See [Branches, Commits, and History](../branching/index.md).
 
 ## JSON result spelling
 
-JSON `rows` follow Arrow's JSON conventions: OmniGraph writes them with the
+JSON `rows` follow Arrow's JSON conventions: Omnigraph writes them with the
 `arrow-json` writer from the result batches and keeps no per-type spelling of
 its own. The spellings a consumer sees:
 
@@ -293,9 +292,10 @@ its own. The spellings a consumer sees:
   (`1.0e20`, `1.0e-7`); a non-finite computed value is `null`.
 - `Vector(N)` and list properties are JSON arrays.
 
-On input, a JSON number for an `F64` parses to the nearest `F64` value, the one
-a GQ literal with the same digits names, so an `F64` value read from `rows`
-loads back unchanged. A `Date` string is a calendar day, `"2024-01-01"`; a
+Send a 64-bit integer above 2^53 as a decimal string, so a client that parses
+JSON through a double keeps every digit. On input, a JSON number for an `F64`
+parses to the nearest `F64` value, the one a GQ literal with the same digits
+names, so an `F64` value read from `rows` loads back unchanged. A `Date` string is a calendar day, `"2024-01-01"`; a
 string that carries a time of day, such as `"2024-01-01T02:00:00+05:00"`, is
 refused as a load value, a param, or a `date(...)` literal, and an instant
 belongs in a `DateTime` property. A `DateTime` holds milliseconds: a string

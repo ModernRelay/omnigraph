@@ -5,7 +5,7 @@ atomically across the whole graph.
 
 ```bash
 omnigraph branch merge review/2026-04-25 --into main \
-  --store s3://bucket/graph.omni
+  --target ./graph.omni
 ```
 
 The source is positional. `--into` defaults to `main`.
@@ -42,10 +42,9 @@ it with a `table version … already exists` error.
   history: a target merged again from a branch it fast-forwarded before, with
   no write in between, fast-forwards again. One exception: when a
   fast-forward into `main` carried a table whose changes cancel out on the
-  branch, or a table on a fork left by a branch created before storage format
-  v11, `main` ends on its own version of that table, so a later merge from
+  branch, `main` ends on its own version of that table, so a later merge from
   that branch can report **Merged**. The merged data is the same.
-- **Merged**: both branches changed, so OmniGraph performs a three-way,
+- **Merged**: both branches changed, so Omnigraph performs a three-way,
   entity-level merge and creates a commit with two parents.
 
 `branch merge --json`, the HTTP merge route and the GQ merge statement all
@@ -58,6 +57,13 @@ If a remote response is lost or incomplete, the merge may have committed. The
 CLI does not resubmit it automatically. Inspect the intended target changes and
 relevant history before deciding what to do next; a later head alone cannot
 identify the missing merge receipt.
+
+Against a managed target, every merge request has a 300-second deadline, the
+same as a bulk load, rather than the 30-second deadline of other requests:
+`branch merge` and the GQ `branch merge` statement, published or `as commit`,
+and the dry run of each (`branch merge --dry-run`, `branch merge … dry run`).
+A merge whose response does not arrive within that time may still have
+committed, as above; a dry run that times out changed nothing.
 
 When only the source changed a table since the merge base, a merge into a
 named branch can adopt that exact table snapshot without copying its rows.
@@ -76,11 +82,14 @@ normal review-branch lifecycle:
 
 ```bash
 omnigraph branch merge review/2026-04-25 --into main --delete-branch \
-  --store s3://bucket/graph.omni
+  --target ./graph.omni
 ```
 
 Deletion happens after a successful merge and has its own authorization check.
-If deletion is denied or the source still has descendants, the merge remains
+It applies only while the source's head is the commit that was merged. A write
+to the source during the merge is not in the merge, so the branch stays and the
+answer says `precondition_failed`. Merge again to take the write, then delete.
+If deletion is refused or denied, the merge remains
 successful and durable. The CLI exits 0 and warns in human output; HTTP and CLI
 JSON preserve `commit`, report `branch_deleted: false` and include the structured
 `branch_delete_error_details` (`error`, plus typed `code` and details where available).
@@ -94,7 +103,7 @@ It also releases old history for a later cleanup.
 ## Preview a merge
 
 ```bash
-omnigraph branch merge feature --into main --dry-run --store graph.omni --json
+omnigraph branch merge feature --into main --dry-run --target ./graph.omni --json
 ```
 
 A dry run runs the merge through classification and constraint validation,
@@ -166,8 +175,7 @@ type's declared identity:
   derived id as the entity id (for `@key(@src, @dst)` a JSON array such as
   `["Alice","Bob"]`; the elements are the endpoint node ids, so they are
   generated ids when the endpoint type declares no key). Reconcile it like any divergent insert: align the
-  property on one branch (insert the same key again with the agreed
-  values; the insert upserts), then merge again.
+  property on one branch (`upsert` the same key with the agreed values), then merge again.
 
 ## Merge classification mode
 
@@ -176,7 +184,9 @@ The `merge_lineage` [session setting](../queries/index.md#session-settings)
 merge_lineage=off`, or the request's `settings` field; process default
 `OMNIGRAPH_MERGE_LINEAGE`) selects how a branch merge finds what changed. `on`
 (the release default) discovers candidates from Lance version metadata —
-fragment lists and deletion files — and compares candidate rows. Known deleted
+fragment lists and deletion files — and compares candidate rows, for tables
+both branches changed and for tables only the source changed (including a
+fast forward), so its cost follows what changed rather than the table size. Known deleted
 row positions use bounded direct reads. Candidate filtering may still scan data
 when an applicable index is absent; a fail-closed
 precondition gate falls back to the full three-way scan whenever any
@@ -197,6 +207,58 @@ a request or a file it refuses that request.
 Later writes create fresh table storage when needed and leave unused former
 storage for explicit cleanup. They do not reclaim a previous table history as
 part of preparing the write or merge.
+
+## Validation limit
+
+Before it publishes, a merge checks the target's constraints (value and enum
+checks, uniqueness, edge endpoints and `@card`) against its delta: every row
+the merge adds or changes since the merge base, and every id it removes. It
+reads the delta from storage one batch at a time. A value that only a
+single-row check reads, such as a long description or a property under
+`@range`, is checked in its batch and then released, and vectors and Blob
+payloads are not read at all. What the merge keeps until the checks finish
+is the delta's keys: entity ids, the values of each `@key` and `@unique`
+group, an edge's endpoints when they or its `@card` are checked, and the
+removed ids.
+
+Those keys are limited to 32 MiB per merge, counted as the bytes of their
+values (a string's length, plus 4 bytes; a null counts nothing), whatever
+buffers storage returned them in. The checks hold each key in lookup tables of
+their own, so their memory is several times this count, not bounded by it.
+To find the edges that still reference a removed id, the merge looks up
+8,192 removed ids at a time in the parts of the edge table that an index on
+the edge endpoints covers. It reads the parts that no index covers yet (rows
+added since the last `optimize`) once, and matches them against the removed
+ids. So the lookup's memory does not grow with the number of removed ids
+times the number of those parts.
+The limit is fixed: `write_max_bytes` and `query_memory_bytes` do not change
+it. The check sets no bound of its own on a row's width. A merge that writes
+rows (for a table both branches changed) keeps its own `write_max_bytes`
+allowance, as any write does, so a row wider than 32 MiB, written under a
+raised value, needs that value again; a merge that adopts the source's table
+by pointer writes no row.
+It applies to the whole delta since the merge base, however the source's
+commits were chunked, so a branch whose every load fit its own bounds can
+still reach it. A merge past the limit publishes nothing and fails with
+`resource limit exceeded for branch-merge retained validation key bytes`
+(over HTTP, `413` with a `resource_limit` detail naming the resource, its
+limit and the actual bytes; disposition `effects: none`, `action: fix`).
+
+Merge such a branch in stages, each holding part of its commits:
+
+1. List the source's commits and pick one partway along it:
+   `omnigraph commit list --branch <source> --target ./graph.omni`.
+2. Start a branch at that commit:
+   `omnigraph branch create <stage> --from-commit <commit-id> --target ./graph.omni`.
+3. Merge `<stage>`, then merge the source. The first merge records the
+   commit as part of the target's history, so it becomes the base of the
+   second merge, whose delta holds only the later commits.
+
+Use more stages if a part is still past the limit. A single commit whose own
+keys pass the limit cannot be split this way; write that change again as
+smaller commits. A fast-forward whose tables only gain nodes of types with no
+`@unique`, `@range`, `@check` or enum property, and no edge type with a
+`@card` minimum from them, needs no check and has no such limit.
 
 ## After a large merge
 

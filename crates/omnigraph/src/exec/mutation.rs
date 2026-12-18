@@ -1,8 +1,10 @@
 use super::*;
+use omnigraph_compiler::query::ast::InsertMode;
 
 use crate::db::manifest::HistoryReleaseBytes;
 use crate::engine::{
-    evaluate_constant, fill_declared_params, id_in_list_expr, ir_expr_to_df_expr, validate_params,
+    MAX_NULL_SPLIT_COLUMNS, evaluate_constant, exceeds_null_split_columns, fill_declared_params,
+    id_in_list_expr, ir_expr_to_df_expr, validate_params,
 };
 use crate::instrumentation::record_mutation_table_open;
 use crate::loader::append_blob_value;
@@ -11,6 +13,7 @@ use crate::session::Session;
 use crate::storage_layer::{DeletedIdBudget, PendingScanBudget, SnapshotHandle, WriteBudget};
 use datafusion::prelude::Expr;
 use futures::TryStreamExt;
+use lance_select::mask::{RowAddrTreeMap, RowSetOps};
 
 // ─── Mutation helpers ────────────────────────────────────────────────────────
 
@@ -57,7 +60,12 @@ fn literal_to_typed_array(
             })?;
             Arc::new(Int32Array::from(vec![value; num_rows]))
         }
-        (Literal::Integer(n), DataType::Int64) => Arc::new(Int64Array::from(vec![*n; num_rows])),
+        (Literal::Integer(n), DataType::Int64) => {
+            let value = i64::try_from(*n).map_err(|_| {
+                OmniError::manifest(format!("integer value {n} exceeds Int64 range"))
+            })?;
+            Arc::new(Int64Array::from(vec![value; num_rows]))
+        }
         (Literal::Integer(n), DataType::UInt32) => {
             let value = u32::try_from(*n).map_err(|_| {
                 OmniError::manifest(format!("integer value {n} exceeds UInt32 range"))
@@ -167,6 +175,9 @@ fn typed_list_literal_to_array(
     item_type: &DataType,
     num_rows: usize,
 ) -> Result<ArrayRef> {
+    // A numeric parameter may have a different element type from its
+    // destination. Only an actual null may become a null element.
+    let wrong_item = || OmniError::manifest(format!("list element does not match {item_type:?}"));
     match item_type {
         DataType::Utf8 => {
             let mut builder = ListBuilder::new(StringBuilder::new());
@@ -174,7 +185,8 @@ fn typed_list_literal_to_array(
                 for item in items {
                     match item {
                         Literal::String(value) => builder.values().append_value(value),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -187,7 +199,8 @@ fn typed_list_literal_to_array(
                 for item in items {
                     match item {
                         Literal::Bool(value) => builder.values().append_value(*value),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -208,7 +221,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -220,8 +234,17 @@ fn typed_list_literal_to_array(
             for _ in 0..num_rows {
                 for item in items {
                     match item {
-                        Literal::Integer(value) => builder.values().append_value(*value),
-                        _ => builder.values().append_null(),
+                        Literal::Integer(value) => {
+                            let value = i64::try_from(*value).map_err(|_| {
+                                OmniError::manifest(format!(
+                                    "list value {} exceeds Int64 range",
+                                    value
+                                ))
+                            })?;
+                            builder.values().append_value(value);
+                        }
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -242,7 +265,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -263,7 +287,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -281,7 +306,8 @@ fn typed_list_literal_to_array(
                         Literal::Float(value) => builder
                             .values()
                             .append_value(checked_f32(*value, "list value")?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -297,7 +323,8 @@ fn typed_list_literal_to_array(
                         Literal::Float(value) => builder
                             .values()
                             .append_value(checked_f64(*value, "list value")?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -312,7 +339,8 @@ fn typed_list_literal_to_array(
                         Literal::Date(value) => builder
                             .values()
                             .append_value(crate::loader::parse_date32_literal(value)?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -327,7 +355,8 @@ fn typed_list_literal_to_array(
                         Literal::DateTime(value) => builder
                             .values()
                             .append_value(crate::loader::parse_date64_literal(value)?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -348,7 +377,6 @@ fn build_blob_array_from_value(value: &str, write_budget: WriteBudget) -> Result
     builder.finish().map_err(OmniError::lance_internal)
 }
 
-/// Build a null blob array with `num_rows` elements.
 pub(super) fn build_null_blob_array(num_rows: usize) -> Result<ArrayRef> {
     let mut builder = BlobArrayBuilder::new(num_rows);
     for _ in 0..num_rows {
@@ -394,6 +422,21 @@ fn build_insert_batch(
     write_budget: WriteBudget,
 ) -> Result<RecordBatch> {
     preflight_blob_assignments(assignments, blob_properties, 1, write_budget)?;
+    // A null FixedSizeList still allocates its full child array. Bound all
+    // placeholders together before building any, including required vectors
+    // temporarily made nullable for a sparse upsert.
+    let mut vector_bytes = 0_u64;
+    for field in schema.fields() {
+        if field.is_nullable()
+            && let Some(width) = crate::table_store::fixed_width_row_bytes(field.data_type())
+            && matches!(assignments.get(field.name()), None | Some(Literal::Null))
+        {
+            vector_bytes = vector_bytes.checked_add(width).ok_or_else(|| {
+                OmniError::manifest_internal("vector placeholder byte count overflow")
+            })?;
+        }
+    }
+    write_budget.check("vector placeholder bytes", vector_bytes)?;
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
 
     for field in schema.fields() {
@@ -445,6 +488,13 @@ fn mutation_predicate_expr(predicate: &IRExpr, params: &ParamMap, schema: &Schem
         )));
     }
     ir_expr_to_df_expr(predicate, params, Some(schema)).ok_or_else(|| {
+        if exceeds_null_split_columns(predicate, params) {
+            return OmniError::manifest(format!(
+                "unsupported expression in mutation predicate: {predicate}: a mutation `where` \
+                 may compare at most {MAX_NULL_SPLIT_COLUMNS} properties more than once each \
+                 with `=`, `!=` or `in`"
+            ));
+        }
         OmniError::manifest(format!(
             "unsupported expression in mutation predicate: {predicate}"
         ))
@@ -476,6 +526,115 @@ fn first_unbound_param<'a>(expr: &'a IRExpr, params: &ParamMap) -> Option<&'a st
         | IRExpr::Aggregate { .. }
         | IRExpr::AliasRef(_, _) => None,
     }
+}
+
+/// How an `update` may stage a column patch (issue #1264): the columns it
+/// leaves unread, what it returns for validation and what Lance writes.
+struct ColumnPatchPlan {
+    request: crate::table_store::UpdateMatchRequest,
+    /// The node's schema without the omitted columns, catalog order.
+    carried: SchemaRef,
+    /// `id` and the assigned columns, catalog order.
+    patch_columns: Vec<String>,
+}
+
+/// The column patch an update of `node_type` assigning `resolved` may stage,
+/// or `None` when the update must write whole rows: it assigns nothing or a
+/// Blob (Lance patches no Blob column), leaves no Blob or vector column
+/// unassigned, or a key or uniqueness group names an omitted column, whose
+/// values validation must read.
+fn column_patch_plan(
+    node_type: &omnigraph_compiler::catalog::NodeType,
+    schema: &SchemaRef,
+    resolved: &HashMap<String, Literal>,
+    id_column: &str,
+    rows_allowed: bool,
+) -> Result<Option<ColumnPatchPlan>> {
+    if resolved.is_empty()
+        || resolved
+            .keys()
+            .any(|name| node_type.blob_properties.contains(name))
+    {
+        return Ok(None);
+    }
+    let omitted = schema
+        .fields()
+        .iter()
+        .filter(|field| {
+            !resolved.contains_key(field.name())
+                && (node_type.blob_properties.contains(field.name())
+                    || matches!(field.data_type(), DataType::FixedSizeList(_, _)))
+        })
+        .map(|field| field.name().clone())
+        .collect::<Vec<_>>();
+    if omitted.is_empty()
+        || node_type
+            .key
+            .iter()
+            .chain(node_type.unique_constraints.iter())
+            .flatten()
+            .any(|column| omitted.contains(column))
+    {
+        return Ok(None);
+    }
+    let mut assigned = Vec::with_capacity(resolved.len());
+    for field in schema.fields() {
+        if let Some(value) = resolved.get(field.name()) {
+            let one = literal_to_typed_array(value, field.data_type(), 1)?;
+            let row_bytes = one.to_data().get_slice_memory_size().unwrap_or(0) as u64;
+            assigned.push((field.name().clone(), row_bytes));
+        }
+    }
+    let carried_indices = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| !omitted.contains(field.name()))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let carried = Arc::new(
+        schema
+            .project(&carried_indices)
+            .map_err(OmniError::arrow_internal)?,
+    );
+    let patch_columns = schema
+        .fields()
+        .iter()
+        .filter(|field| field.name() == id_column || resolved.contains_key(field.name()))
+        .map(|field| field.name().clone())
+        .collect();
+    Ok(Some(ColumnPatchPlan {
+        request: crate::table_store::UpdateMatchRequest {
+            id_column: id_column.to_string(),
+            assigned,
+            omitted,
+            rows_allowed,
+        },
+        carried,
+        patch_columns,
+    }))
+}
+
+/// `batches` with their columns in `schema`'s order, matched by name.
+fn rebind_by_name(schema: &SchemaRef, batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+    batches
+        .into_iter()
+        .map(|batch| {
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    batch.column_by_name(field.name()).cloned().ok_or_else(|| {
+                        OmniError::manifest_internal(format!(
+                            "update scan lacks column '{}'",
+                            field.name()
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            RecordBatch::try_new(schema.clone(), columns).map_err(OmniError::arrow_internal)
+        })
+        .collect()
 }
 
 /// Rebuild a matched batch, which lacks the Blobs it assigns, on `full_schema`
@@ -551,6 +710,8 @@ use super::staging::{MutationStaging, PendingMode};
 pub(super) struct CommittedStagedMutation {
     pub(super) committed: super::staging::CommittedMutation,
     lineage_intent: crate::db::manifest::LineageIntent,
+    /// The planner's document per validated table, for the receipt.
+    pub(super) plans: Vec<omnigraph_planner::Explain>,
 }
 
 /// Where a declaration's write lands, resolved from the parsed declaration
@@ -686,39 +847,33 @@ pub(super) async fn open_table_for_mutation(
     Ok((opened.handle, opened.full_path, opened.table_branch))
 }
 
-/// Build the committed-snapshot filter used to COUNT a delete statement's
-/// `affected_*`, excluding rows a prior delete statement on the same table
-/// already scheduled for removal in this query.
+/// The rows earlier delete statements of this query already scheduled on
+/// `table_key`: their row addresses, recorded at `version`, or `None` when no
+/// statement has touched the table. A statement skips them when it counts its
+/// `affected_*`, so overlapping statements count each row once and their
+/// counts sum to the union the combined staged delete removes. Matching by
+/// address rather than re-evaluating the earlier predicates puts no earlier
+/// statement's test into this scan's filter: a cascade's predicate lists every
+/// removed id (#1442), and a row an earlier predicate left null-valued was not
+/// matched, so it has no address and is not skipped (#1277).
 ///
-/// Deletes stage — they no longer inline-commit — so every statement in a
-/// delete-only query scans the same unchanged committed snapshot. Counting each
-/// predicate independently would double-count overlapping statements (the old
-/// inline path did not, because each delete committed before the next ran). The
-/// combined staged delete actually removes the UNION `p₁ ∪ p₂ ∪ …`; excluding
-/// the prior predicates here makes each statement contribute `|pₙ \ (p₁ ∪ …)|`,
-/// whose sum is exactly that distinct count. `base` (the original predicate) is
-/// still what gets recorded — only the count uses this exclusion.
-///
-/// LOAD-BEARING on D₂: this exclusion assumes the committed snapshot is
-/// invariant across the query's statements, which holds only because D₂
-/// (`enforce_no_mixed_destructive_constructive`) forbids mixing inserts/updates
-/// with deletes — so a delete-touched table never has pending writes that would
-/// shift what a later statement sees. If D₂ is ever relaxed, this dedup must be
-/// revisited (a later delete would then need to see prior in-query writes).
-///
-/// The exclusion uses `IS NOT TRUE`, not `NOT`, because of SQL three-valued
-/// logic: a prior predicate referencing a column that is NULL for some row
-/// (e.g. `age > 30` on a row with NULL `age`) evaluates to UNKNOWN, and
-/// `NOT UNKNOWN` is still UNKNOWN — which a `WHERE` treats as not-matched, so
-/// the row would be wrongly dropped from this statement's scan even though the
-/// prior delete never matched it (dropping it from `deleted_ids` skips its
-/// cascade, or — if it is the only match — leaves the node undeleted). Only
-/// rows a prior predicate matched as definitely TRUE should be excluded:
-/// `(prior) IS NOT TRUE` keeps both FALSE and UNKNOWN rows.
-fn dedup_delete_filter(base: &Expr, prior: &[Expr]) -> Expr {
-    match prior.iter().cloned().reduce(Expr::or) {
-        None => base.clone(),
-        Some(excluded) => base.clone().and(excluded.is_not_true()),
+/// LOAD-BEARING on D₂: every statement of a delete-only query reads the same
+/// committed snapshot, because `enforce_no_mixed_destructive_constructive`
+/// leaves a delete-touched table no pending writes, so one address names one
+/// row across statements. If D₂ is ever relaxed, this must be revisited.
+/// Addresses recorded at another version would name other rows, an internal
+/// contract failure as in `MutationStaging::record_deleted_row_addrs`.
+fn recorded_row_addrs<'a>(
+    recorded: &'a HashMap<String, (u64, RowAddrTreeMap)>,
+    table_key: &str,
+    version: u64,
+) -> Result<Option<&'a RowAddrTreeMap>> {
+    match recorded.get(table_key) {
+        None => Ok(None),
+        Some((recorded_version, addrs)) if *recorded_version == version => Ok(Some(addrs)),
+        Some((recorded_version, _)) => Err(OmniError::manifest_internal(format!(
+            "delete row addresses for '{table_key}' captured at versions {recorded_version} and {version}"
+        ))),
     }
 }
 
@@ -753,11 +908,9 @@ fn enforce_no_mixed_destructive_constructive(
     }
     if has_constructive && has_delete {
         return Err(OmniError::manifest(format!(
-            "mutation '{}' on the same query mixes inserts/updates and deletes; \
-             split into separate mutations: (1) inserts and updates, then (2) deletes. \
-             A query is deliberately constructive or destructive, not both, so its \
-             read-your-writes stays unambiguous; run the two on a branch and merge \
-             if you need them in one atomic commit.",
+            "mutation '{}' mixes deletes with inserts, upserts, replacements or updates. \
+             Each query must be constructive or destructive. Please split into separate mutations \
+             and run deletes last. To publish them together, run both on a branch and merge it.",
             ir.name
         )));
     }
@@ -779,6 +932,14 @@ decide_seam! {
     /// first writer here, commit a conflicting second writer, then prove the
     /// first attempt is discarded and validation is rerun from a fresh token.
     pub static MUTATION_POST_STAGE_PRE_EFFECT_GATE = ("mutation.post_stage_pre_effect_gate", Mutation, [Fail]);
+}
+
+decide_seam! {
+    /// After a mutation has executed and staged its rows in memory, before
+    /// validation judges them. Tests park a conditional writer here so another
+    /// writer publishes between its precondition check and its live `@card`
+    /// count (#1424).
+    pub static MUTATION_POST_EXECUTE_PRE_VALIDATE = ("mutation.post_execute_pre_validate", Mutation, [Fail]);
 }
 
 decide_seam! {
@@ -1040,30 +1201,127 @@ impl Session {
 }
 
 impl Omnigraph {
-    /// End-of-query validation for a constructive mutation: build the change-set
-    /// from the accumulated staging and run the unified evaluator (value/enum,
-    /// uniqueness incl. cross-version, edge-RI, cardinality) against committed
-    /// state. Read-your-writes is inherent — every same-query insert is already
-    /// in the change-set. Destructive queries (D2) stage no constructive batches,
-    /// so the change-set is empty and this is a no-op (deletes cascade).
+    /// End-of-query validation of a mutation: every staged table planned as an
+    /// upsert and every deleted-from table as a removal, judged against the
+    /// pinned base and, for `@card` (#298), the live branch; documents for the receipt.
     async fn validate_staged_mutation(
         &self,
         staging: &MutationStaging,
         txn: &crate::db::WriteTxn,
-    ) -> Result<()> {
-        // RI/uniqueness read the write's already-validated pinned base (`txn.base`),
-        // NOT a fresh `snapshot_for_branch` — per-table resolution must not add a
-        // schema-contract validation beyond capture + the pre-effect gate.
-        // Cardinality reads a fresh manifest-visible branch snapshot (the #298
-        // stale-handle fix) via `CommittedState::write`; it never follows an
-        // unpublished raw Lance HEAD or a not-yet-created first-touch ref.
-        let committed =
-            crate::validate::CommittedState::write(&txn.base, self, txn.branch.as_deref());
-        // `to_changeset` carries both constructive batches and the ids the delete
-        // ops captured from their own scans (`deleted_ids`), so the evaluator
-        // recounts the srcs a delete empties (`@card`) and sees removed rows for
-        // RI — the faithful change-set the merge path also builds.
-        crate::validate::validate_changeset(&staging.to_changeset(), &committed, &txn.catalog).await
+    ) -> Result<Vec<omnigraph_planner::Explain>> {
+        use crate::validate::load::{JudgedSide, RepeatRule, Report, WriteJudge};
+        use crate::validate::plan::{WriteTable, judgment_rank, plan_write};
+        use omnigraph_compiler::ir::{DeltaClass, WriteKind};
+        use omnigraph_planner::CommittedSide;
+
+        // A mixed table stages a single whole-row upsert. Its strict inserts
+        // must still be absent from the base, even if a later update replaced
+        // every one of their pending rows. Pure inserts already get this
+        // batched probe in the storage adapter.
+        for (table, keys) in &staging.strict_keys {
+            if staging.pending[table].mode == PendingMode::Upsert {
+                let path = &staging.paths[table];
+                let pinned = self
+                    .open_pinned_for_write(&path.full_path, &path.entry)
+                    .await?;
+                if let Some(id) = self
+                    .storage()
+                    .first_existing_id(
+                        &pinned,
+                        &keys.iter().cloned().collect::<Vec<_>>(),
+                        txn.catalog.system_columns,
+                    )
+                    .await?
+                {
+                    return Err(OmniError::key_conflict(table, id));
+                }
+            }
+        }
+        let mut tables: Vec<WriteTable> = staging
+            .pending
+            .iter()
+            .filter(|(_, pending)| !pending.batches.is_empty())
+            .map(|(table, pending)| WriteTable {
+                table: table.clone(),
+                delta: DeltaClass::Upsert,
+                rows: pending.batches.iter().map(|b| b.num_rows() as u64).sum(),
+                deleted_ids: Vec::new(),
+            })
+            .chain(
+                staging
+                    .deleted_ids
+                    .iter()
+                    .filter(|(_, ids)| !ids.is_empty())
+                    .map(|(table, ids)| WriteTable {
+                        table: table.clone(),
+                        delta: DeltaClass::Removal,
+                        rows: 0,
+                        deleted_ids: ids.clone(),
+                    }),
+            )
+            .collect();
+        if tables.is_empty() {
+            return Ok(Vec::new());
+        }
+        tables.sort_by(|a, b| judgment_rank(&a.table).cmp(&judgment_rank(&b.table)));
+        // The base pins exact table versions, which this write's own opens
+        // (`open_pinned_for_write`) already read through the shared session
+        // and the held-handle cache keyed by that pin; validation reads the
+        // same versions through them too, instead of a zero-capacity
+        // statement session, on which each validation's open of a table
+        // rereads its manifest and every index lookup rereads the manifest's
+        // index section.
+        let mut base = txn.base.clone();
+        base.set_read_caches(crate::db::manifest::SnapshotReadCaches {
+            session: self.read_caches().session.clone(),
+            handles: self.read_caches().handles.clone(),
+            table_wrapper: None,
+        });
+        let write_budget = staging.write_budget();
+        let batches: Vec<Vec<RecordBatch>> = tables
+            .iter()
+            .map(|table| staging.pending_batches(&table.table).to_vec())
+            .collect();
+        let (judged, plans): (Vec<_>, Vec<_>) = plan_write(
+            &base,
+            &txn.catalog,
+            WriteKind::Mutation,
+            CommittedSide::Live,
+            tables,
+            write_budget.bytes(),
+        )
+        .await?
+        .into_iter()
+        .unzip();
+        let judge = WriteJudge {
+            tables: judged,
+            committed: JudgedSide::Live {
+                base,
+                branch: txn.branch.clone(),
+                caller_head: txn.caller_expected_graph_head.clone(),
+            },
+            write_budget,
+            catalog: Arc::clone(&txn.catalog),
+            report: Report::First,
+            repeat: RepeatRule::for_write(WriteKind::Mutation),
+        };
+        let mut deleted = DeletedIdBudget::new(write_budget);
+        let mut admit_removed = |id: &str| deleted.retain(id);
+        let mut admit_retained = |_: &RecordBatch| Ok(());
+        judge
+            .judge_batches(
+                self,
+                batches,
+                &mut crate::validate::load::LoadAdmission {
+                    phase: None,
+                    bytes: None,
+                    reuse: None,
+                    removed: &mut admit_removed,
+                    retained: &mut admit_retained,
+                },
+            )
+            .await?;
+        Ok(plans)
     }
 
     async fn mutate_with_current_actor(
@@ -1079,47 +1337,35 @@ impl Omnigraph {
         write_budget: WriteBudget,
         route: &WriteRoute,
     ) -> Result<crate::MutationReceipt> {
-        const MAX_PRE_EFFECT_REPREPARES: usize = 32;
-
         // Resolve request-scoped values such as now() once so a safe
         // pre-effect retry does not change the logical input.
         let resolved_params = enrich_mutation_params(params)?;
-        for attempt in 0..=MAX_PRE_EFFECT_REPREPARES {
-            let mut retryable = false;
-            match self
-                .mutate_one_attempt(
-                    branch,
-                    query_source,
-                    query_name,
-                    &resolved_params,
-                    actor_id,
-                    expected_head,
-                    stage_write_concurrency,
-                    history_release_bytes,
-                    attempt == 0,
-                    &mut retryable,
-                    write_budget,
-                    route,
-                )
-                .await
-            {
-                Err(err)
-                    if retryable
-                        && err.is_read_set_changed()
-                        && attempt < MAX_PRE_EFFECT_REPREPARES =>
-                {
-                    tracing::debug!(
-                        attempt = attempt + 1,
-                        branch,
-                        "prepared mutation authority changed before effects; repreparing"
-                    );
-                    crate::instrumentation::record_mutation_reprepare();
-                    self.refresh_coordinator_only().await?;
+        let mut reprepares =
+            crate::db::reprepare::PreEffectReprepares::begin(self, Some(branch), "mutation");
+        loop {
+            let first_attempt = reprepares.is_first();
+            let result = crate::db::write_queue::preparing(self.mutate_one_attempt(
+                branch,
+                query_source,
+                query_name,
+                &resolved_params,
+                actor_id,
+                expected_head,
+                stage_write_concurrency,
+                history_release_bytes,
+                first_attempt,
+                write_budget,
+                route,
+                reprepares.attempt(),
+            ))
+            .await;
+            match result {
+                Err(err) if reprepares.may_prepare_again(&err) => {
+                    reprepares.prepare_again().await?;
                 }
                 result => return result,
             }
         }
-        unreachable!("bounded mutation retry loop always returns")
     }
 
     async fn mutate_one_attempt(
@@ -1133,9 +1379,9 @@ impl Omnigraph {
         stage_write_concurrency: usize,
         history_release_bytes: HistoryReleaseBytes,
         first_attempt: bool,
-        retryable: &mut bool,
         write_budget: WriteBudget,
         route: &WriteRoute,
+        attempt: &mut crate::db::reprepare::WriteAttempt,
     ) -> Result<crate::MutationReceipt> {
         let requested = Self::normalize_branch_name(branch)?;
         let addressed = requested.as_deref().unwrap_or("main").to_string();
@@ -1189,7 +1435,24 @@ impl Omnigraph {
         // Lower + validate up front so the touched-dataset set is known before
         // execution. A lowering/validation error returns exactly as it did
         // when this happened inside execute_named_mutation.
-        let ir = self.lower_named_mutation(&txn.catalog, query_source, query_name)?;
+        // Sparse upserts, updates and deletes depend on the captured rows.
+        // Only pure creates and replacements can cross an identity change. A query that no longer
+        // lowers is judged as one that selects rows, so a schema changed under
+        // a later attempt is reported as that change.
+        let lowered = self.lower_named_mutation(&txn.catalog, query_source, query_name);
+        let selects_rows = lowered.as_ref().map_or(true, |ir| {
+            !ir.ops.iter().all(|op| {
+                matches!(
+                    op,
+                    MutationOpIR::Insert {
+                        mode: InsertMode::Insert | InsertMode::Replace,
+                        ..
+                    }
+                )
+            })
+        });
+        attempt.admit(&txn, selects_rows)?;
+        let ir = lowered?;
         debug_assert!(
             route.agrees_with(&ir.write_mode),
             "the lowered write mode {:?} disagrees with the pre-parsed route",
@@ -1197,14 +1460,6 @@ impl Omnigraph {
         );
         fill_declared_params(&mut resolved_params, &ir.params)?;
         validate_params(&resolved_params, &ir.params)?;
-        // Only an insert-only mutation is safe to replay automatically after a
-        // pre-effect authority mismatch. Update/Delete keep strict caller-visible
-        // `ReadSetChanged`; replaying their stale read-modify-write plan would be
-        // a semantic rebase rather than a fresh execution contract.
-        *retryable = ir
-            .ops
-            .iter()
-            .all(|op| matches!(op, MutationOpIR::Insert { .. }));
 
         let exec_result = self
             .execute_named_mutation(
@@ -1219,6 +1474,13 @@ impl Omnigraph {
         match exec_result {
             Err(e) => Err(e),
             Ok(total) if staging.is_empty() => {
+                if !self.unpublished_view_is_current(&txn).await? {
+                    return Err(OmniError::manifest_read_set_changed(
+                        format!("manifest_version:{addressed}"),
+                        Some(txn.manifest_probe.captured().version.to_string()),
+                        None,
+                    ));
+                }
                 if txn.caller_expected_graph_head.is_some() {
                     fail(&MUTATION_POST_NO_EFFECT_PRE_GATE)?;
                     // A no-op has no table transaction, so it never reaches
@@ -1227,30 +1489,37 @@ impl Omnigraph {
                     // ordering as effectful writes (shared permit — this pass
                     // only reads the accepted view), revalidate the complete
                     // authority and map a moved caller head to terminal 412.
-                    let _schema_permit = self.write_queue().acquire_schema_shared().await;
-                    let _branch_guard = self
-                        .write_queue()
-                        .acquire_branch(requested.as_deref())
-                        .await;
+                    let _gates = match attempt.admitted_gates()? {
+                        Some(held) => held,
+                        None => {
+                            self.write_queue()
+                                .acquire_branch_write_gates(requested.as_deref())
+                                .await?
+                        }
+                    };
                     self.revalidate_write_txn(&txn).await?;
                 }
                 Ok(crate::MutationReceipt {
                     result: total,
                     commit: None,
                     branch: addressed,
+                    plans: Vec::new(),
                 })
             }
             Ok(total) => {
-                let committed = self
+                fail(&MUTATION_POST_EXECUTE_PRE_VALIDATE)?;
+                let mut committed = self
                     .commit_staged_mutation(
                         staging,
                         &txn,
                         actor_id,
                         stage_write_concurrency,
                         history_release_bytes,
+                        attempt,
                     )
                     .await?;
-                let publication = route.publication(&txn)?;
+                let plans = std::mem::take(&mut committed.plans);
+                let publication = route.publication(&txn).map_err(OmniError::unpublished)?;
                 let commit = self
                     .publish_committed_mutation(committed, &txn, actor_id, publication)
                     .await?;
@@ -1258,6 +1527,7 @@ impl Omnigraph {
                     result: total,
                     commit: Some(commit),
                     branch: addressed,
+                    plans,
                 })
             }
         }
@@ -1275,20 +1545,32 @@ impl Omnigraph {
         actor_id: Option<&str>,
         stage_write_concurrency: usize,
         history_release_bytes: HistoryReleaseBytes,
+        attempt: &mut crate::db::reprepare::WriteAttempt,
     ) -> Result<CommittedStagedMutation> {
         let requested = txn.branch.as_deref();
-        self.validate_staged_mutation(&staging, txn).await?;
-        let staged = staging
-            .stage_all_with_concurrency(self, requested, stage_write_concurrency)
-            .await?;
-        fail(&MUTATION_POST_STAGE_PRE_EFFECT_GATE)?;
+        let plans = self.validate_staged_mutation(&staging, txn).await?;
+        // From the first staged file to the publisher call, every durable
+        // effect is a fresh file or a detached version no manifest names: a
+        // failure here is definite (`Unpublished`), whatever its cause, and a
+        // server must not treat it as an outcome it cannot establish.
+        let (staged, early) = futures::join!(
+            staging.stage_all_with_concurrency(self, requested, stage_write_concurrency),
+            self.early_revalidation(txn),
+        );
+        let staged = staged.map_err(OmniError::unpublished)?;
+        fail(&MUTATION_POST_STAGE_PRE_EFFECT_GATE).map_err(OmniError::unpublished)?;
         let lineage_intent = self
             .new_lineage_intent_for_branch(requested, actor_id, history_release_bytes)
-            .await?;
-        let committed = staged.commit_all(self, requested, txn).await?;
+            .await
+            .map_err(OmniError::unpublished)?;
+        let committed = staged
+            .commit_all(self, requested, txn, early, attempt)
+            .await
+            .map_err(OmniError::unpublished)?;
         Ok(CommittedStagedMutation {
             committed,
             lineage_intent,
+            plans,
         })
     }
 
@@ -1308,9 +1590,14 @@ impl Omnigraph {
                     expected_versions,
                     detached: _,
                     gates: _held_gates,
+                    carried_txn,
                 },
             lineage_intent,
+            plans: _,
         } = committed;
+        // A write carried over row-preserving publications publishes on the
+        // head it was re-anchored on.
+        let txn = carried_txn.as_ref().unwrap_or(txn);
         // `_held_gates` holds the shared schema permit, branch effect gate,
         // and sorted table gates acquired by `commit_all`. They remain held
         // through manifest publication, covering the complete same-process
@@ -1322,10 +1609,11 @@ impl Omnigraph {
         // failure here leaves the graph unchanged and the detached versions as
         // reclaimable garbage. See
         // `tests/failpoints.rs::finalize_publisher_residual_does_not_drift_untouched_tables`.
-        fail(&MUTATION_POST_FINALIZE_PRE_PUBLISHER)?;
+        fail(&MUTATION_POST_FINALIZE_PRE_PUBLISHER).map_err(OmniError::unpublished)?;
         // RFC 0067: every effect is a detached commit of its pinned base, so a
         // publish failure leaves the graph unchanged; the error is returned as
-        // is (a moved head is `ReadSetChanged`).
+        // is (a moved head is `ReadSetChanged`). The publisher alone decides
+        // between a definite loss and an outcome it could not read back.
         self.commit_updates_on_branch_with_expected(
             txn.branch.as_deref(),
             &updates,
@@ -1380,20 +1668,64 @@ impl Omnigraph {
         txn: &crate::db::WriteTxn,
     ) -> Result<MutationResult> {
         let mut total = MutationResult::default();
+        // The node tables exactly one statement of this mutation writes. Only
+        // there may an `update` or `upsert` stage a column patch. Its batch omits
+        // the unassigned Blob and vector columns, so no other write to the
+        // table can join it in the one keyed write the table stages.
+        let mut writes_per_node_type: HashMap<&str, usize> = HashMap::new();
+        for op in &ir.ops {
+            if let MutationOpIR::Insert {
+                target: MutationTarget::Node { type_name },
+                ..
+            }
+            | MutationOpIR::Update {
+                target: MutationTarget::Node { type_name },
+                ..
+            }
+            | MutationOpIR::Delete {
+                target: MutationTarget::Node { type_name },
+                ..
+            } = op
+            {
+                *writes_per_node_type.entry(type_name.as_str()).or_default() += 1;
+            }
+        }
         for op in &ir.ops {
             let result = match op {
                 MutationOpIR::Insert {
+                    mode,
                     target,
                     assignments,
                 } => {
-                    self.execute_insert(target, assignments, params, branch, staging, txn)
-                        .await?
+                    let sole_node_write = matches!(target,
+                        MutationTarget::Node { type_name }
+                            if writes_per_node_type.get(type_name.as_str()) == Some(&1));
+                    Box::pin(self.execute_insert(
+                        *mode,
+                        target,
+                        assignments,
+                        params,
+                        branch,
+                        staging,
+                        txn,
+                        sole_node_write,
+                    ))
+                    .await?
                 }
                 MutationOpIR::Update {
                     target,
                     assignments,
                     predicate,
                 } => {
+                    let sole_write = matches!(
+                        target,
+                        MutationTarget::Node { type_name }
+                            if writes_per_node_type.get(type_name.as_str()) == Some(&1)
+                    );
+                    // A mutation that writes no other table: only there is
+                    // the update's own write budget not shared, so only there
+                    // may a cheaper row rewrite carry payload a patch would not.
+                    let only_write = ir.ops.len() == 1;
                     self.execute_update(
                         target,
                         assignments,
@@ -1402,6 +1734,8 @@ impl Omnigraph {
                         branch,
                         staging,
                         txn,
+                        sole_write,
+                        only_write,
                     )
                     .await?
                 }
@@ -1418,15 +1752,18 @@ impl Omnigraph {
 
     async fn execute_insert(
         &self,
+        mode: InsertMode,
         target: &MutationTarget,
         assignments: &[IRAssignment],
         params: &ParamMap,
         branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
+        sole_node_write: bool,
     ) -> Result<MutationResult> {
         let catalog = &txn.catalog;
-        match target {
+        let verb = mode.as_str();
+        let (table_key, schema, resolved, blob_props, id, keyed, result) = match target {
             MutationTarget::Node { type_name } => {
                 let node_type = catalog.node_types.get(type_name).ok_or_else(|| {
                     OmniError::manifest_internal(format!(
@@ -1441,7 +1778,7 @@ impl Omnigraph {
                     for key_prop in key_properties {
                         let key_literal = resolved.get(key_prop).ok_or_else(|| {
                             OmniError::manifest(format!(
-                                "insert missing @key property '{}'",
+                                "{verb} missing @key property '{}'",
                                 key_prop
                             ))
                         })?;
@@ -1462,47 +1799,24 @@ impl Omnigraph {
                             [key] => format!("@key property '{key}'"),
                             _ => format!("@key properties ({})", key_properties.join(", ")),
                         };
-                        OmniError::manifest(format!("insert {key_description} cannot contain null"))
+                        OmniError::manifest(format!("{verb} {key_description} cannot contain null"))
                     })?
                 } else {
                     crate::dst_ids::new_ulid().to_string()
                 };
 
-                let batch = build_insert_batch(
-                    &schema,
-                    &id,
-                    &resolved,
-                    &blob_props,
-                    catalog.system_columns,
-                    staging.write_budget(),
-                )?;
-                let has_key = node_type.key.is_some();
-                let table_key = format!("node:{}", type_name);
-                let insert_kind = if has_key {
-                    crate::db::MutationOpKind::Merge
-                } else {
-                    crate::db::MutationOpKind::Insert
-                };
-                let (_ds, _full_path, _table_branch) = open_table_for_mutation(
-                    self,
-                    staging,
-                    branch,
-                    &table_key,
-                    insert_kind,
-                    Some(txn),
+                (
+                    format!("node:{type_name}"),
+                    schema,
+                    resolved,
+                    blob_props,
+                    id,
+                    node_type.key.is_some(),
+                    MutationResult {
+                        affected_nodes: 1,
+                        affected_edges: 0,
+                    },
                 )
-                .await?;
-                let mode = if has_key {
-                    PendingMode::Upsert
-                } else {
-                    PendingMode::StrictInsert
-                };
-                staging.append_batch(&table_key, schema, mode, batch)?;
-
-                Ok(MutationResult {
-                    affected_nodes: 1,
-                    affected_edges: 0,
-                })
             }
             MutationTarget::Edge { type_name } => {
                 let edge_type = catalog.edge_types.get(type_name).ok_or_else(|| {
@@ -1530,7 +1844,7 @@ impl Omnigraph {
                                 ))
                             } else {
                                 OmniError::manifest(format!(
-                                    "insert missing @key property '{}'",
+                                    "{verb} missing @key property '{}'",
                                     assignment
                                 ))
                             }
@@ -1549,7 +1863,7 @@ impl Omnigraph {
                     }
                     crate::loader::canonical_key_id(&typed_keys, 0)?.ok_or_else(|| {
                         OmniError::manifest(format!(
-                            "insert @key properties ({}) cannot contain null",
+                            "{verb} @key properties ({}) cannot contain null",
                             key_columns.join(", ")
                         ))
                     })?
@@ -1557,45 +1871,191 @@ impl Omnigraph {
                     crate::dst_ids::new_ulid().to_string()
                 };
 
-                let batch = build_insert_batch(
-                    &schema,
-                    &id,
-                    &resolved,
-                    &blob_props,
-                    catalog.system_columns,
-                    staging.write_budget(),
-                )?;
-                let has_key = edge_type.key.is_some();
-                let table_key = format!("edge:{}", type_name);
-                let insert_kind = if has_key {
-                    crate::db::MutationOpKind::Merge
-                } else {
-                    crate::db::MutationOpKind::Insert
-                };
-                let (_handle, _full_path, _table_branch) = open_table_for_mutation(
-                    self,
-                    staging,
-                    branch,
-                    &table_key,
-                    insert_kind,
-                    Some(txn),
+                (
+                    format!("edge:{type_name}"),
+                    schema,
+                    resolved,
+                    blob_props,
+                    id,
+                    edge_type.key.is_some(),
+                    MutationResult {
+                        affected_nodes: 0,
+                        affected_edges: 1,
+                    },
                 )
-                .await?;
-                let mode = if has_key {
-                    PendingMode::Upsert
-                } else {
-                    PendingMode::StrictInsert
-                };
-                staging.append_batch(&table_key, schema, mode, batch)?;
-
-                self.invalidate_graph_index().await;
-
-                Ok(MutationResult {
-                    affected_nodes: 0,
-                    affected_edges: 1,
-                })
+            }
+        };
+        let system = catalog.system_columns;
+        let (op, pending) = match mode {
+            InsertMode::Insert => (crate::db::MutationOpKind::Insert, PendingMode::StrictInsert),
+            InsertMode::Upsert | InsertMode::Replace => {
+                (crate::db::MutationOpKind::Merge, PendingMode::Upsert)
+            }
+        };
+        open_table_for_mutation(self, staging, branch, &table_key, op, Some(txn)).await?;
+        if keyed && mode == InsertMode::Insert {
+            // For pure inserts the set is the entire pending key space.
+            // Only a mixed table can also contain a non-strict pending row.
+            if !staging
+                .strict_keys
+                .entry(table_key.clone())
+                .or_default()
+                .insert(id.clone())
+                || (staging
+                    .pending
+                    .get(&table_key)
+                    .is_some_and(|p| p.mode == PendingMode::Upsert)
+                    && super::upsert::pending_row(
+                        staging.pending_batches(&table_key),
+                        system.id,
+                        &id,
+                    )?
+                    .is_some())
+            {
+                return Err(OmniError::key_conflict(&table_key, id));
             }
         }
+
+        // A single statement against a matched node can use exactly the
+        // column patch a targeted update uses. In particular a narrow write
+        // need never fetch a carried Blob or rewrite a stored reference.
+        if mode == InsertMode::Upsert
+            && sole_node_write
+            && let MutationTarget::Node { type_name } = target
+            && let Some(plan) = column_patch_plan(
+                &catalog.node_types[type_name],
+                &schema,
+                &resolved,
+                system.id,
+                false,
+            )?
+        {
+            let path = &staging.paths[&table_key];
+            let pinned = self
+                .open_pinned_for_write(&path.full_path, &path.entry)
+                .await?;
+            let budget = PendingScanBudget::new(
+                &table_key,
+                staging.pending_resource_usage(&table_key)?,
+                staging.write_budget(),
+            );
+            let matches = self
+                .storage()
+                .scan_update_matches(
+                    &pinned,
+                    &plan.request,
+                    id_in_list_expr(std::slice::from_ref(&id), system.id),
+                    budget,
+                )
+                .await?;
+            if matches.batches.iter().any(|b| b.num_rows() != 0) {
+                let patch = matches.mode == crate::table_store::UpdateWriteMode::ColumnPatch;
+                let carried = if patch { &plan.carried } else { &schema };
+                let matched = concat_match_batches_to_schema(
+                    carried,
+                    rebind_by_name(carried, matches.batches)?,
+                )?;
+                let updated = apply_assignments(
+                    carried,
+                    &matched,
+                    &resolved,
+                    &blob_props,
+                    staging.write_budget(),
+                )?;
+                if patch {
+                    staging.append_column_patch(&table_key, updated, plan.patch_columns)?;
+                } else {
+                    staging.upsert_statement_batch(&table_key, schema, pending, updated, system)?;
+                }
+                return Ok(result);
+            }
+            // A miss needs an ordinary complete insert, including required
+            // checks. It never takes a second probe to resolve omissions.
+            let batch = build_insert_batch(
+                &schema,
+                &id,
+                &resolved,
+                &blob_props,
+                system,
+                staging.write_budget(),
+            )?;
+            staging.upsert_statement_batch(&table_key, schema, pending, batch, system)?;
+            return Ok(result);
+        }
+
+        let batch = if mode == InsertMode::Upsert {
+            let supplied = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    let name = field.name();
+                    let provided = name == system.id
+                        || (matches!(target, MutationTarget::Edge { .. })
+                            && (name == system.src || name == system.dst))
+                        || resolved.contains_key(name);
+                    BooleanArray::from(vec![provided])
+                })
+                .collect::<Vec<_>>();
+            let fields = schema
+                .fields()
+                .iter()
+                .zip(&supplied)
+                .map(|(field, mask)| {
+                    if mask.value(0) || field.is_nullable() {
+                        field.clone()
+                    } else {
+                        Arc::new(field.as_ref().clone().with_nullable(true))
+                    }
+                })
+                .collect::<Vec<_>>();
+            let input = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+            let batch = build_insert_batch(
+                &input,
+                &id,
+                &resolved,
+                &blob_props,
+                system,
+                staging.write_budget(),
+            )?;
+            let filled = if supplied.iter().all(|mask| mask.value(0)) {
+                batch
+            } else if let Some(row) =
+                super::upsert::pending_row(staging.pending_batches(&table_key), system.id, &id)?
+            {
+                super::upsert::overlay(batch, &supplied, system.id, &[row])?
+            } else {
+                let budget = PendingScanBudget::new(
+                    &table_key,
+                    staging.pending_resource_usage(&table_key)?,
+                    staging.write_budget(),
+                );
+                super::upsert::fill_rows(self, txn, &table_key, batch, &supplied, budget).await?
+            };
+            for (field, column) in schema.fields().iter().zip(filled.columns()) {
+                if !field.is_nullable() && column.null_count() != 0 {
+                    return Err(OmniError::manifest(format!(
+                        "missing required property '{}' on new {table_key}",
+                        field.name()
+                    )));
+                }
+            }
+            RecordBatch::try_new(schema.clone(), filled.columns().to_vec())
+                .map_err(OmniError::arrow_internal)?
+        } else {
+            build_insert_batch(
+                &schema,
+                &id,
+                &resolved,
+                &blob_props,
+                system,
+                staging.write_budget(),
+            )?
+        };
+        staging.upsert_statement_batch(&table_key, schema, pending, batch, system)?;
+        if matches!(target, MutationTarget::Edge { .. }) {
+            self.invalidate_graph_index_for([table_key.as_str()]).await;
+        }
+        Ok(result)
     }
 
     async fn execute_update(
@@ -1607,6 +2067,8 @@ impl Omnigraph {
         branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
+        sole_write: bool,
+        only_write: bool,
     ) -> Result<MutationResult> {
         let catalog = &txn.catalog;
         let type_name = match target {
@@ -1685,6 +2147,123 @@ impl Omnigraph {
         // Update is a STRICT op, so collapse #1 never skips its open — the
         // handle is always `Some` (and it's needed for the committed scan below).
         let ds = handle.expect("strict Update op always opens its dataset");
+        // As for a delete: a `<key> = v` conjunct also selects the derived
+        // `id = v`, so with an id BTREE the match scan narrows through the
+        // index instead of reading the key column of every fragment.
+        let pred_expr = match key_id_conjunct(self, &ds, type_name, predicate, params, txn).await? {
+            Some(id_conjunct) => pred_expr.and(id_conjunct),
+            None => pred_expr,
+        };
+
+        if let Some(plan) = sole_write
+            .then(|| {
+                column_patch_plan(
+                    node_type,
+                    &schema,
+                    &resolved,
+                    catalog.system_columns.id,
+                    only_write,
+                )
+            })
+            .transpose()?
+            .flatten()
+        {
+            if !staging.pending_batches(&table_key).is_empty() {
+                return Err(OmniError::manifest_internal(format!(
+                    "the sole update of '{table_key}' found pending rows"
+                )));
+            }
+            let budget = PendingScanBudget::new(
+                &table_key,
+                staging.pending_resource_usage(&table_key)?,
+                staging.write_budget(),
+            );
+            // Boxed: the scan's state would otherwise widen every mutation
+            // future that holds an update.
+            let matches =
+                Box::pin(
+                    self.storage()
+                        .scan_update_matches(&ds, &plan.request, pred_expr, budget),
+                )
+                .await?;
+            let affected_count = matches.batches.iter().map(RecordBatch::num_rows).sum();
+            tracing::debug!(
+                table = %table_key,
+                mode = ?matches.mode,
+                cost = ?matches.cost,
+                patch_bytes = matches.cost.patch_bytes() as u64,
+                rows_bytes = matches.cost.rows_bytes() as u64,
+                "update write mode"
+            );
+            if affected_count == 0 {
+                return Ok(MutationResult {
+                    affected_nodes: 0,
+                    affected_edges: 0,
+                });
+            }
+            // The patch: the carried columns of `batches` (whole rows hold
+            // them too) with the assigned values.
+            let stage_patch =
+                |staging: &mut MutationStaging, batches: Vec<RecordBatch>| -> Result<()> {
+                    let matched = concat_match_batches_to_schema(
+                        &plan.carried,
+                        rebind_by_name(&plan.carried, batches)?,
+                    )?;
+                    let updated = apply_assignments(
+                        &plan.carried,
+                        &matched,
+                        &resolved,
+                        &blob_props,
+                        staging.write_budget(),
+                    )?;
+                    staging.append_column_patch(&table_key, updated, plan.patch_columns.clone())
+                };
+            match matches.mode {
+                crate::table_store::UpdateWriteMode::ColumnPatch => {
+                    stage_patch(staging, matches.batches)?;
+                }
+                crate::table_store::UpdateWriteMode::Rows => {
+                    let matched = concat_match_batches_to_schema(
+                        &schema,
+                        rebind_by_name(&schema, matches.batches)?,
+                    )?;
+                    let updated = apply_assignments(
+                        &schema,
+                        &matched,
+                        &resolved,
+                        &blob_props,
+                        staging.write_budget(),
+                    )?;
+                    let updated_schema = updated.schema();
+                    // A refused row rewrite takes the patch, so admission
+                    // never depends on the mode (`append_batch` refuses before
+                    // it stages anything). This is the one decision over the
+                    // final batch, assignments applied: the scan's descriptor
+                    // check and trial account only stop early, to skip payload
+                    // reads and to bound the rows held while they are built,
+                    // and both start from this staging's usage
+                    // (`pending_resource_usage`) and charge the same
+                    // `write_batch_bytes`. `UpdateRowsOverBudget` in the DST
+                    // storage-cost golden pins this path's cost.
+                    match staging.upsert_statement_batch(
+                        &table_key,
+                        updated_schema,
+                        PendingMode::Upsert,
+                        updated,
+                        catalog.system_columns,
+                    ) {
+                        Err(OmniError::ResourceLimitExceeded { .. }) => {
+                            stage_patch(staging, vec![matched])?;
+                        }
+                        result => result?,
+                    }
+                }
+            }
+            return Ok(MutationResult {
+                affected_nodes: affected_count,
+                affected_edges: 0,
+            });
+        }
 
         // Scan committed via Lance + apply the same predicate to pending
         // batches via DataFusion `MemTable` (read-your-writes for prior ops in
@@ -1729,7 +2308,7 @@ impl Omnigraph {
                     pending_schema,
                     Some(pred_expr),
                     Some(catalog.system_columns.id),
-                    &assigned_blobs,
+                    crate::storage_layer::PendingProjection::ReplaceBlobs(&assigned_blobs),
                     scan_budget,
                 )
                 .await?
@@ -1755,13 +2334,17 @@ impl Omnigraph {
         )?;
         // Validation (value/enum/unique) runs end-of-query via the evaluator.
 
-        // Accumulate the updated batch into the Merge-mode pending stream.
-        // The accumulator may now contain entries with the same id as a
-        // prior insert or update on this table; `MutationStaging::finalize`
-        // dedupes by id (last-occurrence wins) before issuing the single
-        // `stage_merge_insert` call at end-of-query.
+        // Accumulate the updated batch into the Merge-mode pending stream,
+        // replacing the pending version of every id it rewrites, so the next
+        // statement's scan sees one version per entity (issue #925).
         let updated_schema = updated.schema();
-        staging.append_batch(&table_key, updated_schema, PendingMode::Upsert, updated)?;
+        staging.upsert_statement_batch(
+            &table_key,
+            updated_schema,
+            PendingMode::Upsert,
+            updated,
+            catalog.system_columns,
+        )?;
 
         Ok(MutationResult {
             affected_nodes: affected_count,
@@ -1819,14 +2402,28 @@ impl Omnigraph {
         // Delete is a STRICT op, so collapse #1 never skips its open.
         let ds = handle.expect("strict Delete op always opens its dataset");
 
-        let scan_filter =
-            dedup_delete_filter(&pred_expr, staging.recorded_delete_predicates(&table_key));
-        let deleted_ids = scan_deleted_ids(
+        // A `<key> = v` conjunct on a single String key also selects the
+        // derived `id = v`, so with an id BTREE the scan narrows through
+        // the index instead of reading the key column of every fragment.
+        // The recorded predicate stays the written one.
+        let scan_predicate =
+            match key_id_conjunct(self, &ds, type_name, predicate, params, txn).await? {
+                Some(id_conjunct) => pred_expr.clone().and(id_conjunct),
+                None => pred_expr.clone(),
+            };
+        // A row an earlier delete statement on this table already matched is
+        // skipped by its recorded row address, so it is counted once.
+        let mut deleted_ids = Vec::new();
+        let mut deleted_addrs = RowAddrTreeMap::new();
+        scan_deleted_ids(
             self,
             &ds,
             txn.catalog.system_columns.id,
-            scan_filter,
+            DeletedRowsRead::filtered(scan_predicate),
+            recorded_row_addrs(&staging.deleted_row_addrs, &table_key, ds.version())?,
             &mut staging.deleted_id_budget,
+            &mut deleted_ids,
+            &mut deleted_addrs,
         )
         .await?;
 
@@ -1848,8 +2445,10 @@ impl Omnigraph {
         // path/version/op-kind via `ensure_path`.
         fail(&MUTATION_DELETE_NODE_PRE_PRIMARY_DELETE)?;
         staging.record_delete(&table_key, pred_expr.clone());
+        staging.record_deleted_row_addrs(&table_key, ds.version(), deleted_addrs)?;
 
         let mut affected_edges = 0usize;
+        let mut cascaded_edge_tables: Vec<String> = Vec::new();
 
         let edge_info: Vec<(String, String, String)> = txn
             .catalog
@@ -1859,21 +2458,22 @@ impl Omnigraph {
             .collect();
 
         for (edge_name, from_type, to_type) in &edge_info {
-            let mut cascade_filters = Vec::new();
+            let mut endpoints = Vec::new();
             if from_type == type_name {
-                cascade_filters.push(id_in_list_expr(
-                    &deleted_ids,
-                    txn.catalog.system_columns.src,
-                ));
+                endpoints.push(txn.catalog.system_columns.src);
             }
             if to_type == type_name {
-                cascade_filters.push(id_in_list_expr(
-                    &deleted_ids,
-                    txn.catalog.system_columns.dst,
-                ));
+                endpoints.push(txn.catalog.system_columns.dst);
             }
-            let Some(cascade_filter) = cascade_filters.into_iter().reduce(Expr::or) else {
+            if endpoints.is_empty() {
                 continue;
+            }
+            let probed = |column: &str| -> &[String] {
+                if endpoints.contains(&column) {
+                    &deleted_ids
+                } else {
+                    &[]
+                }
             };
 
             let edge_table_key = format!("edge:{}", edge_name);
@@ -1889,45 +2489,95 @@ impl Omnigraph {
             // Delete is a STRICT op, so collapse #1 never skips its open.
             let edge_ds = edge_handle.expect("strict Delete op always opens its dataset");
 
-            // `affected_edges` was the post-inline-commit `deleted_rows`; with
-            // staged deletes the rows aren't removed until end-of-query, so
-            // count the matching committed edges now. Exact under D₂ (no staged
-            // inserts can add matches mid-query), and bounded by the cascade
-            // working set. Exclude edges a prior delete statement (a prior
-            // cascade, or an explicit edge delete) on this table already
-            // scheduled, so an edge incident to two deleted nodes — or matched
-            // by both a cascade and an explicit `delete <Edge>` — is counted
-            // once. Record the ORIGINAL cascade filter (the combined staged
-            // delete removes the union); skip only when nothing NEW matches.
-            let count_filter = dedup_delete_filter(
-                &cascade_filter,
-                staging.recorded_delete_predicates(&edge_table_key),
+            // `affected_edges` counts the committed edges the cascade removes;
+            // the staged delete removes them at end-of-query. Exact under D₂
+            // (no staged inserts can add matches mid-query). The removed node
+            // ids are read through `RemovalEdgeReads`: pushed in bounded
+            // chunks where an index answers them, matched in memory on the
+            // fragments it leaves uncovered, never one filter over every id
+            // copied per fragment (#1442). An edge that two reads find, or
+            // that an earlier delete statement on this table (a prior cascade
+            // or an explicit `delete <Edge>`) already scheduled, is skipped by
+            // its row address, so it is counted once. Scan (not count) the
+            // removed edge ids so validation recounts the OTHER endpoint's
+            // @card after the cascade; `len()` is the affected count.
+            let mut matched_ids = Vec::new();
+            let mut matched_addrs = RowAddrTreeMap::new();
+            let (src, dst) = (
+                txn.catalog.system_columns.src,
+                txn.catalog.system_columns.dst,
             );
-            // Scan (not count) the cascade-removed edge ids so validation
-            // recounts the OTHER endpoint's @card after the cascade; `len()` is
-            // the affected count.
-            let matched_ids = scan_deleted_ids(
-                self,
-                &edge_ds,
-                txn.catalog.system_columns.id,
-                count_filter,
-                &mut staging.deleted_id_budget,
+            let reads = crate::validate::RemovalEdgeReads::plan(
+                edge_ds.dataset(),
+                (src, probed(src)),
+                (dst, probed(dst)),
             )
             .await?;
+            let scheduled = recorded_row_addrs(
+                &staging.deleted_row_addrs,
+                &edge_table_key,
+                edge_ds.version(),
+            )?;
+            for filter in reads.probe_filters() {
+                scan_deleted_ids(
+                    self,
+                    &edge_ds,
+                    txn.catalog.system_columns.id,
+                    DeletedRowsRead {
+                        filter: Some(filter),
+                        fragments: reads.probe_fragments(),
+                        matcher: None,
+                    },
+                    scheduled,
+                    &mut staging.deleted_id_budget,
+                    &mut matched_ids,
+                    &mut matched_addrs,
+                )
+                .await?;
+            }
+            if let Some((fragments, matcher)) = reads.matched() {
+                scan_deleted_ids(
+                    self,
+                    &edge_ds,
+                    txn.catalog.system_columns.id,
+                    DeletedRowsRead {
+                        filter: None,
+                        fragments: Some(fragments),
+                        matcher: Some(&matcher),
+                    },
+                    scheduled,
+                    &mut staging.deleted_id_budget,
+                    &mut matched_ids,
+                    &mut matched_addrs,
+                )
+                .await?;
+            }
             let matched = matched_ids.len();
             affected_edges += matched;
 
             if matched > 0 {
+                // The staged delete removes exactly the recorded addresses;
+                // the predicate is the transaction's recorded text.
+                let cascade_filter = endpoints
+                    .iter()
+                    .map(|column| id_in_list_expr(&deleted_ids, column))
+                    .reduce(Expr::or)
+                    .expect("a cascade has at least one endpoint");
+                cascaded_edge_tables.push(edge_table_key.clone());
                 staging.record_deleted_ids(&edge_table_key, matched_ids);
                 staging.record_delete(&edge_table_key, cascade_filter);
+                staging.record_deleted_row_addrs(
+                    &edge_table_key,
+                    edge_ds.version(),
+                    matched_addrs,
+                )?;
             }
         }
 
         staging.record_deleted_ids(&table_key, deleted_ids);
 
-        if affected_edges > 0 {
-            self.invalidate_graph_index().await;
-        }
+        self.invalidate_graph_index_for(cascaded_edge_tables.iter().map(String::as_str))
+            .await;
 
         Ok(MutationResult {
             affected_nodes,
@@ -1967,21 +2617,26 @@ impl Omnigraph {
         // Count matching committed edges now (the staged delete won't remove
         // them until end-of-query). Exact under D₂; exclude edges a prior delete
         // statement on this table (an earlier cascade or edge delete) already
-        // scheduled, so overlapping statements don't double-count. Record the
-        // ORIGINAL predicate below (the combined staged delete removes the
-        // union); only record when something NEW matches.
-        let count_filter =
-            dedup_delete_filter(&pred_expr, staging.recorded_delete_predicates(&table_key));
+        // scheduled, by its recorded row address, so overlapping statements
+        // don't double-count. Record the ORIGINAL predicate below (the combined
+        // staged delete removes the union); only record when something NEW
+        // matches.
+        //
         // Scan the matched edge ids (not just count): the ids feed validation so
         // a delete emptying a src below @card min is rejected; `len()` is the
         // affected count. One scan replaces the former count-here + resolve-at-
         // validation re-scan.
-        let deleted_ids = scan_deleted_ids(
+        let mut deleted_ids = Vec::new();
+        let mut deleted_addrs = RowAddrTreeMap::new();
+        scan_deleted_ids(
             self,
             &ds,
             txn.catalog.system_columns.id,
-            count_filter,
+            DeletedRowsRead::filtered(pred_expr.clone()),
+            recorded_row_addrs(&staging.deleted_row_addrs, &table_key, ds.version())?,
             &mut staging.deleted_id_budget,
+            &mut deleted_ids,
+            &mut deleted_addrs,
         )
         .await?;
         let affected = deleted_ids.len();
@@ -1989,7 +2644,8 @@ impl Omnigraph {
         if affected > 0 {
             staging.record_deleted_ids(&table_key, deleted_ids);
             staging.record_delete(&table_key, pred_expr.clone());
-            self.invalidate_graph_index().await;
+            staging.record_deleted_row_addrs(&table_key, ds.version(), deleted_addrs)?;
+            self.invalidate_graph_index_for([table_key.as_str()]).await;
         }
 
         Ok(MutationResult {
@@ -1999,33 +2655,162 @@ impl Omnigraph {
     }
 }
 
-/// Walk the exact typed predicate a batch at a time, admitting each id against
-/// `budget` before copying it.
+/// The derived-id conjunct of a node update or delete whose predicate has a
+/// top-level `<key> = <String literal or parameter>` conjunct on the type's
+/// single String `@key`: every write derives a keyed node's id from its key
+/// (`loader::canonical_key_id`), so `key = v` implies `id = derive(v)` and
+/// adding the conjunct selects the same rows. The read planner narrows the
+/// same shape (`scan_access::narrow_key`). Only when the pinned table has an
+/// id BTREE: without one the extra column would only add bytes.
+async fn key_id_conjunct(
+    db: &Omnigraph,
+    ds: &SnapshotHandle,
+    type_name: &str,
+    predicate: &IRExpr,
+    params: &ParamMap,
+    txn: &crate::db::WriteTxn,
+) -> Result<Option<Expr>> {
+    let type_key = format!("node:{type_name}");
+    let Some(node) = txn.catalog.node_types.get(type_name) else {
+        return Ok(None);
+    };
+    let Some([key]) = node.key.as_deref() else {
+        return Ok(None);
+    };
+    let mut derived = None;
+    for conjunct in predicate.clone().into_conjuncts() {
+        let Some((left, omnigraph_compiler::query::ast::CompOp::Eq, right)) =
+            conjunct.comparison_parts()
+        else {
+            continue;
+        };
+        for (property, value) in [(left, right), (right, left)] {
+            let IRExpr::PropAccess { property, .. } = property else {
+                continue;
+            };
+            if property != key {
+                continue;
+            }
+            let literal = match value {
+                IRExpr::Literal(literal, _) => Some(literal),
+                IRExpr::Param(name, _) => params.get(name),
+                _ => None,
+            };
+            let Some(literal) = literal else {
+                continue;
+            };
+            if let Some(id) = crate::engine::plan_source::canonical_key_id_of(
+                &txn.catalog,
+                &type_key,
+                literal,
+                value.ty(),
+            )? {
+                derived = Some(id);
+                break;
+            }
+        }
+        if derived.is_some() {
+            break;
+        }
+    }
+    let Some(id) = derived else {
+        return Ok(None);
+    };
+    let id_column = txn.catalog.system_columns.id;
+    if !db.storage().has_btree_index(ds, id_column).await? {
+        return Ok(None);
+    }
+    Ok(Some(
+        datafusion::prelude::col(id_column).eq(datafusion::prelude::lit(id)),
+    ))
+}
+
+/// The rows one scan of [`scan_deleted_ids`] reads: those `filter` selects on
+/// `fragments` (`None`: the whole table), or, with `matcher`, every row of
+/// `fragments` that it keeps (`crate::validate::RemovalEdgeReads`).
+struct DeletedRowsRead<'r, 'm> {
+    filter: Option<Expr>,
+    fragments: Option<Vec<lance_table::format::Fragment>>,
+    matcher: Option<&'r crate::validate::EndpointMatch<'m>>,
+}
+
+impl DeletedRowsRead<'_, '_> {
+    fn filtered(filter: Expr) -> Self {
+        Self {
+            filter: Some(filter),
+            fragments: None,
+            matcher: None,
+        }
+    }
+}
+
+/// Walk the rows `read` selects a batch at a time, admitting each id against
+/// `budget` before copying it, and keep each matched row's address so the
+/// staged delete removes exactly these rows without scanning again. The ids
+/// and addresses accumulate into `removed` and `addrs` across a statement's
+/// reads; a row already in `addrs` (an earlier read of this statement) or in
+/// `scheduled` (an earlier statement's rows) is skipped before it is charged.
 async fn scan_deleted_ids(
     db: &Omnigraph,
     snapshot: &SnapshotHandle,
     id_column: &str,
-    filter: Expr,
+    read: DeletedRowsRead<'_, '_>,
+    scheduled: Option<&RowAddrTreeMap>,
     budget: &mut DeletedIdBudget,
-) -> Result<Vec<String>> {
+    removed: &mut Vec<String>,
+    addrs: &mut RowAddrTreeMap,
+) -> Result<()> {
+    // The id column first: the walk reads it as column 0.
+    let projection: Vec<&str> = std::iter::once(id_column)
+        .chain(read.matcher.iter().flat_map(|matcher| matcher.columns()))
+        .collect();
     let mut stream = db
         .storage()
-        .scan_filtered(snapshot, Some(&[id_column]), filter)
+        .scan_filtered_row_addrs(snapshot, &projection, read.filter, read.fragments)
         .await?;
-    let mut removed = Vec::new();
+    let mut scanned = RowAddrTreeMap::new();
+    let mut found = Vec::new();
     while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
+        let batch = match read.matcher {
+            Some(matcher) => matcher.keep(&batch)?,
+            None => batch,
+        };
         let ids = batch
             .column(0)
             .as_any()
             .downcast_ref::<StringArray>()
             .ok_or_else(|| OmniError::manifest_internal("delete id scan did not return Utf8"))?;
+        let row_addrs = batch
+            .column_by_name(lance_core::ROW_ADDR)
+            .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| {
+                OmniError::manifest_internal("delete id scan did not return UInt64 row addresses")
+            })?;
+        if row_addrs.len() != ids.len() || row_addrs.null_count() != 0 {
+            return Err(OmniError::manifest_internal(
+                "delete id scan returned an address column that does not match its ids",
+            ));
+        }
         for i in 0..ids.len() {
+            let addr = row_addrs.value(i);
+            if !scanned.insert(addr) {
+                return Err(OmniError::manifest_internal(
+                    "delete id scan returned one row address twice",
+                ));
+            }
+            if addrs.contains(addr) || scheduled.is_some_and(|rows| rows.contains(addr)) {
+                continue;
+            }
             let id = ids.value(i);
             budget.retain(id)?;
             removed.push(id.to_owned());
+            found.push(addr);
         }
     }
-    Ok(removed)
+    for addr in found {
+        addrs.insert(addr);
+    }
+    Ok(())
 }
 
 /// Concat the matched batches from `scan_with_pending` into a single batch.
@@ -2072,21 +2857,19 @@ mod literal_narrowing_tests {
 
     #[test]
     fn scalar_narrowing_accepts_boundaries_and_rejects_wraparound() {
-        assert!(
-            literal_to_typed_array(&Literal::Integer(i32::MAX as i64), &DataType::Int32, 1).is_ok()
-        );
-        assert!(
-            literal_to_typed_array(&Literal::Integer(i32::MAX as i64 + 1), &DataType::Int32, 1,)
-                .is_err()
-        );
-        assert!(
-            literal_to_typed_array(&Literal::Integer(u32::MAX as i64), &DataType::UInt32, 1)
-                .is_ok()
-        );
-        assert!(
-            literal_to_typed_array(&Literal::Integer(u32::MAX as i64 + 1), &DataType::UInt32, 1,)
-                .is_err()
-        );
+        let int = |value: i128| Literal::Integer(value);
+        let int32_max = int(i32::MAX as i128);
+        let int32_over = int(i32::MAX as i128 + 1);
+        let uint32_max = int(u32::MAX as i128);
+        let uint32_over = int(u32::MAX as i128 + 1);
+        let uint64_max = int(u64::MAX as i128);
+        let uint64_over = int(u64::MAX as i128 + 1);
+        assert!(literal_to_typed_array(&int32_max, &DataType::Int32, 1).is_ok());
+        assert!(literal_to_typed_array(&int32_over, &DataType::Int32, 1).is_err());
+        assert!(literal_to_typed_array(&uint32_max, &DataType::UInt32, 1).is_ok());
+        assert!(literal_to_typed_array(&uint32_over, &DataType::UInt32, 1).is_err());
+        assert!(literal_to_typed_array(&uint64_max, &DataType::UInt64, 1).is_ok());
+        assert!(literal_to_typed_array(&uint64_over, &DataType::UInt64, 1).is_err());
         assert!(literal_to_typed_array(&Literal::Integer(-1), &DataType::UInt32, 1).is_err());
         assert!(literal_to_typed_array(&Literal::Integer(-1), &DataType::UInt64, 1).is_err());
     }
@@ -2196,6 +2979,7 @@ edge Shared: Endpoint -> Endpoint { label: String }
         for (ir, is_insert) in [
             (
                 mutation(MutationOpIR::Insert {
+                    mode: InsertMode::Insert,
                     target: target.clone(),
                     assignments: vec![
                         assignment("from", "a"),

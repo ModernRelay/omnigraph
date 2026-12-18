@@ -20,6 +20,9 @@ use crate::error::Result;
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     inner: omnigraph_catalog::Snapshot,
+    /// Opened through a branch incarnation that was already retired, by its
+    /// exact commit, while a live branch retained the commit.
+    retired_incarnation: bool,
 }
 
 /// Read-only view of one backing dataset pinned by a [`Snapshot`].
@@ -216,7 +219,22 @@ impl Snapshot {
     }
 
     pub(crate) fn wrap(inner: omnigraph_catalog::Snapshot) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            retired_incarnation: false,
+        }
+    }
+
+    /// Mark this view as opened through an already retired incarnation. Its
+    /// native ref has a unique name no recreated branch can reuse, so there is
+    /// no live name to reprove after its tables open.
+    pub(crate) fn retired_incarnation(mut self) -> Self {
+        self.retired_incarnation = true;
+        self
+    }
+
+    pub(crate) fn is_retired_incarnation(&self) -> bool {
+        self.retired_incarnation
     }
 
     #[cfg(feature = "test-util")]
@@ -294,7 +312,7 @@ impl Snapshot {
 
     /// Open a backing dataset at its pinned version by qualified graph type key. With read caches present
     /// (live Branch reads), reuse a held handle through the cache (0 open IO on a
-    /// warm repeat) and the shared `Session`; otherwise plain-open (Fix 2).
+    /// warm repeat) and the shared `Session`; otherwise plain-open.
     pub async fn open_dataset(&self, type_key: &str) -> Result<SnapshotDataset> {
         self.inner
             .open_dataset(type_key)
@@ -306,11 +324,23 @@ impl Snapshot {
         self.inner.open_lance_dataset(type_key).await
     }
 
+    pub(crate) async fn derived_from_table<T, F, Fut>(
+        &self,
+        type_key: &str,
+        derive: F,
+    ) -> Result<std::sync::Arc<T>>
+    where
+        T: std::any::Any + Send + Sync,
+        F: FnOnce(Dataset) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        self.inner.derived_from_table(type_key, derive).await
+    }
+
     pub(crate) fn set_read_caches(&mut self, caches: omnigraph_catalog::SnapshotReadCaches) {
         self.inner.set_read_caches(caches);
     }
 
-    /// Graph-manifest version this snapshot was taken from.
     pub fn graph_manifest_version(&self) -> u64 {
         self.inner.graph_manifest_version()
     }

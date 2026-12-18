@@ -6,6 +6,7 @@ use super::*;
 use crate::db::manifest::{LineageIntent, PublishPrecondition};
 use omnigraph_catalog::SchemaPublicationCandidate;
 use omnigraph_core::graph_commit_id::commit_id_answers;
+use omnigraph_formats::{Purpose, cluster::prepared_schema_settlement};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -27,9 +28,15 @@ impl PreparedSchemaSettlement {
             .map(|intent| intent.graph_commit_id.as_str())
     }
 
-    fn validate(&self, original: &PreparedSchemaApply) -> Result<()> {
-        if self.version != 2
-            || self.original_digest != intent_digest(original)?
+    fn validate(&self, original: &PreparedSchemaApply, purpose: Purpose) -> Result<()> {
+        prepared_schema_settlement::FORMAT
+            .admit(purpose, self.version)
+            .map_err(|error| {
+                OmniError::manifest_conflict(format!(
+                    "invalid schema settlement binding: {error}; use a compatible engine"
+                ))
+            })?;
+        if self.original_digest != intent_digest(original)?
             || self.lineage.is_none() != original.is_noop()
         {
             return Err(OmniError::manifest_conflict(
@@ -108,9 +115,12 @@ pub(in crate::db::omnigraph) async fn prepare_schema_settlement(
     actor: Option<&str>,
 ) -> Result<PreparedSchemaSettlement> {
     prepared::authorize(db, actor)?;
-    original.validate_structure(db)?;
+    original.validate_structure(db, Purpose("validate"))?;
     Ok(PreparedSchemaSettlement {
-        version: 2,
+        version: prepared_schema_settlement::FORMAT
+            .select(Purpose("prepare"), prepared_schema_settlement::V2)
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?
+            .number(),
         original_digest: intent_digest(original)?,
         lineage: if original.is_noop() {
             None
@@ -155,11 +165,12 @@ async fn retained_outcome(
     original: &PreparedSchemaApply,
     settlement: &PreparedSchemaSettlement,
 ) -> Result<SchemaApplySettlement> {
-    let Some(base) = omnigraph_catalog::read_schema_publication_candidate_at(
+    let Some(base) = omnigraph_catalog::read_schema_publication_candidate_with_session(
         &db.root_uri,
         original.base_manifest_version,
         original.authority.head_commit_id.as_deref(),
         None,
+        &db.control_session(),
     )
     .await?
     else {
@@ -172,11 +183,12 @@ async fn retained_outcome(
     {
         return Ok(SchemaApplySettlement::Unknown);
     }
-    let Some(candidate) = omnigraph_catalog::read_schema_publication_candidate_at(
+    let Some(candidate) = omnigraph_catalog::read_schema_publication_candidate_with_session(
         &db.root_uri,
         original.base_manifest_version + 1,
         original.graph_commit_id(),
         settlement.graph_commit_id(),
+        &db.control_session(),
     )
     .await?
     else {
@@ -244,7 +256,7 @@ async fn retained_outcome(
 /// branch/table gates and repeat this check after their waits.
 async fn live_base(db: &Omnigraph, original: &PreparedSchemaApply) -> Result<Option<Snapshot>> {
     db.refresh_coordinator_only().await?;
-    let coordinator = db.coordinator.read().await;
+    let coordinator = db.coordinator.load_full();
     let snapshot = coordinator.snapshot();
     if snapshot.graph_branch().is_some()
         || snapshot.graph_manifest_version() != original.base_manifest_version
@@ -274,11 +286,15 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
     original: &PreparedSchemaApply,
     settlement: &PreparedSchemaSettlement,
     actor: Option<&str>,
+    publish_fence: bool,
 ) -> Result<SchemaApplySettlement> {
     prepared::authorize(db, actor)?;
-    original.validate_structure(db)?;
-    settlement.validate(original)?;
-    let _schema_gate = db.write_queue().acquire_schema_exclusive().await;
+    original.validate_structure(db, Purpose("settle"))?;
+    settlement.validate(
+        original,
+        Purpose(if publish_fence { "settle" } else { "inspect" }),
+    )?;
+    let _schema_gate = db.write_queue().acquire_schema_exclusive().await?;
     if original.is_noop() {
         return Ok(if live_base(db, original).await?.is_some() {
             SchemaApplySettlement::NoOp {
@@ -291,7 +307,7 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
         });
     }
     let outcome = retained_outcome(db, original, settlement).await?;
-    if outcome != SchemaApplySettlement::Unknown {
+    if !publish_fence || outcome != SchemaApplySettlement::Unknown {
         return Ok(outcome);
     }
     let Some(snapshot) = live_base(db, original).await? else {
@@ -299,11 +315,12 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
     };
     // A missing retained base cannot authorize a fence, even if a cached live
     // handle appears to match. Re-read the exact base before publication below.
-    let Some(base) = omnigraph_catalog::read_schema_publication_candidate_at(
+    let Some(base) = omnigraph_catalog::read_schema_publication_candidate_with_session(
         &db.root_uri,
         original.base_manifest_version,
         original.authority.head_commit_id.as_deref(),
         None,
+        &db.control_session(),
     )
     .await?
     else {
@@ -321,13 +338,13 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
         .datasets()
         .map(|entry| (entry.type_key.clone(), entry.native_dataset_branch.clone()))
         .collect::<Vec<_>>();
-    let _branch_gate = db.write_queue().acquire_branch(None).await;
-    let _table_gates = db.write_queue().acquire_many(&keys).await;
+    let _branch_gate = db.write_queue().acquire_branch(None).await?;
+    let _table_gates = db.write_queue().acquire_many(&keys).await?;
     if live_base(db, original).await?.is_none() {
         return retained_outcome(db, original, settlement).await;
     }
     {
-        let coordinator = db.coordinator.read().await;
+        let coordinator = db.coordinator.load_full();
         let mut captured = false;
         for id in original
             .graph_commit_id()
@@ -350,10 +367,8 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
         authority: original.authority.clone(),
         version: original.base_manifest_version,
     };
-    let published = db
-        .coordinator
-        .write()
-        .await
+    let (installed, mut next) = db.installed_coordinator_copy();
+    let published = next
         .commit_changes_with_intent_and_expected(
             &[],
             &crate::db::manifest::ExpectedTableVersions::new(),
@@ -361,6 +376,7 @@ pub(in crate::db::omnigraph) async fn settle_prepared_schema(
             &precondition,
         )
         .await;
+    db.install_coordinator(next, &installed);
     match published {
         Ok(published) => Ok(SchemaApplySettlement::NotPublished {
             proof: SchemaNonPublicationProof::Fence {

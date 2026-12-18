@@ -14,17 +14,16 @@ use omnigraph_compiler::ir::{
 use omnigraph_compiler::query::ast::{AggFunc, BinaryOp, CompOp, Literal};
 use omnigraph_compiler::traversal::{EdgeMember, EdgeSelection};
 use omnigraph_compiler::types::Direction;
-use omnigraph_compiler::{
-    SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_META, SYSTEM_COLUMNS_V3, SystemColumns,
-};
-use serde::{Deserialize, Serialize};
+use omnigraph_compiler::{SYSTEM_COLUMNS_META, SYSTEM_COLUMNS_V3, SystemColumns};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::aggregate::AggregateSpec;
 use crate::bound::{BoundPlan, ValueTable};
-use crate::cost::{AccessPath, AntiJoinStrategy, ExpandMode, ExpandPolicy};
+use crate::cost::{AccessPath, AntiJoinStrategy, ExpandMode, ExpandPolicy, ValidateRemoval};
 use crate::error::PlanError;
 use crate::logical::{
-    ColumnRef, CsvSourceSpec, FragmentWriteSpec, GqFilter, KeyJoinKind, Predicate,
+    ColumnRef, CsvSourceSpec, DeltaSourceSpec, FragmentWriteSpec, GqFilter, KeyJoinKind, Predicate,
     RuntimeFilterSpec, ScanAccess, ScanSpec, ValidateSpec,
 };
 use crate::operation::TableRef;
@@ -317,6 +316,8 @@ pub enum NodeMirror {
         predicate: SubqueryPredicateMirror,
         aggregate: Option<AggregateSpec>,
         strategy: AntiJoinStrategy,
+        #[serde(default)]
+        fallback: Option<AccessPath>,
     },
     OuterReference {
         outer_var: String,
@@ -351,10 +352,14 @@ pub enum NodeMirror {
         max_partitions: u32,
         max_workers: u32,
     },
+    DeltaSource {
+        spec: DeltaSourceSpec,
+    },
     Validate {
         input: NodeId,
         table: String,
         checks: Vec<ValidateSpec>,
+        removal: ValidateRemoval,
         max_workers: u32,
     },
     FragmentWrite {
@@ -518,6 +523,7 @@ impl From<&PhysicalNode> for NodeMirror {
                 predicate,
                 aggregate,
                 strategy,
+                fallback,
             } => Self::AntiJoin {
                 input: *input,
                 inner: *inner,
@@ -525,6 +531,7 @@ impl From<&PhysicalNode> for NodeMirror {
                 predicate: SubqueryPredicateMirror::from(predicate),
                 aggregate: *aggregate,
                 strategy: *strategy,
+                fallback: *fallback,
             },
             PhysicalNode::OuterReference { outer_var } => Self::OuterReference {
                 outer_var: outer_var.clone(),
@@ -588,15 +595,20 @@ impl From<&PhysicalNode> for NodeMirror {
                 max_partitions: *max_partitions,
                 max_workers: *max_workers,
             },
+            PhysicalNode::DeltaSource { spec } => Self::DeltaSource {
+                spec: spec.as_ref().clone(),
+            },
             PhysicalNode::Validate {
                 input,
                 table,
                 checks,
+                removal,
                 max_workers,
             } => Self::Validate {
                 input: *input,
                 table: table.clone(),
                 checks: checks.clone(),
+                removal: *removal,
                 max_workers: *max_workers,
             },
             PhysicalNode::FragmentWrite {
@@ -749,6 +761,7 @@ impl TryFrom<NodeMirror> for PhysicalNode {
                 predicate,
                 aggregate,
                 strategy,
+                fallback,
             } => Self::AntiJoin {
                 input,
                 inner,
@@ -756,6 +769,7 @@ impl TryFrom<NodeMirror> for PhysicalNode {
                 predicate: SubqueryPredicate::from(predicate),
                 aggregate,
                 strategy,
+                fallback,
             },
             NodeMirror::OuterReference { outer_var } => Self::OuterReference { outer_var },
             NodeMirror::RankFuse {
@@ -817,15 +831,20 @@ impl TryFrom<NodeMirror> for PhysicalNode {
                 max_partitions,
                 max_workers,
             },
+            NodeMirror::DeltaSource { spec } => Self::DeltaSource {
+                spec: Box::new(spec),
+            },
             NodeMirror::Validate {
                 input,
                 table,
                 checks,
+                removal,
                 max_workers,
             } => Self::Validate {
                 input,
                 table,
                 checks,
+                removal,
                 max_workers,
             },
             NodeMirror::FragmentWrite {
@@ -923,6 +942,8 @@ impl From<RankedMirror> for RankedAccess {
 pub struct HopMirror {
     pub edge_type: String,
     pub direction: DirectionMirror,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far: Option<NodeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -944,6 +965,7 @@ impl From<&Prefilter> for PrefilterMirror {
                 .map(|hop| HopMirror {
                     edge_type: hop.edge_type.clone(),
                     direction: DirectionMirror::from(hop.direction),
+                    far: hop.far,
                 })
                 .collect(),
             feeds: prefilter.feeds.clone(),
@@ -963,6 +985,7 @@ impl From<PrefilterMirror> for Prefilter {
                 .map(|hop| Hop {
                     edge_type: hop.edge_type,
                     direction: Direction::from(hop.direction),
+                    far: hop.far,
                 })
                 .collect(),
             feeds: mirror.feeds,
@@ -1024,8 +1047,8 @@ impl TryFrom<ScanSpecMirror> for ScanSpec {
     }
 }
 
-/// The three spellings a scan binds; read back by matching the compiler's
-/// constants, since the spelling is a `&'static str`.
+/// A scan binds current stored columns or metadata references. Bare names
+/// can identify user fields and cannot stand for system columns.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SystemColumnsMirror {
     pub id: String,
@@ -1047,14 +1070,12 @@ impl TryFrom<SystemColumnsMirror> for SystemColumns {
     type Error = PlanError;
 
     fn try_from(mirror: SystemColumnsMirror) -> Result<Self, PlanError> {
-        [
-            SYSTEM_COLUMNS_V3,
-            SYSTEM_COLUMNS_META,
-            SYSTEM_COLUMNS_LEGACY,
-        ]
-        .into_iter()
-        .find(|known| known.id == mirror.id && known.src == mirror.src && known.dst == mirror.dst)
-        .ok_or_else(|| internal(format!("unknown system-column spelling {mirror:?}")))
+        [SYSTEM_COLUMNS_V3, SYSTEM_COLUMNS_META]
+            .into_iter()
+            .find(|known| {
+                known.id == mirror.id && known.src == mirror.src && known.dst == mirror.dst
+            })
+            .ok_or_else(|| internal(format!("unknown system-column spelling {mirror:?}")))
     }
 }
 
@@ -1374,12 +1395,37 @@ impl From<DirectionMirror> for Direction {
     }
 }
 
+/// An integer outside the `i64` range, carried as its decimal text.
+///
+/// The pinned serde buffers no `i128` value, so a wide integer travels as a
+/// string. A text that is not an integer refuses the decode instead of
+/// becoming another value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WideInteger(i128);
+
+impl Serialize for WideInteger {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for WideInteger {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse::<i128>()
+            .map(WideInteger)
+            .map_err(D::Error::custom)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "literal", content = "value", rename_all = "snake_case")]
 pub enum LiteralMirror {
     Null,
     String(String),
     Integer(i64),
+    /// An integer outside the `i64` range, as its decimal text.
+    WideInteger(WideInteger),
     Float(f64),
     Bool(bool),
     Date(String),
@@ -1392,7 +1438,10 @@ impl From<&Literal> for LiteralMirror {
         match literal {
             Literal::Null => Self::Null,
             Literal::String(text) => Self::String(text.clone()),
-            Literal::Integer(value) => Self::Integer(*value),
+            Literal::Integer(value) => match i64::try_from(*value) {
+                Ok(value) => Self::Integer(value),
+                Err(_) => Self::WideInteger(WideInteger(*value)),
+            },
             Literal::Float(value) => Self::Float(*value),
             Literal::Bool(value) => Self::Bool(*value),
             Literal::Date(text) => Self::Date(text.clone()),
@@ -1407,7 +1456,8 @@ impl From<LiteralMirror> for Literal {
         match mirror {
             LiteralMirror::Null => Self::Null,
             LiteralMirror::String(text) => Self::String(text),
-            LiteralMirror::Integer(value) => Self::Integer(value),
+            LiteralMirror::Integer(value) => Self::Integer(i128::from(value)),
+            LiteralMirror::WideInteger(value) => Self::Integer(value.0),
             LiteralMirror::Float(value) => Self::Float(value),
             LiteralMirror::Bool(value) => Self::Bool(value),
             LiteralMirror::Date(text) => Self::Date(text),
@@ -1881,7 +1931,6 @@ impl From<OrderKeyMirror> for OrderKey {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PropertiesMirror {
     pub schema: Vec<FieldMirror>,
-    #[serde(default)]
     pub schema_metadata: HashMap<String, String>,
     pub ordering: Option<Vec<OrderKeyMirror>>,
     pub rows: Estimate,

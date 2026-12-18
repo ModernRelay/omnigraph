@@ -17,10 +17,13 @@ use crate::helpers::*;
 /// name).
 async fn reclaim_person_history(db: &Session) {
     let stats = db
-        .cleanup(omnigraph::db::CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        })
+        .cleanup_as(
+            omnigraph::db::CleanupPolicyOptions {
+                keep_versions: Some(1),
+                older_than: None,
+            },
+            None,
+        )
         .await
         .unwrap();
     let person = stats
@@ -121,7 +124,7 @@ async fn write_receipts_identify_exact_commits_and_mutation_noops() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"LoadReceipt","age":40}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -141,7 +144,7 @@ async fn write_receipts_identify_exact_commits_and_mutation_noops() {
     // receipt rather than reconstructing it from a later branch-head read.
     let head_before_empty_load = snapshot_id(&db, "main").await.unwrap();
     let empty_load_receipt = db
-        .load_with_receipt("main", "", LoadMode::Merge)
+        .load_with_receipt("main", "", LoadMode::Replace)
         .await
         .unwrap();
     assert!(empty_load_receipt.result.nodes_loaded.is_empty());
@@ -161,6 +164,97 @@ async fn write_receipts_identify_exact_commits_and_mutation_noops() {
     assert_eq!(
         stored.graph_commit_id,
         empty_load_receipt.commit.graph_commit_id
+    );
+}
+
+/// A chain commit `__history` no longer holds answers the ancestry question
+/// `false`: a two-point diff whose walk from the head meets the missing block
+/// before `from`'s generation takes the exact merge instead of refusing.
+#[tokio::test]
+async fn graph_diff_takes_the_exact_merge_below_a_missing_history_block() {
+    use crate::helpers::cost::measure;
+    use omnigraph::changes::{GraphDiffRequest, GraphDiffSides};
+    use omnigraph_core::graph_commit_id::parse_history_block_id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let db = Omnigraph::init(root, "node Person {\n    name: String @key\n}\n")
+        .await
+        .unwrap();
+    let db = with_setting(&helpers::session(db), "history_release_bytes", "2048");
+    let block_of = |id: &str| parse_history_block_id(id).unwrap().unwrap().block;
+    let mut published: Vec<String> = Vec::new();
+    let mut blocks = Vec::new();
+    for load in 0..256 {
+        let line = format!(r#"{{"type":"Person","data":{{"name":"p{load:03}"}}}}"#);
+        let receipt = db
+            .load_with_receipt("main", &line, LoadMode::Append)
+            .await
+            .unwrap();
+        published.push(receipt.commit.graph_commit_id);
+        blocks = published.iter().map(|id| block_of(id)).collect();
+        blocks.dedup();
+        if blocks.len() == 4 {
+            break;
+        }
+    }
+    assert_eq!(
+        blocks.len(),
+        4,
+        "256 loads under 2048 bytes opened fewer than four blocks, and a block reaches \
+         `__history` once the block after it has closed: {published:?}"
+    );
+    let released = dir
+        .path()
+        .join("__history")
+        .join("blocks")
+        .join(blocks[1].to_string());
+    let extents: Vec<_> = std::fs::read_dir(&released)
+        .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    fn files_under(path: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                files_under(&entry.path(), out);
+            } else {
+                out.push(entry.path().display().to_string());
+            }
+        }
+    }
+    let mut history = Vec::new();
+    files_under(&dir.path().join("__history"), &mut history);
+    assert!(
+        !extents.is_empty(),
+        "the second block was released to `__history`: {released:?}; blocks {blocks:?}; \
+         history holds {history:#?}"
+    );
+    std::fs::remove_dir_all(&released).unwrap();
+
+    let request = GraphDiffRequest {
+        sides: GraphDiffSides::Between {
+            from: published[0].clone(),
+            to: "main".to_string(),
+        },
+        scope: ChangeFeedScope::default(),
+        page_token: None,
+        max_changes: None,
+        max_bytes: None,
+    };
+    let (page, io) = measure(db.diff_page(&request)).await;
+    let page = page.unwrap();
+    assert_eq!(page.changes.len(), published.len() - 1);
+    assert!(
+        page.changes
+            .iter()
+            .all(|change| change.op == ChangeOpKind::Insert)
+    );
+    assert_eq!(
+        (
+            io.change_intervals_row_identity,
+            io.change_intervals_exact_merge
+        ),
+        (0, 1),
+        "the missing page answers `false` and the exact merge runs"
     );
 }
 
@@ -196,7 +290,7 @@ node Anchor { name: String @key }
     db.load(
         "main",
         r#"{"type":"Person","data":{"name":"Alice"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -242,7 +336,7 @@ node Anchor { name: String @key }
     db.load(
         "main",
         r#"{"type":"Human","data":{"name":"Bob"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -336,9 +430,12 @@ async fn diff_detects_node_update() {
 
 #[tokio::test]
 async fn diff_detects_node_delete_with_cascade() {
+    use omnigraph::changes::EntityKind::{Edge, Node};
+
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     let v_before = snapshot_id(&db, "main").await.unwrap();
+    let before = checked_fingerprint(&db, "main").await;
 
     mutate_main(
         &db,
@@ -348,6 +445,24 @@ async fn diff_detects_node_delete_with_cascade() {
     )
     .await
     .unwrap();
+
+    let after = checked_fingerprint(&db, "main").await;
+    assert_eq!(before.schema_digest, after.schema_digest);
+    assert_ne!(before.graph_digest, after.graph_digest);
+    assert_eq!(before.types[0], after.types[0]);
+    assert_eq!(
+        after
+            .types
+            .iter()
+            .map(|t| (t.kind, t.name.as_str(), t.row_count))
+            .collect::<Vec<_>>(),
+        [
+            (Node, "Company", 2),
+            (Node, "Person", 3),
+            (Edge, "Knows", 1),
+            (Edge, "WorksAt", 1)
+        ]
+    );
 
     let cs = diff_since_branch(&db, "main", v_before, &ChangeFeedScope::default())
         .await
@@ -521,7 +636,6 @@ async fn filter_by_op_skips_unwanted_operations() {
     .await
     .unwrap();
 
-    // Filter to Insert only
     let filter = ChangeFeedScope {
         ops: Some(vec![ChangeOpKind::Insert]),
         ..Default::default()
@@ -550,7 +664,7 @@ async fn diff_after_merge_reports_actual_changes() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let main = init_and_load(&dir).await;
-    main.ensure_indices().await.unwrap();
+    main.ensure_indices_as(None).await.unwrap();
     let v_before_branch = snapshot_id(&main, "main").await.unwrap();
 
     main.branch_create("feature").await.unwrap();
@@ -613,7 +727,6 @@ async fn diff_after_merge_reports_actual_changes() {
         person_inserts.iter().map(|c| &c.id).collect::<Vec<_>>()
     );
 
-    // Bob's update should be detected
     assert!(
         !person_updates.is_empty() || !person_inserts.is_empty(),
         "Should detect Bob's age update or Eve's insert"
@@ -1077,7 +1190,7 @@ node Document {
     db.load_with_receipt(
         "main",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:QQ=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1089,7 +1202,7 @@ node Document {
         .load_with_receipt(
             "main",
             r#"{"type":"Document","data":{"title":"doc","payload":"base64:Qg=="}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1144,7 +1257,7 @@ async fn change_feed_detects_same_length_blob_only_update() {
     db.load_with_receipt(
         "main",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:QQ=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1162,7 +1275,7 @@ async fn change_feed_detects_same_length_blob_only_update() {
     db.load_with_receipt(
         "main",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:Qg=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1382,7 +1495,7 @@ async fn cross_branch_diff_detects_same_length_blob_only_update() {
     db.load_with_receipt(
         "main",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:QQ=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1394,7 +1507,7 @@ async fn cross_branch_diff_detects_same_length_blob_only_update() {
         .load_with_receipt(
             "feature",
             r#"{"type":"Document","data":{"title":"doc","payload":"base64:Qg=="}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1436,7 +1549,7 @@ async fn cross_branch_diff_detects_same_length_blob_update_between_sibling_branc
     db.load_with_receipt(
         "main",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:QQ=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1450,7 +1563,7 @@ async fn cross_branch_diff_detects_same_length_blob_update_between_sibling_branc
     a.load_with_receipt(
         "branch-a",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:Qg=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1460,11 +1573,17 @@ async fn cross_branch_diff_detects_same_length_blob_update_between_sibling_branc
     b.load_with_receipt(
         "branch-b",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:Qw=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
     let b_commit = head_commit_id(uri, Some("branch-b")).await;
+
+    let left = checked_fingerprint(&db, "branch-a").await;
+    let right = checked_fingerprint(&db, "branch-b").await;
+    assert_eq!(left.schema_digest, right.schema_digest);
+    assert_ne!(left.types[0].content_digest, right.types[0].content_digest);
+    assert_ne!(left.graph_digest, right.graph_digest);
 
     let change_set = graph_diff(&db, &a_commit, &b_commit, &ChangeFeedScope::default())
         .await
@@ -1664,7 +1783,7 @@ async fn commit_changes_are_exact_ordered_and_bounded() {
         .load_with_receipt(
             "main",
             "{\"type\":\"Person\",\"data\":{\"name\":\"feed-C\",\"age\":3}}\n{\"type\":\"Person\",\"data\":{\"name\":\"feed-A\",\"age\":1}}\n{\"type\":\"Person\",\"data\":{\"name\":\"feed-B\",\"age\":2}}",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1871,7 +1990,7 @@ async fn commit_changes_are_exact_ordered_and_bounded() {
 
     // An empty load still publishes a lineage commit; its block is empty.
     let empty = db
-        .load_with_receipt("main", "", LoadMode::Merge)
+        .load_with_receipt("main", "", LoadMode::Replace)
         .await
         .unwrap();
     let empty_page = db
@@ -1925,7 +2044,7 @@ node Document {
         .load_with_receipt(
             "main",
             r#"{"type":"Document","data":{"title":"old","payload":"keep"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1953,7 +2072,7 @@ node Article @rename_from("Document") {
         .load_with_receipt(
             "main",
             r#"{"type":"Article","data":{"title":"new","payload":"x"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2010,7 +2129,7 @@ node Document {
             "\n",
             r#"{"type":"Document","data":{"title":"b","note":"two","payload":"base64:Qg=="}}"#,
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2022,7 +2141,7 @@ node Document {
         .load_with_receipt(
             "main",
             r#"{"type":"Document","data":{"title":"a","note":"revised","payload":"base64:QQ=="}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2056,11 +2175,15 @@ node Document {
     // touching logical rows. The moved descriptors force the payload
     // tie-break, which must classify every row as unchanged: the maintenance
     // commit is an empty block, not a phantom full-table update.
-    let stats = db.optimize().await.unwrap();
+    let stats = db
+        .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+        .await
+        .unwrap()
+        .datasets;
     assert!(
         stats
             .iter()
-            .any(|table| table.fragments_removed > 0 && table.committed),
+            .any(|table| table.fragments_removed > 0 && table.committed()),
         "the fixture must actually compact so descriptors move"
     );
     let optimize_commit = head_commit_id(uri, None).await;
@@ -2154,15 +2277,19 @@ async fn physical_only_commit_over_a_large_fragment_reads_as_empty_issue_705() {
     main.load(
         "main",
         r#"{"type":"Doc","data":{"key":"row-tail","payload":"tail"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
-    let stats = main.optimize().await.unwrap();
+    let stats = main
+        .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+        .await
+        .unwrap()
+        .datasets;
     assert!(
         stats
             .iter()
-            .any(|table| table.fragments_removed > 0 && table.committed),
+            .any(|table| table.fragments_removed > 0 && table.committed()),
         "the fixture must actually compact: {stats:?}"
     );
     let optimize_commit = head_commit_id(dir.path().to_str().unwrap(), None).await;
@@ -2220,7 +2347,7 @@ edge Refs: Note -> Note {
             "\n",
             r#"{"edge":"Refs","id":"ref-1","from":"note-a","to":"note-b","data":{"label":"old"}}"#,
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2237,7 +2364,7 @@ edge Refs: Note -> Note {
                 "\n",
                 r#"{"edge":"Refs","id":"ref-1","from":"note-a","to":"note-b","data":{"label":"new"}}"#,
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2366,7 +2493,7 @@ async fn commit_changes_page_token_rejections_are_typed() {
         .load_with_receipt(
             "main",
             "{\"type\":\"Person\",\"data\":{\"name\":\"t-A\",\"age\":1}}\n{\"type\":\"Person\",\"data\":{\"name\":\"t-B\",\"age\":2}}",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2399,7 +2526,7 @@ async fn commit_changes_page_token_rejections_are_typed() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"t-C","age":3}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2435,7 +2562,7 @@ async fn commit_changes_page_token_rejections_are_typed() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"t-A","age":1}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2501,7 +2628,7 @@ node Ghost {
         "main",
         "{\"type\":\"Person\",\"data\":{\"name\":\"Alice\",\"age\":30}}\n\
          {\"type\":\"Person\",\"data\":{\"name\":\"Carol\",\"age\":50}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2570,7 +2697,7 @@ node Ghost {
     db.load_with_receipt(
         "main",
         r#"{"type":"Person","data":{"name":"Bob","age":40,"attachment":"base64:Ym9i"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2780,7 +2907,7 @@ async fn change_feed_poll_follows_commits_from_another_handle() {
     db_b.load(
         "main",
         r#"{"type":"Person","data":{"name":"from-b"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2831,7 +2958,7 @@ async fn change_feed_byte_budget_admits_one_solo_oversized_change_per_page() {
         db.load(
             "main",
             &format!(r#"{{"type":"Person","data":{{"name":"solo-{row}"}}}}"#),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2882,7 +3009,7 @@ async fn change_feed_byte_budget_does_not_reset_solo_exception_per_commit() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"budget-first"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2893,7 +3020,7 @@ async fn change_feed_byte_budget_does_not_reset_solo_exception_per_commit() {
                 r#"{{"type":"Person","data":{{"name":"budget-second-{}"}}}}"#,
                 "x".repeat(512)
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2961,7 +3088,7 @@ async fn change_feed_advances_only_at_block_boundaries_and_pins_the_cut() {
         .load_with_receipt(
             "main",
             "{\"type\":\"Person\",\"data\":{\"name\":\"fa-1\",\"age\":1}}\n{\"type\":\"Person\",\"data\":{\"name\":\"fa-2\",\"age\":2}}\n{\"type\":\"Person\",\"data\":{\"name\":\"fa-3\",\"age\":3}}",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2969,7 +3096,7 @@ async fn change_feed_advances_only_at_block_boundaries_and_pins_the_cut() {
         .load_with_receipt(
             "main",
             "{\"type\":\"Person\",\"data\":{\"name\":\"fb-1\",\"age\":4}}\n{\"type\":\"Person\",\"data\":{\"name\":\"fb-2\",\"age\":5}}",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3003,7 +3130,7 @@ async fn change_feed_advances_only_at_block_boundaries_and_pins_the_cut() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"fc-1","age":6}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3067,7 +3194,7 @@ async fn change_feed_start_modes_now_aftercommit_beginning() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"Late","age":9}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3186,7 +3313,7 @@ async fn change_feed_merge_commit_is_first_parent_relative_with_merged_parent_on
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let main = init_and_load(&dir).await;
-    main.ensure_indices().await.unwrap();
+    main.ensure_indices_as(None).await.unwrap();
     let pre_merge_head = snapshot_id(&main, "main").await.unwrap();
 
     main.branch_create("side").await.unwrap();
@@ -3301,6 +3428,200 @@ async fn change_feed_merge_commit_is_first_parent_relative_with_merged_parent_on
     );
 }
 
+/// A fast-forward merge commit takes the source's table pins, whose history
+/// never read the target's. Main and feature each insert one person in their
+/// first commit after the fork, which Lance gives one row id and one version
+/// stamp; feature merges main in, re-inserting main's person under a new row
+/// id, and main fast-forwards to feature. The fast forward's commit page, the
+/// feed across it and the two-point diff from its parent report feature's
+/// person alone, under every `change_lineage`.
+#[tokio::test]
+async fn commit_changes_feed_and_diff_across_a_fast_forward_report_the_source_rows() {
+    use omnigraph::changes::{ChangeFeedPosition, ChangeFeedStart};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    db.branch_create("feature").await.unwrap();
+    let main_after_eve = write_on(&db, "main", "insert_person", &person("Eve", 22)).await;
+    write_on(&db, "feature", "insert_person", &person("Frank", 60)).await;
+    let eve = checked_fingerprint(&db, "main").await;
+    let frank = checked_fingerprint(&db, "feature").await;
+    assert_ne!(eve.graph_digest, frank.graph_digest);
+    let caught_up = db.branch_merge("main", "feature").await.unwrap();
+    assert_eq!(caught_up.outcome, MergeOutcome::Merged);
+    let merged = checked_fingerprint(&db, "feature").await;
+    assert_ne!(merged.graph_digest, eve.graph_digest);
+    assert_ne!(merged.graph_digest, frank.graph_digest);
+    assert_eq!(
+        merged
+            .types
+            .iter()
+            .find(|t| t.name == "Person")
+            .unwrap()
+            .row_count,
+        6
+    );
+    let fast_forward = db.branch_merge("feature", "main").await.unwrap();
+    assert_eq!(fast_forward.outcome, MergeOutcome::FastForward);
+    let forwarded = checked_fingerprint(&db, "main").await;
+    assert_ne!(merged.commit_id, forwarded.commit_id);
+    assert_eq!(merged.graph_digest, forwarded.graph_digest);
+    assert_eq!(merged.types, forwarded.types);
+    let fast_forward = fast_forward
+        .commit
+        .expect("a fast forward publishes one commit");
+    assert_eq!(
+        fast_forward.parent_commit_id.as_deref(),
+        Some(main_after_eve.graph_commit_id.as_str()),
+        "the fast forward's first parent is main's head"
+    );
+
+    let expected = vec![(
+        "Person".to_string(),
+        "Frank".to_string(),
+        ChangeOpKind::Insert,
+    )];
+    for value in ["off", "on", "verify"] {
+        let session = with_setting(&db, "change_lineage", value);
+        let page = session
+            .commit_changes_page(
+                &fast_forward.graph_commit_id,
+                &ChangeFeedScope::default(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            diff_ops(&page.block.changes),
+            expected,
+            "commit page, change_lineage = {value}"
+        );
+
+        let feed = session
+            .poll_change_feed(feed_request(
+                None,
+                ChangeFeedPosition::Start(ChangeFeedStart::AfterCommit(
+                    main_after_eve.graph_commit_id.clone(),
+                )),
+            ))
+            .await
+            .unwrap();
+        let blocks: Vec<(&str, _)> = feed
+            .blocks
+            .iter()
+            .map(|block| {
+                (
+                    block.cause.graph_commit_id.as_str(),
+                    diff_ops(&block.changes),
+                )
+            })
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![(fast_forward.graph_commit_id.as_str(), expected.clone())],
+            "feed, change_lineage = {value}"
+        );
+
+        let diff = session
+            .diff_page(&diff_request(
+                between(&main_after_eve.graph_commit_id, "main"),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            diff_ops(&diff.changes),
+            expected,
+            "two-point diff, change_lineage = {value}"
+        );
+    }
+}
+
+/// A branch review's later page decides row pairing from the commits its
+/// token names, not from the merge base now. Feature and main each insert one
+/// person in their first commit after the fork, which Lance gives one row id
+/// and one version stamp, feature inserts another and merges main in. The
+/// review's first page takes the exact merge, since the source merged its
+/// target. Main then fast-forwards to feature, which makes the source head
+/// the merge base now, while the token's window still crosses feature's merge
+/// commit. The next page must report feature's first person under every
+/// `change_lineage`, not main's.
+#[tokio::test]
+async fn branch_diff_continuation_after_a_fast_forward_reports_the_source_rows() {
+    use omnigraph::changes::GraphDiffSides;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    db.branch_create("feature").await.unwrap();
+    write_on(&db, "feature", "insert_person", &person("Yara", 30)).await;
+    let main_after_xena = write_on(&db, "main", "insert_person", &person("Xena", 40)).await;
+    write_on(&db, "feature", "insert_person", &person("Abe", 50)).await;
+    assert_eq!(
+        db.branch_merge("main", "feature").await.unwrap().outcome,
+        MergeOutcome::Merged
+    );
+
+    let request = diff_request(
+        GraphDiffSides::Branch {
+            source: "feature".to_string(),
+            target: "main".to_string(),
+        },
+        Some(1),
+    );
+    let mut first_pages = Vec::new();
+    for value in ["off", "on", "verify"] {
+        let session = with_setting(&db, "change_lineage", value);
+        let first = session.diff_page(&request).await.unwrap();
+        assert_eq!(
+            first.from_commit_id, main_after_xena.graph_commit_id,
+            "feature merged main in, so the base is main's head"
+        );
+        first_pages.push((value, session, first));
+    }
+
+    assert_eq!(
+        db.branch_merge("feature", "main").await.unwrap().outcome,
+        MergeOutcome::FastForward
+    );
+    let base = db.merge_base("feature", "main").await.unwrap();
+    assert_eq!(
+        base.merge_base.graph_commit_id, base.source_commit_id,
+        "after the fast forward the source head is the merge base"
+    );
+
+    for (value, session, first) in first_pages {
+        let mut changes = diff_ops(&first.changes);
+        let mut token = first.next_page_token.clone();
+        let mut request = request.clone();
+        while let Some(next) = token {
+            request.page_token = Some(next);
+            let page = session.diff_page(&request).await.unwrap();
+            assert_eq!(page.from_commit_id, first.from_commit_id);
+            assert_eq!(page.to_commit_id, first.to_commit_id);
+            changes.extend(diff_ops(&page.changes));
+            token = page.next_page_token;
+        }
+        assert_eq!(
+            changes,
+            vec![
+                (
+                    "Person".to_string(),
+                    "Abe".to_string(),
+                    ChangeOpKind::Insert
+                ),
+                (
+                    "Person".to_string(),
+                    "Yara".to_string(),
+                    ChangeOpKind::Insert
+                ),
+            ],
+            "branch review across a later fast forward, change_lineage = {value}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn change_feed_cursor_scope_mismatches_are_typed() {
     use omnigraph::changes::{ChangeFeedPosition, ChangeFeedScope, ChangeFeedStart, ChangeOpKind};
@@ -3356,7 +3677,7 @@ async fn change_feed_cursor_scope_mismatches_are_typed() {
         .load_with_receipt(
             "main",
             "{\"type\":\"Person\",\"data\":{\"name\":\"x-1\",\"age\":1}}\n{\"type\":\"Person\",\"data\":{\"name\":\"x-2\",\"age\":2}}",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3461,7 +3782,7 @@ async fn change_feed_commits_examined_ceiling_bounds_sparse_polls() {
         db.load_with_receipt(
             "main",
             &format!(r#"{{"type":"Person","data":{{"name":"s-{row}","age":{row}}}}}"#),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3484,7 +3805,23 @@ async fn change_feed_commits_examined_ceiling_bounds_sparse_polls() {
     let mut bounded = feed_request(None, ChangeFeedPosition::Start(ChangeFeedStart::Beginning));
     bounded.max_commits = Some(2);
     let mut collected = Vec::new();
-    let mut page = db.poll_change_feed(bounded).await.unwrap();
+    // The lookahead commit establishes that more history exists. Its
+    // permission belongs to the next poll's caller and policy.
+    let mut checked = 0;
+    let mut page = db
+        .poll_change_feed_readable_under(
+            bounded,
+            &mut |branch| {
+                assert_eq!(branch, "main");
+                checked += 1;
+                true
+            },
+            db.settings().change_lineage(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(checked, 2);
+    assert_eq!(page.blocks.len(), checked);
     loop {
         assert!(
             page.blocks.len() <= 2,
@@ -3531,7 +3868,7 @@ async fn change_feed_resume_is_stateless_across_handles() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"Stateless","age":1}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3570,14 +3907,14 @@ async fn change_feed_gap_then_baseline_reset() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"gap-a","age":1}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
     db.load_with_receipt(
         "main",
         r#"{"type":"Person","data":{"name":"gap-b","age":2}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -3625,7 +3962,7 @@ async fn change_feed_gap_then_baseline_reset() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"post-baseline","age":3}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3708,7 +4045,7 @@ node Foxtrot { name: String @key }
                 "\n",
                 r#"{"type":"Foxtrot","data":{"name":"f"}}"#,
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3798,7 +4135,7 @@ async fn long_ids_resume_exactly_with_bounded_commit_and_feed_tokens() {
                 serde_json::json!({"type": "Person", "data": {"name": &first_id}}),
                 serde_json::json!({"type": "Person", "data": {"name": &second_id}}),
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3878,7 +4215,7 @@ async fn change_feed_resumed_oversized_change_is_delivered_solo() {
             r#"{"type":"Person","data":{"name":"a-small","age":1}}"#,
             format_args!(r#"{{"type":"Person","data":{{"name":"{large_name}","age":2}}}}"#),
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -3953,7 +4290,10 @@ async fn main_history(db: &Session) -> MainHistory {
             commit.graph_commit_id.clone(),
         ));
         let snapshot = db.snapshot_of(target.clone()).await.unwrap();
-        assert_eq!(
+        assert!(
+            snapshot.graph_manifest_version() >= commit.graph_manifest_version,
+            "the head commit is served from main's current version, which the branch rows \
+             advance past the commit's: {} < {}",
             snapshot.graph_manifest_version(),
             commit.graph_manifest_version
         );
@@ -4005,12 +4345,16 @@ async fn main_history(db: &Session) -> MainHistory {
 
 /// A history operation on main returns the same after a merged branch is
 /// deleted and after it is created again. The head a deleted branch wrote
-/// stays resolvable by id; the graph as of it is refused.
+/// stays resolvable by id, and the graph as of it opens while main retains it.
 #[tokio::test]
 async fn history_reads_are_the_same_after_a_merged_branch_is_deleted_and_recreated() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = init_and_load(&dir).await;
+    Box::pin(check_recreated_branch_history(db, uri)).await;
+}
+
+async fn check_recreated_branch_history(db: Session, uri: &str) {
     let insert = |name: &'static str| mixed_params(&[("$name", name)], &[("$age", 30)]);
     mutate_main(&db, MUTATION_QUERIES, "insert_person", &insert("Linear"))
         .await
@@ -4089,6 +4433,26 @@ async fn history_reads_are_the_same_after_a_merged_branch_is_deleted_and_recreat
     let unmerged_head = snapshot_id(&db, "unmerged").await.unwrap();
     let unmerged_head_commit = db.get_commit(unmerged_head.as_str()).await.unwrap();
 
+    let mut retained = checked_fingerprint(&db, "feature").await;
+    let original = retained.branch.take().unwrap();
+    assert!(original.lifetime_id.is_some());
+    // A merge can settle the source commits while the fork point
+    // stays in main's buffer. The interval ends before the merge.
+    let reader = Omnigraph::open(uri).await.unwrap();
+    reader
+        .fingerprint(ReadTarget::snapshot(fork_point.clone()))
+        .await
+        .unwrap();
+    let (settled, reuse) = reader
+        .fingerprint_for_bench(
+            ReadTarget::snapshot(feature_head.clone()),
+            omnigraph::db::FingerprintMode::Reuse,
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled, retained);
+    assert_eq!(reuse.incremental_types, 1);
+    checked_fingerprint(&db, "unmerged").await;
     db.branch_delete("feature").await.unwrap();
     db.branch_delete("unmerged").await.unwrap();
     let reopened = helpers::session(Omnigraph::open(uri).await.unwrap());
@@ -4104,17 +4468,53 @@ async fn history_reads_are_the_same_after_a_merged_branch_is_deleted_and_recreat
             unmerged_head_commit,
             "a head no branch merged is settled by the delete of its branch"
         );
-        let refused = handle
+        // Main merged the head, so it retains it: the retired incarnation
+        // opens by its exact commit (issue 1236).
+        assert_eq!(
+            handle
+                .fingerprint(ReadTarget::snapshot(feature_head.clone()))
+                .await
+                .unwrap(),
+            retained
+        );
+        assert!(matches!(
+            handle
+                .fingerprint(ReadTarget::snapshot(unmerged_head.clone()))
+                .await,
+            Err(omnigraph::error::OmniError::ReadTargetNotFound { .. })
+        ));
+        handle
             .snapshot_of(ReadTarget::snapshot(feature_head.clone()))
+            .await
+            .unwrap();
+        let refused = handle
+            .snapshot_of(ReadTarget::snapshot(unmerged_head.clone()))
             .await
             .unwrap_err();
         assert!(
-            matches!(refused, omnigraph::error::OmniError::BranchNotFound { .. }),
-            "{refused}"
+            matches!(
+                refused,
+                omnigraph::error::OmniError::ReadTargetNotFound { .. }
+            ),
+            "no live branch retains the unmerged head: {refused}"
         );
     }
 
     db.branch_create("feature").await.unwrap();
+    let replacement = checked_fingerprint(&db, "feature").await;
+    let new_binding = replacement.branch.unwrap();
+    assert!(new_binding.lifetime_id.is_some());
+    assert_ne!(original.lifetime_id, new_binding.lifetime_id);
+    assert_eq!(
+        replacement.graph_digest,
+        checked_fingerprint(&db, "main").await.graph_digest
+    );
+    assert_eq!(
+        db.fingerprint(ReadTarget::snapshot(feature_head.clone()))
+            .await
+            .unwrap(),
+        retained
+    );
     mutate_branch(
         &db,
         "feature",
@@ -4136,16 +4536,12 @@ async fn history_reads_are_the_same_after_a_merged_branch_is_deleted_and_recreat
             handle.get_commit(feature_head.as_str()).await.unwrap(),
             feature_head_commit
         );
-        let refused = handle
+        // The recreated name cannot stand in for the retired incarnation,
+        // and cannot hide it: the exact commit still opens.
+        handle
             .snapshot_of(ReadTarget::snapshot(feature_head.clone()))
             .await
-            .unwrap_err();
-        assert!(
-            refused
-                .to_string()
-                .contains("has no persisted native-branch incarnation witness"),
-            "{refused}"
-        );
+            .unwrap();
     }
 }
 
@@ -4734,4 +5130,132 @@ async fn graph_diff_pages_answer_for_the_first_pages_endpoints() {
         .unwrap_err(),
         OmniError::ChangeCursorRejected { .. }
     ));
+}
+
+/// Issue 1236: a stacked branch's parent is fast-forward merged into main and
+/// deleted. The parent's commits stay readable through main, which retains
+/// them: `commit changes`, the change feed from the start and after the
+/// parent's commit, and a read at the commit open the retired incarnation by
+/// exact commit, as merge does. A commit no live branch retains stays unread.
+#[tokio::test]
+async fn stacked_branch_reads_survive_its_parents_delete_issue_1236() {
+    use omnigraph::changes::ChangeOpKind::Insert;
+    use omnigraph::changes::{ChangeFeedPosition, ChangeFeedScope, ChangeFeedStart};
+    use omnigraph::error::OmniError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    db.branch_create("a").await.unwrap();
+    let a1 = write_on(&db, "a", "insert_person", &person("Una", 5)).await;
+    db.branch_create_from("a", "b").await.unwrap();
+    let b1 = write_on(&db, "b", "insert_person", &person("Bea", 7)).await;
+    // A child with no commit of its own: its head row still names `a`.
+    db.branch_create_from("a", "kid").await.unwrap();
+    // A handle bound to `a` before the delete captured a1 as its head.
+    let uri = dir.path().to_str().unwrap();
+    let stale = helpers::session(Omnigraph::open(uri).await.unwrap());
+    stale.sync_branch("a").await.unwrap();
+    let merged = db.branch_merge("a", "main").await.unwrap();
+    assert_eq!(
+        merged.outcome,
+        omnigraph::db::MergeOutcome::FastForward,
+        "main adopts a's commit"
+    );
+    db.branch_delete("a").await.unwrap();
+
+    let scope = ChangeFeedScope::default();
+    for (commit, name) in [(&a1, "Una"), (&b1, "Bea")] {
+        let page = db
+            .commit_changes_page(&commit.graph_commit_id, &scope, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            diff_ops(&page.block.changes),
+            vec![("Person".to_string(), name.to_string(), Insert)]
+        );
+    }
+
+    for position in [
+        ChangeFeedPosition::Start(ChangeFeedStart::Beginning),
+        ChangeFeedPosition::Start(ChangeFeedStart::AfterCommit(a1.graph_commit_id.clone())),
+    ] {
+        let page = db
+            .poll_change_feed(feed_request(Some("b"), position))
+            .await
+            .unwrap();
+        assert!(
+            page.blocks
+                .iter()
+                .any(|block| diff_ops(&block.changes).contains(&(
+                    "Person".to_string(),
+                    "Bea".to_string(),
+                    Insert
+                ))),
+            "the feed of b reports b's own commit"
+        );
+    }
+
+    db.snapshot_of(ReadTarget::snapshot(omnigraph::db::SnapshotId::new(
+        a1.graph_commit_id.clone(),
+    )))
+    .await
+    .unwrap();
+
+    // The feed of the live child that wrote nothing: its head is a1.
+    let page = db
+        .poll_change_feed(feed_request(
+            Some("kid"),
+            ChangeFeedPosition::Start(ChangeFeedStart::Beginning),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        page.blocks
+            .iter()
+            .any(|block| diff_ops(&block.changes).contains(&(
+                "Person".to_string(),
+                "Una".to_string(),
+                Insert
+            ))),
+        "the feed of a child with no commit of its own reports the parent's commit"
+    );
+
+    // The handle that captured a1 as its head before the delete.
+    stale
+        .snapshot_of(ReadTarget::snapshot(omnigraph::db::SnapshotId::new(
+            a1.graph_commit_id.clone(),
+        )))
+        .await
+        .unwrap();
+    let page = stale
+        .commit_changes_page(&a1.graph_commit_id, &scope, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        diff_ops(&page.block.changes),
+        vec![("Person".to_string(), "Una".to_string(), Insert)]
+    );
+
+    // A reclaimed name cannot stand in for the retired incarnation: the exact
+    // commit still opens after `a` is recreated.
+    db.branch_create("a").await.unwrap();
+    db.commit_changes_page(&a1.graph_commit_id, &scope, None, None, None)
+        .await
+        .unwrap();
+
+    // A commit that no live branch retains stays not found, naming the
+    // caller's spelling and never the deleted branch.
+    db.branch_create("gone").await.unwrap();
+    let on_gone = write_on(&db, "gone", "insert_person", &person("Gil", 31)).await;
+    db.branch_delete("gone").await.unwrap();
+    let error = db
+        .commit_changes_page(&on_gone.graph_commit_id, &scope, None, None, None)
+        .await
+        .unwrap_err();
+    match error {
+        OmniError::ReadTargetNotFound { target } => {
+            assert_eq!(target, on_gone.graph_commit_id, "the caller's spelling")
+        }
+        other => panic!("expected ReadTargetNotFound of the commit id, got {other:?}"),
+    }
 }

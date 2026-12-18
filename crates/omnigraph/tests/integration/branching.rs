@@ -1,5 +1,6 @@
 use crate::helpers;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 
@@ -9,8 +10,13 @@ use lance::Dataset;
 use lance_index::is_system_index;
 
 use omnigraph::db::commit_graph::CommitGraph;
-use omnigraph::db::{MergeOutcome, Omnigraph, ReadTarget};
-use omnigraph::error::{CompletionEvidence, ManifestErrorKind, MergeConflictKind, OmniError};
+use omnigraph::db::{
+    BranchCreated, BranchDetail, GraphCommit, MergeOutcome, Omnigraph, ReadTarget, Snapshot,
+    SnapshotId,
+};
+use omnigraph::error::{
+    BranchStartRefusal, CompletionEvidence, ManifestErrorKind, MergeConflictKind, OmniError,
+};
 use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
 use omnigraph::loader::LoadMode;
 use omnigraph::{
@@ -147,7 +153,7 @@ async fn init_search_db(dir: &tempfile::TempDir) -> Session {
     db.load_jsonl(SEARCH_DATA, LoadMode::Overwrite)
         .await
         .unwrap();
-    db.ensure_indices().await.unwrap();
+    db.ensure_indices_as(None).await.unwrap();
     db
 }
 
@@ -191,21 +197,19 @@ async fn branch_create_open_list_and_lazy_branching_work() {
         .clone();
 
     main.branch_create("feature").await.unwrap();
-    // Reproduce Lance's phase-1-only crash state: keep the shallow-cloned
-    // `tree/feature` dataset but remove BranchContents, its sole logical
-    // authority. A same-name graph create must reclaim the zombie and retry,
-    // rather than surfacing DatasetAlreadyExists forever.
-    std::fs::remove_file(
+    std::fs::remove_dir_all(
         dir.path()
             .join("__manifest")
-            .join("_refs")
-            .join("branches")
-            .join(format!(
-                "{}.json",
-                graph_native_ref(dir.path().to_str().unwrap(), "feature").await
-            )),
+            .join("tree")
+            .join(graph_native_ref(dir.path().to_str().unwrap(), "feature").await),
     )
     .unwrap();
+    let refused = main.branch_create("feature").await.unwrap_err();
+    assert!(
+        refused.to_string().contains("already exists"),
+        "a row whose tree is gone is a branch that exists and is not ready: {refused}"
+    );
+    main.branch_delete("feature").await.unwrap();
     main.branch_create("feature").await.unwrap();
     assert_eq!(main.branch_list().await.unwrap(), vec!["main", "feature"]);
 
@@ -278,6 +282,383 @@ async fn branch_create_open_list_and_lazy_branching_work() {
 
     let main = Omnigraph::open(uri).await.unwrap();
     assert_eq!(count_rows(&main, "node:Person").await, 4);
+}
+
+/// Issue #1538: Lance cuts a dataset location at its first `?` and reads the
+/// rest as a URL query, so a branch of a graph whose root path holds a `?`
+/// lands outside the root, where a copy of the root cannot read it. Every
+/// Windows root once held one, in the verbatim prefix `\\?\C:\…`. Until Lance
+/// reads a local location as a path, such a root is refused before anything
+/// is written.
+#[tokio::test]
+async fn a_root_whose_path_has_a_question_mark_is_refused_before_any_write_issue_1538() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("q?x").join("graph");
+    let error = match Omnigraph::init(root.to_str().unwrap(), TEST_SCHEMA).await {
+        Ok(_) => panic!("init accepted a root holding '?'"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("holds '?'"), "{error}");
+    assert!(
+        fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "nothing is written for a refused root"
+    );
+}
+
+/// Issue #1538: every file of a graph, its branch's included, stays under its
+/// root, whatever the root's spelling holds, and a copy of the root reads the
+/// branch. Lance (13.0.0) opens an empty directory at the percent-encoded
+/// spelling beside a root whose name the URL path encoding escapes (`#`, `%`,
+/// a space, non-ASCII, `[`, `^`, ...): no file lands there, so those roots are
+/// accepted; that directory is the only thing allowed outside.
+#[tokio::test]
+async fn a_branch_keeps_every_file_under_a_root_whose_name_a_url_would_escape_issue_1538() {
+    fn files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    for name in [
+        "plain",
+        "with space",
+        "h#x",
+        "p%x",
+        "p%25x",
+        "p%3Fx",
+        "\u{e9}t\u{e9}",
+        "br[ack]ets",
+        "a^b`c{d}e|f",
+        "a+b&c=d;e,f",
+    ] {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join(name).join("graph");
+        let uri = root.to_str().unwrap();
+        let main = init_and_load_at(uri, TEST_SCHEMA).await;
+        main.branch_create("feature").await.unwrap();
+        mutate_branch(
+            &main,
+            "feature",
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Eve")], &[("$age", 22)]),
+        )
+        .await
+        .unwrap();
+        drop(main);
+
+        let mut outside = Vec::new();
+        files(parent.path(), &mut outside);
+        outside.retain(|path| !path.starts_with(parent.path().join(name)));
+        assert!(
+            outside.is_empty(),
+            "{name}: files written outside the root: {outside:?}"
+        );
+
+        let copy = tempfile::tempdir().unwrap();
+        let moved = copy.path().join("graph");
+        let status = std::process::Command::new("cp")
+            .arg("-a")
+            .arg(&root)
+            .arg(&moved)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let reopened = Omnigraph::open(moved.to_str().unwrap()).await.unwrap();
+        let branches = reopened.branch_list().await.unwrap();
+        assert!(
+            branches.iter().any(|branch| branch == "feature"),
+            "{name}: {branches:?}"
+        );
+        let snapshot = snapshot_branch(&reopened, "feature").await.unwrap();
+        assert!(snapshot.dataset("node:Person").is_some(), "{name}");
+    }
+}
+
+async fn newest_commit(db: &Omnigraph, branch: &str) -> GraphCommit {
+    db.list_commits(Some(branch)).await.unwrap().remove(0)
+}
+
+/// Every branch's detail, keyed by name, from a listing that may read all.
+async fn detailed_branches(db: &Omnigraph) -> BTreeMap<String, BranchDetail> {
+    let listing = db.branch_list_detailed(&mut |_| true).await.unwrap();
+    let names: Vec<_> = listing.details.iter().map(|d| d.name.clone()).collect();
+    assert_eq!(names, listing.branches, "every readable branch has details");
+    listing
+        .details
+        .into_iter()
+        .map(|detail| (detail.name.clone(), detail))
+        .collect()
+}
+
+fn unix_micros_now() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(elapsed.as_micros()).unwrap()
+}
+
+/// Where a branch's details say it started: `from` and `from_commit_id`.
+fn started(detail: &BranchDetail) -> (Option<&str>, Option<&str>) {
+    (detail.from.as_deref(), detail.from_commit_id.as_deref())
+}
+
+/// What a create receipt says the new branch started at.
+fn receipt(created: &BranchCreated) -> (Option<&str>, Option<&str>) {
+    (
+        Some(created.from.as_str()),
+        Some(created.from_commit_id.as_str()),
+    )
+}
+
+/// A branch's details answer what a client would otherwise derive from its
+/// whole commit list: its head, the branch and commit its current lifetime
+/// started from, as its create receipt said, when it was created and when it
+/// last moved. The start is fixed for the lifetime, so a merge moves the merge
+/// base but not the start; deleting and recreating the name starts a new
+/// lifetime with its own start and creation time; cleanup leaves every start
+/// readable.
+#[tokio::test]
+async fn branch_list_detailed_reports_head_start_and_lifetime() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let insert = |name: &str| mixed_params(&[("$name", name)], &[("$age", 30)]);
+    let loaded = newest_commit(&db, "main").await;
+
+    let before_create = unix_micros_now() / 1_000_000 * 1_000_000;
+    let created = db
+        .branch_create_from(ReadTarget::branch("main"), "feature")
+        .await
+        .unwrap();
+    let after_create = unix_micros_now();
+    let details = detailed_branches(&db).await;
+    let main = &details["main"];
+    assert_eq!(main.head.as_ref(), Some(&loaded));
+    assert_eq!((started(main), main.created_at), ((None, None), None));
+    assert!(main.lifetime_id.is_none() && main.from_lifetime_id.is_none());
+    assert_eq!(main.updated_at, Some(loaded.created_at));
+    let unwritten = &details["feature"];
+    let original_id = unwritten.lifetime_id.as_deref().unwrap();
+    assert!(unwritten.from_lifetime_id.is_none());
+    assert_eq!(
+        unwritten.head.as_ref(),
+        Some(&loaded),
+        "an unwritten branch reads its start"
+    );
+    assert_eq!(started(unwritten), receipt(&created));
+    assert_eq!(created.from_commit_id, loaded.graph_commit_id);
+    let created_at = unwritten.created_at.unwrap();
+    assert!(
+        (before_create..=after_create).contains(&created_at),
+        "{before_create} <= {created_at} <= {after_create}"
+    );
+    assert_eq!(unwritten.updated_at, Some(created_at));
+
+    mutate_main(&db, MUTATION_QUERIES, "insert_person", &insert("Mia"))
+        .await
+        .unwrap();
+    mutate_branch(
+        &db,
+        "feature",
+        MUTATION_QUERIES,
+        "insert_person",
+        &insert("Eve"),
+    )
+    .await
+    .unwrap();
+    let written = newest_commit(&db, "feature").await;
+    assert_eq!(
+        written.parent_commit_id.as_deref(),
+        Some(loaded.graph_commit_id.as_str())
+    );
+    let child_created = db
+        .branch_create_from(ReadTarget::branch("feature"), "child")
+        .await
+        .unwrap();
+    assert_eq!(child_created.from_commit_id, written.graph_commit_id);
+    mutate_branch(
+        &db,
+        "child",
+        MUTATION_QUERIES,
+        "insert_person",
+        &insert("Kid"),
+    )
+    .await
+    .unwrap();
+    // A branch started at a past commit reads that commit as its start, from
+    // the version it was cloned at, once it has written its own head.
+    let at_load = db
+        .branch_create_from(
+            ReadTarget::snapshot(SnapshotId::new(loaded.graph_commit_id.clone())),
+            "at_load",
+        )
+        .await
+        .unwrap();
+    mutate_branch(
+        &db,
+        "at_load",
+        MUTATION_QUERIES,
+        "insert_person",
+        &insert("Old"),
+    )
+    .await
+    .unwrap();
+    let details = detailed_branches(&db).await;
+    let feature = &details["feature"];
+    assert_eq!(feature.head.as_ref(), Some(&written));
+    assert_eq!(feature.lifetime_id.as_deref(), Some(original_id));
+    assert_eq!(feature.updated_at, Some(written.created_at));
+    assert_eq!(
+        started(feature),
+        receipt(&created),
+        "a written branch keeps the commit it started at"
+    );
+    let child = &details["child"];
+    assert_eq!(
+        child.head.as_ref(),
+        Some(&newest_commit(&db, "child").await)
+    );
+    assert_eq!(started(child), receipt(&child_created));
+    assert_eq!(child.from_lifetime_id.as_deref(), Some(original_id));
+    assert_ne!(child.lifetime_id.as_deref().unwrap(), original_id);
+    let at_load_detail = &details["at_load"];
+    assert_eq!(
+        at_load_detail.head.as_ref(),
+        Some(&newest_commit(&db, "at_load").await)
+    );
+    assert_eq!(started(at_load_detail), receipt(&at_load));
+    assert_eq!(at_load.from_commit_id, loaded.graph_commit_id);
+
+    let main_head = newest_commit(&db, "main").await;
+    db.branch_merge("main", "feature").await.unwrap();
+    let merged = newest_commit(&db, "feature").await;
+    assert_eq!(
+        merged.merged_parent_commit_id.as_deref(),
+        Some(main_head.graph_commit_id.as_str())
+    );
+    let base = db.merge_base("feature", "main").await.unwrap().merge_base;
+    assert_eq!(base, main_head, "the merge moved the merge base");
+    let details = detailed_branches(&db).await;
+    assert_eq!(details["feature"].head.as_ref(), Some(&merged));
+    assert_eq!(details["feature"].lifetime_id.as_deref(), Some(original_id));
+    assert_eq!(
+        started(&details["feature"]),
+        receipt(&created),
+        "a merge does not move the start"
+    );
+
+    db.branch_delete("feature").await.unwrap();
+    let recreated_receipt = db
+        .branch_create_from(ReadTarget::branch("main"), "feature")
+        .await
+        .unwrap();
+    assert_eq!(recreated_receipt.from_commit_id, main_head.graph_commit_id);
+    let details = detailed_branches(&db).await;
+    assert_eq!(
+        details.keys().collect::<Vec<_>>(),
+        ["at_load", "child", "feature", "main"]
+    );
+    let recreated = &details["feature"];
+    assert_eq!(started(recreated), receipt(&recreated_receipt));
+    assert_eq!(recreated.head.as_ref(), Some(&main_head));
+    assert!(recreated.created_at.unwrap() >= created_at);
+    let recreated_id = recreated.lifetime_id.as_deref().unwrap();
+    assert_ne!(recreated_id, original_id);
+    assert_eq!(
+        started(&details["child"]),
+        receipt(&child_created),
+        "`from` names the source as it was named then"
+    );
+    assert_eq!(
+        details["child"].from_lifetime_id.as_deref(),
+        Some(original_id)
+    );
+
+    // Even an immediate recreation at the very same commit has a fresh
+    // identity. The child still points at the first lifetime after cleanup.
+    db.branch_delete("feature").await.unwrap();
+    let repeated = db
+        .branch_create_from(ReadTarget::branch("main"), "feature")
+        .await
+        .unwrap();
+    assert_eq!(receipt(&repeated), receipt(&recreated_receipt));
+
+    mutate_branch(
+        &db,
+        "feature",
+        MUTATION_QUERIES,
+        "insert_person",
+        &insert("Ann"),
+    )
+    .await
+    .unwrap();
+    db.cleanup_as(
+        omnigraph::db::CleanupPolicyOptions {
+            keep_versions: Some(1),
+            older_than: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let details = detailed_branches(&db).await;
+    assert_eq!(started(&details["feature"]), receipt(&recreated_receipt));
+    let latest_id = details["feature"].lifetime_id.as_deref().unwrap();
+    assert_ne!(latest_id, recreated_id);
+    assert_ne!(latest_id, original_id);
+    assert_eq!(
+        details["child"].from_lifetime_id.as_deref(),
+        Some(original_id)
+    );
+    assert_eq!(started(&details["child"]), receipt(&child_created));
+    assert_eq!(started(&details["at_load"]), receipt(&at_load));
+
+    let mut asked = Vec::new();
+    let listing = db
+        .branch_list_detailed(&mut |name: &str| {
+            asked.push(name.to_string());
+            name != "child"
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        asked,
+        ["main", "at_load", "child", "feature"],
+        "asked once per branch"
+    );
+    assert_eq!(listing.branches, ["main", "at_load", "child", "feature"]);
+    assert_eq!(
+        listing
+            .details
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        ["main", "at_load", "feature"],
+        "a branch the caller may not read lists by name alone"
+    );
+
+    // A fast-forward into a branch that has written nothing publishes a new
+    // commit on it: the head and `updated_at` follow that commit, and the
+    // start stays where the branch was created.
+    let ff_created = db
+        .branch_create_from(ReadTarget::branch("main"), "ff")
+        .await
+        .unwrap();
+    mutate_main(&db, MUTATION_QUERIES, "insert_person", &insert("Fay"))
+        .await
+        .unwrap();
+    let outcome = db.branch_merge("main", "ff").await.unwrap();
+    assert_eq!(outcome.outcome, MergeOutcome::FastForward);
+    let fast_forwarded = newest_commit(&db, "ff").await;
+    let details = detailed_branches(&db).await;
+    let ff = &details["ff"];
+    assert_eq!(ff.head.as_ref(), Some(&fast_forwarded));
+    assert_eq!(started(ff), receipt(&ff_created));
+    assert_eq!(ff.updated_at, Some(fast_forwarded.created_at));
 }
 
 #[tokio::test]
@@ -617,7 +998,7 @@ async fn branch_merge_with_blob_columns_preserves_blob_data() {
     main.load(
         "main",
         r#"{"type":"Document","data":{"title":"readme","content":"base64:V29ybGQ=","note":"head advance"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -895,7 +1276,7 @@ async fn blob_named_branch_delete_recreate_never_retargets_cached_or_snapshot_re
     aba.load(
         "feature",
         r#"{"type":"Document","data":{"title":"aba","content":"base64:T2xk","note":"old"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -950,7 +1331,7 @@ async fn blob_named_branch_delete_recreate_never_retargets_cached_or_snapshot_re
     aba.load(
         "feature",
         r#"{"type":"Document","data":{"title":"aba","content":"base64:TmV3","note":"new"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1024,6 +1405,9 @@ async fn blob_named_branch_delete_recreate_never_retargets_cached_or_snapshot_re
     );
 }
 
+/// Three commits on `feature` bring its retired version to the one the
+/// recreated `feature` starts at: the retired row, main's load and the new
+/// row each advance main by one version.
 #[tokio::test]
 async fn blob_snapshot_inherited_from_main_refuses_named_branch_recreation_aba() {
     const SCHEMA: &str = r#"
@@ -1051,13 +1435,15 @@ node Marker {
     .unwrap();
 
     db.branch_create("feature").await.unwrap();
-    db.load(
-        "feature",
-        r#"{"type":"Marker","data":{"name":"feature-commit"}}"#,
-        LoadMode::Merge,
-    )
-    .await
-    .unwrap();
+    for marker in ["feature-commit", "feature-commit-2", "feature-commit-3"] {
+        db.load(
+            "feature",
+            &format!(r#"{{"type":"Marker","data":{{"name":"{marker}"}}}}"#),
+            LoadMode::Replace,
+        )
+        .await
+        .unwrap();
+    }
     let old_feature_version = db
         .graph_manifest_version_of(ReadTarget::branch("feature"))
         .await
@@ -1090,7 +1476,7 @@ node Marker {
     db.load(
         "feature",
         r#"{"type":"Marker","data":{"name":"ordinary-advance"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1109,7 +1495,7 @@ node Marker {
     db.load(
         "main",
         r#"{"type":"Document","data":{"title":"doc","content":"base64:TmV3"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2258,10 +2644,13 @@ fn assert_native_version_case(
         );
         let maintenance = Omnigraph::open(uri).await.unwrap();
         maintenance
-            .cleanup(omnigraph::db::CleanupPolicyOptions {
-                keep_versions: Some(100),
-                older_than: None,
-            })
+            .cleanup_as(
+                omnigraph::db::CleanupPolicyOptions {
+                    keep_versions: Some(100),
+                    older_than: None,
+                },
+                None,
+            )
             .await
             .unwrap();
         main.mutate(
@@ -2323,7 +2712,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"BorrowedCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2348,7 +2737,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "main",
         None,
         r#"{"type":"Company","data":{"name":"MainCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2369,7 +2758,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"NewCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2403,7 +2792,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "replacement",
         None,
         r#"{"type":"Company","data":{"name":"ReplacementCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2446,7 +2835,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"AfterAdoptCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2584,7 +2973,7 @@ async fn branch_merge_records_single_latest_commit_with_two_parents() {
 // true current head. These two tests are RED before that fix, GREEN after.
 
 /// Non-strict insert: the fork is pre-existing (commit_all rebases the manifest
-/// regardless of the stale head), independent of Fix 1.
+/// regardless of the stale head).
 #[tokio::test]
 async fn same_branch_insert_after_external_commit_is_linear() {
     let dir = tempfile::tempdir().unwrap();
@@ -2968,7 +3357,7 @@ async fn branch_merge_detects_nested_list_value_change() {
         .load_with_receipt(
             "feature",
             r#"{"type":"Doc","data":{"slug":"x","tags":["a","b"]}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2978,7 +3367,7 @@ async fn branch_merge_detects_nested_list_value_change() {
     main.load_with_receipt(
         "main",
         r#"{"type":"Doc","data":{"slug":"y","tags":["z"]}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -3187,21 +3576,23 @@ async fn branch_created_from_non_main_inherits_branch_state() {
         .branch_create_from(ReadTarget::branch("feature"), "experiment")
         .await
         .unwrap();
-    std::fs::remove_file(
+    std::fs::remove_dir_all(
         dir.path()
             .join("__manifest")
-            .join("_refs")
-            .join("branches")
-            .join(format!(
-                "{}.json",
-                graph_native_ref(dir.path().to_str().unwrap(), "experiment").await
-            )),
+            .join("tree")
+            .join(graph_native_ref(dir.path().to_str().unwrap(), "experiment").await),
     )
     .unwrap();
+    let refused = feature
+        .branch_create_from(ReadTarget::branch("feature"), "experiment")
+        .await
+        .expect_err("a row without a tree still holds its name");
+    assert!(refused.to_string().contains("already exists"), "{refused}");
+    feature.branch_delete("experiment").await.unwrap();
     feature
         .branch_create_from(ReadTarget::branch("feature"), "experiment")
         .await
-        .expect("non-main create must also reclaim a clone-only target");
+        .expect("a non-main create takes the name its delete freed");
 
     assert_eq!(
         feature.branch_list().await.unwrap(),
@@ -3232,6 +3623,358 @@ async fn branch_created_from_non_main_inherits_branch_state() {
     assert_eq!(main_qr.num_rows(), 0);
 }
 
+/// Every person on `branch` with its age, read from the table the branch pins.
+async fn people_on(db: &Omnigraph, branch: &str) -> BTreeMap<String, Option<i32>> {
+    let mut people = BTreeMap::new();
+    for batch in read_table_branch(db, branch, "node:Person").await {
+        let names = batch
+            .column_by_name("name")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let ages = batch
+            .column_by_name("age")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            let age = (!ages.is_null(row)).then(|| ages.value(row));
+            people.insert(names.value(row).to_string(), age);
+        }
+    }
+    people
+}
+
+/// Each table a snapshot pins, with the exact version and metadata of the pin.
+fn table_pins(snapshot: &Snapshot) -> BTreeMap<String, (u64, String)> {
+    snapshot
+        .datasets()
+        .map(|entry| {
+            (
+                entry.type_key.clone(),
+                (
+                    entry.published_dataset_version,
+                    format!("{:?}", entry.version_metadata),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn at_commit(id: &str) -> ReadTarget {
+    ReadTarget::snapshot(SnapshotId::new(id))
+}
+
+/// A branch started at a past commit of main holds exactly that commit's
+/// tables and history: its first manifest is the version that published the
+/// commit, main is untouched, and the branch writes on the commit and merges
+/// back three ways from it.
+#[tokio::test]
+async fn branch_create_at_a_main_commit_starts_at_its_tables_and_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let eve = db
+        .mutate_with_receipt(
+            "main",
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Eve")], &[("$age", 22)]),
+        )
+        .await
+        .unwrap()
+        .commit
+        .expect("the insert publishes a commit");
+    mutate_main(
+        &db,
+        MUTATION_QUERIES,
+        "set_age",
+        &mixed_params(&[("$name", "Alice")], &[("$age", 31)]),
+    )
+    .await
+    .unwrap();
+    mutate_main(
+        &db,
+        MUTATION_QUERIES,
+        "remove_person",
+        &params(&[("$name", "Bob")]),
+    )
+    .await
+    .unwrap();
+    let main_version = version_main(&db).await.unwrap();
+    let main_commits = db.list_commits(Some("main")).await.unwrap();
+    let main_people = people_on(&db, "main").await;
+
+    let created = db
+        .branch_create_from(at_commit(&eve.graph_commit_id), "fix")
+        .await
+        .unwrap();
+    assert_eq!(
+        created,
+        BranchCreated {
+            from: "main".to_string(),
+            from_commit_id: eve.graph_commit_id.clone(),
+        },
+        "the receipt names the branch that wrote the commit, and the commit"
+    );
+
+    let fix = snapshot_branch(&db, "fix").await.unwrap();
+    assert_eq!(
+        fix.graph_manifest_version(),
+        eve.graph_manifest_version,
+        "the first manifest is a clone of the version that published the commit"
+    );
+    assert_eq!(
+        table_pins(&fix),
+        table_pins(
+            &db.snapshot_of(at_commit(&eve.graph_commit_id))
+                .await
+                .unwrap()
+        ),
+        "the new branch pins exactly the commit's table versions"
+    );
+    let fix_commits = db.list_commits(Some("fix")).await.unwrap();
+    assert_eq!(fix_commits[0].graph_commit_id, eve.graph_commit_id);
+    assert_eq!(
+        fix_commits.as_slice(),
+        &main_commits[2..],
+        "the branch's history is the commit's: the two later main commits are not in it"
+    );
+    let people = people_on(&db, "fix").await;
+    assert_eq!(people.get("Alice"), Some(&Some(30)));
+    assert!(people.contains_key("Bob") && people.contains_key("Eve"));
+
+    assert_eq!(
+        version_main(&db).await.unwrap(),
+        main_version + 1,
+        "the branch row is one version of main"
+    );
+    assert_eq!(db.list_commits(Some("main")).await.unwrap(), main_commits);
+    assert_eq!(people_on(&db, "main").await, main_people);
+
+    let zed = db
+        .mutate_with_receipt(
+            "fix",
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Zed")], &[("$age", 50)]),
+        )
+        .await
+        .unwrap()
+        .commit
+        .unwrap();
+    assert_eq!(
+        zed.parent_commit_id.as_deref(),
+        Some(eve.graph_commit_id.as_str()),
+        "the branch's first write builds on the commit"
+    );
+    let merged = db.branch_merge("fix", "main").await.unwrap();
+    assert_eq!(merged.outcome, MergeOutcome::Merged);
+    let after = people_on(&db, "main").await;
+    assert_eq!(
+        after.get("Alice"),
+        Some(&Some(31)),
+        "main's later update stays"
+    );
+    assert!(!after.contains_key("Bob"), "main's later delete stays");
+    assert_eq!(
+        after.get("Zed"),
+        Some(&Some(50)),
+        "the branch's write lands"
+    );
+}
+
+/// A commit a named branch wrote starts a branch from that branch's own
+/// `__manifest` history, and reopening the graph reads the same start.
+#[tokio::test]
+async fn branch_create_at_a_named_branch_commit_reads_that_branch_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = init_and_load(&dir).await;
+    db.branch_create("feature").await.unwrap();
+    let frank = db
+        .mutate_with_receipt(
+            "feature",
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Frank")], &[("$age", 41)]),
+        )
+        .await
+        .unwrap()
+        .commit
+        .unwrap();
+    mutate_branch(
+        &db,
+        "feature",
+        MUTATION_QUERIES,
+        "insert_person",
+        &mixed_params(&[("$name", "Grace")], &[("$age", 42)]),
+    )
+    .await
+    .unwrap();
+
+    let created = db
+        .branch_create_from(at_commit(&frank.graph_commit_id), "retry")
+        .await
+        .unwrap();
+    assert_eq!(created.from, "feature", "the branch that wrote the commit");
+    assert_eq!(created.from_commit_id, frank.graph_commit_id);
+
+    let reopened = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let people = people_on(&reopened, "retry").await;
+    assert!(people.contains_key("Frank"));
+    assert!(
+        !people.contains_key("Grace"),
+        "a later commit of the branch is not in it"
+    );
+    assert_eq!(
+        reopened.list_commits(Some("retry")).await.unwrap()[0].graph_commit_id,
+        frank.graph_commit_id
+    );
+    assert_eq!(
+        people_on(&reopened, "feature").await.len(),
+        people.len() + 1,
+        "the source branch keeps its head"
+    );
+}
+
+/// What is not branch history is refused before any effect, never
+/// approximated: an unknown id, an unpublished commit, an unattached
+/// snapshot, a commit of a deleted branch (one answer whether its name
+/// names nothing or a branch created again since), and a commit written
+/// under an earlier schema. No refusal creates a branch or moves main.
+#[tokio::test]
+async fn branch_create_at_a_commit_refuses_what_is_not_branch_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let loaded = db.list_commits(Some("main")).await.unwrap()[0].clone();
+
+    let proposal = db
+        .mutate_with_receipt(
+            "main",
+            r#"
+query propose($name: String, $age: I32) as commit {
+    insert Person { name: $name, age: $age }
+}
+"#,
+            "propose",
+            &mixed_params(&[("$name", "Pat")], &[("$age", 7)]),
+        )
+        .await
+        .unwrap()
+        .commit
+        .unwrap();
+    let snapshot = db
+        .mutate_with_receipt(
+            "main",
+            r#"
+query park($name: String, $age: I32) as unattached branch {
+    insert Person { name: $name, age: $age }
+}
+"#,
+            "park",
+            &mixed_params(&[("$name", "Una")], &[("$age", 9)]),
+        )
+        .await
+        .unwrap()
+        .commit
+        .unwrap();
+    db.branch_create("gone").await.unwrap();
+    let on_gone = db
+        .mutate_with_receipt(
+            "gone",
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Gil")], &[("$age", 3)]),
+        )
+        .await
+        .unwrap()
+        .commit
+        .unwrap();
+    db.branch_delete("gone").await.unwrap();
+
+    let refusal = |result: omnigraph::error::Result<BranchCreated>| {
+        let error = result.expect_err("a refused start creates nothing");
+        assert_eq!(
+            error.completion_evidence(),
+            Some(CompletionEvidence::BeforeEffect),
+            "{error}"
+        );
+        match error.into_completion_evidence().0 {
+            OmniError::BranchStartRefused { reason, .. } => reason,
+            other => panic!("expected a branch start refusal, got {other:?}"),
+        }
+    };
+    let unwrapped = |result: omnigraph::error::Result<BranchCreated>| {
+        result
+            .expect_err("a refused start creates nothing")
+            .into_completion_evidence()
+            .0
+    };
+    assert_eq!(
+        refusal(
+            db.branch_create_from(at_commit(&proposal.graph_commit_id), "b1")
+                .await
+        ),
+        BranchStartRefusal::UnpublishedCommit
+    );
+    assert_eq!(
+        refusal(
+            db.branch_create_from(at_commit(&snapshot.graph_commit_id), "b2")
+                .await
+        ),
+        BranchStartRefusal::UnattachedSnapshot
+    );
+    let unknown = ulid::Ulid::new().to_string();
+    assert!(matches!(
+        unwrapped(db.branch_create_from(at_commit(&unknown), "b3").await),
+        OmniError::Manifest(error) if error.kind == ManifestErrorKind::NotFound
+    ));
+    let deleted = BranchStartRefusal::BranchDeleted {
+        branch: "gone".to_string(),
+    };
+    assert_eq!(
+        refusal(
+            db.branch_create_from(at_commit(&on_gone.graph_commit_id), "b4")
+                .await
+        ),
+        deleted,
+        "the branch that wrote the commit is gone"
+    );
+    db.branch_create("gone").await.unwrap();
+    assert_eq!(
+        refusal(
+            db.branch_create_from(at_commit(&on_gone.graph_commit_id), "b4")
+                .await
+        ),
+        deleted,
+        "a branch created again under the name did not write the commit"
+    );
+    db.branch_delete("gone").await.unwrap();
+    assert!(matches!(
+        unwrapped(db.branch_create_from(at_commit(&loaded.graph_commit_id), "main").await),
+        OmniError::Manifest(error) if error.message.contains("cannot create branch 'main'")
+    ));
+
+    let schema = TEST_SCHEMA.replace(
+        "    age: I32?\n}",
+        "    age: I32?\n    nickname: String?\n}",
+    );
+    db.apply_schema(&schema).await.unwrap();
+    let main_version = version_main(&db).await.unwrap();
+    assert_eq!(
+        refusal(
+            db.branch_create_from(at_commit(&loaded.graph_commit_id), "b5")
+                .await
+        ),
+        BranchStartRefusal::SchemaChanged
+    );
+
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main".to_string()]);
+    assert_eq!(version_main(&db).await.unwrap(), main_version);
+}
+
 #[tokio::test]
 async fn ensure_indices_on_child_branch_keeps_inherited_table_when_no_work_is_needed() {
     let dir = tempfile::tempdir().unwrap();
@@ -3249,6 +3992,9 @@ async fn ensure_indices_on_child_branch_keeps_inherited_table_when_no_work_is_ne
     )
     .await
     .unwrap();
+    // The insert leaves feature's identity index lagging; building it here
+    // leaves the child below nothing to index.
+    feature.ensure_indices_on_as("feature", None).await.unwrap();
     feature
         .branch_create_from(ReadTarget::branch("feature"), "experiment")
         .await
@@ -3272,7 +4018,10 @@ async fn ensure_indices_on_child_branch_keeps_inherited_table_when_no_work_is_ne
         "the child branch inherits feature's pin"
     );
 
-    experiment.ensure_indices_on("experiment").await.unwrap();
+    experiment
+        .ensure_indices_on_as("experiment", None)
+        .await
+        .unwrap();
 
     let experiment_snap = snapshot_branch(&experiment, "experiment").await.unwrap();
     assert_eq!(
@@ -3579,7 +4328,7 @@ async fn branch_merge_reports_unique_violation_conflict() {
     }
 }
 
-/// Regression for the MR-983 follow-up: branch merge must enforce an edge
+/// Branch merge must enforce an edge
 /// composite `@unique(@src, @dst)` as a true composite key, like intake, so two
 /// branches inserting the same `(__src, __dst)` pair conflict on merge.
 #[tokio::test]
@@ -3795,6 +4544,90 @@ async fn branch_api_rejects_reserved_main_and_same_source_target_merge() {
     assert!(err.to_string().contains("currently active branch"));
 }
 
+/// A merge releases its source once it has captured it, so a delete bound to the merge
+/// keeps a source that took a write since, or that was deleted and created again. The HTTP
+/// half is `branch_merge_keeps_a_source_written_during_the_merge_issue_1723`.
+#[tokio::test]
+async fn branch_delete_merged_deletes_only_what_the_merge_read_issue_1723() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let insert = async |branch: &str, name: &str| {
+        mutate_branch(
+            &db,
+            branch,
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", name)], &[("$age", 22)]),
+        )
+        .await
+        .unwrap();
+    };
+
+    for (since, outcome) in [
+        ("nothing", MergeOutcome::FastForward),
+        ("a write", MergeOutcome::FastForward),
+        ("a write", MergeOutcome::AlreadyUpToDate),
+        ("a recreate", MergeOutcome::FastForward),
+    ] {
+        let case = format!("{outcome:?}, then {since}");
+        db.branch_create("feature").await.unwrap();
+        if outcome != MergeOutcome::AlreadyUpToDate {
+            insert("feature", &format!("merged {case}")).await;
+        }
+        let merge = db.branch_merge_as("feature", "main", None).await.unwrap();
+        assert_eq!(merge.outcome, outcome, "{case}");
+        match since {
+            "a write" => insert("feature", &format!("late {case}")).await,
+            "a recreate" => {
+                db.branch_delete("feature").await.unwrap();
+                db.branch_create("feature").await.unwrap();
+            }
+            _ => {}
+        }
+        let before = count_rows_branch(&db, "main", "node:Person").await;
+        let deleted = db.branch_delete_merged_as(&merge, None).await;
+        let live = db.branch_list().await.unwrap();
+        if since == "nothing" {
+            deleted.unwrap();
+            assert_eq!(live, vec!["main"], "{case}");
+            continue;
+        }
+        let refused = deleted.expect_err(&case);
+        assert_eq!(
+            refused.completion_evidence(),
+            Some(CompletionEvidence::BeforeEffect),
+            "{case}: {refused:?}"
+        );
+        let (refused, _) = refused.into_completion_evidence();
+        assert_eq!(
+            matches!(refused, OmniError::PreconditionFailed { .. }),
+            since == "a write",
+            "{case}: {refused:?}"
+        );
+        assert_eq!(live, vec!["main", "feature"], "{case}");
+        assert_eq!(
+            count_rows_branch(&db, "feature", "node:Person").await,
+            before + usize::from(since == "a write"),
+            "{case}: the branch keeps its rows"
+        );
+        db.branch_delete("feature").await.unwrap();
+    }
+
+    db.branch_create("feature").await.unwrap();
+    insert("feature", "proposed").await;
+    for unpublished in [
+        db.branch_merge_dry_run("feature", "main").await.unwrap(),
+        db.branch_merge_as_with_options("feature", "main", None, true)
+            .await
+            .unwrap(),
+    ] {
+        db.branch_delete_merged_as(&unpublished, None)
+            .await
+            .expect_err("main does not hold the source");
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
+}
+
 #[tokio::test]
 async fn branch_delete_defers_pin_collection_and_allows_recreate() {
     let dir = tempfile::tempdir().unwrap();
@@ -3859,10 +4692,13 @@ async fn branch_delete_defers_pin_collection_and_allows_recreate() {
         "recreated writes leave the former pin intact"
     );
     assert!(detached.contains(&second_pin));
-    main.cleanup(omnigraph::db::CleanupPolicyOptions {
-        keep_versions: Some(1),
-        older_than: None,
-    })
+    main.cleanup_as(
+        omnigraph::db::CleanupPolicyOptions {
+            keep_versions: Some(1),
+            older_than: None,
+        },
+        None,
+    )
     .await
     .unwrap();
     let detached = helpers::collector::detached_versions(&person_uri).await;
@@ -3884,7 +4720,7 @@ async fn branch_delete_defers_pin_collection_and_allows_recreate() {
 }
 
 #[tokio::test]
-async fn branch_names_reject_incarnation_shaped_suffixes() {
+async fn branch_create_refuses_names_no_native_ref_can_carry() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
@@ -3906,9 +4742,94 @@ async fn branch_names_reject_incarnation_shaped_suffixes() {
             "native refs are not addressable on reads either; got: {err}"
         );
     }
+    // A name no native ref can carry is refused by the branch name as
+    // written, before any effect, on every create route: never with the
+    // storage error about the internal `{name}.{ULID}` ref the caller did
+    // not write.
+    let loaded = newest_commit(&db, "main").await;
+
+    for name in [
+        "sp ace",
+        "x^y",
+        "q?x",
+        "h#x",
+        "a~b",
+        "a%2Fb",
+        "a:b",
+        "a\\b",
+        "a//b",
+        "/a",
+        "a/",
+        "a..b",
+        "end.",
+        "team/end.",
+    ] {
+        let attempts = [
+            ("create", db.branch_create(name).await),
+            (
+                "create from main",
+                db.branch_create_from("main", name).await.map(drop),
+            ),
+            (
+                "create at a commit",
+                db.branch_create_from(
+                    ReadTarget::snapshot(SnapshotId::new(loaded.graph_commit_id.clone())),
+                    name,
+                )
+                .await
+                .map(drop),
+            ),
+        ];
+        for (route, result) in attempts {
+            let (error, evidence) = result
+                .expect_err("a name no native ref can carry is refused")
+                .into_completion_evidence();
+            assert_eq!(
+                evidence,
+                Some(CompletionEvidence::BeforeEffect),
+                "{route} '{name}': {error}"
+            );
+            let OmniError::Manifest(ref manifest) = error else {
+                panic!("{route} '{name}': expected a bad request, got {error:?}");
+            };
+            assert_eq!(
+                manifest.kind,
+                ManifestErrorKind::BadRequest,
+                "{route} '{name}': {error}"
+            );
+            assert!(
+                manifest
+                    .message
+                    .starts_with(&format!("branch name '{name}' ")),
+                "{route} '{name}' must be refused by the name as written; got: {error}"
+            );
+            let names_a_native_ref = manifest.message.match_indices('.').any(|(dot, _)| {
+                let suffix = &manifest.message.as_bytes()[dot + 1..];
+                suffix.len() >= 26
+                    && suffix[..26]
+                        .iter()
+                        .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
+            });
+            assert!(
+                !names_a_native_ref && !manifest.message.contains("Ref is invalid"),
+                "{route} '{name}' must not name the internal native ref; got: {error}"
+            );
+        }
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+
+    // Letters and digits of any script, '.', '-', '_' and '/' stay legal.
+    for name in ["é/ü", "team/v1.2-rc_3", ".hidden"] {
+        db.branch_create(name).await.unwrap();
+    }
     // Ordinary dotted names stay legal.
     db.branch_create("release.1.2").await.unwrap();
-    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "release.1.2"]);
+    let mut listed = db.branch_list().await.unwrap();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![".hidden", "main", "release.1.2", "team/v1.2-rc_3", "é/ü"]
+    );
 }
 
 #[tokio::test]
@@ -3919,7 +4840,7 @@ async fn branch_namespace_rejects_live_physical_path_prefix_collisions() {
     db.branch_create("feature").await.unwrap();
     for result in [
         db.branch_create("feature").await,
-        db.branch_create_from("main", "feature").await,
+        db.branch_create_from("main", "feature").await.map(drop),
     ] {
         let error = result.unwrap_err();
         assert!(
@@ -3929,7 +4850,9 @@ async fn branch_namespace_rejects_live_physical_path_prefix_collisions() {
     }
     for result in [
         db.branch_create("feature/child").await,
-        db.branch_create_from("main", "feature/child").await,
+        db.branch_create_from("main", "feature/child")
+            .await
+            .map(drop),
     ] {
         let error = result.unwrap_err();
         assert!(
@@ -3951,32 +4874,27 @@ async fn branch_namespace_rejects_live_physical_path_prefix_collisions() {
         .await
         .unwrap();
     let ancestor_native = helpers::native_ref_for(&manifest, "feature").await.unwrap();
-    let ancestor = manifest.branches().get(&ancestor_native).await.unwrap();
+    let ancestor_identifier = helpers::branch_identifier_for(&manifest, "feature")
+        .await
+        .unwrap();
     db.branch_delete("feature").await.unwrap();
     db.branch_create("feature/child").await.unwrap();
-    let refs_before_refusal = manifest.list_branches().await.unwrap();
-    assert!(!refs_before_refusal.contains_key(&ancestor_native));
-    let ancestor_archive = dir
-        .path()
-        .join("__manifest/tree")
-        .join(&ancestor_native)
-        .join("_omnigraph_retired_branch.json");
-    let archived: lance::dataset::refs::BranchContents =
-        serde_json::from_slice(&std::fs::read(&ancestor_archive).unwrap()).unwrap();
-    assert_eq!(archived.identifier, ancestor.identifier);
-    let retirement: serde_json::Value =
-        serde_json::from_str(&archived.metadata["omnigraph.retired_manifest_branch"]).unwrap();
-    assert_eq!(
-        retirement,
-        serde_json::json!({
-            "version": 1,
-            "native_branch": ancestor_native,
-            "identifier": ancestor.identifier,
-        })
+    let rows_before_refusal = helpers::branch_rows(&manifest).await;
+    assert!(rows_before_refusal.by_logical("feature").is_none());
+    assert!(
+        rows_before_refusal
+            .retired()
+            .any(|retired| retired == ancestor_native),
+        "the delete retired the ancestor's row"
+    );
+    let ancestor_tree = dir.path().join("__manifest/tree").join(&ancestor_native);
+    assert!(
+        ancestor_tree.join("_versions").is_dir(),
+        "the retired tree stays until cleanup"
     );
     for result in [
         db.branch_create("feature").await,
-        db.branch_create_from("main", "feature").await,
+        db.branch_create_from("main", "feature").await.map(drop),
     ] {
         let error = result.unwrap_err();
         assert!(
@@ -3986,9 +4904,9 @@ async fn branch_namespace_rejects_live_physical_path_prefix_collisions() {
         );
     }
     assert_eq!(
-        serde_json::to_value(manifest.list_branches().await.unwrap()).unwrap(),
-        serde_json::to_value(refs_before_refusal).unwrap(),
-        "inverse admission refusal must preserve the retired ancestor and create no ref"
+        helpers::branch_rows(&manifest).await,
+        rows_before_refusal,
+        "inverse admission refusal must preserve the retired row and write none"
     );
     assert!(
         helpers::native_ref_for(&manifest, "feature")
@@ -4003,8 +4921,21 @@ async fn branch_namespace_rejects_live_physical_path_prefix_collisions() {
     db.branch_create_from("main", "feature").await.unwrap();
     let recreated_native = helpers::native_ref_for(&manifest, "feature").await.unwrap();
     assert_ne!(recreated_native, ancestor_native);
-    assert!(manifest.branches().get(&ancestor_native).await.is_err());
-    assert!(ancestor_archive.exists());
+    assert_ne!(
+        helpers::branch_identifier_for(&manifest, "feature")
+            .await
+            .unwrap(),
+        ancestor_identifier,
+        "a recreated name is a new lifetime"
+    );
+    assert!(
+        helpers::branch_rows(&manifest)
+            .await
+            .retired()
+            .any(|retired| retired == ancestor_native),
+        "the retired row stays until cleanup"
+    );
+    assert!(ancestor_tree.join("_versions").is_dir());
     db.branch_create("feature-2").await.unwrap();
     assert_eq!(
         db.branch_list().await.unwrap(),
@@ -4014,59 +4945,91 @@ async fn branch_namespace_rejects_live_physical_path_prefix_collisions() {
     assert_eq!(count_rows_branch(&db, "feature", "node:Person").await, 4);
 }
 
+/// Copy a directory tree, files and subdirectories.
+fn copy_dir_all(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A bare prefix has no v20 lifetime. Its layout directories can contain a
+/// live branch created after authorization. Only the retired sibling's
+/// incarnation belongs to the sweep.
 #[tokio::test]
-async fn branch_delete_retires_legacy_physical_path_parents() {
+async fn cleanup_reclaims_a_retired_sibling_and_preserves_an_unowned_manifest_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature/child").await.unwrap();
-
-    // Forge a graph written before the prefix-disjoint namespace invariant.
-    // Lance permits both refs but intentionally cannot reclaim the ancestor's
-    // dataset directory while the child path is live.
-    let mut manifest = lance::Dataset::open(&format!("{uri}/__manifest"))
+    let manifest = lance::Dataset::open(&format!("{uri}/__manifest"))
         .await
         .unwrap();
-    let version = manifest.version().version;
-    manifest
-        .create_branch("feature", version, None)
+    let child_native = helpers::native_ref_for(&manifest, "feature/child")
         .await
         .unwrap();
+    let tree_root = dir.path().join("__manifest/tree");
+    let child_tree = tree_root.join(&child_native);
+    db.branch_create("feature/retired").await.unwrap();
+    let retired_native = helpers::native_ref_for(&manifest, "feature/retired")
+        .await
+        .unwrap();
+    let retired_tree = tree_root.join(&retired_native);
+    db.branch_delete("feature/retired").await.unwrap();
+    assert!(retired_tree.join("_versions").is_dir());
 
-    db.branch_delete("feature").await.unwrap();
+    let orphan = tree_root.join("feature");
     assert!(
-        helpers::native_ref_for(&manifest, "feature")
-            .await
-            .is_none()
+        child_tree.starts_with(&orphan),
+        "test setup: the orphan is an ancestor directory"
     );
-    assert!(manifest.branches().get("feature").await.is_err());
-    let archive = dir
-        .path()
-        .join("__manifest/tree/feature/_omnigraph_retired_branch.json");
-    assert!(archive.exists());
+    copy_dir_all(&child_tree, &orphan);
+    let foreign_manifest = std::fs::read_dir(orphan.join("_versions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let foreign_bytes = std::fs::read(&foreign_manifest).unwrap();
+
+    let rows = db
+        .cleanup_as(
+            omnigraph::db::CleanupPolicyOptions {
+                keep_versions: Some(1),
+                older_than: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    let manifest_row = rows
+        .iter()
+        .find(|row| row.type_key == "__manifest")
+        .unwrap();
+    assert_eq!(manifest_row.manifest_trees_removed, 1);
+    assert_eq!(manifest_row.branch_entries_removed, 1);
+    assert!(
+        !retired_tree.exists(),
+        "the retired lifetime is reclaimable"
+    );
+    assert_eq!(std::fs::read(&foreign_manifest).unwrap(), foreign_bytes);
+    assert!(child_tree.join("_versions").is_dir());
     assert_eq!(
         count_rows_branch(&db, "feature/child", "node:Person").await,
         4
     );
-    db.branch_delete("feature/child").await.unwrap();
-    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
-    let refused = db.branch_create("feature/new-child").await.unwrap_err();
-    assert!(
-        refused.to_string().contains("retired branch 'feature'"),
-        "{refused}"
-    );
-    let rows = db
-        .cleanup(omnigraph::db::CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        })
+    db.branch_create("feature/_versions/new-child")
         .await
         .unwrap();
-    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
-    assert!(!archive.exists());
-    db.branch_create("feature/new-child").await.unwrap();
     assert_eq!(
-        count_rows_branch(&db, "feature/new-child", "node:Person").await,
+        count_rows_branch(&db, "feature/_versions/new-child", "node:Person").await,
         4
     );
 }
@@ -4096,27 +5059,12 @@ async fn branch_delete_retires_native_parent_and_cleanup_preserves_live_child() 
     let manifest = lance::Dataset::open(&format!("{uri}/__manifest"))
         .await
         .unwrap();
-    let live = manifest.list_branches().await.unwrap();
-    let native = live
-        .keys()
-        .find(|name| helpers::is_incarnation_of(name, "feature"))
-        .unwrap()
-        .clone();
-    let identifier = live[&native].identifier.clone();
-    let retained = manifest.checkout_branch(&native).await.unwrap();
-
-    let changed_metadata = [("external-owner".to_string(), "preserved".to_string())]
-        .into_iter()
-        .collect();
-    manifest
-        .branches()
-        .replace_metadata(&native, changed_metadata)
+    let native = helpers::native_ref_for(&manifest, "feature").await.unwrap();
+    let identifier = helpers::branch_identifier_for(&manifest, "feature")
         .await
         .unwrap();
-    assert_eq!(
-        manifest.list_branches().await.unwrap()[&native].metadata["external-owner"],
-        "preserved"
-    );
+    let retained = manifest.checkout_branch(&native).await.unwrap();
+    let tree_path = dir.path().join("__manifest/tree").join(&native);
     assert!(
         Omnigraph::open(uri)
             .await
@@ -4126,8 +5074,6 @@ async fn branch_delete_retires_native_parent_and_cleanup_preserves_live_child() 
             .unwrap()
             .contains(&"feature".to_string())
     );
-    let tagged_snapshot = snapshot_branch(&main, "feature").await.unwrap();
-    let tagged_entry = tagged_snapshot.dataset("node:Person").unwrap();
     manifest
         .tags()
         .create(
@@ -4136,38 +5082,11 @@ async fn branch_delete_retires_native_parent_and_cleanup_preserves_live_child() 
         )
         .await
         .unwrap();
-    let refused = main.branch_delete("feature").await.expect_err(
-        "native graph tags retain the deletion fence until graph-wide tagged table pins exist",
-    );
-    assert_eq!(
-        refused.completion_evidence(),
-        Some(CompletionEvidence::BeforeEffect),
-        "a native-tag refusal precedes retirement publication: {refused}"
-    );
-    assert!(
-        refused.to_string().contains("native manifest tag"),
-        "{refused}"
-    );
-    assert_eq!(
-        manifest.branches().get(&native).await.unwrap().identifier,
-        identifier
-    );
-    let after_refusal = snapshot_branch(&main, "feature").await.unwrap();
-    let current_entry = after_refusal.dataset("node:Person").unwrap();
-    assert_eq!(
-        current_entry.native_dataset_branch,
-        tagged_entry.native_dataset_branch
-    );
-    assert_eq!(
-        current_entry.published_dataset_version,
-        tagged_entry.published_dataset_version
-    );
     assert_eq!(count_rows_branch(&main, "feature", "node:Person").await, 5);
     assert_eq!(
         count_rows_branch(&main, "experiment", "node:Person").await,
         5
     );
-    manifest.tags().delete("retirement-pin").await.unwrap();
     main.branch_delete("feature").await.unwrap();
     assert!(
         helpers::native_ref_for(&manifest, "feature")
@@ -4181,82 +5100,26 @@ async fn branch_delete_retires_native_parent_and_cleanup_preserves_live_child() 
             .unwrap()
             .contains(&"feature".to_string())
     );
-    assert!(manifest.branches().get(&native).await.is_err());
-    assert!(retained.branch_identifier().await.is_err());
-    let ref_path = dir
-        .path()
-        .join("__manifest/_refs/branches")
-        .join(format!("{native}.json"));
-    let archive_path = dir
-        .path()
-        .join("__manifest/tree")
-        .join(&native)
-        .join("_omnigraph_retired_branch.json");
-    assert!(!ref_path.exists());
-    let retired_bytes = std::fs::read(&archive_path).unwrap();
-    let archived: lance::dataset::refs::BranchContents =
-        serde_json::from_slice(&retired_bytes).unwrap();
-    assert_eq!(archived.identifier, identifier);
-    assert_eq!(archived.metadata["external-owner"], "preserved");
-    let retired_contents: serde_json::Value = serde_json::from_slice(&retired_bytes).unwrap();
-    let marker = &retired_contents["metadata"]["omnigraph.retired_manifest_branch"];
-    let retirement: serde_json::Value = serde_json::from_str(marker.as_str().unwrap()).unwrap();
-    assert_eq!(retirement["version"], serde_json::json!(1));
-    assert_eq!(retirement["native_branch"], serde_json::json!(native));
-    assert_eq!(
-        retirement["identifier"],
-        serde_json::to_value(&identifier).unwrap()
+    let rows_after_delete = helpers::branch_rows(&manifest).await;
+    assert!(
+        rows_after_delete.retired().any(|retired| retired == native),
+        "the delete retires the row"
     );
-    for invalid in [
-        "missing_identifier",
-        "identifier",
-        "version",
-        "native_branch",
-        "unknown_field",
-    ] {
-        let mut broken_marker = retirement.clone();
-        match invalid {
-            "missing_identifier" => {
-                broken_marker.as_object_mut().unwrap().remove("identifier");
-            }
-            "version" => broken_marker["version"] = serde_json::json!(99),
-            "identifier" => {
-                let foreign = live
-                    .values()
-                    .find(|contents| contents.identifier != identifier)
-                    .unwrap();
-                broken_marker["identifier"] = serde_json::to_value(&foreign.identifier).unwrap();
-            }
-            "native_branch" => broken_marker["native_branch"] = serde_json::json!("foreign"),
-            "unknown_field" => broken_marker["unknown"] = serde_json::json!(true),
-            _ => unreachable!(),
-        }
-        let mut broken = retired_contents.clone();
-        broken["metadata"]["omnigraph.retired_manifest_branch"] =
-            serde_json::json!(serde_json::to_string(&broken_marker).unwrap());
-        std::fs::write(&ref_path, serde_json::to_vec(&broken).unwrap()).unwrap();
-        assert!(manifest.branches().get(&native).await.is_ok());
-        assert!(main.branch_list().await.is_err(), "{invalid}");
-        assert!(
-            snapshot_branch(&main, "feature").await.is_err(),
-            "{invalid}"
-        );
-        assert!(
-            main.cleanup(omnigraph::db::CleanupPolicyOptions {
-                keep_versions: Some(1),
-                older_than: None,
-            })
-            .await
-            .is_err(),
-            "{invalid}"
-        );
-        assert!(
-            ref_path.exists(),
-            "invalid retirement must preserve physical authority"
-        );
-        assert!(dir.path().join("__manifest/tree").join(&native).exists());
-    }
-    std::fs::write(&ref_path, retired_bytes).unwrap();
+    assert_eq!(
+        rows_after_delete
+            .by_logical("experiment")
+            .map(|row| row.parent.as_str()),
+        Some(native.as_str()),
+        "the child's row still names the retired parent"
+    );
+    assert_ne!(
+        rows_after_delete
+            .by_logical("experiment")
+            .unwrap()
+            .identifier,
+        identifier
+    );
+    assert!(tree_path.join("_versions").is_dir());
     assert!(snapshot_branch(&feature, "feature").await.is_err());
     assert_eq!(
         count_rows_branch(&feature, "experiment", "node:Person").await,
@@ -4279,36 +5142,85 @@ async fn branch_delete_retires_native_parent_and_cleanup_preserves_live_child() 
     .await
     .unwrap();
     reopened
-        .cleanup(omnigraph::db::CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        })
+        .cleanup_as(
+            omnigraph::db::CleanupPolicyOptions {
+                keep_versions: Some(1),
+                older_than: None,
+            },
+            None,
+        )
         .await
         .unwrap();
-    assert!(manifest.branches().get(&native).await.is_err());
     assert!(
-        archive_path.exists(),
-        "a live child retains its archived native ancestor"
+        tree_path.join("_versions").is_dir(),
+        "a live child retains its retired native ancestor's tree"
+    );
+    assert!(
+        helpers::branch_rows(&manifest)
+            .await
+            .retired()
+            .any(|retired| retired == native),
+        "the retired entry stays while its tree does"
     );
     assert_eq!(
         count_rows_branch(&reopened, "experiment", "node:Person").await,
         6
     );
     reopened.branch_delete("experiment").await.unwrap();
-    reopened
-        .cleanup(omnigraph::db::CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        })
+    let rows = reopened
+        .cleanup_as(
+            omnigraph::db::CleanupPolicyOptions {
+                keep_versions: Some(1),
+                older_than: None,
+            },
+            None,
+        )
         .await
         .unwrap();
-    assert!(manifest.branches().get(&native).await.is_err());
-    assert!(!ref_path.exists());
-    assert!(
-        !archive_path.exists(),
-        "cleanup removes unreferenced retirement history with its tree"
+    let manifest_row = rows
+        .iter()
+        .find(|row| row.type_key == "__manifest")
+        .unwrap();
+    assert_eq!(
+        (
+            manifest_row.manifest_trees_removed,
+            manifest_row.branch_entries_removed
+        ),
+        (1, 1),
+        "the child's tree and entry go; the tagged ancestor stays: {rows:?}"
     );
-    assert!(!dir.path().join("__manifest/tree").join(&native).exists());
+    assert!(
+        tree_path.join("_versions").is_dir(),
+        "a native tag on the tree retains it after its last dependant"
+    );
+    manifest.tags().delete("retirement-pin").await.unwrap();
+    let rows = reopened
+        .cleanup_as(
+            omnigraph::db::CleanupPolicyOptions {
+                keep_versions: Some(1),
+                older_than: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let manifest_row = rows
+        .iter()
+        .find(|row| row.type_key == "__manifest")
+        .unwrap();
+    assert_eq!(
+        (
+            manifest_row.manifest_trees_removed,
+            manifest_row.branch_entries_removed
+        ),
+        (1, 1),
+        "{rows:?}"
+    );
+    assert!(
+        !tree_path.exists(),
+        "cleanup removes the tree no row, tag or dependant names"
+    );
+    assert_eq!(helpers::branch_rows(&manifest).await.retired().count(), 0);
     assert_eq!(
         reopened.branch_list().await.unwrap(),
         vec!["main".to_string(), "feature".to_string()],
@@ -4328,7 +5240,7 @@ async fn merged_table_preserves_row_version_for_unchanged_rows() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let main = init_and_load(&dir).await;
-    main.ensure_indices().await.unwrap();
+    main.ensure_indices_as(None).await.unwrap();
 
     main.branch_create("feature").await.unwrap();
     let feature = helpers::session(Omnigraph::open(uri).await.unwrap());
@@ -4411,7 +5323,7 @@ async fn merged_table_preserves_row_version_for_unchanged_rows() {
 async fn edge_tables_have_id_btree_after_ensure_indices() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
-    db.ensure_indices().await.unwrap();
+    db.ensure_indices_as(None).await.unwrap();
 
     let snap = snapshot_main(&db).await.unwrap();
     let ds = snap.open_dataset("edge:Knows").await.unwrap();
@@ -4433,7 +5345,7 @@ async fn merge_delta_only_bumps_changed_rows() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let main = init_and_load(&dir).await;
-    main.ensure_indices().await.unwrap();
+    main.ensure_indices_as(None).await.unwrap();
 
     main.branch_create("feature").await.unwrap();
     let feature = helpers::session(Omnigraph::open(uri).await.unwrap());

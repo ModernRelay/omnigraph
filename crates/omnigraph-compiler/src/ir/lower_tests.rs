@@ -934,12 +934,19 @@ update Event set { updated_at: now() } where updated_at = now()
 
 #[test]
 fn test_lower_multi_mutation() {
-    let catalog = setup();
+    let schema = parse_schema(
+        "node Person { name: String @key age: I32 }
+         edge Knows: Person -> Person { @key(@src, @dst) }",
+    )
+    .unwrap();
+    let catalog = build_catalog(&schema).unwrap();
     let qf = parse_query(
         r#"
 query q($name: String, $age: I32, $friend: String) {
 insert Person { name: $name, age: $age }
 insert Knows { from: $name, to: $friend }
+upsert Person { name: $name }
+replace Knows { from: $name, to: $friend }
 }
 "#,
     )
@@ -949,7 +956,7 @@ insert Knows { from: $name, to: $friend }
         panic!("expected a mutation context");
     };
     let ir = lower_mutation_query(&catalog, &ctx).unwrap();
-    assert_eq!(ir.ops.len(), 2);
+    assert_eq!(ir.ops.len(), 4);
     let targets = ctx
         .ops
         .iter()
@@ -964,17 +971,32 @@ insert Knows { from: $name, to: $friend }
             &MutationTarget::Edge {
                 type_name: "Knows".into()
             },
+            &MutationTarget::Node {
+                type_name: "Person".into()
+            },
+            &MutationTarget::Edge {
+                type_name: "Knows".into()
+            },
         ]
     );
-    for (op, expected) in ir.ops.iter().zip(targets) {
+    let modes = [
+        (InsertMode::Insert, 2),
+        (InsertMode::Insert, 2),
+        (InsertMode::Upsert, 1),
+        (InsertMode::Replace, 2),
+    ];
+    for ((op, expected), (expected_mode, count)) in ir.ops.iter().zip(targets).zip(modes) {
         let MutationOpIR::Insert {
+            mode,
             target,
-            assignments: _,
+            assignments,
         } = op
         else {
             panic!("expected an insert");
         };
         assert_eq!(target, expected);
+        assert_eq!(*mode, expected_mode);
+        assert_eq!(assignments.len(), count);
     }
 }
 
@@ -1047,7 +1069,6 @@ return { $c.name }
     ));
 }
 
-/// Reverse traversal: source binding is deferred when destination is the root.
 #[test]
 fn test_lower_reverse_traversal_defers_source_binding() {
     let catalog = setup();
@@ -1079,7 +1100,6 @@ return { $p.name }
     ));
 }
 
-/// Independent bindings (no traversal) still cross-join.
 #[test]
 fn test_lower_independent_bindings_still_cross_join() {
     let catalog = setup();
@@ -1104,7 +1124,6 @@ return { $p.name, $c.name }
     assert!(matches!(&ir.pipeline[1], IROp::NodeScan { variable, .. } if variable == "c"));
 }
 
-/// Destination binding without filters: no NodeScan, no post-expand filter.
 #[test]
 fn test_lower_destination_binding_without_filters() {
     let catalog = setup();
@@ -1175,7 +1194,6 @@ return { $c.name }
     ));
 }
 
-/// Wildcard $_ must not bridge unrelated components in the adjacency graph.
 #[test]
 fn test_lower_wildcard_does_not_bridge_components() {
     let catalog = setup();
@@ -1326,7 +1344,6 @@ return { $a.name }
     assert!(matches!(&ir.pipeline[3], IROp::Filter(_)));
 }
 
-/// Multiple filters on a single deferred binding.
 #[test]
 fn test_lower_multiple_filters_on_deferred_binding() {
     let catalog = setup();
@@ -1355,7 +1372,6 @@ return { $f.name }
     ));
 }
 
-/// Parameter in a deferred binding filter (unit test level).
 #[test]
 fn test_lower_param_filter_on_deferred_binding() {
     let catalog = setup();
@@ -1386,6 +1402,117 @@ return { $p.name }
         let (_, _, right) = dst_filters[0].comparison_parts().expect("a comparison");
         assert!(matches!(right, IRExpr::Param(name, _) if name == "company"));
     }
+}
+
+/// The binding the leading order key ranks roots its component, whatever the
+/// declaration order. One only a traversal introduces gets a `NodeScan` of
+/// its checked type; every declared binding is then deferred, and its inline
+/// filter moves onto the reverse expand that introduces it.
+#[test]
+fn test_lower_ranked_binding_roots_its_component_issue_789() {
+    let catalog = build_catalog(
+        &parse_schema(
+            r#"
+node Person { name: String }
+node Doc { body: String @index  embedding: Vector(2) @index }
+edge Knows: Person -> Doc
+edge Cites: Doc -> Doc
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let query = |pattern: &str, order: &str| {
+        format!(
+            "query q($q: String, $v: Vector(2)) {{ match {{ {pattern} }} return {{ $d.body }} order {{ {order} }} limit 3 }}"
+        )
+    };
+    let ranked_root = |ir: &QueryIR| match &ir.pipeline[0] {
+        IROp::NodeScan {
+            variable,
+            type_name,
+            filters,
+        } => (variable.clone(), type_name.clone(), filters.len()),
+        other => panic!("a NodeScan root, got {other:?}"),
+    };
+
+    for order in [
+        "bm25($d.body, $q)",
+        "nearest($d.embedding, $v)",
+        "rrf(nearest($d.embedding, $v), bm25($d.body, $q))",
+    ] {
+        // Undeclared: the traversal alone introduces `$d`.
+        let ir = lower(
+            &catalog,
+            &query("$p: Person { name: \"p1\" }  $p knows $d", order),
+        );
+        assert_eq!(ir.pipeline.len(), 2, "{order}: {:?}", ir.pipeline);
+        assert_eq!(ranked_root(&ir), ("d".into(), "Doc".into(), 0), "{order}");
+        assert!(
+            matches!(
+                &ir.pipeline[1],
+                IROp::Expand { src_var, dst_var, src_type, dst_type, dst_filters, .. }
+                if src_var == "d" && dst_var == "p" && src_type == "Doc"
+                    && dst_type == "Person" && dst_filters.len() == 1
+            ),
+            "{order}: {:?}",
+            ir.pipeline[1]
+        );
+
+        // Declared second: the same plan.
+        let declared = lower(
+            &catalog,
+            &query("$p: Person { name: \"p1\" }  $d: Doc  $p knows $d", order),
+        );
+        assert_eq!(
+            format!("{:?}", declared.pipeline),
+            format!("{:?}", ir.pipeline),
+            "{order}"
+        );
+    }
+
+    // Two hops back to the declared source.
+    let ir = lower(
+        &catalog,
+        &query(
+            "$p: Person { name: \"p1\" }  $p knows $x  $x cites $d",
+            "bm25($d.body, $q)",
+        ),
+    );
+    assert_eq!(ranked_root(&ir), ("d".into(), "Doc".into(), 0));
+    let expands: Vec<_> = ir.pipeline[1..]
+        .iter()
+        .map(|op| match op {
+            IROp::Expand {
+                src_var, dst_var, ..
+            } => (src_var.as_str(), dst_var.as_str()),
+            other => panic!("an expand, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(expands, [("d", "x"), ("x", "p")]);
+
+    // A ranked binding in a component of its own and an unranked component
+    // keep their declaration order; the order key decides only its component.
+    let ir = lower(
+        &catalog,
+        &query("$p: Person  $o: Doc  $p knows $d", "bm25($o.body, $q)"),
+    );
+    let scans: Vec<_> = ir
+        .pipeline
+        .iter()
+        .filter_map(|op| match op {
+            IROp::NodeScan { variable, .. } => Some(variable.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scans, ["p", "o"]);
+
+    // Without a ranking, the first declared binding roots the component.
+    let ir = lower(
+        &catalog,
+        &query("$p: Person { name: \"p1\" }  $p knows $d", "$d.body"),
+    );
+    assert_eq!(ranked_root(&ir), ("p".into(), "Person".into(), 1));
 }
 
 /// A block binding whose component reaches the outer variable is deferred

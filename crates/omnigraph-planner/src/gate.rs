@@ -87,6 +87,10 @@ impl PlanSource for Recorded<'_> {
         self.source.is_unique_property(type_key, property)
     }
 
+    fn distinct_count(&self, type_key: &str, property: &str) -> Option<u64> {
+        self.source.distinct_count(type_key, property)
+    }
+
     fn list_parameter_len(&self, name: &str) -> Option<usize> {
         self.read.borrow_mut().params.insert(name.to_string());
         self.source.list_parameter_len(name)
@@ -309,6 +313,14 @@ pub enum Unrouted {
     /// A load mode the executor's keyed adapters still own: the plan is
     /// built and explained, the executor runs the statement.
     ModeOnExecutor { mode: &'static str },
+    /// A write the executor stages (a JSONL load, a mutation, a blob cell, a
+    /// branch merge): the plan's `Validate` is built and decided here and run
+    /// by the executor's judge; the write itself never enters a plan.
+    WriteOnExecutor { kind: &'static str },
+    /// A full-text call reads a declared index with no segment at the
+    /// pinned snapshot (`PlanError::FullTextIndexRequired`): a conflict the
+    /// engine returns with its typed detail.
+    FullTextIndexRequired { index: String },
 }
 
 impl Unrouted {
@@ -318,6 +330,7 @@ impl Unrouted {
         match error {
             PlanError::Unsupported(diagnostic) => Self::UnsupportedQuery { diagnostic },
             PlanError::Source { detail } => Self::SourceError { message: detail },
+            PlanError::FullTextIndexRequired { index } => Self::FullTextIndexRequired { index },
             other => Self::PlannerError {
                 message: other.to_string(),
             },
@@ -336,6 +349,8 @@ impl Unrouted {
             Self::ValidationExhausted { .. } => "validation_exhausted",
             Self::SourceError { .. } => "source_error",
             Self::ModeOnExecutor { .. } => "mode_on_executor",
+            Self::WriteOnExecutor { .. } => "write_on_executor",
+            Self::FullTextIndexRequired { .. } => "full_text_index_required",
         }
     }
 
@@ -360,6 +375,10 @@ impl Unrouted {
                 json!({ "kind": self.kind(), "limit": limit, "value": value })
             }
             Self::ModeOnExecutor { mode } => json!({ "kind": self.kind(), "mode": mode }),
+            Self::WriteOnExecutor { kind } => json!({ "kind": self.kind(), "write": kind }),
+            Self::FullTextIndexRequired { index } => {
+                json!({ "kind": self.kind(), "index": index })
+            }
         }
     }
 }
@@ -388,6 +407,10 @@ pub enum Decision {
         /// The rewritten logical plan, when one was built before the miss;
         /// empty when the operation was refused before a plan existed.
         logical: LogicalPlan,
+        /// The physical plan the executor runs by hand: a write's `Validate`
+        /// node with its decided access, executed by the executor's judge
+        /// while the keyed adapters write; `None` when none was built.
+        physical: Option<PhysicalPlan>,
     },
 }
 
@@ -420,7 +443,7 @@ impl Decision {
                 logical,
             ),
             Ok(_) => {
-                let mut explain = LogicalView::of(&logical)
+                let explain = LogicalView::of(&logical)
                     .explain(
                         operation,
                         override_,
@@ -430,7 +453,6 @@ impl Decision {
                         Some(&initial),
                     )
                     .engine();
-                explain.pipelines = None;
                 Self::Engine {
                     plan: optimized.physical,
                     logical,
@@ -594,7 +616,6 @@ async fn plan_and_accept(
     let accepted = validate::accept(optimized.physical, input, derivation)
         .map_err(ValidationError::into_unrouted)?;
     let rendered = rendered.map(|mut explain| {
-        explain.pipelines = None;
         explain.validation = Some(accepted.summary());
         explain
     });
@@ -688,6 +709,38 @@ fn route_decision(
             ),
         };
     }
+    if let Operation::Write { kind, .. } = op {
+        let lowered = physical_plan(&mut plan, source, bounds, fired.clone());
+        let logical = LogicalView::of(&plan);
+        return match lowered {
+            Ok(mut optimized) => {
+                optimized
+                    .physical
+                    .set_assumptions(recorded.assumptions(bounds));
+                let explain = logical.explain(
+                    operation,
+                    override_,
+                    None,
+                    Some(&optimized),
+                    &fired,
+                    Some(&initial),
+                );
+                executor_planned(
+                    Unrouted::WriteOnExecutor {
+                        kind: kind.as_str(),
+                    },
+                    explain,
+                    plan,
+                    optimized.physical,
+                )
+            }
+            Err(error) => executor(
+                Unrouted::of(error),
+                logical.explain(operation, override_, None, None, &fired, Some(&initial)),
+                plan,
+            ),
+        };
+    }
     if let Operation::Load { ir, .. } = op {
         let lowered = physical_plan(&mut plan, source, bounds, fired.clone());
         let logical = LogicalView::of(&plan);
@@ -696,7 +749,7 @@ fn route_decision(
                 optimized
                     .physical
                     .set_assumptions(recorded.assumptions(bounds));
-                let mut explain = logical.explain(
+                let explain = logical.explain(
                     operation,
                     override_,
                     None,
@@ -704,20 +757,22 @@ fn route_decision(
                     &fired,
                     Some(&initial),
                 );
-                explain.pipelines = None;
                 match ir.mode {
                     LoadStmtMode::Overwrite => Decision::Engine {
                         plan: optimized.physical,
                         logical: plan,
                         explain: explain.engine(),
                     },
-                    LoadStmtMode::Append | LoadStmtMode::Merge => executor(
-                        Unrouted::ModeOnExecutor {
-                            mode: ir.mode.as_str(),
-                        },
-                        explain,
-                        plan,
-                    ),
+                    LoadStmtMode::Append | LoadStmtMode::Replace | LoadStmtMode::Upsert => {
+                        executor_planned(
+                            Unrouted::ModeOnExecutor {
+                                mode: ir.mode.as_str(),
+                            },
+                            explain,
+                            plan,
+                            optimized.physical,
+                        )
+                    }
                 }
             }
             Err(error) => executor(
@@ -833,6 +888,24 @@ fn executor(reason: Unrouted, explain: Explain, logical: LogicalPlan) -> Decisio
         reason,
         explain,
         logical,
+        physical: None,
+    }
+}
+
+/// An executor decision that hands the executor the physical plan it runs by
+/// hand: a write's decided `Validate` node.
+fn executor_planned(
+    reason: Unrouted,
+    explain: Explain,
+    logical: LogicalPlan,
+    physical: PhysicalPlan,
+) -> Decision {
+    let explain = explain.with_reason(&reason);
+    Decision::Executor {
+        reason,
+        explain,
+        logical,
+        physical: Some(physical),
     }
 }
 
@@ -917,6 +990,9 @@ impl LogicalView {
             physical_plan: optimized.map(|optimized| optimized.physical.to_json()),
             pipelines: optimized.map(|optimized| optimized.physical.pipelines_json()),
             statistics: optimized.map(|optimized| optimized.statistics.clone()),
+            decisions: optimized
+                .map(|optimized| optimized.decisions.clone())
+                .unwrap_or_default(),
             passes: optimized
                 .map(|optimized| optimized.fired.clone())
                 .unwrap_or_else(|| rewritten.to_vec()),

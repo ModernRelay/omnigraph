@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
+use omnigraph_formats::cluster::plan_authorization;
 use omnigraph_policy::{PolicyAction, PolicyEngine, PolicyRequest};
+
+use crate::policy_binding::{PolicyBindings, Scope};
 
 use super::*;
 
@@ -158,7 +161,7 @@ pub struct PolicyAuthorizationCheck {
 /// Evidence of policy evaluation, not a bearer capability. Apply rechecks the
 /// actor and current applied policy under its lock before any effect.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct PlanAuthorization {
     pub version: u8,
     pub actor: String,
@@ -172,6 +175,13 @@ pub struct PlanAuthorization {
     pub checks: Vec<PolicyAuthorizationCheck>,
     pub bootstrap: bool,
 }
+
+gate::issued_json!(
+    PlanAuthorization,
+    plan_authorization::FORMAT,
+    "apply plan",
+    "authorize plan"
+);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuthorizedPlanOutput {
@@ -226,72 +236,40 @@ impl AppliedPolicies {
                 "applied resource count exceeds the authorization bound",
             ));
         }
+        let bindings = PolicyBindings::of(&state.applied_revision.resources)?;
         let mut cluster = None;
         let mut graphs = BTreeMap::new();
         let mut digests = BTreeMap::new();
         let mut total_bytes = 0usize;
-        for (address, entry) in &state.applied_revision.resources {
-            let kind = resource_kind(address);
-            if !matches!(kind, ResourceKind::Policy(_)) {
-                continue;
-            }
-            let bindings = entry.applies_to.as_ref().ok_or_else(|| {
-                refusal(
-                    "applied_policy_invalid",
-                    address,
-                    "applied policy has no scope bindings",
-                )
-            })?;
-            let source = backend
-                .read_verified_payload_bounded(
-                    &kind,
-                    &entry.digest,
-                    address,
-                    MAX_POLICY_BYTES.min(MAX_POLICY_TOTAL_BYTES.saturating_sub(total_bytes)),
-                )
-                .await?;
+        for (address, scopes) in bindings.bundles() {
+            let entry = &state.applied_revision.resources[address];
+            let source = read_policy_payload(
+                backend,
+                address,
+                entry,
+                MAX_POLICY_BYTES.min(MAX_POLICY_TOTAL_BYTES.saturating_sub(total_bytes)),
+            )
+            .await?;
             total_bytes = total_bytes.saturating_add(source.len());
-            if source.len() > MAX_POLICY_BYTES || total_bytes > MAX_POLICY_TOTAL_BYTES {
-                return Err(refusal(
-                    "policy_bounds_exceeded",
-                    address,
-                    "applied policy bytes exceed the authorization bound",
-                ));
+            if total_bytes > MAX_POLICY_TOTAL_BYTES {
+                return Err(policy_bytes_exceeded(address));
             }
-            for binding in bindings {
-                if binding == "cluster" {
-                    let engine =
-                        PolicyEngine::load_cluster_from_source(&source).map_err(|err| {
-                            refusal("applied_policy_invalid", address, err.to_string())
-                        })?;
-                    if cluster.replace(engine).is_some() {
-                        return Err(refusal(
-                            "applied_policy_invalid",
-                            address,
-                            "more than one policy binds cluster configuration",
-                        ));
+            for scope in scopes {
+                match scope {
+                    Scope::Cluster => {
+                        cluster = Some(PolicyEngine::load_cluster_from_source(&source).map_err(
+                            |err| refusal("applied_policy_invalid", address, err.to_string()),
+                        )?);
                     }
-                } else if let Some(graph) = binding.strip_prefix("graph.") {
-                    let engine =
-                        PolicyEngine::load_graph_from_source(&source, graph).map_err(|err| {
-                            refusal("applied_policy_invalid", address, err.to_string())
-                        })?;
-                    if graphs.insert(graph.to_string(), Arc::new(engine)).is_some() {
-                        return Err(refusal(
-                            "applied_policy_invalid",
-                            address,
-                            "more than one policy binds the graph",
-                        ));
+                    Scope::Graph(graph) => {
+                        graphs.insert(
+                            graph.to_string(),
+                            Arc::new(compile_graph(address, &source, graph)?),
+                        );
                     }
-                } else {
-                    return Err(refusal(
-                        "applied_policy_invalid",
-                        address,
-                        "unrecognized applied policy binding",
-                    ));
                 }
             }
-            digests.insert(address.clone(), entry.digest.clone());
+            digests.insert(address.to_string(), entry.digest.clone());
         }
         Ok(Self {
             cluster,
@@ -300,7 +278,36 @@ impl AppliedPolicies {
         })
     }
 
+    /// The policy bound to `graph` alone, by the bindings every reader uses
+    /// ([`PolicyBindings`]). Only that bundle's payload is read, so a damaged
+    /// payload the graph does not use cannot block it, while its own bundle
+    /// refuses when it is absent, oversized or invalid.
+    pub(crate) async fn load_graph(
+        backend: &ClusterStore,
+        state: &ClusterState,
+        graph: &str,
+    ) -> Result<Option<Arc<PolicyEngine>>, Diagnostic> {
+        if state.applied_revision.resources.len() > MAX_AUTHORIZATION_RESOURCES {
+            return Err(refusal(
+                "policy_bounds_exceeded",
+                CLUSTER_STATE_FILE,
+                "applied resource count exceeds the authorization bound",
+            ));
+        }
+        let bindings = PolicyBindings::of(&state.applied_revision.resources)?;
+        let Some(address) = bindings.graph(graph) else {
+            return Ok(None);
+        };
+        let entry = &state.applied_revision.resources[address];
+        let source = read_policy_payload(backend, address, entry, MAX_POLICY_BYTES).await?;
+        Ok(Some(Arc::new(compile_graph(address, &source, graph)?)))
+    }
+
     pub(crate) fn check_cluster(&self, actor: &str) -> Result<(), Diagnostic> {
+        self.check_cluster_action(actor, PolicyAction::ConfigManage)
+    }
+
+    fn check_cluster_action(&self, actor: &str, action: PolicyAction) -> Result<(), Diagnostic> {
         check(
             self.cluster.as_ref().ok_or_else(|| {
                 refusal(
@@ -310,11 +317,111 @@ impl AppliedPolicies {
                 )
             })?,
             actor,
-            PolicyAction::ConfigManage,
+            action,
             "cluster",
             None,
             None,
         )
+    }
+
+    /// The owner can deploy without separate grants. Only an ordinary
+    /// denial lets us try the delegated route. Evaluation errors propagate.
+    pub(crate) fn deployment_authority(&self, actor: &str) -> Result<PolicyAction, Diagnostic> {
+        match self.check_cluster(actor) {
+            Ok(()) => Ok(PolicyAction::ConfigManage),
+            Err(error) if error.code == "policy_denied" => {
+                self.check_cluster_action(actor, PolicyAction::Deploy)?;
+                Ok(PolicyAction::Deploy)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Compare the validated resource projections. Plan flags can omit a
+    /// binding change when the same bundle's contents also changed.
+    /// A config digest also covers metadata.name and local file paths.
+    /// Those edits alone require deploy. The server uses the captured bytes
+    /// at its admitted root, so only changed resources need extra grants.
+    pub(crate) fn check_deployment(
+        &self,
+        actor: &str,
+        state: &ClusterState,
+        candidate: &CapturedDeployment,
+    ) -> Result<Vec<PolicyAction>, Diagnostic> {
+        let authority = self.deployment_authority(actor)?;
+        if authority == PolicyAction::ConfigManage {
+            return Ok(vec![authority]);
+        }
+        let before = &state.applied_revision.resources;
+        let after = &candidate.resources;
+        let mut policy_changed = false;
+        let mut infrastructure_changed = false;
+        for address in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            let old = before.get(address);
+            let new = after.get(address);
+            let pair = old.zip(new);
+            match resource_kind(address) {
+                ResourceKind::Policy(_) => {
+                    if pair
+                        .is_some_and(|(a, b)| a.digest == b.digest && a.applies_to == b.applies_to)
+                    {
+                        continue;
+                    }
+                    // Removing or moving the current cluster bundle also
+                    // changes who decides future deployments.
+                    if old
+                        .into_iter()
+                        .chain(new)
+                        .flat_map(|entry| entry.applies_to.iter().flatten())
+                        .any(|target| Scope::parse(target) == Some(Scope::Cluster))
+                    {
+                        return Err(refusal(
+                            "policy_denied",
+                            "cluster",
+                            "changing the cluster policy requires config_manage",
+                        ));
+                    }
+                    policy_changed = true;
+                }
+                ResourceKind::EmbeddingProvider(_) => {
+                    infrastructure_changed |= pair.is_none_or(|(a, b)| {
+                        a.digest != b.digest || a.embedding_profile != b.embedding_profile
+                    });
+                }
+                ResourceKind::Graph(_) => {
+                    // The composite digest also covers ordinary schema and
+                    // query edits. Check only lifecycle and runtime bindings.
+                    infrastructure_changed |= pair.is_none_or(|(a, b)| {
+                        a.embedding_provider != b.embedding_provider
+                            || a.external_blob_policy
+                                .as_ref()
+                                .unwrap_or(&omnigraph::ExternalBlobPolicy::Deny)
+                                != b.external_blob_policy
+                                    .as_ref()
+                                    .unwrap_or(&omnigraph::ExternalBlobPolicy::Deny)
+                    });
+                }
+                ResourceKind::Schema(_) | ResourceKind::Query { .. } => {}
+                ResourceKind::Unknown => {
+                    return Err(refusal(
+                        "deployment_scope",
+                        address,
+                        "unsupported deployment resource",
+                    ));
+                }
+            }
+        }
+        let mut checks = vec![authority];
+        for (required, action) in [
+            (policy_changed, PolicyAction::PolicyManage),
+            (infrastructure_changed, PolicyAction::InfrastructureManage),
+        ] {
+            if required {
+                self.check_cluster_action(actor, action)?;
+                checks.push(action);
+            }
+        }
+        Ok(checks)
     }
 
     pub(crate) fn check_graph(
@@ -338,6 +445,10 @@ impl AppliedPolicies {
             (action == PolicyAction::Read).then_some("main"),
             (action == PolicyAction::SchemaApply).then_some("main"),
         )
+    }
+
+    pub(crate) fn cluster(&self) -> Option<&PolicyEngine> {
+        self.cluster.as_ref()
     }
 
     pub(crate) fn graph(&self, graph: &str) -> Option<Arc<PolicyEngine>> {
@@ -376,7 +487,6 @@ pub(crate) async fn authorize_candidate(
     snapshot: &store::StateSnapshot,
     changes: &[PlanChange],
     identity: &IdentityAuthorization,
-    applying: bool,
 ) -> Result<(PlanAuthorization, Option<AppliedPolicies>), Diagnostic> {
     let state = snapshot.state.as_ref();
     if !desired.state_lock {
@@ -427,89 +537,38 @@ pub(crate) async fn authorize_candidate(
             )
         })?;
         let policies = AppliedPolicies::load(backend, state).await?;
-        let mut graph_checks = BTreeSet::new();
-        // Resource effects omit source bindings and top-level configuration
-        // metadata. Prove those parsed semantics stayed unchanged by replaying
-        // the canonical digest with the accepted resource digests. A schema
-        // content edit alone can then retain its narrower graph permission.
-        let original_resources = state_resource_digests(state);
-        let original_config =
-            desired_config_digest_from_semantics(&desired.config_semantics, &original_resources);
-        let mut needs_config =
-            state.applied_revision.config_digest.as_deref() != Some(&original_config);
-        for change in changes {
-            match resource_kind(&change.resource) {
-                ResourceKind::Schema(graph)
-                    if state
-                        .applied_revision
-                        .resources
-                        .contains_key(&graph_address(&graph)) =>
-                {
-                    graph_checks.insert(graph);
-                }
-                ResourceKind::Graph(graph)
-                    if change.operation == PlanOperation::Update
-                        && change.metadata_change.is_none() =>
-                {
-                    // Composite digest follows its independently checked schema
-                    // and query effects; it is not separate authority.
-                    let metadata_unchanged = state
-                        .applied_revision
-                        .resources
-                        .get(&change.resource)
-                        .zip(
-                            desired
-                                .graphs
-                                .iter()
-                                .find(|candidate| candidate.id == graph),
-                        )
-                        .is_some_and(|(applied, candidate)| {
-                            applied.embedding_provider == candidate.embedding_provider
-                                && applied.external_blob_policy.clone().unwrap_or_default()
-                                    == candidate.external_blob_policy
-                        });
-                    let has_resource_effect = changes.iter().any(|other| {
-                        other.resource == schema_address(&graph)
-                            || matches!(
-                                resource_kind(&other.resource),
-                                ResourceKind::Query { graph: ref query_graph, .. }
-                                    if query_graph == &graph
-                            )
-                    });
-                    if !metadata_unchanged || !has_resource_effect {
-                        needs_config = true;
-                    }
-                }
-                _ => needs_config = true,
-            }
-        }
-        if needs_config {
-            policies.check_cluster(&identity.actor)?;
+        for action in policies.check_deployment(&identity.actor, state, captured)? {
             checks.push(PolicyAuthorizationCheck {
-                resource: "cluster".to_string(),
-                action: "config_manage".to_string(),
+                resource: "cluster".to_owned(),
+                action: action.to_string(),
                 branch: None,
                 target_branch: None,
             });
         }
-        for graph in graph_checks {
-            policies.check_graph(&identity.actor, &graph, PolicyAction::Read)?;
-            checks.push(PolicyAuthorizationCheck {
-                resource: graph_address(&graph),
-                action: "read".to_string(),
-                branch: Some("main".to_string()),
-                target_branch: None,
-            });
-            if applying {
-                policies.check_graph(&identity.actor, &graph, PolicyAction::SchemaApply)?;
+        // Deletion removes the existing schema. Both it and a schema
+        // replacement require the graph's own grants, even for an owner.
+        for (address, old) in &state.applied_revision.resources {
+            let ResourceKind::Schema(graph) = resource_kind(address) else {
+                continue;
+            };
+            if captured
+                .resources
+                .get(address)
+                .is_some_and(|new| new.digest == old.digest)
+            {
+                continue;
+            }
+            for action in [PolicyAction::Read, PolicyAction::SchemaApply] {
+                policies.check_graph(&identity.actor, &graph, action)?;
                 checks.push(PolicyAuthorizationCheck {
                     resource: graph_address(&graph),
-                    action: "schema_apply".to_string(),
-                    branch: None,
-                    target_branch: Some("main".to_string()),
+                    action: action.to_string(),
+                    branch: (action == PolicyAction::Read).then(|| "main".to_owned()),
+                    target_branch: (action == PolicyAction::SchemaApply).then(|| "main".to_owned()),
                 });
             }
         }
+        policy_analysis::enforce_captured(captured, Some((state, &policies)))?;
         // A read-write graph open also owns its recovery sweep. This caller
         // was authorized for the candidate effects, not an interrupted
         // writer's older data/schema/branch effects. Inspect every affected
@@ -531,36 +590,37 @@ pub(crate) async fn authorize_candidate(
             })
             .collect::<BTreeSet<_>>();
         for graph in affected_graphs {
+            let root = &backend.applied_graph_root(state, &graph)?;
             if !captured.resources.contains_key(&graph_address(&graph))
-                && !backend
-                    .graph_root_exists(&backend.graph_root(&graph))
-                    .await
-                    .map_err(|error| {
-                        refusal(
-                            "graph_unavailable",
-                            graph_address(&graph),
-                            error.to_string(),
-                        )
-                    })?
+                && !backend.graph_root_exists(root).await.map_err(|error| {
+                    refusal(
+                        "graph_unavailable",
+                        graph_address(&graph),
+                        error.to_string(),
+                    )
+                })?
             {
                 // The applied identity still authorizes removing an already
                 // absent graph; it must never be recreated to inspect recovery.
                 continue;
             }
-            Omnigraph::ensure_no_pending_recovery(&backend.graph_root(&graph))
-                .await
-                .map_err(|error| {
-                    refusal(
-                        "policy_recovery_required",
-                        graph_address(&graph),
-                        error.to_string(),
-                    )
-                })?;
+            Omnigraph::ensure_no_pending_recovery_with_storage(
+                root,
+                backend.graph_storage(root).await?,
+            )
+            .await
+            .map_err(|error| {
+                refusal(
+                    "policy_recovery_required",
+                    graph_address(&graph),
+                    error.to_string(),
+                )
+            })?;
         }
         Some(policies)
     };
     let evidence = PlanAuthorization {
-        version: 1,
+        version: plan_authorization::V1,
         actor: identity.actor.clone(),
         canonical_root: backend.canonical_root()?,
         state_revision: state.map_or(0, |state| state.state_revision),
@@ -634,8 +694,19 @@ pub(crate) fn compare_authorization(
     let same_base = expected.state_revision == actual.state_revision
         && expected.state_cas == actual.state_cas
         && expected.applied_config_digest == actual.applied_config_digest;
-    if expected.version != 1
-        || expected.actor != actual.actor
+    plan_authorization::FORMAT
+        .admit(
+            omnigraph_formats::Purpose("apply plan"),
+            expected.version.into(),
+        )
+        .map_err(|error| {
+            refusal(
+                "plan_authorization_stale",
+                "authorization",
+                format!("{error}. Obtain a fresh authorized plan."),
+            )
+        })?;
+    if expected.actor != actual.actor
         || expected.effects.len() > MAX_AUTHORIZATION_RESOURCES
         || expected.canonical_root != actual.canonical_root
         || expected.desired_config_digest != actual.desired_config_digest
@@ -676,15 +747,11 @@ fn effect(change: &PlanChange) -> AuthorizedEffect {
 }
 
 pub(crate) async fn refuse_pending_recovery(backend: &ClusterStore) -> Result<(), Diagnostic> {
-    let mut diagnostics = Vec::new();
-    let pending = backend
-        .list_recovery_sidecar_locations(&mut diagnostics)
-        .await;
-    if !pending.is_empty() || !diagnostics.is_empty() {
+    if !backend.list_recovery_sidecar_locations().await?.is_empty() {
         return Err(refusal(
             "policy_recovery_required",
             CLUSTER_RECOVERIES_DIR,
-            "pending or uncertain recovery must be resolved under its original authority before a new identity-authorized plan",
+            "pending or uncertain recovery blocks serving and changes. Preserve the cluster root and resolve the evidence with the original build.",
         ));
     }
     Ok(())
@@ -708,7 +775,9 @@ pub async fn authorize_plan_read(
     }
     let backend = ClusterStore::for_storage_root(storage_root)?;
     let mut observations = backend.observations();
-    let snapshot = backend.read_state(&mut observations).await?;
+    let snapshot = backend
+        .read_state_for(&mut observations, gate::PLAN_READ)
+        .await?;
     let state = snapshot.state.ok_or_else(|| {
         refusal(
             "cluster_policy_required",
@@ -743,8 +812,8 @@ pub async fn authorize_plan_read(
 /// Effect-free execution preflight for a trusted orchestrator. This checks the
 /// complete candidate against current applied policy before the caller writes
 /// its own execution artifacts. It is read-only evidence, never writer
-/// authority. V2 deployment independently rechecks current policy and scope
-/// under the root admission; legacy ledgers require explicit conversion.
+/// authority. Deployment rechecks current policy and scope under its stamped
+/// root admission.
 pub async fn authorize_apply_plan(
     config_dir: impl AsRef<Path>,
     identity: &IdentityAuthorization,
@@ -768,16 +837,11 @@ pub async fn authorize_apply_plan(
     })?;
     let backend = store_for(&desired.config_dir, desired.storage_root.as_deref())?;
     let mut observations = backend.observations();
-    let snapshot = backend.read_state(&mut observations).await?;
+    let snapshot = backend
+        .read_state_for(&mut observations, gate::PREFLIGHT)
+        .await?;
     let captured = capture_desired_deployment(&desired, sources.sources, None)?;
     if let Some(state) = &snapshot.state {
-        if state.version != 2 {
-            return Err(refusal(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "explicitly convert the stopped legacy ledger before planning deployment",
-            ));
-        }
         crate::deployment::preview_deployment_scope(state, &captured)?;
         let mut diagnostics = Vec::new();
         if !validate_state_graph_resource_digests(state, &mut diagnostics) {
@@ -792,10 +856,8 @@ pub async fn authorize_apply_plan(
             .unwrap_or_default(),
         &captured.resources,
     );
-    let (authorization, _) = authorize_candidate(
-        &backend, &desired, &captured, &snapshot, &changes, identity, true,
-    )
-    .await?;
+    let (authorization, _) =
+        authorize_candidate(&backend, &desired, &captured, &snapshot, &changes, identity).await?;
     compare_authorization(expected, &authorization)?;
     Ok(authorization)
 }
@@ -806,6 +868,36 @@ pub(crate) fn valid_digest(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
+/// One bound bundle's verified payload, at most `limit` bytes and never more
+/// than one bundle may hold.
+async fn read_policy_payload(
+    backend: &ClusterStore,
+    address: &str,
+    entry: &StateResource,
+    limit: usize,
+) -> Result<String, Diagnostic> {
+    let source = backend
+        .read_verified_payload_bounded(&resource_kind(address), &entry.digest, address, limit)
+        .await?;
+    if source.len() > MAX_POLICY_BYTES {
+        return Err(policy_bytes_exceeded(address));
+    }
+    Ok(source)
+}
+
+fn policy_bytes_exceeded(address: &str) -> Diagnostic {
+    refusal(
+        "policy_bounds_exceeded",
+        address,
+        "applied policy bytes exceed the authorization bound",
+    )
+}
+
+fn compile_graph(address: &str, source: &str, graph: &str) -> Result<PolicyEngine, Diagnostic> {
+    PolicyEngine::load_graph_from_source(source, graph)
+        .map_err(|err| refusal("applied_policy_invalid", address, err.to_string()))
+}
+
 fn refusal(code: &str, path: impl Into<String>, message: impl Into<String>) -> Diagnostic {
     Diagnostic::error(code, path, message)
 }

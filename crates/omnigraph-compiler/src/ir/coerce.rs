@@ -156,13 +156,11 @@ pub fn comparison_types(
         left_domain
     } else if left_domain.numeric() && right_domain.numeric() {
         if right_literal.is_none()
-            && left_literal
-                .is_some_and(|value| literal_round_trips(value, left_domain, right_domain))
+            && left_literal.is_some_and(|value| literal_round_trips(value, right_domain))
         {
             right_domain
         } else if left_literal.is_none()
-            && right_literal
-                .is_some_and(|value| literal_round_trips(value, right_domain, left_domain))
+            && right_literal.is_some_and(|value| literal_round_trips(value, left_domain))
         {
             left_domain
         } else {
@@ -195,19 +193,20 @@ fn numeric_cast_shape(source: &ExprType, target: &ExprType) -> bool {
         && domain(target).is_some_and(Domain::numeric)
 }
 
-/// Literal narrowing is legal only when every value round-trips in its stored
-/// source domain. Parameter payloads never participate in this proof.
+/// Literal narrowing is legal only when every member, as written, is exact in
+/// the target domain. Parameter payloads never participate in this proof. The
+/// exact carrier has no literal form, so a literal reaches it only by the
+/// widening of an integer type that `cast_allowed` admits.
 pub fn cast_expr_allowed(expr: &IRExpr, target: &ExprType) -> bool {
     if cast_allowed(expr.ty(), target) {
         return true;
     }
-    let (Some(source_domain), Some(target_domain), Some(value)) =
-        (domain(expr.ty()), domain(target), literal(expr))
-    else {
+    let (Some(target_domain), Some(value)) = (domain(target), literal(expr)) else {
         return false;
     };
-    numeric_cast_shape(expr.ty(), target)
-        && literal_round_trips(value, source_domain, target_domain)
+    target_domain != Domain::Exact
+        && numeric_cast_shape(expr.ty(), target)
+        && literal_round_trips(value, target_domain)
 }
 
 fn cast(expr: IRExpr, ty: ExprType) -> Result<IRExpr> {
@@ -263,16 +262,93 @@ pub(super) fn boolean(expr: IRExpr) -> IRExpr {
 
 /// Coerce operands before folding, retaining Cast nodes for typed execution.
 pub fn binary(left: IRExpr, op: BinaryOp, right: IRExpr) -> Result<IRExpr> {
-    let (left, op, right) = match op {
-        BinaryOp::And | BinaryOp::Or => (boolean(left), op, boolean(right)),
-        BinaryOp::Compare(op) => {
-            let op = resolved_operator(op, left.ty(), literal(&left), right.ty());
-            let (lt, rt) =
-                comparison_types(op, left.ty(), literal(&left), right.ty(), literal(&right))?;
-            (cast(left, lt)?, BinaryOp::Compare(op), cast(right, rt)?)
-        }
+    let BinaryOp::Compare(compare) = op else {
+        return Ok(fold::binary(boolean(left), op, boolean(right)));
     };
-    Ok(fold::binary(left, op, right))
+    let op = resolved_operator(compare, left.ty(), literal(&left), right.ty());
+    if op == CompOp::Contains
+        && matches!(
+            left.ty(),
+            ExprType::Value {
+                scalar: ScalarType::F64,
+                list: true,
+                ..
+            }
+        )
+        && let ExprType::Value {
+            scalar: scalar @ (ScalarType::I64 | ScalarType::U64),
+            list: false,
+            ..
+        } = right.ty()
+        && let IRExpr::Literal(Literal::List(items), ty) = left
+    {
+        return integer_membership(items, ty, Domain::Scalar(*scalar), right);
+    }
+    comparison(left, op, right)
+}
+
+fn comparison(left: IRExpr, op: CompOp, right: IRExpr) -> Result<IRExpr> {
+    let (lt, rt) = comparison_types(op, left.ty(), literal(&left), right.ty(), literal(&right))?;
+    Ok(fold::binary(
+        cast(left, lt)?,
+        BinaryOp::Compare(op),
+        cast(right, rt)?,
+    ))
+}
+
+/// A float in the list must not round a 64-bit integer in another comparison.
+/// Keep at most two membership tests, regardless of the number of members.
+fn integer_membership(
+    items: Vec<Literal>,
+    ty: ExprType,
+    target: Domain,
+    needle: IRExpr,
+) -> Result<IRExpr> {
+    let list = |items| IRExpr::Literal(Literal::List(items), ty.clone());
+    // Literal-only equality uses the common type of each pair. The folder
+    // already compares integer pairs exactly and mixed pairs as floats.
+    if matches!(needle, IRExpr::Literal(Literal::Integer(_), _)) {
+        return Ok(fold::binary(
+            list(items),
+            BinaryOp::Compare(CompOp::Contains),
+            needle,
+        ));
+    }
+
+    let upper = match target {
+        Domain::Scalar(ScalarType::I64) => i64::MAX as f64,
+        Domain::Scalar(ScalarType::U64) => u64::MAX as f64,
+        _ => unreachable!("only 64-bit integers need separate comparison domains"),
+    };
+    let mut exact = items;
+    let mut wide = Vec::new();
+    exact.retain(|item| {
+        if literal_round_trips(item, target) {
+            return true;
+        }
+        // An integer never equals an out-of-range integer or a fraction.
+        // Preserve scalar equality for floats at the range boundary, where
+        // i64::MAX, for example, widens to 2^63. Keep signed zero there too.
+        if let Literal::Float(f) = item
+            && (*f == 0.0 || *f == upper)
+        {
+            wide.push(item.clone());
+        }
+        false
+    });
+    let member = |values, needle| comparison(list(values), CompOp::Contains, needle);
+    if wide.is_empty() {
+        // Even an empty set must still return null for a null needle.
+        return member(exact, needle);
+    }
+    if exact.is_empty() {
+        return member(wide, needle);
+    }
+    Ok(fold::binary(
+        member(exact, needle.clone())?,
+        BinaryOp::Or,
+        member(wide, needle)?,
+    ))
 }
 
 /// Apply the same comparison decision to a block's restricted aggregate side.
@@ -301,42 +377,23 @@ pub fn block(left: BlockAggregateExpr, op: CompOp, right: IRExpr) -> Result<Subq
     Ok(predicate)
 }
 
-/// Round trips use the literal's already unified source domain. In particular,
-/// an Integer element inside an F64 list is an F64 value before narrowing.
-fn literal_round_trips(value: &Literal, source: Domain, target: Domain) -> bool {
+/// Check the written members before materializing the array. Rounding an
+/// integer through a mixed list's F64 type would prove a different value.
+fn literal_round_trips(value: &Literal, target: Domain) -> bool {
     match value {
         Literal::Null => true,
-        Literal::List(items) => items.iter().all(|item| {
-            !matches!(item, Literal::List(_)) && literal_round_trips(item, source, target)
-        }),
-        Literal::Integer(value) => {
-            if matches!(source, Domain::Scalar(ScalarType::F32 | ScalarType::F64)) {
-                let value = if source == Domain::Scalar(ScalarType::F32) {
-                    f64::from(*value as f32)
-                } else {
-                    *value as f64
-                };
-                float_round_trips(value, target)
-            } else {
-                integer_round_trips(i128::from(*value), target)
-            }
-        }
-        Literal::Float(value) => {
-            let value = if source == Domain::Scalar(ScalarType::F32) {
-                f64::from(*value as f32)
-            } else {
-                *value
-            };
-            float_round_trips(value, target)
-        }
+        Literal::List(items) => items
+            .iter()
+            .all(|item| !matches!(item, Literal::List(_)) && literal_round_trips(item, target)),
+        Literal::Integer(value) => integer_round_trips(*value, target),
+        Literal::Float(value) => float_round_trips(*value, target),
         _ => false,
     }
 }
 
 fn integer_round_trips(value: i128, target: Domain) -> bool {
-    use Domain::{Exact, Scalar};
+    use Domain::Scalar;
     match target {
-        Exact => true,
         Scalar(ScalarType::I32) => i32::try_from(value).is_ok(),
         Scalar(ScalarType::I64) => i64::try_from(value).is_ok(),
         Scalar(ScalarType::U32) => u32::try_from(value).is_ok(),
@@ -351,7 +408,7 @@ fn float_round_trips(value: f64, target: Domain) -> bool {
     if !value.is_finite() {
         return false;
     }
-    use Domain::{Exact, Scalar};
+    use Domain::Scalar;
     let range = match target {
         Scalar(ScalarType::F64) => return true,
         Scalar(ScalarType::F32) => return f64::from(value as f32).to_bits() == value.to_bits(),
@@ -359,7 +416,6 @@ fn float_round_trips(value: f64, target: Domain) -> bool {
         Scalar(ScalarType::I64) => (-2_f64.powi(63), 2_f64.powi(63)),
         Scalar(ScalarType::U32) => (0.0, 2_f64.powi(32)),
         Scalar(ScalarType::U64) => (0.0, 2_f64.powi(64)),
-        Exact => (-1e38, 1e38),
         _ => return false,
     };
     value.fract() == 0.0
@@ -460,8 +516,8 @@ mod tests {
     fn literal_narrowing_is_exact_and_keeps_a_cast() {
         use ScalarType::*;
         for (owner, literal, source, expected) in [
-            (I32, Literal::Integer(i64::from(i32::MAX)), I64, I32),
-            (I32, Literal::Integer(i64::from(i32::MAX) + 1), I64, I64),
+            (I32, Literal::Integer(i128::from(i32::MAX)), I64, I32),
+            (I32, Literal::Integer(i128::from(i32::MAX) + 1), I64, I64),
             (U32, Literal::Integer(-1), I64, I64),
             (I64, Literal::Float(2_f64.powi(63)), F64, F64),
             (I64, Literal::Float(-2_f64.powi(63)), F64, I64),
@@ -513,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn numeric_lists_narrow_as_a_whole_in_the_unified_source_domain() {
+    fn numeric_lists_narrow_as_a_whole_by_their_written_members() {
         for (items, expected) in [
             (
                 vec![Literal::Integer(2), Literal::Null, Literal::Float(3.0)],
@@ -537,14 +593,30 @@ mod tests {
             assert_eq!(list.ty(), &ty(expected, true, false));
             assert_eq!(needle.ty(), &ty(expected, false, true));
         }
-        assert!(literal_round_trips(
-            &Literal::List(vec![
-                Literal::Integer(9_007_199_254_740_993),
-                Literal::Float(1.0)
-            ]),
-            Domain::Scalar(ScalarType::F64),
-            Domain::Scalar(ScalarType::I64)
-        ));
+        // A member is judged as written, never by its F64 rounding: the
+        // integer 2^53 + 1 is exact in I64 and in no float domain (#1650).
+        let mixed = |member| Literal::List(vec![Literal::Integer(9_007_199_254_740_993), member]);
+        for (list, target, exact) in [
+            (mixed(Literal::Float(1.0)), ScalarType::I64, true),
+            (mixed(Literal::Float(1.0)), ScalarType::U64, true),
+            (mixed(Literal::Float(0.5)), ScalarType::I64, false),
+            (mixed(Literal::Float(1.0)), ScalarType::F32, false),
+            (mixed(Literal::Float(1.0)), ScalarType::I32, false),
+        ] {
+            assert_eq!(
+                literal_round_trips(&list, Domain::Scalar(target)),
+                exact,
+                "{list:?} -> {target}"
+            );
+        }
+        let expression = compared(
+            lit(mixed(Literal::Float(2.0)), ScalarType::F64, true),
+            CompOp::Contains,
+            param("x", ScalarType::I64, false, true),
+        );
+        let (list, _, _) = expression.comparison_parts().unwrap();
+        assert_eq!(list.ty(), &ty(ScalarType::I64, true, false));
+        assert!(matches!(list, IRExpr::Cast { .. }));
     }
 
     #[test]
@@ -615,6 +687,14 @@ mod tests {
         );
         assert!(cast_expr_allowed(&list, &ty(ScalarType::F32, true, false)));
         assert!(!cast_expr_allowed(&list, &ty(ScalarType::F32, true, true)));
+        let exact = ExprType::ExactInteger {
+            list: true,
+            nullable: false,
+        };
+        for value in [Literal::Float(2.0), Literal::Null] {
+            let floats = lit(Literal::List(vec![value]), ScalarType::F64, true);
+            assert!(!cast_expr_allowed(&floats, &exact));
+        }
         assert!(!cast_expr_allowed(
             &list,
             &ty(ScalarType::F32, false, false)

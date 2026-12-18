@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "ledger_id 01JBQZ0000000000000000ABCD and initial lock_id 01JBQZ0000000000000000ABCE"
+expected = "Empty operation record bound to the ledger"
+varying = "none"
+
+[files]
+"body.json" = "2ba736265f265c2d8429f52aaac1ed74270e92a10346870e4ae4207d0da7c8ae"

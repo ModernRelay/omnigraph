@@ -12,27 +12,39 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::gate;
+use omnigraph_formats::{Purpose, cluster::ledger};
 use omnigraph_storage::{
-    StorageAdapter, StorageError, StorageHandle, StorageKind, normalize_root_uri,
-    redacted_storage_uri, storage_handle_for_uri, storage_kind_for_uri,
+    LocalRoot, StorageAdapter, StorageError, StorageHandle, StorageKind, join_uri,
+    normalize_root_uri, redacted_storage_uri, storage_handle_for_uri, storage_kind_for_uri,
 };
 
 use crate::deployment::{DeploymentBundle, MAX_BUNDLE_BYTES, MAX_LEDGER_BYTES, validate_state};
 use crate::state_lock::{
-    StateLockAcquire, StateLockError, StateLockGuard, acquire_state_lock, release_settled_lock,
+    LOCK_RECORD_MAX_BYTES, StateLockAcquire, StateLockError, StateLockGuard, acquire_state_lock,
+    release_settled_lock,
 };
 use crate::{
     CLUSTER_LOCK_FILE, CLUSTER_RECOVERIES_DIR, CLUSTER_RESOURCES_DIR, CLUSTER_STATE_FILE,
-    ClusterState, Diagnostic, RecoverySidecar, ResourceKind, StateLockFile, StateObservations,
-    sha256_hex,
+    ClusterState, Diagnostic, ResourceKind, StateLockFile, StateObservations, sha256_hex,
 };
 
 #[derive(Debug, Clone)]
 pub(crate) struct ClusterStore {
     adapter: Arc<dyn StorageAdapter>,
+    /// The same root outside any owner's storage scope, with the backend's
+    /// own retries. The lock's lease writes through it: a heartbeat is a
+    /// fresh key whose late landing only keeps a successor waiting, so its
+    /// requests neither need the scope's accounting nor stop when the scope
+    /// closes for a release.
+    lease_adapter: Arc<dyn StorageAdapter>,
     /// Concrete backend evidence used by lock/authority factories. Unlike the
     /// public adapter trait, callers cannot implement this handle.
     storage: StorageHandle,
+    binding: Option<omnigraph_storage::CapturedStorageBinding>,
+    /// The canonical root of the base cluster this root is read through (the
+    /// graph shallow clone RFC); none for an ordinary root.
+    base: Option<String>,
     /// Normalized storage-root URI, no trailing slash: `file:///abs/dir`
     /// (the default config-dir layout), `s3://bucket/prefix`, or
     /// `az://container/prefix`.
@@ -48,113 +60,60 @@ pub(crate) struct StateSnapshot {
     pub(crate) state: Option<ClusterState>,
     /// Content identity (`sha256:<hex>`) — the public CAS vocabulary.
     pub(crate) state_cas: Option<String>,
+    /// Backend token of the exact bytes decoded above. A stamp uses this
+    /// token so an intervening write cannot fit between validation and CAS.
+    pub(crate) version_token: Option<String>,
+}
+
+/// Canonical address equality never initializes an ambient provider client.
+/// A local root is its [`LocalRoot::to_file_uri`], the one spelling every
+/// reader parses back (`file:///abs/dir`, on Windows `file:///C:/abs/dir`).
+pub(crate) fn canonical_storage_root(root: &str) -> Result<String, Diagnostic> {
+    let invalid = |error: StorageError| {
+        Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+    };
+    let normalized = normalize_root_uri(root).map_err(invalid)?;
+    match storage_kind_for_uri(&normalized).map_err(invalid)? {
+        StorageKind::Local => {
+            let local = LocalRoot::parse(&normalized).map_err(invalid)?;
+            // A cluster's root is a directory that exists; `LocalRoot` alone
+            // also names one not yet created.
+            std::fs::metadata(local.as_path()).map_err(|error| {
+                Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+            })?;
+            Ok(local.to_file_uri())
+        }
+        _ => Ok(normalized),
+    }
+}
+
+/// The location a canonical cluster root names, in the spelling graph
+/// locations use: a local root's storage string, an object-store URL as is.
+pub(crate) fn root_location(canonical_root: &str) -> String {
+    match storage_kind_for_uri(canonical_root) {
+        Ok(StorageKind::Local) => LocalRoot::parse_as_written(canonical_root)
+            .map(|root| root.as_storage_str().to_owned())
+            .unwrap_or_else(|_| canonical_root.to_owned()),
+        _ => canonical_root.to_owned(),
+    }
 }
 
 fn bootstrap_lock_error(error: StateLockError) -> Diagnostic {
     Diagnostic::error("bootstrap_lock_error", CLUSTER_LOCK_FILE, error.to_string())
 }
 
-/// Only explicit stopped-ledger conversion may remove obsolete runtime fields.
-/// The remaining ledger is decoded by the ordinary strict types and validator.
-fn decode_ledger(text: &str, upgrade: bool) -> Result<(ClusterState, bool), Diagnostic> {
-    let invalid =
-        |message: String| Diagnostic::error("invalid_state_json", CLUSTER_STATE_FILE, message);
-    let strict_error = match serde_json::from_str::<ClusterState>(text) {
-        Ok(state) => return Ok((state, false)),
-        Err(error) => error,
-    };
-    if !upgrade {
-        // Reuse the bounded converter only to recognize a qualified prior
-        // receipt shape. Ordinary reads never consume the converted state.
-        if matches!(decode_ledger(text, true), Ok((_, true))) {
-            return Err(Diagnostic::error(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "completed receipts contain obsolete runtime fields; stop serving, writers and maintenance, establish prior I/O quiescence, then run `omnigraph --cluster <cluster-root> cluster upgrade-ledger --writers-stopped`",
-            ));
-        }
-        return Err(invalid(strict_error.to_string()));
-    }
-    let mut value =
-        omnigraph::loader::parse_unique_json(text).map_err(|error| invalid(error.to_string()))?;
-    if value.get("version").and_then(serde_json::Value::as_u64) != Some(2) {
-        return Err(invalid(strict_error.to_string()));
-    }
-    if value
-        .get("outstanding")
-        .is_some_and(|pending| !pending.is_null())
-    {
-        return Err(Diagnostic::error(
-            "ledger_upgrade_pending",
-            CLUSTER_STATE_FILE,
-            "complete the outstanding deployment with its originating build before ledger conversion",
-        ));
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct PriorActivation {
-        process_incarnation: String,
-        result_revision: u64,
-        config_digest: String,
-    }
-    let mut converted = false;
-    let results = value
-        .get_mut("deployment_results")
-        .and_then(serde_json::Value::as_array_mut)
-        .ok_or_else(|| invalid("missing deployment results".into()))?;
-    let results_bytes = serde_json::to_vec(&results).map_err(|error| invalid(error.to_string()))?;
-    if results_bytes.len() > crate::deployment::MAX_RESULTS_BYTES {
-        return Err(invalid("obsolete results exceed the receipt bound".into()));
-    }
-    for result in results {
-        if serde_json::to_vec(&result)
-            .map_err(|error| invalid(error.to_string()))?
-            .len()
-            > crate::deployment::MAX_RESULT_BYTES
-        {
-            return Err(invalid("obsolete result exceeds the receipt bound".into()));
-        }
-        let fields = result
-            .as_object_mut()
-            .ok_or_else(|| invalid("invalid deployment result".into()))?;
-        let restart = fields.remove("restart_required");
-        let activation = fields.remove("activation");
-        if restart.is_none() && activation.is_none() {
-            continue;
-        }
-        let restart = restart
-            .and_then(|value| value.as_bool())
-            .ok_or_else(|| invalid("obsolete receipt requires boolean restart_required".into()))?;
-        let activation = activation
-            .filter(|value| !value.is_null())
-            .map(serde_json::from_value::<PriorActivation>)
-            .transpose()
-            .map_err(|error| invalid(error.to_string()))?;
-        let receipt: crate::DeploymentResult =
-            serde_json::from_value(result.clone()).map_err(|error| invalid(error.to_string()))?;
-        if let Some(active) = activation {
-            if !active
-                .process_incarnation
-                .parse::<ulid::Ulid>()
-                .is_ok_and(|id| id.to_string() == active.process_incarnation)
-                || active.result_revision != receipt.result_revision
-                || receipt.config_digest.as_deref() != Some(active.config_digest.as_str())
-                || !receipt.converged
-                || restart
-            {
-                return Err(invalid("inconsistent obsolete activation witness".into()));
-            }
-        } else if !restart {
-            return Err(invalid(
-                "obsolete receipt claims activation without a witness".into(),
-            ));
-        }
-        converted = true;
-    }
-    let state = serde_json::from_value(value).map_err(|error| invalid(error.to_string()))?;
+fn decode_ledger(text: &str, purpose: Purpose) -> Result<ClusterState, Diagnostic> {
+    gate::probe_ledger(text, purpose)?;
+    let state = serde_json::from_str(text).map_err(|error| {
+        Diagnostic::error("invalid_state_json", CLUSTER_STATE_FILE, error.to_string())
+    })?;
     validate_state(&state)?;
-    Ok((state, converted))
+    Ok(state)
 }
+
+/// The object read-through storage writes into a clone root at its first
+/// build (the graph shallow clone RFC); a root that holds it is a clone root.
+const CLONE_ROOT_MARKER: &str = "__clone/created";
 
 impl ClusterStore {
     /// Rebind qualified backends before admission/effects; descendants share
@@ -163,13 +122,14 @@ impl ClusterStore {
         mut self,
         scope: omnigraph_storage::StorageIoScope,
     ) -> Result<Self, Diagnostic> {
-        if self.kind() == StorageKind::Azure {
+        if self.kind() == StorageKind::Azure || self.base.is_some() {
             return Ok(self);
         }
-        self.storage = omnigraph_storage::storage_handle_for_uri_scoped(&self.root, scope)
-            .map_err(|error| {
-                Diagnostic::error("storage_root_invalid", "storage", error.to_string())
-            })?;
+        self.storage = match &self.binding {
+            Some(binding) => omnigraph_storage::storage_handle_for_binding(binding, Some(scope)),
+            None => omnigraph_storage::storage_handle_for_uri_scoped(&self.root, scope),
+        }
+        .map_err(|error| Diagnostic::error("storage_root_invalid", "storage", error.to_string()))?;
         self.adapter = self.storage.adapter();
         Ok(self)
     }
@@ -179,21 +139,92 @@ impl ClusterStore {
     }
 
     /// The default layout: storage root = the config directory itself
-    /// (`file://<abs config dir>`), byte-compatible with every pre-existing
-    /// cluster on disk.
-    pub(crate) fn for_config_dir(config_dir: &Path) -> Self {
-        let absolute = std::path::absolute(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
-        let display_root = absolute.to_string_lossy().trim_end_matches('/').to_string();
-        let root = format!("file://{display_root}");
+    /// (its `file://` URI). A directory no [`LocalRoot`] names, such as one
+    /// whose path holds `?`, is refused before any read.
+    pub(crate) fn for_config_dir(config_dir: &Path) -> Result<Self, Diagnostic> {
+        let local = LocalRoot::from_path(config_dir).map_err(|error| {
+            Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+        })?;
+        let root = local.to_file_uri();
         let storage = storage_handle_for_uri(&root)
             .expect("local storage adapter construction is infallible for file:// roots");
         let adapter = storage.adapter();
-        Self {
+        Ok(Self {
+            lease_adapter: adapter.clone(),
             adapter,
             storage,
+            binding: None,
+            base: None,
             root,
-            display_root,
+            display_root: local.as_storage_str().to_owned(),
+        })
+    }
+
+    /// The cluster root `root_uri` read through the base cluster root
+    /// `base_uri`: the ledger, the catalog and every graph start as the
+    /// base's, and every write lands under `root_uri`. Both are local
+    /// directories or `s3://` prefixes of one endpoint. The storage is built
+    /// under `scope`, so [`Self::with_io_scope`] leaves this store as it is.
+    /// The lease keeps the root's own adapter, outside `scope`, as on an
+    /// ordinary root: its heartbeats and the lock record it reads are the
+    /// clone root's own objects.
+    pub(crate) async fn for_clone_root(
+        root_uri: &str,
+        base_uri: &str,
+        scope: omnigraph_storage::StorageIoScope,
+    ) -> Result<Self, Diagnostic> {
+        let plain = Self::for_storage_root(root_uri)?;
+        let base = Self::for_storage_root(base_uri)?.canonical_root()?;
+        let storage =
+            omnigraph_storage::storage_handle_read_through_scoped(&base, &plain.root, scope)
+                .await
+                .map_err(|error| {
+                    Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+                })?;
+        Ok(Self {
+            adapter: storage.adapter(),
+            storage,
+            base: Some(base),
+            ..plain
+        })
+    }
+
+    /// Whether this root is read through a base: it then serves the cluster
+    /// its base holds and takes no deployment.
+    pub(crate) fn reads_through_base(&self) -> bool {
+        self.base.is_some()
+    }
+
+    /// Refuse a root that holds a clone root's marker and names no base:
+    /// read alone, its graphs miss every file the base holds.
+    pub(crate) async fn require_no_clone_marker(&self) -> Result<(), Diagnostic> {
+        let marked = self
+            .adapter
+            .exists(&self.uri(CLONE_ROOT_MARKER))
+            .await
+            .map_err(|error| {
+                Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+            })?;
+        if marked {
+            return Err(Diagnostic::error(
+                "storage_root_invalid",
+                "storage",
+                format!(
+                    "{} is a graph shallow clone's root; start the server with --base <the cluster root it was created over>",
+                    self.display_root
+                ),
+            ));
         }
+        Ok(())
+    }
+
+    /// The base's root of the graph at `uri` when this root is read through a
+    /// base: the same name under the base's `graphs/`, since the ledger
+    /// records a graph root by name and no location.
+    pub(crate) fn graph_base(&self, uri: &str) -> Option<String> {
+        let base = self.base.as_deref()?;
+        let (_, name) = uri.trim_end_matches('/').rsplit_once("/graphs/")?;
+        Some(join_uri(base, &format!("graphs/{name}")))
     }
 
     /// An explicit `storage:` root. `file://` URIs and plain paths normalize
@@ -217,7 +248,18 @@ impl ClusterStore {
             )
         })?;
         if kind == StorageKind::Local {
-            return Ok(Self::for_config_dir(Path::new(&normalized)));
+            return Self::for_config_dir(Path::new(&normalized));
+        }
+        if kind == StorageKind::Gcs {
+            // Graphs may live at gs:// roots; the cluster ledger's serving
+            // lease and bootstrap handoff are not yet qualified there.
+            return Err(Diagnostic::error(
+                "storage_root_invalid",
+                "storage",
+                format!(
+                    "cluster storage does not support gs:// roots ('{diagnostic_root}'); use a local, s3:// or az:// cluster root"
+                ),
+            ));
         }
         let storage = storage_handle_for_uri(&normalized).map_err(|err| {
             Diagnostic::error(
@@ -228,9 +270,75 @@ impl ClusterStore {
         })?;
         Ok(Self {
             adapter: storage.adapter(),
+            lease_adapter: storage.adapter(),
             storage,
+            binding: None,
+            base: None,
             root: normalized.clone(),
             display_root: normalized,
+        })
+    }
+
+    /// Keep provider authority captured by the CLI across every control and graph open.
+    pub(crate) fn for_storage_binding(
+        binding: &omnigraph_storage::CapturedStorageBinding,
+    ) -> Result<Self, Diagnostic> {
+        let storage =
+            omnigraph_storage::storage_handle_for_binding(binding, None).map_err(|error| {
+                Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+            })?;
+        let normalized = normalize_root_uri(binding.uri()).map_err(|error| {
+            Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+        })?;
+        let (root, display_root) = if binding.kind() == StorageKind::Local {
+            let local = LocalRoot::parse(&normalized).map_err(|error| {
+                Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+            })?;
+            (local.to_file_uri(), local.as_storage_str().to_owned())
+        } else {
+            (normalized.clone(), normalized)
+        };
+        Ok(Self {
+            adapter: storage.adapter(),
+            lease_adapter: storage.adapter(),
+            storage,
+            binding: Some(binding.clone()),
+            base: None,
+            root,
+            display_root,
+        })
+    }
+
+    pub(crate) fn storage_binding(&self) -> Option<&omnigraph_storage::CapturedStorageBinding> {
+        self.binding.as_ref()
+    }
+
+    pub(crate) async fn graph_storage(
+        &self,
+        uri: &str,
+    ) -> Result<Arc<dyn omnigraph::storage::StorageAdapter>, Diagnostic> {
+        let result = if let Some(base) = self.graph_base(uri) {
+            match self.io_scope() {
+                Some(scope) => {
+                    omnigraph::storage::storage_read_through_scoped(&base, uri, scope).await
+                }
+                None => omnigraph::storage::storage_read_through(&base, uri).await,
+            }
+        } else if let Some(binding) = &self.binding {
+            let binding = binding.for_uri(uri).map_err(|error| {
+                Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+            })?;
+            match self.io_scope() {
+                Some(scope) => omnigraph::storage::storage_for_binding_scoped(&binding, scope),
+                None => omnigraph::storage::storage_for_binding(&binding),
+            }
+        } else if let Some(scope) = self.io_scope() {
+            omnigraph::storage::storage_for_uri_scoped(uri, scope)
+        } else {
+            omnigraph::storage::storage_for_uri(uri)
+        };
+        result.map_err(|error| {
+            Diagnostic::error("storage_root_invalid", "storage", error.to_string())
         })
     }
 
@@ -240,6 +348,7 @@ impl ClusterStore {
 
     #[cfg(test)]
     pub(crate) fn with_bootstrap_test_adapter(mut self, adapter: Arc<dyn StorageAdapter>) -> Self {
+        self.lease_adapter = adapter.clone();
         self.adapter = adapter;
         self
     }
@@ -320,6 +429,7 @@ impl ClusterStore {
     ) -> Result<StateLockGuard, Diagnostic> {
         crate::state_lock::claim_bootstrap_lock(
             self.adapter.clone(),
+            self.lease_adapter.clone(),
             self.kind(),
             &self.uri(CLUSTER_LOCK_FILE),
             id,
@@ -332,58 +442,103 @@ impl ClusterStore {
     /// Canonical identity of the same store used for the serving snapshot.
     /// This is metadata only; it does not reread the config or ledger.
     pub(crate) fn canonical_root(&self) -> Result<String, Diagnostic> {
-        if self.kind() == StorageKind::Local {
-            let path = std::fs::canonicalize(&self.display_root).map_err(|err| {
-                Diagnostic::error("storage_root_invalid", "storage", err.to_string())
-            })?;
-            Ok(format!("file://{}", path.to_string_lossy()))
-        } else {
-            Ok(self.root.clone())
-        }
+        canonical_storage_root(&self.root)
     }
 
     fn uri(&self, relative: &str) -> String {
-        format!("{}/{}", self.root, relative)
+        let root = self.root.strip_suffix('/').unwrap_or(&self.root);
+        format!("{root}/{relative}")
     }
 
     fn display(&self, relative: &str) -> String {
-        format!("{}/{}", self.display_root, relative)
+        omnigraph_storage::join_uri(&self.display_root, relative)
     }
 
-    /// Derived graph root for `<id>`: `<storage>/graphs/<id>.omni`. A plain
-    /// local path for `file://` roots (byte-compatible, directly usable by
-    /// the engine); the remote URI the engine opens natively otherwise.
-    pub(crate) fn graph_root(&self, graph_id: &str) -> String {
-        match self.kind() {
-            StorageKind::Local => format!("{}/graphs/{graph_id}.omni", self.display_root),
-            StorageKind::S3 | StorageKind::Azure => {
-                format!("{}/graphs/{graph_id}.omni", self.root)
-            }
+    /// Name a new graph lifetime. The name is the leaf of its root under
+    /// `graphs/`. The achieved revision records the name and never where the
+    /// cluster itself is stored.
+    pub(crate) fn new_managed_graph_root_name(graph: &str) -> Result<String, Diagnostic> {
+        if let Some(reason) = crate::graph_id::declared_graph_id_violation(graph) {
+            return Err(Diagnostic::error("invalid_graph_id", graph, reason));
         }
+        Ok(format!("{graph}.{}.omni", ulid::Ulid::new()))
     }
 
-    /// Refuse symlink/alias substitution before accepting or resuming deletion.
-    /// The immutable intent stores this exact layout identity, never a caller's
-    /// arbitrary prefix or the target of a graph-directory symlink.
-    pub(crate) fn canonical_managed_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
-        let mut diagnostics = Vec::new();
-        crate::config::validate_id("graph", "graph", graph, &mut diagnostics);
-        if let Some(error) = diagnostics.into_iter().next() {
-            return Err(error);
-        }
-        let expected = format!(
-            "{}/graphs/{graph}.omni",
-            self.canonical_root()?.trim_start_matches("file://")
-        );
-        let actual = crate::admission::canonical_graph_uri(&self.graph_root(graph))?;
-        if actual != expected {
+    /// Allocate a physical root for a new graph lifetime. The deployment
+    /// records the result before its first graph write and reuses it on recovery.
+    pub(crate) fn new_managed_graph_root(&self, graph: &str) -> Result<String, Diagnostic> {
+        self.managed_graph_root(graph, &Self::new_managed_graph_root_name(graph)?)
+    }
+
+    /// The root a recorded name selects under this cluster. A name carries no
+    /// location, so one ledger resolves wherever its cluster is read from.
+    pub(crate) fn managed_graph_root(&self, graph: &str, name: &str) -> Result<String, Diagnostic> {
+        let root = join_uri(&self.canonical_root()?, &format!("graphs/{name}"));
+        self.validate_managed_graph_root(graph, &root)?;
+        Ok(root)
+    }
+
+    /// The name the achieved revision records for an exact root, which its
+    /// create validated before the first graph write.
+    pub(crate) fn managed_graph_root_name(root: &str) -> &str {
+        root.rsplit_once('/').map_or(root, |(_, name)| name)
+    }
+
+    /// Accept only an exact root that is an incarnation of `graph` under this
+    /// exact cluster. An outstanding create or delete records such a root.
+    /// Check local path identity too, including when only an ancestor exists.
+    pub(crate) fn validate_managed_graph_root(
+        &self,
+        graph: &str,
+        root: &str,
+    ) -> Result<(), Diagnostic> {
+        let cluster = root_location(&self.canonical_root()?);
+        let leaf = root
+            .strip_prefix(cluster.trim_end_matches('/'))
+            .and_then(|path| path.strip_prefix("/graphs/"));
+        if leaf.and_then(crate::graph_id::managed_graph_id) != Some(graph)
+            || crate::admission::canonical_graph_uri(root)? != root
+        {
             return Err(Diagnostic::error(
                 "cluster_graph_root_mismatch",
                 graph,
-                "graph root is outside the admitted cluster's canonical graph layout",
+                "recorded graph root differs from the graph's canonical cluster layout",
             ));
         }
-        Ok(expected)
+        if self.kind() == StorageKind::Local {
+            // A dangling link has no canonical target yet. Reject it as well
+            // so a later create or recovery cannot follow it outside the root.
+            for path in Path::new(root).ancestors().take(2) {
+                match std::fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_symlink() => {
+                        return Err(Diagnostic::error(
+                            "cluster_graph_root_mismatch",
+                            graph,
+                            "managed graph storage contains a symbolic link",
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(Diagnostic::error(
+                            "storage_root_invalid",
+                            graph,
+                            err.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The applied root of `graph`: its recorded name, under this cluster.
+    pub(crate) fn applied_graph_root(
+        &self,
+        state: &ClusterState,
+        graph: &str,
+    ) -> Result<String, Diagnostic> {
+        self.managed_graph_root(graph, state.graph_root_name(graph)?)
     }
 
     pub(crate) async fn delete_managed_graph_root(
@@ -391,13 +546,7 @@ impl ClusterStore {
         graph: &str,
         recorded_root: &str,
     ) -> Result<(), Diagnostic> {
-        if self.canonical_managed_graph_root(graph)? != recorded_root {
-            return Err(Diagnostic::error(
-                "cluster_graph_root_mismatch",
-                graph,
-                "graph deletion root differs from its accepted identity",
-            ));
-        }
+        self.validate_managed_graph_root(graph, recorded_root)?;
         self.adapter
             .delete_prefix(recorded_root)
             .await
@@ -446,82 +595,31 @@ impl ClusterStore {
     /// probe means "not a cluster"; filesystem, transport, and authorization
     /// failures stay loud so callers cannot bypass cluster ownership checks.
     pub(crate) async fn has_state(&self) -> omnigraph_storage::Result<bool> {
-        match self.kind() {
-            StorageKind::Local => Path::new(&self.display_root)
-                .join(CLUSTER_STATE_FILE)
-                .try_exists()
-                .map_err(StorageError::from),
-            StorageKind::S3 | StorageKind::Azure => {
-                self.adapter.exists(&self.uri(CLUSTER_STATE_FILE)).await
-            }
+        if self.kind().is_object_store() {
+            return self.adapter.exists(&self.uri(CLUSTER_STATE_FILE)).await;
         }
+        Path::new(&self.display_root)
+            .join(CLUSTER_STATE_FILE)
+            .try_exists()
+            .map_err(StorageError::from)
     }
 
     /// One bounded GET supplies both the exact bytes and their backend CAS
     /// token. Missing objects are not probed separately.
-    async fn read_versioned_opt(&self, uri: &str) -> Result<Option<(String, String)>, String> {
+    async fn read_versioned_opt(
+        &self,
+        uri: &str,
+    ) -> Result<Option<(String, String)>, omnigraph_storage::StorageError> {
         self.adapter
             .read_text_versioned_if_exists_bounded(
                 uri,
                 if uri == self.uri(CLUSTER_LOCK_FILE) {
-                    64 * 1024
+                    LOCK_RECORD_MAX_BYTES
                 } else {
                     MAX_LEDGER_BYTES as u64
                 },
             )
             .await
-            .map_err(|err| err.to_string())
-    }
-
-    /// Shared list-and-parse for the sidecar/approval directories: id
-    /// (filename) order; unparseable objects warn and stay for the operator.
-    async fn list_json_dir<T: serde::de::DeserializeOwned>(
-        &self,
-        dir: &str,
-        diagnostics: &mut Vec<Diagnostic>,
-        list_error_code: &'static str,
-        parse_error_code: &'static str,
-        version_ok: impl Fn(&T) -> bool,
-        version_error_code: &'static str,
-    ) -> Vec<(String, T)> {
-        let dir_uri = self.uri(dir);
-        let mut uris = match self.adapter.list_dir(&dir_uri).await {
-            Ok(uris) => uris,
-            Err(err) => {
-                diagnostics.push(Diagnostic::warning(
-                    list_error_code,
-                    dir,
-                    format!("could not list '{dir}': {err}"),
-                ));
-                return Vec::new();
-            }
-        };
-        uris.retain(|uri| uri.ends_with(".json"));
-        uris.sort();
-        let mut out = Vec::new();
-        for uri in uris {
-            match self.adapter.read_text(&uri).await {
-                Ok(text) => match serde_json::from_str::<T>(&text) {
-                    Ok(value) if version_ok(&value) => out.push((uri, value)),
-                    Ok(_) => diagnostics.push(Diagnostic::warning(
-                        version_error_code,
-                        uri.clone(),
-                        "unsupported schema version; leaving it in place".to_string(),
-                    )),
-                    Err(err) => diagnostics.push(Diagnostic::warning(
-                        parse_error_code,
-                        uri.clone(),
-                        format!("could not parse ({err}); leaving it in place"),
-                    )),
-                },
-                Err(err) => diagnostics.push(Diagnostic::warning(
-                    parse_error_code,
-                    uri.clone(),
-                    format!("could not read ({err}); leaving it in place"),
-                )),
-            }
-        }
-        out
     }
 
     /// Exact birth cleanup can leave directory skeletons on local filesystems.
@@ -536,7 +634,8 @@ impl ClusterStore {
         if storage_kind_for_uri(graph_uri)? != StorageKind::Local {
             return Ok(false);
         }
-        let root = Path::new(graph_uri.trim_start_matches("file://"));
+        let local = LocalRoot::parse_as_written(graph_uri)?;
+        let root = local.as_path();
         if !std::fs::symlink_metadata(root)?.file_type().is_dir() {
             return Ok(false);
         }
@@ -571,59 +670,41 @@ impl ClusterStore {
         &self,
         graph_uri: &str,
     ) -> omnigraph_storage::Result<bool> {
-        match storage_kind_for_uri(graph_uri)? {
-            StorageKind::Local => Path::new(graph_uri.trim_start_matches("file://"))
-                .try_exists()
-                .map_err(StorageError::from),
+        if storage_kind_for_uri(graph_uri)?.is_object_store() {
             // `exists` falls back from an exact-object HEAD to a recursive,
             // bounded-to-the-first-result prefix listing. A partially deleted
             // graph whose root contains only nested Lance objects therefore
             // remains present, while list/authorization failures stay loud.
-            StorageKind::S3 | StorageKind::Azure => self.adapter.exists(graph_uri).await,
+            return self.adapter.exists(graph_uri).await;
+        }
+        match std::fs::symlink_metadata(LocalRoot::parse_as_written(graph_uri)?.as_path()) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(StorageError::from(err)),
         }
     }
 
-    // ---- recovery sidecars ----
-
-    pub(crate) async fn list_recovery_sidecar_locations(
-        &self,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) -> Vec<String> {
+    /// The retired format has no reader. Its flat keys identify operations,
+    /// never graphs. Inspect only the directory to preserve unknown evidence.
+    pub(crate) async fn list_recovery_sidecar_locations(&self) -> Result<Vec<String>, Diagnostic> {
         let dir_uri = self.uri(CLUSTER_RECOVERIES_DIR);
-        let mut uris = match self.adapter.list_dir(&dir_uri).await {
-            Ok(uris) => uris,
-            Err(err) => {
-                diagnostics.push(Diagnostic::warning(
-                    "recovery_sidecar_read_error",
-                    CLUSTER_RECOVERIES_DIR,
-                    format!("could not list '{CLUSTER_RECOVERIES_DIR}': {err}"),
-                ));
-                return Vec::new();
-            }
-        };
+        let mut uris = self.adapter.list_dir(&dir_uri).await.map_err(|err| {
+            Diagnostic::error(
+                "recovery_sidecar_read_error",
+                CLUSTER_RECOVERIES_DIR,
+                format!("could not list '{CLUSTER_RECOVERIES_DIR}': {err}"),
+            )
+            .with_storage_failure(&err)
+        })?;
         uris.retain(|uri| uri.ends_with(".json"));
         uris.sort();
-        uris.into_iter()
+        Ok(uris
+            .into_iter()
             .map(|uri| {
                 let name = uri.rsplit_once('/').map_or(uri.as_str(), |(_, name)| name);
                 format!("{}/{name}", self.display(CLUSTER_RECOVERIES_DIR))
             })
-            .collect()
-    }
-
-    pub(crate) async fn list_recovery_sidecars(
-        &self,
-        diagnostics: &mut Vec<Diagnostic>,
-    ) -> Vec<(String, RecoverySidecar)> {
-        self.list_json_dir(
-            CLUSTER_RECOVERIES_DIR,
-            diagnostics,
-            "recovery_sidecar_read_error",
-            "invalid_recovery_sidecar",
-            |sidecar: &RecoverySidecar| sidecar.schema_version == 1,
-            "unsupported_recovery_sidecar_version",
-        )
-        .await
+            .collect())
     }
 
     // ---- catalog payloads ----
@@ -646,7 +727,7 @@ impl ClusterStore {
         &self,
         kind: &ResourceKind,
         digest: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, omnigraph_storage::StorageError> {
         let Some(relative) = Self::payload_relative(kind, digest) else {
             return Ok(None);
         };
@@ -658,12 +739,6 @@ impl ClusterStore {
             )
             .await
             .map(|read| read.map(|(text, _)| text))
-            .map_err(|err| {
-                format!(
-                    "could not read catalog payload '{}': {err}",
-                    self.display(&relative)
-                )
-            })
     }
 
     /// Immutable content-addressed write. Existing bytes must verify against
@@ -728,7 +803,7 @@ impl ClusterStore {
         &self,
         bundle: &DeploymentBundle,
     ) -> Result<String, Diagnostic> {
-        let text = encode_json_bounded(bundle, MAX_BUNDLE_BYTES, false).map_err(|err| {
+        let text = encode_json_bounded(bundle, MAX_BUNDLE_BYTES).map_err(|err| {
             Diagnostic::error("deployment_bundle_bounds", CLUSTER_RESOURCES_DIR, err)
         })?;
         let digest = sha256_hex(text.as_bytes());
@@ -778,13 +853,24 @@ impl ClusterStore {
                 "immutable bundle does not match its recorded digest",
             ));
         }
-        serde_json::from_str(&text).map_err(|err| {
+        let invalid = |message: String| {
             Diagnostic::error(
                 "deployment_bundle_invalid",
                 CLUSTER_RESOURCES_DIR,
-                format!("could not decode immutable bundle: {err}"),
+                format!("could not decode immutable bundle: {message}"),
             )
-        })
+        };
+        let header: gate::BundleHeader = gate::header(&text).map_err(invalid)?;
+        omnigraph_formats::cluster::deployment_bundle::FORMAT
+            .admit(Purpose("recover"), header.version)
+            .map_err(|error| {
+                invalid(format!(
+                    "{error}. Use a compatible build to recover this deployment."
+                ))
+            })?;
+        // The strict codec receives the same bytes whose digest was verified.
+        DeploymentBundle::deserialize(&mut serde_json::Deserializer::from_str(&text))
+            .map_err(|error| invalid(error.to_string()))
     }
 
     /// Read a catalog payload and verify it against its recorded digest.
@@ -836,6 +922,7 @@ impl ClusterStore {
                     self.display(&relative)
                 ),
             )
+            .with_storage_failure(&err)
         })?.ok_or_else(|| Diagnostic::error("catalog_payload_missing", address, "applied catalog payload is absent"))?;
         if sha256_hex(text.as_bytes()) != digest {
             return Err(Diagnostic::error(
@@ -853,23 +940,7 @@ impl ClusterStore {
     // ---- observations ----
 
     pub(crate) fn observations(&self) -> StateObservations {
-        StateObservations {
-            state_path: self.display(CLUSTER_STATE_FILE),
-            lock_path: self.display(CLUSTER_LOCK_FILE),
-            state_found: false,
-            applied_config_digest: None,
-            state_revision: 0,
-            state_cas: None,
-            resource_count: 0,
-            locked: false,
-            lock_id: None,
-            lock_acquired: false,
-            acquired_lock_id: None,
-            lock_operation: None,
-            lock_created_at: None,
-            lock_pid: None,
-            lock_age_seconds: None,
-        }
+        StateObservations::unread(&self.display_root)
     }
 
     // ---- state ledger ----
@@ -878,40 +949,31 @@ impl ClusterStore {
         &self,
         observations: &mut StateObservations,
     ) -> Result<StateSnapshot, Diagnostic> {
-        self.read_state_inner(observations, false)
-            .await
-            .map(|(snapshot, _)| snapshot)
+        self.read_state_for(observations, gate::STATUS).await
     }
 
-    pub(crate) async fn read_state_for_ledger_upgrade(
-        &self,
-    ) -> Result<(StateSnapshot, bool), Diagnostic> {
-        self.read_state_inner(&mut self.observations(), true).await
-    }
-
-    async fn read_state_inner(
+    pub(crate) async fn read_state_for(
         &self,
         observations: &mut StateObservations,
-        upgrade: bool,
-    ) -> Result<(StateSnapshot, bool), Diagnostic> {
+        purpose: Purpose,
+    ) -> Result<StateSnapshot, Diagnostic> {
         let state_uri = self.uri(CLUSTER_STATE_FILE);
-        let (text, _version) = match self.read_versioned_opt(&state_uri).await {
+        let (text, version) = match self.read_versioned_opt(&state_uri).await {
             Ok(Some(read)) => read,
             Ok(None) => {
-                return Ok((
-                    StateSnapshot {
-                        state: None,
-                        state_cas: None,
-                    },
-                    false,
-                ));
+                return Ok(StateSnapshot {
+                    state: None,
+                    state_cas: None,
+                    version_token: None,
+                });
             }
             Err(err) => {
                 return Err(Diagnostic::error(
                     "state_read_error",
                     CLUSTER_STATE_FILE,
                     format!("could not read state file: {err}"),
-                ));
+                )
+                .with_storage_failure(&err));
             }
         };
 
@@ -919,25 +981,16 @@ impl ClusterStore {
         let state_cas = format!("sha256:{}", sha256_hex(text.as_bytes()));
         observations.state_cas = Some(state_cas.clone());
 
-        let (mut state, converted) = decode_ledger(&text, upgrade)?;
-
-        validate_state(&state)?;
-
-        if !converted {
-            canonicalize_observation_coordinates(&mut state)?;
-        }
-
+        let state = decode_ledger(&text, purpose)?;
         observations.applied_config_digest = state.applied_revision.config_digest.clone();
         observations.state_revision = state.state_revision;
         observations.resource_count = state.applied_revision.resources.len();
 
-        Ok((
-            StateSnapshot {
-                state: Some(state),
-                state_cas: Some(state_cas),
-            },
-            converted,
-        ))
+        Ok(StateSnapshot {
+            state: Some(state),
+            state_cas: Some(state_cas),
+            version_token: Some(version),
+        })
     }
 
     /// CAS-guarded ledger replace. The public contract stays content-level
@@ -954,17 +1007,41 @@ impl ClusterStore {
         expected_cas: Option<&str>,
         observations: &mut StateObservations,
     ) -> Result<(), Diagnostic> {
-        self.write_state_inner(state, expected_cas, observations, false)
+        let purpose = if expected_cas.is_some() {
+            gate::UPDATE
+        } else {
+            gate::BOOTSTRAP
+        };
+        self.write_state_inner(state, expected_cas, observations, purpose)
             .await
     }
 
-    pub(crate) async fn write_state_for_ledger_upgrade(
+    /// Only admission transfers use this entry point. The holder has already
+    /// checked the decoded predecessor and the lock against this backend token.
+    pub(crate) async fn write_ledger_stamp(
         &self,
         state: &ClusterState,
-        expected_cas: &str,
-    ) -> Result<(), Diagnostic> {
-        self.write_state_inner(state, Some(expected_cas), &mut self.observations(), true)
+        version: &str,
+    ) -> Result<(crate::OperationWrite, String), Diagnostic> {
+        use crate::OperationWrite;
+        let payload = encode_ledger(state, gate::STAMP)?;
+        let key = self.uri(CLUSTER_STATE_FILE);
+        let result = match self
+            .adapter
+            .write_text_if_match(&key, &payload, version)
             .await
+        {
+            Ok(Some(version)) => OperationWrite::Written { version },
+            Ok(None) => OperationWrite::Conflict,
+            Err(error) if error.is_unresolved_conditional() => OperationWrite::InDoubt {
+                error: error.to_string(),
+            },
+            Err(error) => OperationWrite::Refused {
+                error: error.to_string(),
+            },
+        };
+        let cas = format!("sha256:{}", sha256_hex(payload.as_bytes()));
+        Ok((result, cas))
     }
 
     async fn write_state_inner(
@@ -972,19 +1049,9 @@ impl ClusterStore {
         state: &ClusterState,
         expected_cas: Option<&str>,
         observations: &mut StateObservations,
-        upgrade: bool,
+        purpose: Purpose,
     ) -> Result<(), Diagnostic> {
-        validate_state(state)?;
-        if state.version != 2 {
-            return Err(Diagnostic::error(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "v1 ledgers are read only; explicit conversion must publish v2",
-            ));
-        }
-        // Every operational ledger uses the same compact bounded encoding.
-        let payload = encode_json_bounded(state, MAX_LEDGER_BYTES, false)
-            .map_err(|err| Diagnostic::error("state_write_error", CLUSTER_STATE_FILE, err))?;
+        let payload = encode_ledger(state, purpose)?;
         let state_uri = self.uri(CLUSTER_STATE_FILE);
         let current = self.read_versioned_opt(&state_uri).await.map_err(|err| {
             Diagnostic::error(
@@ -992,15 +1059,18 @@ impl ClusterStore {
                 CLUSTER_STATE_FILE,
                 format!("could not read state file before write: {err}"),
             )
+            .with_storage_failure(&err)
         })?;
         if let Some((text, _)) = &current {
-            let (previous, _) = decode_ledger(text, upgrade)?;
-            validate_state(&previous)?;
-            if previous.version == 2 && state.version != 2 {
-                return Err(Diagnostic::error(
-                    "unsupported_state_version",
+            let previous = decode_ledger(text, gate::UPDATE)?;
+            if previous.admission_stamp != state.admission_stamp {
+                let stamp = state
+                    .admission_stamp
+                    .as_ref()
+                    .expect("validated stamped ledger");
+                return Err(crate::admission::superseded(
                     CLUSTER_STATE_FILE,
-                    "ledger v2 cannot be downgraded",
+                    &stamp.lock_id,
                 ));
             }
         }
@@ -1048,6 +1118,90 @@ impl ClusterStore {
         Ok(())
     }
 
+    // ---- operation record ----
+
+    /// The record and its backend version token, or `None` when the root has
+    /// none yet. One bounded GET; a read error stays loud.
+    pub(crate) async fn read_operations(
+        &self,
+    ) -> Result<Option<(crate::operations::OperationRecord, String)>, Diagnostic> {
+        self.read_operations_for(gate::OPERATION).await
+    }
+
+    pub(crate) async fn read_operations_for(
+        &self,
+        purpose: Purpose,
+    ) -> Result<Option<(crate::operations::OperationRecord, String)>, Diagnostic> {
+        let uri = self.uri(crate::operations::CLUSTER_OPERATIONS_FILE);
+        match self.read_versioned_opt(&uri).await {
+            Ok(Some((text, version))) => Ok(Some((
+                crate::operations::decode_for(&text, purpose)?,
+                version,
+            ))),
+            Ok(None) => Ok(None),
+            Err(error) => Err(Diagnostic::error(
+                "operation_record_read_error",
+                crate::operations::CLUSTER_OPERATIONS_FILE,
+                format!("could not read the operation record: {error}"),
+            )
+            .with_storage_failure(&error)),
+        }
+    }
+
+    /// One conditional put of the record against the version the writer read
+    /// (`None`: the record must not exist yet). The adapter's conditional
+    /// write resolves an ambiguous answer itself (re-issue and read-back);
+    /// what it still cannot settle is reported in doubt, never as a conflict.
+    pub(crate) async fn write_operations(
+        &self,
+        record: &crate::operations::OperationRecord,
+        expected_version: Option<&str>,
+    ) -> Result<crate::operations::OperationWrite, Diagnostic> {
+        self.write_operations_for(record, expected_version, gate::OPERATION)
+            .await
+    }
+
+    pub(crate) async fn write_operations_for(
+        &self,
+        record: &crate::operations::OperationRecord,
+        expected_version: Option<&str>,
+        purpose: Purpose,
+    ) -> Result<crate::operations::OperationWrite, Diagnostic> {
+        use crate::operations::OperationWrite;
+        let payload = crate::operations::encode_for(record, purpose)?;
+        let uri = self.uri(crate::operations::CLUSTER_OPERATIONS_FILE);
+        let answer = match expected_version {
+            None => self
+                .adapter
+                .write_text_if_absent(&uri, &payload)
+                .await
+                .map(|created| created.then_some(None)),
+            Some(version) => self
+                .adapter
+                .write_text_if_match(&uri, &payload, version)
+                .await
+                .map(|written| written.map(Some)),
+        };
+        Ok(match answer {
+            Ok(Some(Some(version))) => OperationWrite::Written { version },
+            // A create answers no token; the next write reads one back.
+            Ok(Some(None)) => match self.read_versioned_opt(&uri).await {
+                Ok(Some((text, version))) if text == payload => OperationWrite::Written { version },
+                Ok(_) => OperationWrite::Conflict,
+                Err(error) => OperationWrite::InDoubt {
+                    error: error.to_string(),
+                },
+            },
+            Ok(None) => OperationWrite::Conflict,
+            Err(error) if error.is_unresolved_conditional() => OperationWrite::InDoubt {
+                error: error.to_string(),
+            },
+            Err(error) => OperationWrite::Refused {
+                error: error.to_string(),
+            },
+        })
+    }
+
     // ---- lock ----
 
     pub(crate) async fn acquire_lock(
@@ -1058,6 +1212,7 @@ impl ClusterStore {
         let lock_uri = self.uri(CLUSTER_LOCK_FILE);
         match acquire_state_lock(
             self.adapter.clone(),
+            self.lease_adapter.clone(),
             self.storage.kind(),
             &lock_uri,
             operation,
@@ -1090,6 +1245,16 @@ impl ClusterStore {
         }
     }
 
+    /// Best-effort removal of a stopped lease's beats before its release.
+    pub(crate) async fn remove_lease_dir(&self, dir: &str) {
+        // The error and the directory name storage paths, which logs never
+        // carry. Heartbeats left under a released lock's id are inert: no
+        // successor watches an id that no longer holds the lock.
+        if self.lease_adapter.delete_prefix(dir).await.is_err() {
+            tracing::warn!("could not remove a released lease's heartbeats");
+        }
+    }
+
     pub(crate) async fn release_settled(&self, lock_id: &str) -> Result<(), Diagnostic> {
         // Permanently close graph/control adapters before the final lock write.
         // This private client can only execute the exact-owner release below;
@@ -1109,15 +1274,14 @@ impl ClusterStore {
             None
         };
         let adapter = if let Some(scope) = &release_scope {
-            omnigraph_storage::storage_handle_for_uri_scoped(&self.root, scope.clone())
-                .map_err(|error| {
-                    Diagnostic::error(
-                        "cluster_admission_release_failed",
-                        CLUSTER_LOCK_FILE,
-                        error.to_string(),
-                    )
-                })?
-                .adapter()
+            match &self.binding {
+                Some(binding) => {
+                    omnigraph_storage::storage_handle_for_binding(binding, Some(scope.clone()))
+                }
+                None => omnigraph_storage::storage_handle_for_uri_scoped(&self.root, scope.clone()),
+            }
+            .map_err(|error| release_unconfirmed(lock_id, error))?
+            .adapter()
         } else {
             self.adapter.clone()
         };
@@ -1128,20 +1292,13 @@ impl ClusterStore {
             lock_id,
         )
         .await
-        .map_err(|error| {
-            Diagnostic::error(
-                "cluster_admission_release_failed",
-                CLUSTER_LOCK_FILE,
-                format!("exact settled lock release was not confirmed: {error}"),
-            )
-        });
+        .map_err(|error| release_unconfirmed(lock_id, error));
         if let Some(scope) = release_scope {
             scope.close();
             scope.wait_idle().await;
             if scope.is_uncertain() {
-                return Err(Diagnostic::error(
-                    "cluster_admission_release_failed",
-                    CLUSTER_LOCK_FILE,
+                return Err(release_unconfirmed(
+                    lock_id,
                     "final lock release acknowledgement is uncertain; do not replay it",
                 ));
             }
@@ -1169,7 +1326,8 @@ impl ClusterStore {
                     "state_lock_read_error",
                     CLUSTER_LOCK_FILE,
                     format!("could not read state lock: {err}"),
-                ));
+                )
+                .with_storage_failure(&err));
             }
         };
         let lock = parse_lock_file_for_unlock(&text)?;
@@ -1214,11 +1372,11 @@ impl ClusterStore {
                 observations.locked = true;
                 match StateLockFile::parse(&text) {
                     Ok(lock) => observations.observe_lock_metadata(&lock),
-                    Err(StateLockError::LockVersion(version)) => {
+                    Err(err @ StateLockError::LockVersion(_)) => {
                         diagnostics.push(Diagnostic::warning(
                             "unsupported_state_lock_version",
                             CLUSTER_LOCK_FILE,
-                            format!("unsupported cluster state lock version {version}"),
+                            err.to_string(),
                         ))
                     }
                     Err(StateLockError::LockParse(err)) => diagnostics.push(Diagnostic::warning(
@@ -1234,11 +1392,14 @@ impl ClusterStore {
                 }
             }
             Ok(None) => {}
-            Err(err) => diagnostics.push(Diagnostic::warning(
-                "state_lock_read_error",
-                CLUSTER_LOCK_FILE,
-                format!("could not read state lock: {err}"),
-            )),
+            Err(err) => diagnostics.push(
+                Diagnostic::warning(
+                    "state_lock_read_error",
+                    CLUSTER_LOCK_FILE,
+                    format!("could not read state lock: {err}"),
+                )
+                .with_storage_failure(&err),
+            ),
         }
     }
 
@@ -1253,13 +1414,24 @@ impl ClusterStore {
     }
 }
 
+fn encode_ledger(state: &ClusterState, purpose: Purpose) -> Result<String, Diagnostic> {
+    ledger::FORMAT
+        .select(purpose, state.version)
+        .map_err(gate::ledger_refusal)?;
+    validate_state(state)?;
+    if let Some(pending) = &state.outstanding {
+        omnigraph_formats::cluster::deployment_authorization::FORMAT
+            .select(gate::DEPLOY, pending.authorization.version)
+            .map_err(|error| {
+                Diagnostic::error("invalid_state", CLUSTER_STATE_FILE, error.to_string())
+            })?;
+    }
+    encode_json_bounded(state, MAX_LEDGER_BYTES)
+        .map_err(|error| Diagnostic::error("state_write_error", CLUSTER_STATE_FILE, error))
+}
+
 /// Refuse during serialization, before an oversized encoded body is collected.
-/// Pretty mode includes v1's historical trailing newline in the same cap.
-fn encode_json_bounded<T: serde::Serialize>(
-    value: &T,
-    max_bytes: usize,
-    pretty: bool,
-) -> Result<String, String> {
+fn encode_json_bounded<T: serde::Serialize>(value: &T, max_bytes: usize) -> Result<String, String> {
     struct BoundedJson {
         bytes: Vec<u8>,
         limit: usize,
@@ -1284,41 +1456,8 @@ fn encode_json_bounded<T: serde::Serialize>(
         bytes: Vec::new(),
         limit: max_bytes,
     };
-    if pretty {
-        serde_json::to_writer_pretty(&mut writer, value)
-    } else {
-        serde_json::to_writer(&mut writer, value)
-    }
-    .map_err(|err| err.to_string())?;
-    if pretty {
-        std::io::Write::write_all(&mut writer, b"\n").map_err(|err| err.to_string())?;
-    }
+    serde_json::to_writer(&mut writer, value).map_err(|err| err.to_string())?;
     String::from_utf8(writer.bytes).map_err(|err| err.to_string())
-}
-
-fn canonicalize_observation_coordinates(state: &mut ClusterState) -> Result<(), Diagnostic> {
-    for (resource, observation) in &mut state.observations {
-        let Some(object) = observation.as_object_mut() else {
-            continue;
-        };
-        let Some(legacy_version) = object.remove("manifest_version") else {
-            continue;
-        };
-        if let Some(graph_manifest_version) = object.get("graph_manifest_version") {
-            if graph_manifest_version != &legacy_version {
-                return Err(Diagnostic::error(
-                    "conflicting_graph_manifest_observation",
-                    format!("state.observations.{resource}"),
-                    format!(
-                        "cluster observation '{resource}' contains conflicting legacy and canonical graph-manifest versions"
-                    ),
-                ));
-            }
-        } else {
-            object.insert("graph_manifest_version".to_string(), legacy_version);
-        }
-    }
-    Ok(())
 }
 
 fn state_cas_mismatch() -> Diagnostic {
@@ -1330,12 +1469,12 @@ fn state_cas_mismatch() -> Diagnostic {
 }
 
 pub(crate) fn parse_lock_file_for_unlock(text: &str) -> Result<StateLockFile, Diagnostic> {
-    match StateLockFile::parse(text) {
+    match StateLockFile::parse_for(text, omnigraph_formats::Purpose("unlock")) {
         Ok(lock) => Ok(lock),
-        Err(StateLockError::LockVersion(version)) => Err(Diagnostic::error(
+        Err(err @ StateLockError::Format(_)) => Err(Diagnostic::error(
             "unsupported_state_lock_version",
             CLUSTER_LOCK_FILE,
-            format!("unsupported cluster state lock version {version}"),
+            err.to_string(),
         )),
         Err(StateLockError::LockParse(err)) => Err(Diagnostic::error(
             "invalid_state_lock",
@@ -1357,4 +1496,18 @@ pub(crate) fn state_lock_held_message(observations: &StateObservations) -> Strin
         ),
         None => "cluster state lock already exists; remove it only after confirming no cluster operation is active".to_string(),
     }
+}
+
+/// The one description of an exact release whose outcome is unknown: the
+/// backend may hold the release or the lock, so the message states neither and
+/// names the admission to compare with `cluster status --json`. Every release
+/// caller (bootstrap, apply, server shutdown) passes it through.
+fn release_unconfirmed(lock_id: &str, cause: impl std::fmt::Display) -> Diagnostic {
+    Diagnostic::error(
+        "cluster_admission_release_failed",
+        CLUSTER_LOCK_FILE,
+        format!(
+            "could not confirm release of admission {lock_id}; compare this ID with lock_id in cluster status --json: {cause}"
+        ),
+    )
 }

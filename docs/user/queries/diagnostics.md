@@ -16,7 +16,7 @@ fix names the decision instead.
 | `suggestion` | Optional source edits with `applicability`, plus `start`, `end` and `replacement` for each edit. |
 
 The one-line `error` text is the code and the expectation in the legacy form
-(`parse error: …`, `type error: T33: …`, `plan error: P001: …`); the other
+(`parse error: …`, `type error: T33: …`, `plan error: P002: …`); the other
 fields travel beside it.
 
 ## The measured case
@@ -72,10 +72,13 @@ do not mean there is no possible fix.
 ## Where the fields appear
 
 - **CLI, human formats** (`table`, `kv`, `csv`): the form above on stderr,
-  exit status 1, with no colour codes and no backtrace footer.
+  then `HTTP 400` when served, the `disposition` line and the
+  [skill hint](../cli/index.md#output-and-errors), exit status 1, with no
+  colour codes and no backtrace footer.
 - **CLI, machine formats**: `--json` and `--format json` print the API's error
-  body pretty, `--format jsonl` prints it as one line, both on stdout with
-  exit status 1. A served refusal keeps the server's `code` field
+  body pretty with its `disposition`, `--format jsonl` prints it as one line, and
+  `--format toon` prints that same body as TOON. All of them go on stdout with
+  exit status 1; stderr carries the skill hint. A served refusal keeps the server's `code` field
   (`bad_request`); an embedded one has none.
 - **HTTP**: a `400` that refuses a query carries the additive `diagnostic`
   object in its error body. See
@@ -112,6 +115,7 @@ do not mean there is no possible fix.
 | `Q003` | A settings statement is refused: unknown setting, value outside its row, or a process setting in a request. |
 | `Q004` | A branch, show or explain statement is misplaced or malformed. |
 | `Q005` | A declaration body is refused; `expected` names the construct. |
+| `Q006` | The source nests too deeply, checked before the grammar runs: more than 64 levels of brackets and adjacent `not`s, or an expression deeper than 256 levels when each `and`/`or` of a chain also counts one. Write a long `or` chain over one property as `$p.name in [...]`. |
 
 Type codes are listed where the construct they guard is described, in
 [Query language](index.md).
@@ -124,8 +128,17 @@ an internal error.
 
 | Code | Meaning |
 |---|---|
-| `P001` | A ranking (`nearest`, `bm25`) orders a binding that a traversal reaches from another binding. The fix declares that binding first in `match`, so the ranking starts the traversal. |
 | `P002` | An edge alternation or wildcard traversal has no finite traversal work limit. The fix sets `traversal_work_limit` before the query. |
 | `P003` | The traversal work limit is outside `1..=9223372036854775807`, or a plan records it twice. |
 | `P004` | An edge alternation or wildcard traversal was asked to run in CSR traversal mode; it runs in `auto` or `indexed` mode. |
-| `P005` | An `rrf()` ranks two bindings that one traversal connects. One of them always starts the traversal and the other is reached, and engine v2 ranks only the binding a traversal starts from, so no declaration order serves both arms; the refusal offers no fix. |
+
+`P001` and `P005` are withdrawn. A search order ranks the binding it names
+whatever the `match` block declares first, so a ranking on a binding a
+traversal reaches is no longer refused, and an `rrf()` whose arms rank two
+bindings one traversal connects is the type error `T59`
+([Search](../search/index.md#ranking-a-traversal-reached-binding)).
+
+## Keyed writes
+
+`T60` means `upsert` or `replace` targeted a type without `@key`. Use
+`insert` to create an unkeyed row. See [write operations](../mutations/index.md#insert-and-update-identity).

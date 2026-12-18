@@ -69,7 +69,7 @@ pub fn fixture_knows() -> Vec<(String, String)> {
 
 pub const MUTATION_QUERIES: &str = r#"
 query insert_person($name: String, $age: I32) {
-    insert Person { name: $name, age: $age }
+    replace Person { name: $name, age: $age }
 }
 
 query set_age($name: String, $age: I32) {
@@ -86,7 +86,7 @@ query all_persons() {
 }
 
 query insert_person_v($name: String, $age: I32, $ver: I64) {
-    insert Person { name: $name, age: $age, ver: $ver }
+    replace Person { name: $name, age: $age, ver: $ver }
 }
 
 query set_age_v($name: String, $age: I32, $ver: I64) {
@@ -167,7 +167,7 @@ pub fn mixed_params(str_pairs: &[(&str, &str)], int_pairs: &[(&str, i64)]) -> Pa
     let mut map = params(str_pairs);
     for (k, v) in int_pairs {
         let key = k.strip_prefix('$').unwrap_or(k);
-        map.insert(key.to_string(), Literal::Integer(*v));
+        map.insert(key.to_string(), Literal::Integer(i128::from(*v)));
     }
     map
 }

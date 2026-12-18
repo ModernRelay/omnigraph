@@ -1,5 +1,12 @@
 # Remote Graph Operations
 
+Managed env/file/exec and `oauth_client_credentials` profiles keep exchanged
+credentials only in invocation memory; ordinary resource access and credential
+export need no OS store. They still verify identity with the control plane.
+Human/store profiles, and explicit `cluster token` for providers other than
+OAuth, require secure custody; OAuth `cluster token` reports issuance metadata
+without persisting anything. There is no plaintext or provider fallback.
+
 Remote commands address an `omnigraph-server`; the server executes the graph
 operation and the CLI only receives its HTTP response. Network failure can hide
 a successful publication, so retry decisions must use graph evidence rather
@@ -7,17 +14,20 @@ than the transport status alone.
 
 ## Address the graph
 
-Register a named server and keep the token outside project configuration:
+Add a server target with `auth: {provider: token, source: {store: {}}}` using
+[operator configuration](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md), then install it:
 
 ```bash
-echo "$TOKEN" | omnigraph login production
-omnigraph query get_person --server production --graph knowledge \
+printf '%s\n' "$TOKEN" | omnigraph credentials set --target production --stdin
+omnigraph query get_person --target production --graph knowledge \
   --params '{"email":"ada@example.com"}' --json
 ```
 
-`--server <name>` resolves the URL from `~/.omnigraph/config.yaml`; `--graph`
-selects a graph served by that cluster. Do not use the cluster control-plane
-`--config` flag on data-plane commands.
+`--target NAME` selects a registered resource; otherwise `defaults.target` applies.
+`--graph` or its `default_graph` selects the graph. Remote inline URLs and Unix
+socket targets are unsupported. A server target's own `auth` provider (for a
+managed target, its pinned profile) is the only credential source. Do not use deployment `--config` on data commands. Folder metadata never
+routes operations; diagnostics go to stderr.
 
 ## Successful write receipts
 
@@ -46,18 +56,17 @@ not prove success or failure:
 Use server addressing for the checks too:
 
 ```bash
-omnigraph commit list --server production --graph knowledge \
+omnigraph commit list --target production --graph knowledge \
   --branch main --json
-omnigraph export --server production --graph knowledge \
+omnigraph export --target production --graph knowledge \
   --branch main --type Person > /tmp/people.jsonl
 ```
 
 For `load --from <base> --branch <review>`, inspect the review branch rather
 than assuming branch creation means the load landed. Strict inserts of unkeyed
-nodes and edges can duplicate on a blind retry. Mutation `insert` and
-`load --mode merge` upsert keyed nodes and keyed edges (`@key(@src, @dst, …)`)
-by their derived logical IDs;
-`load --mode append` remains strict and reports an ID collision. Verification
+nodes and edges can duplicate on a blind retry. A repeated keyed `insert` or `load --mode append` refuses an existing id.
+Use `upsert` for partial edits and `replace` for complete rows.
+Verification
 is still safer when the requested value matters.
 
 ## Conditional mutations
@@ -66,49 +75,104 @@ When a mutation is derived from returned rows, protect it with the commit pinned
 to those rows:
 
 ```bash
-omnigraph query find_person --server production --graph knowledge --json
-omnigraph mutate update_person --server production --graph knowledge \
+omnigraph query find_person --target production --graph knowledge --json
+omnigraph mutate update_person --target production --graph knowledge \
   --params '{"name":"Ada"}' --if-commit <graph_commit_id> --json
 ```
 
-Any intervening branch commit makes the condition fail without effects. The CLI
-exits `4`; HTTP returns `412` with `precondition_failure: {expected, actual?}`.
-Re-read and decide again. Fetching a head id after the read does not close the
-race.
+An intervening branch commit makes the condition fail. HTTP returns `412` with
+`precondition_failure: {expected, actual?}`. The CLI exits `4` if the command
+had no earlier effects. A direct command whose `--claim` advanced the writer
+epoch before the mismatch exits `2`. Re-read the data before choosing a new
+condition. Fetching a head id after the read does not close the race.
 
-Over HTTP, beside the `Omnigraph-Http-Api: 0.13` header every graph request
+Over HTTP, beside the `Omnigraph-Http-Api: 0.15` header every graph request
 needs, send the raw id in the `Omnigraph-If-Graph-Commit` header to
-`POST /graphs/{id}/mutate/if-graph-commit` or
-`POST /graphs/{id}/queries/{name}/if-graph-commit`. The plain routes reject that
+`POST /graphs/{graph_id}/mutate/if-graph-commit` or
+`POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`. The plain routes reject that
 header; an older server answers `404`, so never fall back to the unconditional
 route.
 
 ## Typed failures and recovery
 
 - `429 Too Many Requests`: the write did not start. Honor `Retry-After`, then
-  retry. The CLI marks this case with exit `75` and a `command_outcome` whose
+  retry. The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
-- Structured `read_set_conflict` means an input changed before publication.
-  Refresh and reconsider the operation, including schema/table identity changes;
-  an unchanged retry need not succeed. Commit conflicts use generic `conflict`,
+- A managed NDJSON `load` automatically retries a native HTTP `408`
+  `request_timeout` up to twice when the server confirms `effects: none`,
+  `action: retry`. If uploads routinely exceed the server's 30-second default
+  body deadline, use smaller incremental batches. After a lost response,
+  inspect the target branch before resubmitting a batch.
+- Structured `read_set_conflict` means the branch was recreated or its schema
+  changed while the write prepared, or another process kept overtaking it. A
+  write merely overtaken by another write, an update or delete included,
+  reruns on the new head instead. Refresh and reconsider the operation; an
+  unchanged retry need not succeed. Use `--if-commit` to refuse a write when
+  the head moved. Commit conflicts use generic `conflict`,
   so HTTP `409` alone does not identify a retryable case.
+- A load refused before its first effect (a malformed, unknown or invalid row,
+  a missing edge endpoint, a `load csv` source the external Blob policy refuses)
+  answers `400` `bad_request` with `effects: none` and `action: fix`, on
+  `/load`, `/load/ndjson` and `/mutate` alike: correct the input. After a
+  `from` fork of a missing branch the same refusal is `effects: partial`: the
+  fork stands.
 - `key_conflict`: an append or strict insert found an existing id. Decide
   whether that entity is the intended one; do not silently turn the operation
   into an upsert.
-- `recovery_required` (HTTP `503` with `recovery_required.operation_id`): no
-  0.12 mutation, load or branch merge returns it, because a write that fails
-  before its single publication leaves the graph unchanged. It remains for a
-  graph that still holds a `__recovery/` sidecar from a pre-0.12 build (open
-  it read-write with that build first) and for a schema apply or
-  system-column upgrade that fails after its commit was published; the named
-  commit already contains the change. Follow the error message's remedy and
-  do not replay.
+- `staged_object_expired` (HTTP `409`, `action: retry`, `effects: none`): a
+  write that stalled between staging and publishing for about seven days, or
+  whose staged file the store no longer holds, was refused before it published.
+  Send the same request again; it stages fresh files.
+- `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current,
+  admission?, current_admission?}`): the branch's writer epoch refused the
+  writing process, because another process claimed the branch or the serving
+  one holds no claim there. Nothing was written and the same request to the
+  same process is refused again. A cluster server claims each graph's `main`
+  before it serves writes. `current_admission` means a later cluster
+  admission took over: the answering server has closed write admission on
+  every graph, so send new work to the current server and look up earlier
+  work by its original id. No HTTP route claims a branch; an operator claims
+  `main` with `--claim` on a direct command after stopping the server
+  ([cluster](cluster.md)). Report the refusal to the operator and do not
+  retry. A process another one replaced can answer reads from before the
+  claim until a write of its own is refused.
+- `branch_exists` (HTTP `409`): `branch create` named a branch that exists, a
+  not-ready one included, or a name that is a `/`-path ancestor or descendant
+  of a live or not yet retired branch (`review` blocks `review/x`, and
+  `review/x` blocks `review`). Pick another name, or `branch delete` the holder.
+- `branch_deleted` (HTTP `409`): the branch was deleted under the operation,
+  or its retirement is pending after an interrupted delete. Nothing was
+  written; `branch list --detailed` shows `deleted (retirement pending)`, and
+  the next `branch delete` of the name finishes it.
+- `branch_not_ready` (HTTP `409`): the branch's create wrote no tree. Reads and
+  writes refuse until `branch delete` removes it; a new `branch create` then
+  starts the name again.
+- `recovery_required` (HTTP `503` with `recovery_required.operation_id`):
+  when it identifies an already published schema apply,
+  the table pins and accepted schema contract are durable together; only the
+  process view may still need refresh. Reopen the graph read-write or restart
+  its server rather than replaying the change. Follow the error message's
+  remedy; do not replay the write.
 
 The effect-free conflict details are distinct from a lost response or a recovery
-requirement. Neither HTTP `409`/`503` nor the CLI's generic failure exit `1` is
-a universal retry signal; conditional precondition failure has its own exit `4`
-on data-plane commands (managed `cluster plan`/`apply` use exit `4` for
-recovery required instead).
+requirement. Neither HTTP `409`/`503` nor a CLI failure exit is a universal retry
+signal. On data-plane commands, exit `1` means nothing started, exit `2` that
+effects are unknown or partial, exit `4` a failed condition such as a
+precondition or `--as` assertion, exit `75` a busy refusal that may be retried
+after `Retry-After`, and exit `64` a refused command line. Managed `cluster
+plan`/`apply` keep their own mapping (refusal `2`, local deadline `5`); managed
+lifecycle commands (`cluster create`, `delete`, `undo-delete`, `operation`)
+exit `4` for recovery required.
+
+## macOS credential-store failures
+
+If an upgrade triggers repeated Keychain prompts, stop automatic retries. Record
+the redacted operation/category/OSStatus and installed version; inspect signing
+metadata with `codesign -dv --verbose=4 "$(command -v omnigraph)"`, not credential
+exports. Ad-hoc builds lack upgrade-stable code identity, and distinct entries
+can share a service label. Do not reset the Keychain, loosen item ACLs, or switch
+credential sources implicitly. Stable release signing and access-error diagnosis
+are separate requirements; successful approval of one item proves neither.
 
 ## Read large output safely
 
@@ -116,7 +180,7 @@ Redirect large schemas and exports to a file before inspecting them so an agent
 or terminal output cap cannot silently truncate the result:
 
 ```bash
-omnigraph schema show --server production --graph knowledge > /tmp/schema.pg
+omnigraph schema show --target production --graph knowledge > /tmp/schema.pg
 wc -l /tmp/schema.pg
 ```
 

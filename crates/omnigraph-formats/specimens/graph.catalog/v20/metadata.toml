@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "ManifestCoordinator::init with Person, Company, Knows and WorksAt. Capture only the Omnigraph schema stamp in the Create commit."
+expected = "The manifest metadata admits version 20."
+varying = "none"
+
+[files]
+"stamp.txt" = "f5ca38f748a1d6eaf726b8a42fb575c3c71f1864a8143301782de13da2d9202b"

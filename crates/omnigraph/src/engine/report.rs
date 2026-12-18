@@ -2,7 +2,7 @@
 //! every live node of the plan, read from that operator's own metrics after
 //! the tree ran. A rerun appends an [`Attempt`] to every row.
 
-use omnigraph_planner::{BoundPlan, Evidence, Explain, NodeId};
+use omnigraph_planner::{BoundPlan, CostChoice, CostDecision, Evidence, Explain, NodeId};
 use serde::{Deserialize, Serialize};
 
 use super::explain::ExplainRows;
@@ -44,7 +44,8 @@ pub(crate) struct Attempt {
     /// 0 for the first pass, then one per rerun of the overfetch ladder.
     pub(crate) rung: usize,
     /// Whether the operator polled, or on a node with a declared switch,
-    /// which side ran (`hash_join` / `id_lookup`, `csr` / `indexed_scan`).
+    /// which side ran (`hash_join` / `id_lookup`, `csr` / `indexed_scan`,
+    /// `sequential` / `id_lookup` on a block with a declared fallback).
     pub(crate) ran: Ran,
     /// The rows the operator's consumer received: complete when `drained` is
     /// `Some(true)`, a lower bound otherwise.
@@ -60,6 +61,45 @@ pub(crate) struct ReportRow {
     pub(crate) operator: String,
     pub(crate) status: RowStatus,
     pub(crate) attempts: Vec<Attempt>,
+    /// What the pass's operator spilled, as the pass's entry for the
+    /// report's own `spill` list, moved there when the row is recorded;
+    /// never part of the row itself.
+    #[serde(skip)]
+    spill: Option<SpillRow>,
+}
+
+/// What one operator wrote to scratch files in one pass: DataFusion's
+/// `spill_count`, `spilled_bytes` (the bytes of the files as written, after
+/// compression) and `spilled_rows`, summed over the operator and the plans it
+/// runs itself, such as the pair sort of a bound-edge `Expand`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct Spilled {
+    pub(crate) spill_count: u64,
+    pub(crate) spilled_bytes: u64,
+    pub(crate) spilled_rows: u64,
+}
+
+impl Spilled {
+    /// The spills counted in `metrics`; `None` when the operator spilled
+    /// nothing.
+    pub(super) fn read(metrics: &datafusion::physical_plan::metrics::MetricsSet) -> Option<Self> {
+        let count = |value: Option<usize>| value.unwrap_or(0) as u64;
+        let spilled = Self {
+            spill_count: count(metrics.spill_count()),
+            spilled_bytes: count(metrics.spilled_bytes()),
+            spilled_rows: count(metrics.spilled_rows()),
+        };
+        (spilled.spill_count > 0).then_some(spilled)
+    }
+}
+
+/// The spills of one node's operator in the overfetch pass `rung`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SpillRow {
+    id: NodeId,
+    rung: usize,
+    #[serde(flatten)]
+    spilled: Spilled,
 }
 
 impl ReportRow {
@@ -70,6 +110,7 @@ impl ReportRow {
         ran: Ran,
         actual_rows: u64,
         drained: Option<bool>,
+        spilled: Option<Spilled>,
     ) -> Self {
         Self {
             id,
@@ -85,8 +126,21 @@ impl ReportRow {
                 actual_rows,
                 drained,
             }],
+            spill: spilled.map(|spilled| SpillRow { id, rung, spilled }),
         }
     }
+}
+
+/// One cost decision made again from the run: the record, the rows the last
+/// pass counted for its `rows_of` node (complete when `drained` is
+/// `Some(true)`), and what the decision's rule chooses from those rows.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DecisionAgain<'a> {
+    #[serde(flatten)]
+    pub(crate) decision: &'a CostDecision,
+    pub(crate) actual_rows: u64,
+    pub(crate) drained: Option<bool>,
+    pub(crate) chosen_from_actual_rows: CostChoice,
 }
 
 /// One adaptive search decision the run took inside the policy its plan
@@ -99,6 +153,15 @@ pub(crate) struct SearchDecision {
     pub(crate) rung: usize,
     #[serde(flatten)]
     pub(crate) taken: Taken,
+}
+
+/// Diagnostics for one native nearest attempt, independent of search decisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AnnMetrics {
+    id: NodeId,
+    rung: usize,
+    #[serde(flatten)]
+    metrics: super::search::AnnAttemptMetrics,
 }
 
 /// What a [`SearchDecision`] took.
@@ -150,6 +213,14 @@ pub struct ExecutionReport {
     /// The adaptive search decisions of the run, in the order taken.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     search: Vec<SearchDecision>,
+    /// Optional native measurements. Timings vary between equivalent replays.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ann_metrics: Vec<AnnMetrics>,
+    /// One entry per operator pass that spilled, in the order recorded.
+    /// Spilling depends on the memory the run had, not on the plan, so it is
+    /// kept apart from `rows`, which replays compare.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    spill: Vec<SpillRow>,
 }
 
 impl ExecutionReport {
@@ -159,8 +230,37 @@ impl ExecutionReport {
     }
 
     #[cfg(test)]
+    pub(crate) fn spills(&self, id: NodeId) -> Vec<(usize, Spilled)> {
+        self.spill
+            .iter()
+            .filter(|spill| spill.id == id)
+            .map(|spill| (spill.rung, spill.spilled))
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn row(&self, id: NodeId) -> Option<&ReportRow> {
         self.rows.iter().find(|row| row.id == id)
+    }
+
+    /// `decision` made again from the rows the last pass counted for the node
+    /// its row estimate stands for; `None` when no one node's rows made it,
+    /// or that pass did not poll the node's operator.
+    pub(crate) fn again<'a>(&self, decision: &'a CostDecision) -> Option<DecisionAgain<'a>> {
+        let node = decision.rows_of()?;
+        let counted = self
+            .rows
+            .iter()
+            .find(|row| row.id == node)?
+            .attempts
+            .last()
+            .filter(|attempt| attempt.ran.polled())?;
+        Some(DecisionAgain {
+            decision,
+            actual_rows: counted.actual_rows,
+            drained: counted.drained,
+            chosen_from_actual_rows: decision.chosen_from(counted.actual_rows)?,
+        })
     }
 
     /// Record one adaptive search decision.
@@ -168,10 +268,38 @@ impl ExecutionReport {
         self.search.push(SearchDecision { id, rung, taken });
     }
 
+    /// Keep a scan's deterministic probe decisions and its optional diagnostics
+    /// in separate report surfaces, joined by node, rung and attempt position.
+    pub(super) fn record_probes(
+        &mut self,
+        id: NodeId,
+        rung: usize,
+        scan: &super::search::ScanReport,
+    ) {
+        if !scan.probes.is_empty() {
+            self.decide(
+                id,
+                rung,
+                Taken::Probes {
+                    attempts: scan.probes.clone(),
+                },
+            );
+        }
+        self.ann_metrics
+            .extend(scan.ann_metrics.iter().cloned().map(|metrics| AnnMetrics {
+                id,
+                rung,
+                metrics,
+            }));
+    }
+
     /// Fold one pass in: a node met before gains the pass's attempt, and is
     /// `executed` once any pass polled its operator.
     pub(super) fn record(&mut self, pass: Vec<ReportRow>) {
-        for row in pass {
+        for mut row in pass {
+            if let Some(spill) = row.spill.take() {
+                self.spill.push(spill);
+            }
             match self.rows.iter_mut().find(|met| met.id == row.id) {
                 None => self.rows.push(row),
                 Some(met) => {
@@ -186,8 +314,8 @@ impl ExecutionReport {
 }
 
 /// What executing a bound plan alone produced: its rows, the plan, and what
-/// each node of the plan did. Serialized, `report` is `{"rows": [{id,
-/// operator, status, attempts}]}`.
+/// each node of the plan did. The serialized report carries operator `rows`,
+/// adaptive `search` decisions and optional native `ann_metrics` diagnostics.
 pub struct PlanRun {
     pub result: omnigraph_compiler::result::QueryResult,
     pub plan: BoundPlan,
@@ -226,8 +354,11 @@ impl Executed {
     /// The report as actuals rows in the explain row schema: `tree`
     /// `profile`, no `depth`, `node` the plan node's kind, `detail` the row's
     /// own fields (`id`, `operator`, `status`, `attempts`), then one row per
-    /// search decision (`node` `gate` or `probes`). The third public surface
-    /// beside the rows and explain.
+    /// search decision (`node` `gate` or `probes`), measured nearest attempt
+    /// (`node` `ann_metrics`), operator pass that spilled (`node` `spill`)
+    /// and cost decision made again from the rows the run counted (`node`
+    /// `decision`, [`DecisionAgain`]).
+    /// The third public surface beside rows and explain.
     pub fn profile(&self) -> Result<omnigraph_compiler::result::QueryResult> {
         let mut rows = ExplainRows::default();
         for row in &self.report.rows {
@@ -256,6 +387,37 @@ impl Executed {
                 Taken::Probes { .. } => "probes",
             };
             rows.push(PROFILE_TREE, None, node, detail.to_string());
+        }
+        for metrics in &self.report.ann_metrics {
+            let detail = serde_json::to_value(metrics).map_err(|error| {
+                OmniError::manifest_internal(format!(
+                    "ANN metrics of node {} cannot serialize: {error}",
+                    metrics.id
+                ))
+            })?;
+            rows.push(PROFILE_TREE, None, "ann_metrics", detail.to_string());
+        }
+        for spill in &self.report.spill {
+            let detail = serde_json::to_value(spill).map_err(|error| {
+                OmniError::manifest_internal(format!(
+                    "spills of node {} cannot serialize: {error}",
+                    spill.id
+                ))
+            })?;
+            rows.push(PROFILE_TREE, None, "spill", detail.to_string());
+        }
+        for again in self
+            .explain
+            .decisions
+            .iter()
+            .filter_map(|decision| self.report.again(decision))
+        {
+            let detail = serde_json::to_value(&again).map_err(|error| {
+                OmniError::manifest_internal(format!(
+                    "a cost decision made again cannot serialize: {error}"
+                ))
+            })?;
+            rows.push(PROFILE_TREE, None, "decision", detail.to_string());
         }
         rows.into_result()
     }

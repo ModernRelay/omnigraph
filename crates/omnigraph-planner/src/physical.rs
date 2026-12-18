@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::aggregate::AggregateSpec;
-use crate::cost::{AccessPath, AntiJoinStrategy, ExpandMode, ExpandPolicy};
+use crate::cost::{AccessPath, AntiJoinStrategy, ExpandMode, ExpandPolicy, ValidateRemoval};
 use crate::error::{PlanError, SET_TRAVERSAL_WORK_LIMIT};
 use crate::logical::{
-    ColumnRef, CsvSourceSpec, FragmentWriteSpec, KeyJoinKind, ScanSpec, ValidateSpec,
-    csv_source_json, filters_json, fragment_write_json, metadata_count_json, ordering_text,
-    scan_json, tiebreak_text, validate_json,
+    ColumnRef, CsvSourceSpec, DeltaSourceSpec, FragmentWriteSpec, KeyJoinKind, LOGICAL_ID,
+    ScanSpec, ValidateSpec, csv_source_json, delta_source_json, filters_json, fragment_write_json,
+    metadata_count_json, ordering_text, scan_json, tiebreak_text, validate_json,
 };
 use crate::mirror::EdgeSelectionMirror;
 use crate::operation::TableRef;
@@ -122,7 +122,6 @@ pub struct DatasetPin {
 pub struct Assumptions {
     pub params: BTreeSet<String>,
     pub settings: BTreeMap<String, String>,
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub datasets: BTreeMap<String, Option<DatasetPin>>,
     pub gate_policy: GatePolicy,
@@ -189,11 +188,15 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// One required first hop from a ranked binding: a top-level `Expand` that
-/// leaves it with `min_hops > 0`.
+/// leaves it with `min_hops > 0`. `far`, declared on an exact single hop
+/// only, is the filtered `Scan` a `HashJoin` builds the hop's destination
+/// from: the pre-pass then admits only the ranked rows with a neighbor that
+/// scan keeps, instead of any row with a neighbor at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hop {
     pub edge_type: String,
     pub direction: Direction,
+    pub far: Option<NodeId>,
 }
 
 /// A pre-pass the plan declares: before the tree runs, the run computes the
@@ -401,6 +404,48 @@ impl AccessPath {
             Self::IdLookup => None,
         }
     }
+}
+
+/// The `ScanSpec` of `input` when it is the unranked table scan of
+/// `outer_var` under no runtime filter: the outer side an `exists` block under
+/// `KeySet` may declare the `id_lookup` fallback over. Such a scan keeps
+/// exactly the rows of the table its pushed filters admit, and every key the
+/// block's inner tree yields names one of them, so the kept rows are the rows
+/// of the tree's distinct keys: when they are few against the table, the run
+/// fetches them by id through the scan's filters and projection and never
+/// reads the table; otherwise it reads the scan and keeps its rows by the key
+/// set. A `not` block keeps the complement and a count or aggregate block
+/// whose comparison is not an existence test (`count {…} > 0`, `>= 1` and
+/// `!= 0` are `exists` blocks) needs every match, so neither declares the
+/// fallback. A scan whose filter holds a full-text conjunct (`search`,
+/// `fuzzy`, `match_text`) declares a score column the id read does not yield,
+/// so it is not this scan either.
+pub fn outer_scan_of<'p>(
+    plan: &'p PhysicalPlan,
+    input: NodeId,
+    outer_var: &str,
+) -> Option<&'p ScanSpec> {
+    let Some(PhysicalNode::Scan {
+        source: ScanInput::Table,
+        spec,
+        ordered: false,
+        keys_only: false,
+        ranked: None,
+    }) = plan.node(input)
+    else {
+        return None;
+    };
+    let bound_to_outer = spec.binding.as_deref() == Some(outer_var);
+    let scores_text = spec.filter.as_ref().is_some_and(|predicate| {
+        predicate.gq_filters().iter().any(|filter| {
+            matches!(
+                filter.comparison_parts().map(|(left, _, _)| left),
+                Some(IRExpr::Search { .. } | IRExpr::Fuzzy { .. } | IRExpr::MatchText { .. })
+            )
+        })
+    });
+    (bound_to_outer && spec.runtime_filter.is_none() && !spec.table.is_catalogue() && !scores_text)
+        .then_some(spec.as_ref())
 }
 
 impl ScanInput {
@@ -624,11 +669,13 @@ fn sum_counts(left: &[usize], right: &[usize]) -> Vec<usize> {
 /// and the child visitation and admitted child counts, all from one declaration.
 macro_rules! physical_nodes {
     (
+        $order_of:ident ;
         $(
             $(#[$meta:meta])*
             $variant:ident {
                 $( $(#[$fmeta:meta])* $field:ident : $ty:ty ),* $(,)?
-            } => $name:literal [ $( $child:ident : $cty:ty ),* ] ;
+            } => $name:literal [ $( $child:ident : $cty:ty ),* ]
+                shape: $shape:expr, sides: $sides:expr, cut: $cut:expr, order: $order:expr ;
         )*
     ) => {
         /// The operator catalog. The change-feed and merge nodes (`Scan`,
@@ -719,15 +766,83 @@ macro_rules! physical_nodes {
                     )*
                 }
             }
+
+            /// The node's [`PipelineShape`] over its streamed input (the one
+            /// [`Self::collected_sides`] does not name), each kind's `shape:`
+            /// token. A source has no input to hold and a `FragmentWrite` is
+            /// the pipeline's end, whose emission is its input's; neither is a
+            /// cut. An `Expand` holds its paths only as a costed multi-hop
+            /// traversal: one hop streams its pairs and a budgeted traversal
+            /// streams its frontier. A `Validate` holds the delta only while a
+            /// check reads it whole after the drain ([`validate_streams`]).
+            #[allow(unused_variables)]
+            pub fn shape(&self) -> PipelineShape {
+                match self {
+                    $( Self::$variant { $( $field, )* } => $shape, )*
+                }
+            }
+
+            /// The inputs the node's operator drains whole before its streamed
+            /// input runs, each kind's `sides:` token: a join's build side, the
+            /// collected left of a cross or contains join, a correlated block's
+            /// inner tree, a fusion's secondary arm. Each is its own pipeline,
+            /// drained into the node ([`PipelineSink::Node`]); the engine
+            /// collects exactly these through its `CollectedSide`.
+            #[allow(unused_variables)]
+            pub fn collected_sides(&self) -> Vec<NodeId> {
+                match self {
+                    $( Self::$variant { $( $field, )* } => $sides, )*
+                }
+            }
+
+            /// The most rows this node keeps of its input whatever any
+            /// predicate holds: its count cut, each kind's `cut:` token. Every
+            /// kind declares one, so a new node kind cannot compile without a
+            /// classification; a field that gives an existing kind a cut still
+            /// needs its token changed by hand. A fusion declares none: it
+            /// emits every arm row, and its `limit` sizes only the nearest
+            /// arm's window, which that arm's scan declares as its fetch. Plan
+            /// acceptance justifies every declared cut against the query.
+            #[allow(unused_variables)]
+            pub fn row_cut(&self) -> Option<usize> {
+                match self {
+                    $( Self::$variant { $( $field, )* } => $cut, )*
+                }
+            }
+
+            /// The order the node's output leaves in, each kind's `order:`
+            /// token, from the operator's definition and its inputs' orders
+            /// (the function the declaration names first, which every
+            /// `order:` token may call): a ranking scan leaves in score order (`nearest`
+            /// ascending `_distance`, `bm25` descending `_score`), an
+            /// id-ordered scan or a key merge in its key's order, a sort in
+            /// exactly its comparator (its keys, then its identity keys), and
+            /// an order-preserving operator (a dependent scan, a hash join's
+            /// probe, a filter, a projection, a limit, a page, a hydration, a
+            /// row compare, a validation) in its input's order; every other
+            /// operator declares none. A fusion declares none: it appends the
+            /// fused score as a column, and the `Sort` above it orders by that
+            /// score.
+            #[allow(unused_variables)]
+            pub fn order(
+                &self,
+                $order_of: impl Fn(NodeId) -> Option<Vec<OrderKey>>,
+            ) -> Option<Vec<OrderKey>> {
+                match self {
+                    $( Self::$variant { $( $field, )* } => $order, )*
+                }
+            }
         }
     };
 }
 
 physical_nodes! {
+    order_of;
     MetadataCount {
         spec: Box<ScanSpec>,
         return_exprs: Vec<IRProjection>,
-    } => "MetadataCount" [];
+    } => "MetadataCount" []
+        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: None;
     /// One Lance scan of a side: `ordered` sorts it by id under the bounded
     /// ordered-scan envelope, `keys_only` projects the id with `_rowid` and
     /// `_rowaddr` (else every column, Blobs as descriptors), `ranked` scores it.
@@ -737,9 +852,13 @@ physical_nodes! {
         ordered: bool,
         keys_only: bool,
         ranked: Option<RankedAccess>,
-    } => "Scan" [source: ScanInput];
+    } => "Scan" [source: ScanInput]
+        shape: PipelineShape::Streaming,
+        sides: vec![],
+        cut: ranked.as_ref().and_then(|ranked| ranked.fetch),
+        order: scan_order(source, spec, *ordered, ranked.as_ref(), &order_of);
     /// An id merge of two inputs. Streaming when both are ordered; with
-    /// `build`, the right input sinks into the join (the pipeline breaker),
+    /// `build`, the right input sinks into the join (a collected side),
     /// is sorted once and the left input probes it.
     SortMergeJoin {
         left: NodeId,
@@ -750,7 +869,11 @@ physical_nodes! {
         /// Pass 5: a matched pair with one `_rowaddr` on both sides is
         /// unchanged and never leaves the join.
         drop_equal_addresses: bool,
-    } => "SortMergeJoin" [left: NodeId, right: NodeId];
+    } => "SortMergeJoin" [left: NodeId, right: NodeId]
+        shape: PipelineShape::Streaming,
+        sides: build.then(|| *right).into_iter().collect(),
+        cut: None,
+        order: Some(vec![OrderKey::Column(on.clone())]);
     /// A traversal's destination (`build`, a table `Scan` of it) read once and
     /// hashed on `<binding>.<id>`, probed by the traversal (`probe`) in its
     /// order; `fallback` is the path a build memory refusal may take instead.
@@ -759,13 +882,15 @@ physical_nodes! {
         build: NodeId,
         binding: String,
         fallback: Option<AccessPath>,
-    } => "HashJoin" [probe: NodeId, build: NodeId];
+    } => "HashJoin" [probe: NodeId, build: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![*build], cut: None, order: order_of(*probe);
     /// Fetch one side's complete rows by `_rowaddr`, one bounded chunk at a
     /// time, and re-attach them at their positions.
     HydrateByAddress {
         input: NodeId,
         side: SideId,
-    } => "HydrateByAddress" [input: NodeId];
+    } => "HydrateByAddress" [input: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
     /// Pass 6 on a query: the return columns only the output reads, fetched
     /// for the rows that reached it by each binding's row address (the
     /// `ROW_ADDRESS_PREFIX` column the projection below carries) from the
@@ -774,23 +899,31 @@ physical_nodes! {
     HydrateColumns {
         input: NodeId,
         bindings: Vec<HydratedBinding>,
-    } => "HydrateColumns" [input: NodeId];
+    } => "HydrateColumns" [input: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
     RowCompare {
         input: NodeId,
-    } => "RowCompare" [input: NodeId];
+    } => "RowCompare" [input: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
     ClassifyThreeWay {
         input: NodeId,
-    } => "ClassifyThreeWay" [input: NodeId];
+    } => "ClassifyThreeWay" [input: NodeId]
+        shape: PipelineShape::Streaming,
+        sides: vec![],
+        cut: None,
+        order: Some(vec![OrderKey::Column(LOGICAL_ID.to_string())]);
     Limit {
         input: NodeId,
         rows: usize,
-    } => "Page" [input: NodeId];
+    } => "Page" [input: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![], cut: Some(*rows), order: order_of(*input);
     Page {
         input: NodeId,
         rows: usize,
         bytes: u64,
         resume: Option<String>,
-    } => "Page" [input: NodeId];
+    } => "Page" [input: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![], cut: Some(*rows), order: order_of(*input);
     /// Two `match` bindings with no edge between them: every pair, or only
     /// the pairs every one of `filters` holds true for, the in-memory
     /// conjuncts of the `Filter` that sat directly on the join.
@@ -798,7 +931,8 @@ physical_nodes! {
         left: NodeId,
         right: NodeId,
         filters: Vec<IRExpr>,
-    } => "CrossJoin" [left: NodeId, right: NodeId];
+    } => "CrossJoin" [left: NodeId, right: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![*left], cut: None, order: None;
     /// Two `match` bindings joined on `haystack contains needle`, both text:
     /// `left` is collected, its `needle` values filter `right` (the table
     /// `Scan` of the `haystack` binding), and `residual` runs on the pairs.
@@ -809,13 +943,15 @@ physical_nodes! {
         needle: (String, String),
         conjunct: IRExpr,
         residual: Vec<IRExpr>,
-    } => "ContainsJoin" [left: NodeId, right: NodeId];
+    } => "ContainsJoin" [left: NodeId, right: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![*left], cut: None, order: None;
     /// The in-memory arm of a GQ filter: the conjuncts the placement pass
     /// left where the query wrote them, each evaluated on its own.
     Filter {
         input: NodeId,
         filters: Vec<IRExpr>,
-    } => "Filter" [input: NodeId];
+    } => "Filter" [input: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
     /// A traversal: its declared mode and fallback policy, input row estimate,
     /// and pinned member datasets. A budgeted plan uses the input estimate only
     /// for diagnostics; costed plans also use it to choose their mode.
@@ -833,11 +969,18 @@ physical_nodes! {
         frontier_estimate: Option<u64>,
         policy: ExpandPolicy,
         versions: BTreeMap<String, Option<u64>>,
-    } => "Expand" [input: NodeId];
-    /// A correlated block over `input`. Under `Correlated` the `inner` tree's
-    /// leaf is an `OuterReference` to the input rows; under `KeySet` the inner
-    /// tree reads no outer rows and ends on `outer_var`'s identity, the key
-    /// the input rows are kept by.
+    } => "Expand" [input: NodeId]
+        shape: if *max_hops == Some(1) || matches!(policy, ExpandPolicy::Budgeted) {
+            PipelineShape::Streaming
+        } else {
+            PipelineShape::Breaker
+        },
+        sides: vec![],
+        cut: None,
+        order: None;
+    /// A correlated block over `input`: `Correlated` starts the `inner` tree
+    /// from the input rows, `KeySet` ends it on `outer_var`'s identity; the
+    /// `fallback` is the `id_lookup` of `outer_scan_of`, or none.
     AntiJoin {
         input: NodeId,
         inner: NodeId,
@@ -845,11 +988,14 @@ physical_nodes! {
         predicate: SubqueryPredicate,
         aggregate: Option<AggregateSpec>,
         strategy: AntiJoinStrategy,
-    } => "AntiJoin" [input: NodeId, inner: NodeId];
+        fallback: Option<AccessPath>,
+    } => "AntiJoin" [input: NodeId, inner: NodeId]
+        shape: PipelineShape::Breaker, sides: vec![*inner], cut: None, order: None;
     /// The enclosing rows, the leaf of a correlated `AntiJoin` inner tree.
     OuterReference {
         outer_var: String,
-    } => "OuterReference" [];
+    } => "OuterReference" []
+        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: None;
     /// `rrf(a, b)`: two arms, each its own copy of the pipeline with one
     /// ranked scan, every arm row emitted with `<primary binding>._rrf`; `k`
     /// as written, `limit` only the nearest arm's window, `prefilter` feeds `bm25`.
@@ -860,18 +1006,21 @@ physical_nodes! {
         prefilter: Prefilter,
         /// Downstream row keys after the arm score and fused node identity.
         row_tiebreak: Vec<ColumnRef>,
-    } => "RankFuse" [arms: [RankArm; 2]];
+    } => "RankFuse" [arms: [RankArm; 2]]
+        shape: PipelineShape::Breaker, sides: vec![arms[1].input], cut: None, order: None;
     Projection {
         input: NodeId,
         return_exprs: Vec<IRProjection>,
         node_objects: Vec<crate::NodeObjectType>,
-    } => "Projection" [input: NodeId];
+    } => "Projection" [input: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: order_of(*input);
     Aggregate {
         input: NodeId,
         return_exprs: Vec<IRProjection>,
         aggregates: Vec<Option<AggregateSpec>>,
         node_objects: Vec<crate::NodeObjectType>,
-    } => "Aggregate" [input: NodeId];
+    } => "Aggregate" [input: NodeId]
+        shape: PipelineShape::Breaker, sides: vec![], cut: None, order: None;
     Sort {
         input: NodeId,
         order_by: Vec<IROrdering>,
@@ -879,7 +1028,17 @@ physical_nodes! {
         /// The metadata columns following `order_by`, ascending nulls first,
         /// so the order is total; empty where they cannot change visible order.
         tiebreak: Vec<ColumnRef>,
-    } => "Sort" [input: NodeId];
+    } => "Sort" [input: NodeId]
+        shape: PipelineShape::Breaker,
+        sides: vec![],
+        cut: *fetch,
+        order: Some(
+            order_by
+                .iter()
+                .map(OrderKey::of)
+                .chain(tiebreak.iter().cloned().map(OrderKey::Identity))
+                .collect(),
+        );
     /// A load's parallel parser: at most `max_partitions` byte ranges cut on
     /// quote-aware row boundaries, at most `max_workers` readers, batches in
     /// source order; an unprovable boundary falls back to one reader.
@@ -887,16 +1046,26 @@ physical_nodes! {
         spec: Box<CsvSourceSpec>,
         max_partitions: u32,
         max_workers: u32,
-    } => "CsvSource" [];
-    /// The one validation over the whole delta, a pipeline breaker: every
-    /// check extracted in one pass per batch, each check's `access` saying
-    /// how its committed image is read after the last batch.
+    } => "CsvSource" []
+        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: None;
+    /// The one validation of the delta, each check's `access` saying how its
+    /// committed image is read and `removal` whether removed ids are found;
+    /// a pipeline breaker only while [`validate_streams`] is false.
     Validate {
         input: NodeId,
         table: String,
         checks: Vec<ValidateSpec>,
+        removal: ValidateRemoval,
         max_workers: u32,
-    } => "Validate" [input: NodeId];
+    } => "Validate" [input: NodeId]
+        shape: if validate_streams(checks, *removal) {
+            PipelineShape::Streaming
+        } else {
+            PipelineShape::Breaker
+        },
+        sides: vec![],
+        cut: None,
+        order: order_of(*input);
     /// The fragment sink: the validated delta, every input checked against
     /// `max_input_bytes`, written by at most `max_workers` writers into one
     /// staged transaction the driver commits.
@@ -905,7 +1074,66 @@ physical_nodes! {
         spec: Box<FragmentWriteSpec>,
         max_input_bytes: u64,
         max_workers: u32,
-    } => "FragmentWrite" [input: NodeId];
+    } => "FragmentWrite" [input: NodeId]
+        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: None;
+    /// A write's staged delta of one table, in memory on the executor: the
+    /// leaf of a write plan, whose `Validate` the executor's judge runs.
+    DeltaSource {
+        spec: Box<DeltaSourceSpec>,
+    } => "DeltaSource" []
+        shape: PipelineShape::Streaming, sides: vec![], cut: None, order: None;
+}
+
+/// How a node's operator relates its output to its streamed input in time:
+/// the one fact [`PhysicalPlan::pipelines`] cuts on. The engine builds each
+/// operator's output stream through the wrapper of the same name, so the
+/// shape printed here is the emission executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PipelineShape {
+    /// Emits as its streamed input arrives: a member of its input's pipeline.
+    Streaming,
+    /// Emits nothing until it has seen all of its streamed input: the cut
+    /// between its input's pipeline and the one it sources.
+    Breaker,
+}
+
+/// Whether a validation judges every row as it passes, so its operator
+/// streams: a value, unique, cardinality or source cardinality check reads
+/// only what the sweep extracted, a swept endpoint check probes each row against sets built before
+/// the drain. A judged endpoint check, a retained-edge check or a removal scan
+/// reads the whole delta after the drain and makes the operator a breaker.
+pub fn validate_streams(checks: &[ValidateSpec], removal: ValidateRemoval) -> bool {
+    use omnigraph_compiler::ir::ValidateCheck;
+    removal == ValidateRemoval::None
+        && checks.iter().all(|spec| match &spec.check {
+            ValidateCheck::Value { .. }
+            | ValidateCheck::Unique { .. }
+            | ValidateCheck::Cardinality { .. }
+            | ValidateCheck::SourceCardinality { .. } => true,
+            ValidateCheck::EdgeRi { .. } => spec.probe == Some(crate::cost::EndpointProbe::Swept),
+            ValidateCheck::RetainedEdges { .. } => false,
+        })
+}
+
+/// A `Scan`'s `order:` token: a dependent scan leaves in its probe input's
+/// order, a ranked table scan in its score order, an id-ordered table scan in
+/// id order, any other table scan in none.
+fn scan_order(
+    source: &ScanInput,
+    spec: &ScanSpec,
+    ordered: bool,
+    ranked: Option<&RankedAccess>,
+    order_of: &dyn Fn(NodeId) -> Option<Vec<OrderKey>>,
+) -> Option<Vec<OrderKey>> {
+    match source {
+        ScanInput::Dependent { input, .. } => order_of(*input),
+        ScanInput::Table => match ranked {
+            Some(ranked) => Some(vec![OrderKey::of(
+                &ranked.ordering(spec.binding.as_deref()?),
+            )]),
+            None => ordered.then(|| vec![OrderKey::Column(LOGICAL_ID.to_string())]),
+        },
+    }
 }
 
 /// One `@Operator` row: a distinct explain name and the sorted, distinct
@@ -939,41 +1167,6 @@ pub fn operator_rows() -> Vec<OperatorRow> {
 }
 
 impl PhysicalNode {
-    /// The most rows this node keeps of its input whatever any predicate
-    /// holds: its count cut. Every variant is listed, so a new node kind
-    /// cannot compile without a classification here; a field that gives an
-    /// existing kind a cut still needs its arm changed by hand. Plan
-    /// acceptance justifies every declared cut against the query.
-    pub fn row_cut(&self) -> Option<usize> {
-        match self {
-            Self::Limit { rows, .. } | Self::Page { rows, .. } => Some(*rows),
-            Self::Sort { fetch, .. } => *fetch,
-            Self::Scan { ranked, .. } => ranked.as_ref().and_then(|ranked| ranked.fetch),
-            // A fusion emits every arm row; its `limit` sizes only the
-            // nearest arm's window, which that arm's scan declares as its
-            // fetch.
-            Self::RankFuse { .. }
-            | Self::MetadataCount { .. }
-            | Self::SortMergeJoin { .. }
-            | Self::HashJoin { .. }
-            | Self::HydrateByAddress { .. }
-            | Self::HydrateColumns { .. }
-            | Self::RowCompare { .. }
-            | Self::ClassifyThreeWay { .. }
-            | Self::CrossJoin { .. }
-            | Self::ContainsJoin { .. }
-            | Self::Filter { .. }
-            | Self::Expand { .. }
-            | Self::AntiJoin { .. }
-            | Self::OuterReference { .. }
-            | Self::Projection { .. }
-            | Self::Aggregate { .. }
-            | Self::CsvSource { .. }
-            | Self::Validate { .. }
-            | Self::FragmentWrite { .. } => None,
-        }
-    }
-
     /// Whether the node traverses edges: an `Expand`, or an `AntiJoin`,
     /// whose inner tree runs over the CSR.
     pub fn traverses(&self) -> bool {
@@ -1323,11 +1516,13 @@ impl PhysicalPlan {
                 predicate,
                 aggregate,
                 strategy,
+                fallback,
                 ..
             } => json!({
                 "node": node.name(),
                 "outer_var": outer_var,
                 "strategy": strategy,
+                "fallback": fallback,
                 "predicate": predicate.to_string(),
                 "aggregate": crate::typed::block_aggregate(&predicate.left, *aggregate),
                 "typed_left": crate::typed::block(&predicate.left),
@@ -1418,6 +1613,7 @@ impl PhysicalPlan {
                 "typed_residual": crate::typed::exprs(residual),
                 "typed_conjunct": crate::typed::expr(conjunct),
             }),
+            PhysicalNode::DeltaSource { spec } => delta_source_json(spec),
             PhysicalNode::CsvSource {
                 spec,
                 max_partitions,
@@ -1432,10 +1628,12 @@ impl PhysicalPlan {
             PhysicalNode::Validate {
                 table,
                 checks,
+                removal,
                 max_workers,
                 ..
             } => {
                 let mut value = validate_json(table, checks);
+                value["removal"] = json!(removal);
                 value["max_workers"] = json!(max_workers);
                 value
             }
@@ -1450,7 +1648,9 @@ impl PhysicalPlan {
                 value["max_workers"] = json!(max_workers);
                 value
             }
-            other => json!({ "node": other.name() }),
+            PhysicalNode::RowCompare { .. }
+            | PhysicalNode::ClassifyThreeWay { .. }
+            | PhysicalNode::CrossJoin { .. } => json!({ "node": node.name() }),
         };
         value["id"] = json!(id);
         if let Some(properties) = self.properties(id) {
@@ -1467,12 +1667,18 @@ impl PhysicalPlan {
         value
     }
 
-    /// The pipelines the push operators build for a diff or merge plan:
-    /// walking from the root, a streaming node joins the current pipeline; a
-    /// join with a build side ends it and starts a child pipeline for the
-    /// build input; a scan is the source. Child pipelines come first, so a
+    /// The plan cut into pipelines: walking from the root, every side a node
+    /// drains whole ([`PhysicalNode::collected_sides`]) becomes a child
+    /// pipeline sunk into the node; over its streamed input a `Streaming`
+    /// node joins the current pipeline and a `Breaker`
+    /// ([`PhysicalNode::shape`]) ends it, the input chain becoming a child
+    /// pipeline drained into the breaker and the breaker the source of the
+    /// pipeline above; a scan is a source. Child pipelines come first, so a
     /// pipeline's `depends_on` names only earlier pipelines, and the last
-    /// pipeline is the root one feeding the consumer.
+    /// pipeline is the root one feeding the consumer. The push executor
+    /// builds diff and merge plans from this decomposition; for a query or a
+    /// load it describes the pull chain the engine lowers, cut where the
+    /// engine's shape wrappers hold their input.
     pub fn pipelines(&self) -> Vec<PipelineSpec> {
         let mut pipelines = Vec::new();
         let mut operators = Vec::new();
@@ -1482,12 +1688,23 @@ impl PhysicalPlan {
         let id = pipelines.len();
         pipelines.push(PipelineSpec {
             id,
+            partitions: self.source_partitions(&source),
             source,
             operators,
             sink: PipelineSink::Consumer,
             depends_on,
         });
         pipelines
+    }
+
+    fn source_partitions(&self, source: &PipelineSource) -> u32 {
+        match source {
+            PipelineSource::Node(id) => match self.node(*id) {
+                Some(PhysicalNode::CsvSource { max_partitions, .. }) => (*max_partitions).max(1),
+                _ => 1,
+            },
+            PipelineSource::Streaming { .. } | PipelineSource::Tombstone(_) => 1,
+        }
     }
 
     /// [`Self::pipelines`] serialized for explain: per pipeline its `id`,
@@ -1507,10 +1724,12 @@ impl PhysicalPlan {
         let sink = match pipeline.sink {
             PipelineSink::Consumer => json!({ "name": "consumer" }),
             PipelineSink::Node(id) => json!({ "id": id, "name": self.sink_name(id) }),
+            PipelineSink::Breaker(id) => json!({ "id": id, "name": self.breaker_name(id) }),
         };
         json!({
             "id": pipeline.id,
             "source": self.source_json(&pipeline.source),
+            "partitions": pipeline.partitions,
             "operators": self.operators_json(&pipeline.operators),
             "sink": sink,
             "depends_on": pipeline.depends_on,
@@ -1547,6 +1766,10 @@ impl PhysicalPlan {
                     Some(PhysicalNode::CsvSource { spec, .. }) => json!({
                         "node": "CsvSource",
                         "source": spec.source,
+                    }),
+                    Some(PhysicalNode::DeltaSource { spec }) => json!({
+                        "node": "DeltaSource",
+                        "table": spec.table,
                     }),
                     Some(PhysicalNode::OuterReference { outer_var }) => json!({
                         "node": "OuterReference",
@@ -1587,10 +1810,12 @@ impl PhysicalPlan {
         match self.node(id) {
             Some(PhysicalNode::HashJoin { .. }) => "HashJoin(probe)".to_string(),
             Some(PhysicalNode::SortMergeJoin { .. }) => "SortMergeJoin(probe)".to_string(),
+            Some(PhysicalNode::CrossJoin { .. }) => "CrossJoin(probe)".to_string(),
+            Some(PhysicalNode::ContainsJoin { .. }) => "ContainsJoin(probe)".to_string(),
             Some(PhysicalNode::Scan {
                 source: ScanInput::Dependent { .. },
                 ..
-            }) => "Scan(input ids)".to_string(),
+            }) => "Scan(input_ids)".to_string(),
             Some(PhysicalNode::HydrateByAddress { side, .. }) => {
                 format!("HydrateByAddress({})", side.name())
             }
@@ -1605,8 +1830,19 @@ impl PhysicalPlan {
         match self.node(id) {
             Some(PhysicalNode::HashJoin { .. }) => "HashJoin(build)".to_string(),
             Some(PhysicalNode::SortMergeJoin { .. }) => "SortMergeJoin(build)".to_string(),
+            Some(PhysicalNode::CrossJoin { .. }) => "CrossJoin(build)".to_string(),
+            Some(PhysicalNode::ContainsJoin { .. }) => "ContainsJoin(build)".to_string(),
             Some(PhysicalNode::AntiJoin { .. }) => "AntiJoin(inner)".to_string(),
             Some(PhysicalNode::RankFuse { .. }) => "RankFuse(secondary)".to_string(),
+            Some(node) => node.name().to_string(),
+            None => "tombstone".to_string(),
+        }
+    }
+
+    /// The name a breaker occurrence of `id` prints: the node itself, the
+    /// whole of whose input the pipeline is.
+    fn breaker_name(&self, id: NodeId) -> String {
+        match self.node(id) {
             Some(node) => node.name().to_string(),
             None => "tombstone".to_string(),
         }
@@ -1622,76 +1858,72 @@ impl PhysicalPlan {
         let Some(node) = self.node(id) else {
             return PipelineSource::Tombstone(id);
         };
-        match node {
-            PhysicalNode::MetadataCount { .. }
-            | PhysicalNode::Scan {
-                source: ScanInput::Table,
-                ..
-            }
-            | PhysicalNode::OuterReference { .. } => PipelineSource::Node(id),
-            PhysicalNode::HashJoin { probe, build, .. } => {
-                depends_on.push(self.build_pipeline(*build, id, pipelines));
-                operators.push(id);
-                self.pipeline_of(*probe, operators, pipelines, depends_on)
-            }
-            PhysicalNode::Scan {
-                source: ScanInput::Dependent { input, .. },
-                ..
-            } => {
-                operators.push(id);
-                self.pipeline_of(*input, operators, pipelines, depends_on)
-            }
-            PhysicalNode::SortMergeJoin {
-                left,
-                right,
-                build: true,
-                ..
-            } => {
-                depends_on.push(self.build_pipeline(*right, id, pipelines));
-                operators.push(id);
-                self.pipeline_of(*left, operators, pipelines, depends_on)
-            }
-            PhysicalNode::SortMergeJoin {
-                left,
-                right,
-                build: false,
-                ..
-            }
-            | PhysicalNode::CrossJoin { left, right, .. }
-            | PhysicalNode::ContainsJoin { left, right, .. } => PipelineSource::Streaming {
+        if let PhysicalNode::SortMergeJoin {
+            left,
+            right,
+            build: false,
+            ..
+        } = node
+        {
+            return PipelineSource::Streaming {
                 node: id,
                 left: self.side_chain(*left, pipelines, depends_on),
                 right: self.side_chain(*right, pipelines, depends_on),
-            },
-            PhysicalNode::AntiJoin { input, inner, .. } => {
-                depends_on.push(self.build_pipeline(*inner, id, pipelines));
-                operators.push(id);
-                self.pipeline_of(*input, operators, pipelines, depends_on)
-            }
-            PhysicalNode::RankFuse { arms, .. } => {
-                let [primary, secondary] = arms;
-                depends_on.push(self.build_pipeline(secondary.input, id, pipelines));
-                operators.push(id);
-                self.pipeline_of(primary.input, operators, pipelines, depends_on)
-            }
-            PhysicalNode::RowCompare { input }
-            | PhysicalNode::ClassifyThreeWay { input }
-            | PhysicalNode::HydrateByAddress { input, .. }
-            | PhysicalNode::HydrateColumns { input, .. }
-            | PhysicalNode::Page { input, .. }
-            | PhysicalNode::Limit { input, .. }
-            | PhysicalNode::Filter { input, .. }
-            | PhysicalNode::Expand { input, .. }
-            | PhysicalNode::Projection { input, .. }
-            | PhysicalNode::Aggregate { input, .. }
-            | PhysicalNode::Sort { input, .. }
-            | PhysicalNode::Validate { input, .. }
-            | PhysicalNode::FragmentWrite { input, .. } => {
-                operators.push(id);
-                self.pipeline_of(*input, operators, pipelines, depends_on)
-            }
-            PhysicalNode::CsvSource { .. } => PipelineSource::Node(id),
+            };
         }
+        let collected = node.collected_sides();
+        for side in &collected {
+            depends_on.push(self.build_pipeline(*side, id, pipelines));
+        }
+        let streamed: Vec<NodeId> = node
+            .inputs()
+            .into_iter()
+            .filter(|input| !collected.contains(input))
+            .collect();
+        debug_assert!(
+            streamed.len() <= 1,
+            "`{}` streams {} inputs; a node streams at most one",
+            node.name(),
+            streamed.len()
+        );
+        let [streamed] = streamed[..] else {
+            return PipelineSource::Node(id);
+        };
+        match node.shape() {
+            PipelineShape::Breaker => {
+                depends_on.push(self.breaker_pipeline(streamed, id, pipelines));
+                PipelineSource::Node(id)
+            }
+            PipelineShape::Streaming => {
+                operators.push(id);
+                self.pipeline_of(streamed, operators, pipelines, depends_on)
+            }
+        }
+    }
+
+    /// The whole input of breaker `sink`: its own pipeline, drained into the
+    /// breaker before the pipeline the breaker feeds starts. Returns the
+    /// child pipeline's id.
+    fn breaker_pipeline(
+        &self,
+        input: NodeId,
+        sink: NodeId,
+        pipelines: &mut Vec<PipelineSpec>,
+    ) -> usize {
+        let mut operators = Vec::new();
+        let mut depends_on = Vec::new();
+        let source = self.pipeline_of(input, &mut operators, pipelines, &mut depends_on);
+        operators.reverse();
+        let id = pipelines.len();
+        pipelines.push(PipelineSpec {
+            id,
+            partitions: self.source_partitions(&source),
+            source,
+            operators,
+            sink: PipelineSink::Breaker(sink),
+            depends_on,
+        });
+        id
     }
 
     /// The build side of `sink`: its own pipeline, drained into `sink`
@@ -1710,6 +1942,7 @@ impl PhysicalPlan {
         let id = pipelines.len();
         pipelines.push(PipelineSpec {
             id,
+            partitions: self.source_partitions(&source),
             source,
             operators,
             sink: PipelineSink::Node(sink),
@@ -1737,15 +1970,20 @@ impl PhysicalPlan {
     }
 }
 
-/// One pipeline of a diff or merge plan: `source` feeds `operators` in run
-/// order and the last operator's output reaches `sink`. The push executor
-/// consumes the same decomposition explain serializes, so the printed
-/// pipelines are the executed ones.
+/// One pipeline of a plan: `source` feeds `operators` in run order and the
+/// last operator's output reaches `sink`. The push executor consumes the same
+/// decomposition explain serializes, and the engine builds every operator's
+/// stream through the wrapper named by [`PhysicalNode::shape`], so the
+/// printed pipelines are the executed ones on every route.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineSpec {
     /// Position in [`PhysicalPlan::pipelines`], child pipelines first.
     pub id: usize,
     pub source: PipelineSource,
+    /// The output partitions of `source`, which every operator of the
+    /// pipeline keeps and its sink merges: a `CsvSource`'s `max_partitions`,
+    /// 1 for every other source.
+    pub partitions: u32,
     /// Operator node ids between `source` and `sink`, in run order.
     pub operators: Vec<NodeId>,
     pub sink: PipelineSink,
@@ -1760,9 +1998,9 @@ pub enum PipelineSource {
     /// A single source node: a table scan, a metadata count, or an outer
     /// reference.
     Node(NodeId),
-    /// A streaming two-sided node (a sort-merge join without a build side, a
-    /// cross join, a contains join): each side is its own chain the node
-    /// pulls, not a separately drained pipeline.
+    /// A sort-merge join without a build side: each side is its own chain the
+    /// node pulls, not a drained pipeline. A cross join and a contains join
+    /// collect their left side, so that side is a build pipeline instead.
     Streaming {
         node: NodeId,
         left: SideChain,
@@ -1788,4 +2026,8 @@ pub enum PipelineSink {
     /// The pipeline drains into this node's build side before the pipeline
     /// holding the node as an operator starts.
     Node(NodeId),
+    /// The pipeline drains into this node, which emits nothing until it has
+    /// seen all of its input ([`PipelineShape::Breaker`]); the node's
+    /// output is the source of the pipeline that depends on this one.
+    Breaker(NodeId),
 }

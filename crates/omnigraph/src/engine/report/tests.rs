@@ -435,13 +435,76 @@ async fn run_measured(
     (rows, run, probes.execution_metrics())
 }
 
-/// The value of counter `name` on every `operator` that has one.
 fn counter(metrics: &[QueryExecutionMetrics], operator: &str, name: &str) -> Vec<usize> {
     metrics
         .iter()
         .filter(|metric| metric.operator == operator)
         .filter_map(|metric| metric.values.get(name).copied())
         .collect()
+}
+
+#[test]
+fn ann_diagnostics_join_attempts_without_changing_search_decisions() {
+    use crate::engine::search::{AnnAttemptMetrics, ProbeAttempt, ScanReport};
+
+    let mut report = ExecutionReport::default();
+    report.record_probes(4, 0, &ScanReport::default());
+    assert_eq!(
+        serde_json::to_value(&report).unwrap(),
+        serde_json::json!({"rows": []})
+    );
+
+    let mut scan = ScanReport {
+        probes: vec![
+            ProbeAttempt {
+                maximum_nprobes: Some(1),
+                flat: false,
+                rows: 0,
+            },
+            ProbeAttempt {
+                maximum_nprobes: None,
+                flat: true,
+                rows: 3,
+            },
+        ],
+        ann_metrics: vec![AnnAttemptMetrics {
+            attempt: 1,
+            counts: [("prefilter_row_ids", 3)].into(),
+            cumulative_times_ns: [("prefilter_load_time", 37)].into(),
+        }],
+        ..Default::default()
+    };
+    report.record_probes(4, 0, &scan);
+    let first = serde_json::to_value(&report).unwrap();
+    scan.ann_metrics[0]
+        .cumulative_times_ns
+        .insert("prefilter_load_time", 99);
+    let mut replay = ExecutionReport::default();
+    replay.record_probes(4, 0, &scan);
+    let replay = serde_json::to_value(&replay).unwrap();
+    assert_eq!(
+        first["search"], replay["search"],
+        "diagnostics are not replay decisions"
+    );
+    assert_ne!(first["ann_metrics"], replay["ann_metrics"]);
+
+    report.record_probes(4, 3, &scan);
+    let report = serde_json::to_value(&report).unwrap();
+    let metrics = report["ann_metrics"].as_array().unwrap();
+    assert_eq!(
+        metrics.len(),
+        2,
+        "one diagnostic per measured attempt, not per handoff"
+    );
+    for (metric, rung) in metrics.iter().zip([0, 3]) {
+        assert_eq!(metric["id"], 4);
+        assert_eq!(metric["rung"], rung);
+        assert_eq!(
+            metric["attempt"], 1,
+            "missing metrics never shift probe positions"
+        );
+        assert_eq!(metric["counts"]["prefilter_row_ids"], 3);
+    }
 }
 
 /// The scan of binding `binding` and the join (`CrossJoin` or
@@ -750,6 +813,7 @@ async fn a_hash_join_without_a_declared_fallback_lowers_to_the_same_one_operator
         catalog: &catalog,
         graph_index: Arc::new(crate::engine::GraphIndexHandle::none()),
         load: None,
+        planned: Default::default(),
     };
     let lowering = crate::engine::lower::Lowering::new(&bound, &context);
     let lowered = lowering
@@ -1098,4 +1162,153 @@ async fn an_overfetch_rerun_appends_an_attempt_to_every_row() {
     });
     assert_eq!(row(&run, returns).attempts.len(), 2);
     assert_eq!(row(&run, returns).status, RowStatus::Executed);
+}
+
+/// A bound-edge `Expand` orders its pairs in a DataFusion sort it runs
+/// itself, outside the tree, so that sort's spills reach the report only
+/// through the Expand's own row: a pass that spilled adds one `spill` entry
+/// for the node, and its row and attempts stay what they are without one.
+/// The entry is there as well when a `Limit` stops the Expand early.
+/// The sort writes zstd files, so the bytes spilled are fewer than the
+/// payload bytes of the rows spilled even though every payload is noise that
+/// compresses only to about four fifths.
+#[tokio::test]
+async fn a_spilling_bound_edge_sort_reports_its_spill_on_the_expand_row_issue_1339() {
+    const MIB: u64 = 1024 * 1024;
+    const EDGES: usize = 4096;
+    const PAYLOAD: usize = 1024;
+    let mut seed = vec![
+        r#"{"type":"Person","data":{"name":"a"}}"#.to_string(),
+        r#"{"type":"Person","data":{"name":"b"}}"#.to_string(),
+    ];
+    seed.extend((0..EDGES).map(|edge| {
+        let payload = (0..PAYLOAD)
+            .map(|position| {
+                let mut z =
+                    ((edge as u64) << 32 | position as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                char::from(b'!' + ((z ^ (z >> 31)) % 90) as u8)
+            })
+            .collect::<String>();
+        serde_json::json!({
+            "edge": "Knows",
+            "id": format!("k{edge:05}"),
+            "from": "a",
+            "to": "b",
+            "data": {"payload": payload},
+        })
+        .to_string()
+    }));
+    let seed: Vec<&str> = seed.iter().map(String::as_str).collect();
+    let dir = tempfile::tempdir().unwrap();
+    let db = graph(
+        &dir,
+        r#"
+node Person {
+    name: String @key
+}
+edge Knows: Person -> Person {
+    payload: String
+}
+"#,
+        &seed,
+    )
+    .await;
+    let source = r#"
+query pairs() {
+    match {
+        $p: Person { name: "a" }
+        $p $e:knows $q
+    }
+    return { max($e.payload) as last }
+}
+"#;
+    // At 4 and 5 MiB this fixture runs at the edge of a `query_memory_bytes`
+    // refusal (5 MiB is refused with or without spill compression); 16 MiB
+    // still spills every pair and leaves the run far from the cap.
+    let (rows, run) = crate::instrumentation::with_query_memory_limit(
+        16 * MIB,
+        run(&db, source, "pairs", &ParamMap::new()),
+    )
+    .await;
+    assert_eq!(rows, 1);
+    let expand = node_id(&run.plan, |node| {
+        matches!(node, PhysicalNode::Expand { .. })
+    });
+    assert_eq!(row(&run, expand).attempts[0].actual_rows, EDGES as u64);
+    assert_eq!(operator(&run, expand), "ExpandExec");
+    let spills = run.report.spills(expand);
+    let [(0, spilled)] = spills.as_slice() else {
+        panic!("one spill entry for the first pass: {:#?}", run.report);
+    };
+    assert!(spilled.spill_count > 0, "{spilled:?}");
+    assert!(spilled.spilled_rows > 0, "{spilled:?}");
+    assert!(
+        spilled.spilled_bytes > 0 && spilled.spilled_bytes < spilled.spilled_rows * PAYLOAD as u64,
+        "zstd-compressed spill files are smaller than the payloads they hold: {spilled:?}"
+    );
+    let report = serde_json::to_value(&run.report).unwrap();
+    assert_eq!(
+        report["spill"],
+        serde_json::json!([{
+            "id": expand,
+            "rung": 0,
+            "spill_count": spilled.spill_count,
+            "spilled_bytes": spilled.spilled_bytes,
+            "spilled_rows": spilled.spilled_rows,
+        }])
+    );
+    let expand_row = &report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == expand)
+        .unwrap();
+    assert_eq!(
+        expand_row.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["id", "operator", "status", "attempts"],
+        "a spill adds no field to the node's row"
+    );
+    for row in run.report.rows() {
+        if row.id != expand {
+            assert!(run.report.spills(row.id).is_empty(), "{row:?}");
+        }
+    }
+
+    // A `Limit` above the Expand stops it once one row is out. The sort
+    // spilled all its input before it emitted that row, and the report is
+    // read while the Expand's cancelled worker may still be winding down, so
+    // the spill must already be on the row then.
+    let limited = r#"
+query first() {
+    match {
+        $p: Person { name: "a" }
+        $p $e:knows $q
+    }
+    return { $e.payload }
+    limit 1
+}
+"#;
+    let (rows, stopped) = crate::instrumentation::with_query_memory_limit(
+        16 * MIB,
+        self::run(&db, limited, "first", &ParamMap::new()),
+    )
+    .await;
+    assert_eq!(rows, 1);
+    let expand = node_id(&stopped.plan, |node| {
+        matches!(node, PhysicalNode::Expand { .. })
+    });
+    assert_eq!(row(&stopped, expand).attempts[0].drained, Some(false));
+    let spills = stopped.report.spills(expand);
+    let [(0, spilled)] = spills.as_slice() else {
+        panic!(
+            "one spill entry for the Expand below the Limit: {:#?}",
+            stopped.report
+        );
+    };
+    assert!(
+        spilled.spill_count > 0 && spilled.spilled_rows > 0 && spilled.spilled_bytes > 0,
+        "{spilled:?}"
+    );
 }

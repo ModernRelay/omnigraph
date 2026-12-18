@@ -1,6 +1,6 @@
 # Embeddings
 
-OmniGraph can turn query text into a vector for
+Omnigraph can turn query text into a vector for
 `nearest($document.embedding, $text)`. Use the same provider and model that
 produced the stored document vectors; vectors from different models are not
 comparable.
@@ -35,6 +35,19 @@ The default OpenRouter model is `openai/text-embedding-3-large`. The direct
 OpenAI default is `text-embedding-3-large`; Gemini defaults to
 `gemini-embedding-2`.
 
+## Outbound requests
+
+Apart from its storage, embedding is the only outbound request the server
+makes: it happens when a query's `nearest` takes text rather than a vector, and
+goes to the provider endpoint with that provider's key. Stored vectors are never
+re-embedded by the server, and loads do not call a provider. To run with no
+outbound requests at all, bind no `embedding_provider` and leave
+`OPENROUTER_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY` unset in the
+server's environment, along with `OMNIGRAPH_EMBED_PROVIDER`: a text `nearest`
+then fails, and every other query is unaffected. Pass vectors as `nearest`
+parameters instead. The mock provider also makes no request, but its vectors
+are not real embeddings.
+
 ## Cluster configuration
 
 Cluster-served graphs select a named provider in `cluster.yaml`:
@@ -54,8 +67,10 @@ graphs:
     embedding_provider: default
 ```
 
-Inline API keys are rejected. `${ENV_VAR}` references are resolved when the
-server starts, not when the cluster configuration is planned or applied.
+Inline API keys are rejected. The server resolves `${ENV_VAR}` at startup
+and when checking affected graphs during a served plan or apply. Review
+[deployment permissions](../operations/deployment-permissions.md) before
+granting access to provider settings.
 
 ## Schema annotation
 
@@ -84,8 +99,11 @@ provider resolves to exactly that model id. Changing the recorded source or
 model is not an in-place schema migration; rebuild or re-embed the data instead.
 
 `@embed` does not populate the property during a load, even with an embedding
-provider configured. Supplied vectors are preserved, omitted nullable vectors
-remain null, and missing required vectors refuse the load. Supply vectors in
+provider configured. Supplied vectors are preserved. An `upsert` keeps an
+omitted vector on a match, even when the source text changes. Regenerate
+and supply a replacement vector when editing its source. On creation or
+whole-row replacement an omitted nullable vector becomes null and a missing
+required vector refuses the load. Supply vectors in
 input data or prepare seed files with the offline command.
 
 Successful HTTP and CLI JSON load results include `embedding_generation`:

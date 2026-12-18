@@ -7,6 +7,7 @@ use crate::settings::{SessionSettings, SessionSettingsError, SettingId, SettingV
 
 use super::ast::*;
 use super::codes::{Q001, Q002, Q003, Q004, Q005};
+use super::depth::check_query_nesting;
 use super::diagnostic::{Applicability, Position, QueryDiagnostic, Suggestion, TextEdit};
 
 #[derive(Parser)]
@@ -85,6 +86,7 @@ fn skip_trivia(mut input: &str) -> &str {
 
 /// Parse `input` into its file body, refusing with a positioned diagnostic.
 pub fn parse_query_diagnostic(input: &str) -> std::result::Result<QueryFile, QueryDiagnostic> {
+    check_query_nesting(input)?;
     let pairs = QueryParser::parse(Rule::query_file, input)
         .map_err(|error| pest_error_to_diagnostic(input, error))?;
 
@@ -323,6 +325,18 @@ fn parse_branch_stmt(
     let dry_run = has(Rule::dry_run_clause);
     let between = has(Rule::kw_to);
     let page = parse_diff_page_clause(&form)?;
+    let from_commit = form
+        .clone()
+        .into_inner()
+        .find(|inner| inner.as_rule() == Rule::create_from_commit)
+        .map(|pair| {
+            let literal = pair
+                .into_inner()
+                .find(|inner| inner.as_rule() == Rule::string_lit)
+                .expect("grammar: create_from_commit names one string literal");
+            decode_graph_commit_id(&literal)
+        })
+        .transpose()?;
     let names = form
         .into_inner()
         .filter(|inner| inner.as_rule() == Rule::branch_name)
@@ -330,9 +344,12 @@ fn parse_branch_stmt(
         .collect::<std::result::Result<Vec<_>, QueryDiagnostic>>()?;
     let mut names = names.into_iter();
     match (rule, names.next(), names.next()) {
-        (Rule::branch_create, Some(name), from) => {
-            Ok(BranchStmt::Write(BranchWrite::Create { name, from }))
-        }
+        (Rule::branch_create, Some(name), from) => Ok(BranchStmt::Write(BranchWrite::Create {
+            name,
+            from: from_commit
+                .map(BranchCreateFrom::Commit)
+                .or(from.map(BranchCreateFrom::Branch)),
+        })),
         (Rule::branch_delete, Some(name), None) => {
             Ok(BranchStmt::Write(BranchWrite::Delete { name }))
         }
@@ -479,12 +496,11 @@ fn parse_load_stmt(
                             .into_inner()
                             .find(|part| part.as_rule() == Rule::load_mode_name)
                             .expect("grammar: load_mode names its mode");
-                        mode = Some(match name.as_str() {
-                            "overwrite" => LoadStmtMode::Overwrite,
-                            "append" => LoadStmtMode::Append,
-                            "merge" => LoadStmtMode::Merge,
-                            other => unreachable!("grammar: load_mode_name admits no {other}"),
-                        });
+                        mode = Some(
+                            name.as_str()
+                                .parse()
+                                .map_err(|error: String| diagnostic_at(Q004, error, &name))?,
+                        );
                     }
                     Rule::load_delimiter => {
                         refuse_repeated_load_option(delimiter.is_some(), "delimiter", &option)?;
@@ -537,7 +553,7 @@ fn parse_load_stmt(
     let Some(mode) = mode else {
         return Err(diagnostic_at(
             Q004,
-            "a load statement names its mode: `mode overwrite`, `mode append` or `mode merge`",
+            "a load statement names its mode: `mode overwrite`, `mode append`, `mode replace` or `mode upsert`",
             &at,
         ));
     };
@@ -755,10 +771,27 @@ fn parse_query_decl(pair: pest::iterators::Pair<Rule>) -> Result<QueryDecl> {
                                     }
                                 }
                                 Rule::return_clause => {
+                                    let mut previous: Option<(bool, usize)> = None;
                                     for proj in section.into_inner() {
                                         match proj.as_rule() {
                                             Rule::kw_distinct => distinct = true,
                                             Rule::projection => {
+                                                let span = proj.as_span();
+                                                let start_line = span.start_pos().line_col().0;
+                                                let text = proj.as_str().trim_end();
+                                                if let Some((false, line)) = previous
+                                                    && line == start_line
+                                                    && text.starts_with('-')
+                                                {
+                                                    return Err(query_error_at(
+                                                        "a signed number directly after a projection on the same line: GQ has no arithmetic, so it would start a new projection; write a comma before it or put it on its own line",
+                                                        &proj,
+                                                    ));
+                                                }
+                                                previous = Some((
+                                                    text.ends_with(','),
+                                                    start_line + text.matches('\n').count(),
+                                                ));
                                                 return_clause.push(parse_projection(proj)?);
                                             }
                                             _ => {}
@@ -1070,6 +1103,16 @@ fn parse_mutation_stmt(pair: pest::iterators::Pair<Rule>) -> Result<Mutation> {
 
 fn parse_insert_mutation(pair: pest::iterators::Pair<Rule>) -> Result<InsertMutation> {
     let mut inner = pair.into_inner();
+    let mode = match inner
+        .next()
+        .expect("grammar: insert_stmt opens with insert_mode")
+        .as_str()
+    {
+        "insert" => InsertMode::Insert,
+        "upsert" => InsertMode::Upsert,
+        "replace" => InsertMode::Replace,
+        other => unreachable!("grammar: insert_mode admits no {other}"),
+    };
     let type_name = inner.next().unwrap().as_str().to_string();
     let mut assignments = Vec::new();
     for item in inner {
@@ -1078,6 +1121,7 @@ fn parse_insert_mutation(pair: pest::iterators::Pair<Rule>) -> Result<InsertMuta
         }
     }
     Ok(InsertMutation {
+        mode,
         type_name,
         assignments,
     })
@@ -1547,8 +1591,8 @@ fn parse_literal(pair: pest::iterators::Pair<Rule>) -> Result<Literal> {
     let inner = pair.into_inner().next().unwrap();
     match inner.as_rule() {
         Rule::string_lit => Ok(Literal::String(parse_string_lit(&inner)?)),
-        Rule::integer => {
-            let n: i64 = inner
+        Rule::int_lit => {
+            let n: i128 = inner
                 .as_str()
                 .parse()
                 .map_err(|e| query_error_at(format!("invalid integer: {}", e), &inner))?;

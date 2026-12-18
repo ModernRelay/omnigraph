@@ -24,12 +24,12 @@ use omnigraph_compiler::types::{ExprType, ScalarType};
 use super::budget::Budget;
 use super::requirements::{Requirements, Retrieval, Search, constant_true};
 use super::{AcceptInput, ValidationError};
-use crate::cost::AntiJoinStrategy;
+use crate::cost::{AccessPath, AntiJoinStrategy};
 use crate::logical::{ColumnRef, EDGE_TYPE_MEMBER, IDENTITY_MEMBER};
 use crate::optimizer::{RRF_NEAREST_ARM_K, contains_aggregate, derived_order};
 use crate::physical::{
     Assumptions, Eligibility, EmptyEligible, NodeId, OverfetchRung, PhysicalNode, PhysicalPlan,
-    RankKind, RankScope, RankedAccess,
+    RankKind, RankScope, RankedAccess, outer_scan_of,
 };
 use crate::source::FullTextCoverage;
 
@@ -66,11 +66,16 @@ fn pipeline(
 fn check_block_strategy(
     plan: &PhysicalPlan,
     id: NodeId,
-    outer_var: &str,
-    inner: NodeId,
-    strategy: AntiJoinStrategy,
+    block: &Block<'_>,
     budget: &mut Budget,
 ) -> Result<(), ValidationError> {
+    let Block {
+        outer_var,
+        inner,
+        strategy,
+        ..
+    } = *block;
+    check_block_fallback(plan, id, block)?;
     let nodes = pipeline(plan, inner, budget)?;
     let reaches = |want: &dyn Fn(&PhysicalNode) -> bool| {
         nodes.iter().any(|node| plan.node(*node).is_some_and(want))
@@ -97,6 +102,51 @@ fn check_block_strategy(
                 AntiJoinStrategy::Correlated => "correlated",
                 AntiJoinStrategy::KeySet => "key_set",
             }
+        ),
+    ))
+}
+
+/// The fields of a `PhysicalNode::AntiJoin` the block checks read.
+#[derive(Clone, Copy)]
+struct Block<'p> {
+    input: NodeId,
+    inner: NodeId,
+    outer_var: &'p str,
+    predicate: &'p omnigraph_compiler::ir::SubqueryPredicate,
+    strategy: AntiJoinStrategy,
+    fallback: Option<AccessPath>,
+}
+
+/// A declared `id_lookup` fallback sits only on an `exists` block under
+/// `key_set` over the scan `outer_scan_of` admits; refused here, an edited
+/// saved plan never reaches the operator that would fetch rows it lacks.
+fn check_block_fallback(
+    plan: &PhysicalPlan,
+    id: NodeId,
+    block: &Block<'_>,
+) -> Result<(), ValidationError> {
+    let holds = match block.fallback {
+        None => true,
+        Some(AccessPath::IdLookup) => {
+            block.strategy == AntiJoinStrategy::KeySet
+                && block.predicate.existence() == Some(true)
+                && outer_scan_of(plan, block.input, block.outer_var).is_some()
+        }
+        Some(AccessPath::HashJoin) => false,
+    };
+    if holds {
+        return Ok(());
+    }
+    Err(ValidationError::violated(
+        "block fallback",
+        format!(
+            "node {id} declares the `{}` fallback for its block over `${}`, which only an `exists` block under `key_set` over the unranked table scan of its binding may take",
+            match block.fallback {
+                Some(AccessPath::IdLookup) => "id_lookup",
+                Some(AccessPath::HashJoin) => "hash_join",
+                None => "none",
+            },
+            block.outer_var
         ),
     ))
 }
@@ -212,7 +262,36 @@ fn named_expr<'e>(returns: &'e [IRProjection], key: &'e IRExpr) -> &'e IRExpr {
     }
 }
 
-/// The ranked scans of the plan with their ids.
+/// Every full-text call the query writes reads its property's index at the
+/// pinned snapshot, so the plan records that index's coverage, and the
+/// coverage holds a segment (full or partial; an untrained declaration
+/// carries the analyzer too). Replay re-derives every recorded coverage from
+/// the pinned dataset, so a saved plan can neither omit the fact nor claim a
+/// segment the snapshot lacks.
+fn check_full_text_indexes(
+    plan: &PhysicalPlan,
+    input: &AcceptInput<'_>,
+    budget: &mut Budget,
+) -> Result<(), ValidationError> {
+    let targets = crate::optimizer::full_text_targets(input.ir);
+    budget.visit(u64::try_from(targets.len()).unwrap_or(u64::MAX))?;
+    for (type_name, property) in targets {
+        let key = Assumptions::full_text_key(&format!("node:{type_name}"), &property);
+        match plan.assumptions().full_text.get(&key) {
+            Some(FullTextCoverage::Full | FullTextCoverage::Partial) => {}
+            recorded => {
+                return Err(ValidationError::violated(
+                    "prerequisite",
+                    format!(
+                        "a full-text call reads the index of `{type_name}.{property}` under recorded coverage {recorded:?}; it needs a recorded index segment"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ranked_scans(plan: &PhysicalPlan) -> Vec<(NodeId, &str, &RankedAccess)> {
     plan.live()
         .filter_map(|(id, node)| match node {
@@ -255,6 +334,7 @@ impl Requirements {
             }
         }
         let top = pipeline(plan, plan.root(), budget)?;
+        check_full_text_indexes(plan, input, budget)?;
         self.check_search(plan)?;
         self.check_row_cuts(plan, budget)?;
         self.check_returns(plan, &top, budget)?;
@@ -459,14 +539,24 @@ impl Requirements {
         let mut planned: Vec<(&String, &omnigraph_compiler::ir::SubqueryPredicate)> = Vec::new();
         for id in nodes {
             if let Some(PhysicalNode::AntiJoin {
+                input,
                 outer_var,
                 predicate,
                 inner,
                 strategy,
+                fallback,
                 ..
             }) = plan.node(*id)
             {
-                check_block_strategy(plan, *id, outer_var, *inner, *strategy, budget)?;
+                let block = Block {
+                    input: *input,
+                    inner: *inner,
+                    outer_var,
+                    predicate,
+                    strategy: *strategy,
+                    fallback: *fallback,
+                };
+                check_block_strategy(plan, *id, &block, budget)?;
                 planned.push((outer_var, predicate));
             }
         }
@@ -1196,14 +1286,13 @@ fn check_policies(plan: &PhysicalPlan, budget: &mut Budget) -> Result<(), Valida
                     }
                 }
                 if let Some(prefilter) = &access.prefilter {
-                    if access.kind != RankKind::Nearest
-                        || access.scope != RankScope::Order
+                    if access.scope != RankScope::Order
                         || prefilter.feeds != [id]
                         || prefilter.on_empty != EmptyEligible::ProvenEmpty
                     {
                         return Err(ValidationError::violated(
                             "declared policy",
-                            "only a standalone nearest scan carries its own pre-pass, feeding itself and proving an empty eligible set empty",
+                            "only a standalone nearest or bm25 scan carries its own pre-pass, feeding itself and proving an empty eligible set empty",
                         ));
                     }
                     let binding = spec.binding.as_deref().unwrap_or_default();

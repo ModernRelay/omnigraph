@@ -309,7 +309,11 @@ async fn composite_flow_canonical_lifecycle() {
     // version, and this flow exercises exactly that previously-failing
     // write below.
     // ─────────────────────────────────────────────────────────────────
-    let optimize_stats = db.optimize().await.unwrap();
+    let optimize_stats = db
+        .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+        .await
+        .unwrap()
+        .datasets;
     assert!(
         !optimize_stats.is_empty(),
         "optimize must return per-table stats"
@@ -362,10 +366,13 @@ async fn composite_flow_canonical_lifecycle() {
     use omnigraph::db::CleanupPolicyOptions;
     use std::time::Duration;
     let _cleanup_stats = db
-        .cleanup(CleanupPolicyOptions {
-            keep_versions: Some(10),
-            older_than: Some(Duration::from_secs(3600)),
-        })
+        .cleanup_as(
+            CleanupPolicyOptions {
+                keep_versions: Some(10),
+                older_than: Some(Duration::from_secs(3600)),
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -763,8 +770,8 @@ async fn composite_flow_multi_branch_sequential_merges() {
     // Post-merge query-engine readback: Eve is now reachable on main via
     // `get_person` (BTree index lookup) and Grace's edge to Eve survives
     // the merge as a traversable edge via `friends_of`. This is the
-    // load-bearing check that `publish_rewritten_merge_table`'s Phase 3
-    // index rebuild produced a queryable result, not just data on disk.
+    // load-bearing check that the merge produced a queryable result, not
+    // just data on disk.
     let eve_on_main_post_merge = query_main(
         &db,
         TEST_QUERIES,

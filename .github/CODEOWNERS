@@ -9,10 +9,12 @@
 /crates/omnigraph-bench/                @aaltshuler
 /crates/omnigraph-catalog/              @azimafroozeh @aaltshuler
 /crates/omnigraph-cli/                  @aaltshuler
+/crates/omnigraph-config/               @aaltshuler
 /crates/omnigraph-cluster/              @aaltshuler
 /crates/omnigraph-compiler/             @azimafroozeh @aaltshuler
 /crates/omnigraph-core/                 @azimafroozeh @aaltshuler
 /crates/omnigraph-dst/                  @azimafroozeh
+/crates/omnigraph-formats/              @azimafroozeh @aaltshuler
 /crates/omnigraph-gqt/                  @azimafroozeh
 /crates/omnigraph-planner/              @azimafroozeh @aaltshuler
 /crates/omnigraph-policy/               @aaltshuler

@@ -10,10 +10,11 @@ use omnigraph_compiler::ir::{IRExpr, IROrdering, IRProjection};
 use omnigraph_compiler::traversal::EdgeSelection;
 
 use crate::aggregate::AggregateSpec;
-use crate::cost::{AccessPath, ExpandMode, ExpandPolicy};
+use crate::cost::{AccessPath, ExpandMode, ExpandPolicy, ValidateRemoval};
 use crate::error::PlanError;
 use crate::logical::{
-    ColumnRef, CsvSourceSpec, FragmentWriteSpec, KeyJoinKind, ScanSpec, ValidateSpec,
+    ColumnRef, CsvSourceSpec, DeltaSourceSpec, FragmentWriteSpec, KeyJoinKind, ScanSpec,
+    ValidateSpec,
 };
 use crate::physical::{
     HydratedBinding, NodeId, PhysicalNode, PhysicalPlan, RankArm, RankedAccess, ScanInput,
@@ -90,7 +91,6 @@ impl ContainsJoinFields<'_> {
     }
 }
 
-/// The fields of [`PhysicalNode::CsvSource`].
 #[derive(Debug, Clone, Copy)]
 pub struct CsvSourceFields<'p> {
     pub spec: &'p CsvSourceSpec,
@@ -98,11 +98,17 @@ pub struct CsvSourceFields<'p> {
     pub max_workers: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DeltaSourceFields<'p> {
+    pub spec: &'p DeltaSourceSpec,
+}
+
 /// The fields of [`PhysicalNode::Validate`] beside its input.
 #[derive(Debug, Clone, Copy)]
 pub struct ValidateFields<'p> {
     pub table: &'p str,
     pub checks: &'p [ValidateSpec],
+    pub removal: ValidateRemoval,
     pub max_workers: u32,
 }
 
@@ -278,6 +284,13 @@ pub trait Lower {
         &mut self,
         id: NodeId,
         fields: CsvSourceFields<'_>,
+    ) -> Result<Self::Op, Self::Error>;
+
+    /// A write's leaf, the executor's staged delta.
+    fn delta_source(
+        &mut self,
+        id: NodeId,
+        fields: DeltaSourceFields<'_>,
     ) -> Result<Self::Op, Self::Error>;
 
     fn validate(
@@ -581,6 +594,7 @@ impl PhysicalPlan {
                 let input = self.lower_node(*input, l)?;
                 l.sort(id, order_by, *fetch, tiebreak, input)
             }
+            PhysicalNode::DeltaSource { spec } => l.delta_source(id, DeltaSourceFields { spec }),
             PhysicalNode::CsvSource {
                 spec,
                 max_partitions,
@@ -597,6 +611,7 @@ impl PhysicalPlan {
                 input,
                 table,
                 checks,
+                removal,
                 max_workers,
             } => {
                 let input = self.lower_node(*input, l)?;
@@ -605,6 +620,7 @@ impl PhysicalPlan {
                     ValidateFields {
                         table,
                         checks,
+                        removal: *removal,
                         max_workers: *max_workers,
                     },
                     input,

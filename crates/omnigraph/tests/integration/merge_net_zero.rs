@@ -248,7 +248,7 @@ query set_note($title: String, $note: String) {
     .unwrap();
     main.load_jsonl(
         r#"{"type":"Document","data":{"title":"scalar","note":"before"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -593,7 +593,6 @@ async fn net_zero_merge_advances_the_manifest_once_and_moves_no_table() {
     }
 }
 
-/// Graph content is identical on both sides of the merge.
 #[tokio::test]
 async fn net_zero_merge_leaves_graph_content_unchanged() {
     let dir = tempfile::tempdir().unwrap();

@@ -1,27 +1,25 @@
-//! Read/write cost instrumentation (test and benchmark seam).
+//! Read and write cost instrumentation
+//! (`docs/dev/test-ownership.md`, "Cost tests and benchmarks").
 //!
-//! Two boundary instruments let cost-budget tests assert that a warm read does
-//! no redundant IO, the way LanceDB's IO-counted tests do (see
-//! `docs/dev/testing.md`, "Cost-budget tests"):
+//! Probes are task-local and scoped to one future. Without a probe, `record_*` calls
+//! do nothing and wrappers and limits read as `None`. The CLI's `--stats` installs
+//! manifest and table wrappers to count storage calls. The counters only observe.
+//! Some test hooks can stall a read or lower a limit.
 //!
-//! - **Lance object store** — a per-query [`WrappingObjectStore`] attached to the
-//!   datasets a query opens, so a test counts real `read_iops`. Delivered through
-//!   a task-local ([`QueryIoProbes`]) set by the test; production leaves it unset,
-//!   so the open helpers attach nothing (one unset-`Option` check per open).
-//! - **omnigraph `StorageAdapter`** — [`CountingStorageAdapter`], a decorator that
-//!   counts per-method calls at the adapter boundary.
-//! - **branch merge** — [`MergeWriteProbes`] reports structural route counters
-//!   and completed timing intervals without reading the clock when unset.
+//! - **Lance object store** ([`QueryIoProbes`]): a [`WrappingObjectStore`] on each
+//!   dataset the future opens, so a test counts real `read_iops`.
+//! - **`StorageAdapter`** ([`CountingStorageAdapter`]): a decorator that counts calls
+//!   per method.
+//! - **Branch merge and keyed writes** ([`MergeWriteProbes`]): route counters and
+//!   completed timing intervals. The clock is not read when no probe is installed.
 //!
-//! The probes themselves only observe, and the decorator delegates every call.
-//! The shared dataset opener also supplies a zero-cache control session when a
-//! caller has no graph-scoped data session, so detached opens still reuse the
-//! process object-store registry without caching mutable metadata. `IOTracker`
-//! (the concrete counter) lives in tests via the `lance-io` dev-dependency; this
-//! module stays generic over the `lance::io`-re-exported trait, so it adds no
-//! production dependency.
+//! `IOTracker`, the concrete counter, comes to the tests from the `lance-io`
+//! dev-dependency. This module names only the trait `lance::io` re-exports, so it adds
+//! no production dependency.
+//!
+//! Every dataset open also goes through this module ([`open_dataset`]).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -31,6 +29,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::io::WrappingObjectStore;
 
 use crate::error::{OmniError, Result};
+pub use crate::logical_calls::{LogicalCallCounter, LogicalCallCounts};
 use crate::storage::{ListDirBounds, StorageAdapter};
 
 #[macro_export]
@@ -38,22 +37,19 @@ macro_rules! declare_engine_cargo_features {
     ($($feature:literal),+ $(,)?) => {
         /// Every Cargo feature declared by `omnigraph-engine`.
         ///
-        /// Benchmark admission compares this registry to the crate manifest
-        /// captured by its build script. Adding a Cargo feature without adding
-        /// it here therefore fails closed instead of collapsing two builds into
-        /// one benchmark identity.
+        /// Benchmark admission compares this list to the crate manifest its build
+        /// script captured, so a feature missing here fails closed instead of giving
+        /// two builds one benchmark identity.
         #[doc(hidden)]
         pub const fn declared_engine_cargo_features() -> &'static [&'static str] {
             &[$($feature),+]
         }
 
-        /// Cargo features compiled into this exact `omnigraph-engine` artifact.
+        /// Cargo features compiled into this `omnigraph-engine` artifact.
         ///
-        /// This read-only build seam lets benchmark and diagnostic binaries
-        /// report dependency features from the crate that owns them. A
-        /// dependent crate's `cfg(feature = ...)` namespace cannot observe
-        /// features enabled directly on `omnigraph-engine` by Cargo's workspace
-        /// feature graph.
+        /// A dependent crate cannot answer this itself: its `cfg(feature = ...)` does
+        /// not see features that Cargo's workspace feature graph enables on
+        /// `omnigraph-engine`.
         #[doc(hidden)]
         pub const fn enabled_engine_cargo_features() -> &'static [&'static str] {
             &[
@@ -66,7 +62,7 @@ macro_rules! declare_engine_cargo_features {
     };
 }
 
-/// The distinct Lance `ObjectStore`s one probe plane opened datasets on.
+/// The distinct Lance `ObjectStore`s behind the opens of one [`QueryIoProbes`] plane.
 #[derive(Clone, Default)]
 pub struct ProbedStores(Arc<Mutex<Vec<Arc<lance::io::ObjectStore>>>>);
 
@@ -83,274 +79,216 @@ impl ProbedStores {
     }
 }
 
-/// Per-query IO probes, installed for a query's task via [`with_query_io_probes`].
+/// Per-query IO probes, installed with [`with_query_io_probes`].
 ///
-/// Each wrapper is attached (when present) to the datasets that category opens,
-/// so a test reads `read_iops` off its own `IOTracker` handle. `probe_count`
-/// records calls to the version probe (which runs on the coordinator's already-open
-/// handle, so it is counted by invocation rather than by the per-query wrappers).
+/// A wrapper is attached to the datasets its plane opens, so a test reads `read_iops`
+/// off its own `IOTracker` handle.
 #[derive(Clone, Default)]
 pub struct QueryIoProbes {
     pub manifest_wrapper: Option<Arc<dyn WrappingObjectStore>>,
     /// Attached to the opens and the creation of `__history`, which carry
     /// `manifest_wrapper` when this is absent.
     pub history_wrapper: Option<Arc<dyn WrappingObjectStore>>,
-    /// Attached to the per-table data opens a query performs (the cache-miss
-    /// path in `DatasetEntry::open`). Lets a cost test assert how many tables
-    /// a query actually opened — N on a cold read, 0 on a warm repeat once the
-    /// handle cache (Fix 3) serves them.
+    /// Attached to the opens of per-table data.
     pub table_wrapper: Option<Arc<dyn WrappingObjectStore>>,
+    /// Calls of the version probe. It runs on the coordinator's open handle, which no
+    /// wrapper of this query sees.
     pub probe_count: Arc<AtomicU64>,
-    /// Counts DATA-table open CALLS through the one instrumented chokepoint
-    /// (`open_dataset`), classified by URI so the
-    /// internal/system tables (`__manifest`) are EXCLUDED — the publisher CAS
-    /// opens those every write, and counting them would make the
-    /// `data_open_count <= |touched_tables|` write gate
-    /// (RFC-013 step 3b) unreachable by threading alone. Unlike the opener-read
-    /// term (which mixes with the merge-insert/RI scan on the write path), this is
-    /// an exact open-invocation count. `forbidden_apis` keeps engine code OUTSIDE the
-    /// storage layer (`exec/`, `db/omnigraph/`, `loader/`, `changes/`) from opening
-    /// datasets except through these chokepoints, so the count is complete for the
-    /// keyed-write data path the gate measures. (Since the dataset-opener
-    /// unification, `table_store.rs`'s branch-management ops also route through
-    /// the one chokepoint, so the count covers them too.)
+    /// Bytes spilled by bounded ordered plans, including the key-only sort.
+    pub ordered_scan_spilled_bytes: Arc<AtomicU64>,
+    /// Opens of a data table through [`open_dataset`]. The opens of `__manifest` and
+    /// `__history` are excluded: the publisher opens `__manifest` on every write, so
+    /// counting them would make the gate `data_open_count <= touched tables`
+    /// unreachable. `forbidden_apis` refuses a direct dataset open outside the storage
+    /// layer, so the count is complete for a keyed write.
     pub data_open_count: Arc<AtomicU64>,
-    /// Internal/system-table (`__manifest`) open CALLS — the complement of
-    /// `data_open_count`, kept for symmetry and debugging.
+    /// Opens of `__manifest` and `__history`, the complement of `data_open_count`.
     pub internal_open_count: Arc<AtomicU64>,
-    /// Full `__manifest` row-scan invocations. Counted at the shared state scan
-    /// and the dedicated lineage scan, so a coordinator that opens one handle
-    /// but scans state and lineage separately still reports two.
+    /// Full `__manifest` row scans. The state scan and the lineage scan count
+    /// separately, also when they share one handle.
     pub manifest_scan_count: Arc<AtomicU64>,
-    /// Counts topology-index builds (the `RuntimeCache::graph_index` cache-miss
-    /// path). A cost test asserts a fresh branch whose edge tables are unchanged
-    /// from main reuses main's cached index (0 builds) rather than rebuilding it.
+    /// Topology-index builds. A cached index that is reused does not count.
     pub graph_build_count: Arc<AtomicU64>,
-    /// Mid-traversal Indexed→CSR switches (the per-hop re-decision firing).
-    /// Lets the switch tests assert the mechanism actually ran — mode
-    /// equivalence alone stays green with the switch disabled.
+    /// Switches from the indexed path to the CSR walk in the middle of a traversal.
+    /// Both paths give the same rows, so only this shows that a switch happened.
     pub traversal_mid_switches: Arc<AtomicU64>,
-    /// Path commitments per Expand: the indexed scan, the CSR walk chosen up
-    /// front, or the CSR walk switched to mid-traversal (an Expand that
-    /// switches counts once on each). A logic test pinned with
-    /// `# traversal:` asserts the other path's counter stayed zero and, for
-    /// a query that expands, the pinned one moved: the pin is a task-local
-    /// override, and mode equivalence alone cannot see a pin the executor
-    /// ignored or a scope that dropped it.
+    /// The path each Expand ran: the indexed scan, or the CSR walk, chosen up front or
+    /// switched to. An Expand that switches counts once on each. A logic test pinned
+    /// with `# traversal:` asserts that the other path's counter stayed zero: the pin
+    /// is a task-local override, and equal rows cannot show that the executor ignored
+    /// it.
     pub expand_indexed_runs: Arc<AtomicU64>,
     pub expand_csr_runs: Arc<AtomicU64>,
-    /// Expand emissions stopped early by a pushed-down `limit` cap. Same
-    /// rationale: capped-subset validity alone cannot prove the cap fired.
+    /// Expands stopped early by a pushed-down `limit`. Only engine v1 records it.
     pub expand_cap_stops: Arc<AtomicU64>,
-    /// Edge tables included in topology builds this query (summed over build
-    /// invocations). A cost test asserts a query referencing one edge builds only
-    /// that edge, not every catalog edge (the cold-build shrink A2 ships).
+    /// Edge tables included in topology builds, summed over builds. A query that names
+    /// one edge must build only that edge.
     pub graph_edges_built: Arc<AtomicU64>,
-    /// IR filters lowered into a scan-level DataFusion `filter_expr` (summed
-    /// over `build_lance_filter_expr` calls). Lets a test assert a standalone
-    /// string-match predicate was HOISTED into the NodeScan (where Lance can
-    /// probe a covering index) rather than silently degrading to the
-    /// in-memory arm — a result-only assertion passes either way.
+    /// IR filters lowered into a scan's DataFusion `filter_expr`, where Lance can probe
+    /// a covering index. The rows are the same when a filter runs in memory instead, so
+    /// a test of the pushdown needs this count.
     pub pushed_filter_exprs: Arc<AtomicU64>,
-    /// Filters evaluated by the in-memory arm (`projection.rs::apply_filter`),
-    /// the complement of `pushed_filter_exprs` for hoist assertions.
+    /// Filters evaluated in memory, the complement of `pushed_filter_exprs`.
     pub in_memory_filters: Arc<AtomicU64>,
-    /// Commits the change-feed poll walked into its first-parent chain (the
-    /// `chain_after` head→cursor clone). This is the CPU/allocation term that
-    /// grows with the *backlog* even when the page ceiling is small, and it is
-    /// invisible to the manifest/data IO counters — a cost test asserts it so a
-    /// future forward-child projection (the bounded-visit fix) is measurable.
+    /// Commits the change-feed poll walked into its first-parent chain. This CPU and
+    /// allocation cost grows with the backlog even when the page is small, and the IO
+    /// counters do not show it.
     pub feed_commits_visited: Arc<AtomicU64>,
-    /// Adjacent-version transaction files read while classifying CDC candidate
-    /// intervals. Wider intervals must fall back before incrementing this
-    /// counter, keeping stateless tiny-page resumes constant in history depth.
+    /// Transaction files read while classifying CDC candidate intervals. An interval
+    /// with no proof of adjacency must read none, so that resuming with tiny pages
+    /// stays constant in history depth.
     pub candidate_transaction_reads: Arc<AtomicU64>,
-    /// Manifest fragment entries compared or validated while deriving a CDC
-    /// candidate plan. This exposes the metadata CPU term that object-store I/O
-    /// counters cannot see.
+    /// Manifest fragment entries compared or validated while deriving a CDC candidate
+    /// plan: a CPU cost the IO counters do not show.
     pub candidate_fragment_metadata_steps: Arc<AtomicU64>,
-    /// Candidate child rows pulled by the pruned emitter. A max-changes=1 page
-    /// over all-changing rows should inspect only the emitted row plus one
-    /// continuation sentinel.
+    /// Candidate child rows pulled by the pruned emitter. A page of one change over
+    /// rows that all changed should pull that row and one more, which shows that more
+    /// follow.
     pub candidate_rows_examined: Arc<AtomicU64>,
-    /// Largest row/byte scanner target requested by a candidate emitter in the
-    /// measured operation. Both are maxima (not sums) because parent and child
-    /// streams use the same current-page target.
+    /// Change intervals with no adjacent-transaction proof, by route: live rows paired
+    /// by stable row id (`change_lineage` on or verify), or the exact ordered merge of
+    /// both versions. Read counts cannot tell a flat route from a small table.
+    pub change_intervals_row_identity: Arc<AtomicU64>,
+    pub change_intervals_exact_merge: Arc<AtomicU64>,
+    /// Largest scanner target in rows and in bytes that a candidate emitter requested.
+    /// Maxima, not sums: the parent and child streams use the same current-page target.
     pub candidate_scan_target_rows_peak: Arc<AtomicU64>,
     pub candidate_scan_target_bytes_peak: Arc<AtomicU64>,
-    /// Complete logical change images materialized (and therefore eligible to
-    /// read managed Blob payloads). A continuation sentinel must not increment
-    /// this counter.
+    /// Complete logical change images materialized, each of which may read managed Blob
+    /// payloads. The extra row pulled to see whether more follow must not count.
     pub change_images_materialized: Arc<AtomicU64>,
-    /// Manifest-projection refreshes served by the incremental projection fold
-    /// (only appended catalog fragments read) vs the full O(history) scan.
-    /// Cost tests assert the incremental path engages so a silent
-    /// always-full-scan regression is structurally visible.
+    /// Refreshes of the manifest projection, served by the incremental fold (which
+    /// reads only the appended catalog fragments) or by the full O(history) scan.
     pub projection_incremental_refreshes: Arc<AtomicU64>,
     pub projection_full_refreshes: Arc<AtomicU64>,
-    /// Physical manifest rows hydrated to classify deletion-vector deltas.
-    /// This must equal the newly deleted offset count; a fragment scan would
-    /// make it grow with the compacted catalog's history instead.
-    pub projection_identity_rows: Arc<AtomicU64>,
-    /// Pre-effect reprepares a mutation or a load took after a `ReadSetChanged`
-    /// (bounded by `MAX_PRE_EFFECT_REPREPARES`). The caller sees only the
-    /// exhaustion of that loop, so this is the one view of the attempts behind
-    /// an acknowledged write.
+    /// Times a mutation, a load or a Blob write prepared again after a
+    /// `ReadSetChanged`. The caller sees only that the attempts ran out, so this is the
+    /// one view of the attempts behind an acknowledged write.
     pub mutation_reprepares: Arc<AtomicU64>,
-    /// The Lance `ObjectStore`s behind the opens that carried
-    /// `manifest_wrapper` / `history_wrapper` / `table_wrapper`. A store's own
-    /// `io_tracker` also sees Lance's direct local reader and writer, which on
-    /// `file://` never reach a `WrappingObjectStore`; read it for
-    /// backend-complete counts.
+    /// Attempts carried over publications that changed no row (a compaction or an index
+    /// build) by rebasing every staged table, instead of preparing again. An attempt
+    /// whose carry Lance refused is not counted.
+    pub writes_carried_over_row_preserving: Arc<AtomicU64>,
+    /// The Lance `ObjectStore`s behind the opens that carried the wrapper of each
+    /// plane. A store's own `io_tracker` also sees Lance's direct local reader and
+    /// writer, which on `file://` never reach a `WrappingObjectStore`. Read it for
+    /// counts that are complete on every backend.
     pub manifest_stores: ProbedStores,
     pub history_stores: ProbedStores,
     pub table_stores: ProbedStores,
-    /// Uncapped retries taken after a capped BM25 scan under-filled. Engine
-    /// v2's BM25 scans carry no cap, so no engine path records one and the
-    /// count stays 0.
+    /// Uncapped retries after a capped BM25 scan came back short. Only engine v1
+    /// records them: engine v2's BM25 scans carry no cap.
     pub bm25_uncapped_retries: Arc<AtomicU64>,
-    /// Rows returned by BM25-ranked scans, summed over scans (capped and
-    /// uncapped passes alike). Lets a test pin the cap's MAGNITUDE — a factor
-    /// regression changes this count while every result assertion still
-    /// passes.
+    /// Rows returned by BM25-ranked scans, summed over scans. A wrong cap changes this
+    /// count while every result still looks right.
     pub bm25_scan_rows: Arc<AtomicU64>,
-    /// Rescans taken at the scan site after a maximum-bounded nearest scan
-    /// returned fewer than `k` rows with partitions left unsearched (the
-    /// probe ladder in `execute_node_scan`). Every scan of a nearest target
-    /// counts, RRF arms included.
+    /// Rescans of a nearest scan that returned fewer than `k` rows under its probe cap,
+    /// or rows out of order (the ladder in `execute_node_scan`). Every nearest scan
+    /// counts, the arms of an RRF included.
     pub ann_rescans: Arc<AtomicU64>,
-    /// The subset of `ann_rescans` that reran the scan as Lance's flat exact
-    /// kNN (`use_index(false)`) because the IVF scan held rows at
-    /// `_distance = +inf`: a pushed prefilter admitted fewer rows than `k`
-    /// and Lance emitted the admitted rows its probes never reached without
-    /// a distance, so the batches were out of `nearest` order (the ladder
-    /// comment in `execute_node_scan`). A scan that the engine ran flat from
-    /// the start (the gate's `id IN` list at most `k` long) is not a rescan
-    /// and increments neither.
+    /// The `ann_rescans` that reran as Lance's flat exact kNN (`use_index(false)`)
+    /// because the IVF scan held rows at `_distance = +inf`. Lance returns a
+    /// prefilter-admitted row that its probes did not reach without a distance, so the
+    /// batches were out of `nearest` order. A scan that ran flat from the start is not
+    /// a rescan.
     pub ann_flat_rescans: Arc<AtomicU64>,
-    /// Requested maximum probe budget of the most recent nearest scan. Zero
-    /// represents no maximum (the ladder's last rung, the overfetch loop's
-    /// exact pass, or the setting `ann_nprobes = 0`). Lance applies the value per
-    /// index delta, so the partitions read may be a multiple.
+    /// Maximum probe budget the most recent nearest scan asked for. Zero means no
+    /// maximum. Lance applies the value per index delta, so the partitions read may be
+    /// a multiple.
     pub ann_max_nprobes: Arc<AtomicU64>,
-    /// Rows the most recent nearest scan returned (its `k` when full).
+    /// Rows the most recent nearest scan returned.
     pub ann_scan_rows: Arc<AtomicU64>,
-    /// `partitions_searched` of the most recent nearest scan, summed over
-    /// index deltas as Lance reports it through `scan_stats_callback`; left
-    /// untouched by a scan whose summary carried no partition counters (a
-    /// flat scan).
+    /// `partitions_searched` of the most recent nearest scan, summed over index deltas.
+    /// A scan without partition counters (a flat scan) leaves it as it was.
     pub ann_partitions_searched: Arc<AtomicU64>,
-    /// `partitions_ranked` of the same scan (partition count summed over
-    /// index deltas).
+    /// `partitions_ranked` of the same scan, summed the same way.
     pub ann_partitions_ranked: Arc<AtomicU64>,
-    /// `partitions_searched` of every nearest scan in scope order: one entry
-    /// per rung of every ladder, RRF arms included, so a test can read how
-    /// many partitions each rescan actually touched.
+    /// `partitions_searched` of every nearest scan in scope order, one entry per rung
+    /// of every ladder, the arms of an RRF included.
     pub ann_rung_partitions_searched: Arc<Mutex<Vec<u64>>>,
-    /// Capped nearest scans that ended short of `k` without a usable Lance
-    /// execution summary (`scan_stats_callback` never fired, or exactly one
-    /// of the `partitions_searched` / `partitions_ranked` counters was
-    /// absent). Counts the ladder's fail-closed uncapped rescans; the
-    /// rationale for failing closed is the ladder comment in
-    /// `execute_node_scan`. A flat scan (summary fired, neither counter present) is
-    /// exhaustion, not a missing summary, and never increments this.
+    /// Capped nearest scans that ended short of `k` without usable partition counters
+    /// from Lance, each of which rescans uncapped. A flat scan has neither counter and
+    /// does not count.
     pub ann_summary_missing: Arc<AtomicU64>,
-    /// Query-level reruns with a larger `k` (×4, ×16, then the exact pass)
-    /// after a FULL nearest scan was cut short of `limit` by a later operator
-    /// (`execute_query`).
+    /// Reruns of a query with a larger `k` after a full nearest scan was cut short of
+    /// `limit` by a later operator. The exact pass counts here too.
     pub ann_overfetches: Arc<AtomicU64>,
-    /// Exact passes of the overfetch loop: the 16 × `k` scan was full and
-    /// the answer still short, so the query reran flat over every live row
-    /// of the type. Says nothing about whether the pass filled `limit`; a
-    /// scan that was not full never reaches it.
+    /// Exact passes of that loop: the scan at the largest `k` was still full and the
+    /// answer still short, so the query ran flat over every live row of the type. It
+    /// does not say whether the pass filled `limit`.
     pub ann_exact_passes: Arc<AtomicU64>,
-    /// Plan verdicts recorded by the rrf prefilter gate
-    /// (`execute_rrf_fusion`), one per rrf execution in scope order. The
-    /// gate's two plans are answer-identical by design, so a gate that
-    /// silently always falls back to postfilter passes every result-level
-    /// test — admission and fence tests assert on this probe instead.
+    /// Verdicts of `rrf_prefilter_gate`, one per RRF execution in scope order. Its two
+    /// plans give the same answer, so no result shows a gate that always falls back.
     pub rrf_gate_verdicts: Arc<Mutex<Vec<RrfGateVerdict>>>,
-    /// Plan verdicts recorded by the nearest prefilter gate
-    /// (`nearest_prefilter_gate`), one per standalone `nearest` query whose
-    /// pipeline holds a top-level Expand leaving the ranked variable (a plain
-    /// nearest records none), in scope order; same record shape as the rrf
-    /// gate's. The prefiltered plan returns at least as many rows as the
-    /// unfiltered one when no operator above the Expand drops eligible rows
-    /// (the relation is `nearest_prefilter_gate`'s doc), and the same rows on
-    /// a single-partition fixture, so a gate that silently always falls back
-    /// passes every small-fixture result test: admission tests assert on this
-    /// probe.
+    /// Verdicts of `nearest_prefilter_gate` in scope order, one per ranked scan outside
+    /// an RRF whose plan declares a prefilter. On a fixture with one index partition
+    /// both plans return the same rows, so no result shows a gate that always falls
+    /// back.
     pub ann_prefilter_verdicts: Arc<Mutex<Vec<RrfGateVerdict>>>,
-    /// The projection handed to `Scanner::project` by every NodeScan in scope
-    /// order (`execute_node_scan`): `None` when the scan took every column,
-    /// else the exact column list, including `_distance`/`_score` on a search
-    /// scan. Lets a test pin that a pruned search scan reads only its needed
-    /// columns and names Lance's scoring column explicitly.
+    /// The projection each NodeScan handed to `Scanner::project`, in scope order.
+    /// `None` means every column; a list includes `_distance` or `_score` on a search
+    /// scan.
     pub node_scan_projections: Arc<Mutex<Vec<Option<Vec<String>>>>>,
-    /// Misses of `ReadCaches::accepted_catalog`, counted in
-    /// `Omnigraph::build_accepted_catalog_with_schema_gate_held`.
+    /// Accepted catalogs compiled. A `ReadCaches::accepted_catalog` miss that can reuse
+    /// the previous entry's catalog does not count.
     pub catalog_builds: Arc<AtomicU64>,
-    /// Misses of `ReadCaches::compiled_queries`, counted in
-    /// `Omnigraph::compile_named_query`.
+    /// Misses of `ReadCaches::compiled_queries`.
     pub query_compiles: Arc<AtomicU64>,
-    /// Full-text validations entered (`TableStore::validate_full_text_demand`):
-    /// scans with a full-text query, a SQL-string filter, or a `contains_tokens`
-    /// demand in a typed filter; other scans record nothing.
+    /// Derivations of a pinned table's planning facts (index facts, fragment count,
+    /// stored bytes, column sizes): the misses of `TableHandleCache::derived`.
+    pub table_fact_derivations: Arc<AtomicU64>,
+    /// Lance scan plans built for graph-table reads. A scan that reuses a plan built
+    /// earlier in the same query does not count.
+    pub scan_plans_built: Arc<AtomicU64>,
+    /// Full-text validations entered. Only a scan with a full-text query, a SQL-string
+    /// filter or a `contains_tokens` demand in a typed filter enters one.
     pub fts_validations: Arc<AtomicU64>,
 }
 
-/// The two candidate plans of the rrf prefilter gate. Over FTS-index-covered
-/// data and up to BM25 score ties they are answer-identical — the eligible-set
-/// cardinality decides cost only (`execute_rrf_fusion`'s gate).
+/// The two candidate plans of a prefilter gate. For an RRF they give the same answer
+/// (`rrf_prefilter_gate` states the conditions), so the choice decides only cost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RrfGatePlan {
-    /// Selective plan: the uncapped bm25 arms rank only the traversal's
-    /// eligible ids (`id IN (...)` under `prefilter(true)`).
+    /// Rank only the eligible ids of the traversal.
     Prefilter,
-    /// Broad plan: the uncapped corpus-wide arms (v0.9 rrf semantics).
+    /// Rank the whole corpus, and let the traversal filter after.
     Postfilter,
 }
 
-/// Why the gate ran the postfilter plan. `None` on the verdict means the
-/// prefilter plan won naturally (or was forced).
+/// Why a gate ran the postfilter plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RrfGateFallback {
-    /// Eligible set too large for the ratio or absolute-id-count threshold.
+    /// The eligible set is too large, by ratio or by absolute count.
     Threshold,
-    /// Query shape outside the admission table (no top-level Expand
-    /// constrains the ranked variable, the ranked variable is an Expand dst,
-    /// arms target different variables, or no bm25 arm exists).
+    /// The plan admits no prefilter for this query shape.
     Shape,
-    /// The ranked table's FTS index does not cover every fragment, so a
-    /// prefilter mask could change BM25 scores (filter-dependent scoring of
-    /// uncovered fragments) — a correctness fence, never overridden.
+    /// The full-text index of the ranked table does not cover every fragment. Uncovered
+    /// fragments are scored depending on the filter, so a prefilter could change BM25
+    /// scores. A correctness fence: forcing the prefilter does not override it.
     Coverage,
-    /// The graph index could not be built or is misaligned; a query must
-    /// never fail because an optimization could not start.
+    /// The graph index could not be built or is misaligned. A query must not fail
+    /// because an optimization could not start.
     BuildErr,
-    /// The eligible set is empty: the postfilter plan yields the same empty
-    /// join and `IN ()` edge semantics never arise (correctness fence).
+    /// The eligible set is empty.
     EmptyEligible,
-    /// The setting `rrf_plan = force_postfilter` chose.
+    /// The setting `rrf_plan = force_postfilter`.
     Forced,
 }
 
-/// One rrf prefilter-gate decision, recorded via the `rrf_gate_verdicts`
-/// probe. `eligible`/`corpus` are `None` when the gate fell back before
-/// counting (forced postfilter, shape, coverage, build error).
+/// One decision of a prefilter gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RrfGateVerdict {
     pub plan: RrfGatePlan,
     pub fallback: Option<RrfGateFallback>,
-    /// A force was active for this decision (the threshold was not
-    /// consulted). NOT "the force won": a forced prefilter can still fall
-    /// back at a correctness fence — then `plan` is `Postfilter`, `fallback`
-    /// names the fence, and this stays `true`.
+    /// A setting forced the plan, so the threshold was not consulted. A forced
+    /// prefilter can still fall back at a correctness fence: `plan` is then
+    /// `Postfilter` and this stays `true`.
     pub forced: bool,
-    /// |eligible| from the CSR degree walk (count only — ids are not built
-    /// unless the prefilter plan is chosen).
+    /// Eligible ids counted from the adjacency. `None` when the gate fell back before
+    /// counting.
     pub eligible: Option<u64>,
-    /// The ranked node type's manifest-resident `entity_count`.
+    /// The `entity_count` of the ranked node type in the manifest. `None` when the gate
+    /// fell back before reading it.
     pub corpus: Option<u64>,
 }
 
@@ -358,8 +296,6 @@ tokio::task_local! {
     static QUERY_IO_PROBES: QueryIoProbes;
 }
 
-/// Run `fut` with per-query IO probes installed. Test-only entry point; nothing
-/// in production sets the probes, so the accessors below return `None`/no-op.
 pub async fn with_query_io_probes<F>(probes: QueryIoProbes, fut: F) -> F::Output
 where
     F: std::future::Future,
@@ -367,8 +303,8 @@ where
     QUERY_IO_PROBES.scope(probes, fut).await
 }
 
-/// Capture the observer before moving query work to a blocking task. That task
-/// reinstalls it with `with_query_io_probes`; Tokio does not inherit task locals.
+/// The probes of this task, for work that moves to a blocking task. Tokio does not
+/// inherit task locals, so that task reinstalls them with [`with_query_io_probes`].
 pub fn capture_query_io_probes() -> Option<QueryIoProbes> {
     QUERY_IO_PROBES.try_with(Clone::clone).ok()
 }
@@ -381,9 +317,7 @@ tokio::task_local! {
     static QUERY_MEMORY_LIMIT: u64;
 }
 
-/// Run `fut` with the engine v2 read route's memory pool capped at `bytes`
-/// for every query it runs. Test-only entry point; nothing in production
-/// sets it, so the pool takes its constant.
+/// Run `fut` with the memory pool of every engine v2 read capped at `bytes`.
 pub async fn with_query_memory_limit<F>(bytes: u64, fut: F) -> F::Output
 where
     F: std::future::Future,
@@ -391,13 +325,46 @@ where
     QUERY_MEMORY_LIMIT.scope(bytes, fut).await
 }
 
-/// The pool cap a test installed for this task, if any; `None` in production.
 pub fn query_memory_limit() -> Option<u64> {
     QUERY_MEMORY_LIMIT.try_with(|bytes| *bytes).ok()
 }
 
-/// Reservations and execution metrics observed by v2 acceptance tests.
-/// Holding a pool here keeps the observer alive without retaining reservations.
+tokio::task_local! {
+    static CSV_SLICE_BYTES: usize;
+}
+
+/// Run `fut` with every `load csv` source it parses cut into slices of `bytes` instead
+/// of the planner's partition size.
+pub async fn with_csv_slice_bytes<F>(bytes: usize, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    CSV_SLICE_BYTES.scope(bytes, fut).await
+}
+
+pub fn csv_slice_bytes() -> Option<usize> {
+    CSV_SLICE_BYTES.try_with(|bytes| *bytes).ok()
+}
+
+tokio::task_local! {
+    static OVERWRITE_CHUNK_ROWS: usize;
+}
+
+/// Run `fut` with every `load csv` overwrite chunk holding `rows` rows before its Lance
+/// writer takes it, instead of Lance's file target (1 Mi rows).
+pub async fn with_overwrite_chunk_rows<F>(rows: usize, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    OVERWRITE_CHUNK_ROWS.scope(rows, fut).await
+}
+
+pub fn overwrite_chunk_rows() -> Option<usize> {
+    OVERWRITE_CHUNK_ROWS.try_with(|rows| *rows).ok()
+}
+
+/// Reservations and execution metrics of the engine v2 reads in a scope. Holding a pool
+/// here does not hold its reservations.
 #[derive(Clone, Debug, Default)]
 pub struct QueryMemoryProbes {
     pools: Arc<Mutex<Vec<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>>>,
@@ -409,7 +376,7 @@ pub struct QueryMemoryProbes {
     pause: Arc<Mutex<Option<Arc<QueryBlockingPause>>>>,
 }
 
-/// A completed DataFusion node's metrics, captured before its plan is dropped.
+/// Metrics of one DataFusion node, captured before its plan is dropped.
 #[derive(Clone, Debug)]
 pub struct QueryExecutionMetrics {
     pub operator: String,
@@ -459,8 +426,8 @@ impl QueryMemoryProbes {
             .push(name.to_string());
     }
 
-    /// Pause a blocking body's first charged-work checkpoint. The bounded wait
-    /// prevents an incorrectly inline body from hanging the test runtime.
+    /// Pause a blocking body at its first checkpoint. The wait is bounded, so a body
+    /// that wrongly runs inline cannot hang the test runtime.
     #[doc(hidden)]
     pub fn pause_blocking_work(&self) -> QueryBlockingPauseGuard {
         let pause = Arc::new(QueryBlockingPause::default());
@@ -490,7 +457,6 @@ tokio::task_local! {
     static QUERY_MEMORY_PROBES: QueryMemoryProbes;
 }
 
-/// Observe pools, blocking bodies, and completed plan metrics within `fut`.
 pub async fn with_query_memory_probes<F>(probes: QueryMemoryProbes, fut: F) -> F::Output
 where
     F: std::future::Future,
@@ -498,25 +464,29 @@ where
     QUERY_MEMORY_PROBES.scope(probes, fut).await
 }
 
+/// One checkpoint pause. The first body to reach it claims it, marks it waiting and
+/// only then marks it entered, so a test that has seen `entered()` also sees
+/// `is_paused()` until it releases the pause.
 #[derive(Debug, Default)]
 struct QueryBlockingPause {
     released: Mutex<bool>,
     wake: std::sync::Condvar,
-    entered: AtomicU64,
-    waiting: AtomicU64,
+    claimed: AtomicBool,
+    entered: AtomicBool,
+    waiting: AtomicBool,
 }
 
-/// Releases the test checkpoint even when an assertion unwinds.
+/// Releases the pause on drop, so an assertion that unwinds does not leave it held.
 #[doc(hidden)]
 pub struct QueryBlockingPauseGuard(Arc<QueryBlockingPause>);
 
 impl QueryBlockingPauseGuard {
     pub fn entered(&self) -> bool {
-        self.0.entered.load(Ordering::SeqCst) > 0
+        self.0.entered.load(Ordering::SeqCst)
     }
 
     pub fn is_paused(&self) -> bool {
-        self.0.waiting.load(Ordering::SeqCst) > 0
+        self.0.waiting.load(Ordering::SeqCst)
     }
 
     pub fn release(&self) {
@@ -539,7 +509,7 @@ pub fn current_query_memory_probes() -> Option<QueryMemoryProbes> {
     QUERY_MEMORY_PROBES.try_with(Clone::clone).ok()
 }
 
-/// Facts consumed by the query-level nearest overfetch decision.
+/// What the query-level nearest overfetch decides on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryLadderReport {
     pub rows: usize,
@@ -614,8 +584,8 @@ pub fn record_query_execution_metrics(root: &Arc<dyn datafusion::physical_plan::
     });
 }
 
-/// Captured on the query task, then moved into its blocking closure. Tokio task
-/// locals are not inherited by `spawn_blocking`.
+/// Created on the query's task and moved into its blocking closure, because
+/// `spawn_blocking` does not inherit task locals.
 pub struct QueryBlockingWorkGuard {
     probes: Option<QueryMemoryProbes>,
     started: bool,
@@ -639,10 +609,11 @@ impl QueryBlockingWorkGuard {
         else {
             return;
         };
-        if pause.entered.fetch_add(1, Ordering::SeqCst) > 0 {
+        if pause.claimed.swap(true, Ordering::SeqCst) {
             return;
         }
-        pause.waiting.store(1, Ordering::SeqCst);
+        pause.waiting.store(true, Ordering::SeqCst);
+        pause.entered.store(true, Ordering::SeqCst);
         let released = pause
             .released
             .lock()
@@ -655,7 +626,7 @@ impl QueryBlockingWorkGuard {
                 })
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        pause.waiting.store(0, Ordering::SeqCst);
+        pause.waiting.store(false, Ordering::SeqCst);
     }
 
     pub fn started(&mut self) {
@@ -684,15 +655,11 @@ tokio::task_local! {
     static RRF_GATE_SUBSET_DROP: Option<String>;
 }
 
-/// RED CONTROL ONLY: drop `id` from the rrf prefilter gate's materialized
-/// eligible-id set for the scope of `fut` — a deliberate violation of the
-/// gate's superset rule (single owner: `engine::search::rrf_prefilter_gate`'s
-/// invariant doc; a subset changes answers). The differential oracle uses
-/// this to prove its equivalence relation can turn red: dropping one
-/// surviving id MUST make the forced-prefilter and forced-postfilter
-/// answers differ, or the oracle is vacuous. `cfg(debug_assertions)`: an
-/// answer-corrupting API must not exist in release binaries — dev-profile
-/// test runs (where the red control lives) keep it.
+/// Red control: drop `id` from the eligible set of `rrf_prefilter_gate` within `fut`,
+/// which breaks the gate's rule that the set holds every survivor. The differential
+/// oracle uses it to prove it can fail: with one survivor dropped, the two forced plans
+/// must answer differently. It corrupts answers, so it must not exist in a release
+/// binary.
 #[cfg(debug_assertions)]
 pub async fn with_rrf_gate_subset_drop<F>(id: String, fut: F) -> F::Output
 where
@@ -701,8 +668,6 @@ where
     RRF_GATE_SUBSET_DROP.scope(Some(id), fut).await
 }
 
-/// The scoped subset-drop red control active for this task, if any. `None`
-/// in production (no scope installed).
 #[cfg(debug_assertions)]
 pub fn rrf_gate_subset_drop() -> Option<String> {
     RRF_GATE_SUBSET_DROP.try_with(|m| m.clone()).ok().flatten()
@@ -713,13 +678,17 @@ tokio::task_local! {
 }
 
 tokio::task_local! {
+    static INDEX_BUILD_PROBES: IndexBuildProbes;
+    static OPTIMIZE_STEP_PROBES: OptimizeStepProbes;
+}
+
+tokio::task_local! {
     static EXTERNAL_PAYLOAD_READ_STALL: ();
 }
 
-/// Run `fut` with every external object payload read parked forever at its
-/// request site, so a test can prove that a deadline around the read fires
-/// and nothing after it runs. Production leaves this task-local unset, so
-/// the read only pays the unset lookup.
+/// Run `fut` with every external object payload read parked forever at its request
+/// site, so a test can prove that a deadline around the read fires and nothing after it
+/// runs.
 pub async fn with_external_payload_read_stalled<F>(fut: F) -> F::Output
 where
     F: std::future::Future,
@@ -731,10 +700,9 @@ tokio::task_local! {
     static EXTERNAL_PAYLOAD_READ_HOLD: ExternalPayloadReadHold;
 }
 
-/// A rendezvous at the external object payload request site: a read under
-/// the hold reports that it reached the site and waits for [`Self::release`],
-/// so a test can change the object between its metadata probe and its
-/// payload read. Production leaves the task-local unset.
+/// A rendezvous at the request site of an external object payload read. The read
+/// reports that it reached the site and waits for [`Self::release`], so a test can
+/// change the object between its metadata probe and its payload read.
 #[derive(Clone, Default)]
 pub struct ExternalPayloadReadHold {
     state: Arc<ExternalPayloadReadHoldState>,
@@ -747,12 +715,10 @@ struct ExternalPayloadReadHoldState {
 }
 
 impl ExternalPayloadReadHold {
-    /// Resolve once a read under this hold has reached its request site.
     pub async fn reached(&self) {
         self.state.reached.notified().await;
     }
 
-    /// Let the held read issue its request.
     pub fn release(&self) {
         self.state.release.notify_one();
     }
@@ -763,8 +729,6 @@ impl ExternalPayloadReadHold {
     }
 }
 
-/// Run `fut` with every external object payload read parked at its request
-/// site until `hold` releases it.
 pub async fn with_external_payload_read_held<F>(hold: ExternalPayloadReadHold, fut: F) -> F::Output
 where
     F: std::future::Future,
@@ -772,8 +736,8 @@ where
     EXTERNAL_PAYLOAD_READ_HOLD.scope(hold, fut).await
 }
 
-/// Park here before an external object payload read when a test asked for
-/// the stall or installed a hold; return at once otherwise.
+/// Called at the request site of an external object payload read. The stall and the
+/// hold act here.
 pub async fn external_payload_read_stall() {
     if EXTERNAL_PAYLOAD_READ_STALL.try_with(|_| ()).is_ok() {
         std::future::pending::<()>().await;
@@ -783,13 +747,68 @@ pub async fn external_payload_read_stall() {
     }
 }
 
-/// Deterministic probe for the number of table-fragment staging futures that
-/// are inside their storage call at once.
+/// The task-local seams an external object payload read answers to. A load plan reads
+/// its sources on blocking workers under tasks that DataFusion spawns, and none of them
+/// inherits a task local. So the statement's task captures the seams and the worker
+/// reinstalls them with [`with_external_read_seams`].
+#[derive(Clone, Default)]
+pub struct ExternalReadSeams {
+    stalled: bool,
+    hold: Option<ExternalPayloadReadHold>,
+    probes: Option<MergeWriteProbes>,
+}
+
+impl std::fmt::Debug for ExternalReadSeams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalReadSeams")
+            .field("stalled", &self.stalled)
+            .field("hold", &self.hold.is_some())
+            .field("probes", &self.probes.is_some())
+            .finish()
+    }
+}
+
+pub fn capture_external_read_seams() -> ExternalReadSeams {
+    ExternalReadSeams {
+        stalled: EXTERNAL_PAYLOAD_READ_STALL.try_with(|_| ()).is_ok(),
+        hold: EXTERNAL_PAYLOAD_READ_HOLD.try_with(Clone::clone).ok(),
+        probes: MERGE_WRITE_PROBES.try_with(Clone::clone).ok(),
+    }
+}
+
+pub async fn with_external_read_seams<F>(seams: ExternalReadSeams, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    let ExternalReadSeams {
+        stalled,
+        hold,
+        probes,
+    } = seams;
+    let probed = async move {
+        match probes {
+            Some(probes) => MERGE_WRITE_PROBES.scope(probes, fut).await,
+            None => fut.await,
+        }
+    };
+    let held = async move {
+        match hold {
+            Some(hold) => EXTERNAL_PAYLOAD_READ_HOLD.scope(hold, probed).await,
+            None => probed.await,
+        }
+    };
+    if stalled {
+        EXTERNAL_PAYLOAD_READ_STALL.scope((), held).await
+    } else {
+        held.await
+    }
+}
+
+/// Counts the table-staging calls that are inside storage at once.
 ///
-/// `release_after` is a test rendezvous: the first staged tables wait until
-/// that many participants have entered. A concurrency regression therefore
-/// times out instead of passing from result equivalence alone. Production
-/// leaves this task-local unset, so staging only pays the unset lookup.
+/// The first `release_after` calls wait until that many have entered, and later ones
+/// pass straight through. So a loss of concurrency times out, instead of passing
+/// because the results are equal.
 #[derive(Clone)]
 pub struct StageWriteProbes {
     state: Arc<StageWriteProbeState>,
@@ -799,12 +818,11 @@ struct StageWriteProbeState {
     active: AtomicU64,
     entered: AtomicU64,
     peak: AtomicU64,
+    release_after: u64,
     rendezvous: tokio::sync::Barrier,
 }
 
 impl StageWriteProbes {
-    /// Create a probe that releases each group after `release_after` staged
-    /// tables have entered the storage-call boundary.
     pub fn rendezvous(release_after: usize) -> Self {
         assert!(release_after > 0, "stage-write rendezvous must be non-zero");
         Self {
@@ -812,17 +830,18 @@ impl StageWriteProbes {
                 active: AtomicU64::new(0),
                 entered: AtomicU64::new(0),
                 peak: AtomicU64::new(0),
+                release_after: release_after as u64,
                 rendezvous: tokio::sync::Barrier::new(release_after),
             }),
         }
     }
 
-    /// Number of table-storage staging calls that entered the probe.
+    /// Calls that entered the probe.
     pub fn entered(&self) -> u64 {
         self.state.entered.load(Ordering::Relaxed)
     }
 
-    /// Maximum table-storage staging calls simultaneously inside the probe.
+    /// Most calls inside the probe at once.
     pub fn peak_in_flight(&self) -> u64 {
         self.state.peak.load(Ordering::Relaxed)
     }
@@ -838,7 +857,6 @@ impl Drop for StageWriteProbeGuard {
     }
 }
 
-/// Run `fut` with deterministic table-staging probes installed.
 pub async fn with_stage_write_probes<F>(probes: StageWriteProbes, fut: F) -> F::Output
 where
     F: std::future::Future,
@@ -850,25 +868,98 @@ pub async fn enter_stage_write_probe() -> Option<StageWriteProbeGuard> {
     let state = STAGE_WRITE_PROBES
         .try_with(|probes| probes.state.clone())
         .ok()?;
-    state.entered.fetch_add(1, Ordering::Relaxed);
-    // Count only after every participant is released. The first staging call
-    // must then remain pending in its real storage future for a second call to
-    // raise the peak above one; parked rendezvous waiters do not count.
-    state.rendezvous.wait().await;
+    Some(enter_probe(state).await)
+}
+
+/// The same probe around each BTREE index build of one index pass (#1385). Full-text
+/// and vector builds run alone and are not counted.
+#[derive(Clone)]
+pub struct IndexBuildProbes(StageWriteProbes);
+
+impl IndexBuildProbes {
+    pub fn rendezvous(release_after: usize) -> Self {
+        Self(StageWriteProbes::rendezvous(release_after))
+    }
+
+    pub fn entered(&self) -> u64 {
+        self.0.entered()
+    }
+
+    pub fn peak_in_flight(&self) -> u64 {
+        self.0.peak_in_flight()
+    }
+}
+
+pub async fn with_index_build_probes<F>(probes: IndexBuildProbes, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    INDEX_BUILD_PROBES.scope(probes, fut).await
+}
+
+pub async fn enter_index_build_probe() -> Option<StageWriteProbeGuard> {
+    let state = INDEX_BUILD_PROBES
+        .try_with(|probes| probes.0.state.clone())
+        .ok()?;
+    Some(enter_probe(state).await)
+}
+
+async fn enter_probe(state: Arc<StageWriteProbeState>) -> StageWriteProbeGuard {
+    let prior = state.entered.fetch_add(1, Ordering::Relaxed);
+    // Only the first group waits, so a call count that is not a multiple of the group
+    // never leaves a last call parked.
+    let in_first_group = prior < state.release_after;
+    if in_first_group {
+        state.rendezvous.wait().await;
+    }
     let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
     state.peak.fetch_max(active, Ordering::Relaxed);
-    let guard = StageWriteProbeGuard {
-        state: state.clone(),
-    };
-    Some(guard)
+    let guard = StageWriteProbeGuard { state };
+    // Meet again before any work. The last call to arrive is not parked above, and on a
+    // busy host it can finish, and leave the count, before the others are counted.
+    if in_first_group {
+        guard.state.rendezvous.wait().await;
+    }
+    guard
+}
+
+/// The same probe around each step that holds permits of a `MaintenanceBudget` (#1384,
+/// #1385): a compaction task or one index build, across every table of the run.
+#[derive(Clone)]
+pub struct OptimizeStepProbes(StageWriteProbes);
+
+impl OptimizeStepProbes {
+    pub fn rendezvous(release_after: usize) -> Self {
+        Self(StageWriteProbes::rendezvous(release_after))
+    }
+
+    pub fn entered(&self) -> u64 {
+        self.0.entered()
+    }
+
+    pub fn peak_in_flight(&self) -> u64 {
+        self.0.peak_in_flight()
+    }
+}
+
+pub async fn with_optimize_step_probes<F>(probes: OptimizeStepProbes, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    OPTIMIZE_STEP_PROBES.scope(probes, fut).await
+}
+
+pub async fn enter_optimize_step_probe() -> Option<StageWriteProbeGuard> {
+    let state = OPTIMIZE_STEP_PROBES
+        .try_with(|probes| probes.0.state.clone())
+        .ok()?;
+    Some(enter_probe(state).await)
 }
 
 pub fn manifest_wrapper() -> Option<Arc<dyn WrappingObjectStore>> {
     current(|p| p.manifest_wrapper.clone()).flatten()
 }
 
-/// The wrapper of `__history`: its own plane when a probe installs one, the
-/// `__manifest` plane otherwise.
 pub fn history_wrapper() -> Option<Arc<dyn WrappingObjectStore>> {
     current(|p| {
         p.history_wrapper
@@ -882,29 +973,20 @@ pub fn table_wrapper() -> Option<Arc<dyn WrappingObjectStore>> {
     current(|p| p.table_wrapper.clone()).flatten()
 }
 
-/// Record one version-probe invocation against the active per-query probes.
-/// No-op when no probes are installed (production).
 pub fn record_probe() {
     let _ = current(|p| p.probe_count.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Internal/system table directory names. An open of one of these is a metadata
-/// open (publisher CAS), NOT a data-table open. Kept in sync with the dir
-/// constants in `omnigraph-catalog/src/layout.rs`.
+/// Tables whose opens are metadata opens, not data opens. Keep in sync with
+/// `omnigraph-catalog/src/layout.rs`.
 const INTERNAL_TABLE_DIRS: [&str; 2] = ["__manifest", "__history"];
 
-/// True when `uri`'s last path segment names an internal/system table.
 fn open_is_internal(uri: &str) -> bool {
     let trimmed = uri.trim_end_matches('/');
     let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
     INTERNAL_TABLE_DIRS.contains(&last)
 }
 
-/// Record one table-open call against the active per-query probes, classified by
-/// table class (the URI's last segment) so the write gate counts DATA-table opens
-/// only and ignores the publisher metadata opens. No-op in production
-/// (the classification runs only inside the probe closure, which `current` skips
-/// when no probes are installed). Called at the open chokepoint.
 pub fn record_open(uri: &str) {
     let _ = current(|p| {
         if open_is_internal(uri) {
@@ -915,15 +997,13 @@ pub fn record_open(uri: &str) {
     });
 }
 
-/// Record one full `__manifest` row scan. No-op unless a cost probe is active.
 pub fn record_manifest_scan() {
     let _ = current(|p| {
         p.manifest_scan_count.fetch_add(1, Ordering::Relaxed);
     });
 }
 
-/// Register the store behind a probed open under the plane whose wrapper the
-/// open carried. No-op unless a cost probe is active.
+/// Register `store` under the plane whose wrapper the open carried.
 pub fn record_probed_store(
     wrapper: &Arc<dyn WrappingObjectStore>,
     store: Arc<lance::io::ObjectStore>,
@@ -944,15 +1024,19 @@ pub fn record_probed_store(
     });
 }
 
-/// Record one pre-effect mutation reprepare. No-op unless a cost probe is active.
 pub fn record_mutation_reprepare() {
     let _ = current(|p| {
         p.mutation_reprepares.fetch_add(1, Ordering::Relaxed);
     });
 }
 
-/// Record one manifest-projection refresh served by the incremental
-/// fold. No-op unless a cost probe is active.
+pub fn record_write_carried_over_row_preserving() {
+    let _ = current(|p| {
+        p.writes_carried_over_row_preserving
+            .fetch_add(1, Ordering::Relaxed);
+    });
+}
+
 pub fn record_projection_incremental_refresh() {
     let _ = current(|p| {
         p.projection_incremental_refreshes
@@ -960,26 +1044,12 @@ pub fn record_projection_incremental_refresh() {
     });
 }
 
-/// Record one manifest-projection refresh that fell back to (or started as)
-/// the full O(history) scan. No-op unless a cost probe is active.
 pub fn record_projection_full_refresh() {
     let _ = current(|p| {
         p.projection_full_refreshes.fetch_add(1, Ordering::Relaxed);
     });
 }
 
-/// Record rows returned by the physical-address take used to classify newly
-/// deleted manifest rows. No-op unless a cost probe is active.
-pub fn record_projection_identity_rows(rows: usize) {
-    let _ = current(|p| {
-        p.projection_identity_rows
-            .fetch_add(rows as u64, Ordering::Relaxed);
-    });
-}
-
-/// Record one topology-index build over `edges` edge tables (the
-/// `RuntimeCache::graph_index` cache-miss path). No-op when no probes are
-/// installed (production).
 pub fn record_graph_build(edges: usize) {
     let _ = current(|p| {
         p.graph_build_count.fetch_add(1, Ordering::Relaxed);
@@ -988,14 +1058,10 @@ pub fn record_graph_build(edges: usize) {
     });
 }
 
-/// Record one mid-traversal Indexed→CSR switch. No-op when no probes are
-/// installed (production).
 pub fn record_traversal_mid_switch() {
     let _ = current(|p| p.traversal_mid_switches.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Record which path one Expand ran (`indexed` true = the indexed scan,
-/// false = the CSR walk). No-op when no probes are installed (production).
 pub fn record_expand_path(indexed: bool) {
     let _ = current(|p| {
         let counter = if indexed {
@@ -1007,40 +1073,28 @@ pub fn record_expand_path(indexed: bool) {
     });
 }
 
-/// Record one Expand stopping early at its pushed-down limit cap. No-op when
-/// no probes are installed (production).
 pub fn record_expand_cap_stop() {
     let _ = current(|p| p.expand_cap_stops.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Record `n` IR filters lowered into a scan-level `filter_expr`. No-op when
-/// no probes are installed (production) and when nothing was pushed.
 pub fn record_pushed_filter_exprs(n: u64) {
     if n > 0 {
         let _ = current(|p| p.pushed_filter_exprs.fetch_add(n, Ordering::Relaxed));
     }
 }
 
-/// Record one in-memory filter application (`apply_filter`). No-op when no
-/// probes are installed (production).
 pub fn record_in_memory_filter() {
     let _ = current(|p| p.in_memory_filters.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Record one uncapped retry after a capped BM25 scan under-filled. No-op when
-/// no probes are installed (production).
 pub fn record_bm25_uncapped_retry() {
     let _ = current(|p| p.bm25_uncapped_retries.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Record `rows` returned by one BM25-ranked scan. No-op when no probes are
-/// installed (production).
 pub fn record_bm25_scan_rows(rows: u64) {
     let _ = current(|p| p.bm25_scan_rows.fetch_add(rows, Ordering::Relaxed));
 }
 
-/// Record the requested ANN maximum of a nearest scan (zero = none). No-op
-/// when no probes are installed.
 pub fn record_ann_probe_budget(maximum: Option<usize>) {
     let _ = current(|p| {
         p.ann_max_nprobes
@@ -1048,27 +1102,19 @@ pub fn record_ann_probe_budget(maximum: Option<usize>) {
     });
 }
 
-/// Record one scan-site rescan of a starved bounded nearest scan. No-op when
-/// no probes are installed.
 pub fn record_ann_rescan() {
     let _ = current(|p| p.ann_rescans.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Record one scan-site rescan taken as the flat exact kNN after an IVF
-/// scan held `_distance = +inf` rows. Counted beside `record_ann_rescan`,
-/// never instead of it. No-op when no probes are installed.
+/// Call it beside [`record_ann_rescan`], not instead of it.
 pub fn record_ann_flat_rescan() {
     let _ = current(|p| p.ann_flat_rescans.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Record the rows a nearest scan returned. No-op when no probes are installed.
 pub fn record_ann_scan_rows(rows: u64) {
     let _ = current(|p| p.ann_scan_rows.store(rows, Ordering::Relaxed));
 }
 
-/// Record the partition counters Lance reported for one nearest scan
-/// (`partitions_searched` / `partitions_ranked`, summed over index deltas).
-/// No-op when no probes are installed.
 pub fn record_ann_partition_counters(searched: u64, ranked: u64) {
     let _ = current(|p| {
         p.ann_partitions_searched.store(searched, Ordering::Relaxed);
@@ -1080,31 +1126,22 @@ pub fn record_ann_partition_counters(searched: u64, ranked: u64) {
     });
 }
 
-/// Record one capped nearest scan that ended short without a usable Lance
-/// execution summary (the ladder's fail-closed uncapped rescan). No-op when
-/// no probes are installed.
 pub fn record_ann_summary_missing() {
     let _ = current(|p| p.ann_summary_missing.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Record one query-level overfetch rerun of a standalone nearest query.
-/// No-op when no probes are installed.
 pub fn record_ann_overfetch() {
     let _ = current(|p| p.ann_overfetches.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Record one exact pass of the overfetch loop. No-op when no probes are
-/// installed.
 pub fn record_ann_exact_pass() {
     let _ = current(|p| p.ann_exact_passes.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Record one rrf prefilter-gate verdict. No-op when no probes are installed
-/// (production).
 pub fn record_rrf_gate_verdict(verdict: RrfGateVerdict) {
     let _ = current(|p| {
-        // Push through a poisoned lock: dropping verdicts after an unrelated
-        // panic would fail a fence test's `len() == 1` assert confusingly.
+        // Push through a poisoned lock: a verdict dropped after an unrelated panic
+        // would fail a test's count and hide the cause.
         p.rrf_gate_verdicts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1112,7 +1149,6 @@ pub fn record_rrf_gate_verdict(verdict: RrfGateVerdict) {
     });
 }
 
-/// Probe-only: the projection a NodeScan hands to `Scanner::project`.
 pub fn record_node_scan_projection(projection: Option<&[&str]>) {
     let _ = current(|p| {
         p.node_scan_projections
@@ -1122,8 +1158,6 @@ pub fn record_node_scan_projection(projection: Option<&[&str]>) {
     });
 }
 
-/// Record one nearest prefilter-gate verdict. No-op when no probes are
-/// installed (production).
 pub fn record_ann_prefilter_verdict(verdict: RrfGateVerdict) {
     let _ = current(|p| {
         p.ann_prefilter_verdicts
@@ -1133,23 +1167,26 @@ pub fn record_ann_prefilter_verdict(verdict: RrfGateVerdict) {
     });
 }
 
-/// Probe-only: one accepted-catalog build (a memo miss).
 pub fn record_catalog_build() {
     let _ = current(|p| p.catalog_builds.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Probe-only: one named-query compilation (a compiled-query cache miss).
 pub fn record_query_compile() {
     let _ = current(|p| p.query_compiles.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Probe-only: one full-text validation entered by a scan.
+pub fn record_table_fact_derivation() {
+    let _ = current(|p| p.table_fact_derivations.fetch_add(1, Ordering::Relaxed));
+}
+
+pub fn record_scan_plan_built() {
+    let _ = current(|p| p.scan_plans_built.fetch_add(1, Ordering::Relaxed));
+}
+
 pub fn record_fts_validation() {
     let _ = current(|p| p.fts_validations.fetch_add(1, Ordering::Relaxed));
 }
 
-/// Record `commits` walked into a change-feed poll's first-parent chain. No-op
-/// when no probes are installed (production).
 pub fn record_feed_commits_visited(commits: usize) {
     let _ = current(|p| {
         p.feed_commits_visited
@@ -1177,6 +1214,20 @@ pub fn record_candidate_row_examined() {
     let _ = current(|p| p.candidate_rows_examined.fetch_add(1, Ordering::Relaxed));
 }
 
+pub fn record_change_interval_row_identity() {
+    let _ = current(|p| {
+        p.change_intervals_row_identity
+            .fetch_add(1, Ordering::Relaxed)
+    });
+}
+
+pub fn record_change_interval_exact_merge() {
+    let _ = current(|p| {
+        p.change_intervals_exact_merge
+            .fetch_add(1, Ordering::Relaxed)
+    });
+}
+
 pub fn record_candidate_scan_targets(rows: usize, bytes: u64) {
     let _ = current(|p| {
         p.candidate_scan_target_rows_peak
@@ -1190,15 +1241,13 @@ pub fn record_change_image_materialized() {
     let _ = current(|p| p.change_images_materialized.fetch_add(1, Ordering::Relaxed));
 }
 
-/// One internal branch-merge timing bucket.
 #[derive(Debug, Clone, Copy)]
 pub enum MergeTimingPhase {
     OuterPrepare,
     ProvenInsertHistory,
     ProvenInsertPlanScan,
-    /// One general three-way ordered table walk plus staging its merged rows.
-    /// Scalar and Blob tables each record one interval; proven-insert routes
-    /// bypass this phase entirely.
+    /// One three-way ordered walk of a table, with the staging of its merged rows. A
+    /// proven-insert route does not enter this phase.
     TableWalk,
     CandidateValidation,
     FinalRevalidation,
@@ -1247,22 +1296,16 @@ impl MergeTimingPhase {
     }
 }
 
-/// One diagnostic merge phase returned by
-/// [`MergeWriteProbes::merge_timing_snapshot`]. Times are accumulated in
-/// microseconds; `interval_count` remains exact even when a duration rounds
-/// down to zero microseconds.
+/// The completed intervals of one merge phase. Durations are rounded down to whole
+/// microseconds, so one can be zero while `interval_count` is not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MergeTimingReading {
-    /// Stable, additive diagnostic identifier. Existing identifiers are never
-    /// renamed or repurposed; callers must tolerate new identifiers.
+    /// Stable identifier. An existing one is never renamed or reused, and new ones may
+    /// appear: match by name, not by position.
     pub phase: &'static str,
-    /// Sum of every explicitly completed interval, rounded down to microseconds.
     pub total_us: u64,
-    /// Largest explicitly completed interval, rounded down to microseconds.
     pub max_us: u64,
-    /// Exact number of explicitly completed intervals. Failed and cancelled
-    /// phases drop their unfinished span and do not increment this count.
     pub interval_count: u64,
 }
 
@@ -1273,114 +1316,102 @@ struct MergeTimingCounters {
     interval_count: [AtomicU64; MergeTimingPhase::COUNT],
 }
 
-/// Per-operation branch-merge route and timing counters.
+/// Route and timing counters of branch merges and keyed writes.
 ///
-/// Install a fresh instance with [`with_merge_write_probes`] for each measured
-/// repetition. Counters accumulate for the lifetime of this value; read a
-/// timing snapshot after the scoped future completes.
+/// Counters accumulate for the lifetime of this value, so install a fresh one for each
+/// measured repetition and read it after the scoped future completes.
 #[derive(Clone, Default)]
 pub struct MergeWriteProbes {
     pub stage_append_calls: Arc<AtomicU64>,
     pub stage_append_rows: Arc<AtomicU64>,
     pub stage_merge_insert_calls: Arc<AtomicU64>,
     pub stage_merge_insert_rows: Arc<AtomicU64>,
-    /// Update-only keyed stages whose ids were proven present by merge
-    /// classification. Kept separate from insertion-capable Upsert.
+    /// The `stage_merge_insert_calls` that ran Lance's indexed merge route (a probe of
+    /// the id BTREE) instead of the full-table key join.
+    pub stage_indexed_merge_insert_calls: Arc<AtomicU64>,
+    /// Update-only keyed stages whose ids merge classification proved present. An
+    /// upsert, which can also insert, does not count.
     pub stage_known_present_update_calls: Arc<AtomicU64>,
     pub stage_known_present_update_rows: Arc<AtomicU64>,
-    /// Strict-insert transactions that write new fragments directly and carry
-    /// Lance's inserted-row key filter without running a target merge join.
+    /// Strict inserts that write new fragments directly and carry Lance's inserted-row
+    /// key filter, with no merge join against the target.
     pub stage_fenced_insert_calls: Arc<AtomicU64>,
     pub stage_fenced_insert_rows: Arc<AtomicU64>,
-    /// Exact target-absence probes performed before staging a strict insert.
-    /// Proven branch-merge inserts discharge this check from durable source
-    /// provenance; general strict writes must still invoke it.
+    /// Probes that the target holds none of the ids, run before a strict insert is
+    /// staged. A proven branch-merge insert needs none, because durable source
+    /// provenance proves it. Any other strict write must run one.
     pub strict_insert_preflight_calls: Arc<AtomicU64>,
-    /// Full-table vector-index (IVF) artifact builds. These count successful
-    /// staging, not HEAD publication; a stale prepared attempt may abandon the
-    /// immutable artifact before commit.
+    /// Full-table vector-index (IVF) builds staged. A prepared attempt that went stale
+    /// can abandon a staged build, so this does not count published ones.
     pub stage_vector_index_calls: Arc<AtomicU64>,
-    /// Legacy whole-delta materializations. RFC-023's bounded keyed path must
-    /// keep this at zero; retaining the probe makes regressions observable.
+    /// Whole-delta materializations. Nothing records one, and the bounded keyed path
+    /// (RFC-023) must keep it at zero.
     pub scan_staged_combined_calls: Arc<AtomicU64>,
-    /// Tables a mutation statement opened for its read or staging (one per
-    /// statement that reaches `open_table_for_mutation`). A statement refused
-    /// while its assignments resolve must leave this at zero.
+    /// Tables a mutation statement opened for its read or staging, one per statement. A
+    /// statement refused while its assignments resolve must leave this at zero.
     pub mutation_table_open_calls: Arc<AtomicU64>,
-    /// Blob payload values a rewrite consumed while rebuilding descriptor rows
-    /// into a logical source (a keyed write or a branch merge), or that
-    /// export, a change image or an entity read rendered: one per managed
-    /// value, counted after the batched managed read returned it and its
-    /// length matched, and one per external object read (rewrites only).
-    /// Zero does not prove that no payload I/O ran:
-    /// `blob_managed_batch_read_calls` counts the managed reads issued, before
-    /// any byte arrives.
+    /// Blob payload values consumed: by a rewrite that rebuilds descriptor rows (a
+    /// keyed write or a branch merge), or by an export, a change image or an entity
+    /// read. A managed value counts after the batched read returned it and its length
+    /// matched; an external one counts per object read, in rewrites only. Zero does not
+    /// prove that no payload IO ran, because `blob_managed_batch_read_calls` counts a
+    /// read before any byte arrives.
     pub blob_payload_read_calls: Arc<AtomicU64>,
-    /// Batched managed Blob reads (`Dataset::read_blobs`) issued: one per
-    /// batch column holding a managed cell, however many managed values it
-    /// carries, recorded before the read is issued. A materializing rewrite,
-    /// export and the change-feed baseline read per batch; a change image and
-    /// an entity read per row. Distinguishes the batched read from one read
-    /// per value, which `blob_payload_read_calls` cannot.
+    /// Batched managed Blob reads (`Dataset::read_blobs`), counted before the read is
+    /// issued: one per batch column that holds a managed cell, however many values it
+    /// carries. It tells a batched read from one read per value, which
+    /// `blob_payload_read_calls` cannot.
     pub blob_managed_batch_read_calls: Arc<AtomicU64>,
-    /// Compaction tasks executed over a table with a Blob field.
+    /// Compaction tasks run on a table with a Blob field.
     pub compaction_blob_batch_calls: Arc<AtomicU64>,
-    /// The scanner batch size the last such task ran with: the engine's
-    /// derived bound, or a smaller caller value.
+    /// Scanner batch size of the last such task: the engine's derived bound, or a
+    /// smaller caller value.
     pub compaction_blob_batch_rows: Arc<AtomicU64>,
-    /// Payload reads issued against external sources specifically. Unlike the
-    /// aggregate Blob counter, this excludes managed values, so
-    /// normalized-alias GET deduplication is directly observable.
+    /// The payload reads of `blob_payload_read_calls` that went to an external object.
     pub external_blob_payload_read_calls: Arc<AtomicU64>,
-    /// External Blob cells presented to one operation-wide preflight and the
-    /// distinct normalized object metadata probes that preflight performed.
-    /// Their difference is the observable de-duplication contract: repeated
-    /// cells and equivalent URI spellings must not create one HEAD per row.
+    /// External Blob cells given to a preflight, and the `HEAD` requests it issued.
+    /// Repeated cells and equivalent spellings of one URI must share one request.
     pub external_blob_probe_inputs: Arc<AtomicU64>,
     pub external_blob_probe_calls: Arc<AtomicU64>,
-    /// Ordered branch-merge cursor scans and the exact per-batch limits they
-    /// requested. These make the production row/byte scanner configuration a
-    /// structural test assertion instead of an inferred memory claim.
+    /// Ordered cursor scans over a whole table, and the row and byte limits per batch
+    /// that the last one requested. A scan with a filter or a fragment list does not
+    /// count.
     pub ordered_cursor_scan_calls: Arc<AtomicU64>,
     pub ordered_cursor_batch_rows: Arc<AtomicU64>,
     pub ordered_cursor_batch_bytes: Arc<AtomicU64>,
-    /// Successfully completed table classifications, including no-op or
-    /// conflict results. Verify mode can complete both; a lineage gate miss
-    /// completes only the full walk. These report execution, not env intent.
+    /// Table classifications completed, by route, also when the result is a no-op or a
+    /// conflict. Verify mode can complete both. A table the lineage gate refuses
+    /// completes only the full walk.
     pub completed_full_walk_classification_calls: Arc<AtomicU64>,
     pub completed_lineage_classification_calls: Arc<AtomicU64>,
-    /// Physical identity discovery work, separate from logical candidates.
+    /// Work to discover changed rows by physical identity, not the logical candidates
+    /// found.
     pub lineage_candidate_scan_rows: Arc<AtomicU64>,
     pub lineage_candidate_address_take_calls: Arc<AtomicU64>,
     pub lineage_candidate_address_take_rows: Arc<AtomicU64>,
     pub lineage_candidate_address_take_max_rows: Arc<AtomicU64>,
     pub lineage_candidate_budget_fallback_calls: Arc<AtomicU64>,
     pub proven_insert_history_read_calls: Arc<AtomicU64>,
-    /// Bounded row hydrations the two-phase ordered merge cursor performs
-    /// after its narrow key sort: take calls, hydrated rows, and measured
-    /// hydrated bytes. Cost tests use these to prove payload bytes flow
-    /// through bounded takes, never through a SortExec input.
+    /// Takes that the two-phase merge cursor makes after its narrow key sort, with
+    /// their rows and decoded bytes. Payload must flow through these bounded takes and
+    /// never through the input of a sort.
     pub ordered_cursor_hydration_calls: Arc<AtomicU64>,
     pub ordered_cursor_hydration_rows: Arc<AtomicU64>,
     pub ordered_cursor_hydration_bytes: Arc<AtomicU64>,
-    /// Largest retained hydration chunk observed, in measured decoded bytes.
-    /// This is the cursor's per-chunk resident-memory contract: bounded-chunk
-    /// tests assert it stays under the hard hydration ceiling instead of
-    /// scaling with a table's planned row count or row widths.
+    /// Largest such take in decoded bytes. It must not grow with the table: only a
+    /// single row wider than the hydration ceiling may pass that ceiling.
     pub ordered_cursor_hydration_max_chunk_bytes: Arc<AtomicU64>,
-    /// Projected scalar batches fetched by merge validation before the shared
-    /// aggregate-retention budget decides whether each one may be kept.
+    /// Projected scalar batches that the merge validation sweep read, and their Arrow
+    /// allocation. The sweep keeps only the key columns.
     pub validation_scan_batches: Arc<AtomicU64>,
     pub validation_scan_projected_bytes: Arc<AtomicU64>,
-    /// Raw batches returned by Lance before the proven-insert interval
-    /// normalizer copies/splits them. The byte maximum keeps the substrate's
-    /// approximate decode term visible instead of conflating it with the hard
-    /// normalized writer-chunk cap.
+    /// Batches Lance returned for a proven insert, before they are copied and split to
+    /// the writer's limits. The maximum shows the decode size, which the writer's hard
+    /// cap does not bound.
     pub proven_insert_raw_batch_calls: Arc<AtomicU64>,
     pub proven_insert_raw_batch_max_bytes: Arc<AtomicU64>,
-    /// Diagnostic-only elapsed-time buckets. They are non-overlapping at the
-    /// top level; `KeyedStage` and `KeyedCommit` are intentional sub-buckets of
-    /// `PhysicalPublish`. Production pays only the unset task-local probe.
+    /// `KeyedStage` and `KeyedCommit` are parts of `PhysicalPublish`. The other phases
+    /// do not overlap.
     merge_timing: Arc<MergeTimingCounters>,
 }
 
@@ -1396,6 +1427,10 @@ impl MergeWriteProbes {
     }
     pub fn stage_merge_insert_rows(&self) -> u64 {
         self.stage_merge_insert_rows.load(Ordering::Relaxed)
+    }
+    pub fn stage_indexed_merge_insert_calls(&self) -> u64 {
+        self.stage_indexed_merge_insert_calls
+            .load(Ordering::Relaxed)
     }
     pub fn stage_known_present_update_calls(&self) -> u64 {
         self.stage_known_present_update_calls
@@ -1565,12 +1600,7 @@ impl MergeWriteProbes {
         self.merge_timing_total_us(MergeTimingPhase::OuterRestoreRefresh)
     }
 
-    /// Snapshot all completed merge timing intervals in deterministic order.
-    ///
-    /// Take the snapshot after the [`with_merge_write_probes`] future completes.
-    /// `phase` is the stable identifier: callers must match by name rather than
-    /// position and tolerate additive phases. This observational read uses the
-    /// same relaxed counters as the individual accessors.
+    /// Every phase in a fixed order, completed intervals only.
     pub fn merge_timing_snapshot(&self) -> Vec<MergeTimingReading> {
         MergeTimingPhase::ALL
             .into_iter()
@@ -1588,10 +1618,6 @@ tokio::task_local! {
     static MERGE_WRITE_PROBES: MergeWriteProbes;
 }
 
-/// Run `fut` with branch-merge test/benchmark probes installed.
-///
-/// Production leaves this scope unset. Use a fresh [`MergeWriteProbes`] per
-/// measured repetition and inspect it only after this future completes.
 pub async fn with_merge_write_probes<F>(probes: MergeWriteProbes, fut: F) -> F::Output
 where
     F: std::future::Future,
@@ -1599,8 +1625,6 @@ where
     MERGE_WRITE_PROBES.scope(probes, fut).await
 }
 
-/// Record one `stage_append` of `rows` rows against the active probes. No-op in
-/// production (no probes installed).
 #[cfg(any(test, feature = "test-util"))]
 pub fn record_stage_append(rows: u64) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
@@ -1609,8 +1633,6 @@ pub fn record_stage_append(rows: u64) {
     });
 }
 
-/// Record one `stage_merge_insert` of `rows` rows against the active probes.
-/// No-op in production (no probes installed).
 pub fn record_stage_merge_insert(rows: u64) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.stage_merge_insert_calls.fetch_add(1, Ordering::Relaxed);
@@ -1618,8 +1640,13 @@ pub fn record_stage_merge_insert(rows: u64) {
     });
 }
 
-/// Record one update-only keyed stage whose ids were proven present by merge
-/// classification. No-op when no test or benchmark probe is installed.
+pub fn record_stage_indexed_merge_insert() {
+    let _ = MERGE_WRITE_PROBES.try_with(|p| {
+        p.stage_indexed_merge_insert_calls
+            .fetch_add(1, Ordering::Relaxed);
+    });
+}
+
 pub fn record_stage_known_present_update(rows: u64) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.stage_known_present_update_calls
@@ -1629,9 +1656,6 @@ pub fn record_stage_known_present_update(rows: u64) {
     });
 }
 
-/// Record one join-free, filter-bearing strict insert of `rows` rows against
-/// the active probes. This is distinct from `stage_merge_insert`: both commit
-/// a fenced Lance `Operation::Update`, but only the latter runs a target join.
 pub fn record_stage_fenced_insert(rows: u64) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.stage_fenced_insert_calls.fetch_add(1, Ordering::Relaxed);
@@ -1640,8 +1664,6 @@ pub fn record_stage_fenced_insert(rows: u64) {
     });
 }
 
-/// Record one exact target-absence preflight for a strict insert. No-op when
-/// no test or benchmark probe is installed.
 pub fn record_strict_insert_preflight() {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.strict_insert_preflight_calls
@@ -1649,33 +1671,24 @@ pub fn record_strict_insert_preflight() {
     });
 }
 
-/// Record one successfully staged vector-index artifact build against the
-/// active probes. No-op in production (no probes installed).
 pub fn record_stage_vector_index() {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.stage_vector_index_calls.fetch_add(1, Ordering::Relaxed);
     });
 }
 
-/// Record one table a mutation statement opens. No-op in production.
 pub fn record_mutation_table_open() {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.mutation_table_open_calls.fetch_add(1, Ordering::Relaxed);
     });
 }
 
-/// Record one Blob payload value a reader consumed: a managed value after the
-/// batched managed read returned it, or an external object read. It trails the
-/// managed I/O, which `record_blob_managed_batch_read` marks. No-op in
-/// production (no probes installed).
 pub fn record_blob_payload_read() {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.blob_payload_read_calls.fetch_add(1, Ordering::Relaxed);
     });
 }
 
-/// Record one batched managed Blob read issued. No-op in production (no
-/// probes installed).
 pub fn record_blob_managed_batch_read() {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.blob_managed_batch_read_calls
@@ -1683,8 +1696,6 @@ pub fn record_blob_managed_batch_read() {
     });
 }
 
-/// Record one compaction task of a Blob table and the scanner batch size set
-/// on it. No-op in production (no probes installed).
 pub fn record_compaction_blob_batch(batch_rows: usize) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.compaction_blob_batch_calls
@@ -1694,8 +1705,7 @@ pub fn record_compaction_blob_batch(batch_rows: usize) {
     });
 }
 
-/// Record one external object payload read. Call this alongside the aggregate
-/// Blob read probe at the exact object-store request site.
+/// Call it beside [`record_blob_payload_read`], not instead of it.
 pub fn record_external_blob_payload_read() {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.external_blob_payload_read_calls
@@ -1703,8 +1713,6 @@ pub fn record_external_blob_payload_read() {
     });
 }
 
-/// Record the URI-bearing cells accepted by one bounded external-Blob
-/// admission pass. No-op unless a focused test or benchmark installed probes.
 pub fn record_external_blob_preflight_inputs(inputs: usize) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.external_blob_probe_inputs
@@ -1712,16 +1720,14 @@ pub fn record_external_blob_preflight_inputs(inputs: usize) {
     });
 }
 
-/// Record one metadata request actually issued for a normalized external Blob
-/// object. Counting at the request site keeps fail-fast concurrent preflights
-/// from reporting planned-but-never-polled probes.
+/// Call it at the request site: a preflight that fails fast may never poll a request it
+/// planned.
 pub fn record_external_blob_probe() {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.external_blob_probe_calls.fetch_add(1, Ordering::Relaxed);
     });
 }
 
-/// Record a completed table classifier, independently of its scan strategy.
 pub fn record_completed_merge_classification(lineage: bool) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         let counter = if lineage {
@@ -1765,7 +1771,6 @@ pub fn record_proven_insert_history_read() {
     });
 }
 
-/// Record one full ordered cursor and its requested scanner bounds.
 pub fn record_ordered_cursor_scan(batch_rows: usize, batch_bytes: u64) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.ordered_cursor_scan_calls.fetch_add(1, Ordering::Relaxed);
@@ -1776,9 +1781,6 @@ pub fn record_ordered_cursor_scan(batch_rows: usize, batch_bytes: u64) {
     });
 }
 
-/// Record one bounded hydration take performed by the two-phase ordered merge
-/// cursor, with the measured decoded size of the hydrated chunk. No-op when no
-/// test probe is installed.
 pub fn record_ordered_cursor_hydration(rows: usize, bytes: u64) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.ordered_cursor_hydration_calls
@@ -1792,8 +1794,6 @@ pub fn record_ordered_cursor_hydration(rows: usize, bytes: u64) {
     });
 }
 
-/// Record one projected scalar validation batch before it is charged to the
-/// operation-wide retention budget. No-op when no test probe is installed.
 pub fn record_merge_validation_batch(projected_bytes: u64) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.validation_scan_batches.fetch_add(1, Ordering::Relaxed);
@@ -1802,8 +1802,6 @@ pub fn record_merge_validation_batch(projected_bytes: u64) {
     });
 }
 
-/// Record one raw Lance emission before the proven-insert interval normalizer.
-/// No-op when no test or benchmark probe is installed.
 pub fn record_proven_insert_raw_batch(bytes: u64) {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.proven_insert_raw_batch_calls
@@ -1813,8 +1811,8 @@ pub fn record_proven_insert_raw_batch(bytes: u64) {
     });
 }
 
-/// An explicitly completed diagnostic timing interval. The disabled variant
-/// carries no timestamp, so production performs only the task-local probe.
+/// A running timing interval. Only [`Self::finish`] records it, so a phase that fails
+/// or is cancelled does not count.
 #[must_use = "call finish after the timed phase succeeds"]
 pub struct MergeTimingSpan {
     active: Option<ActiveMergeTimingSpan>,
@@ -1827,8 +1825,6 @@ struct ActiveMergeTimingSpan {
 }
 
 impl MergeTimingSpan {
-    /// Record this interval. Dropping a span without finishing preserves the
-    /// existing success-only behavior for failed or cancelled phases.
     pub fn finish(self) {
         let Some(ActiveMergeTimingSpan {
             phase,
@@ -1845,8 +1841,6 @@ impl MergeTimingSpan {
     }
 }
 
-/// Start one diagnostic merge phase. No clock is read unless a test or
-/// benchmark installed merge probes for this task.
 pub fn start_merge_timing(phase: MergeTimingPhase) -> MergeTimingSpan {
     let active = MERGE_WRITE_PROBES
         .try_with(|probes| ActiveMergeTimingSpan {
@@ -1860,11 +1854,9 @@ pub fn start_merge_timing(phase: MergeTimingPhase) -> MergeTimingSpan {
 
 /// Which version [`open_dataset`] resolves.
 ///
-/// `Latest` re-resolves the dataset's current head (the substrate's cheap
-/// latest-location probe); `At(v)` is a list-free pinned open. The choice is
-/// a correctness decision — strict read-modify-write ops need `Latest`,
-/// snapshot reads need `At(v)` — so it is an explicit parameter of the one
-/// opener rather than a property of which helper a caller happened to reach.
+/// The choice decides correctness: a strict read-modify-write needs `Latest`, which
+/// looks up the current head, and a snapshot read needs `At`, which opens that version
+/// without a listing. So the caller states it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersionResolution {
     Latest,
@@ -1876,9 +1868,11 @@ pub use small_manifest_reads::manifest_scan_dataset;
 mod control_dataset;
 pub use control_dataset::{current_control_dataset, retain_control_dataset};
 
-/// Open a table pin (RFC 0067): a pin without a staged version opens its
-/// target, a staged pin above `last_linear_version` opens its detached
-/// version, and any older pin keeps the v10 twin rule for historical rows.
+/// Open a table pin (RFC 0067). A pin without a staged version opens its target. A
+/// staged pin above `last_linear_version` opens its detached version. An older staged
+/// pin, from a historical row, opens its target when that version carries the pin's
+/// transaction. It opens its staged version when the target carries another transaction
+/// or was never reached.
 pub async fn open_pinned_dataset(
     uri: &str,
     target_version: u64,
@@ -1960,77 +1954,85 @@ pub async fn open_pinned_dataset(
     }
 }
 
-/// THE dataset-open chokepoint. Every engine `Dataset` open routes through
-/// here so three things hold uniformly, on every path:
+/// Open a dataset. Every engine open goes through this module, so each one is counted
+/// (`record_open`) and carries the probe's `wrapper` from its first request;
+/// `Dataset::with_object_store_wrappers` would wrap only a store that is already open.
 ///
-/// 1. `record_open` feeds the per-query cost probes — an open that bypasses
-///    this function is invisible to the cost gates.
-/// 2. The per-query IO `wrapper` (manifest- or table-class) is set via
-///    `ObjectStoreParams` on the builder, so the open itself is counted
-///    (`Dataset::with_object_store_wrappers` only wraps an already-open
-///    store). No wrapper (production) adds nothing.
-/// 3. A caller-provided graph data `Session` warms Lance's metadata/index
-///    caches across data-table opens. When absent (for example a detached
-///    historical snapshot), a fresh zero-cache
-///    control session is attached instead. Every open therefore reuses the
-///    shared object-store registry/client pool without letting mutable control
-///    metadata become stale in a session cache.
+/// A data `session` keeps Lance's metadata and index caches warm across opens. Without
+/// one the open gets a control session that caches nothing, so mutable metadata cannot
+/// go stale in it. Both reuse the process's object-store clients.
 pub async fn open_dataset(
     uri: &str,
     version: VersionResolution,
     session: Option<&Arc<lance::session::Session>>,
     wrapper: Option<Arc<dyn WrappingObjectStore>>,
 ) -> Result<Dataset> {
-    let builder = dataset_builder(uri, version, session, &wrapper).await?;
-    let dataset = builder.load().await.map_err(|error| match error {
-        // Only the two shapes cleanup/drop legitimately leaves behind for a
-        // pinned historical read count as reclaimed history:
-        //   - VersionNotFound: the dataset exists, that version was GC'd.
-        //   - DatasetNotFound: the whole dataset directory is gone (a dropped
-        //     table's history fully GC'd).
-        // A bare NotFound is NOT a cleanup shape: it is a live manifest
-        // referencing a missing object — corruption or an object-store
-        // inconsistency — so it must stay loud rather than be masked as a benign
-        // retention gap (which the change feed would surface as a 410 "reset via
-        // baseline"). Residual: this cannot tell a corrupt CURRENT table's
-        // DatasetNotFound from a legitimately dropped historical table's; that
-        // needs caller context (whether the version is the table's current one),
-        // and the baseline handshake the gap points to still fails loudly on
-        // genuine current-state loss.
-        lance::Error::VersionNotFound { .. } | lance::Error::DatasetNotFound { .. }
-            if matches!(version, VersionResolution::At(_)) =>
-        {
-            OmniError::HistoricalVersionReclaimed {
-                published_dataset_version: match version {
-                    VersionResolution::At(version) => version,
-                    VersionResolution::Latest => 0,
-                },
+    load_recorded(uri, version, session, wrapper)
+        .await?
+        .map_err(|error| match error {
+            // These two mean reclaimed history for a pinned read: cleanup removed the
+            // version, or the whole directory of a dropped table. A bare `NotFound`
+            // does not: a live manifest names a missing object, which is corruption or
+            // a store fault, and the change feed would report it as a harmless
+            // retention gap. One case stays undetected: `DatasetNotFound` for a table
+            // that is still current looks like a dropped one. The baseline the feed
+            // then asks for still fails loudly.
+            lance::Error::VersionNotFound { .. } | lance::Error::DatasetNotFound { .. }
+                if matches!(version, VersionResolution::At(_)) =>
+            {
+                OmniError::HistoricalVersionReclaimed {
+                    published_dataset_version: match version {
+                        VersionResolution::At(version) => version,
+                        VersionResolution::Latest => 0,
+                    },
+                }
             }
-        }
-        error => OmniError::storage(error),
-    })?;
-    if let Some(wrapper) = &wrapper {
-        let store = dataset
-            .object_store(None)
-            .await
-            .map_err(OmniError::storage)?;
-        record_probed_store(wrapper, store);
-    }
-    Ok(dataset)
+            error => OmniError::storage(error),
+        })
 }
 
-/// [`open_dataset`] at the latest version of a dataset that may not exist:
-/// `None` when Lance finds no dataset at `uri`, every other failure as it is.
+/// [`open_dataset`] at exactly `version`, without listing `_versions/`, and with every
+/// Lance failure reported as a storage error. A missing version is not reclaimed
+/// history here: the caller of a control dataset such as `__manifest` already read that
+/// version.
+pub async fn open_dataset_at_version(
+    uri: &str,
+    version: u64,
+    session: Option<&Arc<lance::session::Session>>,
+    wrapper: Option<Arc<dyn WrappingObjectStore>>,
+) -> Result<Dataset> {
+    load_recorded(uri, VersionResolution::At(version), session, wrapper)
+        .await?
+        .map_err(OmniError::storage)
+}
+
+/// [`open_dataset`] at the latest version, or `None` when Lance finds no dataset at
+/// `uri`.
 pub async fn open_dataset_if_present(
     uri: &str,
     session: Option<&Arc<lance::session::Session>>,
     wrapper: Option<Arc<dyn WrappingObjectStore>>,
 ) -> Result<Option<Dataset>> {
-    let builder = dataset_builder(uri, VersionResolution::Latest, session, &wrapper).await?;
+    match load_recorded(uri, VersionResolution::Latest, session, wrapper).await? {
+        Ok(dataset) => Ok(Some(dataset)),
+        Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
+        Err(error) => Err(OmniError::storage(error)),
+    }
+}
+
+/// The one body of every open above. The inner error is Lance's own load failure, which
+/// each caller reports in its own terms. The outer one is a failure to build the open
+/// or to reach the loaded store.
+async fn load_recorded(
+    uri: &str,
+    version: VersionResolution,
+    session: Option<&Arc<lance::session::Session>>,
+    wrapper: Option<Arc<dyn WrappingObjectStore>>,
+) -> Result<std::result::Result<Dataset, lance::Error>> {
+    let builder = dataset_builder(uri, version, session, &wrapper).await?;
     let dataset = match builder.load().await {
         Ok(dataset) => dataset,
-        Err(lance::Error::DatasetNotFound { .. }) => return Ok(None),
-        Err(error) => return Err(OmniError::storage(error)),
+        Err(error) => return Ok(Err(error)),
     };
     if let Some(wrapper) = &wrapper {
         let store = dataset
@@ -2039,11 +2041,9 @@ pub async fn open_dataset_if_present(
             .map_err(OmniError::storage)?;
         record_probed_store(wrapper, store);
     }
-    Ok(Some(dataset))
+    Ok(Ok(dataset))
 }
 
-/// The builder of [`open_dataset`]: the open is recorded, and the session, the
-/// wrapper and the commit handler are attached.
 async fn dataset_builder(
     uri: &str,
     version: VersionResolution,
@@ -2058,8 +2058,8 @@ async fn dataset_builder(
     let session = session
         .cloned()
         .unwrap_or_else(crate::lance_access::control_session);
+    let mut store_params = crate::storage::lance_store_params_for_session(uri, &session)?;
     builder = builder.with_session(session);
-    let mut store_params = crate::storage::lance_store_params_for_uri(uri)?;
     if let Some(wrapper) = wrapper {
         store_params.object_store_wrapper = Some(wrapper.clone());
     }
@@ -2072,7 +2072,6 @@ async fn dataset_builder(
         .with_commit_handler(handler))
 }
 
-/// Per-method call counts for [`CountingStorageAdapter`].
 #[derive(Debug, Default)]
 pub struct StorageReadCounts {
     pub read_text: AtomicU64,
@@ -2120,10 +2119,8 @@ impl StorageReadCounts {
     }
 }
 
-/// Boundary decorator over a [`StorageAdapter`] that counts every method call.
-/// Calls delegate after incrementing. Construct with
-/// [`CountingStorageAdapter::new`] and open an engine via
-/// `Omnigraph::open_with_storage` to count its non-Lance storage IO.
+/// Counts every call of a [`StorageAdapter`] and delegates it. Open an engine on it
+/// with `Omnigraph::open_with_storage` to count its storage IO outside Lance.
 #[derive(Debug)]
 pub struct CountingStorageAdapter {
     inner: Arc<dyn StorageAdapter>,
@@ -2131,9 +2128,8 @@ pub struct CountingStorageAdapter {
 }
 
 impl CountingStorageAdapter {
-    /// Wrap `inner`, returning the adapter and a shared handle to its counts.
-    // Returns the erased `Arc<dyn StorageAdapter>` the engine consumes plus the
-    // counts handle; a bare `Self` would leave the caller unable to read them.
+    /// Returns the erased adapter the engine takes, and the counts, which the caller
+    /// could not reach through it.
     #[allow(clippy::new_ret_no_self)]
     pub fn new(
         inner: Arc<dyn StorageAdapter>,
@@ -2149,6 +2145,15 @@ impl CountingStorageAdapter {
 
 #[async_trait]
 impl StorageAdapter for CountingStorageAdapter {
+    fn binding(&self) -> Option<crate::storage::CapturedStorageBinding> {
+        self.inner.binding()
+    }
+    fn io_scope(&self) -> Option<crate::storage::StorageIoScope> {
+        self.inner.io_scope()
+    }
+    fn read_through_mount(&self) -> Option<crate::storage::ReadThroughMount> {
+        self.inner.read_through_mount()
+    }
     async fn read_text(&self, uri: &str) -> Result<String> {
         self.counts.read_text.fetch_add(1, Ordering::Relaxed);
         self.inner.read_text(uri).await
@@ -2257,6 +2262,25 @@ impl StorageAdapter for CountingStorageAdapter {
     async fn delete_prefix(&self, prefix_uri: &str) -> Result<()> {
         self.counts.mutation_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.delete_prefix(prefix_uri).await
+    }
+}
+
+#[cfg(test)]
+mod overlap_probe_tests {
+    use super::*;
+
+    /// On a busy host every blocking step of a call can be done before it is polled, so
+    /// the call finishes in one poll. These calls do nothing, which is that case at its
+    /// shortest.
+    #[tokio::test]
+    async fn calls_that_finish_in_one_poll_still_count_as_overlapping() {
+        let probes = StageWriteProbes::rendezvous(3);
+        let call = || async { drop(enter_stage_write_probe().await) };
+        with_stage_write_probes(probes.clone(), async {
+            tokio::join!(call(), call(), call(), call())
+        })
+        .await;
+        assert_eq!((probes.entered(), probes.peak_in_flight()), (4, 3));
     }
 }
 

@@ -21,7 +21,7 @@ pub(crate) const RECORD: &str = ".omnigraph-skill.json";
 
 /// Readers ignore record fields they do not know. A change to what `files`
 /// means takes a new format, which older binaries refuse.
-const RECORD_FORMAT: u32 = 1;
+const RECORD_FORMAT: u32 = omnigraph_formats::cli::skill::V1;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct ExportRecord {
@@ -194,7 +194,9 @@ pub(crate) fn export(dir: &Path, force: bool) -> Result<SkillExportOutput> {
     }
 
     let record = ExportRecord {
-        format: RECORD_FORMAT,
+        format: omnigraph_formats::cli::skill::FORMAT
+            .select(omnigraph_formats::Purpose("export"), RECORD_FORMAT)?
+            .number(),
         skill: omnigraph_skill::NAME.to_string(),
         skill_version: skill_version.clone(),
         cli_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -283,11 +285,17 @@ fn read_record(dir: &Path) -> Result<Option<ExportRecord>> {
         _ => return Err(unreadable("not a regular file".to_string())),
     }
     let bytes = fs::read(&target).wrap_err_with(|| format!("read {}", target.display()))?;
+    #[derive(Deserialize)]
+    struct ExportHeader {
+        format: u32,
+    }
+    let header: ExportHeader =
+        serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+    omnigraph_formats::cli::skill::FORMAT
+        .admit(omnigraph_formats::Purpose("export"), header.format)
+        .map_err(|e| unreadable(format!("{e}. Use a compatible Omnigraph build.")))?;
     let record: ExportRecord =
         serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-    if record.format != RECORD_FORMAT {
-        return Err(unreadable(format!("format {}", record.format)));
-    }
     if record.skill != omnigraph_skill::NAME {
         return Err(unreadable(format!(
             "it records the `{}` skill",
@@ -393,6 +401,51 @@ mod tests {
     use super::{is_skill_path, names_current_file};
 
     #[test]
+    fn format_specimen_skill_export() {
+        use super::{RECORD, export, read_record, sha256_hex};
+        use std::fs;
+
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        export(dir, false).unwrap();
+        let path = dir.join(RECORD);
+        let bytes = fs::read(&path).unwrap();
+        let original = crate::local_record::sample(
+            "cli.skill",
+            1,
+            &bytes,
+            "Export the bundled skill to an empty directory",
+            "Recognize the skill and verify the structure of its path and digest map",
+            "skill_version, cli_version, http_contract and files track the bundled release",
+        );
+        let mut current = read_record(dir).unwrap().unwrap();
+        assert_eq!(current.skill_version, super::skill_version().unwrap());
+        assert_eq!(current.cli_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            current.http_contract,
+            omnigraph_api_types::HTTP_API_CONTRACT
+        );
+        assert_eq!(current.files.len(), omnigraph_skill::FILES.len());
+        for file in omnigraph_skill::FILES {
+            assert_eq!(current.files[file.path], sha256_hex(file.contents));
+        }
+        let encode = |record: &super::ExportRecord| {
+            let mut bytes = serde_json::to_vec_pretty(record).unwrap();
+            bytes.push(b'\n');
+            bytes
+        };
+        assert_eq!(encode(&current), bytes);
+        fs::write(path, &original).unwrap();
+        let old = read_record(dir).unwrap().unwrap();
+        assert!(old.files.contains_key(omnigraph_skill::ENTRY));
+        current.skill_version = old.skill_version;
+        current.cli_version = old.cli_version;
+        current.http_contract = old.http_contract;
+        current.files = old.files;
+        assert_eq!(encode(&current), original);
+    }
+
+    #[test]
     fn show_uses_the_supplied_sink_and_only_suppresses_broken_pipe() {
         use std::io::{self, Write};
         struct Fault {
@@ -476,6 +529,19 @@ mod tests {
         paths
     }
 
+    #[test]
+    fn operation_inventory_covers_every_public_command() {
+        use omnigraph_api_types::operations::{CLI_ONLY_OPERATIONS, HTTP_OPERATIONS};
+
+        let inventoried: BTreeSet<String> = HTTP_OPERATIONS
+            .iter()
+            .flat_map(|operation| operation.cli.names.iter().copied())
+            .chain(CLI_ONLY_OPERATIONS.iter().map(|operation| operation.name))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(cli_command_paths(), inventoried);
+    }
+
     fn top_level_commands() -> BTreeSet<String> {
         cli_command_paths()
             .into_iter()
@@ -497,7 +563,6 @@ mod tests {
         &body[..body.find("\n## ").unwrap_or(body.len())]
     }
 
-    /// The contents of the inline code spans in `text`.
     fn code_spans(text: &str) -> Vec<&str> {
         text.split('`').skip(1).step_by(2).collect()
     }
@@ -568,9 +633,7 @@ mod tests {
     /// change fails here until the skill says what `omnigraph version` says.
     #[test]
     fn skill_states_the_storage_formats_this_binary_reports() {
-        let line = crate::commands::local::output::VersionOutput::current()
-            .internal_schema
-            .line();
+        let line = omnigraph_api_types::build::internal_schema_line();
         assert!(
             embedded_text("SKILL.md").contains(&format!("`{line}`")),
             "SKILL.md must state `{line}`, as `omnigraph version` prints it"

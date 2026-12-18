@@ -82,6 +82,7 @@ async fn lowered_tree(accepted: AcceptedPlan, source: &QuerySource<'_>) -> Resul
         catalog: source.catalog,
         graph_index: Arc::new(GraphIndexHandle::none()),
         load: None,
+        planned: Default::default(),
     };
     let lowering = Lowering::new(bound.bound(), &context);
     let lowered = lowering.lower_query(&Pass::default())?;
@@ -258,6 +259,7 @@ fn document_rows(
         physical_plan,
         pipelines,
         statistics,
+        decisions,
         passes,
         validation,
     } = explain;
@@ -299,6 +301,9 @@ fn document_rows(
     }
     if let Some(statistics) = statistics {
         rows.push_field("statistics", statistics)?;
+    }
+    if !decisions.is_empty() {
+        rows.push_field("decisions", decisions)?;
     }
     if let Some(validation) = validation {
         rows.push_field("validation", validation)?;

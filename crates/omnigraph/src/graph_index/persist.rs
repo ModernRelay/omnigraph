@@ -63,15 +63,15 @@ use sha2::Digest as _;
 
 use crate::db::Snapshot;
 use crate::error::{OmniError, Result};
-use crate::storage::{StorageAdapter, storage_for_uri};
+use crate::storage::StorageAdapter;
 
 use super::{CsrIndex, GraphIndex, TypeIndex};
 
-const MAGIC: &[u8; 8] = b"OGCSRIDX";
+const MAGIC: &[u8; 8] = omnigraph_formats::engine::TRAVERSAL_MAGIC;
 
 /// Layout version: v3 stamps include the staged pin and digested section
 /// preludes. A mismatch rebuilds in memory; optimize rewrites the artifact.
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = omnigraph_formats::engine::traversal_index::V3;
 
 /// Section prelude kind bytes (see the module contract).
 const SECTION_DICT: u8 = 1;
@@ -335,11 +335,33 @@ fn serialize(index: &GraphIndex, tables: Vec<TableStamp>) -> Result<Vec<u8>> {
 
     let mut out = Vec::with_capacity(MAGIC.len() + 4 + 8 + header.len() + payload.len());
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    let version = omnigraph_formats::engine::traversal_index::FORMAT
+        .select(omnigraph_formats::Purpose("optimize"), FORMAT_VERSION)
+        .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
+    out.extend_from_slice(&version.number().to_le_bytes());
     out.extend_from_slice(&(header.len() as u64).to_le_bytes());
     out.extend_from_slice(&header);
     out.extend_from_slice(&payload);
     Ok(out)
+}
+
+fn probe_version(bytes: &[u8]) -> Result<omnigraph_formats::FormatVersion> {
+    let prefix = bytes
+        .strip_prefix(MAGIC)
+        .ok_or_else(|| OmniError::manifest("graph index artifact magic mismatch".to_string()))?;
+    let number = prefix
+        .first_chunk::<4>()
+        .ok_or_else(|| OmniError::manifest("missing graph index artifact format".to_string()))?;
+    omnigraph_formats::engine::traversal_index::FORMAT
+        .admit(
+            omnigraph_formats::Purpose("load"),
+            u32::from_le_bytes(*number),
+        )
+        .map_err(|error| {
+            OmniError::manifest(format!(
+                "{error}; run optimize to rebuild the traversal index"
+            ))
+        })
 }
 
 /// Parse the artifact, verify the payload digest, verify every REQUESTED edge
@@ -352,16 +374,11 @@ fn deserialize_verified(
     edge_types: &HashMap<String, (String, String)>,
 ) -> Result<(GraphIndex, Vec<TableStamp>)> {
     let fixed = MAGIC.len() + 4 + 8;
-    if bytes.len() < fixed || &bytes[..MAGIC.len()] != MAGIC {
+    probe_version(bytes)?;
+    if bytes.len() < fixed {
         return Err(OmniError::manifest(
-            "graph index artifact magic mismatch".to_string(),
+            "truncated graph index artifact header".to_string(),
         ));
-    }
-    let version = u32::from_le_bytes(bytes[8..12].try_into().expect("fixed slice"));
-    if version != FORMAT_VERSION {
-        return Err(OmniError::manifest(format!(
-            "graph index artifact format {version} != supported {FORMAT_VERSION}"
-        )));
     }
     let header_len = u64::from_le_bytes(bytes[12..20].try_into().expect("fixed slice"));
     if header_len > MAX_HEADER_BYTES {
@@ -606,29 +623,12 @@ fn decode_body(header: &Header, payload: &[u8]) -> Result<GraphIndex> {
 pub(crate) async fn load(
     snapshot: &Snapshot,
     edge_types: &HashMap<String, (String, String)>,
-    adapter: Option<&dyn StorageAdapter>,
+    adapter: &dyn StorageAdapter,
 ) -> Option<(GraphIndex, Vec<TableStamp>)> {
-    let root = snapshot.root_uri();
-    let uri = artifact_uri(root);
-    // Prefer the caller's adapter (the db's own, possibly instrumented or
-    // injected — a fallback-constructed adapter would bypass IO counting and
-    // any injected configuration); derive one from the root URI only when no
-    // owning adapter exists (the Direct builder).
-    let fallback;
-    let adapter: &dyn StorageAdapter = match adapter {
-        Some(a) => a,
-        None => match storage_for_uri(root) {
-            Ok(a) => {
-                fallback = a;
-                fallback.as_ref()
-            }
-            Err(e) => {
-                tracing::debug!(target: "omnigraph::graph_index", error = %e,
-                    "graph index artifact store unavailable; building in memory");
-                return None;
-            }
-        },
-    };
+    // The owning handle's adapter: an adapter derived from the root URI would
+    // bypass IO counting, any injected configuration and the handle's storage
+    // binding.
+    let uri = artifact_uri(snapshot.root_uri());
     let bytes = match adapter
         .read_bytes_if_exists_bounded(&uri, MAX_ARTIFACT_BYTES)
         .await
@@ -655,29 +655,165 @@ pub(crate) async fn load(
     }
 }
 
-/// Persist `index` (covering `edge_types`) for this snapshot. Called by
-/// `optimize` only (see the module contract). `Ok(None)` when any covered
-/// edge table is absent from the snapshot — a partially-materialized store
-/// has no complete identity to stamp. Errors are the caller's to log; a
-/// failed write costs nothing but the next cold build.
+/// One stamp per covered edge type, sorted; `None` when any covered edge
+/// table is absent from the snapshot, which has then no complete identity to
+/// stamp.
+fn snapshot_stamps(
+    snapshot: &Snapshot,
+    edge_types: &HashMap<String, (String, String)>,
+) -> Option<Vec<TableStamp>> {
+    let mut tables = Vec::with_capacity(edge_types.len());
+    for (edge_name, (from_type, to_type)) in edge_types {
+        tables.push(snapshot_stamp(snapshot, edge_name, from_type, to_type)?);
+    }
+    tables.sort_by(|a, b| a.edge_name.cmp(&b.edge_name));
+    Some(tables)
+}
+
+/// The artifact's URI and bytes for `index` (covering `edge_types`) at this
+/// snapshot; `Ok(None)` when any covered edge table is absent from the
+/// snapshot.
+pub(crate) fn artifact_body(
+    snapshot: &Snapshot,
+    edge_types: &HashMap<String, (String, String)>,
+    index: &GraphIndex,
+) -> Result<Option<(String, Vec<u8>)>> {
+    let Some(tables) = snapshot_stamps(snapshot, edge_types) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        artifact_uri(snapshot.root_uri()),
+        serialize(index, tables)?,
+    )))
+}
+
+/// Persist `index` (covering `edge_types`) for this snapshot in one call.
+/// `Ok(None)` when any covered edge table is absent from the snapshot — a
+/// partially-materialized store has no complete identity to stamp. Tests
+/// only: `optimize`, the one writer (see the module contract), writes
+/// [`artifact_body`] from a task it awaits, so a dropped run cannot drop the
+/// write.
+#[cfg(test)]
 pub(crate) async fn save(
     snapshot: &Snapshot,
     adapter: &dyn StorageAdapter,
     edge_types: &HashMap<String, (String, String)>,
     index: &GraphIndex,
 ) -> Result<Option<String>> {
-    let mut tables = Vec::with_capacity(edge_types.len());
-    for (edge_name, (from_type, to_type)) in edge_types {
-        match snapshot_stamp(snapshot, edge_name, from_type, to_type) {
-            Some(stamp) => tables.push(stamp),
-            None => return Ok(None),
-        }
-    }
-    tables.sort_by(|a, b| a.edge_name.cmp(&b.edge_name));
-    let uri = artifact_uri(snapshot.root_uri());
-    let body = serialize(index, tables)?;
+    let Some((uri, body)) = artifact_body(snapshot, edge_types, index)? else {
+        return Ok(None);
+    };
     adapter.write_bytes(&uri, &body).await?;
     Ok(Some(uri))
+}
+
+/// The bytes `serialize` writes for `edge_types` at this snapshot before any
+/// edge: the 20-byte prefix, every section prelude, one extra `u32` per offset
+/// array, and the header. The first value has the header's count and length
+/// fields at their shortest, a lower bound on the object; the second at their
+/// widest, a safe start for [`ArtifactCount`]. `None` when any covered edge
+/// table is absent.
+pub(crate) fn fixed_bytes(
+    snapshot: &Snapshot,
+    edge_types: &HashMap<String, (String, String)>,
+) -> Result<Option<(u64, u64)>> {
+    let Some(tables) = snapshot_stamps(snapshot, edge_types) else {
+        return Ok(None);
+    };
+    fixed_bytes_for(&tables).map(Some)
+}
+
+fn fixed_bytes_for(tables: &[TableStamp]) -> Result<(u64, u64)> {
+    let mut type_names = tables
+        .iter()
+        .flat_map(|table| [table.from_type.as_str(), table.to_type.as_str()])
+        .collect::<Vec<_>>();
+    type_names.sort_unstable();
+    type_names.dedup();
+    let mut fixed = (MAGIC.len() + 4 + 8) as u64;
+    for name in &type_names {
+        fixed += 1 + 4 + name.len() as u64;
+    }
+    for table in tables {
+        let stamp_json = serde_json::to_vec(table).map_err(|e| {
+            OmniError::manifest(format!("graph index artifact stamp serialize: {e}"))
+        })?;
+        // The prelude, then the extra offset entry of the CSR and the CSC.
+        fixed += 1 + 4 + table.edge_name.len() as u64 + 4 + stamp_json.len() as u64 + 2 * 4;
+    }
+    let header = |field: u64| -> Result<u64> {
+        serde_json::to_vec(&Header {
+            tables: tables.to_vec(),
+            payload_sha256_b64: base64::engine::general_purpose::STANDARD.encode([0u8; 32]),
+            dicts: type_names
+                .iter()
+                .map(|name| DictMeta {
+                    type_name: (*name).to_string(),
+                    count: field,
+                    len: field,
+                })
+                .collect(),
+            adjacencies: tables
+                .iter()
+                .map(|table| AdjMeta {
+                    edge_name: table.edge_name.clone(),
+                    lens: [field; 4],
+                })
+                .collect(),
+        })
+        .map(|header| header.len() as u64)
+        .map_err(|e| OmniError::manifest(format!("graph index artifact header serialize: {e}")))
+    };
+    Ok((fixed + header(0)?, fixed + header(u64::MAX)?))
+}
+
+/// A running upper bound on the artifact a counting build would write. It
+/// starts at the fixed bytes with the widest header and only grows: each new
+/// id of a node type adds its dictionary entry and one `u32` in every CSR
+/// offset array whose source type it is and every CSC offset array whose
+/// destination type it is; each edge adds its two targets.
+pub(crate) struct ArtifactCount {
+    counted: u64,
+    limit: u64,
+    per_id: HashMap<String, u64>,
+}
+
+impl ArtifactCount {
+    pub(crate) fn new(
+        fixed_widest: u64,
+        limit: u64,
+        edge_types: &HashMap<String, (String, String)>,
+    ) -> Self {
+        let mut per_id = HashMap::new();
+        for (from_type, to_type) in edge_types.values() {
+            *per_id.entry(from_type.clone()).or_insert(0) += 4;
+            *per_id.entry(to_type.clone()).or_insert(0) += 4;
+        }
+        Self {
+            counted: fixed_widest,
+            limit,
+            per_id,
+        }
+    }
+
+    pub(crate) fn add_ids(&mut self, type_name: &str, ids: &[String]) {
+        let widen = self.per_id.get(type_name).copied().unwrap_or(0);
+        for id in ids {
+            self.counted = self.counted.saturating_add(4 + id.len() as u64 + widen);
+        }
+    }
+
+    pub(crate) fn add_edges(&mut self, edges: u64) {
+        self.counted = self.counted.saturating_add(edges.saturating_mul(8));
+    }
+
+    pub(crate) fn passed(&self) -> bool {
+        self.counted > self.limit
+    }
+
+    pub(crate) fn counted(&self) -> u64 {
+        self.counted
+    }
 }
 
 #[cfg(test)]
@@ -730,13 +866,68 @@ mod tests {
         }
     }
 
+    /// The pre-check's lower bound and the counting build's bound bracket the
+    /// bytes `serialize` writes.
+    #[test]
+    fn size_bounds_bracket_the_serialized_artifact() {
+        let index = sample_index();
+        let tables = vec![sample_stamp()];
+        let actual = serialize(&index, tables.clone()).unwrap().len() as u64;
+        let (shortest, widest) = fixed_bytes_for(&tables).unwrap();
+        let edges = 3;
+        assert!(
+            shortest + 8 * edges <= actual,
+            "{shortest} + edges vs {actual}"
+        );
+        let mut edge_types = HashMap::new();
+        edge_types.insert(
+            "Knows".to_string(),
+            ("Person".to_string(), "Person".to_string()),
+        );
+        let mut count = ArtifactCount::new(widest, u64::MAX, &edge_types);
+        count.add_ids("Person", index.parts().0["Person"].ids());
+        count.add_edges(edges);
+        assert!(actual <= count.counted(), "{actual} vs {}", count.counted());
+        // Exact apart from the header's count and length digits.
+        let digits = 19 * (2 + 4);
+        assert!(
+            count.counted() - actual <= digits,
+            "{}",
+            count.counted() - actual
+        );
+    }
+
     /// Header/payload halves round-trip. Stamp verification against a live
     /// snapshot rides the integration tests in `tests/integration/traversal_adaptive.rs`.
     #[test]
     fn artifact_round_trips_binary() {
         let index = sample_index();
-        let bytes = serialize(&index, vec![sample_stamp()]).unwrap();
+        let emitted = serialize(&index, vec![sample_stamp()]).unwrap();
+        let bytes = crate::specimen::specimen(
+            omnigraph_formats::engine::traversal_index::FORMAT.id,
+            FORMAT_VERSION,
+            "csr-current.bin",
+            &emitted,
+            crate::specimen::Description {
+                input: "Person nodes a, b and c. Knows edges a to b, b to c and a to c. Table 1:2 at version 7 with a staged pin and etag-1.",
+                expected: "The stamped Knows adjacency contains b and c as neighbors of a, and a and b as predecessors of c.",
+                varying: "none",
+            },
+        );
+        assert_eq!(emitted, bytes);
         assert_eq!(&bytes[..8], MAGIC);
+        assert_eq!(probe_version(&bytes).unwrap().number(), FORMAT_VERSION);
+        for size in 0..12 {
+            assert!(probe_version(&bytes[..size]).is_err());
+        }
+        let mut future = bytes[..12].to_vec();
+        future[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(
+            probe_version(&future)
+                .unwrap_err()
+                .to_string()
+                .contains("graph.traversal_index")
+        );
 
         let fixed = MAGIC.len() + 4 + 8;
         let header_len = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
@@ -746,6 +937,12 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(payload)),
             header.payload_sha256_b64,
         );
+
+        let decoded = decode_body(&header, payload).unwrap();
+        verify_stamped_adjacencies(&header, &decoded).unwrap();
+        assert_eq!(decoded.type_index("Person").unwrap().ids(), ["a", "b", "c"]);
+        assert_eq!(decoded.csr("Knows").unwrap().neighbors(0), [1, 2]);
+        assert_eq!(decoded.csc("Knows").unwrap().neighbors(2), [1, 0]);
 
         // Rebuild through the section walk (bypassing the snapshot-stamp
         // check, which needs a live snapshot).

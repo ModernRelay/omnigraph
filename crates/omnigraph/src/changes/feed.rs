@@ -10,8 +10,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use omnigraph_compiler::settings::ChangeLineage;
+
 use super::enumerate::{
-    self, CommitEnumeration, ContinuationKey, PageBudget, enumerate_commit_changes,
+    self, ChangeDiscovery, CommitEnumeration, ContinuationKey, PageBudget, enumerate_commit_changes,
 };
 use super::model::{
     CHANGE_FEED_DEFAULT_COMMITS_PER_POLL, CHANGE_FEED_MAX_COMMITS_PER_POLL,
@@ -23,9 +25,9 @@ use super::token::{
     self, BranchScopeV1, FEED_PURPOSE, FeedCursorV1, FeedPageTokenV1, KIND_FEED_CURSOR,
     KIND_FEED_PAGE, cursor_rejected,
 };
-use crate::db::Snapshot;
 use crate::db::commit_graph::Lineage;
-use crate::db::manifest::{CommitBuffer, HistoryRecord, ManifestCoordinator, history};
+use crate::db::manifest::{CommitBuffer, HistoryRecord, history};
+use crate::db::{ReadCheck, Snapshot};
 use crate::error::{OmniError, Result};
 use crate::table_store::TableStore;
 
@@ -108,7 +110,7 @@ struct FeedScope {
 impl FeedScope {
     fn mint_cursor(&self, after_commit_id: &str) -> Result<String> {
         token::encode_token(&FeedCursorV1 {
-            version: token::TOKEN_VERSION,
+            version: token::output_version(KIND_FEED_CURSOR)?,
             kind: KIND_FEED_CURSOR.to_string(),
             graph_identity: self.graph_identity.clone(),
             genesis_commit_id: self.genesis.clone(),
@@ -128,7 +130,7 @@ impl FeedScope {
         key: &ContinuationKey,
     ) -> Result<String> {
         token::encode_token(&FeedPageTokenV1 {
-            version: token::TOKEN_VERSION,
+            version: token::output_version(KIND_FEED_PAGE)?,
             kind: KIND_FEED_PAGE.to_string(),
             graph_identity: self.graph_identity.clone(),
             genesis_commit_id: self.genesis.clone(),
@@ -222,6 +224,8 @@ pub(crate) async fn poll(
     graph_identity: &str,
     cut: &ChangeFeedCut,
     request: &ChangeFeedRequest,
+    can_read: &mut ReadCheck<'_>,
+    lineage: ChangeLineage,
 ) -> Result<ChangeFeedPage> {
     let max_changes = request
         .max_changes
@@ -288,13 +292,9 @@ pub(crate) async fn poll(
     let mut budget = PageBudget::new(max_changes, max_bytes);
     let mut blocks: Vec<GraphChangeBlock> = Vec::new();
     let mut after_completed = position.after_commit_id.clone();
-    let mut snapshots = PollSnapshots::read(root_uri, cut, &after_completed, &chain).await?;
-    let mut parent_snapshot = snapshots.of(&after_completed).await?;
+    let mut opened = None;
 
     for (index, commit_id) in chain.iter().enumerate() {
-        let commit = cut.lineage.get_commit(commit_id).ok_or_else(|| {
-            OmniError::manifest_internal(format!("lineage is missing commit '{commit_id}'"))
-        })?;
         let boundary_stop =
             |blocks: Vec<GraphChangeBlock>, after: &str| -> Result<ChangeFeedPage> {
                 Ok(ChangeFeedPage {
@@ -314,6 +314,31 @@ pub(crate) async fn poll(
             return boundary_stop(blocks, &after_completed);
         }
 
+        // The requested branch can inherit history from several other
+        // branches. Authorize before opening the first parent or deriving a
+        // diff, which can itself reveal a schema boundary or a history gap.
+        let commit = cut.lineage.get_commit(commit_id).ok_or_else(|| {
+            OmniError::manifest_internal(format!("lineage is missing commit '{commit_id}'"))
+        })?;
+        let authored = commit.graph_branch.as_deref().unwrap_or("main");
+        if !can_read(authored) {
+            if blocks.is_empty() {
+                return Err(OmniError::Policy(format!(
+                    "reading this change feed requires read on branch '{authored}'"
+                )));
+            }
+            return boundary_stop(blocks, &after_completed);
+        }
+
+        let (snapshots, parent_snapshot) = match &mut opened {
+            Some(pair) => pair,
+            None => {
+                let mut snapshots =
+                    PollSnapshots::read(root_uri, cut, &after_completed, &chain).await?;
+                let parent = snapshots.of(&after_completed).await?;
+                opened.insert((snapshots, parent))
+            }
+        };
         let child_snapshot = match snapshots.of(commit_id).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -335,10 +360,11 @@ pub(crate) async fn poll(
         let mut changes: Vec<GraphEntityChange> = Vec::new();
         let outcome = enumerate_commit_changes(
             store,
-            &parent_snapshot,
+            parent_snapshot,
             &child_snapshot,
             graph_identity,
             commit_id,
+            ChangeDiscovery::for_commit(lineage, commit),
             &request.scope,
             resume.as_ref(),
             &mut budget,
@@ -350,7 +376,7 @@ pub(crate) async fn poll(
             Ok(CommitEnumeration::Complete) => {
                 blocks.push(GraphChangeBlock { cause, changes });
                 after_completed = commit_id.clone();
-                parent_snapshot = child_snapshot;
+                *parent_snapshot = child_snapshot;
             }
             Ok(CommitEnumeration::Truncated(key)) => {
                 let page_token = scope.mint_page_token(
@@ -450,6 +476,8 @@ struct PollSnapshots<'a> {
     settled: HashMap<String, HistoryRecord>,
     /// The native refs this poll has proven live.
     live: HashSet<String>,
+    /// The retired native refs this poll opened by exact commit.
+    retired: HashSet<String>,
 }
 
 impl<'a> PollSnapshots<'a> {
@@ -469,12 +497,13 @@ impl<'a> PollSnapshots<'a> {
             cut,
             settled,
             live: HashSet::new(),
+            retired: HashSet::new(),
         })
     }
 
     /// The graph as of `commit_id`: the cut's snapshot for its head, else the
     /// `table` rows of the commit's record, from the cut's buffer or from
-    /// `__history`. Refused once the incarnation that wrote it is not live.
+    /// `__history`. A retired incarnation opens by its exact commit.
     async fn of(&mut self, commit_id: &str) -> Result<Snapshot> {
         let (commit, snapshot) = if commit_id == self.cut.head {
             (
@@ -486,7 +515,8 @@ impl<'a> PollSnapshots<'a> {
                 .cut
                 .buffer
                 .record_of(buffered, &self.cut.head_record.tables);
-            let snapshot = Snapshot::wrap(record.snapshot(self.root_uri)?);
+            let snapshot =
+                Snapshot::wrap(record.snapshot(self.root_uri, &self.cut.control_session)?);
             (record.commit, snapshot)
         } else {
             let record = self.settled.remove(commit_id).ok_or_else(|| {
@@ -495,19 +525,40 @@ impl<'a> PollSnapshots<'a> {
                      `__history` does not hold its record"
                 ))
             })?;
-            let snapshot = Snapshot::wrap(record.snapshot(self.root_uri)?);
+            let snapshot =
+                Snapshot::wrap(record.snapshot(self.root_uri, &self.cut.control_session)?);
             (record.commit, snapshot)
         };
         if let Some(native) = &commit.native_branch
             && !self.live.contains(native)
+            && !self.retired.contains(native)
         {
-            ManifestCoordinator::ensure_incarnation_live(
+            // One door: a retired incarnation opens by its exact commit while
+            // the polled branch, still the incarnation this cut captured,
+            // reaches it.
+            let retired = Box::pin(crate::db::graph_coordinator::admit_commit(
                 self.root_uri,
                 &self.cut.control_session,
                 &commit,
-            )
+                crate::db::graph_coordinator::Retention::PolledBranch {
+                    branch: self.cut.branch.as_deref(),
+                    witness: &self.cut.witness,
+                },
+                commit_id,
+            ))
             .await?;
-            self.live.insert(native.clone());
+            if retired {
+                self.retired.insert(native.clone());
+            } else {
+                self.live.insert(native.clone());
+            }
+        }
+        if commit
+            .native_branch
+            .as_ref()
+            .is_some_and(|native| self.retired.contains(native))
+        {
+            return Ok(snapshot.retired_incarnation());
         }
         Ok(snapshot)
     }

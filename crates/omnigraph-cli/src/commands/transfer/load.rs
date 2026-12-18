@@ -1,9 +1,11 @@
 //! Graph-batch loading. Source reads and backend-specific limits stay in GraphClient.
-use super::{CliLoadMode, LoadArgs, TransferScope};
-use crate::client::{self, GraphClient};
-use crate::helpers::{confirm_destructive, resolve_branch, write_target};
+use super::args::CliOnError;
+use super::{LoadArgs, TransferScope};
+use crate::client::{self, GraphClient, LoadRequestOptions};
+use crate::helpers::{confirm_destructive, resolve_branch};
 use crate::output::{write_json, write_load_human};
 use color_eyre::eyre::Result;
+use omnigraph::loader::LoadMode;
 use omnigraph::settings::{SettingId, SettingValue};
 use std::io::Write;
 use std::path::PathBuf;
@@ -13,71 +15,57 @@ pub(crate) struct LoadOperation {
     pub branch: String,
     pub from: Option<String>,
     pub data: PathBuf,
-    pub mode: CliLoadMode,
+    pub mode: LoadMode,
     pub settings: Vec<(SettingId, SettingValue)>,
+    pub options: LoadRequestOptions,
     pub json: bool,
 }
 
 pub(crate) async fn run_load(
     args: LoadArgs,
     scope: TransferScope<'_>,
-    managed_client: Option<GraphClient>,
+
     input: &mut crate::input::Input<'_>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<()> {
     let LoadArgs {
-        uri,
         data,
         branch,
         from,
         mode,
         settings,
+        check,
+        on_error,
+        max_rejected,
         json,
     } = args;
     let settings = client::parse_set_flags(&settings)?;
-    let client = match managed_client {
-        Some(client) => client,
-        None => {
-            GraphClient::resolve_with_policy(
-                scope.operator,
-                scope.capability,
-                scope.server,
-                scope.graph,
-                uri,
-                scope.actor,
-                scope.profile,
-                scope.store,
-                stderr,
-            )
-            .await?
-        }
-    };
+    let skip_max = (on_error == CliOnError::Skip).then_some(max_rejected);
+    let client = GraphClient::from_target(
+        scope.operator,
+        scope.target,
+        scope.graph,
+        scope.actor,
+        stderr,
+    )
+    .await?;
     let operation = LoadOperation {
         branch: resolve_branch(branch, None, "main"),
         from,
         data,
         mode,
         settings,
+        options: LoadRequestOptions { check, skip_max },
         json,
     };
-    execute_load(
-        &client,
-        operation,
-        scope.yes,
-        scope.quiet,
-        input,
-        stdout,
-        stderr,
-    )
-    .await
+    execute_load(&client, operation, scope.yes, input, stdout, stderr).await
 }
 
 pub(crate) async fn execute_load(
     client: &GraphClient,
     operation: LoadOperation,
     yes: bool,
-    quiet: bool,
     input: &mut crate::input::Input<'_>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -88,9 +76,11 @@ pub(crate) async fn execute_load(
         data,
         mode,
         settings,
+        options,
         json,
     } = operation;
-    if matches!(mode, CliLoadMode::Overwrite) {
+    // A check writes nothing, so even an overwrite needs no confirmation.
+    if matches!(mode, LoadMode::Overwrite) && !options.check {
         confirm_destructive(
             "load --mode overwrite",
             client.uri(),
@@ -100,21 +90,21 @@ pub(crate) async fn execute_load(
             stderr,
         )?;
     }
-    write_target(quiet, "load", client.uri(), client.is_remote(), stderr)?;
     let payload = client
-        .load(
+        .load_with_options(
             &branch,
             from.as_deref(),
             &data.to_string_lossy(),
             mode,
             &settings,
+            options,
             stderr,
         )
         .await?;
     if json {
         write_json(&payload, stdout)?;
     } else {
-        write_load_human(&payload, stdout)?;
+        write_load_human(client.uri(), &payload, stdout)?;
     }
     Ok(())
 }

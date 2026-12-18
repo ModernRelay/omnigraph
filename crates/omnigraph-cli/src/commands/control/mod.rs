@@ -10,6 +10,7 @@ use crate::app::Completion;
 use crate::client::GraphClient;
 use crate::helpers::graph_resource_id_for_selection;
 use crate::operator;
+use crate::targets::TargetBinding;
 
 mod args;
 mod output;
@@ -19,14 +20,12 @@ use output::{
     QueriesIssue, QueriesListItem, QueriesListOutput, QueriesParam, QueriesValidateOutput,
 };
 
-/// Only the existing global arguments consumed by these control tools.
+/// Captured target and explicit graph filter for applied control tools.
 #[derive(Clone, Copy)]
 pub(crate) struct ControlScope<'a> {
-    pub operator: &'a operator::InvocationConfig,
-    pub cluster: Option<&'a str>,
-    pub profile: Option<&'a str>,
-    pub graph: Option<&'a str>,
-    pub server: Option<&'a str>,
+    pub(crate) operator: &'a operator::InvocationConfig,
+    pub(crate) target: &'a crate::targets::ResolvedTarget,
+    pub(crate) graph: Option<&'a str>,
 }
 
 pub(crate) async fn run_queries(
@@ -35,19 +34,27 @@ pub(crate) async fn run_queries(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<Completion> {
-    let cluster = require_cluster_scope(
-        scope.operator,
-        scope.cluster,
-        scope.profile,
-        "queries",
-        stderr,
-    )?;
+    // A server answers for one graph: `--json` prints the route's body.
+    if let (
+        QueriesCommand::List { json },
+        TargetBinding::Server { .. } | TargetBinding::Managed(_),
+    ) = (&command, &scope.target.binding)
+    {
+        let client =
+            GraphClient::from_target(scope.operator, scope.target, scope.graph, None, stderr)
+                .await?;
+        let catalog = client.list_queries().await?;
+        output::write_queries_catalog(&catalog, *json, stdout)?;
+        return Ok(Completion::success());
+    }
+    crate::scope::direct_root_uri(scope.target)?;
+    let binding = crate::scope::capture_storage_binding(scope.target)?;
     match command {
         QueriesCommand::Validate { json } => {
-            return execute_queries_validate(&cluster, scope.graph, json, stdout).await;
+            return execute_queries_validate(&binding, scope.graph, json, stdout).await;
         }
         QueriesCommand::List { json } => {
-            execute_queries_list(&cluster, scope.graph, json, stdout).await?;
+            execute_queries_list(&binding, scope.graph, json, stdout).await?;
         }
     }
     Ok(Completion::success())
@@ -59,38 +66,98 @@ pub(crate) async fn run_policy(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<Completion> {
-    // Policy tooling sources the Cedar bundle(s) from the cluster's
-    // applied policies (RFC-011): --cluster <dir>, + the global --graph
-    // to pick a graph's bundle when several apply.
-    let cluster = require_cluster_scope(
-        scope.operator,
-        scope.cluster,
-        scope.profile,
-        "policy",
-        stderr,
-    )?;
+    let cluster = crate::scope::direct_root_uri(scope.target)?;
+    let binding = crate::scope::capture_storage_binding(scope.target)?;
     let graph = scope.graph;
     let graph_id = match graph {
         Some(id) => graph_resource_id_for_selection(Some(id), ""),
         None => graph_resource_id_for_selection(None, "default"),
     };
-    let policies = read_cluster_policies(&cluster).await?;
+    let snapshot = read_serving_snapshot_or_report(&binding).await?;
+    let bundles = PolicyBundles::select(cluster, &snapshot, graph)?;
     match command {
         PolicyCommand::Validate {} => {
-            let bundle = select_cluster_policy(&cluster, &policies, graph)?;
-            let engine = PolicyEngine::load_graph_from_source(&bundle.source, &graph_id)?;
-            writeln!(
-                stdout,
-                "policy valid: bundle '{}' [{} actors]",
-                bundle.name,
-                engine.known_actor_count()
-            )?;
+            if bundles.graph.is_none() && bundles.cluster.is_none() {
+                bail!("{}", bundles.missing_any());
+            }
+            if let Some(bundle) = bundles.graph {
+                let engine = PolicyEngine::load_graph_from_source(&bundle.source, &graph_id)?;
+                write_policy_valid(bundle, &engine, stdout)?;
+                // The catalogue has no branches, even when it shares a bundle
+                // with a graph that does.
+                let has_branches = policy_graphs(bundle).any(|id| {
+                    id != omnigraph::catalogue::CATALOGUE_SCOPE && graph.is_none_or(|g| g == id)
+                });
+                if has_branches {
+                    for warning in engine.implicit_transfer_scopes() {
+                        writeln!(stderr, "warning: {warning}")?;
+                    }
+                    for batch in engine.indirect_reads_by_actor() {
+                        match batch {
+                            Ok(findings) => {
+                                for finding in findings {
+                                    writeln!(stderr, "warning: {finding}")?;
+                                }
+                            }
+                            Err(error) => writeln!(
+                                stderr,
+                                "warning: could not check for indirect reads ({error})"
+                            )?,
+                        }
+                    }
+                }
+            }
+            if let Some(bundle) = bundles.cluster {
+                let engine = PolicyEngine::load_cluster_from_source(&bundle.source)?;
+                write_policy_valid(bundle, &engine, stdout)?;
+                match engine
+                    .escalations()
+                    .and_then(|edits| engine.infrastructure_trust().map(|trust| (edits, trust)))
+                {
+                    Ok((edits, trust)) => {
+                        for finding in edits {
+                            writeln!(stderr, "info: {finding}")?;
+                        }
+                        for finding in trust {
+                            writeln!(stderr, "info: {finding}")?;
+                        }
+                    }
+                    Err(error) => writeln!(
+                        stderr,
+                        "warning: could not check administrative grants ({error})"
+                    )?,
+                }
+            }
         }
         PolicyCommand::Test { tests } => {
-            let bundle = select_cluster_policy(&cluster, &policies, graph)?;
-            let engine = PolicyEngine::load_graph_from_source(&bundle.source, &graph_id)?;
             let tests = PolicyTestConfig::load(&tests)?;
-            engine.run_tests(&tests)?;
+            // Each case runs against the bundle that owns its action, as a
+            // server asks that bundle for the request.
+            let (graph_cases, cluster_cases): (Vec<_>, Vec<_>) = tests
+                .cases
+                .iter()
+                .cloned()
+                .partition(|case| scope_of(case.action) == PolicyScope::Graph);
+            let mut failures = Vec::new();
+            for (scope, cases) in [
+                (PolicyScope::Graph, graph_cases),
+                (PolicyScope::Cluster, cluster_cases),
+            ] {
+                if cases.is_empty() {
+                    continue;
+                }
+                let engine = bundles.engine(scope, &graph_id)?;
+                let subset = PolicyTestConfig {
+                    version: tests.version,
+                    cases,
+                };
+                if let Err(error) = engine.run_tests(&subset) {
+                    failures.push(error.to_string());
+                }
+            }
+            if !failures.is_empty() {
+                bail!("{}", failures.join("\n"));
+            }
             writeln!(stdout, "policy tests passed: {} cases", tests.cases.len())?;
         }
         PolicyCommand::Explain {
@@ -99,8 +166,7 @@ pub(crate) async fn run_policy(
             branch,
             target_branch,
         } => {
-            let bundle = select_cluster_policy(&cluster, &policies, graph)?;
-            let engine = PolicyEngine::load_graph_from_source(&bundle.source, &graph_id)?;
+            let engine = bundles.engine(scope_of(action), &graph_id)?;
             let request = PolicyRequest {
                 action,
                 branch,
@@ -113,31 +179,31 @@ pub(crate) async fn run_policy(
     Ok(Completion::success())
 }
 
+fn write_policy_valid(
+    bundle: &omnigraph_cluster::ServingPolicy,
+    engine: &PolicyEngine,
+    stdout: &mut dyn Write,
+) -> Result<()> {
+    writeln!(
+        stdout,
+        "policy valid: bundle '{}' [{} actors]",
+        bundle.name,
+        engine.known_actor_count()
+    )?;
+    Ok(())
+}
+
 pub(crate) async fn run_graphs(
     command: GraphsCommand,
     scope: ControlScope<'_>,
-    managed_data: Option<GraphClient>,
+
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<Completion> {
     match command {
         GraphsCommand::List { json, discovery } => {
-            let (client, discovery) = if let Some(client) = managed_data {
-                (client, true)
-            } else {
-                // Explicit operator addressing retains the legacy catalog
-                // unless discovery is explicitly requested. Token bytes do
-                // not choose configuration or change static-token behavior.
-                (
-                    GraphClient::resolve_registry(
-                        scope.operator,
-                        scope.server,
-                        scope.profile,
-                        stderr,
-                    )?,
-                    discovery,
-                )
-            };
+            let client =
+                GraphClient::registry_from_target(scope.operator, scope.target, stderr).await?;
             if discovery {
                 let payload = client.discover_graphs().await?;
                 output::write_graphs_discovery(&payload, json, stdout)?;
@@ -150,123 +216,146 @@ pub(crate) async fn run_graphs(
     Ok(Completion::success())
 }
 
-/// Resolve the cluster for a control-plane tooling command (`policy`,
-/// `queries`) from `--cluster`. A configured name (`clusters:` in operator
-/// config) is rewritten to its root; a literal dir / `s3://`/`az://`/`file://` root is
-/// passed through. A `--profile`/`OMNIGRAPH_PROFILE` cluster binding also
-/// resolves here when `--cluster` is absent. No omnigraph.yaml.
-fn require_cluster_scope(
-    input: &operator::InvocationConfig,
-    cluster: Option<&str>,
-    profile: Option<&str>,
-    command: &str,
-    stderr: &mut dyn Write,
-) -> Result<String> {
-    let op = input.get(stderr)?;
-    let resolve_name = |name: &str| {
-        op.cluster_root(name)
-            .map(str::to_string)
-            .unwrap_or_else(|| name.to_string())
-    };
-    if let Some(cluster) = cluster {
-        return Ok(resolve_name(cluster));
-    }
-    // A cluster profile (flag, else OMNIGRAPH_PROFILE) binds the cluster too.
-    let profile_name = profile.or_else(|| input.profile().filter(|name| !name.is_empty()));
-    if let Some(name) = profile_name {
-        let profile = op.profile(name).ok_or_else(|| {
-            color_eyre::eyre::eyre!("unknown profile '{name}' (not defined under `profiles:`)")
-        })?;
-        if let crate::operator::ScopeBinding::Cluster(cluster) = profile.binding(name)? {
-            return Ok(resolve_name(&cluster));
-        }
-    }
-    bail!(
-        "`{command}` needs a cluster — pass --cluster <dir|uri> (or a name from `clusters:` \
-         in ~/.omnigraph/config.yaml), or select a cluster profile"
-    )
-}
-
 /// Read a cluster's serving snapshot for a control-plane tooling command,
 /// flattening the readiness `Diagnostic` list into one loud error. The single
 /// snapshot entry point for `policy`/`queries` so the not-servable message stays
 /// identical across them.
 async fn read_serving_snapshot_or_report(
-    cluster: &str,
+    binding: &omnigraph::storage::CapturedStorageBinding,
 ) -> Result<omnigraph_cluster::ServingSnapshot> {
-    let diagnostic_cluster = omnigraph::storage::redacted_storage_uri(cluster);
-    let snapshot = if cluster.contains("://") {
-        omnigraph_cluster::read_serving_snapshot_from_storage(cluster).await
-    } else {
-        omnigraph_cluster::read_serving_snapshot(cluster).await
-    };
-    snapshot.map_err(|diagnostics| {
-        color_eyre::eyre::eyre!(
-            "cluster `{diagnostic_cluster}` is not servable:\n  {}",
-            diagnostics
-                .iter()
-                .map(|d| d.message.clone())
-                .collect::<Vec<_>>()
-                .join("\n  ")
-        )
-    })
+    omnigraph_cluster::read_serving_snapshot_with_binding(binding)
+        .await
+        .map_err(|diagnostics| not_servable(binding, &diagnostics))
 }
 
-/// Resolve the Cedar policy bundle(s) for a `--cluster` policy-tooling command
-/// (RFC-011). Sources the applied policies from the cluster's serving snapshot;
-/// each `ServingPolicy` carries its `source` (digest-verified content) and the
-/// scopes it `applies_to` (`cluster` | `graph.<id>`). The optional `graph`
-/// selects a graph's bundle when several apply.
-async fn read_cluster_policies(cluster: &str) -> Result<Vec<omnigraph_cluster::ServingPolicy>> {
-    Ok(read_serving_snapshot_or_report(cluster).await?.policies)
-}
-
-/// Pick the single policy bundle that applies to the selection. With `--graph`,
-/// the bundle bound to `graph.<id>` (or the cluster-wide one); without it, the
-/// sole bundle if there's exactly one. Ambiguity or absence is a loud error.
-fn select_cluster_policy<'p>(
-    cluster: &str,
-    policies: &'p [omnigraph_cluster::ServingPolicy],
-    graph: Option<&str>,
-) -> Result<&'p omnigraph_cluster::ServingPolicy> {
-    if let Some(graph_id) = graph {
-        let graph_ref = format!("graph.{graph_id}");
-        let matching: Vec<&omnigraph_cluster::ServingPolicy> = policies
+/// The one loud error for a cluster the serving snapshot reader refused:
+/// every readiness diagnostic, under the redacted root.
+pub(crate) fn not_servable(
+    binding: &omnigraph::storage::CapturedStorageBinding,
+    diagnostics: &[omnigraph_cluster::Diagnostic],
+) -> color_eyre::Report {
+    color_eyre::eyre::eyre!(
+        "cluster `{}` is not servable:\n  {}",
+        omnigraph::storage::redacted_storage_uri(binding.uri()),
+        diagnostics
             .iter()
-            .filter(|p| {
-                p.applies_to
+            .map(|d| d.message.clone())
+            .collect::<Vec<_>>()
+            .join("\n  ")
+    )
+}
+
+/// The scope whose bundle answers an action: the graph's bundle for a graph
+/// action, the `cluster` bundle for `graph_list` and cluster actions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PolicyScope {
+    Graph,
+    Cluster,
+}
+
+fn scope_of(action: omnigraph_policy::PolicyAction) -> PolicyScope {
+    match action.resource_kind() {
+        omnigraph_policy::PolicyResourceKind::Graph => PolicyScope::Graph,
+        omnigraph_policy::PolicyResourceKind::Server
+        | omnigraph_policy::PolicyResourceKind::Cluster => PolicyScope::Cluster,
+    }
+}
+
+fn policy_graphs(bundle: &omnigraph_cluster::ServingPolicy) -> impl Iterator<Item = &str> {
+    bundle
+        .applies_to
+        .iter()
+        .filter_map(|s| s.strip_prefix("graph."))
+}
+
+/// The applied bundles a policy command can consult, selected through the
+/// serving snapshot as serving selects them: at most one bundle per graph and
+/// one bound to `cluster`. There is no fallback between the two scopes.
+struct PolicyBundles<'p> {
+    cluster_uri: &'p str,
+    graph_id: Option<&'p str>,
+    graph: Option<&'p omnigraph_cluster::ServingPolicy>,
+    cluster: Option<&'p omnigraph_cluster::ServingPolicy>,
+}
+
+impl<'p> PolicyBundles<'p> {
+    /// With `--graph`, the graph's bundle is the one the cluster's binding
+    /// rule selects for it, as serving and a direct write select it; without
+    /// it, the sole graph-bound bundle when exactly one exists. The rule
+    /// already refused a ledger binding one scope twice.
+    fn select(
+        cluster_uri: &'p str,
+        snapshot: &'p omnigraph_cluster::ServingSnapshot,
+        graph_id: Option<&'p str>,
+    ) -> Result<Self> {
+        let graph = match graph_id {
+            Some(id) => snapshot.graph_policy(id),
+            None => {
+                let graph_bound: Vec<&omnigraph_cluster::ServingPolicy> = snapshot
+                    .policies
                     .iter()
-                    .any(|s| s == &graph_ref || s == "cluster")
-            })
-            .collect();
-        return match matching.as_slice() {
-            [only] => Ok(only),
-            [] => bail!(
-                "cluster `{cluster}` has no policy bundle bound to graph `{graph_id}` \
+                    .filter(|p| policy_graphs(p).next().is_some())
+                    .collect();
+                match graph_bound.as_slice() {
+                    [] => None,
+                    [only] => Some(*only),
+                    many => bail!(
+                        "cluster `{cluster_uri}` has {} graph policy bundles ([{}]); pass --graph <id> to select one",
+                        many.len(),
+                        many.iter()
+                            .map(|p| p.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                }
+            }
+        };
+        Ok(Self {
+            cluster_uri,
+            graph_id,
+            graph,
+            cluster: snapshot.cluster_policy(),
+        })
+    }
+
+    /// Compile the bundle that answers `scope`, as its own kind.
+    fn engine(&self, scope: PolicyScope, graph_label: &str) -> Result<PolicyEngine> {
+        let cluster_uri = self.cluster_uri;
+        match scope {
+            PolicyScope::Graph => match self.graph {
+                Some(bundle) => Ok(PolicyEngine::load_graph_from_source(
+                    &bundle.source,
+                    graph_label,
+                )?),
+                None => match self.graph_id {
+                    Some(id) => {
+                        bail!("cluster `{cluster_uri}` has no policy bundle bound to graph `{id}`")
+                    }
+                    None => bail!(
+                        "cluster `{cluster_uri}` has no graph policy bundle; graph actions need one"
+                    ),
+                },
+            },
+            PolicyScope::Cluster => match self.cluster {
+                Some(bundle) => Ok(PolicyEngine::load_cluster_from_source(&bundle.source)?),
+                None => bail!(
+                    "cluster `{cluster_uri}` has no policy bundle bound to the cluster scope; \
+                     `graph_list` and cluster management actions are answered only by that bundle"
+                ),
+            },
+        }
+    }
+
+    /// The refusal when neither scope has a bundle.
+    fn missing_any(&self) -> String {
+        let cluster_uri = self.cluster_uri;
+        match self.graph_id {
+            Some(id) => format!(
+                "cluster `{cluster_uri}` has no policy bundle bound to graph `{id}` \
                  (or to the cluster scope)"
             ),
-            many => bail!(
-                "graph `{graph_id}` in cluster `{cluster}` matches {} policy bundles ([{}]); \
-                 the cluster model expects one bundle per graph scope",
-                many.len(),
-                many.iter()
-                    .map(|p| p.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        };
-    }
-    match policies {
-        [only] => Ok(only),
-        [] => bail!("cluster `{cluster}` has no applied policy bundles"),
-        many => bail!(
-            "cluster `{cluster}` has {} policy bundles ([{}]); pass --graph <id> to select one",
-            many.len(),
-            many.iter()
-                .map(|p| p.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+            None => format!("cluster `{cluster_uri}` has no applied policy bundles"),
+        }
     }
 }
 
@@ -304,18 +393,19 @@ fn registry_load_issues(errors: Vec<omnigraph_server::queries::LoadError>) -> Ve
         .collect()
 }
 
-/// `queries validate --cluster <dir>` (RFC-011): type-check every stored query
+/// `queries validate --target NAME`: type-check every stored query
 /// in the cluster catalog against its graph's applied schema. Both the registry
 /// and the schemas come from the cluster serving snapshot — no omnigraph.yaml.
 /// With `--graph`, scope to a single graph.
 pub(crate) async fn execute_queries_validate(
-    cluster: &str,
+    binding: &omnigraph::storage::CapturedStorageBinding,
     graph: Option<&str>,
     json: bool,
     stdout: &mut dyn Write,
 ) -> Result<Completion> {
-    let snapshot = read_serving_snapshot_or_report(cluster).await?;
+    let snapshot = read_serving_snapshot_or_report(binding).await?;
 
+    let cluster = binding.uri();
     // Type-check per graph: each graph's stored queries against its own schema
     // (read from the graph's applied storage root). A `--graph` filter scopes to
     // exactly one graph; an unknown id is a loud error.
@@ -336,8 +426,10 @@ pub(crate) async fn execute_queries_validate(
                     continue;
                 }
             };
-        let db = crate::admission::open_read_only(
-            &serving_graph.root.to_string_lossy(),
+        let graph_binding = binding.for_uri(&serving_graph.root.to_string_lossy())?;
+        let db = crate::admission::open_read_only_with_binding(
+            &graph_binding,
+            None,
             snapshot.state_cas.as_deref(),
         )
         .await?;
@@ -383,15 +475,15 @@ pub(crate) async fn execute_queries_validate(
     Ok(Completion::success())
 }
 
-/// `queries list --cluster <dir>` (RFC-011): list the catalog's stored queries.
-/// With `--graph`, scope to one graph.
+/// `queries list --target ROOT`: list the catalog's stored queries.
+/// With `--graph`, scope to one graph. A server target never reaches this.
 pub(crate) async fn execute_queries_list(
-    cluster: &str,
+    binding: &omnigraph::storage::CapturedStorageBinding,
     graph: Option<&str>,
     json: bool,
     stdout: &mut dyn Write,
 ) -> Result<()> {
-    let snapshot = read_serving_snapshot_or_report(cluster).await?;
+    let snapshot = read_serving_snapshot_or_report(binding).await?;
     let registry = registry_from_serving_queries(&snapshot.queries, graph).map_err(|errors| {
         color_eyre::eyre::eyre!(
             "stored-query registry failed to load:\n  {}",
@@ -468,10 +560,16 @@ mod tests {
     async fn cluster_storage_errors_redact_uri_credentials() {
         let secret = "TOPSECRET-CLI-SAS";
         let cluster = format!("az://omnigraph/clusters/company-brain?sv=2026-01-01&sig={secret}");
-        let error = read_serving_snapshot_or_report(&cluster)
-            .await
-            .unwrap_err()
-            .to_string();
+        let error = omnigraph::storage::CapturedStorageBinding::capture(
+            &cluster,
+            &omnigraph::storage::StorageDestination::Azure {
+                account_name: "testaccount".into(),
+                endpoint: None,
+                emulator: false,
+            },
+        )
+        .unwrap_err()
+        .to_string();
         assert!(!error.contains(secret));
         assert!(error.contains("az://omnigraph/clusters/company-brain"));
         assert!(error.contains("query redacted"));

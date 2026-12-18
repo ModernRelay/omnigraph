@@ -1,50 +1,32 @@
-//! `GraphClient` — the one place the embedded-vs-remote split lives
-//! (RFC-009 Phase 3). A CLI command body calls a verb method; the
-//! enum routes to the engine (local URI) or HTTP (remote URI). The
-//! 15 per-command `if graph.is_remote { … } else { … }` forks collapse
-//! into two arms here.
-//!
-//! Phase 3a put the factory + the uniform read verbs in place. Phase 3b
-//! adds the data-plane writes (`load`/`mutate`/`branch_*`/
-//! `apply_schema`) and `query`. The wrinkle 3a deferred: writes open the
-//! local engine WITH policy (`open_local_db_with_policy`) and carry a
-//! resolved actor, while reads/`query` open WITHOUT policy. So the
-//! `Embedded` variant grows an optional policy context (`graph`/`actor`)
-//! and a second factory (`resolve_with_policy`) fills it; `resolve()`
-//! leaves it empty. The open path picks itself from whether `graph` is
-//! set, preserving today's two behaviors exactly. Export + graphs-list
-//! land in 3c. Behavior is unchanged per verb — the Phase-1 parity matrix
-//! is the referee and stays textually unchanged.
-//!
-//! Enum, not a trait (RFC sketch said "trait"): only two variants ever,
-//! and inherent async methods sidestep `async_trait` boxing plus the
-//! `apply_schema` catalog-validator closure that is not object-safe.
-//! Same one-body-two-impls collapse, less ceremony.
-
+//! Graph operations execute through one captured direct or served target.
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
-use omnigraph::db::{Omnigraph, ReadTarget};
+use omnigraph::db::{ReadTarget, SnapshotId};
 use omnigraph::settings::{SessionSettings, SettingId, SettingValue, Source};
+use omnigraph::storage::CapturedStorageBinding;
 use omnigraph::{BLOB_READ_RANGE_MAX_BYTES, BlobContent, Session};
 use omnigraph_api_types::{
-    BlobReadQuery, BlobStatOutput, BlobWriteOutput, BlobWriteQuery, BranchCreateOutput,
-    BranchCreateRequest, BranchDeleteOutput, BranchListOutput, BranchMergeOutcome,
-    BranchMergeOutput, BranchMergeRequest, BranchOutcomeOutput, ChangeBaselineOutput,
-    ChangeBaselineRecord, ChangeBaselineRequest, ChangeFeedOutput, ChangeOpOutput, ChangeOutput,
-    ChangeRequest, CommitChangesOutput, CommitListOutput, CommitOutput, DiffOutput,
-    EntityKindOutput, ExportRequest, GraphBatchLoadOutput, GraphDiscoveryResponse,
-    GraphListResponse, InvokeStoredQueryRequest, MergeBaseOutput, QueryRequest, ReadOutput,
-    SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_read_output,
-    branch_read_output, change_baseline_output, change_feed_output, change_scope,
-    commit_changes_output, commit_output, diff_output, merge_base_output, read_output,
-    schema_apply_output, show_read_output, snapshot_payload,
+    AccessOutput, BlobReadQuery, BlobStatOutput, BlobWriteOutput, BlobWriteQuery,
+    BranchCreateOutput, BranchCreateRequest, BranchDeleteOutput, BranchListOutput,
+    BranchMergeOutcome, BranchMergeOutput, BranchMergeRequest, BranchOutcomeOutput,
+    ChangeBaselineOutput, ChangeBaselineRecord, ChangeBaselineRequest, ChangeFeedOutput, ChangeOp,
+    ChangeOutput, ChangeRequest, CommitChangesOutput, CommitListOutput, CommitOutput, DiffOutput,
+    EntityKind, ExportRequest, GraphDiscoveryOutput, GraphListOutput, InvokeStoredQueryRequest,
+    LoadReportOutput, LoadStatus, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
+    SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
+    branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
+    change_scope, commit_changes_output, commit_output, diff_output, load_executed_output,
+    load_index_check_output, merge_base_output, read_output, schema_apply_output, show_read_output,
+    snapshot_payload,
 };
 use omnigraph_compiler::catalog::Catalog;
-use omnigraph_compiler::query::ast::{BranchRead, BranchWrite, CommitWrite};
+use omnigraph_compiler::query::ast::{BranchCreateFrom, BranchRead, BranchWrite, CommitWrite};
 use omnigraph_compiler::query::parser::parse_query;
+use omnigraph_compiler::result::QueryResult;
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
@@ -54,22 +36,51 @@ use crate::blob_cli::{
     external_response_headers, managed_response_headers, map_embedded_blob_error,
     remote_blob_error, whole_external_uri,
 };
-use crate::cli::CliLoadMode;
-use crate::graph_http::{ApiContractError, GraphHttpClient};
+use crate::command_outcome::{EngineWrite as _, EngineWriteError};
+#[cfg(test)]
+use crate::graph_http::ApiContractError;
+use crate::graph_http::{GraphHttpClient, RequestDeadline};
 use crate::helpers::{
-    PreconditionFailedCli, apply_bearer_token, apply_server_flag, branch_statement_change_request,
-    branch_statement_query_request, is_remote_uri, missing_credential, precondition_failed_cli,
-    query_params_from_json, remote_json, remote_json_bounded, remote_no_content,
-    remote_response_json_bounded, remote_url, resolve_actor_with_config, resolve_cli_graph,
-    resolve_server_flag_with_config, select_named_query, served_client_with_config,
+    ContradictoryReply, PreconditionFailedCli, apply_bearer_token, branch_statement_change_request,
+    branch_statement_query_request, missing_credential, precondition_failed_cli,
+    query_params_from_json, remote_json_bounded, remote_json_bounded_within, remote_no_content,
+    remote_response_json_bounded, remote_url, resolve_actor_with_config, select_named_query,
 };
-use crate::operator::{InvocationConfig, OperatorConfig};
-use crate::output::{LoadOutput, load_output_from_graph_batch, load_output_from_receipt};
+use crate::operator::InvocationConfig;
+use crate::targets::{ResolvedTarget, TargetBinding};
+use omnigraph::loader::LoadMode;
 
-const MANAGED_LOAD_REQUEST_LIMIT: usize = 32 * 1024 * 1024;
-// Managed load transport has its own longer bounded receipt wait.
-// Managed queries and mutations share a thirty-second total request deadline.
-const MANAGED_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// What a load does beyond its mode: a dry run, and bounded skipping of
+/// record-level faults.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LoadRequestOptions {
+    pub(crate) check: bool,
+    /// `Some(max)`: skip record-level faults, refusing the load past `max`.
+    pub(crate) skip_max: Option<usize>,
+}
+
+const REMOTE_LOAD_REQUEST_LIMIT: usize = 32 * 1024 * 1024;
+
+/// A merge compares both sides since their base, so its time grows with what
+/// they changed. Every merge request, published or previewed, through the
+/// dedicated route or a GQ statement, gets the data deadline (#1457).
+const MERGE_DEADLINE: RequestDeadline = RequestDeadline::Data;
+
+/// The deadline of a GQ branch write sent to `/mutate`.
+fn branch_write_deadline(write: &BranchWrite) -> RequestDeadline {
+    match write {
+        BranchWrite::Merge { .. } => MERGE_DEADLINE,
+        BranchWrite::Create { .. } | BranchWrite::Delete { .. } => RequestDeadline::Standard,
+    }
+}
+
+/// The deadline of a GQ branch read sent to `/query`.
+fn branch_read_deadline(read: &BranchRead) -> RequestDeadline {
+    match read {
+        BranchRead::MergeDryRun { .. } => MERGE_DEADLINE,
+        BranchRead::Diff { .. } | BranchRead::MergeBase { .. } => RequestDeadline::Standard,
+    }
+}
 
 /// A success response must describe the merge that was submitted. A receipt
 /// cannot be recovered by reading a mutable HEAD after receiving bad evidence.
@@ -97,9 +108,9 @@ fn validate_merge_receipt(
         {
             Ok(())
         }
-        _ => bail!(
-            "invalid merge response: outcome and commit disagree; effects are unknown; reconcile before retrying"
-        ),
+        _ => Err(ContradictoryReply::report(
+            "invalid merge response: outcome and commit disagree; effects are unknown; reconcile before retrying",
+        )),
     }
 }
 
@@ -112,14 +123,14 @@ fn validate_merge_output(
     dry_run: bool,
 ) -> Result<()> {
     if output.source != source || output.target != target {
-        bail!(
-            "invalid merge response: source or target differs from the request; effects are unknown; reconcile before retrying"
-        );
+        return Err(ContradictoryReply::report(
+            "invalid merge response: source or target differs from the request; effects are unknown; reconcile before retrying",
+        ));
     }
     if output.dry_run != dry_run {
-        bail!(
-            "invalid merge response: the dry-run flag contradicts the request; effects are unknown; reconcile before retrying"
-        );
+        return Err(ContradictoryReply::report(
+            "invalid merge response: the dry-run flag contradicts the request; effects are unknown; reconcile before retrying",
+        ));
     }
     if dry_run {
         // A dry run writes nothing: no commit, no deletion.
@@ -127,9 +138,9 @@ fn validate_merge_output(
             || output.branch_deleted.is_some()
             || output.branch_delete_error_details.is_some()
         {
-            bail!(
-                "invalid merge response: a dry run reported a write; effects are unknown; reconcile before retrying"
-            );
+            return Err(ContradictoryReply::report(
+                "invalid merge response: a dry run reported a write; effects are unknown; reconcile before retrying",
+            ));
         }
         return Ok(());
     }
@@ -144,9 +155,9 @@ fn validate_merge_output(
         .as_ref()
         .is_some_and(|commit| commit.published == as_commit)
     {
-        bail!(
-            "invalid merge response: the commit's publication state contradicts the request; effects are unknown; reconcile before retrying"
-        );
+        return Err(ContradictoryReply::report(
+            "invalid merge response: the commit's publication state contradicts the request; effects are unknown; reconcile before retrying",
+        ));
     }
     match (
         delete_branch,
@@ -155,40 +166,100 @@ fn validate_merge_output(
     ) {
         (false, None, None) | (true, Some(true), None) => Ok(()),
         (true, Some(false), Some(error)) if !error.error.is_empty() => Ok(()),
-        _ => bail!(
-            "invalid merge response: optional deletion result is incomplete or inconsistent; effects are unknown; reconcile before retrying"
-        ),
+        _ => Err(ContradictoryReply::report(
+            "invalid merge response: optional deletion result is incomplete or inconsistent; effects are unknown; reconcile before retrying",
+        )),
     }
 }
 
-/// The engine owns parsed-table limits. This bound covers only the exact
-/// UTF-8 NDJSON body sent to the existing server route, before any request.
-fn read_managed_load_data(path: &str) -> Result<String> {
+/// Read the NDJSON file a remote load sends, under the one source rule: the
+/// file's length is checked against the server's fixed ingest ceiling before a
+/// byte is read, and the read stops one byte past it. The engine owns the
+/// parsed-table limits; this bound covers only the exact UTF-8 body sent to
+/// the existing server route, before any request.
+fn read_remote_load_data(path: &str) -> Result<String> {
     use std::io::Read;
 
+    let limit = REMOTE_LOAD_REQUEST_LIMIT as u64;
     let file = std::fs::File::open(path)?;
+    omnigraph::loader::check_load_source_len(file.metadata()?.len(), limit)?;
     let mut bytes = Vec::new();
-    file.take(MANAGED_LOAD_REQUEST_LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MANAGED_LOAD_REQUEST_LIMIT {
-        bail!("managed load request exceeds 32 MiB; split the input into bounded batches");
-    }
-    String::from_utf8(bytes).map_err(|_| eyre!("managed load input must be valid UTF-8"))
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    omnigraph::loader::check_load_source_len(bytes.len() as u64, limit)?;
+    String::from_utf8(bytes).map_err(|_| eyre!("load input must be valid UTF-8"))
 }
 
-fn load_request(
-    request: reqwest::RequestBuilder,
-    data: String,
-    managed: bool,
-) -> reqwest::RequestBuilder {
-    let request = if managed {
-        request.timeout(MANAGED_LOAD_TIMEOUT)
-    } else {
-        request
-    };
+fn load_request(request: reqwest::RequestBuilder, data: String) -> reqwest::RequestBuilder {
     request
         .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson")
         .body(data)
+}
+
+/// Only a verified native body timeout proves that this attempt could not
+/// have created a branch or committed data. Keep the captured request and
+/// bound all attempts, discovery and receipt reads by the managed load budget.
+async fn send_load(
+    http: &GraphHttpClient,
+    request: reqwest::RequestBuilder,
+    token: Option<&str>,
+    response_limit: Option<usize>,
+) -> Result<LoadReportOutput> {
+    use omnigraph_api_types::{
+        DispositionAction, DispositionEffects, DispositionOutput, ErrorCode,
+    };
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    if response_limit.is_none() {
+        return remote_response_json_bounded(http.send(request).await?, token, response_limit)
+            .await;
+    }
+    let deadline = Instant::now() + RequestDeadline::Data.managed();
+    let mut backoffs = [Duration::from_millis(250), Duration::from_millis(500)].into_iter();
+    loop {
+        let attempt = request
+            .try_clone()
+            .ok_or_else(|| eyre!("load request body could not be retained"))?;
+        let response = timeout_at(deadline, http.send(attempt)).await??;
+        let retry_after: Vec<_> = response
+            .headers()
+            .get_all(reqwest::header::RETRY_AFTER)
+            .iter()
+            .cloned()
+            .collect();
+        let result = timeout_at(
+            deadline,
+            remote_response_json_bounded(response, token, response_limit),
+        )
+        .await?;
+        let Err(error) = &result else { return result };
+        let Some(refusal) = error.downcast_ref::<crate::helpers::RemoteErrorCli>() else {
+            return result;
+        };
+        if refusal.status != StatusCode::REQUEST_TIMEOUT
+            || refusal.output.code != Some(ErrorCode::RequestTimeout)
+            || refusal.output.disposition
+                != Some(DispositionOutput {
+                    effects: DispositionEffects::None,
+                    action: DispositionAction::Retry,
+                })
+            || refusal.output.error.trim().is_empty()
+            || !crate::command_outcome::is_plain_refusal(&refusal.output)
+        {
+            return result;
+        }
+        let Some(delay) = backoffs
+            .next()
+            .and_then(|backoff| crate::command_outcome::retry_delay(&retry_after, backoff))
+        else {
+            return result;
+        };
+        let now = Instant::now();
+        if delay >= deadline.saturating_duration_since(now) {
+            return result;
+        }
+        crate::command_outcome::settle_refused_retry();
+        sleep_until(now + delay).await;
+    }
 }
 
 fn blob_transport_error(error: color_eyre::Report) -> color_eyre::Report {
@@ -199,8 +270,8 @@ fn blob_transport_error(error: color_eyre::Report) -> color_eyre::Report {
     }
 }
 
-/// Why a served `load` refuses a `--set`: neither load route's request
-/// type carries a `settings` field, so a value could only be dropped.
+/// No served load route carries a `settings` field. Refuse a `--set`
+/// here so its value can never be silently dropped.
 const SETTINGS_AT_SERVED_LOAD: &str = "load takes --set only on an embedded store; \
                                        the served load routes carry no settings field";
 
@@ -221,13 +292,21 @@ pub(crate) fn parse_set_flags(flags: &[String]) -> Result<Vec<(SettingId, Settin
 pub(crate) enum GraphClient {
     /// Local engine at `uri`. Reads (`resolve()`) leave `actor` empty;
     /// writes (`resolve_with_policy()`) attribute the resolved actor.
-    /// Direct-store access carries no Cedar policy (RFC-011: policy lives
-    /// in the cluster/server, not in per-operator addressing).
-    Embedded { uri: String, actor: Option<String> },
+    /// A writable open of a cluster graph installs the policy the cluster
+    /// applied to it (RFC-011: direct means no HTTP boundary, not unpoliced);
+    /// a standalone graph has none.
+    Embedded {
+        uri: String,
+        actor: Option<String>,
+        binding: Box<CapturedStorageBinding>,
+        /// The base of a graph shallow clone (`--base`): every open of
+        /// `uri` reads through this root and never writes it.
+        base: Option<String>,
+    },
     /// Remote HTTP server. The actor is resolved server-side from the
     /// token; the client never sets identity.
     Remote {
-        http: GraphHttpClient,
+        http: Box<GraphHttpClient>,
         base_url: String,
         token: Option<String>,
         response_limit: Option<usize>,
@@ -237,6 +316,42 @@ pub(crate) enum GraphClient {
     /// read as `@` types, with no store opened. Serves read queries and
     /// `schema show`; every other verb is refused.
     Catalogue,
+}
+
+/// An ad-hoc read the engine in this process answered, on a direct target's
+/// store or on the catalogue scope, before any rendering.
+pub(crate) struct EngineRead {
+    query_name: String,
+    /// The target the read used; `None` on the catalogue scope, which has
+    /// no branches or snapshots.
+    target: Option<ReadTarget>,
+    pub(crate) result: QueryResult,
+    graph_commit_id: Option<String>,
+}
+
+impl EngineRead {
+    /// The `ReadOutput` a server renders for the same answer.
+    fn into_read_output(self) -> Result<ReadOutput> {
+        let Some(target) = self.target else {
+            let mut output = read_output(
+                self.query_name,
+                &ReadTarget::branch("main"),
+                self.result,
+                None,
+            )?;
+            output.target = omnigraph_api_types::ReadTargetOutput {
+                branch: None,
+                snapshot: None,
+            };
+            return Ok(output);
+        };
+        Ok(read_output(
+            self.query_name,
+            &target,
+            self.result,
+            self.graph_commit_id,
+        )?)
+    }
 }
 
 /// The refusal every verb outside the catalogue scope's reads answers.
@@ -253,74 +368,40 @@ pub(crate) fn is_catalogue_scope(uri: Option<&str>) -> bool {
     uri == Some(omnigraph::catalogue::CATALOGUE_SCOPE)
 }
 
-/// RFC-011 Decision 7: a server scope that selects no graph (no `--graph`, no
-/// `default_graph`) must not silently fall through to the bare server URL when
-/// the server is multi-graph. Best-effort probe `GET /graphs`: a populated list
-/// forces `--graph` (listing the candidates); a single-graph/flat server (405),
-/// a policy-gated `/graphs` proceeds — the bare URL
-/// is then correct, or the real request surfaces the failure. Only fires on the
-/// no-graph path. Contract/discovery failures always stop without fallback.
-async fn require_graph_for_multi_graph_server(
-    probe: &GraphClient,
-    scope: &crate::scope::ResolvedScope,
-) -> Result<()> {
-    let (Some(server), None) = (scope.server.as_deref(), scope.graph.as_deref()) else {
-        return Ok(());
-    };
-    let resp = match probe.list_graphs().await {
-        Ok(resp) => resp,
-        Err(error) if error.downcast_ref::<ApiContractError>().is_some() => return Err(error),
-        Err(_) => return Ok(()),
-    };
-    if !resp.graphs.is_empty() {
-        let ids: Vec<&str> = resp.graphs.iter().map(|g| g.graph_id.as_str()).collect();
-        bail!(
-            "server scope '{server}' has {} {}: [{}]; pass --graph <id> to select one \
-             (or set `default_graph` in your operator config)",
-            ids.len(),
-            if ids.len() == 1 { "graph" } else { "graphs" },
-            ids.join(", ")
-        );
-    }
-    Ok(())
-}
-
-/// A remote graph must be addressed with `--server` (RFC-011): a positional or
-/// `--uri` server URL (`http(s)://` or `unix://`) no longer auto-dispatches to a
-/// server. A remote URL produced by a server scope (`via_server`) is fine.
-fn reject_positional_remote(via_server: bool, uri: &str) -> Result<()> {
-    if !via_server && is_remote_uri(uri) {
-        bail!(
-            "a remote graph must be addressed with `--server <url>` — a positional \
-             (or `--uri`) http(s):// or unix:// URL no longer dispatches to a server"
-        );
-    }
-    Ok(())
-}
-
 impl GraphClient {
     /// A validated managed credential does not resolve operator profiles or tokens.
-    pub(crate) fn managed(endpoint: &str, graph: &str, token: String) -> Result<Self> {
+    pub(crate) fn managed(
+        endpoint: &str,
+        graph: &str,
+        credential: crate::credential_sources::AcquiredCredential,
+    ) -> Result<Self> {
         Self::managed_url(
             endpoint,
             remote_url(endpoint, &["graphs", graph], &[])?,
-            token,
+            credential,
             is_catalogue_scope(Some(graph)),
         )
     }
 
-    pub(crate) fn managed_registry(endpoint: &str, token: String) -> Result<Self> {
-        Self::managed_url(endpoint, endpoint.to_owned(), token, false)
+    pub(crate) fn managed_registry(
+        endpoint: &str,
+        credential: crate::credential_sources::AcquiredCredential,
+    ) -> Result<Self> {
+        Self::managed_url(endpoint, endpoint.to_owned(), credential, false)
     }
 
     fn managed_url(
         endpoint: &str,
         base_url: String,
-        token: String,
+        credential: crate::credential_sources::AcquiredCredential,
         catalogue: bool,
     ) -> Result<Self> {
+        let token = credential
+            .bearer_for(credential.request(), time::OffsetDateTime::now_utc())?
+            .expose()
+            .to_owned();
         Ok(Self::Remote {
-            http: GraphHttpClient::managed(endpoint)?,
+            http: Box::new(GraphHttpClient::managed(endpoint)?.with_credential(credential)?),
             base_url,
             token: Some(token),
             response_limit: Some(8 * 1024 * 1024),
@@ -328,251 +409,95 @@ impl GraphClient {
         })
     }
 
-    /// The single owner of registry (`GET /graphs`) addressing: the bare base
-    /// URL of `server` (a config name or literal URL) — never `/graphs/<id>`
-    /// — with the keyed bearer-token chain. Uses the caller's captured config;
-    /// credential is captured for both discovery and data. Used by the RFC-011 D7 multi-graph probe
-    /// and the `graphs list` registry factory.
-    fn registry_client(
+    /// Construct the registry transport without graph discovery or default-graph selection.
+    pub(crate) async fn registry_from_target(
         input: &InvocationConfig,
-        operator: &OperatorConfig,
-        server: &str,
+        target: &ResolvedTarget,
+        _stderr: &mut dyn Write,
     ) -> Result<Self> {
-        let base = resolve_server_flag_with_config(operator, Some(server), None)?
-            .expect("server name is present");
-        let (http, token) = served_client_with_config(input, operator, &base, &base)?;
-        Ok(GraphClient::Remote {
-            http,
-            base_url: base,
+        if let TargetBinding::Managed(binding) = &target.binding {
+            return crate::managed::data::resource(binding, None).await;
+        }
+        let TargetBinding::Server { endpoint, auth, .. } = &target.binding else {
+            bail!("graph discovery requires a server target");
+        };
+        let token = crate::targets::resolve_server_token(input, auth, endpoint)?;
+        Ok(Self::Remote {
+            http: Box::new(GraphHttpClient::server_target(input, target)?),
+            base_url: endpoint.clone(),
             token,
             response_limit: None,
             catalogue: false,
         })
     }
 
-    /// Served-REGISTRY factory (RFC-011): resolve a server scope (`--server`
-    /// / `--profile` / `defaults.server`) to the bare server base URL for
-    /// `graphs list`. Synchronous by design: the RFC-011 D7 multi-graph probe
-    /// (`require_graph_for_multi_graph_server`) is async, so it structurally
-    /// cannot run on this path — `graphs list` IS the enumeration the probe
-    /// performs. There is no graph selection and no `/graphs/<id>` append; a
-    /// scope's `default_graph` is deliberately ignored (rejecting a config
-    /// default would make `graphs list` unusable in any profile that sets
-    /// one, and the registry is server-scoped either way). An explicit
-    /// `--graph` never reaches here — the addressing guard rejects it.
-    pub(crate) fn resolve_registry(
+    /// Applicability is validated before entry. The target alone supplies the destination.
+    pub(crate) async fn from_target(
         input: &InvocationConfig,
-        server: Option<&str>,
-        profile: Option<&str>,
+        target: &ResolvedTarget,
+        graph: Option<&str>,
+        actor: Option<&str>,
         stderr: &mut dyn Write,
     ) -> Result<Self> {
-        let operator = input.get(stderr)?;
-        let scope = crate::scope::resolve_scope(
-            operator,
-            input.profile(),
-            crate::planes::Capability::Served,
-            crate::scope::ScopeFlags {
-                profile,
-                store: None,
-                server,
-                cluster: None,
-                graph: None,
-                uri: None,
-            },
-        )?;
-        let Some(server) = scope.server.as_deref() else {
-            bail!(
-                "`graphs list` needs a server scope — pass --server <name|url> or \
-                 --profile <name>, or set `defaults.server` in ~/.omnigraph/config.yaml"
-            );
-        };
-        // Server resolution refuses any scope that is not a server address.
-        Self::registry_client(input, operator, server)
-    }
-
-    /// Resolve the addressing (positional URI / `--target` / `--server`)
-    /// and credential once, then pick the variant by URI scheme — the
-    /// single branch point that replaces every per-command `is_remote`
-    /// fork. Mirrors the read verbs' current preamble (`resolve_uri`
-    /// path, not the policy-bearing `resolve_cli_graph`). Used by reads
-    /// and `query` (which opens without policy, like the reads).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn resolve(
-        input: &InvocationConfig,
-        capability: crate::planes::Capability,
-        server: Option<&str>,
-        graph: Option<&str>,
-        uri: Option<String>,
-        profile: Option<&str>,
-        store: Option<&str>,
-        stderr: &mut dyn Write,
-    ) -> Result<Self> {
-        let operator = input.get(stderr)?;
-        Self::resolve_with_config(
-            input, operator, capability, server, graph, uri, profile, store,
-        )
-        .await
-    }
-
-    /// Reuse the caller's validated configuration for routing and presentation.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn resolve_with_config(
-        input: &InvocationConfig,
-        operator: &OperatorConfig,
-        capability: crate::planes::Capability,
-        server: Option<&str>,
-        graph: Option<&str>,
-        uri: Option<String>,
-        profile: Option<&str>,
-        store: Option<&str>,
-    ) -> Result<Self> {
-        // RFC-011: a scope (profile / --store / operator defaults) may stand in
-        // for omitted addressing. The explicit branch passes server/graph/uri
-        // straight through, so existing invocations are unchanged. The caller
-        // threads its verb's declared capability (planes::command_capability)
-        // so scope resolution and the addressing guard share one
-        // classification; every current caller is a data-plane (`Any`) verb —
-        // registry-scoped `graphs list` uses `resolve_registry` instead.
-        let scope = crate::scope::resolve_scope(
-            operator,
-            input.profile(),
-            capability,
-            crate::scope::ScopeFlags {
-                profile,
-                store,
-                server,
-                cluster: None,
-                graph,
-                uri,
-            },
-        )?;
-        // The no-graph probe and eventual request use one acquired credential.
-        // Keep discovery at the read path's existing validation boundary.
-        let registry =
-            if let (Some(server), None) = (scope.server.as_deref(), scope.graph.as_deref()) {
-                let registry = Self::registry_client(input, operator, server)?;
-                require_graph_for_multi_graph_server(&registry, &scope).await?;
-                Some(registry)
-            } else {
-                None
-            };
-        let (server, graph, uri) = (scope.server.as_deref(), scope.graph.as_deref(), scope.uri);
-        if server.is_none() && is_catalogue_scope(uri.as_deref()) {
-            return Ok(GraphClient::Catalogue);
-        }
-        let via_server = server.is_some();
-        let server_root = resolve_server_flag_with_config(operator, server, None)?;
-        let uri = apply_server_flag(operator, server_root.as_deref(), graph, uri)?;
-        let uri = crate::helpers::resolve_uri(uri)?;
-        reject_positional_remote(via_server, &uri)?;
-        if is_remote_uri(&uri) {
-            if let Some(registry) = registry {
-                return Ok(registry);
+        match &target.binding {
+            TargetBinding::DirectCatalogue => Ok(Self::Catalogue),
+            TargetBinding::DirectGraph { .. } | TargetBinding::DirectRoot { .. } => {
+                let uri = crate::scope::direct_graph_uri(target, graph).await?;
+                let actor = resolve_actor_with_config(input.get(stderr)?, actor);
+                let binding = crate::scope::capture_storage_binding(target)?.for_uri(&uri)?;
+                Ok(Self::Embedded {
+                    uri: binding.uri().to_owned(),
+                    actor,
+                    binding: Box::new(binding),
+                    base: target.base.clone(),
+                })
             }
-            let (http, token) = served_client_with_config(
-                input,
-                operator,
-                server_root.as_deref().expect("remote server scope"),
-                &uri,
-            )?;
-            Ok(GraphClient::Remote {
-                http,
-                base_url: uri,
-                token,
-                response_limit: None,
-                catalogue: is_catalogue_scope(graph),
-            })
-        } else {
-            Ok(GraphClient::Embedded { uri, actor: None })
-        }
-    }
-
-    /// Write-path factory: the same addressing/credential resolution as
-    /// `resolve()`, but through the stricter `resolve_cli_graph` (which
-    /// carries `policy_file`/`graph_id`/`selected`), and with the actor
-    /// resolved up front. The embedded arm then opens WITH policy. The
-    /// resolution order matches the write arms exactly: server flag →
-    /// graph → the served credential.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn resolve_with_policy(
-        input: &InvocationConfig,
-        capability: crate::planes::Capability,
-        server: Option<&str>,
-        graph: Option<&str>,
-        uri: Option<String>,
-        cli_as: Option<&str>,
-        profile: Option<&str>,
-        store: Option<&str>,
-        stderr: &mut dyn Write,
-    ) -> Result<Self> {
-        // RFC-011 scope translation (see `resolve`); explicit addressing passes
-        // through unchanged, and the caller threads its verb's declared
-        // capability.
-        let operator = input.get(stderr)?;
-        let scope = crate::scope::resolve_scope(
-            operator,
-            input.profile(),
-            capability,
-            crate::scope::ScopeFlags {
-                profile,
-                store,
-                server,
-                cluster: None,
-                graph,
-                uri,
-            },
-        )?;
-        Self::resolve_with_policy_scope(input, operator, scope, cli_as).await
-    }
-
-    async fn resolve_with_policy_scope(
-        input: &InvocationConfig,
-        operator: &OperatorConfig,
-        scope: crate::scope::ResolvedScope,
-        cli_as: Option<&str>,
-    ) -> Result<Self> {
-        let (server, graph) = (scope.server.as_deref(), scope.graph.as_deref());
-        if server.is_none() && is_catalogue_scope(scope.uri.as_deref()) {
-            return Err(catalogue_scope_refusal("a write"));
-        }
-        let via_server = server.is_some();
-        let server_root = resolve_server_flag_with_config(operator, server, None)?;
-        let uri = apply_server_flag(operator, server_root.as_deref(), graph, scope.uri.clone())?;
-        let resolved = resolve_cli_graph(uri)?;
-        reject_positional_remote(via_server, &resolved.uri)?;
-        if resolved.is_remote {
-            // A served write resolves the actor server-side from the bearer
-            // token; `--as` cannot set identity here and is rejected.
-            if cli_as.is_some() {
-                bail!(
-                    "`--as` is not allowed on a served write — the server resolves the actor \
-                     from the bearer token. Remove `--as`, or run the write directly against \
-                     storage with `--store <uri>`."
-                );
+            TargetBinding::Server { endpoint, auth, .. } => {
+                // A served write's actor is the one its credential resolves
+                // to. `--as` cannot set it: it is sent as an assertion, and
+                // the server refuses the request when the credential resolves
+                // to another actor. `operator.actor` names the direct actor
+                // and is not asserted against servers.
+                let graph =
+                    crate::scope::graph_selection(target, graph)?.expect("server graph selection");
+                let base_url = remote_url(endpoint, &["graphs", graph], &[])?;
+                let token =
+                    crate::targets::resolve_server_token_for(input, auth, endpoint, &base_url)?;
+                Ok(Self::Remote {
+                    http: Box::new(
+                        GraphHttpClient::server_target(input, target)?.with_expected_actor(actor),
+                    ),
+                    base_url,
+                    token,
+                    response_limit: None,
+                    catalogue: is_catalogue_scope(Some(graph)),
+                })
             }
-            // Complete local addressing/identity validation before discovery.
-            // With no selected graph, this is already the registry address.
-            let (http, token) = served_client_with_config(
-                input,
-                operator,
-                server_root.as_deref().expect("remote server scope"),
-                &resolved.uri,
-            )?;
-            let client = GraphClient::Remote {
-                http,
-                base_url: resolved.uri,
-                token,
-                response_limit: None,
-                catalogue: is_catalogue_scope(graph),
-            };
-            require_graph_for_multi_graph_server(&client, &scope).await?;
-            Ok(client)
-        } else {
-            let actor = resolve_actor_with_config(operator, cli_as);
-            Ok(GraphClient::Embedded {
-                uri: resolved.uri,
-                actor,
-            })
+            TargetBinding::Managed(binding) => {
+                let graph =
+                    crate::scope::graph_selection(target, graph)?.expect("managed graph selection");
+                crate::managed::data::resource(binding, Some(graph)).await
+            }
+        }
+    }
+
+    pub(crate) fn storage_binding(&self) -> Option<&CapturedStorageBinding> {
+        match self {
+            Self::Embedded { binding, .. } => Some(binding),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn embedded_test(uri: String, actor: Option<String>) -> Self {
+        let binding =
+            CapturedStorageBinding::capture(&uri, &omnigraph::storage::StorageDestination::Local)
+                .unwrap();
+        Self::Embedded {
+            uri,
+            actor,
+            binding: Box::new(binding),
+            base: None,
         }
     }
 
@@ -613,31 +538,44 @@ impl GraphClient {
         matches!(self, GraphClient::Remote { .. })
     }
 
-    /// Writable verbs alone acquire durable cluster admission. Direct-store
-    /// access carries no Cedar policy (RFC-011), the actor rides the `_as` APIs.
-    async fn open_write(uri: &str, stderr: &mut dyn Write) -> Result<Session> {
-        Self::open_write_session(uri, &[], stderr).await
+    /// Writable verbs alone acquire durable cluster admission. A cluster
+    /// graph's applied policy is installed on the handle, and the declared
+    /// actor rides the `_as` APIs into it.
+    async fn open_write(
+        binding: &CapturedStorageBinding,
+        base: Option<&str>,
+        stderr: &mut dyn Write,
+    ) -> Result<Session> {
+        Self::open_write_session(binding, base, &[], stderr).await
     }
 
     /// Read dispatch uses no writable opener or retained writer admission.
     /// Settings are still checked before storage access, as for write dispatch.
-    async fn open_read_session(
+    pub(crate) async fn open_read_session(
         uri: &str,
+        binding: &CapturedStorageBinding,
+        base: Option<&str>,
         settings: &[(SettingId, SettingValue)],
     ) -> Result<Session> {
-        Self::open_read_session_with_external_blob_policy(uri, settings, None).await
+        Self::open_read_session_with_external_blob_policy(uri, binding, base, settings, None).await
     }
 
     /// An embedded read session, with `external_blob_policy` installed on
     /// its fresh handle when given: `explain load csv "file://…"` probes its
-    /// source under the same base a direct load installs.
+    /// source under the same base a direct load installs, and refuses the
+    /// same base over the storage root that holds the graph.
     async fn open_read_session_with_external_blob_policy(
-        uri: &str,
+        _uri: &str,
+        binding: &CapturedStorageBinding,
+        base: Option<&str>,
         settings: &[(SettingId, SettingValue)],
         external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
     ) -> Result<Session> {
         let (defaults, sources) = omnigraph::settings::from_env()?;
-        let db = crate::admission::open_read_only(uri, None).await?;
+        if let Some(policy) = &external_blob_policy {
+            crate::admission::refuse_source_over_holding_root(binding, policy).await?;
+        }
+        let db = crate::admission::open_read_only_with_binding(binding, base, None).await?;
         let db = match external_blob_policy {
             Some(policy) => db.with_external_blob_policy(policy)?,
             None => db,
@@ -653,30 +591,29 @@ impl GraphClient {
     /// environment's defaults and the `--set` values, every setting accepted;
     /// the source's own `set` lines apply per call, on top.
     async fn open_write_session(
-        uri: &str,
+        binding: &CapturedStorageBinding,
+        base: Option<&str>,
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<Session> {
-        Self::open_write_session_with_external_blob_policy(uri, settings, None, stderr).await
+        Self::open_write_session_with_external_blob_policy(binding, base, settings, None, stderr)
+            .await
     }
 
     /// An embedded write session, with `external_blob_policy` installed on
     /// its fresh handle when given: the one way a CLI run admits a source
     /// outside the graph (a `load csv "file://…"` statement run directly).
     async fn open_write_session_with_external_blob_policy(
-        uri: &str,
+        binding: &CapturedStorageBinding,
+        base: Option<&str>,
         settings: &[(SettingId, SettingValue)],
         external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
         stderr: &mut dyn Write,
     ) -> Result<Session> {
         let (defaults, sources) = omnigraph::settings::from_env()?;
-        crate::admission::ensure_graph(uri, stderr).await?;
-        crate::command_outcome::writable_open();
-        let db = Omnigraph::open(uri).await?;
-        let db = match external_blob_policy {
-            Some(policy) => db.with_external_blob_policy(policy)?,
-            None => db,
-        };
+        let storage = crate::admission::embedded_storage(binding, base);
+        let db =
+            crate::admission::open_writable(binding, storage, external_blob_policy, stderr).await?;
         let mut session = Arc::new(db).session(defaults, sources);
         for (id, value) in settings {
             session.set(*id, value, Source::Request)?;
@@ -699,6 +636,7 @@ impl GraphClient {
             match id {
                 SettingId::Engine => request.engine = Some(given.engine()),
                 SettingId::MergeLineage => request.merge_lineage = Some(given.merge_lineage()),
+                SettingId::ChangeLineage => request.change_lineage = Some(given.change_lineage()),
                 SettingId::AnnNprobes => {
                     request.ann_nprobes = Some(given.get(SettingId::AnnNprobes).parse()?)
                 }
@@ -761,22 +699,63 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::GET,
                     remote_url(base_url, &["branches"], &[])?,
                     None,
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let session = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let session = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let mut branches = session.branch_list().await?;
                 branches.sort();
-                Ok(BranchListOutput { branches })
+                Ok(BranchListOutput {
+                    branches,
+                    details: None,
+                })
+            }
+            GraphClient::Catalogue => Err(catalogue_scope_refusal("branch list")),
+        }
+    }
+
+    /// [`Self::branch_list`] with each readable branch's details
+    /// (`GET /branches?detailed=true`).
+    pub(crate) async fn branch_list_detailed(&self) -> Result<BranchListOutput> {
+        match self {
+            GraphClient::Remote {
+                http,
+                base_url,
+                token,
+                response_limit,
+                ..
+            } => {
+                remote_json_bounded(
+                    http,
+                    Method::GET,
+                    remote_url(base_url, &["branches"], &[("detailed", "true")])?,
+                    None,
+                    token.as_deref(),
+                    None,
+                    *response_limit,
+                )
+                .await
+            }
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let session = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
+                let listing = session.branch_list_detailed(&mut |_| true).await?;
+                Ok(branch_list_output(&listing))
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("branch list")),
         }
@@ -788,19 +767,24 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::GET,
                     remote_url(base_url, &["snapshot"], &[("branch", branch)])?,
                     None,
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let db = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let snapshot = db.snapshot_of(ReadTarget::branch(branch)).await?;
                 let internal_schema_version = db.internal_schema_version_at(&snapshot).await?;
                 snapshot_payload(branch, &snapshot, internal_schema_version)
@@ -810,25 +794,68 @@ impl GraphClient {
         }
     }
 
+    /// `index status`: the state of every declared index of `branch`, read
+    /// from one pinned snapshot. Both arms return the route's body: the remote
+    /// arm as the server sent it, the embedded arm built by the constructor the
+    /// route uses.
+    pub(crate) async fn index_status(
+        &self,
+        branch: &str,
+    ) -> Result<omnigraph_api_types::IndexStatusReportOutput> {
+        match self {
+            GraphClient::Remote {
+                http,
+                base_url,
+                token,
+                response_limit,
+                ..
+            } => {
+                remote_json_bounded(
+                    http,
+                    Method::GET,
+                    remote_url(base_url, &["index-status"], &[("branch", branch)])?,
+                    None,
+                    token.as_deref(),
+                    None,
+                    *response_limit,
+                )
+                .await
+            }
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
+                let report = db.index_status(branch, None).await?;
+                Ok(omnigraph_api_types::index_status_report_output(&report))
+            }
+            GraphClient::Catalogue => Err(catalogue_scope_refusal("index status")),
+        }
+    }
+
     pub(crate) async fn schema_source(&self) -> Result<SchemaOutput> {
         match self {
             GraphClient::Remote {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::GET,
                     remote_url(base_url, &["schema"], &[])?,
                     None,
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let db = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 Ok(SchemaOutput {
                     schema_source: db.schema_source().to_string(),
                     system_columns: Some(db.catalog().system_columns.into()),
@@ -843,6 +870,71 @@ impl GraphClient {
                     catalogue_source: Some(scope.schema_source()),
                 })
             }
+        }
+    }
+
+    /// The served graph's current authority, evaluated by its server.
+    pub(crate) async fn access(
+        &self,
+        branch: Option<&str>,
+        target_branch: Option<&str>,
+    ) -> Result<AccessOutput> {
+        let Self::Remote {
+            http,
+            base_url,
+            token,
+            response_limit,
+            ..
+        } = self
+        else {
+            bail!("remote access introspection requires a served graph");
+        };
+        let mut query = Vec::new();
+        if let Some(branch) = branch {
+            query.push(("branch", branch));
+        }
+        if let Some(target_branch) = target_branch {
+            query.push(("target_branch", target_branch));
+        }
+        remote_json_bounded(
+            http,
+            Method::GET,
+            remote_url(base_url, &["access"], &query)?,
+            None,
+            token.as_deref(),
+            None,
+            *response_limit,
+        )
+        .await
+    }
+
+    /// A served graph's stored-query catalog, the body of `GET …/queries`.
+    /// A direct root reads its registry from the applied cluster state
+    /// instead, so only a server or managed target reaches this.
+    pub(crate) async fn list_queries(&self) -> Result<QueriesCatalogOutput> {
+        match self {
+            GraphClient::Remote {
+                http,
+                base_url,
+                token,
+                response_limit,
+                ..
+            } => {
+                remote_json_bounded(
+                    http,
+                    Method::GET,
+                    remote_url(base_url, &["queries"], &[])?,
+                    None,
+                    token.as_deref(),
+                    None,
+                    *response_limit,
+                )
+                .await
+            }
+            GraphClient::Embedded { .. } => {
+                bail!("a direct graph has no stored queries; list them from its cluster root")
+            }
+            GraphClient::Catalogue => Err(catalogue_scope_refusal("queries list")),
         }
     }
 
@@ -870,8 +962,10 @@ impl GraphClient {
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let db = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let commits = db
                     .list_commits(branch)
                     .await?
@@ -927,8 +1021,10 @@ impl GraphClient {
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let db = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let page = db.list_commits_page(branch, page_token, limit).await?;
                 Ok(CommitListOutput {
                     commits: page.commits.iter().map(commit_output).collect(),
@@ -941,7 +1037,7 @@ impl GraphClient {
     }
 
     /// `commit list --unpublished`: the proposals whose recorded target is
-    /// `branch` (`None` = main), `GET /commits?unpublished=true` or the
+    /// `branch` (`None` = main), `GET /commits?listing=unpublished` or the
     /// engine's listing.
     pub(crate) async fn list_unpublished_commits(
         &self,
@@ -959,9 +1055,9 @@ impl GraphClient {
                     Some(branch) => remote_url(
                         base_url,
                         &["commits"],
-                        &[("branch", branch), ("unpublished", "true")],
+                        &[("branch", branch), ("listing", "unpublished")],
                     )?,
-                    None => remote_url(base_url, &["commits"], &[("unpublished", "true")])?,
+                    None => remote_url(base_url, &["commits"], &[("listing", "unpublished")])?,
                 };
                 remote_json_bounded(
                     http,
@@ -974,8 +1070,10 @@ impl GraphClient {
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let db = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let commits = db
                     .list_unpublished_commits(branch)
                     .await?
@@ -994,7 +1092,7 @@ impl GraphClient {
 
     /// `commit list --unattached`: the live unattached snapshots whose
     /// recorded target is `branch` (`None` = main),
-    /// `GET /commits?unattached=true` or the engine's listing.
+    /// `GET /commits?listing=unattached` or the engine's listing.
     pub(crate) async fn list_unattached_commits(
         &self,
         branch: Option<&str>,
@@ -1011,9 +1109,9 @@ impl GraphClient {
                     Some(branch) => remote_url(
                         base_url,
                         &["commits"],
-                        &[("branch", branch), ("unattached", "true")],
+                        &[("branch", branch), ("listing", "unattached")],
                     )?,
-                    None => remote_url(base_url, &["commits"], &[("unattached", "true")])?,
+                    None => remote_url(base_url, &["commits"], &[("listing", "unattached")])?,
                 };
                 remote_json_bounded(
                     http,
@@ -1026,8 +1124,10 @@ impl GraphClient {
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let db = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let commits = db
                     .list_unattached_commits(branch)
                     .await?
@@ -1064,8 +1164,10 @@ impl GraphClient {
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let session = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let session = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 Ok(commit_output(&session.get_commit(commit_id).await?))
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("get commit")),
@@ -1088,6 +1190,7 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
                 let limit_value = limit.map(|limit| limit.to_string());
@@ -1106,17 +1209,22 @@ impl GraphClient {
                         .map(|(name, value)| (*name, value.as_str())),
                 );
                 query.extend(set_values.iter().map(|value| ("set", value.as_str())));
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::GET,
                     remote_url(base_url, &["commits", commit_id, "changes"], &query)?,
                     None,
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let session = Self::open_read_session(uri, settings).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let session =
+                    Self::open_read_session(uri, binding, base.as_deref(), settings).await?;
                 let scope = change_scope(filter.kinds, filter.types, filter.ops);
                 let page = session
                     .commit_changes_page(commit_id, &scope, page_token, limit, None)
@@ -1151,6 +1259,7 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
                 let limit_value = limit.map(|limit| limit.to_string());
@@ -1178,17 +1287,22 @@ impl GraphClient {
                         .map(|(name, value)| (*name, value.as_str())),
                 );
                 query.extend(set_values.iter().map(|value| ("set", value.as_str())));
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::GET,
                     remote_url(base_url, &["changes"], &query)?,
                     None,
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let session = Self::open_read_session(uri, settings).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let session =
+                    Self::open_read_session(uri, binding, base.as_deref(), settings).await?;
                 let position = if let Some(token) = page_token {
                     omnigraph::changes::ChangeFeedPosition::PageToken(token.to_string())
                 } else if let Some(cursor) = cursor {
@@ -1229,6 +1343,7 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
                 let request = apply_bearer_token(
@@ -1248,7 +1363,12 @@ impl GraphClient {
                 let status = response.status();
                 if !status.is_success() {
                     // Share structured status/backoff handling with JSON responses.
-                    return remote_response_json_bounded(response, token.as_deref(), None).await;
+                    return remote_response_json_bounded(
+                        response,
+                        token.as_deref(),
+                        *response_limit,
+                    )
+                    .await;
                 }
                 // Hold back the most recent complete line while streaming: at
                 // EOF it must be the terminal handshake record. Everything
@@ -1278,8 +1398,10 @@ impl GraphClient {
                     })?;
                 Ok(record.baseline)
             }
-            GraphClient::Embedded { uri, .. } => {
-                let db = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let scope = change_scope(filter.kinds, filter.types, filter.ops);
                 let baseline = db
                     .capture_change_baseline(branch.unwrap_or("main"), &scope, writer)
@@ -1292,19 +1414,46 @@ impl GraphClient {
     }
 
     /// `load` — bulk-load `data` (a file path) onto `branch`, forking from
-    /// `from` if missing. Returns the CLI `LoadOutput`; each arm keeps its
-    /// own mapping (remote uses the logical graph-batch result, embedded reads
-    /// the engine `LoadResult` directly).
+    /// `from` if missing. Both arms return the load route's body: the remote
+    /// arm as the server sent it, the embedded arm built from the engine
+    /// receipt by the constructor the route uses, attributed to this
+    /// process's actor.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn load(
         &self,
         branch: &str,
         from: Option<&str>,
         data: &str,
-        mode: CliLoadMode,
+        mode: LoadMode,
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
-    ) -> Result<LoadOutput> {
+    ) -> Result<LoadReportOutput> {
+        self.load_with_options(
+            branch,
+            from,
+            data,
+            mode,
+            settings,
+            LoadRequestOptions::default(),
+            stderr,
+        )
+        .await
+    }
+
+    /// [`Self::load`] under `options`: a dry run (`check`) and/or `skip` of
+    /// record-level faults, reported in the same envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn load_with_options(
+        &self,
+        branch: &str,
+        from: Option<&str>,
+        data: &str,
+        mode: LoadMode,
+        settings: &[(SettingId, SettingValue)],
+        options: LoadRequestOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<LoadReportOutput> {
         match self {
             GraphClient::Remote {
                 http,
@@ -1316,56 +1465,106 @@ impl GraphClient {
                 if !settings.is_empty() {
                     bail!("{}", SETTINGS_AT_SERVED_LOAD);
                 }
-                let data = if response_limit.is_some() {
-                    read_managed_load_data(data)?
-                } else {
-                    std::fs::read_to_string(data)?
-                };
+                let data = read_remote_load_data(data)?;
                 let mut query = vec![("branch", branch), ("mode", mode.as_str())];
                 if let Some(from) = from {
                     query.push(("from", from));
                 }
+                let max_rejected = options.skip_max.map(|max| max.to_string());
+                if let Some(max) = &max_rejected {
+                    query.push(("on_error", "skip"));
+                    query.push(("max_rejected", max));
+                }
+                // A server can ignore an unknown query parameter and publish.
+                // A check must never target a route that can write.
+                let path: &[&str] = if options.check {
+                    &["load", "ndjson", "check"]
+                } else {
+                    &["load", "ndjson"]
+                };
                 let request = load_request(
                     apply_bearer_token(
-                        http.request(
+                        http.request_within(
                             Method::POST,
-                            remote_url(base_url, &["load", "ndjson"], &query)?,
+                            remote_url(base_url, path, &query)?,
+                            RequestDeadline::Data,
                         )?,
                         token.as_deref(),
                     ),
                     data,
-                    response_limit.is_some(),
                 );
-                // One attempt only. A lost response may follow a committed
-                // load or a created branch; neither can be replayed blindly.
-                let response = http.send(request).await?;
-                let output: GraphBatchLoadOutput =
-                    remote_response_json_bounded(response, token.as_deref(), *response_limit)
-                        .await?;
-                Ok(load_output_from_graph_batch(
-                    base_url,
-                    mode.as_str(),
-                    &output,
-                ))
+                let report = send_load(http, request, token.as_deref(), *response_limit).await?;
+                if options.check
+                    && (report.status != LoadStatus::Checked
+                        || report.commit.is_some()
+                        || report.branch_created
+                        || report.indexes_not_current.is_some()
+                        || report.index_check_error.is_some()
+                        || report.branch != branch
+                        || report.base_branch.as_deref() != from
+                        || report.mode != mode)
+                {
+                    return Err(ContradictoryReply::report(
+                        "invalid load check response. Effects are unknown. Check branch history before retrying.",
+                    ));
+                }
+                Ok(report)
             }
-            GraphClient::Embedded { uri, actor } => {
-                let session = Self::open_write_session(uri, settings, stderr).await?;
-                let data = std::fs::read_to_string(data)?;
-                let receipt = session
-                    .load_graph_batch_as_with_receipt(
+            GraphClient::Embedded {
+                uri: _,
+                actor,
+                binding,
+                base,
+            } => {
+                refuse_noncanonical_branches([Some(branch), from])?;
+                // The effective `load_source_max_bytes` (environment, then
+                // `--set`) refuses an oversized file from its metadata, and
+                // the file is read, before storage is opened or claimed.
+                let mut effective = omnigraph::settings::from_env()?.0;
+                for (id, value) in settings {
+                    effective.set(*id, value)?;
+                }
+                let data = match omnigraph::loader::read_load_source_file(
+                    data,
+                    effective.load_source_max_bytes(),
+                ) {
+                    Ok(data) => data,
+                    Err(omnigraph::error::OmniError::Io(error)) => return Err(error.into()),
+                    Err(error) => return Err(error).engine_write(),
+                };
+                let session =
+                    Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
+                // A check writes nothing, so it claims nothing.
+                if !options.check {
+                    crate::admission::claim_for_load(&session, branch, from, actor.as_deref())
+                        .await?;
+                }
+                // A missing branch is forked first, which publishes on its
+                // own; the engine marks a later refusal as following it.
+                let engine_options = omnigraph::loader::LoadOptions {
+                    check: options.check,
+                    on_error: match options.skip_max {
+                        Some(max_rejected) => omnigraph::loader::OnError::Skip { max_rejected },
+                        None => omnigraph::loader::OnError::Fail,
+                    },
+                };
+                let outcome = session
+                    .load_graph_batch_with_options_as(
                         branch,
                         from,
                         &data,
-                        mode.into(),
+                        mode,
                         actor.as_deref(),
+                        engine_options,
                     )
-                    .await?;
-                Ok(load_output_from_receipt(
-                    uri,
-                    branch,
-                    mode.as_str(),
-                    &receipt,
+                    .await
+                    .engine_write()?;
+                Ok(omnigraph_api_types::load_report(
+                    None,
+                    &outcome,
                     &session.catalog(),
+                    mode,
+                    actor.clone(),
                 ))
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("load")),
@@ -1377,8 +1576,8 @@ impl GraphClient {
     /// `expected_head` is the `--if-commit` compare-and-swap precondition:
     /// the write runs only if the branch head commit still equals it. A
     /// mismatch preserves typed precondition details on both transports.
-    /// The command boundary reserves exit 4 for verified remote refusals
-    /// without earlier whole-command effects.
+    /// The command boundary reserves exit 4 for verified refusals, served or
+    /// embedded, without earlier whole-command effects.
     ///
     /// A `--set` value travels in the `settings` field of `POST /mutate`.
     #[allow(clippy::too_many_arguments)]
@@ -1424,12 +1623,28 @@ impl GraphClient {
                 )
                 .await
             }
-            GraphClient::Embedded { uri, actor } => {
+            GraphClient::Embedded {
+                uri: _,
+                actor,
+                binding,
+                base,
+            } => {
                 let (selected_name, query_params) =
                     select_named_query(parse_query(query_source)?, query_name)?;
                 let params = query_params_from_json(&query_params, params_json)?;
-                let session = Self::open_write_session(uri, settings, stderr).await?;
+                refuse_noncanonical_branches([branch])?;
+                if crate::admission::explicit_claim() {
+                    let decl = omnigraph_compiler::find_named_query(query_source, &selected_name)?;
+                    crate::admission::require_publishing(matches!(
+                        decl.write_mode,
+                        omnigraph_compiler::query::ast::MutationWriteMode::Publish
+                    ))?;
+                }
+                let session =
+                    Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
+                crate::admission::claim_for_write(&session, branch.unwrap_or("main"), actor)
+                    .await?;
                 let receipt = session
                     .mutate_as_with_optional_branch_receipt(
                         branch,
@@ -1448,7 +1663,7 @@ impl GraphClient {
                                 expected,
                                 actual,
                             } => precondition_failed_cli(message, expected, actual).into(),
-                            other => color_eyre::eyre::Report::from(other),
+                            other => color_eyre::eyre::Report::from(EngineWriteError(other)),
                         }
                     })?;
                 Ok(ChangeOutput {
@@ -1459,6 +1674,9 @@ impl GraphClient {
                     actor_id: actor.map(String::from),
                     commit: receipt.commit.as_ref().map(commit_output),
                     outcome: None,
+                    executed: None,
+                    indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("mutate")),
@@ -1479,6 +1697,13 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<ChangeOutput> {
+        crate::admission::require_publishing(!matches!(
+            write,
+            BranchWrite::Merge {
+                as_commit: true,
+                ..
+            }
+        ))?;
         match self {
             GraphClient::Remote {
                 http,
@@ -1489,7 +1714,7 @@ impl GraphClient {
             } => {
                 let mut request = branch_statement_change_request(query_source);
                 request.settings = Self::remote_settings(settings)?;
-                let output: ChangeOutput = remote_json_bounded(
+                let output: ChangeOutput = remote_json_bounded_within(
                     http,
                     Method::POST,
                     remote_url(base_url, &["mutate"], &[])?,
@@ -1497,6 +1722,7 @@ impl GraphClient {
                     token.as_deref(),
                     None,
                     *response_limit,
+                    branch_write_deadline(&write),
                 )
                 .await?;
                 if let BranchWrite::Merge {
@@ -1512,15 +1738,15 @@ impl GraphClient {
                         merge,
                     }) = &output.outcome
                     else {
-                        bail!(
-                            "invalid merge response: missing merge outcome; effects are unknown; reconcile before retrying"
-                        );
+                        return Err(ContradictoryReply::report(
+                            "invalid merge response: missing merge outcome; effects are unknown; reconcile before retrying",
+                        ));
                     };
                     if actual_source != source || actual_target != target || output.branch != target
                     {
-                        bail!(
-                            "invalid merge response: source or target differs from the request; effects are unknown; reconcile before retrying"
-                        );
+                        return Err(ContradictoryReply::report(
+                            "invalid merge response: source or target differs from the request; effects are unknown; reconcile before retrying",
+                        ));
                     }
                     validate_merge_receipt(
                         *merge,
@@ -1533,23 +1759,38 @@ impl GraphClient {
                         .as_ref()
                         .is_some_and(|commit| commit.published == *as_commit)
                     {
-                        bail!(
-                            "invalid merge response: the commit's publication state contradicts the request; effects are unknown; reconcile before retrying"
-                        );
+                        return Err(ContradictoryReply::report(
+                            "invalid merge response: the commit's publication state contradicts the request; effects are unknown; reconcile before retrying",
+                        ));
                     }
                 }
                 Ok(output)
             }
-            GraphClient::Embedded { uri, actor } => {
+            GraphClient::Embedded {
+                uri: _,
+                actor,
+                binding,
+                base,
+            } => {
                 let query_name = write.statement_name().to_string();
                 let (branch, commit, outcome) = match write {
                     BranchWrite::Create { name, from } => {
-                        let from = from.unwrap_or_else(|| "main".to_string());
-                        self.branch_create_from(&from, &name, stderr).await?;
+                        let start = match from {
+                            Some(BranchCreateFrom::Commit(commit)) => {
+                                ReadTarget::snapshot(SnapshotId::new(commit))
+                            }
+                            Some(BranchCreateFrom::Branch(branch)) => ReadTarget::branch(branch),
+                            None => ReadTarget::branch("main"),
+                        };
+                        let created = self.branch_create(start, &name, stderr).await?;
                         (
                             name.clone(),
                             None,
-                            BranchOutcomeOutput::Created { from, name },
+                            BranchOutcomeOutput::Created {
+                                from: created.from,
+                                name,
+                                from_commit_id: created.from_commit_id,
+                            },
                         )
                     }
                     BranchWrite::Delete { name } => {
@@ -1562,8 +1803,12 @@ impl GraphClient {
                         as_commit,
                     } => {
                         let target = into.unwrap_or_else(|| "main".to_string());
-                        let mut session = Self::open_write_session(uri, settings, stderr).await?;
+                        let mut session =
+                            Self::open_write_session(binding, base.as_deref(), settings, stderr)
+                                .await?;
                         Self::apply_prefix(&mut session, query_source)?;
+                        crate::admission::claim_for_write(&session, &target, actor.as_deref())
+                            .await?;
                         let result = session
                             .branch_merge_as_with_options(
                                 &source,
@@ -1571,7 +1816,8 @@ impl GraphClient {
                                 actor.as_deref(),
                                 as_commit,
                             )
-                            .await?;
+                            .await
+                            .engine_write()?;
                         let commit = result.commit.as_ref().map(commit_output);
                         (
                             target.clone(),
@@ -1592,6 +1838,9 @@ impl GraphClient {
                     actor_id: actor.clone(),
                     commit,
                     outcome: Some(outcome),
+                    executed: None,
+                    indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("branch write statement")),
@@ -1609,6 +1858,7 @@ impl GraphClient {
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<ChangeOutput> {
+        crate::admission::require_publishing(!matches!(write, CommitWrite::Drop { .. }))?;
         match self {
             GraphClient::Remote {
                 http,
@@ -1645,27 +1895,37 @@ impl GraphClient {
                     _ => false,
                 };
                 if !answered {
-                    bail!(
+                    return Err(ContradictoryReply::report(format!(
                         "invalid `{}` response: the outcome does not describe the requested commit; effects are unknown; reconcile before retrying",
                         write.statement_name()
-                    );
+                    )));
                 }
                 Ok(output)
             }
-            GraphClient::Embedded { uri, actor } => {
+            GraphClient::Embedded {
+                uri: _,
+                actor,
+                binding,
+                base,
+            } => {
                 let query_name = write.statement_name().to_string();
-                let mut session = Self::open_write_session(uri, settings, stderr).await?;
+                let mut session =
+                    Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 Self::apply_prefix(&mut session, query_source)?;
                 let target = session
                     .get_commit(write.graph_commit_id())
-                    .await?
+                    .await
+                    .engine_write()?
                     .graph_branch
                     .unwrap_or_else(|| "main".to_string());
                 let (commit, outcome) = match write {
                     CommitWrite::Publish { graph_commit_id } => {
+                        crate::admission::claim_for_write(&session, &target, actor.as_deref())
+                            .await?;
                         let published = session
                             .publish_commit_as(&graph_commit_id, actor.as_deref())
-                            .await?;
+                            .await
+                            .engine_write()?;
                         (
                             Some(commit_output(&published)),
                             BranchOutcomeOutput::Published,
@@ -1674,7 +1934,8 @@ impl GraphClient {
                     CommitWrite::Drop { graph_commit_id } => {
                         session
                             .drop_commit_as(&graph_commit_id, actor.as_deref())
-                            .await?;
+                            .await
+                            .engine_write()?;
                         (None, BranchOutcomeOutput::Dropped { graph_commit_id })
                     }
                 };
@@ -1686,6 +1947,9 @@ impl GraphClient {
                     actor_id: actor.clone(),
                     commit,
                     outcome: Some(outcome),
+                    executed: None,
+                    indexes_not_current: None,
+                    index_check_error: None,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("commit write statement")),
@@ -1728,20 +1992,36 @@ impl GraphClient {
                 )
                 .await
             }
-            GraphClient::Embedded { uri, actor } => {
+            GraphClient::Embedded {
+                uri: _,
+                actor,
+                binding,
+                base,
+            } => {
                 let query_name = stmt.statement_name().to_string();
                 let request = omnigraph::loader::CsvLoadRequest::from_statement(&stmt);
                 let mut session = Self::open_write_session_with_external_blob_policy(
-                    uri,
+                    binding,
+                    base.as_deref(),
                     settings,
                     external_blob_policy,
                     stderr,
                 )
                 .await?;
                 Self::apply_prefix(&mut session, query_source)?;
+                crate::admission::claim_for_write(
+                    &session,
+                    branch.unwrap_or("main"),
+                    actor.as_deref(),
+                )
+                .await?;
                 let receipt = session
                     .load_csv_as_with_receipt(branch.unwrap_or("main"), &request, actor.as_deref())
-                    .await?;
+                    .await
+                    .engine_write()?;
+                let executed = receipt.executed_plan().map(load_executed_output);
+                let (indexes_not_current, index_check_error) =
+                    load_index_check_output(&receipt.index_status);
                 Ok(ChangeOutput {
                     branch: receipt.result.branch,
                     query_name,
@@ -1750,6 +2030,9 @@ impl GraphClient {
                     actor_id: actor.clone(),
                     commit: Some(commit_output(&receipt.commit)),
                     outcome: None,
+                    executed,
+                    indexes_not_current,
+                    index_check_error,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("load statement")),
@@ -1768,31 +2051,50 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::POST,
                     remote_url(base_url, &["commits", commit_id, "publish"], &[])?,
                     None,
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await?
             }
-            GraphClient::Embedded { uri, actor } => {
-                let session = Self::open_write_session(uri, &[], stderr).await?;
+            GraphClient::Embedded {
+                uri: _,
+                actor,
+                binding,
+                base,
+            } => {
+                let session =
+                    Self::open_write_session(binding, base.as_deref(), &[], stderr).await?;
+                if crate::admission::explicit_claim() {
+                    let commit = session.get_commit(commit_id).await.engine_write()?;
+                    crate::admission::claim_for_write(
+                        &session,
+                        commit.graph_branch.as_deref().unwrap_or("main"),
+                        actor.as_deref(),
+                    )
+                    .await?;
+                }
                 commit_output(
                     &session
                         .publish_commit_as(commit_id, actor.as_deref())
-                        .await?,
+                        .await
+                        .engine_write()?,
                 )
             }
             GraphClient::Catalogue => return Err(catalogue_scope_refusal("commit publish")),
         };
         if !published.published || published.graph_commit_id != commit_id {
-            bail!(
-                "invalid `commit publish` response: the answer does not describe the requested commit as published; effects are unknown; reconcile before retrying"
-            );
+            return Err(ContradictoryReply::report(
+                "invalid `commit publish` response: the answer does not describe the requested commit as published; effects are unknown; reconcile before retrying",
+            ));
         }
         Ok(published)
     }
@@ -1804,6 +2106,7 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
                 remote_no_content(
@@ -1811,15 +2114,22 @@ impl GraphClient {
                     Method::DELETE,
                     remote_url(base_url, &["commits", commit_id], &[])?,
                     token.as_deref(),
+                    *response_limit,
                 )
                 .await
             }
-            GraphClient::Embedded { uri, actor } => {
-                let session = Self::open_write_session(uri, &[], stderr).await?;
+            GraphClient::Embedded {
+                uri: _,
+                actor,
+                binding,
+                base,
+            } => {
+                let session =
+                    Self::open_write_session(binding, base.as_deref(), &[], stderr).await?;
                 session
                     .drop_commit_as(commit_id, actor.as_deref())
                     .await
-                    .map_err(Into::into)
+                    .engine_write()
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("commit drop")),
         }
@@ -1884,7 +2194,7 @@ impl GraphClient {
             } => {
                 let mut request = branch_statement_query_request(query_source);
                 request.settings = Self::remote_settings(settings)?;
-                remote_json_bounded(
+                remote_json_bounded_within(
                     http,
                     Method::POST,
                     remote_url(base_url, &["query"], &[])?,
@@ -1892,11 +2202,15 @@ impl GraphClient {
                     token.as_deref(),
                     None,
                     *response_limit,
+                    branch_read_deadline(&read),
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let session = Self::open_read_session(uri, settings).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let session =
+                    Self::open_read_session(uri, binding, base.as_deref(), settings).await?;
                 Ok(branch_read_output(&session.branch_read(&read).await?)?)
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("branch read statement")),
@@ -1934,8 +2248,11 @@ impl GraphClient {
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let mut session = Self::open_read_session(uri, settings).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let mut session =
+                    Self::open_read_session(uri, binding, base.as_deref(), settings).await?;
                 Self::apply_prefix(&mut session, query_source)?;
                 Ok(show_read_output(&session.show(id))?)
             }
@@ -1987,21 +2304,45 @@ impl GraphClient {
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
+            GraphClient::Embedded { .. } | GraphClient::Catalogue => self
+                .engine_query(target, query_source, query_name, params_json, settings)
+                .await?
+                .into_read_output(),
+        }
+    }
+
+    /// Run an ad-hoc read on the engine in this process, a direct target's or
+    /// the catalogue scope's, and keep its answer as the engine gave it: the
+    /// batches every format renders, under the session's read limits.
+    /// `--format arrow` writes them unrendered. A served target runs the read
+    /// on its server, which answers JSON, so it has no engine answer.
+    pub(crate) async fn engine_query(
+        &self,
+        target: Option<ReadTarget>,
+        query_source: &str,
+        query_name: Option<&str>,
+        params_json: Option<&Value>,
+        settings: &[(SettingId, SettingValue)],
+    ) -> Result<EngineRead> {
+        match self {
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
                 let (selected_name, query_params) =
                     select_named_query(parse_query(query_source)?, query_name)?;
                 let params = query_params_from_json(&query_params, params_json)?;
-                let session = Self::open_read_session(uri, settings).await?;
+                let session =
+                    Self::open_read_session(uri, binding, base.as_deref(), settings).await?;
                 let target = target.unwrap_or_else(|| ReadTarget::branch("main"));
                 let (result, graph_commit_id) = session
                     .query_with_head(target.clone(), query_source, &selected_name, &params)
                     .await?;
-                Ok(read_output(
-                    selected_name,
-                    &target,
+                Ok(EngineRead {
+                    query_name: selected_name,
+                    target: Some(target),
                     result,
                     graph_commit_id,
-                )?)
+                })
             }
             GraphClient::Catalogue => {
                 if target.is_some() {
@@ -2015,13 +2356,15 @@ impl GraphClient {
                 let params = query_params_from_json(&query_params, params_json)?;
                 let scope = Self::catalogue_scope(settings)?;
                 let result = scope.query(query_source, &selected_name, &params).await?;
-                let mut output =
-                    read_output(selected_name, &ReadTarget::branch("main"), result, None)?;
-                output.target = omnigraph_api_types::ReadTargetOutput {
-                    branch: None,
-                    snapshot: None,
-                };
-                Ok(output)
+                Ok(EngineRead {
+                    query_name: selected_name,
+                    target: None,
+                    result,
+                    graph_commit_id: None,
+                })
+            }
+            GraphClient::Remote { .. } => {
+                Err(crate::read_format::arrow_has_no_batches("a served answer"))
             }
         }
     }
@@ -2042,28 +2385,53 @@ impl GraphClient {
                 self.query(Some(target), query_source, None, None, settings)
                     .await
             }
-            GraphClient::Embedded { uri, .. } => {
+            GraphClient::Embedded { .. } | GraphClient::Catalogue => self
+                .engine_explain_load(target, query_source, stmt, external_blob_policy, settings)
+                .await?
+                .into_read_output(),
+        }
+    }
+
+    /// `explain load csv …` on a direct target's engine, its plan rows kept
+    /// as the engine gave them; see [`Self::engine_query`].
+    pub(crate) async fn engine_explain_load(
+        &self,
+        target: ReadTarget,
+        query_source: &str,
+        stmt: omnigraph_compiler::query::ast::LoadStmt,
+        external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
+        settings: &[(SettingId, SettingValue)],
+    ) -> Result<EngineRead> {
+        match self {
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
                 let mut session = Self::open_read_session_with_external_blob_policy(
                     uri,
+                    binding,
+                    base.as_deref(),
                     settings,
                     external_blob_policy,
                 )
                 .await?;
                 Self::apply_prefix(&mut session, query_source)?;
                 let (result, graph_commit_id) = session.explain_load(target.clone(), &stmt).await?;
-                Ok(read_output(
-                    stmt.statement_name().to_string(),
-                    &target,
+                Ok(EngineRead {
+                    query_name: stmt.statement_name().to_string(),
+                    target: Some(target),
                     result,
                     graph_commit_id,
-                )?)
+                })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("explain load")),
+            GraphClient::Remote { .. } => {
+                Err(crate::read_format::arrow_has_no_batches("a served answer"))
+            }
         }
     }
 
     /// `invoke_named` — run a stored query **by catalog name** (RFC-011 D3).
-    /// Served-only: the catalog is server-owned, so a `--store` (embedded)
+    /// Served-only: the catalog is server-owned, so a direct target
     /// scope has nothing to resolve the name against. `expect_mutation` carries
     /// the verb's asserted kind; the server rejects a mismatch (400) before
     /// running, so the response is exactly the expected envelope — the caller
@@ -2110,15 +2478,64 @@ impl GraphClient {
             GraphClient::Embedded { .. } => bail!(
                 "by-name invocation needs a server (the stored-query catalog is \
                  server-owned); use -e '<gq>' or --query <file> for an ad-hoc query \
-                 against --store, or address a server with --server / --profile"
+                 against a direct --target, or select a server target"
             ),
             GraphClient::Catalogue => Err(catalogue_scope_refusal("invoke named")),
         }
     }
 
-    pub(crate) async fn branch_create_from(
+    /// Create `name` at `start`: a branch's head, or a published graph commit.
+    /// Submit a recorded optimize; the record, or the server's refusal.
+    pub(crate) async fn start_optimize(&self, body: Value) -> Result<Value> {
+        let GraphClient::Remote {
+            http,
+            base_url,
+            token,
+            response_limit,
+            ..
+        } = self
+        else {
+            bail!("a recorded operation needs a server target");
+        };
+        remote_json_bounded(
+            http,
+            Method::POST,
+            remote_url(base_url, &["operations", "optimize"], &[])?,
+            Some(body),
+            token.as_deref(),
+            None,
+            *response_limit,
+        )
+        .await
+    }
+
+    /// Look a recorded operation up by its id.
+    pub(crate) async fn operation(&self, operation_id: &str) -> Result<Value> {
+        let GraphClient::Remote {
+            http,
+            base_url,
+            token,
+            response_limit,
+            ..
+        } = self
+        else {
+            bail!("a recorded operation needs a server target");
+        };
+        remote_json_bounded(
+            http,
+            Method::GET,
+            remote_url(base_url, &["operations", operation_id], &[])?,
+            None,
+            token.as_deref(),
+            None,
+            *response_limit,
+        )
+        .await
+    }
+
+    pub(crate) async fn branch_create(
         &self,
-        from: &str,
+        start: ReadTarget,
         name: &str,
         stderr: &mut dyn Write,
     ) -> Result<BranchCreateOutput> {
@@ -2127,30 +2544,50 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::POST,
                     remote_url(base_url, &["branches"], &[])?,
-                    Some(serde_json::to_value(BranchCreateRequest {
-                        from: Some(from.to_string()),
-                        name: name.to_string(),
+                    Some(serde_json::to_value(match start {
+                        ReadTarget::Branch(branch) => BranchCreateRequest {
+                            from: Some(branch),
+                            from_commit: None,
+                            name: name.to_string(),
+                        },
+                        ReadTarget::Snapshot(commit) => BranchCreateRequest {
+                            from: None,
+                            from_commit: Some(commit.as_str().to_string()),
+                            name: name.to_string(),
+                        },
                     })?),
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await
             }
-            GraphClient::Embedded { uri, actor } => {
-                let db = Self::open_write(uri, stderr).await?;
+            GraphClient::Embedded {
+                uri,
+                actor,
+                binding,
+                base,
+            } => {
+                let db = Self::open_write(binding, base.as_deref(), stderr).await?;
                 let actor = actor.as_deref();
-                db.branch_create_from_as(ReadTarget::branch(from), name, actor)
-                    .await?;
+                crate::admission::claim_for_write(&db, "main", actor).await?;
+                let created = db
+                    .branch_create_from_as(start, name, actor)
+                    .await
+                    .engine_write()?;
                 Ok(BranchCreateOutput {
                     uri: uri.clone(),
-                    from: from.to_string(),
+                    from: created.from,
                     name: name.to_string(),
                     actor_id: actor.map(String::from),
+                    from_commit_id: created.from_commit_id,
                 })
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("branch create from")),
@@ -2167,21 +2604,30 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::DELETE,
                     remote_url(base_url, &["branches", name], &[])?,
                     None,
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await
             }
-            GraphClient::Embedded { uri, actor } => {
-                let db = Self::open_write(uri, stderr).await?;
+            GraphClient::Embedded {
+                uri,
+                actor,
+                binding,
+                base,
+            } => {
+                let db = Self::open_write(binding, base.as_deref(), stderr).await?;
                 let actor = actor.as_deref();
-                db.branch_delete_as(name, actor).await?;
+                crate::admission::claim_for_write(&db, "main", actor).await?;
+                db.branch_delete_as(name, actor).await.engine_write()?;
                 Ok(BranchDeleteOutput {
                     uri: uri.clone(),
                     name: name.to_string(),
@@ -2206,17 +2652,17 @@ impl GraphClient {
         // Dispatch, receipt validation and optional deletion all use the names
         // as given, so refuse one the engine and the server would refuse before
         // any storage or HTTP work: none can then fail after publication.
-        for name in [source, into] {
-            omnigraph_policy::ensure_canonical_branch_name(name)?;
-        }
+        crate::admission::require_publishing(!as_commit && !dry_run)?;
+        refuse_noncanonical_branches([Some(source), Some(into)])?;
         let output = match self {
             GraphClient::Remote {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
-                remote_json(
+                remote_json_bounded_within(
                     http,
                     Method::POST,
                     remote_url(base_url, &["branches", "merge"], &[])?,
@@ -2229,12 +2675,21 @@ impl GraphClient {
                         settings: Self::remote_settings(settings)?,
                     })?),
                     token.as_deref(),
+                    None,
+                    *response_limit,
+                    MERGE_DEADLINE,
                 )
                 .await?
             }
-            GraphClient::Embedded { uri, actor } if dry_run => {
+            GraphClient::Embedded {
+                uri,
+                actor,
+                binding,
+                base,
+            } if dry_run => {
                 // A read of both branches, composed as the server's dry run.
-                let session = Self::open_read_session(uri, settings).await?;
+                let session =
+                    Self::open_read_session(uri, binding, base.as_deref(), settings).await?;
                 let result = session.branch_merge_dry_run(source, into).await?;
                 BranchMergeOutput {
                     source: source.to_string(),
@@ -2247,18 +2702,32 @@ impl GraphClient {
                     dry_run: true,
                 }
             }
-            GraphClient::Embedded { uri, actor } => {
-                let session = Self::open_write_session(uri, settings, stderr).await?;
+            GraphClient::Embedded {
+                uri: _,
+                actor,
+                binding,
+                base,
+            } => {
+                let session =
+                    Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
+                // Only a named source can publish a retired row on `main`.
+                let claims: &[&str] = if delete_branch && source != "main" {
+                    &[into, "main"]
+                } else {
+                    &[into]
+                };
+                crate::admission::claim_for_writes(&session, claims, actor).await?;
                 let result = session
                     .branch_merge_as_with_options(source, into, actor, as_commit)
-                    .await?;
+                    .await
+                    .engine_write()?;
                 // Composed exactly like the server handler: the merge is
                 // durable, so a deletion refusal/failure is reported in the
                 // payload, never as an error (parity_matrix pins the two
                 // composition sites against drift).
                 let (branch_deleted, branch_delete_error_details) = if delete_branch {
-                    match session.branch_delete_as(source, actor).await {
+                    match session.branch_delete_merged_as(&result, actor).await {
                         Ok(()) => (Some(true), None),
                         Err(err) => (
                             Some(false),
@@ -2299,6 +2768,7 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
                 let limit_value = limit.map(|limit| limit.to_string());
@@ -2322,17 +2792,21 @@ impl GraphClient {
                         .iter()
                         .map(|(name, value)| (*name, value.as_str())),
                 );
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::GET,
                     remote_url(base_url, segments, &query)?,
                     None,
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let session = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let session = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let sides = match sides {
                     DiffSidesArg::Between { from, to } => {
                         omnigraph::changes::GraphDiffSides::Between {
@@ -2370,9 +2844,10 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::GET,
                     remote_url(
@@ -2382,11 +2857,15 @@ impl GraphClient {
                     )?,
                     None,
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await
             }
-            GraphClient::Embedded { uri, .. } => {
-                let session = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let session = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let base = session.merge_base(source, target).await?;
                 Ok(merge_base_output(source, target, &base))
             }
@@ -2408,13 +2887,20 @@ impl GraphClient {
         match self {
             GraphClient::Remote { .. } => bail!(
                 "schema apply requires a standalone storage URI; deploy a served schema with \
-                 `cluster apply --server <SERVER> --config <CONFIG>`"
+                 `cluster apply --target <SERVER> --config <CONFIG>`"
             ),
-            GraphClient::Embedded { uri, actor } => {
-                let db = Self::open_write(uri, stderr).await?;
+            GraphClient::Embedded {
+                uri,
+                actor,
+                binding,
+                base,
+            } => {
+                let db = Self::open_write(binding, base.as_deref(), stderr).await?;
+                crate::admission::claim_for_write(&db, "main", actor.as_deref()).await?;
                 let result = db
                     .apply_schema_as_with_catalog_check(schema_source, actor.as_deref(), validate)
-                    .await?;
+                    .await
+                    .engine_write()?;
                 Ok(schema_apply_output(uri, result))
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("apply schema")),
@@ -2438,6 +2924,7 @@ impl GraphClient {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
                 let request = apply_bearer_token(
@@ -2452,7 +2939,12 @@ impl GraphClient {
                 let status = response.status();
                 if !status.is_success() {
                     // Share structured status/backoff handling with JSON responses.
-                    return remote_response_json_bounded(response, token.as_deref(), None).await;
+                    return remote_response_json_bounded(
+                        response,
+                        token.as_deref(),
+                        *response_limit,
+                    )
+                    .await;
                 }
                 while let Some(chunk) = response.chunk().await? {
                     writer.write_all(&chunk)?;
@@ -2460,8 +2952,10 @@ impl GraphClient {
                 writer.flush()?;
                 Ok(())
             }
-            GraphClient::Embedded { uri, .. } => {
-                let db = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 db.export_jsonl_to_writer(branch, type_names, writer)
                     .await?;
                 writer.flush()?;
@@ -2480,8 +2974,10 @@ impl GraphClient {
         writer: &mut W,
     ) -> Result<()> {
         match self {
-            GraphClient::Embedded { uri, .. } => {
-                let db = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let read = db
                     .read_blob_at(blob_read_target(query), blob_cell(query))
                     .await
@@ -2584,8 +3080,10 @@ impl GraphClient {
     /// external references are classified without probing their target.
     pub(crate) async fn blob_stat(&self, query: &BlobReadQuery) -> Result<BlobStatOutput> {
         match self {
-            GraphClient::Embedded { uri, .. } => {
-                let db = Self::open_read_session(uri, &[]).await?;
+            GraphClient::Embedded {
+                uri, binding, base, ..
+            } => {
+                let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 let read = db
                     .read_blob_at(blob_read_target(query), blob_cell(query))
                     .await
@@ -2652,8 +3150,15 @@ impl GraphClient {
     ) -> Result<BlobWriteOutput> {
         let branch = query.branch.as_deref().unwrap_or("main");
         match self {
-            GraphClient::Embedded { uri, actor } => {
-                let session = Self::open_write_session(uri, &[], stderr).await?;
+            GraphClient::Embedded {
+                uri: _,
+                actor,
+                binding,
+                base,
+            } => {
+                let session =
+                    Self::open_write_session(binding, base.as_deref(), &[], stderr).await?;
+                crate::admission::claim_for_write(&session, branch, actor.as_deref()).await?;
                 let cell = blob_write_cell(query);
                 let outcome = match bytes {
                     Some(bytes) => {
@@ -2677,7 +3182,7 @@ impl GraphClient {
                         }
                         .into()
                     }
-                    other => color_eyre::eyre::Report::from(other),
+                    other => color_eyre::eyre::Report::from(EngineWriteError(other)),
                 })?;
                 Ok(omnigraph_api_types::blob_write_output(
                     query.into(),
@@ -2717,23 +3222,26 @@ impl GraphClient {
 
     /// `graphs list` — enumerate the graphs a multi-graph server serves
     /// (`GET /graphs`). Reached only through registry-addressed clients
-    /// (`resolve_registry` / the D7 probe's `registry_client`), which always
-    /// build the Remote variant — the Embedded arm is unreachable by
+    /// (`registry_from_target`), which always builds the Remote variant.
+    /// The Embedded arm is unreachable by
     /// construction and kept as a defensive internal-invariant bail.
-    pub(crate) async fn list_graphs(&self) -> Result<GraphListResponse> {
+    pub(crate) async fn list_graphs(&self) -> Result<GraphListOutput> {
         match self {
             GraphClient::Remote {
                 http,
                 base_url,
                 token,
+                response_limit,
                 ..
             } => {
-                remote_json(
+                remote_json_bounded(
                     http,
                     Method::GET,
                     remote_url(base_url, &["graphs"], &[])?,
                     None,
                     token.as_deref(),
+                    None,
+                    *response_limit,
                 )
                 .await
             }
@@ -2746,7 +3254,7 @@ impl GraphClient {
     }
 
     /// Minimal existence inventory. No fallback to the metadata-bearing catalog.
-    pub(crate) async fn discover_graphs(&self) -> Result<GraphDiscoveryResponse> {
+    pub(crate) async fn discover_graphs(&self) -> Result<GraphDiscoveryOutput> {
         match self {
             Self::Remote {
                 http,
@@ -2824,7 +3332,8 @@ fn verified_blob_precondition(error: color_eyre::eyre::Report) -> color_eyre::ey
         Ok(remote)
             if remote.status == StatusCode::PRECONDITION_FAILED
                 && remote.output.blob_precondition_failure.is_some()
-                && remote.output.code == Some(omnigraph_api_types::ErrorCode::Conflict)
+                && remote.output.code
+                    == Some(omnigraph_api_types::ErrorCode::PreconditionFailed)
                 && crate::command_outcome::single_request()
                 && {
                     let mut rest = remote.output.clone();
@@ -2856,9 +3365,9 @@ pub(crate) enum DiffSidesArg<'a> {
 /// Shared spelling of the change-surface filters across the three verbs; one
 /// translation (`change_scope`) is used by the embedded arm and the server.
 pub(crate) struct ChangeFilterArgs<'a> {
-    pub kinds: &'a [EntityKindOutput],
+    pub kinds: &'a [EntityKind],
     pub types: &'a [String],
-    pub ops: &'a [ChangeOpOutput],
+    pub ops: &'a [ChangeOp],
 }
 
 impl ChangeFilterArgs<'_> {
@@ -2892,10 +3401,23 @@ fn parse_change_feed_start(start: &str) -> Result<omnigraph::changes::ChangeFeed
     }
 }
 
+/// Refuse a branch name the engine refuses, with the engine's own error,
+/// before any storage open or request: the refusal then proves that nothing
+/// ran.
+fn refuse_noncanonical_branches<'a>(
+    names: impl IntoIterator<Item = Option<&'a str>>,
+) -> Result<()> {
+    for name in names.into_iter().flatten() {
+        omnigraph_policy::ensure_canonical_branch_name(name)
+            .map_err(|error| omnigraph::error::OmniError::manifest(error.to_string()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::helpers::{RemoteErrorCli, remote_json_with_graph_commit_precondition};
+    use crate::helpers::RemoteErrorCli;
     use crate::managed_http_fixture::{IntentApiFixture, IntentReply};
     use serde_json::json;
 
@@ -2908,6 +3430,181 @@ mod tests {
         reply
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graph_http_refuses_credential_expired_during_discovery() {
+        use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+        let directory = tempfile::tempdir().unwrap();
+        let expiry = std::sync::Arc::new(std::sync::Mutex::new(None::<OffsetDateTime>));
+        let server = IntentApiFixture::graph_with_discovery_hook(
+            vec![IntentReply::json(
+                200,
+                json!({"unexpected": "mutation dispatched"}),
+            )],
+            {
+                let expiry = expiry.clone();
+                move || {
+                    let expiry = expiry.lock().unwrap().unwrap();
+                    while OffsetDateTime::now_utc() < expiry {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            },
+        );
+        let helper = directory.path().join("helper.sh");
+        let response = directory.path().join("response.json");
+        let calls = directory.path().join("calls");
+        std::fs::write(
+            &helper,
+            "IFS= read -r request\nprintf 'called\\n' >> \"$2\"\ncat \"$1\"\n",
+        )
+        .unwrap();
+        let configuration = json!({"version": 1, "targets": {"served": {
+            "kind": "server", "endpoint": server.origin, "default_graph": "knowledge",
+            "auth": {
+                "provider": "exec", "command": ["/bin/sh", helper, response, calls]
+            }
+        }}});
+        std::fs::write(
+            directory.path().join("config.yaml"),
+            configuration.to_string(),
+        )
+        .unwrap();
+        let input = InvocationConfig::at(Some(directory.path().to_owned()), None);
+        let cli =
+            crate::invocation::parse_from(["omnigraph", "mutate", "write", "--target", "served"])
+                .unwrap()
+                .cli;
+        let target = crate::scope::resolve(&cli, &input, directory.path(), false, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        let authentication = crate::operator_routing::authentication(&cli, &input, Some(&target))
+            .unwrap()
+            .unwrap();
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            crate::operator_routing::AUTH
+                .scope(Some(authentication.clone()), async {
+                    let expires = OffsetDateTime::now_utc() + time::Duration::seconds(2);
+                    *expiry.lock().unwrap() = Some(expires);
+                    std::fs::write(
+                        &response,
+                        json!({"version": 1,
+                            "credential": {"type": "bearer", "token": "expiring-test-only"},
+                            "expires_at": expires.format(&Rfc3339).unwrap()
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+                    authentication.token().await.unwrap();
+                    let client = GraphClient::from_target(
+                        &input,
+                        &target,
+                        Some("knowledge"),
+                        None,
+                        &mut Vec::new(),
+                    )
+                    .await
+                    .unwrap();
+                    let result = client
+                        .invoke_named::<Value>("write", true, None, None, None, None)
+                        .await;
+                    let requests = server.requests();
+                    assert_eq!(
+                        requests.len(),
+                        1,
+                        "expired credentials must never reach the mutation endpoint"
+                    );
+                    assert_eq!(requests[0].method, "HEAD");
+                    assert!(!requests[0].headers.contains_key("authorization"));
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.downcast_ref::<crate::credential_sources::CredentialError>(),
+                        Some(&crate::credential_sources::CredentialError::Expired)
+                    );
+                    assert!(!format!("{error:?}").contains("expiring-test-only"));
+                    assert_eq!(
+                        std::fs::read_to_string(&calls).unwrap(),
+                        "called\n",
+                        "expiry must not rerun the helper"
+                    );
+                })
+                .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn commit_listing_sends_the_enum_selector_on_both_http_transports() {
+        for managed in [false, true] {
+            let server = IntentApiFixture::graph(
+                (0..6)
+                    .map(|_| IntentReply::json(200, json!({"commits": []})))
+                    .collect(),
+            );
+            crate::operator_routing::test_transport_scope(&[&server.origin], async {
+                let client = if managed {
+                    GraphClient::managed(
+                        &server.origin,
+                        "knowledge",
+                        crate::credential_sources::test_credential(&server.origin, "credential"),
+                    )
+                    .unwrap()
+                } else {
+                    GraphClient::Remote {
+                        http: Box::new(GraphHttpClient::new(&server.origin).unwrap()),
+                        base_url: remote_url(&server.origin, &["graphs", "knowledge"], &[])
+                            .unwrap(),
+                        token: None,
+                        response_limit: None,
+                        catalogue: false,
+                    }
+                };
+                for branch in [None, Some("review")] {
+                    assert!(
+                        client
+                            .list_commits(branch)
+                            .await
+                            .unwrap()
+                            .commits
+                            .is_empty()
+                    );
+                    assert!(
+                        client
+                            .list_unpublished_commits(branch)
+                            .await
+                            .unwrap()
+                            .commits
+                            .is_empty()
+                    );
+                    assert!(
+                        client
+                            .list_unattached_commits(branch)
+                            .await
+                            .unwrap()
+                            .commits
+                            .is_empty()
+                    );
+                }
+                let requests = server.workflow_requests();
+                assert_eq!(requests.len(), 6);
+                for (request, expected) in requests.iter().zip([
+                    "/graphs/knowledge/commits",
+                    "/graphs/knowledge/commits?listing=unpublished",
+                    "/graphs/knowledge/commits?listing=unattached",
+                    "/graphs/knowledge/commits?branch=review",
+                    "/graphs/knowledge/commits?branch=review&listing=unpublished",
+                    "/graphs/knowledge/commits?branch=review&listing=unattached",
+                ]) {
+                    assert_eq!(request.method, "GET");
+                    assert_eq!(request.path, expected);
+                }
+                server.assert_complete();
+            })
+            .await;
+        }
+    }
+
     #[tokio::test]
     async fn graph_http_discovery_refuses_before_data_dispatch() {
         use omnigraph_api_types::{
@@ -2915,92 +3612,106 @@ mod tests {
         };
 
         let target = IntentApiFixture::new(vec![]);
-        let cases: [(u16, Vec<(String, String)>); 9] = [
-            (200, vec![]),
-            (200, vec![(HEADER.into(), "0.11".into())]),
-            (200, vec![(HEADER.into(), "0.12".into())]),
-            (200, vec![(HEADER.into(), "0.14".into())]),
-            (
-                200,
-                vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
-            ),
-            (
-                200,
-                vec![
-                    (HEADER.into(), CONTRACT.into()),
-                    (HEADER.into(), CONTRACT.into()),
-                ],
-            ),
-            (401, vec![(HEADER.into(), CONTRACT.into())]),
-            (503, vec![(HEADER.into(), CONTRACT.into())]),
-            (
-                302,
-                vec![
-                    (HEADER.into(), CONTRACT.into()),
-                    ("Location".into(), target.origin.clone()),
-                ],
-            ),
-        ];
-        for managed in [false, true] {
-            let server = IntentApiFixture::new(
-                cases
-                    .iter()
-                    .map(|(status, headers)| IntentReply {
-                        status: *status,
-                        headers: headers.clone(),
-                        body: b"secret untrusted body".to_vec(),
-                    })
-                    .collect(),
+        crate::operator_routing::test_transport_scope(&[&target.origin], async {
+            let cases: [(u16, Vec<(String, String)>); 11] = [
+                (200, vec![]),
+                (200, vec![(HEADER.into(), "0.11".into())]),
+                (200, vec![(HEADER.into(), "0.12".into())]),
+                (200, vec![(HEADER.into(), "0.13".into())]),
+                (200, vec![(HEADER.into(), "0.14".into())]),
+                (200, vec![(HEADER.into(), "0.16".into())]),
+                (
+                    200,
+                    vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
+                ),
+                (
+                    200,
+                    vec![
+                        (HEADER.into(), CONTRACT.into()),
+                        (HEADER.into(), CONTRACT.into()),
+                    ],
+                ),
+                (401, vec![(HEADER.into(), CONTRACT.into())]),
+                (503, vec![(HEADER.into(), CONTRACT.into())]),
+                (
+                    302,
+                    vec![
+                        (HEADER.into(), CONTRACT.into()),
+                        ("Location".into(), target.origin.clone()),
+                    ],
+                ),
+            ];
+            for managed in [false, true] {
+                let server = IntentApiFixture::new(
+                    cases
+                        .iter()
+                        .map(|(status, headers)| IntentReply {
+                            status: *status,
+                            headers: headers.clone(),
+                            body: b"secret untrusted body".to_vec(),
+                        })
+                        .collect(),
+                );
+                crate::operator_routing::test_transport_scope(&[&server.origin], async {
+                    let mut endpoint = url::Url::parse(&server.origin).unwrap();
+                    endpoint.set_username("secret-user").unwrap();
+                    endpoint.set_password(Some("secret-password")).unwrap();
+                    let http = crate::operator_routing::test_transport_scope(
+                        &[endpoint.as_str()],
+                        async {
+                            if managed {
+                                GraphHttpClient::managed(endpoint.as_str())
+                            } else {
+                                GraphHttpClient::new(endpoint.as_str())
+                            }
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    for (i, (status, _)) in cases.iter().enumerate() {
+                        let error = remote_json_bounded::<Value>(
+                            &http,
+                            Method::POST,
+                            format!("{}/graphs/knowledge/mutate", server.origin),
+                            Some(json!({"query":"mutation m() {}"})),
+                            Some("secret-bearer"),
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap_err();
+                        let contract = error.downcast_ref::<ApiContractError>().unwrap();
+                        assert!(!contract.request_dispatched);
+                        assert_eq!(contract.http_status, Some(*status));
+                        assert!(!format!("{error:?}").contains("secret"));
+                        let requests = server.requests();
+                        assert_eq!(requests.len(), i + 1);
+                        assert_eq!(requests[i].method, "HEAD");
+                        assert_eq!(requests[i].path, "/healthz");
+                        assert!(!requests[i].headers.contains_key("authorization"));
+                    }
+                    server.assert_complete();
+                })
+                .await;
+            }
+            assert!(
+                target.requests().is_empty(),
+                "discovery never follows redirects"
             );
-            let mut endpoint = url::Url::parse(&server.origin).unwrap();
-            endpoint.set_username("secret-user").unwrap();
-            endpoint.set_password(Some("secret-password")).unwrap();
-            let http = if managed {
-                GraphHttpClient::managed(endpoint.as_str())
-            } else {
-                GraphHttpClient::new(endpoint.as_str())
-            }
-            .unwrap();
-            for (i, (status, _)) in cases.iter().enumerate() {
-                let error = remote_json::<Value>(
-                    &http,
-                    Method::POST,
-                    format!("{}/graphs/knowledge/mutate", server.origin),
-                    Some(json!({"query":"mutation m() {}"})),
-                    Some("secret-bearer"),
-                )
-                .await
-                .unwrap_err();
-                let contract = error.downcast_ref::<ApiContractError>().unwrap();
-                assert!(!contract.request_dispatched);
-                assert_eq!(contract.http_status, Some(*status));
-                assert!(!format!("{error:?}").contains("secret"));
-                let requests = server.requests();
-                assert_eq!(requests.len(), i + 1);
-                assert_eq!(requests[i].method, "HEAD");
-                assert_eq!(requests[i].path, "/healthz");
-                assert!(!requests[i].headers.contains_key("authorization"));
-            }
-            server.assert_complete();
-        }
-        assert!(
-            target.requests().is_empty(),
-            "discovery never follows redirects"
-        );
-        let server = IntentApiFixture::new(vec![IntentReply::json(200, json!(null))]);
-        let scope = crate::scope::ResolvedScope {
-            server: Some(server.origin.clone()),
-            ..Default::default()
-        };
-        let input = InvocationConfig::at(None, None);
-        let probe =
-            GraphClient::registry_client(&input, &OperatorConfig::default(), &server.origin)
-                .unwrap();
-        let error = require_graph_for_multi_graph_server(&probe, &scope)
-            .await
-            .unwrap_err();
-        assert!(error.downcast_ref::<ApiContractError>().is_some());
-        server.assert_complete();
+            let server = IntentApiFixture::new(vec![IntentReply::json(200, json!(null))]);
+            crate::operator_routing::test_transport_scope(&[&server.origin], async {
+                let input = InvocationConfig::at(None, None);
+                let target = server_target(&server.origin);
+                let probe = GraphClient::registry_from_target(&input, &target, &mut Vec::new())
+                    .await
+                    .unwrap();
+                let error = probe.list_graphs().await.unwrap_err();
+                assert!(error.downcast_ref::<ApiContractError>().is_some());
+                server.assert_complete();
+            })
+            .await;
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -3011,32 +3722,43 @@ mod tests {
             contract_reply(204, json!(null)),
             contract_reply(200, json!({"two": 2})),
         ]);
-        let endpoint = format!("{}/proxy/graphs/front/", server.origin);
-        let client = GraphClient::managed(&endpoint, "knowledge", "data-bearer".into()).unwrap();
-        for expected in [json!({"one":1}), json!({"two":2})] {
-            let value: Value = client
-                .invoke_named("read", false, None, None, None, None)
-                .await
-                .unwrap();
-            assert_eq!(value, expected);
-        }
-        let requests = server.requests();
-        assert_eq!(requests.len(), 4);
-        for pair in requests.chunks_exact(2) {
-            assert_eq!(pair[0].method, "HEAD");
-            assert_eq!(pair[0].path, "/proxy/graphs/front/healthz");
-            assert!(!pair[0].headers.contains_key("authorization"));
-            assert_eq!(
-                pair[1].path,
-                "/proxy/graphs/front/graphs/knowledge/queries/read"
-            );
-            assert_eq!(pair[1].headers["authorization"], "Bearer data-bearer");
-            assert_eq!(
-                pair[1].headers[omnigraph_api_types::HTTP_API_CONTRACT_HEADER],
-                omnigraph_api_types::HTTP_API_CONTRACT
-            );
-        }
-        server.assert_complete();
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let endpoint = format!("{}/proxy/graphs/front/", server.origin);
+            let client = crate::operator_routing::test_transport_scope(&[&endpoint], async {
+                GraphClient::managed(
+                    &endpoint,
+                    "knowledge",
+                    crate::credential_sources::test_credential(&endpoint, "data-bearer"),
+                )
+            })
+            .await
+            .unwrap();
+            for expected in [json!({"one":1}), json!({"two":2})] {
+                let value: Value = client
+                    .invoke_named("read", false, None, None, None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(value, expected);
+            }
+            let requests = server.requests();
+            assert_eq!(requests.len(), 4);
+            for pair in requests.chunks_exact(2) {
+                assert_eq!(pair[0].method, "HEAD");
+                assert_eq!(pair[0].path, "/proxy/graphs/front/healthz");
+                assert!(!pair[0].headers.contains_key("authorization"));
+                assert_eq!(
+                    pair[1].path,
+                    "/proxy/graphs/front/graphs/knowledge/queries/read"
+                );
+                assert_eq!(pair[1].headers["authorization"], "Bearer data-bearer");
+                assert_eq!(
+                    pair[1].headers[omnigraph_api_types::HTTP_API_CONTRACT_HEADER],
+                    omnigraph_api_types::HTTP_API_CONTRACT
+                );
+            }
+            server.assert_complete();
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -3046,61 +3768,76 @@ mod tests {
             vec![contract_reply(200, json!(null))],
             std::time::Duration::from_millis(5_250),
         );
-        let http = GraphHttpClient::new(&server.origin).unwrap();
-        let started = std::time::Instant::now();
-        let error = remote_json::<Value>(
-            &http,
-            Method::GET,
-            format!("{}/graphs", server.origin),
-            None,
-            Some("secret"),
-        )
-        .await
-        .unwrap_err();
-        assert!(started.elapsed() >= std::time::Duration::from_secs(5));
-        assert!(started.elapsed() < std::time::Duration::from_secs(10));
-        let contract = error.downcast_ref::<ApiContractError>().unwrap();
-        assert!(!contract.request_dispatched);
-        assert_eq!(contract.http_status, None);
-        assert!(contract.error.contains("timed out"), "{error:?}");
-        server.assert_complete();
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let http = GraphHttpClient::new(&server.origin).unwrap();
+            let started = std::time::Instant::now();
+            let error = remote_json_bounded::<Value>(
+                &http,
+                Method::GET,
+                format!("{}/graphs", server.origin),
+                None,
+                Some("secret"),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            let contract = error.downcast_ref::<ApiContractError>().unwrap();
+            assert!(!contract.request_dispatched);
+            assert_eq!(contract.http_status, None);
+            assert!(contract.error.contains("timed out"), "{error:?}");
+            server.assert_complete();
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn graph_http_discovery_preserves_connection_failure_without_credentials() {
         let server = IntentApiFixture::new(vec![]);
-        let mut endpoint = url::Url::parse(&server.origin).unwrap();
-        endpoint.set_username("secret-user").unwrap();
-        endpoint.set_password(Some("secret-password")).unwrap();
-        endpoint.set_query(Some("api_key=secret-query"));
-        drop(server);
+        let origin = server.origin.clone();
+        crate::operator_routing::test_transport_scope(&[&origin], async {
+            let mut endpoint = url::Url::parse(&server.origin).unwrap();
+            endpoint.set_username("secret-user").unwrap();
+            endpoint.set_password(Some("secret-password")).unwrap();
+            endpoint.set_query(Some("api_key=secret-query"));
+            drop(server);
 
-        let http = GraphHttpClient::new(endpoint.as_str()).unwrap();
-        let error = remote_json::<Value>(
-            &http,
-            Method::POST,
-            remote_url(endpoint.as_str(), &["graphs", "knowledge", "change"], &[]).unwrap(),
-            Some(json!({})),
-            Some("secret-bearer"),
-        )
-        .await
-        .unwrap_err();
-        let contract = error.downcast_ref::<ApiContractError>().unwrap();
-        assert!(!contract.request_dispatched);
-        assert_eq!(contract.http_status, None);
-        assert!(contract.error.contains("connection failed"), "{error:?}");
-        assert!(
-            contract
-                .error
-                .contains(omnigraph_api_types::HTTP_API_CONTRACT_HEADER)
-        );
-        assert!(
-            contract
-                .error
-                .contains(omnigraph_api_types::HTTP_API_CONTRACT)
-        );
-        assert!(!format!("{error:?}").contains("secret"));
-        assert!(!serde_json::to_string(contract).unwrap().contains("secret"));
+            let http = crate::operator_routing::test_transport_scope(&[endpoint.as_str()], async {
+                GraphHttpClient::new(endpoint.as_str())
+            })
+            .await
+            .unwrap();
+            let error = remote_json_bounded::<Value>(
+                &http,
+                Method::POST,
+                remote_url(endpoint.as_str(), &["graphs", "knowledge", "change"], &[]).unwrap(),
+                Some(json!({})),
+                Some("secret-bearer"),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            let contract = error.downcast_ref::<ApiContractError>().unwrap();
+            assert!(!contract.request_dispatched);
+            assert_eq!(contract.http_status, None);
+            assert!(contract.error.contains("connection failed"), "{error:?}");
+            assert!(
+                contract
+                    .error
+                    .contains(omnigraph_api_types::HTTP_API_CONTRACT_HEADER)
+            );
+            assert!(
+                contract
+                    .error
+                    .contains(omnigraph_api_types::HTTP_API_CONTRACT)
+            );
+            assert!(!format!("{error:?}").contains("secret"));
+            assert!(!serde_json::to_string(contract).unwrap().contains("secret"));
+        })
+        .await;
     }
 
     /// A `unix://` root's whole path names the socket: the server receives
@@ -3110,87 +3847,87 @@ mod tests {
     #[tokio::test]
     async fn graph_http_over_a_unix_socket_sends_root_relative_targets_issue_979() {
         let server = IntentApiFixture::graph(vec![contract_reply(200, json!({"ok": true}))]);
-        let gateway = crate::unix_gateway_fixture::UnixGateway::new(&server.origin);
-        let root = gateway.url();
-        let http = GraphHttpClient::new(&root).unwrap();
-        let base = resolve_server_flag_with_config(
-            &OperatorConfig::default(),
-            Some(&root),
-            Some("knowledge"),
-        )
-        .unwrap()
-        .unwrap();
-        let value: Value = remote_json(
-            &http,
-            Method::GET,
-            remote_url(&base, &["branches", "etl/run 1"], &[("branch", "a b")]).unwrap(),
-            None,
-            Some("data-bearer"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(value, json!({"ok": true}));
-        let requests = server.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, "HEAD");
-        assert_eq!(requests[0].path, "/healthz");
-        assert!(!requests[0].headers.contains_key("authorization"));
-        assert_eq!(
-            requests[1].path,
-            "/graphs/knowledge/branches/etl%2Frun%201?branch=a+b"
-        );
-        assert_eq!(requests[1].headers["host"], "localhost");
-        assert_eq!(requests[1].headers["authorization"], "Bearer data-bearer");
-        assert_eq!(
-            requests[1].headers[omnigraph_api_types::HTTP_API_CONTRACT_HEADER],
-            omnigraph_api_types::HTTP_API_CONTRACT
-        );
-        assert_eq!(gateway.connections(), 2, "both requests used the socket");
-        server.assert_complete();
-
-        // `--graph` refuses anything but one plain segment before any URL is
-        // composed; the transport still refuses a composed URL that climbs
-        // out of the root.
-        let refusal =
-            resolve_server_flag_with_config(&OperatorConfig::default(), Some(&root), Some("../.."))
-                .unwrap_err();
-        assert!(
-            refusal
-                .to_string()
-                .contains("a graph name is one path segment"),
-            "{refusal}"
-        );
-        for outside in [
-            format!("{root}2/graphs"),
-            remote_url(&format!("{root}/graphs/../.."), &["snapshot"], &[]).unwrap(),
-        ] {
-            let error = http.request(Method::GET, outside.clone()).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("outside the Unix-socket server root"),
-                "{outside}: {error}"
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let gateway = crate::unix_gateway_fixture::UnixGateway::new(&server.origin);
+            let root = gateway.url();
+            let http = GraphHttpClient::new(&root).unwrap();
+            crate::helpers::require_graph_segment("knowledge").unwrap();
+            let base = remote_url(&root, &["graphs", "knowledge"], &[]).unwrap();
+            let value: Value = remote_json_bounded(
+                &http,
+                Method::GET,
+                remote_url(&base, &["branches", "etl/run 1"], &[("branch", "a b")]).unwrap(),
+                None,
+                Some("data-bearer"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(value, json!({"ok": true}));
+            let requests = server.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].method, "HEAD");
+            assert_eq!(requests[0].path, "/healthz");
+            assert!(!requests[0].headers.contains_key("authorization"));
+            assert_eq!(
+                requests[1].path,
+                "/graphs/knowledge/branches/etl%2Frun%201?branch=a+b"
             );
-        }
-        assert_eq!(server.requests().len(), 2);
+            assert_eq!(requests[1].headers["host"], "localhost");
+            assert_eq!(requests[1].headers["authorization"], "Bearer data-bearer");
+            assert_eq!(
+                requests[1].headers[omnigraph_api_types::HTTP_API_CONTRACT_HEADER],
+                omnigraph_api_types::HTTP_API_CONTRACT
+            );
+            assert_eq!(gateway.connections(), 2, "both requests used the socket");
+            server.assert_complete();
 
-        // Removing the socket fails discovery before the data request.
-        drop(gateway);
-        let error = remote_json::<Value>(
-            &http,
-            Method::GET,
-            remote_url(&base, &["snapshot"], &[]).unwrap(),
-            None,
-            Some("data-bearer"),
-        )
-        .await
-        .unwrap_err();
-        let contract = error.downcast_ref::<ApiContractError>().unwrap();
-        assert!(!contract.request_dispatched);
-        assert!(
-            contract.error.contains("connection failed (Unix socket)"),
-            "{error:?}"
-        );
+            // `--graph` refuses anything but one plain segment before any URL is
+            // composed; the transport still refuses a composed URL that climbs
+            // out of the root.
+            let refusal = crate::helpers::require_graph_segment("../..").unwrap_err();
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("a graph name is one path segment"),
+                "{refusal}"
+            );
+            for outside in [
+                format!("{root}2/graphs"),
+                remote_url(&format!("{root}/graphs/../.."), &["snapshot"], &[]).unwrap(),
+            ] {
+                let error = http.request(Method::GET, outside.clone()).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("outside the Unix-socket server root"),
+                    "{outside}: {error}"
+                );
+            }
+            assert_eq!(server.requests().len(), 2);
+
+            // Removing the socket fails discovery before the data request.
+            drop(gateway);
+            let error = remote_json_bounded::<Value>(
+                &http,
+                Method::GET,
+                remote_url(&base, &["snapshot"], &[]).unwrap(),
+                None,
+                Some("data-bearer"),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            let contract = error.downcast_ref::<ApiContractError>().unwrap();
+            assert!(!contract.request_dispatched);
+            assert!(
+                contract.error.contains("connection failed (Unix socket)"),
+                "{error:?}"
+            );
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -3198,7 +3935,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "{}\n").unwrap();
         let blob = BlobReadQuery {
-            entity: omnigraph_api_types::BlobEntityKind::Node,
+            entity: omnigraph_api_types::EntityKind::Node,
             r#type: "Document".into(),
             id: "document-one".into(),
             property: "data".into(),
@@ -3227,60 +3964,67 @@ mod tests {
             }
         }
         let server = IntentApiFixture::new(replies);
-        let client =
-            GraphClient::managed(&server.origin, "knowledge", "data-bearer".into()).unwrap();
-        let mut served = 0;
-        for form in forms {
-            for dispatched in [false, true] {
-                let mut output = Vec::new();
-                let result = match form {
-                    "json" => client
-                        .invoke_named::<Value>("write", true, None, None, None, None)
-                        .await
-                        .map(|_| ()),
-                    "ndjson" => client
-                        .load(
-                            "main",
-                            None,
-                            file.path().to_str().unwrap(),
-                            CliLoadMode::Append,
-                            &[],
-                            &mut std::io::sink(),
-                        )
-                        .await
-                        .map(|_| ()),
-                    "baseline" => client
-                        .change_baseline(
-                            None,
-                            &ChangeFilterArgs {
-                                kinds: &[],
-                                types: &[],
-                                ops: &[],
-                            },
-                            &mut output,
-                        )
-                        .await
-                        .map(|_| ()),
-                    "export" => client.export("main", &[], &mut output).await,
-                    "blob-get" => client.blob_get(&blob, None, &mut output).await,
-                    "blob-head" => client.blob_stat(&blob).await.map(|_| ()),
-                    _ => unreachable!(),
-                };
-                let error = result.unwrap_err();
-                let contract = error
-                    .downcast_ref::<ApiContractError>()
-                    .unwrap_or_else(|| panic!("{form}: {error:?}"));
-                assert_eq!(contract.request_dispatched, dispatched, "{form}");
-                assert_eq!(contract.http_status, Some(200));
-                assert!(
-                    output.is_empty(),
-                    "{form} must validate before writing any bytes"
-                );
-                served += if dispatched { 2 } else { 1 };
-                assert_eq!(server.requests().len(), served, "{form}");
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let client = GraphClient::managed(
+                &server.origin,
+                "knowledge",
+                crate::credential_sources::test_credential(&server.origin, "data-bearer"),
+            )
+            .unwrap();
+            let mut served = 0;
+            for form in forms {
+                for dispatched in [false, true] {
+                    let mut output = Vec::new();
+                    let result = match form {
+                        "json" => client
+                            .invoke_named::<Value>("write", true, None, None, None, None)
+                            .await
+                            .map(|_| ()),
+                        "ndjson" => client
+                            .load(
+                                "main",
+                                None,
+                                file.path().to_str().unwrap(),
+                                LoadMode::Append,
+                                &[],
+                                &mut std::io::sink(),
+                            )
+                            .await
+                            .map(|_| ()),
+                        "baseline" => client
+                            .change_baseline(
+                                None,
+                                &ChangeFilterArgs {
+                                    kinds: &[],
+                                    types: &[],
+                                    ops: &[],
+                                },
+                                &mut output,
+                            )
+                            .await
+                            .map(|_| ()),
+                        "export" => client.export("main", &[], &mut output).await,
+                        "blob-get" => client.blob_get(&blob, None, &mut output).await,
+                        "blob-head" => client.blob_stat(&blob).await.map(|_| ()),
+                        _ => unreachable!(),
+                    };
+                    let error = result.unwrap_err();
+                    let contract = error
+                        .downcast_ref::<ApiContractError>()
+                        .unwrap_or_else(|| panic!("{form}: {error:?}"));
+                    assert_eq!(contract.request_dispatched, dispatched, "{form}");
+                    assert_eq!(contract.http_status, Some(200));
+                    assert!(
+                        output.is_empty(),
+                        "{form} must validate before writing any bytes"
+                    );
+                    served += if dispatched { 2 } else { 1 };
+                    assert_eq!(server.requests().len(), served, "{form}");
+                }
             }
-        }
-        server.assert_complete();
+            server.assert_complete();
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -3288,31 +4032,39 @@ mod tests {
         // These statuses exercise response forwarding and redirect refusal.
         // They are not reqwest's retryable HTTP/2 or HTTP/3 transport faults.
         let target = IntentApiFixture::new(vec![]);
-        for status in [302, 429, 503] {
-            let mut reply = contract_reply(status, json!({"error":"stop"}));
-            reply
-                .headers
-                .push(("Location".into(), target.origin.clone()));
-            let server = IntentApiFixture::graph(vec![reply]);
-            let http = GraphHttpClient::new(&server.origin).unwrap();
-            let error = remote_json::<Value>(
-                &http,
-                Method::POST,
-                format!("{}/graphs/knowledge/mutate", server.origin),
-                Some(json!({})),
-                Some("data-bearer"),
-            )
-            .await
-            .unwrap_err();
-            assert!(error.downcast_ref::<RemoteErrorCli>().is_some());
-            assert_eq!(
-                server.requests().len(),
-                2,
-                "one discovery and one data request"
-            );
-            server.assert_complete();
-        }
-        assert!(target.requests().is_empty());
+        crate::operator_routing::test_transport_scope(&[&target.origin], async {
+            for status in [302, 429, 503] {
+                let mut reply = contract_reply(status, json!({"error":"stop"}));
+                reply
+                    .headers
+                    .push(("Location".into(), target.origin.clone()));
+                let server = IntentApiFixture::graph(vec![reply]);
+                crate::operator_routing::test_transport_scope(&[&server.origin], async {
+                    let http = GraphHttpClient::new(&server.origin).unwrap();
+                    let error = remote_json_bounded::<Value>(
+                        &http,
+                        Method::POST,
+                        format!("{}/graphs/knowledge/mutate", server.origin),
+                        Some(json!({})),
+                        Some("data-bearer"),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(error.downcast_ref::<RemoteErrorCli>().is_some());
+                    assert_eq!(
+                        server.requests().len(),
+                        2,
+                        "one discovery and one data request"
+                    );
+                    server.assert_complete();
+                })
+                .await;
+            }
+            assert!(target.requests().is_empty());
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -3352,61 +4104,70 @@ mod tests {
                 vec![refusal]
             };
             let server = IntentApiFixture::graph(replies);
-            let http = GraphHttpClient::new(&server.origin).unwrap();
-            let (error, evidence) = crate::command_outcome::observe(async {
-                if earlier_request {
-                    remote_json::<Value>(
-                        &http,
-                        Method::POST,
-                        format!("{}/graphs/knowledge/branches", server.origin),
-                        Some(json!({"name":"review"})),
-                        None,
-                    )
-                    .await
-                    .unwrap();
-                }
-                remote_json_with_graph_commit_precondition::<Value>(
-                    &http,
-                    if read_refusal {
-                        Method::GET
-                    } else {
-                        Method::POST
+            crate::operator_routing::test_transport_scope(&[&server.origin], async {
+                let http = GraphHttpClient::new(&server.origin).unwrap();
+                let (error, evidence) = crate::command_outcome::observe(
+                    crate::command_outcome::CommandKind::Write,
+                    async {
+                        if earlier_request {
+                            remote_json_bounded::<Value>(
+                                &http,
+                                Method::POST,
+                                format!("{}/graphs/knowledge/branches", server.origin),
+                                Some(json!({"name":"review"})),
+                                None,
+                                None,
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        remote_json_bounded::<Value>(
+                            &http,
+                            if read_refusal {
+                                Method::GET
+                            } else {
+                                Method::POST
+                            },
+                            format!("{}/graphs/knowledge/mutate", server.origin),
+                            Some(json!({"query":"mutation m() {}"})),
+                            None,
+                            conditional.then_some("head-a"),
+                            None,
+                        )
+                        .await
+                        .unwrap_err()
                     },
-                    format!("{}/graphs/knowledge/mutate", server.origin),
-                    Some(json!({"query":"mutation m() {}"})),
-                    None,
-                    conditional.then_some("head-a"),
                 )
-                .await
-                .unwrap_err()
+                .await;
+                assert_eq!(
+                    server.workflow_requests().len(),
+                    if earlier_request { 2 } else { 1 }
+                );
+                server.assert_complete();
+                crate::command_outcome::Failure::classify(error, evidence)
             })
-            .await;
-            assert_eq!(
-                server.workflow_requests().len(),
-                if earlier_request { 2 } else { 1 }
-            );
-            server.assert_complete();
-            crate::command_outcome::Failure::classify(error, evidence)
+            .await
         }
         // Poll concurrently: invocation evidence must never leak to a peer.
         let (compound, single) = tokio::join!(
             attempt(true, false, Refusal::Busy),
             attempt(false, false, Refusal::Busy)
         );
-        assert_eq!(compound.exit, 1);
+        assert_eq!(compound.exit, 2);
         assert_eq!(single.exit, 75);
         assert_eq!(
-            serde_json::to_value(compound).unwrap()["command_outcome"],
+            serde_json::to_value(compound).unwrap()["disposition"],
             json!({
-                "execution":"unknown", "effects":"unknown", "action":"reconcile"
+                "effects":"unknown", "action":"reconcile"
             })
         );
         let single = serde_json::to_value(single).unwrap();
         assert_eq!(single["retry_after"], "Wed, 21 Oct 2026 07:28:00 GMT");
         assert_eq!(
-            single["command_outcome"],
+            single["disposition"],
             json!({
-                "execution":"not_started", "effects":"none", "action":"retry"
+                "effects":"none", "action":"retry"
             })
         );
         // A later read's typed refusal cannot erase an earlier successful
@@ -3419,23 +4180,23 @@ mod tests {
             (false, Refusal::Denied),
         ] {
             let compound = attempt(true, read_refusal, kind).await;
-            assert_eq!(compound.exit, 1);
+            assert_eq!(compound.exit, 2);
             assert_eq!(
-                serde_json::to_value(compound).unwrap()["command_outcome"]["effects"],
+                serde_json::to_value(compound).unwrap()["disposition"]["effects"],
                 "unknown"
             );
         }
         let conditional = attempt(false, false, Refusal::Condition).await;
         assert_eq!(conditional.exit, 4);
         assert_eq!(
-            serde_json::to_value(conditional).unwrap()["command_outcome"],
-            json!({"execution":"not_started","effects":"none","action":"refresh"})
+            serde_json::to_value(conditional).unwrap()["disposition"],
+            json!({"effects":"none","action":"refresh"})
         );
         let denied = attempt(false, false, Refusal::Denied).await;
         assert_eq!(denied.exit, 1);
         assert_eq!(
-            serde_json::to_value(denied).unwrap()["command_outcome"],
-            json!({"execution":"not_started","effects":"none","action":"refresh"})
+            serde_json::to_value(denied).unwrap()["disposition"],
+            json!({"effects":"none","action":"refresh"})
         );
     }
 
@@ -3473,11 +4234,17 @@ mod tests {
                     "affected_edges": 0, "actor_id": "principal:alice", "commit": commit
                 });
                 if form == "branch" {
-                    reply["query_name"] = json!("branch merge");
+                    // A branch create publishes no graph commit: the server
+                    // answers `commit: null` with the `created` outcome.
+                    reply["branch"] = json!("review");
+                    reply["query_name"] = json!("branch create");
                     reply["affected_nodes"] = json!(0);
+                    reply["commit"] = Value::Null;
                     reply["outcome"] = json!({
-                        "kind": "merged", "source": "review", "target": "main",
-                        "merge": "fast_forward"
+                        "kind": "created",
+                        "from": "main",
+                        "name": "review",
+                        "from_commit_id": "head-before"
                     });
                 }
                 let server = IntentApiFixture::graph_with_response_delay(
@@ -3485,8 +4252,17 @@ mod tests {
                     delay,
                 );
                 let client =
-                    GraphClient::managed(&server.origin, "knowledge", "data-credential".into())
-                        .unwrap();
+                    crate::operator_routing::test_transport_scope_sync(&[&server.origin], || {
+                        GraphClient::managed(
+                            &server.origin,
+                            "knowledge",
+                            crate::credential_sources::test_credential(
+                                &server.origin,
+                                "data-credential",
+                            ),
+                        )
+                    })
+                    .unwrap();
                 // Finish synchronous client setup before join_all polls requests.
                 async move {
                     let started = std::time::Instant::now();
@@ -3494,11 +4270,10 @@ mod tests {
                         "branch" => (
                             client
                                 .branch_write_statement(
-                                    "branch merge review into main",
-                                    BranchWrite::Merge {
-                                        source: "review".into(),
-                                        into: Some("main".into()),
-                                        as_commit: false,
+                                    "branch create review from main",
+                                    BranchWrite::Create {
+                                        name: "review".into(),
+                                        from: Some(BranchCreateFrom::Branch("main".into())),
                                     },
                                     &[],
                                     &mut std::io::sink(),
@@ -3545,7 +4320,18 @@ mod tests {
                     if !expect_timeout {
                         let result = result.unwrap_or_else(|error| panic!("{form}: {error}"));
                         assert!(started.elapsed() >= std::time::Duration::from_secs(10));
-                        assert_eq!(serde_json::to_value(result.commit).unwrap(), commit);
+                        if form == "branch" {
+                            assert!(result.commit.is_none(), "{form}");
+                            assert_eq!(
+                                serde_json::to_value(&result.outcome).unwrap(),
+                                json!({
+                                    "kind": "created", "from": "main", "name": "review",
+                                    "from_commit_id": "head-before"
+                                })
+                            );
+                        } else {
+                            assert_eq!(serde_json::to_value(result.commit).unwrap(), commit);
+                        }
                         assert_eq!(result.actor_id.as_deref(), Some("principal:alice"));
                     } else {
                         let error =
@@ -3614,9 +4400,20 @@ mod tests {
                         vec![IntentReply::json(200, reply.clone())],
                         delay,
                     );
-                    let client =
-                        GraphClient::managed(&server.origin, "knowledge", "data-credential".into())
-                            .unwrap();
+                    let client = crate::operator_routing::test_transport_scope_sync(
+                        &[&server.origin],
+                        || {
+                            GraphClient::managed(
+                                &server.origin,
+                                "knowledge",
+                                crate::credential_sources::test_credential(
+                                    &server.origin,
+                                    "data-credential",
+                                ),
+                            )
+                        },
+                    )
+                    .unwrap();
                     // Finish synchronous client setup before join_all polls requests.
                     async move {
                         let started = std::time::Instant::now();
@@ -3696,91 +4493,98 @@ mod tests {
     #[tokio::test]
     async fn process_setting_is_refused_before_any_request_is_sent() {
         let server = IntentApiFixture::new(vec![]);
-        let client =
-            GraphClient::managed(&server.origin, "knowledge", "data-credential".into()).unwrap();
-        let settings = parse_set_flags(&["stage_write_concurrency=4".to_string()]).unwrap();
-        const REFUSAL: &str = "setting `stage_write_concurrency` is a process setting; it is \
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let client = GraphClient::managed(
+                &server.origin,
+                "knowledge",
+                crate::credential_sources::test_credential(&server.origin, "data-credential"),
+            )
+            .unwrap();
+            let settings = parse_set_flags(&["stage_write_concurrency=4".to_string()]).unwrap();
+            const REFUSAL: &str = "setting `stage_write_concurrency` is a process setting; it is \
                                read from the server's environment, not from a request";
-        let refused = [
-            (
-                "query",
-                client
-                    .query(
-                        Some(ReadTarget::branch("main")),
-                        "query q() {}",
-                        Some("q"),
-                        None,
-                        &settings,
-                    )
-                    .await
-                    .map(|_| ()),
-            ),
-            (
-                "mutate",
-                client
-                    .mutate(
-                        Some("main"),
-                        "mutation m() {}",
-                        Some("m"),
-                        None,
-                        None,
-                        &settings,
-                        &mut std::io::sink(),
-                    )
-                    .await
-                    .map(|_| ()),
-            ),
-            (
-                "branch list",
-                client
-                    .branch_list_statement("branch list", &settings)
-                    .await
-                    .map(|_| ()),
-            ),
-            (
-                "branch merge",
-                client
-                    .branch_merge(
-                        "review",
-                        "main",
-                        false,
-                        false,
-                        false,
-                        &settings,
-                        &mut std::io::sink(),
-                    )
-                    .await
-                    .map(|_| ()),
-            ),
-            (
-                "changes poll",
-                client
-                    .poll_changes_page(
-                        Some("main"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        &ChangeFilterArgs {
-                            kinds: &[],
-                            types: &[],
-                            ops: &[],
-                        },
-                        &settings,
-                    )
-                    .await
-                    .map(|_| ()),
-            ),
-        ];
-        for (owner, result) in refused {
-            let error = result.expect_err(owner);
-            assert_eq!(error.to_string(), REFUSAL, "{owner}");
-        }
-        assert!(
-            server.requests().is_empty(),
-            "the scope refusal precedes the round trip"
-        );
-        server.assert_complete();
+            let refused = [
+                (
+                    "query",
+                    client
+                        .query(
+                            Some(ReadTarget::branch("main")),
+                            "query q() {}",
+                            Some("q"),
+                            None,
+                            &settings,
+                        )
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "mutate",
+                    client
+                        .mutate(
+                            Some("main"),
+                            "mutation m() {}",
+                            Some("m"),
+                            None,
+                            None,
+                            &settings,
+                            &mut std::io::sink(),
+                        )
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "branch list",
+                    client
+                        .branch_list_statement("branch list", &settings)
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "branch merge",
+                    client
+                        .branch_merge(
+                            "review",
+                            "main",
+                            false,
+                            false,
+                            false,
+                            &settings,
+                            &mut std::io::sink(),
+                        )
+                        .await
+                        .map(|_| ()),
+                ),
+                (
+                    "changes poll",
+                    client
+                        .poll_changes_page(
+                            Some("main"),
+                            None,
+                            None,
+                            None,
+                            None,
+                            &ChangeFilterArgs {
+                                kinds: &[],
+                                types: &[],
+                                ops: &[],
+                            },
+                            &settings,
+                        )
+                        .await
+                        .map(|_| ()),
+                ),
+            ];
+            for (owner, result) in refused {
+                let error = result.expect_err(owner);
+                assert_eq!(error.to_string(), REFUSAL, "{owner}");
+            }
+            assert!(
+                server.requests().is_empty(),
+                "the scope refusal precedes the round trip"
+            );
+            server.assert_complete();
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -3814,140 +4618,398 @@ mod tests {
             IntentReply::json(200, merged),
             IntentReply::json(200, change),
         ]);
-        let client =
-            GraphClient::managed(&server.origin, "knowledge", "data-credential".into()).unwrap();
-        let settings = parse_set_flags(&[
-            "merge_lineage=off".to_string(),
-            "ann_nprobes=1".to_string(),
-            "write_max_bytes=4093".to_string(),
-        ])
-        .unwrap();
-        client
-            .query(
-                Some(ReadTarget::branch("main")),
-                "query q() {}",
-                Some("q"),
-                None,
-                &settings,
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let client = GraphClient::managed(
+                &server.origin,
+                "knowledge",
+                crate::credential_sources::test_credential(&server.origin, "data-credential"),
             )
-            .await
             .unwrap();
-        client
-            .mutate(
-                Some("main"),
-                "mutation m() {}",
-                Some("m"),
-                None,
-                None,
-                &settings,
-                &mut std::io::sink(),
-            )
-            .await
+            let settings = parse_set_flags(&[
+                "merge_lineage=off".to_string(),
+                "ann_nprobes=1".to_string(),
+                "write_max_bytes=4093".to_string(),
+            ])
             .unwrap();
-        client
-            .mutate(
-                Some("main"),
-                "mutation m() {}",
-                Some("m"),
-                None,
-                Some("head-before"),
-                &settings,
-                &mut std::io::sink(),
-            )
-            .await
-            .unwrap();
-        client
-            .branch_merge(
-                "review",
-                "main",
-                false,
-                false,
-                false,
-                &settings,
-                &mut std::io::sink(),
-            )
-            .await
-            .unwrap();
+            client
+                .query(
+                    Some(ReadTarget::branch("main")),
+                    "query q() {}",
+                    Some("q"),
+                    None,
+                    &settings,
+                )
+                .await
+                .unwrap();
+            client
+                .mutate(
+                    Some("main"),
+                    "mutation m() {}",
+                    Some("m"),
+                    None,
+                    None,
+                    &settings,
+                    &mut std::io::sink(),
+                )
+                .await
+                .unwrap();
+            client
+                .mutate(
+                    Some("main"),
+                    "mutation m() {}",
+                    Some("m"),
+                    None,
+                    Some("head-before"),
+                    &settings,
+                    &mut std::io::sink(),
+                )
+                .await
+                .unwrap();
+            client
+                .branch_merge(
+                    "review",
+                    "main",
+                    false,
+                    false,
+                    false,
+                    &settings,
+                    &mut std::io::sink(),
+                )
+                .await
+                .unwrap();
 
-        client
-            .mutate(
-                Some("main"),
-                "mutation m() {}",
-                Some("m"),
-                None,
-                None,
-                &[],
-                &mut std::io::sink(),
-            )
-            .await
-            .unwrap();
-        let requests = server.workflow_requests();
-        assert_eq!(requests.len(), 5);
-        assert_eq!(requests[4].path, "/graphs/knowledge/mutate");
-        assert_eq!(requests[4].body["query"], "mutation m() {}");
-        assert_eq!(requests[4].body["name"], "m");
-        assert!(requests[4].body.get("query_source").is_none());
-        assert!(requests[4].body.get("query_name").is_none());
-        assert!(requests[4].body.get("settings").is_none());
-        let field = json!({"merge_lineage": "off", "ann_nprobes": 1, "write_max_bytes": 4093});
-        assert_eq!(requests[0].path, "/graphs/knowledge/query");
-        assert_eq!(requests[0].body["settings"], field);
-        assert_eq!(
-            requests[1].path, "/graphs/knowledge/mutate",
-            "mutations use the canonical route"
-        );
-        assert_eq!(requests[1].body["settings"], field);
-        assert!(
-            !requests[1]
-                .headers
-                .contains_key("omnigraph-if-graph-commit")
-        );
-        assert_eq!(requests[2].path, "/graphs/knowledge/mutate/if-graph-commit");
-        assert_eq!(
-            requests[2].headers["omnigraph-if-graph-commit"],
-            "head-before"
-        );
-        assert_eq!(requests[2].body["settings"], field);
-        assert_eq!(requests[3].path, "/graphs/knowledge/branches/merge");
-        assert_eq!(requests[3].body["settings"], field);
-        server.assert_complete();
+            client
+                .mutate(
+                    Some("main"),
+                    "mutation m() {}",
+                    Some("m"),
+                    None,
+                    None,
+                    &[],
+                    &mut std::io::sink(),
+                )
+                .await
+                .unwrap();
+            let requests = server.workflow_requests();
+            assert_eq!(requests.len(), 5);
+            assert_eq!(requests[4].path, "/graphs/knowledge/mutate");
+            assert_eq!(requests[4].body["query"], "mutation m() {}");
+            assert_eq!(requests[4].body["name"], "m");
+            assert!(requests[4].body.get("query_source").is_none());
+            assert!(requests[4].body.get("query_name").is_none());
+            assert!(requests[4].body.get("settings").is_none());
+            let field = json!({"merge_lineage": "off", "ann_nprobes": 1, "write_max_bytes": 4093});
+            assert_eq!(requests[0].path, "/graphs/knowledge/query");
+            assert_eq!(requests[0].body["settings"], field);
+            assert_eq!(
+                requests[1].path, "/graphs/knowledge/mutate",
+                "mutations use the canonical route"
+            );
+            assert_eq!(requests[1].body["settings"], field);
+            assert!(
+                !requests[1]
+                    .headers
+                    .contains_key("omnigraph-if-graph-commit")
+            );
+            assert_eq!(requests[2].path, "/graphs/knowledge/mutate/if-graph-commit");
+            assert_eq!(
+                requests[2].headers["omnigraph-if-graph-commit"],
+                "head-before"
+            );
+            assert_eq!(requests[2].body["settings"], field);
+            assert_eq!(requests[3].path, "/graphs/knowledge/branches/merge");
+            assert_eq!(requests[3].body["settings"], field);
+            server.assert_complete();
+        })
+        .await;
     }
 
     #[test]
-    fn managed_load_request_has_its_own_deadline_and_exact_input_bound() {
+    fn remote_load_request_has_its_own_deadline_and_exact_input_bound() {
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(32 * 1024 * 1024).unwrap();
         assert_eq!(
-            read_managed_load_data(file.path().to_str().unwrap())
+            read_remote_load_data(file.path().to_str().unwrap())
                 .unwrap()
                 .len(),
             32 * 1024 * 1024
         );
         file.as_file().set_len(32 * 1024 * 1024 + 1).unwrap();
         assert!(
-            read_managed_load_data(file.path().to_str().unwrap())
+            read_remote_load_data(file.path().to_str().unwrap())
                 .unwrap_err()
                 .to_string()
                 .contains("32 MiB")
         );
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap();
-        for (managed, expected) in [
-            (true, Some(std::time::Duration::from_secs(300))),
-            (false, None),
+        let request = load_request(
+            reqwest::Client::new().post("https://data.example"),
+            "{}\n".into(),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            request.headers()[reqwest::header::CONTENT_TYPE],
+            "application/x-ndjson"
+        );
+        assert_eq!(request.body().unwrap().as_bytes(), Some(b"{}\n".as_slice()));
+    }
+
+    /// One deadline policy: the managed transport bounds each request by
+    /// its kind, a self-hosted one by none, and every merge request, published
+    /// or previewed by either route, is of the data kind (#1457).
+    #[test]
+    fn managed_request_deadline_follows_its_kind_and_every_merge_is_data_issue_1457() {
+        use std::time::Duration;
+        let url = || "https://data.example/graphs/knowledge/query".to_owned();
+        for (http, deadline, expected) in [
+            (
+                GraphHttpClient::managed("https://data.example").unwrap(),
+                RequestDeadline::Standard,
+                Some(Duration::from_secs(30)),
+            ),
+            (
+                GraphHttpClient::managed("https://data.example").unwrap(),
+                RequestDeadline::Data,
+                Some(Duration::from_secs(300)),
+            ),
+            (
+                GraphHttpClient::new("https://data.example").unwrap(),
+                RequestDeadline::Data,
+                None,
+            ),
+            (
+                GraphHttpClient::new("https://data.example").unwrap(),
+                RequestDeadline::Standard,
+                None,
+            ),
         ] {
-            let request = load_request(http.post("https://data.example"), "{}\n".into(), managed)
+            let request = http
+                .request_within(Method::POST, url(), deadline)
+                .unwrap()
                 .build()
                 .unwrap();
-            assert_eq!(request.timeout().copied(), expected);
-            assert_eq!(
-                request.headers()[reqwest::header::CONTENT_TYPE],
-                "application/x-ndjson"
-            );
-            assert_eq!(request.body().unwrap().as_bytes(), Some(b"{}\n".as_slice()));
+            assert_eq!(request.timeout().copied(), expected, "{deadline:?}");
         }
+        // `request` is the standard kind, and Blob delivery keeps no deadline.
+        let managed = GraphHttpClient::managed("https://data.example").unwrap();
+        let request = managed
+            .request(Method::POST, url())
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.timeout().copied(), Some(Duration::from_secs(30)));
+        let blob = managed.blob_delivery().unwrap();
+        let request = blob
+            .request_within(Method::GET, url(), RequestDeadline::Data)
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(request.timeout(), None);
+
+        assert_eq!(MERGE_DEADLINE, RequestDeadline::Data);
+        let into = Some("main".to_owned());
+        for (write, expected) in [
+            (
+                BranchWrite::Merge {
+                    source: "review".into(),
+                    into: into.clone(),
+                    as_commit: false,
+                },
+                RequestDeadline::Data,
+            ),
+            (
+                BranchWrite::Merge {
+                    source: "review".into(),
+                    into: into.clone(),
+                    as_commit: true,
+                },
+                RequestDeadline::Data,
+            ),
+            (
+                BranchWrite::Create {
+                    name: "review".into(),
+                    from: None,
+                },
+                RequestDeadline::Standard,
+            ),
+            (
+                BranchWrite::Delete {
+                    name: "review".into(),
+                },
+                RequestDeadline::Standard,
+            ),
+        ] {
+            assert_eq!(branch_write_deadline(&write), expected, "{write:?}");
+        }
+        for (read, expected) in [
+            (
+                BranchRead::MergeDryRun {
+                    source: "review".into(),
+                    into: into.clone(),
+                },
+                RequestDeadline::Data,
+            ),
+            (
+                BranchRead::MergeBase {
+                    source: "review".into(),
+                    into: into.clone(),
+                },
+                RequestDeadline::Standard,
+            ),
+            (
+                BranchRead::Diff {
+                    sides: omnigraph_compiler::query::ast::BranchDiffSides::Branch {
+                        source: "review".into(),
+                        into,
+                    },
+                    page: Default::default(),
+                },
+                RequestDeadline::Standard,
+            ),
+        ] {
+            assert_eq!(branch_read_deadline(&read), expected, "{read:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "nightly: waits out the real 30 s managed deadline for four merge forms"]
+    async fn managed_branch_merge_outlives_the_thirty_second_deadline_issue_1457() {
+        // The server answers each merge, published or previewed, through the
+        // dedicated route or a GQ statement, at 30.25 s: past the standard
+        // thirty seconds and well inside the data deadline every merge gets.
+        // Before #1457 the CLI gave up at 30 s, so a published merge was
+        // reported with unknown effects and a preview failed.
+        let commit = json!({
+            "graph_commit_id": "head-after", "graph_branch": "main",
+            "graph_manifest_version": 7, "parent_commit_id": "head-before",
+            "merged_parent_commit_id": "head-source",
+            "actor_id": "principal:alice", "created_at": 12345,
+            "published": true, "kind": "published", "root_commit_id": null
+        });
+        futures::future::join_all(
+            ["route", "route-dry-run", "statement", "statement-dry-run"]
+                .into_iter()
+                .map(|form| {
+                    let reply = match form {
+                        "route" => json!({
+                            "source": "review", "target": "main", "outcome": "merged",
+                            "commit": commit, "actor_id": "principal:alice"
+                        }),
+                        "route-dry-run" => json!({
+                            "source": "review", "target": "main", "outcome": "merged",
+                            "commit": null, "actor_id": "principal:alice", "dry_run": true
+                        }),
+                        "statement" => json!({
+                            "branch": "main", "query_name": "branch merge",
+                            "affected_nodes": 0, "affected_edges": 0,
+                            "actor_id": "principal:alice", "commit": commit,
+                            "outcome": {
+                                "kind": "merged", "source": "review", "target": "main",
+                                "merge": "fast_forward"
+                            }
+                        }),
+                        _ => json!({
+                            "query_name": "branch merge dry run",
+                            "target": {"branch": null, "snapshot": null},
+                            "row_count": 1, "columns": ["source", "target", "outcome"],
+                            "rows": [{"source": "review", "target": "main", "outcome": "merged"}]
+                        }),
+                    };
+                    let server = IntentApiFixture::graph_with_response_delay(
+                        vec![IntentReply::json(200, reply)],
+                        std::time::Duration::from_millis(30_250),
+                    );
+                    let client = crate::operator_routing::test_transport_scope_sync(
+                        &[&server.origin],
+                        || {
+                            GraphClient::managed(
+                                &server.origin,
+                                "knowledge",
+                                crate::credential_sources::test_credential(
+                                    &server.origin,
+                                    "data-credential",
+                                ),
+                            )
+                        },
+                    )
+                    .unwrap();
+                    let commit = commit.clone();
+                    // Finish synchronous client setup before join_all polls requests.
+                    async move {
+                        let started = std::time::Instant::now();
+                        let (result, path) = match form {
+                            "route" | "route-dry-run" => (
+                                client
+                                    .branch_merge(
+                                        "review",
+                                        "main",
+                                        false,
+                                        false,
+                                        form == "route-dry-run",
+                                        &[],
+                                        &mut std::io::sink(),
+                                    )
+                                    .await
+                                    .map(|output| serde_json::to_value(output).unwrap()),
+                                "/graphs/knowledge/branches/merge",
+                            ),
+                            "statement" => (
+                                client
+                                    .branch_write_statement(
+                                        "branch merge review into main",
+                                        BranchWrite::Merge {
+                                            source: "review".into(),
+                                            into: Some("main".into()),
+                                            as_commit: false,
+                                        },
+                                        &[],
+                                        &mut std::io::sink(),
+                                    )
+                                    .await
+                                    .map(|output| serde_json::to_value(output).unwrap()),
+                                "/graphs/knowledge/mutate",
+                            ),
+                            _ => (
+                                client
+                                    .branch_read_statement(
+                                        "branch merge review into main dry run",
+                                        BranchRead::MergeDryRun {
+                                            source: "review".into(),
+                                            into: Some("main".into()),
+                                        },
+                                        &[],
+                                    )
+                                    .await
+                                    .map(|output| serde_json::to_value(output).unwrap()),
+                                "/graphs/knowledge/query",
+                            ),
+                        };
+                        let elapsed = started.elapsed();
+                        let output = result.unwrap_or_else(|error| {
+                            panic!(
+                                "{form} answered at 30.25 s was cut off after {elapsed:?}: {error}"
+                            )
+                        });
+                        assert!(elapsed >= std::time::Duration::from_secs(30), "{form}");
+                        match form {
+                            "route" | "statement" => assert_eq!(output["commit"], commit),
+                            "route-dry-run" => {
+                                assert_eq!(output["dry_run"], true);
+                                assert_eq!(output["commit"], Value::Null);
+                            }
+                            _ => assert_eq!(output["rows"][0]["outcome"], "merged"),
+                        }
+                        let requests = server.workflow_requests();
+                        assert_eq!(requests.len(), 1, "{form} must not be retried");
+                        assert_eq!(requests[0].path, path);
+                        if form == "route-dry-run" {
+                            assert_eq!(requests[0].body["dry_run"], true);
+                        }
+                        server.assert_complete();
+                    }
+                }),
+        )
+        .await;
     }
 
     fn content_range_headers(value: &'static str) -> reqwest::header::HeaderMap {
@@ -3956,23 +5018,29 @@ mod tests {
         headers
     }
 
-    #[test]
-    fn resolve_registry_is_sync_and_yields_the_bare_base_url() {
-        // Structural proof the RFC-011 D7 multi-graph probe cannot fire on the
-        // graphs-list path: resolve_registry is synchronous (called here with
-        // no tokio runtime), while the probe is async and performs GET
-        // /graphs. Also pins the URL-corruption fix: the bare base URL with
-        // the trailing slash trimmed and no `/graphs/<id>` segment. A literal
-        // `://` --server value bypasses the operator server registry, so a
-        // developer's real config cannot change the outcome.
-        let client = GraphClient::resolve_registry(
+    fn server_target(endpoint: &str) -> ResolvedTarget {
+        ResolvedTarget::new(
+            TargetBinding::Server {
+                endpoint: endpoint.into(),
+                auth: crate::targets::ServerAuth::Anonymous,
+                default_graph: Some("ignored".into()),
+            },
+            crate::targets::TargetProvenance::Inline {
+                address: endpoint.into(),
+            },
+        )
+    }
+    #[tokio::test]
+    async fn registry_uses_the_captured_base_without_discovery_or_graph_default() {
+        let target = server_target("http://server.invalid:9/");
+        let client = GraphClient::registry_from_target(
             &InvocationConfig::at(None, None),
-            Some("http://server.invalid:9/"),
-            None,
+            &target,
             &mut std::io::sink(),
         )
+        .await
         .unwrap();
-        assert_eq!(client.uri(), "http://server.invalid:9");
+        assert_eq!(client.uri(), "http://server.invalid:9/");
         assert!(client.is_remote());
     }
 

@@ -1,5 +1,7 @@
 //! Fresh graph namespaces over the shared-memory Lance provider.
 //! Backend ETag counters and incomplete multipart uploads are not reset.
+//! An `s3://` root is a fresh simulated bucket that answers to the root's
+//! bucket name until teardown: one store for the adapter and for Lance.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -8,7 +10,10 @@ use futures::{StreamExt, TryStreamExt};
 use lance_io::object_store::providers::shared_memory::SharedMemoryStoreProvider;
 use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider};
 use object_store::path::Path;
+use omnigraph::object_store_seam::{ReadThroughMountGuard, mount_read_through};
 use omnigraph::storage::ObjectStorageAdapter;
+use omnigraph_storage::FrozenDirectory;
+use omnigraph_storage::simulated_bucket::{BucketNames, Provider, SimulatedBucket};
 use url::Url;
 
 use crate::environment::{UniverseEnvironment, UniverseProcess};
@@ -39,7 +44,54 @@ pub struct MemoryStorage {
     pub adapter: Arc<ObjectStorageAdapter>,
     lance: Arc<dyn object_store::ObjectStore>,
     prefix: Path,
+    authority: String,
+    mount: Option<ReadThroughMountGuard>,
+    names: Option<BucketNames>,
     _lease: AuthorityLease,
+}
+
+/// The directory a `file://` prepared-store URI names, when it exists.
+pub fn prepared_root(uri: &str) -> Result<std::path::PathBuf, String> {
+    let root = uri
+        .starts_with("file://")
+        .then(|| omnigraph_storage::LocalRoot::parse_as_written(uri))
+        .ok_or_else(|| format!("a prepared store is a file:// root, got {uri}"))?
+        .map_err(|error| error.to_string())?
+        .as_path()
+        .to_path_buf();
+    if !root.is_dir() {
+        return Err(format!(
+            "prepared store root is not a directory: {}",
+            root.display()
+        ));
+    }
+    Ok(root)
+}
+
+impl MemoryStorage {
+    /// Mount a `file://` graph root under both realms of the empty
+    /// environment: reads fall through to it below every harness wrapper,
+    /// every write of the run stays in memory, and the root is never
+    /// written. The mount lasts until teardown.
+    pub async fn mount_prepared(&mut self, uri: &str) -> Result<(), String> {
+        if self.names.is_some() {
+            return Err(format!(
+                "a prepared store is read through below a shared-memory root, not a simulated bucket: {uri}"
+            ));
+        }
+        let root = prepared_root(uri)?;
+        let frozen = FrozenDirectory::open(&root)
+            .await
+            .map_err(|e| format!("prepared store {uri}: {e}"))?;
+        let mount = mount_read_through(&self.authority, Arc::clone(&frozen), self.prefix.clone())?;
+        let control_prefix: Path = Path::from(self.authority.as_str())
+            .parts()
+            .chain(self.prefix.parts())
+            .collect();
+        self.adapter = Arc::new(ObjectStorageAdapter::read_through(frozen, control_prefix));
+        self.mount = Some(mount);
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -82,7 +134,8 @@ impl UniverseEnvironment for MemoryEnvironment {
     async fn setup(&self) -> Result<MemoryStorage, String> {
         let url = Url::parse(&self.root)
             .map_err(|error| format!("invalid memory environment root: {error}"))?;
-        if url.scheme() != "shared-memory"
+        let simulated = Provider::for_scheme(url.scheme());
+        if !(simulated.is_some() || url.scheme() == "shared-memory")
             || url.host_str().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
@@ -90,11 +143,31 @@ impl UniverseEnvironment for MemoryEnvironment {
             || url.fragment().is_some()
         {
             return Err(format!(
-                "memory environment requires a shared-memory root with an authority and no credentials, query or fragment: {}",
+                "memory environment requires a shared-memory root, or an s3 or gs root for a simulated bucket, with an authority and no credentials, query or fragment: {}",
                 self.root
             ));
         }
         let lease = AuthorityLease::acquire(url.authority())?;
+        let authority = url.authority().to_string();
+        if let Some(provider) = simulated {
+            let bucket = SimulatedBucket::new(provider);
+            let names = bucket.answer_to(&[authority.as_str()])?;
+            let adapter = match provider {
+                Provider::S3 => ObjectStorageAdapter::s3_from_root_uri(&self.root),
+                Provider::Gcs => ObjectStorageAdapter::gcs_from_root_uri(&self.root),
+            }
+            .map_err(|error| format!("memory environment storage setup failed: {error}"))?;
+            return Ok(MemoryStorage {
+                root: self.root.clone(),
+                adapter: Arc::new(adapter),
+                lance: bucket,
+                prefix: Path::from(url.path()),
+                authority,
+                mount: None,
+                names: Some(names),
+                _lease: lease,
+            });
+        }
         let provider = SharedMemoryStoreProvider::default();
         let prefix = provider
             .extract_path(&url)
@@ -121,11 +194,18 @@ impl UniverseEnvironment for MemoryEnvironment {
             adapter: Arc::new(ObjectStorageAdapter::in_memory()),
             lance,
             prefix,
+            authority,
+            mount: None,
+            names: None,
             _lease: lease,
         })
     }
 
     async fn teardown(&self, resources: &mut MemoryStorage) -> Result<(), String> {
+        resources.mount = None;
+        if resources.names.take().is_some() {
+            return Ok(());
+        }
         let locations = resources
             .lance
             .list(Some(&resources.prefix))
@@ -222,6 +302,107 @@ mod tests {
             .delete(&Path::from("graph-other/foreign"))
             .await
             .unwrap();
+    }
+
+    /// An `s3://` or `gs://` root: one simulated bucket serves the adapter and
+    /// Lance, and its name stops answering at teardown.
+    #[tokio::test]
+    async fn a_simulated_bucket_root_serves_both_realms_until_teardown() {
+        for provider in [Provider::S3, Provider::Gcs] {
+            simulated_bucket_root_serves_both_realms(provider).await;
+        }
+    }
+
+    async fn simulated_bucket_root_serves_both_realms(provider: Provider) {
+        let root = &format!("{}://memory-env-simulated/graph", provider.scheme());
+        let environment = MemoryEnvironment::new(root, 1, UniverseProcess::Shared);
+        let mut resources = environment.setup().await.unwrap();
+        let uri = format!("{root}/control");
+        resources.adapter.write_text(&uri, "control").await.unwrap();
+        assert!(
+            resources
+                .lance
+                .head(&Path::from("graph/control"))
+                .await
+                .is_ok(),
+            "the adapter's object is in the bucket Lance reads"
+        );
+        assert!(resources.mount_prepared("file:///").await.is_err());
+        environment.teardown(&mut resources).await.unwrap();
+        drop(resources);
+        assert!(
+            omnigraph_storage::simulated_bucket::bucket(provider, "memory-env-simulated").is_none()
+        );
+
+        let mut again = environment.setup().await.unwrap();
+        assert!(again.lance.list(None).try_next().await.unwrap().is_none());
+        environment.teardown(&mut again).await.unwrap();
+    }
+
+    /// The engine's registry store and the adapter both read the mounted
+    /// root; the run's writes and deletes stay in memory, teardown clears
+    /// them and the mount, and the root's files are what they were.
+    #[tokio::test]
+    async fn mounted_root_reads_through_both_realms_and_stays_unwritten() {
+        /// The scratch root, removed when the test ends however it ends.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("omnigraph-dst-memory-mount-{}", std::process::id())),
+        );
+        let dir = scratch.0.as_path();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::write(dir.join("data/table.lance"), b"table").unwrap();
+        std::fs::write(dir.join("__init.json"), b"claim").unwrap();
+        let root = "shared-memory://memory-env-mount/graph";
+        let environment = MemoryEnvironment::new(root, 1, UniverseProcess::Shared);
+        let mut resources = environment.setup().await.unwrap();
+        resources
+            .mount_prepared(&format!("file://{}", dir.display()))
+            .await
+            .unwrap();
+
+        let registry = omnigraph::dst_lance_store_registry();
+        let lance = registry
+            .get_provider("shared-memory")
+            .unwrap()
+            .new_store(Url::parse(root).unwrap(), &ObjectStoreParams::default())
+            .await
+            .unwrap()
+            .inner;
+        let table = Path::from("graph/data/table.lance");
+        assert_eq!(
+            lance.get(&table).await.unwrap().bytes().await.unwrap(),
+            bytes::Bytes::from_static(b"table")
+        );
+        let claim = format!("{root}/__init.json");
+        assert_eq!(resources.adapter.read_text(&claim).await.unwrap(), "claim");
+
+        lance
+            .put(&table, PutPayload::from_static(b"rewritten"))
+            .await
+            .unwrap();
+        lance
+            .delete(&Path::from("graph/__init.json"))
+            .await
+            .unwrap();
+        assert!(resources.adapter.read_text(&claim).await.is_err());
+        assert_eq!(
+            std::fs::read(dir.join("data/table.lance")).unwrap(),
+            b"table"
+        );
+        assert!(dir.join("__init.json").exists());
+
+        environment.teardown(&mut resources).await.unwrap();
+        assert!(matches!(
+            lance.get(&table).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        drop(resources);
     }
 
     #[tokio::test]

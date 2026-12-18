@@ -2,6 +2,7 @@
 
 use super::*;
 use futures::FutureExt;
+use omnigraph_formats::{Purpose, cluster::prepared_create};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -37,32 +38,77 @@ impl PreparedGraphCreate {
 
     /// Validate serialized inputs without touching storage or claiming authority.
     pub fn validate(&self) -> Result<()> {
-        self.validated_schema_ir().map(|_| ())
+        self.validated_schema_ir(Purpose("validate")).map(|_| ())
     }
 
+    /// The init claim one apply of this token writes. A narrow extension of
+    /// the existing init claim: the deployment ledger already holds the full
+    /// token, and the claim binds its exact bytes by digest. It also names
+    /// the apply by a fresh id, because the storage adapter reads a lost
+    /// create's answer back from the stored bytes: two applies of one token
+    /// must not write the same claim, or both would read it as their own.
     pub(super) fn claim_payload(&self) -> Result<String> {
+        Ok(serde_json::json!({
+            "version": init_claim::FORMAT.select(Purpose("prepared creation"), init_claim::PREPARED)
+                .map_err(|error| OmniError::manifest_internal(error.to_string()))?.number(),
+            "prepared_digest": self.digest()?,
+            "graph_commit_id": self.graph_commit_id(),
+            "root": self.root(),
+            "attempt_id": crate::dst_ids::new_ulid().to_string(),
+        })
+        .to_string())
+    }
+
+    /// Only an attempt-bearing claim can establish ownership.
+    pub(super) fn holds_claim(&self, claim: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct ClaimVersion {
+            version: u32,
+        }
+        let Ok(envelope) = serde_json::from_str::<ClaimVersion>(claim) else {
+            return Ok(false);
+        };
+        // An unfamiliar or standalone claim cannot authorize cleanup.
+        if init_claim::FORMAT
+            .admit(Purpose("match claim"), envelope.version)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let Ok(claim) = serde_json::from_str::<PreparedClaim>(claim) else {
+            return Ok(false);
+        };
+        Ok(claim.version == envelope.version
+            && !claim.attempt_id.is_empty()
+            && claim.prepared_digest == self.digest()?
+            && claim.graph_commit_id == self.graph_commit_id()
+            && claim.root == self.root())
+    }
+
+    fn digest(&self) -> Result<String> {
         self.validate()?;
-        // A narrow extension of the existing init claim. The deployment ledger
-        // already holds the full token; the claim binds its exact bytes.
-        let digest = format!(
+        Ok(format!(
             "{:x}",
             Sha256::digest(
                 serde_json::to_vec(self).map_err(|error| OmniError::manifest(error.to_string()))?
             )
-        );
-        Ok(serde_json::json!({ "version": 2, "prepared_digest": digest,
-            "graph_commit_id": self.graph_commit_id(), "root": self.root() })
-        .to_string())
+        ))
     }
 
     pub(super) fn genesis(&self) -> &GenesisManifestAttempt {
         &self.genesis
     }
 
-    pub(super) fn validated_schema_ir(&self) -> Result<SchemaIR> {
+    pub(super) fn validated_schema_ir(&self, purpose: Purpose) -> Result<SchemaIR> {
+        prepared_create::FORMAT
+            .admit(purpose, self.version)
+            .map_err(|error| {
+                OmniError::manifest_conflict(format!(
+                    "invalid prepared graph creation input: {error}; use a compatible engine"
+                ))
+            })?;
         let normalized = normalize_root_uri(&self.root)?;
-        if self.version != 1
-            || self.root != write_queue_root_identity(&normalized)?
+        if self.root != write_queue_root_identity(&normalized)?
             || self.contract.source_hash != format!("{:x}", Sha256::digest(self.source.as_bytes()))
         {
             return Err(OmniError::manifest_conflict(
@@ -73,12 +119,8 @@ impl PreparedGraphCreate {
             .validate_for(omnigraph_compiler::SYSTEM_COLUMNS_V3)?;
         let domain = SchemaIdentityDomain::parse(&self.contract.schema_identity_domain)
             .map_err(|error| OmniError::manifest_conflict(error.to_string()))?;
-        let schema_ir = initial_schema_ir(
-            &self.source,
-            omnigraph_compiler::SYSTEM_COLUMNS_V3,
-            domain,
-            false,
-        )?;
+        let schema_ir =
+            initial_schema_ir(&self.source, omnigraph_compiler::SYSTEM_COLUMNS_V3, domain)?;
         let contract = render_schema_contract(&schema_ir, &self.source)?;
         if contract_digest(&contract) != self.contract {
             return Err(OmniError::manifest_conflict(
@@ -87,6 +129,16 @@ impl PreparedGraphCreate {
         }
         Ok(schema_ir)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedClaim {
+    version: u32,
+    prepared_digest: String,
+    graph_commit_id: String,
+    root: String,
+    attempt_id: String,
 }
 
 /// Read-only evidence about one exact initialization. `Absent` is only a current
@@ -108,8 +160,15 @@ impl Omnigraph {
     /// Capture an exact graph birth before effects. This performs schema
     /// compilation and read-only target checks, not a writable open or probe.
     pub async fn prepare_graph_create(uri: &str, source: &str) -> Result<PreparedGraphCreate> {
+        Self::prepare_graph_create_with_storage(uri, source, storage_for_uri(uri)?).await
+    }
+
+    pub async fn prepare_graph_create_with_storage(
+        uri: &str,
+        source: &str,
+        storage: Arc<dyn StorageAdapter>,
+    ) -> Result<PreparedGraphCreate> {
         let root = write_queue_root_identity(&normalize_root_uri(uri)?)?;
-        let storage = storage_for_uri(&root)?;
         preflight_init_target(&root, storage.as_ref(), InitOptions::default()).await?;
         require_empty_create_target(&root, storage.as_ref()).await?;
         if storage.exists(&init_claim_uri(&root)).await? {
@@ -119,11 +178,13 @@ impl Omnigraph {
             source,
             omnigraph_compiler::SYSTEM_COLUMNS_V3,
             SchemaIdentityDomain::from_ulid(crate::dst_ids::new_ulid()),
-            false,
         )?;
         let row = render_schema_contract(&schema_ir, source)?;
         Ok(PreparedGraphCreate {
-            version: 1,
+            version: prepared_create::FORMAT
+                .select(Purpose("prepare"), prepared_create::V1)
+                .map_err(|error| OmniError::manifest_internal(error.to_string()))?
+                .number(),
             root,
             source: source.to_string(),
             contract: contract_digest(&row),
@@ -147,12 +208,19 @@ impl Omnigraph {
             Some(scope) => crate::storage::storage_for_uri_scoped(prepared.root(), scope)?,
             None => storage_for_uri(prepared.root())?,
         };
-        Self::init_with_storage_for_vintage(
+        Self::apply_prepared_graph_create_with_storage(prepared, storage).await
+    }
+
+    pub async fn apply_prepared_graph_create_with_storage(
+        prepared: &PreparedGraphCreate,
+        storage: Arc<dyn StorageAdapter>,
+    ) -> Result<Self> {
+        prepared.validate()?;
+        Self::init_with_creation_token(
             prepared.root(),
             prepared.source(),
             storage,
             InitOptions::default(),
-            false,
             Some(prepared),
         )
         .await
@@ -169,20 +237,27 @@ impl Omnigraph {
     pub async fn settle_prepared_graph_create_after_quiescence(
         prepared: &PreparedGraphCreate,
     ) -> Result<GraphCreateReconciliation> {
-        let observed = Self::reconcile_prepared_graph_create(prepared).await?;
+        Self::settle_prepared_graph_create_after_quiescence_with_storage(
+            prepared,
+            storage_for_uri(prepared.root())?,
+        )
+        .await
+    }
+
+    pub async fn settle_prepared_graph_create_after_quiescence_with_storage(
+        prepared: &PreparedGraphCreate,
+        storage: Arc<dyn StorageAdapter>,
+    ) -> Result<GraphCreateReconciliation> {
+        let observed =
+            Self::reconcile_prepared_graph_create_with_storage(prepared, storage.clone()).await?;
         if !matches!(observed, GraphCreateReconciliation::Unknown) {
             return Ok(observed);
         }
-        let schema = prepared.validated_schema_ir()?;
-        let storage = crate::storage::decorate(storage_for_uri(prepared.root())?);
+        let schema = prepared.validated_schema_ir(Purpose("reconcile"))?;
+        let access = crate::lance_access::LanceAccessContext::with_storage(storage.as_ref());
+        let storage = crate::storage::decorate(storage);
         let claim_uri = init_claim_uri(prepared.root());
-        let expected_claim = prepared.claim_payload()?;
-        if storage
-            .read_text_if_exists_bounded(&claim_uri, 4096)
-            .await?
-            .as_deref()
-            != Some(expected_claim.as_str())
-        {
+        if !holds_token_claim(prepared, storage.as_ref(), &claim_uri).await? {
             return Ok(GraphCreateReconciliation::Unknown);
         }
         let manifest = crate::db::manifest::manifest_uri(prepared.root());
@@ -221,7 +296,6 @@ impl Omnigraph {
         if tables.len() > 4096 {
             return Ok(GraphCreateReconciliation::Unknown);
         }
-        let access = crate::lance_access::LanceAccessContext::new();
         let table_store = TableStore::new(prepared.root(), access.control_session());
         // Validate the complete deletion set before removing any object.
         for table in &tables {
@@ -256,11 +330,7 @@ impl Omnigraph {
         if !birth_versions(&manifest, storage.as_ref())
             .await?
             .is_empty()
-            || storage
-                .read_text_if_exists_bounded(&claim_uri, 4096)
-                .await?
-                .as_deref()
-                != Some(expected_claim.as_str())
+            || !holds_token_claim(prepared, storage.as_ref(), &claim_uri).await?
         {
             return Ok(GraphCreateReconciliation::Unknown);
         }
@@ -277,8 +347,20 @@ impl Omnigraph {
     pub async fn reconcile_prepared_graph_create(
         prepared: &PreparedGraphCreate,
     ) -> Result<GraphCreateReconciliation> {
-        let schema_ir = prepared.validated_schema_ir()?;
-        let storage = crate::storage::decorate(storage_for_uri(prepared.root())?);
+        Self::reconcile_prepared_graph_create_with_storage(
+            prepared,
+            storage_for_uri(prepared.root())?,
+        )
+        .await
+    }
+
+    pub async fn reconcile_prepared_graph_create_with_storage(
+        prepared: &PreparedGraphCreate,
+        storage: Arc<dyn StorageAdapter>,
+    ) -> Result<GraphCreateReconciliation> {
+        let schema_ir = prepared.validated_schema_ir(Purpose("reconcile"))?;
+        let access = crate::lance_access::LanceAccessContext::with_storage(storage.as_ref());
+        let storage = crate::storage::decorate(storage);
         if !storage
             .exists(&crate::db::manifest::manifest_uri(prepared.root()))
             .await?
@@ -289,7 +371,6 @@ impl Omnigraph {
                 GraphCreateReconciliation::Absent
             });
         }
-        let access = crate::lance_access::LanceAccessContext::new();
         // This is a read-only evidence probe, not an invocation. Malformed
         // native metadata can panic in Lance's footer decoder; it supplies no
         // exact publication proof and must never reach the cleanup path.
@@ -338,6 +419,19 @@ pub(super) async fn require_empty_create_target(
         )
         .await?;
     Ok(())
+}
+
+/// Whether the init claim at `claim_uri` was written by an apply of
+/// `prepared`.
+async fn holds_token_claim(
+    prepared: &PreparedGraphCreate,
+    storage: &dyn StorageAdapter,
+    claim_uri: &str,
+) -> Result<bool> {
+    match storage.read_text_if_exists_bounded(claim_uri, 4096).await? {
+        Some(claim) => prepared.holds_claim(&claim),
+        None => Ok(false),
+    }
 }
 
 async fn bound_birth_inventory(uri: &str, storage: &dyn StorageAdapter) -> Result<()> {
@@ -396,21 +490,10 @@ pub(super) fn initial_schema_ir(
     source: &str,
     system_columns: SystemColumns,
     domain: SchemaIdentityDomain,
-    legacy: bool,
 ) -> Result<SchemaIR> {
     let shape = read_schema_shape_for_vintage(source, system_columns)?;
-    let resolution = if legacy {
-        let empty = read_schema_shape_from_source("")?;
-        let accepted = omnigraph_compiler::into_legacy_vintage(
-            initialize_schema_ir(domain, &empty)
-                .map_err(|error| OmniError::manifest(error.to_string()))?
-                .schema_ir,
-        );
-        omnigraph_compiler::resolve_schema_ir(&accepted, &shape)
-    } else {
-        initialize_schema_ir(domain, &shape)
-    }
-    .map_err(|error| OmniError::manifest(error.to_string()))?;
+    let resolution = initialize_schema_ir(domain, &shape)
+        .map_err(|error| OmniError::manifest(error.to_string()))?;
     for diagnostic in &resolution.diagnostics {
         tracing::warn!(
             target: "omnigraph::schema::identity",

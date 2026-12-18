@@ -6,6 +6,7 @@
 use omnigraph::db::{Omnigraph, SchemaContractDigest};
 
 use crate::admission::{admitted_graph_id, canonical_graph_uri};
+use crate::gate;
 use crate::store::ClusterStore;
 use crate::{CLUSTER_STATE_FILE, Diagnostic};
 
@@ -22,8 +23,8 @@ pub struct GraphReadAuthority {
 impl GraphReadAuthority {
     /// Capture before opening a graph for a genuinely read-only operation.
     /// A stored-query consumer supplies the CAS of its captured query registry.
-    /// Standalone reads retain their existing open contract; a v1 cluster must
-    /// complete explicit stopped-writer ledger conversion first.
+    /// A cluster read requires a recorded graph incarnation. Standalone reads use
+    /// the existing read-only open.
     pub async fn capture(
         graph_uri: &str,
         expected_state_cas: Option<&str>,
@@ -36,18 +37,40 @@ impl GraphReadAuthority {
             };
         };
         let store = ClusterStore::for_storage_root(&root)?;
-        let snapshot = store.read_state(&mut store.observations()).await?;
+        Self::capture_with_store(graph_uri, expected_state_cas, store).await
+    }
+
+    /// Capture read authority using the target's already-resolved provider binding.
+    pub async fn capture_with_binding(
+        binding: &omnigraph_storage::CapturedStorageBinding,
+        expected_state_cas: Option<&str>,
+    ) -> Result<Option<Self>, Diagnostic> {
+        let Some(root) = crate::serve::cluster_root_for_graph_binding(binding).await? else {
+            return if expected_state_cas.is_some() {
+                Err(revision_changed())
+            } else {
+                Ok(None)
+            };
+        };
+        let root_binding = binding.for_uri(&root).map_err(|error| {
+            Diagnostic::error("storage_root_invalid", "storage", error.to_string())
+        })?;
+        let store = ClusterStore::for_storage_binding(&root_binding)?;
+        Self::capture_with_store(binding.uri(), expected_state_cas, store).await
+    }
+
+    async fn capture_with_store(
+        graph_uri: &str,
+        expected_state_cas: Option<&str>,
+        store: ClusterStore,
+    ) -> Result<Option<Self>, Diagnostic> {
+        let snapshot = store
+            .read_state_for(&mut store.observations(), gate::GRAPH)
+            .await?;
         let state = snapshot.state.ok_or_else(revision_changed)?;
         let state_cas = snapshot.state_cas.ok_or_else(revision_changed)?;
         if expected_state_cas.is_some_and(|expected| expected != state_cas) {
             return Err(revision_changed());
-        }
-        if state.version != 2 {
-            return Err(Diagnostic::error(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "convert the stopped cluster ledger to v2 before opening its graphs",
-            ));
         }
         if state.outstanding_deployment_id().is_some() {
             return Err(Diagnostic::error(
@@ -59,8 +82,12 @@ impl GraphReadAuthority {
         let contracts = state
             .applied_revision
             .schema_contracts
-            .expect("validated v2 ledger has exact achieved contracts");
-        let graph_id = admitted_graph_id(&store.canonical_root()?, &contracts, graph_uri)?;
+            .expect("validated deployment ledger has exact achieved contracts");
+        let graph_id = admitted_graph_id(
+            &store.canonical_root()?,
+            &state.applied_revision.graph_roots,
+            graph_uri,
+        )?;
         let expected_contract = contracts[&graph_id].clone();
         Ok(Some(Self {
             store,
@@ -83,7 +110,7 @@ impl GraphReadAuthority {
         }
         let current = self
             .store
-            .read_state(&mut self.store.observations())
+            .read_state_for(&mut self.store.observations(), gate::GRAPH)
             .await?;
         if current.state_cas.as_deref() != Some(self.state_cas.as_str()) {
             return Err(revision_changed());

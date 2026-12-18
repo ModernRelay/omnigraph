@@ -26,7 +26,9 @@ pub enum SettingKind {
 }
 
 /// Who may set a setting: any caller (`request`), or only the process that
-/// hosts the engine (`process`).
+/// hosts the engine (`process`). A `request` setting must not change an answer,
+/// unless the plan records its value so that the run can be reproduced, as it
+/// does for `ann_nprobes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingScope {
     Request,
@@ -52,6 +54,10 @@ pub struct SettingSpec {
     pub scope: SettingScope,
     /// The environment variable the process doors read the default from.
     pub env: &'static str,
+    /// The resource names a refusal raises when this setting's limit is
+    /// exceeded (`ResourceLimitExceeded.resource`); empty for a setting that
+    /// bounds no resource. The one place that ties a refusal to its setting.
+    pub limits: &'static [&'static str],
     /// What the setting chooses, the sentence the user docs table and the
     /// OpenAPI schema print.
     pub doc: &'static str,
@@ -64,6 +70,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "v2",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_ENGINE",
+        limits: &[],
         doc: "the engine a read query runs on; `v2`, the plan runner, is the one value; this setting does not change change-feed or merge execution",
     },
     SettingSpec {
@@ -72,6 +79,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "auto",
         scope: SettingScope::Process,
         env: "OMNIGRAPH_RRF_PLAN",
+        limits: &[],
         doc: "the reciprocal rank fusion plan on a traversal-constrained `nearest`, for diagnosis",
     },
     SettingSpec {
@@ -80,7 +88,17 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "on",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_MERGE_LINEAGE",
+        limits: &[],
         doc: "how a merge finds the entities it classifies: the full-scan walk, the lineage path, or both compared",
+    },
+    SettingSpec {
+        name: "change_lineage",
+        kind: SettingKind::Enum(&["off", "on", "verify"]),
+        default: "on",
+        scope: SettingScope::Request,
+        env: "OMNIGRAPH_CHANGE_LINEAGE",
+        limits: &[],
+        doc: "how a graph diff or commit page finds the entities it compares across a window with no adjacent transaction: the exact ordered merge of both versions, the entities paired by stable identity, or both compared",
     },
     SettingSpec {
         name: "ann_nprobes",
@@ -88,6 +106,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "20",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_ANN_NPROBES",
+        limits: &[],
         doc: "the partition cap per index delta of a `nearest` scan; `0` is no cap",
     },
     SettingSpec {
@@ -99,7 +118,8 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "8",
         scope: SettingScope::Process,
         env: "OMNIGRAPH_LOAD_CONCURRENCY",
-        doc: "the width of the staged-write fan-out for `load` and `mutate`",
+        limits: &[],
+        doc: "the width of the staged-write fan-out for `load` and `mutate`: tables staged at once, and in one `load csv` overwrite the Lance writers and the streams that parse the source (one per 8 MiB of it, at most this many)",
     },
     SettingSpec {
         name: "traversal_work_limit",
@@ -110,6 +130,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "1000000",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_TRAVERSAL_WORK_LIMIT",
+        limits: &[],
         doc: "the finite work budget shared by edge selections in one query; exhaustion terminates the query with an error",
     },
     SettingSpec {
@@ -118,6 +139,11 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "33554432",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_WRITE_MAX_BYTES",
+        limits: &[
+            "staged_write_input_bytes",
+            "strict_input_arrow_bytes",
+            "retained keyed batch bytes per operation",
+        ],
         doc: "the byte allowance for bounded writes by mutate, load and branch merge; entity data and materialized Blob payloads each have this independent allowance; lowering it preserves the existing per-type, per-operation and per-chunk scopes; a value raised above the default is held in memory as one typed batch at commit",
     },
     SettingSpec {
@@ -126,7 +152,8 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "33554432",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
-        doc: "the largest object a `load csv` statement reads, checked before any payload byte is fetched; a served load is additionally bounded by the server's workload admission",
+        limits: &["load_source_bytes", "csv_source_bytes"],
+        doc: "the largest source one load reads: a `load csv` object, checked before any payload byte is fetched, and a JSONL source (a file, a request body or an inline `data` string), checked from its length before it is read or parsed, at every door; a served load is additionally bounded by the server's workload admission",
     },
     SettingSpec {
         name: "query_memory_bytes",
@@ -134,6 +161,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "157286400",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_QUERY_MEMORY_BYTES",
+        limits: &["query_memory_bytes"],
         doc: "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold",
     },
     SettingSpec {
@@ -145,6 +173,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "262144",
         scope: SettingScope::Request,
         env: "OMNIGRAPH_HISTORY_RELEASE_BYTES",
+        limits: &[],
         doc: "the byte budget of a branch's buffer of unreleased commits; a mutate, load or branch merge of this session whose buffer and head reach it closes a history block and the publish after it writes the block under `__history`; query results never change, only where settled commits are stored and how many requests a publish makes",
     },
     SettingSpec {
@@ -153,6 +182,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         default: "",
         scope: SettingScope::Process,
         env: "OMNIGRAPH_EXPLAIN_DUMP_DIR",
+        limits: &[],
         doc: "the directory each finished explain document is written into, one `<operation>_<logical_hash>.explain.json` per planned operation; empty disables the write",
     },
 ];
@@ -163,6 +193,7 @@ pub enum SettingId {
     Engine,
     RrfPlan,
     MergeLineage,
+    ChangeLineage,
     AnnNprobes,
     StageWriteConcurrency,
     TraversalWorkLimit,
@@ -179,6 +210,7 @@ impl SettingId {
         SettingId::Engine,
         SettingId::RrfPlan,
         SettingId::MergeLineage,
+        SettingId::ChangeLineage,
         SettingId::AnnNprobes,
         SettingId::StageWriteConcurrency,
         SettingId::TraversalWorkLimit,
@@ -358,6 +390,21 @@ enum_spelling!(Traversal { Auto => "auto", Indexed => "indexed", Csr => "csr" })
 enum_spelling!(RrfPlan { Auto => "auto", ForcePrefilter => "force_prefilter", ForcePostfilter => "force_postfilter" });
 enum_spelling!(MergeLineage { Off => "off", On => "on", Verify => "verify" });
 
+/// `change_lineage`: how a change read finds the rows it compares across a
+/// window with no adjacent transaction. `Off` is the exact ordered merge of
+/// both pinned versions; `On` pairs the live rows by stable row id and skips
+/// the pairs whose version stamps are equal; `Verify` runs both and refuses
+/// a page on which they disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeLineage {
+    Off,
+    On,
+    Verify,
+}
+
+enum_spelling!(ChangeLineage { Off => "off", On => "on", Verify => "verify" });
+
 /// Where a setting's current value came from, the `source` column of `show`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -394,6 +441,7 @@ pub struct SessionSettings {
     engine: Engine,
     rrf_plan: RrfPlan,
     merge_lineage: MergeLineage,
+    change_lineage: ChangeLineage,
     ann_nprobes: Option<usize>,
     stage_write_concurrency: usize,
     traversal_work_limit: u64,
@@ -405,14 +453,15 @@ pub struct SessionSettings {
 }
 
 impl Default for SessionSettings {
-    /// The definition's defaults; `merge_lineage` is `verify` in a debug
-    /// build, `on` otherwise.
+    /// The definition's defaults; `merge_lineage` and `change_lineage` are
+    /// `verify` in a debug build, `on` otherwise.
     fn default() -> Self {
         let mut settings = SessionSettings {
             traversal: Traversal::Auto,
             engine: Engine::V2,
             rrf_plan: RrfPlan::Auto,
             merge_lineage: MergeLineage::On,
+            change_lineage: ChangeLineage::On,
             ann_nprobes: None,
             stage_write_concurrency: 1,
             traversal_work_limit: 1,
@@ -429,6 +478,7 @@ impl Default for SessionSettings {
         }
         if cfg!(debug_assertions) {
             settings.merge_lineage = MergeLineage::Verify;
+            settings.change_lineage = ChangeLineage::Verify;
         }
         settings
     }
@@ -473,6 +523,9 @@ impl SessionSettings {
             SettingId::MergeLineage => {
                 self.merge_lineage = parse_enum(id, value, MergeLineage::from_spelling)?
             }
+            SettingId::ChangeLineage => {
+                self.change_lineage = parse_enum(id, value, ChangeLineage::from_spelling)?
+            }
             SettingId::AnnNprobes => {
                 let probes = parse_integer(id, value)?;
                 self.ann_nprobes = usize::try_from(probes).ok().filter(|probes| *probes > 0);
@@ -514,6 +567,7 @@ impl SessionSettings {
             SettingId::Engine => self.engine = from.engine,
             SettingId::RrfPlan => self.rrf_plan = from.rrf_plan,
             SettingId::MergeLineage => self.merge_lineage = from.merge_lineage,
+            SettingId::ChangeLineage => self.change_lineage = from.change_lineage,
             SettingId::AnnNprobes => self.ann_nprobes = from.ann_nprobes,
             SettingId::TraversalWorkLimit => self.traversal_work_limit = from.traversal_work_limit,
             SettingId::StageWriteConcurrency => {
@@ -541,6 +595,7 @@ impl SessionSettings {
             SettingId::Engine => self.engine.as_str().to_string(),
             SettingId::RrfPlan => self.rrf_plan.as_str().to_string(),
             SettingId::MergeLineage => self.merge_lineage.as_str().to_string(),
+            SettingId::ChangeLineage => self.change_lineage.as_str().to_string(),
             SettingId::AnnNprobes => self.ann_nprobes.unwrap_or(0).to_string(),
             SettingId::StageWriteConcurrency => self.stage_write_concurrency.to_string(),
             SettingId::TraversalWorkLimit => self.traversal_work_limit.to_string(),
@@ -586,6 +641,10 @@ impl SessionSettings {
 
     pub fn merge_lineage(&self) -> MergeLineage {
         self.merge_lineage
+    }
+
+    pub fn change_lineage(&self) -> ChangeLineage {
+        self.change_lineage
     }
 
     /// The probe cap; `None` is no cap (spelled `0`).
@@ -1045,7 +1104,9 @@ mod tests {
         assert_eq!(names.len(), DEFINITIONS.len(), "names are unique");
         let defaults = SessionSettings::default();
         for id in SettingId::ALL {
-            let expected = if id == SettingId::MergeLineage && cfg!(debug_assertions) {
+            let expected = if matches!(id, SettingId::MergeLineage | SettingId::ChangeLineage)
+                && cfg!(debug_assertions)
+            {
                 "verify"
             } else {
                 id.spec().default
@@ -1059,7 +1120,7 @@ mod tests {
         let err = SettingId::parse("merge_linage").unwrap_err();
         assert_eq!(
             err.to_string(),
-            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, ann_nprobes, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
+            "unknown setting `merge_linage`; expected one of engine, rrf_plan, merge_lineage, change_lineage, ann_nprobes, stage_write_concurrency, traversal_work_limit, write_max_bytes, load_source_max_bytes, query_memory_bytes, history_release_bytes, explain_dump_dir"
         );
         let err = SessionSettings::default().with("engine", "v1").unwrap_err();
         assert_eq!(

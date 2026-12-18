@@ -2,7 +2,7 @@
 //! optimizer decides here, from `PlanSource` statistics, whether an `Expand`
 //! walks the BTREE-indexed edge scan or the in-memory CSR, and records the
 //! decision on `PhysicalNode::Expand`. Execution adjusts for the observed
-//! frontier and warm CSR; only legacy plans probe index coverage again.
+//! frontier and warm CSR without probing index coverage again.
 
 use omnigraph_compiler::ir::{IRExpr, ValidateCheck};
 use omnigraph_compiler::query::ast::{CompOp, Literal};
@@ -54,7 +54,6 @@ pub enum ExpandPolicy {
 }
 
 impl ExpandPolicy {
-    /// The modes the run may switch to from `mode`.
     pub fn alternatives(&self, mode: ExpandMode) -> Vec<ExpandMode> {
         match self {
             Self::Pinned | Self::Uncosted | Self::Budgeted => Vec::new(),
@@ -65,7 +64,6 @@ impl ExpandPolicy {
         }
     }
 
-    /// The cost inputs of a `Costed` policy.
     pub fn cost(&self) -> Option<&ExpandCostInputs> {
         match self {
             Self::Costed { inputs } => Some(inputs),
@@ -88,8 +86,12 @@ pub enum AccessPath {
 }
 
 /// Reading the destination table once beats per-id lookups once the
-/// frontier is at least this fraction (one over the ratio) of the table.
-pub const HASH_JOIN_RATIO: u64 = 8;
+/// frontier is at least this fraction (one over the ratio) of the table. A
+/// lookup costs about a hundred build rows measured; the ratio stays well
+/// under that because a frontier estimated through the selectivity fallback
+/// can overshoot the true frontier, and the ratio times that overshoot is
+/// the build it then admits.
+pub const HASH_JOIN_RATIO: u64 = 16;
 
 /// The hash join holds its build side twice plus the hash table, so the build
 /// side may take at most one part in this many of the memory pool.
@@ -101,6 +103,29 @@ pub const HASH_JOIN_POOL_DIVISOR: u64 = 4;
 /// scan would read the column for every row it passes.
 pub const HYDRATE_ROW_RATIO: u64 = 4;
 
+/// Where a query's return-only columns of one binding are read: by the
+/// binding's scan for every row it passes, or by row address for the rows a
+/// root `limit` keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Materialization {
+    Early,
+    Late,
+}
+
+/// `Late` above a root limit of `limit` rows, unless the binding's scan
+/// `rows` are known and at most `HYDRATE_ROW_RATIO` per kept row.
+pub fn choose_materialization(rows: Option<u64>, limit: usize) -> Materialization {
+    let threshold = u64::try_from(limit)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(HYDRATE_ROW_RATIO);
+    if rows.is_some_and(|rows| rows <= threshold) {
+        Materialization::Early
+    } else {
+        Materialization::Late
+    }
+}
+
 /// The bytes one `HydrateColumns` chunk may retain under a query pool of
 /// `pool` bytes: an eighth, so the chunk, the rows it is re-attached to and
 /// the batches queued beside them fit the pool together. The planner
@@ -110,23 +135,35 @@ pub fn hydrate_chunk_bytes(pool: u64) -> u64 {
 }
 
 /// The access path of a dependent scan. `HashJoin` needs both: the table
-/// holds at most `HASH_JOIN_RATIO` rows per frontier row, and the build
-/// side's estimated bytes are known and at most `build_bytes_budget`.
-/// `None` when either row count is unknown (the model did not decide).
+/// holds at most `HASH_JOIN_RATIO` rows per input row (the traversal's output
+/// estimate, not the Expand's `frontier_estimate`, which is its input), and
+/// the build side's estimated bytes are known and at most
+/// `build_bytes_budget`. `None` when either row count is unknown (the model
+/// did not decide).
 pub fn choose_access_path(
-    frontier_rows: Option<u64>,
+    input_rows: Option<u64>,
     table_rows: Option<u64>,
     build_bytes: Option<u64>,
     build_bytes_budget: u64,
 ) -> Option<AccessPath> {
-    let (frontier, rows) = (frontier_rows?, table_rows?);
-    let few_rows = rows <= frontier.saturating_mul(HASH_JOIN_RATIO);
+    let (input, rows) = (input_rows?, table_rows?);
+    let few_rows = rows <= input.saturating_mul(HASH_JOIN_RATIO);
     let fits = build_bytes.is_some_and(|bytes| bytes <= build_bytes_budget);
     Some(if few_rows && fits {
         AccessPath::HashJoin
     } else {
         AccessPath::IdLookup
     })
+}
+
+/// What a `choose_access_path` call that decided read: both row counts
+/// known, the build side's bytes unknown or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AccessCostInputs {
+    pub input_rows: u64,
+    pub table_rows: u64,
+    pub build_bytes: Option<u64>,
+    pub build_bytes_budget: u64,
 }
 
 /// How a correlated block (`not { … }`, `count { … } > 2`) reaches the
@@ -155,19 +192,17 @@ pub fn choose_anti_join_strategy(correlated_rows: u64, key_set_rows: u64) -> Ant
 }
 
 /// Whether the per-hop `key_col IN (...)` scan is served by the BTREE
-/// (`Indexed`) or falls back to a full scan (`Degraded`). New plans derive this
-/// from pinned index facts; legacy plans retain the runtime coverage probe.
+/// (`Indexed`) or falls back to a full scan (`Degraded`). The planner derives this
+/// from pinned index facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexCoverage {
     Indexed,
     Degraded,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverageProvenance {
-    #[default]
-    LegacyAssumed,
     PinnedIndexFacts,
 }
 
@@ -198,7 +233,6 @@ pub struct ExpandCostInputs {
     /// `OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER`).
     pub max_frontier_cap: u64,
     pub coverage: IndexCoverage,
-    #[serde(default)]
     pub coverage_provenance: CoverageProvenance,
     /// Whether the query's CSR is already realized (an earlier Expand or bulk
     /// AntiJoin built it), making the CSR path ≈ free.
@@ -312,12 +346,24 @@ pub fn direction_probe_factor(direction: Direction) -> f64 {
     }
 }
 
+/// One equality on a property whose distinct count the source does not hold
+/// keeps one row in this many: Kùzu's fallback for the same case (PostgreSQL
+/// keeps one in 200, Selinger one in 10). Two such equalities on a table of
+/// 10,000 rows estimate one row.
+pub const EQUALITY_SELECTIVITY_DIVISOR: u64 = 100;
+
 /// The rows one query scan reads: the node type's row count, or at most one
 /// row per value when the pushed filter holds every `@key` column, or one
 /// unique property, of the scan's binding to a bounded number of values: one
 /// for `=` with a literal or a parameter, the element count for membership in
-/// a list. Any other pushed filter leaves the row count as it is. `None` when
-/// the source holds no row count for the type.
+/// a list, at least one (an empty list prices as one value, not as no row;
+/// the rows it keeps are none). A bounded property that is neither (a key column counts as neither
+/// while the filter leaves another key column free) keeps `values` rows per
+/// `distinct_count` of the property, or per `EQUALITY_SELECTIVITY_DIVISOR`
+/// when the source holds none; such bounds multiply as independent, and the
+/// estimate stays at least one row of a non-empty table. Any other pushed
+/// filter leaves the row count as it is. `None` when the source holds no row
+/// count for the type.
 pub fn scan_row_estimate(spec: &ScanSpec, source: &dyn PlanSource) -> Option<u64> {
     let node_type = source.node_type(spec.table.node_type_name()?).ok()?;
     let rows = node_type.row_count?;
@@ -349,10 +395,37 @@ pub fn scan_row_estimate(spec: &ScanSpec, source: &dyn PlanSource) -> Option<u64
         .filter(|(property, _)| source.is_unique_property(&spec.table.type_key, property))
         .map(|(_, values)| *values)
         .min();
-    Some(match whole_key.into_iter().chain(unique).min() {
-        Some(bound) => rows.min(bound),
-        None => rows,
-    })
+    let cap = whole_key
+        .into_iter()
+        .chain(unique)
+        .min()
+        .map_or(rows, |bound| rows.min(bound));
+    let keyed = |property: &str| {
+        (whole_key.is_some() && node_type.key.iter().any(|key| key == property))
+            || source.is_unique_property(&spec.table.type_key, property)
+    };
+    let mut plain: Vec<(&str, u64)> = Vec::new();
+    for (property, values) in &bounded {
+        if keyed(property) {
+            continue;
+        }
+        match plain.iter_mut().find(|(name, _)| name == property) {
+            Some((_, kept)) => *kept = (*kept).min(*values),
+            None => plain.push((property, *values)),
+        }
+    }
+    let selectivity = plain.iter().fold(1.0_f64, |product, (property, values)| {
+        let distinct = source
+            .distinct_count(&spec.table.type_key, property)
+            .unwrap_or(EQUALITY_SELECTIVITY_DIVISOR)
+            .max(1);
+        product * (*values as f64 / distinct as f64).min(1.0)
+    });
+    if cap == 0 || plain.is_empty() {
+        return Some(cap);
+    }
+    let scaled = (cap as f64 * selectivity).ceil() as u64;
+    Some(scaled.clamp(1, cap))
 }
 
 /// The property of `binding` a conjunct holds to a bounded number of values,
@@ -401,10 +474,28 @@ fn bounded_property<'a>(
 /// The cardinality estimate of one logical node from the node types' row
 /// counts and the edge statistics the source holds: an `Expand` multiplies
 /// its input by the edge type's average fanout per hop and saturates at the
-/// destination type's row count, so a hub can exceed it. `None` where the
-/// source holds no statistic for a node the estimate depends on.
+/// larger of the edge count and the destination type's row count (distinct
+/// inputs emit at most one row per edge; a many-to-one hop keeps its input's
+/// rows, which are not distinct destinations), so a hub can exceed it, and at
+/// its input's rows times the destination count (one input reaches at most
+/// every destination, however many hops it takes); a
+/// dependent scan keeps its input's rows scaled by its own bound
+/// (`dependent_scan_rows`). `None` where the source holds no statistic for a
+/// node the estimate depends on.
 pub fn estimate_rows(plan: &LogicalPlan, node: LogicalId, source: &dyn PlanSource) -> Option<u64> {
     estimate_rows_over(plan, node, source, None)
+}
+
+/// The rows a dependent scan keeps of `input_rows`: each input row keeps its
+/// destination row when the scan's own bound (`bound` rows of `table_rows`)
+/// admits it, so the input scaled by that fraction, at least one row of a
+/// non-empty input and never more than the input.
+pub fn dependent_scan_rows(input_rows: u64, bound: u64, table_rows: u64) -> u64 {
+    if input_rows == 0 || table_rows == 0 {
+        return 0;
+    }
+    let kept = (input_rows as f64 * bound as f64 / table_rows as f64).ceil() as u64;
+    kept.clamp(1, input_rows)
 }
 
 /// The rows a correlated block's single-input chain produces, summed from
@@ -443,10 +534,17 @@ fn estimate_rows_over(
     };
     match plan.node(node)? {
         LogicalNode::TableScan { input, spec } => {
-            let rows = scan_row_estimate(spec, source)?;
+            let bound = scan_row_estimate(spec, source)?;
             match input {
-                Some(input) => Some(estimate_rows(plan, *input, source)?.min(rows)),
-                None => Some(rows),
+                Some(input) => {
+                    let input_rows = estimate_rows(plan, *input, source)?;
+                    let table_rows = source
+                        .node_type(spec.table.node_type_name()?)
+                        .ok()?
+                        .row_count?;
+                    Some(dependent_scan_rows(input_rows, bound, table_rows))
+                }
+                None => Some(bound),
             }
         }
         LogicalNode::MetadataCount { .. } => Some(1),
@@ -465,9 +563,13 @@ fn estimate_rows_over(
                 .div_ceil(stats.src_node_count.max(1))
                 .max(1);
             let hops = executed_hops(*min_hops, *max_hops);
+            let ceiling = stats
+                .dst_node_count
+                .max(stats.edge_count)
+                .min(input_rows.saturating_mul(stats.dst_node_count));
             let mut rows = input_rows;
             for _ in 0..hops.max(1) {
-                let next = rows.saturating_mul(fanout).min(stats.dst_node_count);
+                let next = rows.saturating_mul(fanout).min(ceiling);
                 if next == rows {
                     break;
                 }
@@ -498,6 +600,7 @@ fn estimate_rows_over(
         LogicalNode::OuterReference { .. } => outer_rows,
         LogicalNode::MergeClassify { .. } => None,
         LogicalNode::CsvSource { spec } => Some(spec.estimated_rows),
+        LogicalNode::DeltaSource { spec } => Some(spec.rows),
         LogicalNode::Validate { input, .. } => estimate_rows(plan, *input, source),
         LogicalNode::FragmentWrite { .. } => Some(1),
     }
@@ -532,18 +635,135 @@ impl ValidateAccess {
     }
 }
 
-/// Accepted row counts and complete usable BTREE coverage for a validation's
-/// filter columns. Partial or unknown coverage earns no index discount.
+/// Whether a load validation finds the ids an overwrite removes, committed
+/// ids absent from the delta: one projected scan of the committed id column,
+/// or none, when no planned check consumes them. An empty committed table
+/// removes nothing, so its retained-edge checks are not planned and the scan
+/// is not either. No other load mode removes ids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidateRemoval {
+    #[default]
+    Scan,
+    None,
+}
+
+impl ValidateRemoval {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Where an edge load's endpoint checks probe the committed node ids: on the
+/// parse partitions as the delta arrives (`Swept`), when both endpoint checks
+/// read their committed set whole (`Scan`) and both node types carry one
+/// integer `@key`, so the sets load beside the parse and each partition keeps
+/// its earliest miss; or after the drain on one thread (`Judged`), the route a
+/// `Probe` needs, since it reads `id IN (delta values)`, and the route a text
+/// key set keeps, since the delta values bound it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointProbe {
+    Swept,
+    Judged,
+}
+
+impl EndpointProbe {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Swept => "swept",
+            Self::Judged => "judged",
+        }
+    }
+}
+
+/// Usable BTREE coverage of a validation's filter columns. Fragment counts
+/// cannot estimate row work for partially covered tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidateIndexCoverage {
+    Absent,
+    Full,
+    Partial,
+}
+
+/// Accepted row counts and usable BTREE coverage for a validation's filter columns.
 #[derive(Debug, Clone, Copy)]
 pub struct ValidateCostInputs {
     pub input_rows: Option<u64>,
     pub consulted_rows: Option<u64>,
-    pub indexed: bool,
+    pub index_coverage: ValidateIndexCoverage,
+}
+
+/// Rows one BTREE page holds: Lance's `DEFAULT_BTREE_BATCH_SIZE`
+/// (`lance-index` `scalar/btree.rs`, pinned by a surface guard). An index
+/// lookup reads whole pages, so keys scattered through a table cost a page
+/// each until the pages are all read.
+pub const BTREE_PAGE_ROWS: u64 = 4_096;
+
+/// Estimated row work of finding `input` keys among `table` rows: the probe
+/// builds its key list, one entry per input row, then an indexed lookup pays
+/// `rows_per_key` rows for each key and an unindexed one reads the table once
+/// per call; the scan reads the table once. The one price every
+/// committed-key lookup shares: a load validation's probe
+/// (`HASH_JOIN_RATIO` rows per key, its dependent-scan factor), and a keyed
+/// upsert's choice between the id index and the full-table join
+/// (`BTREE_PAGE_ROWS` rows per key, the page read measured on object storage).
+pub fn lookup_costs(
+    input: u64,
+    table: u64,
+    coverage: ValidateIndexCoverage,
+    calls: u64,
+    rows_per_key: u64,
+) -> (u64, u64) {
+    let lookup = if coverage != ValidateIndexCoverage::Absent {
+        input.saturating_mul(rows_per_key)
+    } else {
+        table.saturating_mul(calls).saturating_add(input)
+    };
+    (lookup.saturating_add(input), table.saturating_add(input))
+}
+
+/// How a keyed upsert of rows that are partly new and partly present finds
+/// its present ids: through the id BTREE, or by joining against the id
+/// column of the whole table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyedMergeRoute {
+    Indexed,
+    Join,
+}
+
+/// The cheaper route under [`lookup_costs`] with the BTREE covering the
+/// table (the caller admits only a bounded uncovered tail). Keys of unknown
+/// spread each read a page, so the index wins while the batch's keys times
+/// `BTREE_PAGE_ROWS` stay below the table's rows; a tie keeps the join.
+pub fn choose_keyed_merge_route(input_rows: u64, table_rows: u64) -> KeyedMergeRoute {
+    let (probe, scan) = lookup_costs(
+        input_rows,
+        table_rows,
+        ValidateIndexCoverage::Full,
+        1,
+        BTREE_PAGE_ROWS,
+    );
+    if probe < scan {
+        KeyedMergeRoute::Indexed
+    } else {
+        KeyedMergeRoute::Join
+    }
 }
 
 impl ValidateCostInputs {
-    /// Estimated row work: probe, scan and filtered-scan calls. Indexed
-    /// lookup uses the same per-row factor as dependent-scan selection.
+    /// Estimated row work: probe, scan and filtered-scan calls. A probe first
+    /// builds its key list, one entry per input row, then an indexed lookup
+    /// pays the dependent-scan per-row factor and an unindexed one reads the
+    /// table once per call. Partial coverage is costed as a full index: the
+    /// filtered read serves the covered fragments through the index and scans
+    /// the rest, at most one table read more than the estimate, so the probe
+    /// is kept only while its key list is small against the table.
     pub fn costs(self, check: &ValidateCheck) -> Option<(u64, u64, u64)> {
         let (input, table) = (self.input_rows?, self.consulted_rows?);
         let calls = if matches!(check, ValidateCheck::Unique { .. }) {
@@ -551,28 +771,57 @@ impl ValidateCostInputs {
         } else {
             u64::from(input > 0)
         };
-        let probe = if self.indexed {
-            input.saturating_mul(HASH_JOIN_RATIO)
-        } else {
-            table.saturating_mul(calls).saturating_add(input)
-        };
-        let scan = table.saturating_add(input);
+        let (probe, scan) = lookup_costs(input, table, self.index_coverage, calls, HASH_JOIN_RATIO);
         Some((probe, scan, calls))
     }
 }
 
 /// Pick the cheaper supported access. Ties and unknown statistics retain
-/// Probe; cardinality and retained-edge checks only implement Probe.
+/// Probe; cardinality checks only implement Probe, apart from an
+/// overwrite's cardinality scan under a minimum, which the optimizer chooses
+/// before costing. A retained-edge check is planned as Probe, but the engine
+/// chooses its read per edge fragment at run time
+/// (`validate::RemovalEdgeReads`): it probes the fragments a BTREE on each
+/// probed endpoint covers and reads the others once, whole, matched in
+/// memory. The plan cannot choose for it, because the removed ids are known
+/// only when the overwrite runs.
 pub fn choose_validate_access(check: &ValidateCheck, inputs: ValidateCostInputs) -> ValidateAccess {
     if matches!(
         check,
-        ValidateCheck::RetainedEdges { .. } | ValidateCheck::Cardinality { .. }
+        ValidateCheck::RetainedEdges { .. }
+            | ValidateCheck::Cardinality { .. }
+            | ValidateCheck::SourceCardinality { .. }
     ) {
         return ValidateAccess::Probe;
     }
     match inputs.costs(check) {
         Some((probe, scan, _)) if scan < probe => ValidateAccess::Scan,
         _ => ValidateAccess::Probe,
+    }
+}
+
+/// The access of a committed lookup when the write keeps the consulted table
+/// (append, replace, upsert): `Probe` only under full BTREE coverage, where the index
+/// answers the key list and no fragment reads a filter. Lance hands an
+/// unindexed or partly covered table one copy of the whole key list per
+/// uncovered fragment, and its probe reads the id column whole anyway, so
+/// every other coverage scans. Cardinality checks only implement `Probe`;
+/// a retained-edge check is planned as `Probe` and split by coverage at run
+/// time (see [`choose_validate_access`]).
+pub fn coverage_validate_access(
+    check: &ValidateCheck,
+    coverage: ValidateIndexCoverage,
+) -> ValidateAccess {
+    if matches!(
+        check,
+        ValidateCheck::RetainedEdges { .. }
+            | ValidateCheck::Cardinality { .. }
+            | ValidateCheck::SourceCardinality { .. }
+    ) || coverage == ValidateIndexCoverage::Full
+    {
+        ValidateAccess::Probe
+    } else {
+        ValidateAccess::Scan
     }
 }
 
@@ -594,16 +843,46 @@ mod tests {
         let inputs = ValidateCostInputs {
             input_rows: Some(8193),
             consulted_rows: Some(1_000_000),
-            indexed: false,
+            index_coverage: ValidateIndexCoverage::Absent,
         };
-        assert_eq!(inputs.costs(&endpoint), Some((1_008_193, 1_008_193, 1)));
-        assert_eq!(inputs.costs(&unique), Some((2_008_193, 1_008_193, 2)));
+        assert_eq!(inputs.costs(&endpoint), Some((1_016_386, 1_008_193, 1)));
+        assert_eq!(inputs.costs(&unique), Some((2_016_386, 1_008_193, 2)));
         assert_eq!(
             choose_validate_access(&endpoint, inputs),
+            ValidateAccess::Scan
+        );
+        let indexed = ValidateCostInputs {
+            index_coverage: ValidateIndexCoverage::Full,
+            consulted_rows: Some(1024),
+            input_rows: Some(2),
+        };
+        assert_eq!(indexed.costs(&endpoint), Some((34, 1026, 1)));
+        assert_eq!(
+            choose_validate_access(&endpoint, indexed),
             ValidateAccess::Probe
         );
         assert_eq!(
             choose_validate_access(&unique, inputs),
+            ValidateAccess::Scan
+        );
+        let partial = ValidateCostInputs {
+            index_coverage: ValidateIndexCoverage::Partial,
+            ..inputs
+        };
+        assert_eq!(partial.costs(&endpoint), Some((139_281, 1_008_193, 1)));
+        assert_eq!(partial.costs(&unique), Some((139_281, 1_008_193, 2)));
+        assert_eq!(
+            choose_validate_access(&endpoint, partial),
+            ValidateAccess::Probe
+        );
+        let partial_large = ValidateCostInputs {
+            input_rows: Some(200),
+            consulted_rows: Some(65),
+            index_coverage: ValidateIndexCoverage::Partial,
+        };
+        assert_eq!(partial_large.costs(&endpoint), Some((3_400, 265, 1)));
+        assert_eq!(
+            choose_validate_access(&endpoint, partial_large),
             ValidateAccess::Scan
         );
         let unknown = ValidateCostInputs {
@@ -620,6 +899,75 @@ mod tests {
         };
         assert_eq!(
             choose_validate_access(&unique, empty),
+            ValidateAccess::Probe
+        );
+    }
+
+    /// Cases as data: (rows in the batch, rows in the table, route). The
+    /// crossover is `input * BTREE_PAGE_ROWS < table`, so a batch of 8,192
+    /// keys takes the index once the table passes 33,554,432 rows, and a
+    /// batch of 256 once it passes 1,048,576.
+    #[test]
+    fn keyed_merge_route_prices_per_key_lookups_against_the_id_scan() {
+        use KeyedMergeRoute::{Indexed, Join};
+        for (input, table, expected) in [
+            (1, 0, Join),
+            (1, 4_096, Join),
+            (1, 4_097, Indexed),
+            (2, 8_192, Join),
+            (2, 8_193, Indexed),
+            (256, 1_048_576, Join),
+            (256, 1_048_577, Indexed),
+            (256, 10_000_000, Indexed),
+            (100, 1_000_000, Indexed),
+            (8_192, 1_000_000, Join),
+            (8_192, 10_000_000, Join),
+            (8_192, 33_554_432, Join),
+            (8_192, 33_554_433, Indexed),
+            (0, 0, Join),
+            (u64::MAX, u64::MAX, Join),
+        ] {
+            assert_eq!(
+                choose_keyed_merge_route(input, table),
+                expected,
+                "{input} keys over {table} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn kept_table_lookups_probe_only_under_full_coverage() {
+        use omnigraph_compiler::ir::{Endpoint, UniqueRole};
+        let endpoint = ValidateCheck::EdgeRi {
+            endpoint: Endpoint::To,
+            node_type: "Person".into(),
+        };
+        let unique = ValidateCheck::Unique {
+            role: UniqueRole::Unique,
+            columns: vec!["email".into()],
+        };
+        let cardinality = ValidateCheck::Cardinality {
+            endpoint: Endpoint::From,
+            node_type: "Person".into(),
+            min: 0,
+            max: Some(2),
+        };
+        for check in [&endpoint, &unique] {
+            assert_eq!(
+                coverage_validate_access(check, ValidateIndexCoverage::Full),
+                ValidateAccess::Probe
+            );
+            assert_eq!(
+                coverage_validate_access(check, ValidateIndexCoverage::Partial),
+                ValidateAccess::Scan
+            );
+            assert_eq!(
+                coverage_validate_access(check, ValidateIndexCoverage::Absent),
+                ValidateAccess::Scan
+            );
+        }
+        assert_eq!(
+            coverage_validate_access(&cardinality, ValidateIndexCoverage::Absent),
             ValidateAccess::Probe
         );
     }
@@ -712,16 +1060,16 @@ mod tests {
         );
     }
 
-    /// `rows <= frontier * HASH_JOIN_RATIO` reads the table once: 20,000
-    /// rows under a 20,000 frontier and 6 under 6 join; 20 rows under a
-    /// frontier of 1 (8 < 20) look ids up; an unknown count decides nothing.
+    /// `rows <= input * HASH_JOIN_RATIO` reads the table once: 20,000 rows
+    /// under a 20,000-row input, 6 under 6 and 16 under 1 join; 17 rows under
+    /// an input of 1 look ids up; an unknown count decides nothing.
     #[test]
-    fn access_path_joins_when_the_table_is_at_most_eight_frontiers() {
-        let path = |frontier, rows| choose_access_path(frontier, rows, Some(0), 0);
+    fn access_path_joins_when_the_table_is_at_most_sixteen_inputs() {
+        let path = |input, rows| choose_access_path(input, rows, Some(0), 0);
         assert_eq!(path(Some(20_000), Some(20_000)), Some(AccessPath::HashJoin));
         assert_eq!(path(Some(6), Some(6)), Some(AccessPath::HashJoin));
-        assert_eq!(path(Some(1), Some(8)), Some(AccessPath::HashJoin));
-        assert_eq!(path(Some(1), Some(20)), Some(AccessPath::IdLookup));
+        assert_eq!(path(Some(1), Some(16)), Some(AccessPath::HashJoin));
+        assert_eq!(path(Some(1), Some(17)), Some(AccessPath::IdLookup));
         assert_eq!(
             path(Some(u64::MAX), Some(u64::MAX)),
             Some(AccessPath::HashJoin)

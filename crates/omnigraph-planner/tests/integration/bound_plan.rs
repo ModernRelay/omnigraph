@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema};
-use omnigraph_compiler::ir::{IRExpr, IROp, IROrdering, IRProjection, QueryIR};
+use omnigraph_compiler::ir::{IRExpr, IROp, IROrdering, IRProjection, ParamMap, QueryIR};
 use omnigraph_compiler::query::ast::{CompOp, Literal};
+use omnigraph_compiler::result::SearchFunction;
 use omnigraph_compiler::{ExprType, PropType, SYSTEM_COLUMNS_V3, ScalarType};
 use omnigraph_planner::{
     BOUND_PLAN_VERSION, BoundPlan, MemorySource, NodeTypeSpec, PhysicalNode, PhysicalPlan,
-    RankKind, RankScope, TableRef, ValueTable, plan_query,
+    RankKind, RankScope, TableRef, ValueTable, plan_query, planned_ranking,
 };
 
 use crate::fixture_bounds;
@@ -162,6 +163,7 @@ fn saved_plan_version_refuses_both_legacy_and_future_readers() {
     for version in [BOUND_PLAN_VERSION - 1, BOUND_PLAN_VERSION + 1] {
         let mut other = encoded.clone();
         other["bound_plan_version"] = serde_json::json!(version);
+        other["body"] = serde_json::json!({"unfamiliar": true});
         let error = serde_json::from_value::<BoundPlan>(other).unwrap_err();
         assert!(
             error
@@ -169,6 +171,42 @@ fn saved_plan_version_refuses_both_legacy_and_future_readers() {
                 .contains(&format!("unsupported bound plan version {version}")),
             "{error}"
         );
+    }
+    let duplicate = format!(
+        r#"{{"bound_plan_version":0,"bound_plan_version":{BOUND_PLAN_VERSION},"body":{{}}}}"#
+    );
+    let error = serde_json::from_str::<BoundPlan>(&duplicate).unwrap_err();
+    assert!(error.to_string().contains("duplicate field"), "{error}");
+    // A current envelope cannot authorize retired physical spellings.
+    let mut retired = encoded.clone();
+    let scan = retired["body"]["plan"]["slots"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|node| node["node"] == "Scan")
+        .unwrap();
+    assert_eq!(scan["spec"]["columns"]["id"], "__id");
+    scan["spec"]["columns"] = serde_json::json!({"id":"id", "src":"src", "dst":"dst"});
+    let error = serde_json::from_value::<BoundPlan>(retired).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown system-column spelling"),
+        "{error}"
+    );
+
+    for (path, field) in [
+        ("/body/plan/assumptions", "env"),
+        ("/body/plan/properties/0", "schema_metadata"),
+    ] {
+        let mut missing = encoded.clone();
+        missing
+            .pointer_mut(path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field)
+            .unwrap();
+        let error = serde_json::from_value::<BoundPlan>(missing).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
     }
     let mut missing_distinct = encoded.clone();
     let aggregate = missing_distinct["body"]["plan"]["slots"]
@@ -197,6 +235,23 @@ fn saved_plan_version_refuses_both_legacy_and_future_readers() {
         values: serde_json::Value,
     }
     assert!(serde_json::from_value::<OldReader>(encoded).is_err());
+}
+
+#[test]
+fn a_wide_bound_value_reads_back_exactly_issue_918() {
+    let bound = BoundPlan {
+        plan: plan(prop("d", "slug")),
+        values: ValueTable {
+            params: Arc::new(ParamMap::from([
+                ("wide".to_string(), Literal::Integer(i128::from(u64::MAX))),
+                ("low".to_string(), Literal::Integer(i128::from(i64::MIN))),
+            ])),
+            vectors: BTreeMap::new(),
+        },
+    };
+    let text = serde_json::to_string(&bound).expect("the bound plan serializes");
+    assert!(text.contains("18446744073709551615"), "{text}");
+    assert_eq!(round_trip(&bound), bound);
 }
 
 #[test]
@@ -363,6 +418,32 @@ fn a_fused_plan_reads_back_with_both_arms() {
         ..back.clone()
     };
     assert_ne!(changed, bound, "the value table is part of equality");
+
+    // The plan read back reports the ranking the plan does: a fusion whose
+    // nearest arm alone decides whether a run was exhaustive.
+    let planned = planned_ranking(&bound.plan).unwrap().expect("rrf ranks");
+    assert_eq!(
+        planned_ranking(&back.plan).unwrap().as_ref(),
+        Some(&planned)
+    );
+    assert_eq!(planned.by(), SearchFunction::Rrf);
+    assert_eq!(planned.nearest_scans(), [primary]);
+    assert!(
+        planned.score_columns().is_empty(),
+        "no column returns the fused score"
+    );
+
+    // An arm whose ranked scan lost its ranking is a plan acceptance refuses,
+    // never a fusion reported over one arm.
+    let mut broken = bound.plan.clone();
+    let Some(PhysicalNode::Scan { ranked, .. }) = broken.node_mut(secondary) else {
+        panic!("the secondary arm ranks a scan");
+    };
+    *ranked = None;
+    assert!(matches!(
+        planned_ranking(&broken),
+        Err(omnigraph_planner::PlanError::Internal(_))
+    ));
 }
 
 fn doc_scan(variable: &str) -> IROp {
@@ -477,7 +558,6 @@ fn a_contains_join_plan_reads_back_with_its_scan_marker() {
     );
 }
 
-/// The `CrossJoin` node of the serialized `bound`, as JSON.
 fn cross_join_json(bound: &BoundPlan, tag: &str) -> serde_json::Value {
     let value = serde_json::to_value(bound).expect("the bound plan serializes");
     value["body"]["plan"]["slots"]
@@ -794,6 +874,7 @@ fn block_bound(left: omnigraph_compiler::ir::BlockAggregateExpr, right: IRExpr) 
             right,
         },
         strategy: omnigraph_planner::AntiJoinStrategy::KeySet,
+        fallback: None,
     });
     plan.set_root(root);
     BoundPlan {

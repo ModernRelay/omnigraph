@@ -21,10 +21,10 @@ mod engine_v2;
 mod engine_v2_memory;
 mod engine_v2_plan_replay;
 mod export;
+mod gcs_storage;
 #[path = "../helpers/mod.rs"]
 mod helpers;
 mod lance_version_columns;
-mod legacy_columns;
 mod lifecycle;
 mod lineage_projection;
 mod literal_filters;
@@ -40,12 +40,17 @@ mod point_in_time;
 mod proptest_equivalence;
 mod recovery;
 mod recovery_probe;
+// Reads the peak resident set through `getrusage`, which Windows lacks.
+#[cfg(unix)]
+mod repro_issue_1442;
 mod repro_issue_563;
 mod repro_issue_703;
 mod repro_issue_723;
 mod rrf_prefilter_gate;
 mod s3_storage;
 mod scalar_indexes;
+mod scan_limit_cost;
+mod shallow_clone;
 mod traversal_adaptive;
 mod traversal_indexed;
 mod validators;

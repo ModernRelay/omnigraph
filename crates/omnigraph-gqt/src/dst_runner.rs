@@ -6,16 +6,19 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use omnigraph::error::OmniError;
+use omnigraph::publisher_seam;
 use omnigraph_compiler::QueryResult;
 use omnigraph_compiler::settings::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::runner_config::{Environment, Execution};
-use crate::{CaseOutcome, ServerTarget, admit_served, parse_case, stem_of};
+use crate::{CaseOutcome, SecondPublisher, ServerTarget, admit_served, parse_case, stem_of};
 
+mod build_identity;
 pub(crate) mod seams;
 mod settings;
+mod slots;
 
 #[cfg(tokio_unstable)]
 use seams::{DECORATION, DecideGuard};
@@ -23,7 +26,15 @@ pub(crate) use seams::{admit_seam, arm_seams, finish_seams, refuse_two_store_act
 
 const WORKER_INPUT: &str = "OMNIGRAPH_GQT_WORKER_INPUT";
 const WORKER_REPORT: &str = "OMNIGRAPH_GQT_WORKER_REPORT";
+const WORKER_DOCUMENTS: &str = "OMNIGRAPH_GQT_WORKER_DOCUMENTS";
 const LIMIT: usize = 256 * 1024 * 1024;
+
+/// The directory this worker writes an inspected query step's document to,
+/// handed down by the supervisor; none when the invocation named no
+/// `--artifacts` directory.
+static DOCUMENTS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+static DOCUMENT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DOCUMENTS_FAILED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 tokio::task_local! {
     static OBSERVATIONS: RefCell<Observations>;
@@ -311,6 +322,28 @@ pub(crate) fn record(kind: &str, value: serde_json::Value) {
     });
 }
 
+/// One file per inspected query step under the attempt's documents directory,
+/// `<seq>-step-<ordinal>.json`, the sequence in run order so a looped step's
+/// generations stay apart: the step's explain document and profile rows for a
+/// reader outside the runner. A write that fails is a `documents_failed` line
+/// of the worker's report, outside the replay comparison, so the report names
+/// the file the reader will not find and the two runs of one seed still agree.
+pub(crate) fn document(ordinal: usize, value: impl FnOnce() -> serde_json::Value) {
+    let Some(Some(dir)) = DOCUMENTS.get() else {
+        return;
+    };
+    let sequence = DOCUMENT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let name = format!("{sequence:03}-step-{ordinal}.json");
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| serde_json::to_vec_pretty(&value()).map_err(std::io::Error::other))
+        .and_then(|bytes| std::fs::write(dir.join(&name), bytes));
+    if let Err(error) = written
+        && let Ok(mut failed) = DOCUMENTS_FAILED.lock()
+    {
+        failed.push(format!("{name}: {error}"));
+    }
+}
+
 pub(crate) fn observe_result(result: &QueryResult, ordered: bool) {
     let schema = result.schema().fields().iter().map(|field| serde_json::json!({"name": field.name(), "type": field.data_type().to_string(), "nullable": field.is_nullable(), "metadata": field.metadata()})).collect::<Vec<_>>();
     let rows = result
@@ -385,8 +418,16 @@ struct Input {
     effective_settings: settings::EffectiveSettings,
     #[serde(default)]
     engine: Engine,
+    /// The value of `OMNIGRAPH_GQ_SECOND_PUBLISHER`, absent when `off`, so the input
+    /// digest of an `off` run is the one it had before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    second_publisher: Option<SecondPublisher>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     store: Option<String>,
+    /// `--base`: the `--store` root is opened as a clone of this graph, read
+    /// through to it, on the direct engine only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<String>,
     /// `--server`: the case runs against this server instead of an engine
     /// the worker opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,19 +451,21 @@ struct WorkerReport {
     observations: Vec<String>,
     evidence: Vec<serde_json::Value>,
     /// `--measure` bytes and request logs per step; outside the replay
-    /// comparison (`comparable`).
+    /// comparison (`comparable`, `replay_difference`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     measurements: Vec<serde_json::Value>,
+    /// The step documents the worker could not write under `--artifacts`,
+    /// `<file>: <reason>` each; outside the replay comparison, since a
+    /// directory the file system refuses is the environment's, not the run's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    documents_failed: Vec<String>,
 }
 
 /// The report minus its measurements: Lance stamps manifests with wall-clock
 /// time, so byte counts may differ between two runs of one seed while every
 /// request count stays equal.
-fn comparable(report: &WorkerReport) -> Result<Vec<u8>, String> {
-    if report.measurements.is_empty() {
-        return json(report);
-    }
-    json(&WorkerReport {
+fn comparable(report: &WorkerReport) -> WorkerReport {
+    WorkerReport {
         code: report.code.clone(),
         phase: report.phase.clone(),
         input_digest: report.input_digest.clone(),
@@ -430,7 +473,72 @@ fn comparable(report: &WorkerReport) -> Result<Vec<u8>, String> {
         observations: report.observations.clone(),
         evidence: report.evidence.clone(),
         measurements: Vec::new(),
-    })
+        documents_failed: Vec::new(),
+    }
+}
+
+/// The first compared field whose JSON text differs between two reports of one
+/// seed, for the `replay_mismatch` line: both values around their first differing
+/// char, for a list at the first differing index or as the two lengths.
+fn replay_difference(first: &WorkerReport, second: &WorkerReport) -> Option<String> {
+    const SHOWN_CHARS: usize = 240;
+    const LEAD_CHARS: usize = 40;
+    fn text<T: Serialize>(value: &T) -> String {
+        serde_json::to_string(value).unwrap_or_else(|error| error.to_string())
+    }
+    fn window(text: &str, start: usize) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut end = (start + SHOWN_CHARS).min(chars.len());
+        if end < chars.len() && chars[end - 1] == '\\' {
+            end += 1;
+        }
+        let shown: String = chars[start..end].iter().collect();
+        let head = if start > 0 { "…" } else { "" };
+        if end < chars.len() {
+            format!("{head}{shown}… ({} chars)", chars.len())
+        } else {
+            format!("{head}{shown}")
+        }
+    }
+    fn side_by_side(first: &str, second: &str) -> String {
+        let shared = first
+            .chars()
+            .zip(second.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let start = shared.saturating_sub(LEAD_CHARS);
+        format!(
+            "run 0 {} | run 1 {}",
+            window(first, start),
+            window(second, start)
+        )
+    }
+    fn scalar<T: Serialize>(field: &str, first: &T, second: &T) -> Option<String> {
+        let (first, second) = (text(first), text(second));
+        (first != second).then(|| format!("{field} differs: {}", side_by_side(&first, &second)))
+    }
+    fn list<T: Serialize>(field: &str, first: &[T], second: &[T]) -> Option<String> {
+        let texts = first.iter().map(text).zip(second.iter().map(text));
+        if let Some((index, (a, b))) = texts.enumerate().find(|(_, (a, b))| a != b) {
+            return Some(format!(
+                "{field}[{index}] differs: {}",
+                side_by_side(&a, &b)
+            ));
+        }
+        (first.len() != second.len()).then(|| {
+            format!(
+                "{field} has {} entries in run 0 and {} in run 1; the shorter is a prefix of the longer",
+                first.len(),
+                second.len()
+            )
+        })
+    }
+    scalar("code", &first.code, &second.code)
+        .or_else(|| scalar("phase", &first.phase, &second.phase))
+        .or_else(|| scalar("input_digest", &first.input_digest, &second.input_digest))
+        .or_else(|| scalar("result", &first.result, &second.result))
+        .or_else(|| list("observations", &first.observations, &second.observations))
+        .or_else(|| list("evidence", &first.evidence, &second.evidence))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -443,6 +551,10 @@ struct Attempt {
     outcome: Result<WorkerReport, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trace: Option<PathBuf>,
+    /// The directory the attempt's inspected query steps wrote their
+    /// documents to, under `--artifacts`; created by the first document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    documents: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -589,21 +701,11 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn executable_digest(path: &Path) -> Result<String, String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| format!("environment_changed: open executable: {e}"))?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let n = file
-            .read(&mut buffer)
-            .map_err(|e| format!("environment_changed: hash executable: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
+/// The wall-time budget of one run of `case`: its `timeout_ms` is the budget
+/// of one pass, and the plain host runs a free-running block once per
+/// session order, so dispatch and replay both grant the pass count's worth.
+fn case_budget(case: &omnigraph_gqt_core::Case) -> Duration {
+    Duration::from_millis(case.runner.timeout_ms) * case.plain_passes() as u32
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
@@ -625,6 +727,11 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(bytes)
+}
+
+/// A case's text as a run reads it: a regular file within `LIMIT`, UTF-8.
+pub(crate) fn read_case_text(path: &Path) -> Result<String, String> {
+    String::from_utf8(read_bounded(path)?).map_err(|e| format!("invalid_case: UTF-8: {e}"))
 }
 
 mod shared_text {
@@ -672,6 +779,7 @@ pub fn run_corpus_case(path: &Path, executable: &Path, bless: bool) -> CaseOutco
             target: None,
             storage: None,
             store: None,
+            base: None,
             server: None,
             seed: None,
             fast_tier: true,
@@ -699,6 +807,7 @@ pub fn run_selected(
     measure: Option<MeasureOptions>,
     artifacts: Option<PathBuf>,
     store: Option<&str>,
+    base: Option<&str>,
     server: Option<&ServerTarget>,
     trace: bool,
 ) -> CaseOutcome {
@@ -710,6 +819,7 @@ pub fn run_selected(
             target,
             storage,
             store,
+            base,
             server,
             seed,
             fast_tier: false,
@@ -720,10 +830,18 @@ pub fn run_selected(
     )
 }
 
+/// The worker processes this process keeps in flight; at 1 every execution
+/// runs on its own. False once a case has started, which keeps the limit it
+/// started under.
+pub fn set_worker_slots(limit: usize) -> bool {
+    slots::set_limit(limit)
+}
+
 struct Selection<'a> {
     target: Option<&'a str>,
     storage: Option<&'a str>,
     store: Option<&'a str>,
+    base: Option<&'a str>,
     server: Option<&'a ServerTarget>,
     seed: Option<u64>,
     fast_tier: bool,
@@ -748,6 +866,7 @@ fn run_with_selection(
     selection: Selection<'_>,
 ) -> CaseOutcome {
     let started = Instant::now();
+    let _in_flight = slots::process().hold();
     let mut summary = new_summary(Some(path.to_path_buf()));
     summary.result = run_invocation(path, executable, bless, &selection, started, &mut summary);
     (summary.scope, summary.not_run) = coverage(&summary);
@@ -760,7 +879,8 @@ fn run_with_selection(
         }
     }
     summary.code = summary_code(&summary).into();
-    let result = match save_summary(&summary, selection.artifacts.as_deref()) {
+    let announced = !selection.fast_tier || summary.result.is_err();
+    let result = match save_summary(&summary, selection.artifacts.as_deref(), announced) {
         Ok(()) => summary.result,
         Err(error) => Err(format!("{error}; original result: {:?}", summary.result)),
     };
@@ -1176,10 +1296,10 @@ fn report_measurements(
         options.model
     );
     println!(
-        "step = one executing section of the case (a mutate, query, control or restart), numbered in file order; setup = the store, schema and seed before step 1; runner, after N = from step N's end to the next step's start (the runner's own checks)"
+        "step = one executing section of the case (a mutate, query, control, restart or optimize), numbered in file order; setup = the store, schema and seed before step 1; runner, after N = from step N's end to the next step's start (the runner's own checks)"
     );
     println!(
-        "requests = the work; repeats = reads of an object and range already read in the step; makespan = ticks the schedule took (one tick = 1 ms of virtual time); span = its critical path with the tables of each phase side by side; waiting = makespan - span; parallelism = requests per tick, achieved (makespan) / available (span); sim ms = virtual time under the model; u$ = microdollars at S3 list prices"
+        "requests = the work; repeats = reads of an object and range already read in the step; makespan = ticks the schedule took (one tick = 1 ms of virtual time); span = its critical path with the tables of each phase side by side; waiting = makespan - span, then each engine gate a block session waited at with its ticks (every gate a session crossed is a wait.<gate> row in the TSV, 0 when no request moved the clock while it waited); parallelism = requests per tick, achieved (makespan) / available (span); sim ms = virtual time under the model; u$ = microdollars at S3 list prices"
     );
     let cells = |requests: u64, makespan: Option<u64>, span: Option<u64>, tables: Option<u64>| {
         let waiting = match (makespan, span) {
@@ -1245,6 +1365,15 @@ fn report_measurements(
             row.n("span"),
         );
         let mut all = cells(requests, makespan, span, None);
+        for (gate, ticks) in row.detail["waits"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, ticks)| ticks.as_u64().is_some_and(|t| t > 0))
+        {
+            let separator = if all[3].is_empty() { "" } else { ", " };
+            all[3] = format!("{}{separator}{gate} {ticks}", all[3]);
+        }
         all.insert(1, row.n("repeat_reads").unwrap_or(0).to_string());
         step_row.extend(all);
         step_row.push(
@@ -1275,6 +1404,13 @@ fn report_measurements(
         }
         if let Some(classes) = row.counts["by_class"].as_object() {
             metrics.extend(classes.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        if let Some(waits) = row.detail["waits"].as_object() {
+            metrics.extend(
+                waits
+                    .iter()
+                    .map(|(gate, v)| (format!("wait.{gate}"), v.clone())),
+            );
         }
         for io in row.counts["phases"].as_array().into_iter().flatten() {
             let phase = io["phase"].as_str().unwrap_or("?");
@@ -1351,7 +1487,13 @@ fn external_attempt(attempt: &Attempt) -> bool {
     attempt.input.store.is_some() || attempt.input.server.is_some()
 }
 
-fn save_summary(summary: &Summary, artifacts: Option<&Path>) -> Result<(), String> {
+/// Retains the report; `announced` prints its path and the replay command,
+/// which the corpus test does for a failing case alone.
+fn save_summary(
+    summary: &Summary,
+    artifacts: Option<&Path>,
+    announced: bool,
+) -> Result<(), String> {
     let root = artifacts_root(artifacts);
     std::fs::create_dir_all(&root).map_err(|e| {
         format!(
@@ -1370,6 +1512,9 @@ fn save_summary(summary: &Summary, artifacts: Option<&Path>) -> Result<(), Strin
     let (_, path) = file
         .keep()
         .map_err(|e| format!("report_failed: retain summary: {e}"))?;
+    if !announced {
+        return Ok(());
+    }
     println!("GQT report: {}", path.display());
     if summary.attempts.iter().any(external_attempt) {
         println!("GQT replay unavailable: external store or server contents are not frozen");
@@ -1464,10 +1609,30 @@ pub fn report_cli_refusal(
     summary.result = Err(error.clone());
     summary.code = summary_code(&summary).into();
     (summary.scope, summary.not_run) = coverage(&summary);
-    match save_summary(&summary, None) {
+    match save_summary(&summary, None, true) {
         Ok(()) => error,
         Err(report_error) => format!("{report_error}; original result: {error}"),
     }
+}
+
+/// A completed report charged to the invocation's evidence budget. Past the
+/// budget the outcome becomes the error that ends dispatch, and the answer is
+/// true.
+fn charge_evidence(
+    outcome: &mut Result<WorkerReport, String>,
+    retained_bytes: &mut usize,
+) -> Result<bool, String> {
+    let Ok(report) = &*outcome else {
+        return Ok(false);
+    };
+    *retained_bytes = retained_bytes.saturating_add(json(report)?.len());
+    if *retained_bytes <= LIMIT / 2 {
+        return Ok(false);
+    }
+    *outcome = Err(
+        "report_failed: invocation evidence budget exhausted; remaining attempts not run".into(),
+    );
+    Ok(true)
 }
 
 fn run_invocation(
@@ -1480,20 +1645,13 @@ fn run_invocation(
 ) -> Result<(), String> {
     refuse_ambient()?;
     let engine = crate::engine_from_env()?;
+    let second_publisher = crate::second_publisher_from_env()?;
     let selected = selection.target;
     let selected_storage = selection.storage;
     let selected_seed = selection.seed;
-    let text =
-        String::from_utf8(read_bounded(path)?).map_err(|e| format!("invalid_case: UTF-8: {e}"))?;
-    let text: std::sync::Arc<str> = text.into();
+    let text: std::sync::Arc<str> = read_case_text(path)?.into();
     summary.case_digest = Some(digest(text.as_bytes()));
-    let case = parse_case(&stem_of(path), &text).map_err(|error| {
-        if error.starts_with("invalid_case:") {
-            error
-        } else {
-            format!("invalid_case: {error}")
-        }
-    })?;
+    let case = parse_case(&stem_of(path), &text).map_err(|errors| errors.to_string())?;
     summary.declared = Some(case.runner.environments.clone());
     for env in &case.runner.environments {
         if matches!(env.execution, Execution::ServerDst { .. }) {
@@ -1501,6 +1659,13 @@ fn run_invocation(
         }
     }
     let served = selection.server.is_some();
+    if served && second_publisher != SecondPublisher::Off {
+        return Err(format!(
+            "invalid_case: {}={} covers no served case: a served execution reaches the engine through a server's routes, and no count is defined for it",
+            crate::SECOND_PUBLISHER_ENV,
+            second_publisher.spelling()
+        ));
+    }
     if served {
         if selection.store.is_some() {
             return Err("invalid_case: --server and --store are mutually exclusive".into());
@@ -1537,8 +1702,10 @@ fn run_invocation(
     }
     .into();
     let plan_digest = digest(&json(&summary.planned)?);
-    if selection.fast_tier && case.runner.timeout_ms > 10_000 {
-        return Err("invalid_case: the required corpus admits timeout_ms at most 10000; use a standalone heavy reproduction".into());
+    if selection.fast_tier
+        && let Err(error) = omnigraph_gqt_core::corpus_admission(&case.runner)
+    {
+        return Err(error.to_string());
     }
     if selected_seed.is_some() && selected.is_none() && selected_storage.is_none() {
         return Err("invalid_case: --seed requires --target or --storage".into());
@@ -1573,25 +1740,46 @@ fn run_invocation(
     } else {
         case.admit_store(selection.store)?;
     }
-    if selection.measure.is_some()
-        && !selected_envs.iter().any(|env| {
-            matches!(
-                env.execution,
-                Execution::Dst { .. } | Execution::ServerDst { .. }
-            )
-        })
-    {
-        return Err("invalid_case: --measure requires a selected DST environment".into());
+    if selection.base.is_some() {
+        if selection.store.is_none() {
+            return Err(
+                "invalid_case: --base needs --store <URI>, the clone root opened over the base it names".into(),
+            );
+        }
+        if selected_envs
+            .iter()
+            .any(|env| !matches!(env.execution, Execution::Engine { .. }))
+        {
+            return Err(
+                "unsupported_environment: --base opens a clone on the direct engine only; a DST or server environment is selected".into(),
+            );
+        }
     }
-    if selection.trace
-        && !selected_envs.iter().any(|env| {
-            matches!(
-                env.execution,
-                Execution::Dst { .. } | Execution::ServerDst { .. }
-            )
-        })
-    {
-        return Err("invalid_case: --trace requires a selected DST environment".into());
+    let needs = case.needs();
+    for env in &selected_envs {
+        env.admit_needs(&needs)?;
+    }
+    let mut flags = Vec::new();
+    if selection.measure.is_some() {
+        flags.push(omnigraph_gqt_core::Need::flag(
+            "--measure",
+            omnigraph_gqt_core::Capability::RequestLedger,
+        ));
+    }
+    if selection.trace {
+        flags.push(omnigraph_gqt_core::Need::flag(
+            "--trace",
+            omnigraph_gqt_core::Capability::RequestLedger,
+        ));
+    }
+    if !flags.is_empty() {
+        let mut offered: Vec<omnigraph_gqt_core::Capability> = selected_envs
+            .iter()
+            .flat_map(|env| env.execution.offers().iter().copied())
+            .collect();
+        offered.sort();
+        offered.dedup();
+        omnigraph_gqt_core::admit_capabilities("the selection", &offered, &flags)?;
     }
     for env in &selected_envs {
         if served {
@@ -1627,9 +1815,9 @@ fn run_invocation(
     {
         return Err("invalid_case: bless requires exactly one direct engine environment".into());
     }
-    let build = executable_digest(executable)?;
+    let build = build_identity::digest_of(executable)?;
     summary.executable_digest = Some(build.clone());
-    let budget = Duration::from_millis(case.runner.timeout_ms);
+    let budget = case_budget(&case);
     let remaining = || {
         budget
             .checked_sub(started.elapsed())
@@ -1641,6 +1829,7 @@ fn run_invocation(
     let mut deadline_expired = false;
     let mut retained_bytes = 0usize;
     let mut evidence_exhausted = false;
+    let worker_slots = slots::process();
     for env in selected_envs {
         let mut worker_failed = false;
         for seed in env.seeds() {
@@ -1649,7 +1838,7 @@ fn run_invocation(
             }
             let repetitions = if seed.is_some() { 2 } else { 1 };
             let mut reports = Vec::new();
-            for replay in 0..repetitions {
+            {
                 if worker_failed || isolation_lost || evidence_exhausted || deadline_expired {
                     continue;
                 }
@@ -1670,90 +1859,174 @@ fn run_invocation(
                     seed,
                     effective_settings: settings::EffectiveSettings::for_seed(seed),
                     engine,
+                    second_publisher: (second_publisher != SecondPublisher::Off)
+                        .then_some(second_publisher),
                     store: selection.store.map(str::to_owned),
+                    base: selection.base.map(str::to_owned),
                     server: selection.server.cloned(),
                     bless,
-                    measure: selection.measure.is_some(),
+                    measure: selection.measure.is_some() || !case.requests.is_empty(),
                     model: selection
                         .measure
                         .as_ref()
                         .map_or_else(String::new, |options| options.model.clone()),
                 };
-                let trace = match seed {
-                    Some(seed) if selection.trace => {
-                        let created = serde_json::to_value(env)
-                            .map_err(|e| format!("report_failed: encode environment: {e}"))
-                            .and_then(|environment| {
-                                crate::trace::create(
-                                    &artifacts_root(selection.artifacts.as_deref()),
-                                    &crate::trace::Start {
-                                        format: crate::trace::FORMAT,
-                                        version: crate::trace::VERSION,
-                                        invocation_id: &summary.invocation_id,
-                                        case_path: &input.case_path,
-                                        case_digest: &input.case_digest,
-                                        source_digest: &input.source_digest,
-                                        executable_digest: &input.executable_digest,
-                                        environment,
-                                        seed,
-                                        replay,
-                                    },
-                                )
-                            });
-                        match created {
-                            Ok(path) => Some(path),
+                let invocation_id = summary.invocation_id.clone();
+                let create_trace = |replay: usize| -> Result<Option<PathBuf>, String> {
+                    let Some(seed) = seed.filter(|_| selection.trace) else {
+                        return Ok(None);
+                    };
+                    let environment = serde_json::to_value(env)
+                        .map_err(|e| format!("report_failed: encode environment: {e}"))?;
+                    crate::trace::create(
+                        &artifacts_root(selection.artifacts.as_deref()),
+                        &crate::trace::Start {
+                            format: crate::trace::FORMAT,
+                            version: crate::trace::VERSION,
+                            invocation_id: &invocation_id,
+                            case_path: &input.case_path,
+                            case_digest: &input.case_digest,
+                            source_digest: &input.source_digest,
+                            executable_digest: &input.executable_digest,
+                            environment,
+                            seed,
+                            replay,
+                        },
+                    )
+                    .map(Some)
+                };
+                let first_trace = match create_trace(0) {
+                    Ok(trace) => trace,
+                    Err(error) => {
+                        failures.push(error);
+                        return Err(failures.join("\n"));
+                    }
+                };
+                let attempt_number = summary.attempts.len() + 1;
+                let documents_dir = |replay: usize| {
+                    selection.artifacts.as_deref().map(|root| {
+                        root.join("documents")
+                            .join(&input.stem)
+                            .join(format!("attempt-{}", attempt_number + replay))
+                    })
+                };
+                let (first_documents, second_documents) = (documents_dir(0), documents_dir(1));
+                let first = remaining().and_then(|left| {
+                    dispatch(
+                        &input,
+                        executable,
+                        left,
+                        first_trace.as_deref(),
+                        first_documents.as_deref(),
+                    )
+                });
+                let spare = (repetitions == 2 && !selection.trace)
+                    .then(|| worker_slots.spare())
+                    .flatten();
+                let mut second_trace = None;
+                let mut ended = None;
+                let mut start_second = || {
+                    if repetitions < 2 {
+                        return None;
+                    }
+                    ended = None;
+                    match remaining().and_then(|_| create_trace(1)) {
+                        Ok(trace) => second_trace = trace,
+                        Err(error) => {
+                            ended = Some(error);
+                            return None;
+                        }
+                    }
+                    Some(remaining().and_then(|left| {
+                        dispatch(
+                            &input,
+                            executable,
+                            left,
+                            second_trace.as_deref(),
+                            second_documents.as_deref(),
+                        )
+                    }))
+                };
+                let mut unsized_report = None;
+                let mut goes_on = false;
+                let mut proceeds = |outcome: &mut Result<WorkerReport, String>| {
+                    match charge_evidence(outcome, &mut retained_bytes) {
+                        Ok(exhausted) => evidence_exhausted |= exhausted,
+                        Err(error) => {
+                            unsized_report = Some(error);
+                            return false;
+                        }
+                    }
+                    goes_on = outcome.is_ok();
+                    goes_on
+                };
+                let driven = drive(first, spare, &mut start_second, &mut proceeds);
+                if let Some(error) = unsized_report {
+                    return Err(match driven.lost {
+                        Some(lost) => format!("{error}\n{lost}"),
+                        None => error,
+                    });
+                }
+                let mut record =
+                    |replay: usize,
+                     input: Input,
+                     trace: Option<PathBuf>,
+                     documents: Option<PathBuf>,
+                     outcome: Result<WorkerReport, String>| {
+                        match &outcome {
+                            Ok(report) => {
+                                if let Err(error) = &report.result {
+                                    failures.push(format!(
+                                        "{error}; environment={} seed={seed:?} replay={replay}",
+                                        env
+                                    ));
+                                }
+                                reports.push(comparable(report));
+                            }
                             Err(error) => {
-                                failures.push(error);
-                                return Err(failures.join("\n"));
+                                failures.push(error.clone());
+                                isolation_lost |= error.starts_with("fault_cleanup_failed:");
+                                deadline_expired |= error.starts_with("timeout:");
+                                worker_failed = true;
                             }
                         }
+                        summary.attempts.push(Attempt {
+                            environment: env.clone(),
+                            seed,
+                            replay,
+                            input: persisted(input),
+                            outcome,
+                            trace,
+                            documents,
+                        });
+                    };
+                record(0, input.clone(), first_trace, first_documents, driven.first);
+                match driven.second {
+                    Some(mut outcome) => {
+                        evidence_exhausted |= charge_evidence(&mut outcome, &mut retained_bytes)?;
+                        record(1, input, second_trace, second_documents, outcome);
                     }
-                    _ => None,
-                };
-                let mut outcome = remaining()
-                    .and_then(|left| run_child(&input, executable, left, trace.as_deref()));
-                if let Ok(report) = &outcome {
-                    let size = json(report)?.len();
-                    retained_bytes = retained_bytes.saturating_add(size);
-                    if retained_bytes > LIMIT / 2 {
-                        evidence_exhausted = true;
-                        outcome = Err("report_failed: invocation evidence budget exhausted; remaining attempts not run".into());
+                    None if goes_on && ended.is_some() => {
+                        failures.extend(ended);
+                        return Err(failures.join("\n"));
                     }
+                    None => {}
                 }
-                match &outcome {
-                    Ok(report) => {
-                        if let Err(error) = &report.result {
-                            failures.push(format!(
-                                "{error}; environment={} seed={seed:?} replay={replay}",
-                                env
-                            ));
-                        }
-                        reports.push(comparable(report)?);
-                    }
-                    Err(error) => {
-                        failures.push(error.clone());
-                        isolation_lost |= error.starts_with("fault_cleanup_failed:");
-                        deadline_expired |= error.starts_with("timeout:");
-                        worker_failed = true;
-                    }
+                if let Some(error) = driven.lost {
+                    failures.push(error);
+                    isolation_lost = true;
                 }
-                summary.attempts.push(Attempt {
-                    environment: env.clone(),
-                    seed,
-                    replay,
-                    input: persisted(input),
-                    outcome,
-                    trace,
-                });
             }
             if reports.len() == 2 {
-                if reports[0] != reports[1] {
-                    failures.push(format!(
-                        "replay_mismatch: {} seed={seed:?}; both reports retained",
+                match replay_difference(&reports[0], &reports[1]) {
+                    Some(difference) => failures.push(format!(
+                        "replay_mismatch: {} seed={seed:?}; {difference}; both reports retained",
                         env
-                    ));
-                } else {
-                    println!("DST environment={} seed={seed:?} replay matched", env);
+                    )),
+                    None if !selection.fast_tier => {
+                        println!("DST environment={} seed={seed:?} replay matched", env)
+                    }
+                    None => {}
                 }
             }
         }
@@ -1786,12 +2059,27 @@ fn store_environment_variable(store: &str, key: &str) -> bool {
             ))
 }
 
+/// One worker to its outcome, alone.
 fn run_child(
     input: &Input,
     executable: &Path,
     budget: Duration,
     trace: Option<&Path>,
+    documents: Option<&Path>,
 ) -> Result<WorkerReport, String> {
+    wait(
+        &mut dispatch(input, executable, budget, trace, documents)?,
+        None,
+    )
+}
+
+fn dispatch(
+    input: &Input,
+    executable: &Path,
+    budget: Duration,
+    trace: Option<&Path>,
+    documents: Option<&Path>,
+) -> Result<Running, String> {
     input.effective_settings.verify_expected(input.seed)?;
     let started = Instant::now();
     let dir =
@@ -1812,53 +2100,223 @@ fn run_child(
     if let Some(path) = trace {
         cmd.env(crate::trace::WORKER_PATH, path);
     }
+    if let Some(dir) = documents {
+        cmd.env(WORKER_DOCUMENTS, dir);
+    }
+    if let Some(file) = build_identity::hashed_file(&input.executable_digest) {
+        cmd.env(build_identity::WORKER_EXECUTABLE, file);
+    }
     input.effective_settings.configure(&mut cmd);
-    if let Some(store) = &input.store {
+    for store in input.store.iter().chain(&input.base) {
         cmd.envs(std::env::vars_os().filter(|(key, _)| {
             key.to_str()
                 .is_some_and(|key| store_environment_variable(store, key))
         }));
     }
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("worker_failed: spawn: {e}"))?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(format!(
-                        "worker_failed: {} seed={:?} exited {status}",
-                        input.environment, input.seed
-                    ));
-                }
-                break;
+    Ok(Running {
+        child,
+        dir: Some(dir),
+        report_path,
+        input_digest: digest(&bytes),
+        execution: format!("{} seed={:?}", input.environment, input.seed),
+        started,
+        budget,
+        reap_by: None,
+    })
+}
+
+const CONTAINMENT: Duration = Duration::from_millis(250);
+
+/// One execution's worker as the supervisor drives it: `Running` is the
+/// process, and the tests script one.
+trait Worker: Sized {
+    fn poll(&mut self) -> Polled;
+    /// Ended after a look found it overdue and saw `seen`; reaped by `by`.
+    fn expire(&mut self, by: Instant, seen: String) -> String;
+    /// Killed now, to be reaped by `by`.
+    fn kill(&mut self, by: Instant);
+    /// Killed and reaped, for a worker the planned order never reaches.
+    fn contain(self) -> Result<(), String>;
+    /// The supervisor's pause between two polls.
+    fn rest(&self);
+}
+
+/// What one look at a worker finds. `Overdue` carries what the look saw: no
+/// exit, and the budget spent or the look failed. From then the worker's
+/// outcome is its expiry, whatever it does next.
+enum Polled {
+    Running,
+    Overdue(String),
+    Done(Result<WorkerReport, String>),
+}
+
+struct Running {
+    child: std::process::Child,
+    /// Taken when a failed containment retains the worker's context.
+    dir: Option<tempfile::TempDir>,
+    report_path: PathBuf,
+    input_digest: String,
+    execution: String,
+    started: Instant,
+    budget: Duration,
+    /// Set by a kill: the instant its reaping ends by.
+    reap_by: Option<Instant>,
+}
+
+impl Running {
+    fn report(&self) -> Result<WorkerReport, String> {
+        let report: WorkerReport = serde_json::from_slice(&read_bounded(&self.report_path)?)
+            .map_err(|e| format!("report_failed: decode worker report: {e}"))?;
+        if report.input_digest != self.input_digest {
+            return Err("environment_changed: worker input digest differs".into());
+        }
+        Ok(report)
+    }
+
+    fn reap(&mut self) -> Result<(), String> {
+        let deadline = self.reap_by.unwrap_or_else(|| Instant::now() + CONTAINMENT);
+        contain_child(&mut self.child, deadline)
+    }
+
+    fn retained(&mut self) -> PathBuf {
+        self.dir
+            .take()
+            .map(tempfile::TempDir::keep)
+            .unwrap_or_default()
+    }
+}
+
+impl Worker for Running {
+    fn poll(&mut self) -> Polled {
+        match self.child.try_wait() {
+            Ok(Some(status)) if status.success() => Polled::Done(self.report()),
+            Ok(Some(status)) => Polled::Done(Err(format!(
+                "worker_failed: {} exited {status}",
+                self.execution
+            ))),
+            Ok(None) if self.started.elapsed() < self.budget => Polled::Running,
+            other => Polled::Overdue(format!("{other:?}")),
+        }
+    }
+
+    fn expire(&mut self, by: Instant, seen: String) -> String {
+        self.kill(by);
+        let budget = self.budget;
+        match self.reap() {
+            Err(error) => {
+                let retained = self.retained();
+                format!(
+                    "fault_cleanup_failed: {error}; original poll={seen}; wall-time budget={budget:?}; retained context={retained:?}"
+                )
             }
-            Ok(None) if started.elapsed() < budget => std::thread::sleep(
-                budget
-                    .saturating_sub(started.elapsed())
-                    .min(Duration::from_millis(10)),
+            Ok(()) => format!(
+                "timeout: worker exceeded wall-time budget {budget:?}; original poll={seen}; contained=true"
             ),
-            other => {
-                let containment =
-                    contain_child(&mut child, Instant::now() + Duration::from_millis(250));
-                if let Err(error) = containment {
-                    let retained = dir.keep();
-                    return Err(format!(
-                        "fault_cleanup_failed: {error}; original poll={other:?}; wall-time budget={budget:?}; retained context={retained:?}"
-                    ));
+        }
+    }
+
+    fn kill(&mut self, by: Instant) {
+        if self.reap_by.is_none() {
+            let _ = self.child.kill();
+            self.reap_by = Some(by);
+        }
+    }
+
+    fn contain(mut self) -> Result<(), String> {
+        self.reap().map_err(|error| {
+            let retained = self.retained();
+            format!(
+                "fault_cleanup_failed: {error}; an execution dispatched beside the one before it, which ended in an error; retained context={retained:?}"
+            )
+        })
+    }
+
+    fn rest(&self) {
+        std::thread::sleep(
+            self.budget
+                .saturating_sub(self.started.elapsed())
+                .min(Duration::from_millis(10)),
+        );
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.reap();
+        }
+    }
+}
+
+/// `current`'s outcome. `ahead` is the seed's second execution when it is in
+/// flight too: the look that finds `current` overdue kills both under one
+/// deadline, so one containment allowance covers the pair.
+fn wait<W: Worker>(current: &mut W, mut ahead: Option<&mut W>) -> Result<WorkerReport, String> {
+    loop {
+        match current.poll() {
+            Polled::Done(outcome) => return outcome,
+            Polled::Running => current.rest(),
+            Polled::Overdue(seen) => {
+                let by = Instant::now() + CONTAINMENT;
+                if let Some(ahead) = ahead.as_deref_mut() {
+                    ahead.kill(by);
                 }
-                return Err(format!(
-                    "timeout: worker exceeded wall-time budget {budget:?}; original poll={other:?}; contained=true"
-                ));
+                return Err(current.expire(by, seen));
             }
         }
     }
-    let report: WorkerReport = serde_json::from_slice(&read_bounded(&report_path)?)
-        .map_err(|e| format!("report_failed: decode worker report: {e}"))?;
-    if report.input_digest != digest(&bytes) {
-        return Err("environment_changed: worker input digest differs".into());
+}
+
+struct Driven {
+    first: Result<WorkerReport, String>,
+    /// `None` when the planned order did not run the second execution.
+    second: Option<Result<WorkerReport, String>>,
+    /// A second execution in flight that could not be contained.
+    lost: Option<String>,
+}
+
+/// A seed's executions in planned order. `second` starts the other one: at
+/// once on a `spare` slot, else once `proceeds` accepts the first outcome. One
+/// in flight when it refuses is contained and has no outcome.
+fn drive<W: Worker, S>(
+    first: Result<W, String>,
+    spare: Option<S>,
+    second: &mut dyn FnMut() -> Option<Result<W, String>>,
+    proceeds: &mut dyn FnMut(&mut Result<WorkerReport, String>) -> bool,
+) -> Driven {
+    let mut ahead = if spare.is_some() && first.is_ok() {
+        second()
+    } else {
+        None
+    };
+    let spare = spare.filter(|_| matches!(ahead, Some(Ok(_))));
+    let mut outcome = first.and_then(|mut worker| {
+        let beside = ahead.as_mut().and_then(|worker| worker.as_mut().ok());
+        wait(&mut worker, beside)
+    });
+    if !proceeds(&mut outcome) {
+        let lost = match ahead {
+            Some(Ok(worker)) => worker.contain().err(),
+            _ => None,
+        };
+        return Driven {
+            first: outcome,
+            second: None,
+            lost,
+        };
     }
-    Ok(report)
+    drop(spare);
+    let second = ahead
+        .or_else(second)
+        .map(|worker| worker.and_then(|mut worker| wait(&mut worker, None)));
+    Driven {
+        first: outcome,
+        second,
+        lost: None,
+    }
 }
 
 fn contain_child(child: &mut std::process::Child, deadline: Instant) -> Result<(), String> {
@@ -1889,6 +2347,7 @@ pub fn run_worker_if_requested(_path: &Path) -> Result<bool, String> {
             let input: Input = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("invalid_case: worker input: {e}"))?;
             let input_digest = digest(&bytes);
+            let _ = DOCUMENTS.set(std::env::var_os(WORKER_DOCUMENTS).map(PathBuf::from));
             let recording = std::env::var_os(crate::trace::WORKER_PATH)
                 .map(|path| crate::trace::Recording::start(Path::new(&path)))
                 .transpose();
@@ -1906,8 +2365,13 @@ pub fn run_worker_if_requested(_path: &Path) -> Result<bool, String> {
                     observations: vec![],
                     evidence: vec![],
                     measurements: vec![],
+                    documents_failed: vec![],
                 },
             };
+            report.documents_failed = DOCUMENTS_FAILED
+                .lock()
+                .map(|mut failed| std::mem::take(&mut *failed))
+                .unwrap_or_default();
             if let Ok(Some(recording)) = recording {
                 if let Err(error) = recording.finish(&report.code, &report.phase) {
                     report.result = Err(match report.result {
@@ -1939,7 +2403,8 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     }
     let executable = std::env::current_exe()
         .map_err(|e| format!("environment_changed: locate executable: {e}"))?;
-    if executable_digest(&executable)? != input.executable_digest {
+    let hashed = std::env::var(build_identity::WORKER_EXECUTABLE).ok();
+    if !build_identity::is_build(&executable, &input.executable_digest, hashed.as_deref())? {
         return Err("environment_changed: worker executable digest differs".into());
     }
     let mut case = parse_case(&input.stem, &input.text)?;
@@ -1969,9 +2434,20 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     input
         .environment
         .admit_store(case.needs_dst(), input.store.as_deref())?;
+    if input.base.is_some() && input.store.is_none() {
+        return Err("environment_changed: --base reached the worker without a --store root".into());
+    }
+    if input.base.is_some() && input.seed.is_some() {
+        return Err("environment_changed: --base reached the worker beside a seed".into());
+    }
     let csv_dir = tempfile::tempdir().map_err(|e| format!("worker_failed: tempdir: {e}"))?;
     case.materialize_csv_fixtures(csv_dir.path())
         .map_err(|e| format!("invalid_case: {e}"))?;
+    let forwarder = (input.second_publisher == Some(SecondPublisher::Forwarder))
+        .then(|| std::sync::Arc::new(publisher_seam::Forwarder::default()));
+    let _installed = forwarder
+        .clone()
+        .map(|forwarder| publisher_seam::PUBLISHER.install(forwarder));
     let mut report = match input.seed {
         None => {
             let settings::TokioRuntime::MultiThread {
@@ -1998,11 +2474,18 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
                     input.bless,
                     input.engine,
                     input.store.as_deref(),
+                    input.base.as_deref(),
                 ),
             ))
         }
         Some(seed) => dst_report(input, &case, seed, input_digest),
     }?;
+    if let Some(value) = input.second_publisher {
+        let publications = forwarder
+            .as_ref()
+            .map_or(0, |forwarder| forwarder.publications());
+        record_second_publisher(&mut report, &case, value, publications);
+    }
     if !case.csv_sections.is_empty() {
         let dir = csv_dir
             .path()
@@ -2020,6 +2503,34 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
         }
     }
     Ok(report)
+}
+
+/// The worker's `second_publisher` evidence: its value and the graph
+/// publications made through the installed publisher. A case whose inline seed
+/// loaded rows and that counts none never ran through it, and fails.
+fn record_second_publisher(
+    report: &mut WorkerReport,
+    case: &crate::Case,
+    value: SecondPublisher,
+    publications: u64,
+) {
+    report.evidence.push(serde_json::json!({
+        "kind": "second_publisher",
+        "operation": null,
+        "value": {"value": value.spelling(), "publications": publications},
+    }));
+    let seeded = matches!(
+        case.fixture.as_ref().map(|fixture| &fixture.seed),
+        Some(omnigraph_gqt_core::Seed::Inline(rows)) if !rows.trim().is_empty()
+    );
+    if value != SecondPublisher::Off && seeded && publications == 0 && report.result.is_ok() {
+        report.result = Err(format!(
+            "environment_changed: the seed loaded and no graph publication went through the second publisher under {}={}",
+            crate::SECOND_PUBLISHER_ENV,
+            value.spelling()
+        ));
+        report.code = result_code(&report.result).into();
+    }
 }
 
 /// Keep fixture names and errors in replay evidence without the worker's
@@ -2102,6 +2613,7 @@ async fn capture(
                 observations: observations.values,
                 evidence: observations.evidence,
                 measurements: crate::measure::take_details(),
+                documents_failed: Vec::new(),
             })
         })
         .await
@@ -2134,6 +2646,15 @@ impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for G
             crate::measure::prepare(model)
         });
         crate::concurrent::install(measure);
+        let prepared = match self.input.store.as_deref() {
+            Some(uri) => {
+                resources.mount_prepared(uri).await?;
+                Some(format!(
+                    "prepared store: {uri} read through below the ledger"
+                ))
+            }
+            None => None,
+        };
         let base: std::sync::Arc<dyn StorageAdapter> =
             crate::measure::wrap_adapter(resources.adapter.clone(), crate::concurrent::touch);
         let decoration =
@@ -2154,6 +2675,7 @@ impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for G
                         &resources.root,
                         storage,
                         self.input.engine,
+                        prepared.as_deref(),
                     ),
                 ),
             )
@@ -2177,8 +2699,19 @@ fn dst_report(
         }
     }
     let _seams = omnigraph::seams::FailScenario::setup();
+    let root = match input.environment.execution {
+        crate::runner_config::Execution::Dst {
+            storage: crate::runner_config::Storage::S3Compatible,
+            ..
+        } => "s3://gqt-dst/case",
+        crate::runner_config::Execution::Dst {
+            storage: crate::runner_config::Storage::GoogleCloudStorage,
+            ..
+        } => "gs://gqt-dst/case",
+        _ => "shared-memory://gqt-dst/case",
+    };
     let environment = omnigraph_dst::memory::MemoryEnvironment::new(
-        "shared-memory://gqt-dst/case",
+        root,
         seed,
         omnigraph_dst::UniverseProcess::Isolated,
     );
@@ -2213,6 +2746,7 @@ fn dst_report(
             observations: Vec::new(),
             evidence: Vec::new(),
             measurements: Vec::new(),
+            documents_failed: Vec::new(),
         },
     };
     let cleanup = run
@@ -2254,7 +2788,7 @@ pub fn replay_report(path: &Path, executable: &Path) -> Result<(), String> {
             summary.code = "report_failed".into();
             summary.result = Err(error);
             (summary.scope, summary.not_run) = coverage(&summary);
-            save_summary(&summary, None)?;
+            save_summary(&summary, None, true)?;
             return summary.result;
         }
     };
@@ -2268,7 +2802,7 @@ pub fn replay_report(path: &Path, executable: &Path) -> Result<(), String> {
     summary.result = replay_attempts(&prior, executable, &mut summary.attempts);
     (summary.scope, summary.not_run) = coverage(&summary);
     summary.code = summary_code(&summary).into();
-    match save_summary(&summary, None) {
+    match save_summary(&summary, None, true) {
         Ok(()) => summary.result,
         Err(error) => Err(format!("{error}; original result: {:?}", summary.result)),
     }
@@ -2281,6 +2815,7 @@ fn replay_attempts(
 ) -> Result<(), String> {
     refuse_ambient()?;
     crate::engine_from_env()?;
+    crate::second_publisher_from_env()?;
     if summary.attempts.iter().any(external_attempt) {
         return Err("invalid_case: external-store invocations cannot replay, nor served ones; the report does not freeze store or server contents".into());
     }
@@ -2329,7 +2864,7 @@ fn replay_attempts(
     }
     let plan_digest = digest(&json(&summary.planned)?);
     let started = Instant::now();
-    let build = executable_digest(executable)?;
+    let build = build_identity::digest_of(executable)?;
     let mut failures = Vec::new();
     let mut budget = None;
     for attempt in &summary.attempts {
@@ -2363,12 +2898,12 @@ fn replay_attempts(
             return Err("environment_changed: prior input digest differs".into());
         }
 
-        budget = Some(Duration::from_millis(case.runner.timeout_ms));
-        let remaining = Duration::from_millis(case.runner.timeout_ms)
+        budget = Some(case_budget(&case));
+        let remaining = case_budget(&case)
             .checked_sub(started.elapsed())
             .filter(|left| !left.is_zero())
             .ok_or("timeout: replay exceeded wall-time budget")?;
-        let outcome = run_child(&attempt.input, executable, remaining, None);
+        let outcome = run_child(&attempt.input, executable, remaining, None, None);
         let report = match outcome {
             Ok(report) => report,
             Err(error) => {
@@ -2380,14 +2915,15 @@ fn replay_attempts(
                     input: attempt.input.clone(),
                     outcome: Err(error),
                     trace: None,
+                    documents: None,
                 });
                 return Err(failures.join("\n"));
             }
         };
-        if comparable(&report)? != comparable(prior)? {
+        if let Some(difference) = replay_difference(prior, &report) {
             failures.push(format!(
-                "replay_mismatch: {} seed={:?}",
-                attempt.environment, attempt.seed
+                "replay_mismatch: {} seed={:?}; {difference} (run 0 the recorded replay={} attempt, run 1 its rerun)",
+                attempt.environment, attempt.seed, attempt.replay
             ));
         }
         if let Err(error) = &report.result {
@@ -2400,6 +2936,7 @@ fn replay_attempts(
             input: attempt.input.clone(),
             outcome: Ok(report),
             trace: None,
+            documents: None,
         });
     }
     if budget.is_some_and(|budget| started.elapsed() >= budget) {
@@ -2409,6 +2946,399 @@ fn replay_attempts(
         Ok(())
     } else {
         Err(failures.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    use super::{Polled, Worker, WorkerReport, drive};
+
+    #[derive(Default)]
+    struct Notes {
+        lines: Vec<String>,
+        /// The instant each kill and each expiry was told to reap by.
+        deadlines: Vec<Instant>,
+    }
+
+    type Log = Rc<RefCell<Notes>>;
+
+    struct Scripted {
+        name: &'static str,
+        /// Looks answered `Running` before the outcome.
+        polls: usize,
+        outcome: Result<WorkerReport, String>,
+        /// The look after `polls` finds it overdue, once: a later look would
+        /// see `outcome`, an exit that came after the deadline.
+        overdue: bool,
+        containable: bool,
+        log: Log,
+    }
+
+    impl Scripted {
+        fn note(&self, what: &str) {
+            let line = format!("{} {what}", self.name);
+            self.log.borrow_mut().lines.push(line);
+        }
+    }
+
+    impl Worker for Scripted {
+        fn poll(&mut self) -> Polled {
+            if self.polls > 0 {
+                self.polls -= 1;
+                return Polled::Running;
+            }
+            if std::mem::take(&mut self.overdue) {
+                return Polled::Overdue("no exit".into());
+            }
+            self.note("ended");
+            Polled::Done(std::mem::replace(
+                &mut self.outcome,
+                Err("polled twice".into()),
+            ))
+        }
+
+        fn expire(&mut self, by: Instant, seen: String) -> String {
+            self.note("timed out");
+            self.log.borrow_mut().deadlines.push(by);
+            format!("timeout: {}; original poll={seen}", self.name)
+        }
+
+        fn kill(&mut self, by: Instant) {
+            self.note("killed");
+            self.log.borrow_mut().deadlines.push(by);
+        }
+
+        fn contain(self) -> Result<(), String> {
+            self.note("contained");
+            if self.containable {
+                Ok(())
+            } else {
+                Err(format!("fault_cleanup_failed: {}", self.name))
+            }
+        }
+
+        fn rest(&self) {}
+    }
+
+    fn report(result: Result<(), String>) -> WorkerReport {
+        WorkerReport {
+            code: if result.is_ok() {
+                "passed"
+            } else {
+                "assertion_failed"
+            }
+            .into(),
+            phase: "execution".into(),
+            input_digest: String::new(),
+            result,
+            observations: vec![],
+            evidence: vec![],
+            measurements: vec![],
+            documents_failed: vec![],
+        }
+    }
+
+    fn worker(name: &'static str, polls: usize, log: &Log) -> Scripted {
+        Scripted {
+            name,
+            polls,
+            outcome: Ok(report(Ok(()))),
+            overdue: false,
+            containable: true,
+            log: log.clone(),
+        }
+    }
+
+    /// The seed's second execution as the supervisor starts it, noted in the log.
+    fn second(scripted: Scripted) -> impl FnMut() -> Option<Result<Scripted, String>> {
+        let mut scripted = Some(scripted);
+        move || {
+            let scripted = scripted.take()?;
+            scripted.note("started");
+            Some(Ok(scripted))
+        }
+    }
+
+    fn accepts(outcome: &mut Result<WorkerReport, String>) -> bool {
+        outcome.is_ok()
+    }
+
+    fn lines(log: &Log) -> Vec<String> {
+        log.borrow().lines.clone()
+    }
+
+    const SPARE: Option<()> = Some(());
+    const NO_SPARE: Option<()> = None;
+
+    /// A spare slot that notes its release.
+    struct Held(Log);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.borrow_mut().lines.push("spare released".into());
+        }
+    }
+
+    #[test]
+    fn on_a_spare_slot_the_second_execution_starts_before_the_first_ends() {
+        let log = Log::default();
+        let driven = drive(
+            Ok(worker("first", 2, &log)),
+            SPARE,
+            &mut second(worker("second", 0, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            ["second started", "first ended", "second ended"]
+        );
+        assert!(driven.first.is_ok() && driven.second.is_some_and(|second| second.is_ok()));
+        assert!(driven.lost.is_none());
+    }
+
+    #[test]
+    fn the_spare_slot_is_held_only_while_two_executions_are_in_flight() {
+        let log = Log::default();
+        drive(
+            Ok(worker("first", 2, &log)),
+            Some(Held(log.clone())),
+            &mut second(worker("second", 3, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            [
+                "second started",
+                "first ended",
+                "spare released",
+                "second ended"
+            ]
+        );
+        let log = Log::default();
+        let driven = drive(
+            Ok(worker("first", 2, &log)),
+            Some(Held(log.clone())),
+            &mut || Some(Err("worker_failed: spawn: no such file".into())),
+            &mut accepts,
+        );
+        assert_eq!(lines(&log), ["spare released", "first ended"]);
+        assert!(driven.second.is_some_and(|second| second.is_err()));
+        let log = Log::default();
+        let mut first = worker("first", 1, &log);
+        first.outcome = Err("worker_failed: first exited 1".into());
+        drive(
+            Ok(first),
+            Some(Held(log.clone())),
+            &mut second(worker("second", 9, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            [
+                "second started",
+                "first ended",
+                "second contained",
+                "spare released"
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_spare_slot_the_second_starts_after_the_first_ends() {
+        let log = Log::default();
+        let driven = drive(
+            Ok(worker("first", 2, &log)),
+            NO_SPARE,
+            &mut second(worker("second", 0, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            ["first ended", "second started", "second ended"]
+        );
+        assert!(driven.second.is_some_and(|second| second.is_ok()));
+    }
+
+    #[test]
+    fn a_second_that_ends_first_is_still_the_second_outcome() {
+        let log = Log::default();
+        let mut early = worker("second", 0, &log);
+        early.outcome = Ok(report(Err("rows differ".into())));
+        let driven = drive(
+            Ok(worker("first", 3, &log)),
+            SPARE,
+            &mut second(early),
+            &mut accepts,
+        );
+        assert!(driven.first.is_ok_and(|report| report.result.is_ok()));
+        assert!(
+            driven
+                .second
+                .is_some_and(|second| second.is_ok_and(|report| report.result.is_err()))
+        );
+    }
+
+    #[test]
+    fn an_error_from_the_first_contains_a_second_in_flight_and_gives_it_no_outcome() {
+        let log = Log::default();
+        let mut first = worker("first", 1, &log);
+        first.outcome = Err("worker_failed: first exited 1".into());
+        let driven = drive(
+            Ok(first),
+            SPARE,
+            &mut second(worker("second", 9, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            ["second started", "first ended", "second contained"]
+        );
+        assert_eq!(driven.first.unwrap_err(), "worker_failed: first exited 1");
+        assert!(driven.second.is_none() && driven.lost.is_none());
+    }
+
+    #[test]
+    fn a_failed_assertion_in_the_first_keeps_the_second() {
+        let log = Log::default();
+        let mut first = worker("first", 1, &log);
+        first.outcome = Ok(report(Err("rows differ".into())));
+        let driven = drive(
+            Ok(first),
+            SPARE,
+            &mut second(worker("second", 4, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            ["second started", "first ended", "second ended"]
+        );
+        assert!(driven.second.is_some_and(|second| second.is_ok()));
+    }
+
+    #[test]
+    fn a_first_outcome_the_planned_order_rewrites_ends_the_seed() {
+        let log = Log::default();
+        let mut exhausted = |outcome: &mut Result<WorkerReport, String>| {
+            *outcome = Err("report_failed: invocation evidence budget exhausted".into());
+            false
+        };
+        let driven = drive(
+            Ok(worker("first", 0, &log)),
+            SPARE,
+            &mut second(worker("second", 9, &log)),
+            &mut exhausted,
+        );
+        assert_eq!(
+            lines(&log),
+            ["second started", "first ended", "second contained"]
+        );
+        assert!(
+            driven
+                .first
+                .is_err_and(|error| error.starts_with("report_failed:"))
+        );
+        assert!(driven.second.is_none());
+    }
+
+    #[test]
+    fn an_overdue_first_kills_the_second_before_its_own_containment() {
+        let log = Log::default();
+        let mut first = worker("first", 0, &log);
+        first.overdue = true;
+        let driven = drive(
+            Ok(first),
+            SPARE,
+            &mut second(worker("second", 9, &log)),
+            &mut accepts,
+        );
+        assert_eq!(
+            lines(&log),
+            [
+                "second started",
+                "second killed",
+                "first timed out",
+                "second contained"
+            ]
+        );
+        assert!(
+            driven
+                .first
+                .is_err_and(|error| error.starts_with("timeout:"))
+        );
+        assert!(driven.second.is_none() && driven.lost.is_none());
+        let deadlines = log.borrow().deadlines.clone();
+        assert!(
+            matches!(deadlines[..], [killed, expired] if killed == expired),
+            "the pair is reaped by one instant: {deadlines:?}"
+        );
+    }
+
+    #[test]
+    fn an_overdue_first_ends_the_seed_alike_with_and_without_a_second_in_flight() {
+        let ends = [SPARE, NO_SPARE].map(|spare| {
+            let log = Log::default();
+            let mut first = worker("first", 1, &log);
+            first.overdue = true;
+            let driven = drive(
+                Ok(first),
+                spare,
+                &mut second(worker("second", 9, &log)),
+                &mut accepts,
+            );
+            assert!(
+                !lines(&log).contains(&"first ended".to_string()),
+                "an exit after the deadline is never looked at: {:?}",
+                lines(&log)
+            );
+            (driven.first.unwrap_err(), driven.second.is_none())
+        });
+        assert_eq!(ends[0], ends[1]);
+        assert_eq!(
+            ends[0],
+            ("timeout: first; original poll=no exit".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn a_second_that_cannot_be_contained_is_reported() {
+        let log = Log::default();
+        let mut first = worker("first", 0, &log);
+        first.outcome = Err("worker_failed: first exited 1".into());
+        let mut stuck = worker("second", 9, &log);
+        stuck.containable = false;
+        let driven = drive(Ok(first), SPARE, &mut second(stuck), &mut accepts);
+        assert_eq!(driven.lost.as_deref(), Some("fault_cleanup_failed: second"));
+        assert!(driven.second.is_none());
+    }
+
+    #[test]
+    fn a_first_that_never_started_starts_no_second() {
+        let log = Log::default();
+        let driven = drive(
+            Err("worker_failed: spawn: no such file".into()),
+            SPARE,
+            &mut second(worker("second", 0, &log)),
+            &mut accepts,
+        );
+        assert!(lines(&log).is_empty(), "{:?}", lines(&log));
+        assert!(driven.first.is_err() && driven.second.is_none());
+    }
+
+    #[test]
+    fn an_execution_with_no_second_has_one_outcome() {
+        let log = Log::default();
+        let driven = drive(
+            Ok(worker("only", 1, &log)),
+            NO_SPARE,
+            &mut || None,
+            &mut accepts,
+        );
+        assert_eq!(lines(&log), ["only ended"]);
+        assert!(driven.first.is_ok() && driven.second.is_none());
     }
 }
 
@@ -2450,13 +3380,15 @@ mod action_tests {
             seed: Some(0),
             effective_settings: settings::EffectiveSettings::for_seed(Some(0)),
             engine: Engine::V2,
+            second_publisher: None,
             store: None,
+            base: None,
             server: None,
             bless: false,
             measure: false,
             model: String::new(),
         };
-        let error = run_child(&input, &executable, Duration::ZERO, Some(&trace)).unwrap_err();
+        let error = run_child(&input, &executable, Duration::ZERO, Some(&trace), None).unwrap_err();
         assert!(error.starts_with("timeout:"), "{error}");
         assert!(error.contains("contained=true"), "{error}");
         let text = std::fs::read_to_string(trace).unwrap();
@@ -2466,6 +3398,54 @@ mod action_tests {
             .collect();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["kind"], "start");
+    }
+
+    #[test]
+    fn second_publisher_fails_a_seeded_case_that_counted_no_publication() {
+        use super::*;
+
+        let seeded = include_str!("../cases/dst_restart_preserves_rows.gqt");
+        let row = "{\"type\":\"Person\",\"data\":{\"name\":\"alice\"}}\n";
+        assert!(seeded.contains(row));
+        let empty_seed = seeded.replace(row, "");
+        for (text, publications, refused) in [
+            (seeded, 0, true),
+            (seeded, 1, false),
+            (empty_seed.as_str(), 0, false),
+        ] {
+            let case = parse_case("second_publisher", text)
+                .map_err(String::from)
+                .unwrap();
+            let mut report = WorkerReport {
+                code: result_code(&Ok(())).into(),
+                phase: "execution".into(),
+                input_digest: String::new(),
+                result: Ok(()),
+                observations: Vec::new(),
+                evidence: Vec::new(),
+                measurements: Vec::new(),
+                documents_failed: Vec::new(),
+            };
+            record_second_publisher(&mut report, &case, SecondPublisher::Forwarder, publications);
+            assert_eq!(
+                report.evidence,
+                [serde_json::json!({
+                    "kind": "second_publisher",
+                    "operation": null,
+                    "value": {"value": "forwarder", "publications": publications},
+                })]
+            );
+            assert_eq!(
+                report
+                    .result
+                    .as_ref()
+                    .is_err_and(|error| error.starts_with("environment_changed:")),
+                refused,
+                "{:?}",
+                report.result
+            );
+            assert_eq!(report.code, result_code(&report.result));
+        }
     }
 
     #[test]
@@ -2656,6 +3636,7 @@ mod action_tests {
                         ordinal as usize,
                         &[serde_json::json!({"label": "w2", "outcome": "ok"}),
                           serde_json::json!({"label": "r1", "outcome": "ok"})],
+                        &[Some(0), Some(0)],
                         &crate::concurrent::Outcome {
                             stuck_at: None,
                             failure: None,
@@ -2672,8 +3653,8 @@ mod action_tests {
             .unwrap()
         }
 
-        let expected = super::comparable(&report(&[0, 2, 1, 3], "alice").await).unwrap();
-        let interleaved = super::comparable(&report(&[2, 0, 3, 1], "alice").await).unwrap();
+        let expected = super::comparable(&report(&[0, 2, 1, 3], "alice").await);
+        let interleaved = super::comparable(&report(&[2, 0, 3, 1], "alice").await);
         assert!(
             expected == interleaved,
             "session completion order must not change replay evidence"
@@ -2685,7 +3666,7 @@ mod action_tests {
         ] {
             assert_ne!(
                 expected,
-                super::comparable(&report(order, row).await).unwrap(),
+                super::comparable(&report(order, row).await),
                 "per-session order, completeness and rows remain replay evidence"
             );
         }
@@ -2698,7 +3679,7 @@ mod action_tests {
             block: &crate::concurrent::Outcome,
         ) -> super::WorkerReport {
             super::capture("same-input".into(), async {
-                crate::record_concurrent_outcome(3, sessions, block);
+                crate::record_concurrent_outcome(3, sessions, &[Some(0), Some(0)], block);
                 Ok(())
             })
             .await
@@ -2715,11 +3696,11 @@ mod action_tests {
             log: Vec::new(),
             wall_ms: 5,
         };
-        let expected = super::comparable(&report(&sessions, &block).await).unwrap();
+        let expected = super::comparable(&report(&sessions, &block).await);
         block.unattributed = 3;
         block.wall_ms = 9;
         block.log.push(serde_json::json!({"wall_ms": 7}));
-        let measured = super::comparable(&report(&sessions, &block).await).unwrap();
+        let measured = super::comparable(&report(&sessions, &block).await);
         assert!(
             expected == measured,
             "background I/O and timing measurements must not change replay equality"
@@ -2728,20 +3709,236 @@ mod action_tests {
         block.stuck_at = Some(0);
         assert_ne!(
             expected,
-            super::comparable(&report(&sessions, &block).await).unwrap()
+            super::comparable(&report(&sessions, &block).await)
         );
         block.stuck_at = None;
         block.failure = Some("session starved".into());
         assert_ne!(
             expected,
-            super::comparable(&report(&sessions, &block).await).unwrap()
+            super::comparable(&report(&sessions, &block).await)
         );
         block.failure = None;
         sessions[0]["outcome"] = "failed".into();
         sessions[0]["message"] = "query failed".into();
         assert_ne!(
             expected,
-            super::comparable(&report(&sessions, &block).await).unwrap()
+            super::comparable(&report(&sessions, &block).await)
+        );
+    }
+
+    fn compared(
+        result: Result<(), String>,
+        observations: &[&str],
+        evidence: &[serde_json::Value],
+    ) -> super::WorkerReport {
+        super::WorkerReport {
+            code: "ok".into(),
+            phase: "run".into(),
+            input_digest: "digest".into(),
+            result,
+            observations: observations.iter().map(|text| text.to_string()).collect(),
+            evidence: evidence.to_vec(),
+            measurements: Vec::new(),
+            documents_failed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn replay_difference_names_the_first_differing_field_and_entry() {
+        let steps = [
+            serde_json::json!({"step": 1}),
+            serde_json::json!({"step": 2}),
+        ];
+        let base = compared(Ok(()), &["a", "b"], &steps);
+        assert_eq!(super::replay_difference(&base, &base), None);
+
+        let mut measured = compared(Ok(()), &["a", "b"], &steps);
+        measured.measurements.push(serde_json::json!({"bytes": 7}));
+        assert_eq!(super::replay_difference(&base, &measured), None);
+
+        let changed = [
+            serde_json::json!({"step": 1}),
+            serde_json::json!({"step": 9}),
+        ];
+        let failed = compared(Err("rows differ".into()), &["a", "b"], &changed);
+        assert_eq!(
+            super::replay_difference(&base, &failed).as_deref(),
+            Some(r#"result differs: run 0 {"Ok":null} | run 1 {"Err":"rows differ"}"#),
+            "a scalar field is named before a later list difference"
+        );
+
+        let entry = compared(Ok(()), &["a", "b"], &changed);
+        assert_eq!(
+            super::replay_difference(&base, &entry).as_deref(),
+            Some(r#"evidence[1] differs: run 0 {"step":2} | run 1 {"step":9}"#)
+        );
+
+        let longer = compared(Ok(()), &["a", "b", "c"], &steps);
+        assert_eq!(
+            super::replay_difference(&base, &longer).as_deref(),
+            Some(
+                "observations has 2 entries in run 0 and 3 in run 1; the shorter is a prefix of the longer"
+            )
+        );
+        assert_eq!(
+            super::replay_difference(&longer, &base).as_deref(),
+            Some(
+                "observations has 3 entries in run 0 and 2 in run 1; the shorter is a prefix of the longer"
+            )
+        );
+        let none = compared(Ok(()), &[], &[]);
+        assert_eq!(
+            super::replay_difference(&none, &compared(Ok(()), &[], &steps[..1])).as_deref(),
+            Some(
+                "evidence has 0 entries in run 0 and 1 in run 1; the shorter is a prefix of the longer"
+            )
+        );
+        assert_eq!(
+            super::replay_difference(&base, &compared(Ok(()), &["b", "a"], &steps)).as_deref(),
+            Some(r#"observations[0] differs: run 0 "a" | run 1 "b""#)
+        );
+
+        let mut other = compared(Err("e".into()), &["b"], &[]);
+        other.code = "worker_failed".into();
+        other.phase = "setup".into();
+        other.input_digest = "other".into();
+        assert_eq!(
+            super::replay_difference(&base, &other).as_deref(),
+            Some(r#"code differs: run 0 "ok" | run 1 "worker_failed""#)
+        );
+        other.code = "ok".into();
+        assert_eq!(
+            super::replay_difference(&base, &other).as_deref(),
+            Some(r#"phase differs: run 0 "run" | run 1 "setup""#)
+        );
+        other.phase = "run".into();
+        assert_eq!(
+            super::replay_difference(&base, &other).as_deref(),
+            Some(r#"input_digest differs: run 0 "digest" | run 1 "other""#)
+        );
+    }
+
+    #[test]
+    fn replay_difference_agrees_with_the_serialized_report_comparison() {
+        let base = compared(Ok(()), &["a"], &[serde_json::json!({"k": "v", "x": 0.0})]);
+        let mut only_measured =
+            compared(Ok(()), &["a"], &[serde_json::json!({"k": "v", "x": 0.0})]);
+        only_measured
+            .measurements
+            .push(serde_json::json!({"bytes": 7}));
+        let negative_zero: serde_json::Value =
+            serde_json::from_str(r#"{"k":"v","x":-0.0}"#).unwrap();
+        let reordered: serde_json::Value = serde_json::from_str(r#"{"x":0.0,"k":"v"}"#).unwrap();
+        let variants = [
+            compared(Ok(()), &["a"], &[serde_json::json!({"k": "v", "x": 0.0})]),
+            only_measured,
+            compared(
+                Err("e".into()),
+                &["a"],
+                &[serde_json::json!({"k": "v", "x": 0.0})],
+            ),
+            compared(Ok(()), &["b"], &[serde_json::json!({"k": "v", "x": 0.0})]),
+            compared(Ok(()), &["a"], &[]),
+            compared(Ok(()), &["a"], &[negative_zero]),
+            compared(Ok(()), &["a"], &[reordered]),
+            compared(Ok(()), &["a"], &[serde_json::json!({"k": "v", "x": 0})]),
+        ];
+        let bytes = |report: &super::WorkerReport| super::json(&super::comparable(report)).unwrap();
+        for variant in &variants {
+            let differs = bytes(&base) != bytes(variant);
+            assert_eq!(
+                super::replay_difference(&base, variant).is_some(),
+                differs,
+                "{variant:?}"
+            );
+            assert_eq!(
+                super::replay_difference(variant, &base).is_some(),
+                differs,
+                "{variant:?}"
+            );
+        }
+        assert_eq!(
+            super::replay_difference(&base, &variants[5]).as_deref(),
+            Some(r#"evidence[0] differs: run 0 {"k":"v","x":0.0} | run 1 {"k":"v","x":-0.0}"#)
+        );
+        assert_eq!(
+            super::replay_difference(&base, &variants[6]).as_deref(),
+            Some(r#"evidence[0] differs: run 0 {"k":"v","x":0.0} | run 1 {"x":0.0,"k":"v"}"#)
+        );
+    }
+
+    #[test]
+    fn replay_difference_windows_each_rendered_value() {
+        let long = compared(
+            Ok(()),
+            &[],
+            &[serde_json::json!({"text": "é".repeat(1_000)})],
+        );
+        let short = compared(Ok(()), &[], &[serde_json::json!({"text": "short"})]);
+        let line = super::replay_difference(&long, &short).unwrap();
+        assert!(
+            line.starts_with(r#"evidence[0] differs: run 0 {"text":"éééé"#),
+            "{line}"
+        );
+        assert!(line.contains("… (1011 chars) | run 1 "), "{line}");
+        assert!(line.ends_with(r#"| run 1 {"text":"short"}"#), "{line}");
+        assert!(line.chars().count() < 320, "{line}");
+
+        let whole = "x".repeat(238);
+        let line = super::replay_difference(
+            &compared(Ok(()), &[&whole], &[]),
+            &compared(Ok(()), &["y"], &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            format!(r#"observations[0] differs: run 0 "{whole}" | run 1 "y""#)
+        );
+        let cut = "x".repeat(239);
+        let line = super::replay_difference(
+            &compared(Ok(()), &[&cut], &[]),
+            &compared(Ok(()), &["y"], &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            format!(r#"observations[0] differs: run 0 "{cut}… (241 chars) | run 1 "y""#)
+        );
+
+        let prefix = "a".repeat(300);
+        let line = super::replay_difference(
+            &compared(
+                Ok(()),
+                &[],
+                &[serde_json::json!({"rows": format!("{prefix}1")})],
+            ),
+            &compared(
+                Ok(()),
+                &[],
+                &[serde_json::json!({"rows": format!("{prefix}2")})],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            format!(
+                r#"evidence[0] differs: run 0 …{0}1"}} | run 1 …{0}2"}}"#,
+                "a".repeat(40)
+            )
+        );
+
+        let escaped = format!("{}\"", "x".repeat(238));
+        let line = super::replay_difference(
+            &compared(Ok(()), &[&escaped], &[]),
+            &compared(Ok(()), &["y"], &[]),
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            format!(
+                r#"observations[0] differs: run 0 "{}\"… (242 chars) | run 1 "y""#,
+                "x".repeat(238)
+            )
         );
     }
 

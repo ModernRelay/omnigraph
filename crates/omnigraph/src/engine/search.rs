@@ -5,6 +5,8 @@
 
 use omnigraph_planner::{GatePolicy, Hop, NodeId, OverfetchRung, Prefilter, PrefilterMode};
 
+use crate::graph_index::CsrIndex;
+
 use super::*;
 
 /// How one scan's ranking runs: what the plan's `RankedAccess` asks for,
@@ -155,9 +157,68 @@ pub(super) type ScanReports = std::collections::BTreeMap<NodeId, ScanReport>;
 #[derive(Debug, Default, Clone)]
 pub(super) struct ScanReport {
     pub(super) nearest_scan: Option<NearestScanReport>,
+    /// The scan's last attempt in this pass ranked exactly: no row it
+    /// admitted and did not return is nearer than a returned one. It was
+    /// proven empty, scored every admitted row flat (by the ladder's choice,
+    /// or for want of a vector index covering the column), searched every
+    /// partition of the IVF_FLAT index, or returned every admitted row, with
+    /// none left unreached. `false` when partitions went unsearched.
+    pub(super) exact: bool,
     /// Every Lance attempt of that nearest scan in this pass, in order: the
     /// probe cap it ran under and whether it scored flat.
     pub(super) probes: Vec<ProbeAttempt>,
+    /// Optional native diagnostics, separate from the ladder's decision inputs.
+    pub(super) ann_metrics: Vec<AnnAttemptMetrics>,
+}
+
+/// Bounded native diagnostics for one completed nearest probe attempt.
+/// Missing native keys stay absent, including on flat scans. These values are
+/// observations only: neither the ladder nor plan replay reads them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct AnnAttemptMetrics {
+    /// Zero-based position in this pass's `ProbeAttempt` list.
+    pub(super) attempt: usize,
+    pub(super) counts: std::collections::BTreeMap<&'static str, usize>,
+    /// Cumulative wall times, including waits, in nanoseconds. Nested stages
+    /// and concurrent partitions overlap; their sum is not query latency.
+    pub(super) cumulative_times_ns: std::collections::BTreeMap<&'static str, usize>,
+}
+
+impl AnnAttemptMetrics {
+    pub(super) fn from_summary(
+        attempt: usize,
+        summary: &lance_datafusion::exec::ExecutionSummaryCounts,
+    ) -> Option<Self> {
+        use lance_datafusion::utils::{PARTITIONS_RANKED_METRIC, PARTITIONS_SEARCHED_METRIC};
+        use lance_index::metrics::IndexTiming;
+
+        let counts = [
+            PARTITIONS_SEARCHED_METRIC,
+            PARTITIONS_RANKED_METRIC,
+            "prefilter_loads",
+            "prefilter_input_rows",
+            "prefilter_input_batches",
+            "prefilter_row_ids",
+        ]
+        .into_iter()
+        .filter_map(|name| summary.all_counts.get(name).map(|value| (name, *value)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+        let cumulative_times_ns = IndexTiming::ALL
+            .into_iter()
+            .map(IndexTiming::name)
+            .chain([
+                "prefilter_load_time",
+                "prefilter_input_time",
+                "prefilter_build_time",
+            ])
+            .filter_map(|name| summary.all_times.get(name).map(|value| (name, *value)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        (!counts.is_empty() || !cumulative_times_ns.is_empty()).then_some(Self {
+            attempt,
+            counts,
+            cumulative_times_ns,
+        })
+    }
 }
 
 /// One attempt of a nearest scan's probe ladder.
@@ -418,6 +479,7 @@ pub(super) fn nearest_property_dim_and_model(
 pub(super) async fn rrf_prefilter_gate(
     context: &EngineContext<'_>,
     prefilter: &Prefilter,
+    far: &[Option<Vec<String>>],
     policy: GatePolicy,
 ) -> (Option<EligibleIds>, RrfGateVerdict) {
     let fall_back =
@@ -464,6 +526,7 @@ pub(super) async fn rrf_prefilter_gate(
         context.catalog,
         ranked_type,
         &prefilter.hops,
+        far,
         corpus,
         forced,
         policy,
@@ -503,14 +566,24 @@ pub(super) enum EligibleOutcome {
     },
 }
 
-/// Intersect required first-hop adjacency sets into a superset of survivors.
-/// Validate endpoint types and dense-space widths before probing adjacency;
-/// count before allocating ids, and fall back on incomplete materialization.
+/// One hop's adjacency as the gate reads it: the outgoing and incoming
+/// index (one or both by direction) and, when the hop's far side is
+/// filtered, the dense far ids that filter keeps.
+type HopAdjacency<'g> = (
+    Option<&'g CsrIndex>,
+    Option<&'g CsrIndex>,
+    Option<Vec<bool>>,
+);
+
+/// Intersect required first-hop adjacency sets into a superset of survivors:
+/// per hop the ranked rows with a neighbor over it, or with a neighbor among
+/// `far` (the hop's filtered far ids, one entry per hop) when it holds some.
 pub(super) async fn adjacency_eligible_ids(
     graph_index: &GraphIndexHandle,
     catalog: &Catalog,
     ranked_type: &str,
     hops: &[Hop],
+    far: &[Option<Vec<String>>],
     corpus: u64,
     forced: bool,
     policy: GatePolicy,
@@ -526,14 +599,15 @@ pub(super) async fn adjacency_eligible_ids(
     let Some(idx) = graph.type_index(ranked_type) else {
         return fall_back(RrfGateFallback::EmptyEligible, Some(0));
     };
-    let mut adjacencies: Vec<(
-        Option<&crate::graph_index::CsrIndex>,
-        Option<&crate::graph_index::CsrIndex>,
-    )> = Vec::with_capacity(hops.len());
-    for Hop {
-        edge_type,
-        direction,
-    } in hops
+    let mut adjacencies: Vec<HopAdjacency<'_>> = Vec::with_capacity(hops.len());
+    for (
+        position,
+        Hop {
+            edge_type,
+            direction,
+            ..
+        },
+    ) in hops.iter().enumerate()
     {
         let Some(edge_def) = catalog.edge_types.get(edge_type) else {
             return fall_back(RrfGateFallback::Shape, None);
@@ -559,13 +633,39 @@ pub(super) async fn adjacency_eligible_ids(
                 return fall_back(RrfGateFallback::BuildErr, None);
             }
         }
-        adjacencies.push((out, incoming));
+        let far_mask = far.get(position).and_then(Option::as_ref).map(|ids| {
+            let far_type = match direction {
+                Direction::Out => edge_def.to_type.as_str(),
+                Direction::In => edge_def.from_type.as_str(),
+                Direction::Both => ranked_type,
+            };
+            let far_idx = graph.type_index(far_type);
+            let mut mask = vec![false; far_idx.map_or(0, |far_idx| far_idx.len())];
+            if let Some(far_idx) = far_idx {
+                for id in ids {
+                    if let Some(dense) = far_idx.to_dense(id) {
+                        mask[dense as usize] = true;
+                    }
+                }
+            }
+            mask
+        });
+        adjacencies.push((out, incoming, far_mask));
     }
 
+    let reaches = |adjacency: Option<&CsrIndex>, dense: u32, far_mask: Option<&Vec<bool>>| match (
+        adjacency, far_mask,
+    ) {
+        (None, _) => false,
+        (Some(adjacency), None) => adjacency.has_neighbors(dense),
+        (Some(adjacency), Some(far_mask)) => adjacency
+            .neighbors(dense)
+            .iter()
+            .any(|neighbor| far_mask.get(*neighbor as usize).copied().unwrap_or(false)),
+    };
     let passes = |dense: u32| {
-        adjacencies.iter().all(|(out, incoming)| {
-            out.is_some_and(|adj| adj.has_neighbors(dense))
-                || incoming.is_some_and(|adj| adj.has_neighbors(dense))
+        adjacencies.iter().all(|(out, incoming, far_mask)| {
+            reaches(*out, dense, far_mask.as_ref()) || reaches(*incoming, dense, far_mask.as_ref())
         })
     };
     let eligible_count = (0..idx.len() as u32).filter(|&dense| passes(dense)).count() as u64;
@@ -604,6 +704,7 @@ pub(super) async fn adjacency_eligible_ids(
 pub(super) async fn nearest_prefilter_gate(
     context: &EngineContext<'_>,
     prefilter: &Prefilter,
+    far: &[Option<Vec<String>>],
     policy: GatePolicy,
 ) -> (NearestGatePlan, RrfGateVerdict) {
     let forced = policy.mode != PrefilterMode::Auto;
@@ -646,6 +747,7 @@ pub(super) async fn nearest_prefilter_gate(
         context.catalog,
         ranked_type,
         &prefilter.hops,
+        far,
         corpus,
         forced,
         policy,
@@ -912,6 +1014,47 @@ mod ann_probe_budget_tests {
 
     const IVF_SHORT: Option<(Option<u64>, Option<u64>)> = Some((Some(1), Some(1_000)));
     const POLICY: omnigraph_planner::NearestPolicy = omnigraph_planner::NearestPolicy::DEFAULT;
+
+    #[test]
+    fn native_ann_diagnostics_keep_only_known_present_metrics() {
+        use super::AnnAttemptMetrics;
+        use lance_datafusion::exec::ExecutionSummaryCounts;
+
+        let mut summary = ExecutionSummaryCounts::default();
+        assert_eq!(AnnAttemptMetrics::from_summary(0, &summary), None);
+        summary
+            .all_counts
+            .insert("future_native_counter".into(), 42);
+        summary
+            .all_times
+            .insert("SortExec_elapsed_compute".into(), 100);
+        assert_eq!(AnnAttemptMetrics::from_summary(0, &summary), None);
+        summary.all_counts.insert("prefilter_loads".into(), 0);
+        summary
+            .all_counts
+            .insert("prefilter_row_ids".into(), usize::MAX);
+        summary.all_times.insert("index_search_time".into(), 0);
+        summary.all_times.insert("prefilter_build_time".into(), 37);
+
+        let metrics = AnnAttemptMetrics::from_summary(2, &summary).unwrap();
+        assert_eq!(metrics.attempt, 2);
+        assert_eq!(
+            metrics.counts,
+            [("prefilter_loads", 0), ("prefilter_row_ids", usize::MAX)].into()
+        );
+        assert_eq!(
+            metrics.cumulative_times_ns,
+            [("index_search_time", 0), ("prefilter_build_time", 37)].into()
+        );
+        assert!(
+            !metrics.counts.contains_key("prefilter_input_rows"),
+            "missing is not zero"
+        );
+        assert_eq!(
+            serde_json::to_value(&metrics).unwrap()["counts"]["prefilter_row_ids"].as_u64(),
+            Some(usize::MAX as u64)
+        );
+    }
 
     /// The ladder takes its factor and its fallbacks from the plan's
     /// declared policy, not from a constant of its own.
@@ -1312,7 +1455,7 @@ mod typed_search_value_tests {
     fn widened_integer(value: i64) -> IRExpr {
         IRExpr::Cast {
             expr: Box::new(IRExpr::Literal(
-                Literal::Integer(value),
+                Literal::Integer(i128::from(value)),
                 scalar(ScalarType::I32, false),
             )),
             ty: scalar(ScalarType::I64, false),
@@ -1380,7 +1523,7 @@ mod typed_search_value_tests {
             IRExpr::Literal(Literal::Null, scalar(ScalarType::I64, true)),
             IRExpr::Literal(Literal::Integer(-1), scalar(ScalarType::I64, false)),
             IRExpr::Literal(
-                Literal::Integer(i64::from(u32::MAX) + 1),
+                Literal::Integer(i128::from(u32::MAX) + 1),
                 scalar(ScalarType::I64, false),
             ),
             IRExpr::Param("missing".into(), scalar(ScalarType::I64, false)),
@@ -1418,7 +1561,7 @@ mod typed_search_value_tests {
 
     #[test]
     fn nearest_vector_conversion_preserves_the_recorded_list_domain() {
-        let value = (1_i64 << 62) + (1_i64 << 38) + 1;
+        let value = (1_i128 << 62) + (1_i128 << 38) + 1;
         let expected = 2_f32.powi(62);
         assert!(value as f32 > expected);
         let literal = Literal::List(vec![Literal::Integer(value)]);

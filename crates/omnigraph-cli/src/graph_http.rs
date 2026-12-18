@@ -4,13 +4,38 @@ use std::time::Duration;
 
 use color_eyre::Result;
 use color_eyre::eyre::bail;
-use omnigraph_api_types::{ErrorCode, HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER};
+use omnigraph_api_types::{
+    ErrorCode, HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, IF_ACTOR_HEADER,
+};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::Serialize;
 
 use crate::helpers::MissingCredential;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The total time one managed JSON request may take, connection and receipt
+/// included. A self-hosted transport sets no deadline of its own, whichever
+/// the request asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestDeadline {
+    /// Thirty seconds: reads, mutations and control writes.
+    Standard,
+    /// Three hundred seconds: work whose time grows with the data it moves
+    /// or compares rather than with the request, which is a load, and a
+    /// merge or its preview by either route.
+    Data,
+}
+
+impl RequestDeadline {
+    /// The managed bound of a request of this kind.
+    pub(crate) const fn managed(self) -> Duration {
+        match self {
+            Self::Standard => Duration::from_secs(30),
+            Self::Data => Duration::from_secs(300),
+        }
+    }
+}
 
 /// The schemes of a server address. `http` and `https` reach the server over
 /// TCP; `unix` carries the same HTTP/1.1 protocol over a Unix-domain socket.
@@ -49,8 +74,8 @@ pub(crate) enum ServerTransport {
 }
 
 impl ServerTransport {
-    /// The one parser of a server address: a literal `--server` URL, a
-    /// configured `servers.<name>.url`, or a managed endpoint. A value with any
+    /// The one parser of a server address: a captured server target URL, a
+    /// configured target endpoint, or a managed endpoint. A value with any
     /// other scheme is refused as a server address, never tried as storage.
     pub(crate) fn parse(root: &str) -> Result<Self> {
         match server_scheme(root) {
@@ -120,6 +145,11 @@ impl RequestTarget {
     pub(crate) fn of(server_root: &str, url: &str) -> Result<Self> {
         let transport = ServerTransport::parse(server_root)?;
         let sent = transport.http_url(url)?;
+        Ok(Self::from_sent(&transport, &sent))
+    }
+
+    /// The request after transport conversion, retaining the selected Unix socket.
+    fn from_sent(transport: &ServerTransport, sent: &Url) -> Self {
         let endpoint = match transport {
             ServerTransport::Tcp => Endpoint::Tcp {
                 scheme: sent.scheme().to_owned(),
@@ -127,7 +157,7 @@ impl RequestTarget {
                 port: sent.port_or_known_default(),
             },
             #[cfg(unix)]
-            ServerTransport::Unix { socket, .. } => Endpoint::Unix(socket),
+            ServerTransport::Unix { socket, .. } => Endpoint::Unix(socket.clone()),
         };
         let mut segments: Vec<String> = sent
             .path_segments()
@@ -136,7 +166,7 @@ impl RequestTarget {
         if segments.last().is_some_and(String::is_empty) {
             segments.pop();
         }
-        Ok(Self { endpoint, segments })
+        Self { endpoint, segments }
     }
 
     /// Whether this target is `base` or lies under it: the same endpoint, and
@@ -264,13 +294,27 @@ impl std::error::Error for ApiContractError {}
 
 /// The explicit server root owns discovery, including any proxy path prefix.
 /// Never derive it from a graph URL: a proxy prefix may itself contain `graphs`.
+#[derive(Clone)]
 pub(crate) struct GraphHttpClient {
+    /// Whether requests carry the managed deadlines of [`RequestDeadline`].
+    managed: bool,
+    operator_transport: Option<crate::operator_transport::CapturedTransport>,
     client: reqwest::Client,
     transport: ServerTransport,
     health_url: Url,
     /// Why this client's requests carry no credential, attached to a 401
     /// response so its refusal says how to bind one.
     missing_credential: Option<Box<MissingCredential>>,
+    /// The actor `--as` asserts, sent as `omnigraph-if-actor` on every
+    /// data request, so the server refuses a credential that resolves to
+    /// another actor before anything runs.
+    expected_actor: Option<String>,
+    /// Self-hosted requests retain the selected owner across every composed route.
+    /// Managed authority is independent and never uses operator server declarations.
+    request_scope: Option<crate::targets::ServerRequestScope>,
+    /// A bearer is a bound credential with a lifetime, not only a header value.
+    /// Public discovery may outlive its validity.
+    credential: Option<crate::credential_sources::AcquiredCredential>,
 }
 
 impl GraphHttpClient {
@@ -282,12 +326,66 @@ impl GraphHttpClient {
         Self::with_deadline(server_root, true)
     }
 
+    /// Capture self-hosted endpoint ownership and anonymous-401 guidance together.
+    pub(crate) fn server_target(
+        input: &crate::operator::InvocationConfig,
+        target: &crate::targets::ResolvedTarget,
+    ) -> Result<Self> {
+        use crate::targets::{CredentialOwner, ServerAuth, TargetBinding};
+        let TargetBinding::Server { endpoint, auth, .. } = &target.binding else {
+            bail!("server HTTP transport requires a server target");
+        };
+        let scope = crate::targets::capture_server_scope(input, auth, endpoint)?;
+        let mut client = Self::new(endpoint)?.with_request_scope(scope);
+        if matches!(auth, ServerAuth::Anonymous) {
+            let request = RequestTarget::of(endpoint, endpoint)?;
+            let missing = match input
+                .get(&mut std::io::sink())?
+                .credential_owner_for(&request)
+            {
+                Some(CredentialOwner::Anonymous { target }) => {
+                    MissingCredential::AnonymousTarget(target.to_owned())
+                }
+                _ => MissingCredential::Unbound {
+                    server_root: endpoint.clone(),
+                    config: input.config_path(),
+                },
+            };
+            client = client.with_missing_credential(missing);
+        } else {
+            let credential = crate::operator_routing::AUTH
+                .try_with(|selected| {
+                    selected
+                        .as_ref()
+                        .ok_or_else(|| color_eyre::eyre::eyre!("no frozen credential binding"))?
+                        .cached_credential(endpoint)
+                })??
+                .ok_or_else(|| {
+                    color_eyre::eyre::eyre!("selected server credential is unavailable")
+                })?;
+            client = client.with_credential(credential)?;
+        }
+        Ok(client)
+    }
+
     /// Every client of one root shares its transport; only the managed JSON
     /// deadlines differ.
-    fn build(transport: &ServerTransport, managed: bool) -> Result<reqwest::Client> {
+    fn build(
+        transport: &ServerTransport,
+        managed: bool,
+        captured: Option<&crate::operator_transport::CapturedTransport>,
+    ) -> Result<reqwest::Client> {
         let builder = reqwest::Client::builder()
+            .no_proxy()
+            .tls_built_in_webpki_certs(false)
+            .tls_built_in_native_certs(true)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never());
+        let builder = if let Some(captured) = captured {
+            captured.apply(builder)?
+        } else {
+            builder
+        };
         let builder = match transport {
             ServerTransport::Tcp => builder,
             // Proxies and DNS do not apply to the socket.
@@ -297,7 +395,7 @@ impl GraphHttpClient {
         let builder = if managed {
             builder
                 .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
+                .timeout(RequestDeadline::Standard.managed())
         } else {
             builder
         };
@@ -305,6 +403,7 @@ impl GraphHttpClient {
     }
 
     fn with_deadline(server_root: &str, managed: bool) -> Result<Self> {
+        let operator_transport = crate::operator_routing::transport(server_root)?;
         let transport = ServerTransport::parse(server_root)?;
         let mut health_url =
             transport.http_url(&crate::helpers::remote_url(server_root, &["healthz"], &[])?)?;
@@ -312,11 +411,44 @@ impl GraphHttpClient {
         let _ = health_url.set_username("");
         let _ = health_url.set_password(None);
         Ok(Self {
-            client: Self::build(&transport, managed)?,
+            managed,
+            client: Self::build(&transport, managed, operator_transport.as_ref())?,
+            operator_transport,
             transport,
             health_url,
             missing_credential: None,
+            expected_actor: None,
+            request_scope: None,
+            credential: None,
         })
+    }
+
+    pub(crate) fn with_credential(
+        mut self,
+        credential: crate::credential_sources::AcquiredCredential,
+    ) -> Result<Self> {
+        use crate::credential_sources::{CredentialError, Purpose};
+        let binding = credential.request();
+        let endpoint = RequestTarget::of(binding.endpoint(), binding.endpoint())?;
+        if binding.purpose() != Purpose::Data
+            || !RequestTarget::from_sent(&self.transport, &self.health_url).is_under(&endpoint)
+        {
+            return Err(CredentialError::BindingMismatch.into());
+        }
+        self.credential = Some(credential);
+        Ok(self)
+    }
+
+    pub(crate) fn with_request_scope(mut self, scope: crate::targets::ServerRequestScope) -> Self {
+        self.request_scope = Some(scope);
+        self
+    }
+
+    fn validate_scope(&self, url: &Url) -> Result<()> {
+        if let Some(scope) = &self.request_scope {
+            scope.validate(&RequestTarget::from_sent(&self.transport, url))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn with_missing_credential(mut self, missing: MissingCredential) -> Self {
@@ -324,46 +456,54 @@ impl GraphHttpClient {
         self
     }
 
+    /// Assert `actor` on every data request this client sends.
+    pub(crate) fn with_expected_actor(mut self, actor: Option<&str>) -> Self {
+        self.expected_actor = actor.map(str::to_owned);
+        self
+    }
+
     /// Blob delivery retains its existing streaming deadline instead of
     /// inheriting the managed JSON request's total thirty-second deadline.
     pub(crate) fn blob_delivery(&self) -> Result<Self> {
         Ok(Self {
-            client: Self::build(&self.transport, false)?,
+            managed: false,
+            client: Self::build(&self.transport, false, self.operator_transport.as_ref())?,
+            operator_transport: self.operator_transport.clone(),
             transport: self.transport.clone(),
             health_url: self.health_url.clone(),
             missing_credential: self.missing_credential.clone(),
+            expected_actor: self.expected_actor.clone(),
+            request_scope: self.request_scope.clone(),
+            credential: self.credential.clone(),
         })
     }
 
     /// A request to `url`, composed under this client's root with
     /// [`crate::helpers::remote_url`].
     pub(crate) fn request(&self, method: Method, url: String) -> Result<RequestBuilder> {
-        Ok(self.client.request(method, self.transport.http_url(&url)?))
+        self.request_within(method, url, RequestDeadline::Standard)
+    }
+
+    /// [`Self::request`] bounded by `deadline` on a managed transport.
+    pub(crate) fn request_within(
+        &self,
+        method: Method,
+        url: String,
+        deadline: RequestDeadline,
+    ) -> Result<RequestBuilder> {
+        let url = self.transport.http_url(&url)?;
+        self.validate_scope(&url)?;
+        let request = self.client.request(method, url);
+        Ok(if self.managed {
+            request.timeout(deadline.managed())
+        } else {
+            request
+        })
     }
 
     pub(crate) async fn send(&self, request: RequestBuilder) -> Result<Response> {
-        // No bearer and no body consumption. A fresh probe precedes each data
-        // request; it is discovery, not a fence against a changed backend.
-        let discovery = self
-            .client
-            .head(self.health_url.clone())
-            .timeout(DISCOVERY_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| ApiContractError::discovery_transport(error, &self.transport))?;
-        if !discovery.status().is_success() || !has_contract(&discovery) {
-            return Err(ApiContractError::discovery(Some(discovery.status())).into());
-        }
-        drop(discovery);
-        let request = request
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-            .build()?;
-        let bearer = request
-            .headers()
-            .get(reqwest::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .map(str::to_owned);
+        let request = self.discovered(request).await?;
+        let bearer = self.validate_credential(&request)?;
         crate::command_outcome::dispatched(request.method());
         let mut response = self.client.execute(request).await?;
         crate::command_outcome::response(response.status(), response.headers(), bearer.as_deref());
@@ -379,6 +519,70 @@ impl GraphHttpClient {
                 .insert(MissingCredential::clone(missing));
         }
         Ok(response)
+    }
+
+    /// Discovery can outlive a credential. Check its exact bearer and
+    /// destination immediately before dispatch on both HTTP protocols.
+    fn validate_credential(&self, request: &reqwest::Request) -> Result<Option<String>> {
+        let bearer = request
+            .headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::to_owned);
+        if let Some(credential) = &self.credential {
+            let binding = credential.request();
+            let endpoint = RequestTarget::of(binding.endpoint(), binding.endpoint())?;
+            if !RequestTarget::from_sent(&self.transport, request.url()).is_under(&endpoint)
+                || Some(
+                    credential
+                        .bearer_for(binding, time::OffsetDateTime::now_utc())?
+                        .expose(),
+                ) != bearer.as_deref()
+            {
+                return Err(crate::credential_sources::CredentialError::BindingMismatch.into());
+            }
+        }
+        Ok(bearer)
+    }
+
+    /// [`Self::send`] for `/mcp`, which follows the MCP transport instead of
+    /// the graph contract: the request is scoped, asserts its actor and is
+    /// preceded by discovery as every other is, but the server stamps no
+    /// contract header on an MCP answer, so none is required. Every answer,
+    /// a 401 included, is the caller's to read.
+    pub(crate) async fn send_mcp(&self, request: RequestBuilder) -> Result<Response> {
+        let request = self.discovered(request).await?;
+        self.validate_credential(&request)?;
+        Ok(self.client.execute(request).await?)
+    }
+
+    /// The request with its contract and actor headers, once its route lies
+    /// in the captured scope and a fresh discovery probe established the
+    /// contract. Nothing of the request has been sent when this fails.
+    async fn discovered(&self, request: RequestBuilder) -> Result<reqwest::Request> {
+        let mut request = request.header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT);
+        if let Some(actor) = &self.expected_actor {
+            request = request.header(IF_ACTOR_HEADER, actor);
+        }
+        let request = request.build()?;
+        // Validate the exact route before even public discovery. A nested endpoint
+        // declaration cannot silently replace the already captured credential owner.
+        self.validate_scope(request.url())?;
+        self.validate_scope(&self.health_url)?;
+        // No bearer and no body consumption. A fresh probe precedes each data
+        // request; it is discovery, not a fence against a changed backend.
+        let discovery = self
+            .client
+            .head(self.health_url.clone())
+            .timeout(DISCOVERY_TIMEOUT)
+            .send()
+            .await
+            .map_err(|error| ApiContractError::discovery_transport(error, &self.transport))?;
+        if !discovery.status().is_success() || !has_contract(&discovery) {
+            return Err(ApiContractError::discovery(Some(discovery.status())).into());
+        }
+        Ok(request)
     }
 }
 

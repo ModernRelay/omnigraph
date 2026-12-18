@@ -17,15 +17,13 @@ pub use catalog::catalogue::{
 };
 pub use catalog::schema_ir::{
     ConstraintIR, EdgeIR, EmbedSourceIR, FEATURE_EDGE_KEYS, FEATURE_SYSTEM_COLUMNS, FieldRefIR,
-    InterfaceIR, NodeIR, PropertyIR, PropertyRefIR, SCHEMA_IR_VERSION, SCHEMA_IR_VERSION_EDGE_KEYS,
-    SCHEMA_IR_VERSION_FEATURES, SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_META, SYSTEM_COLUMNS_V3,
-    SchemaIR, SchemaIdentityDiagnostic, SchemaIdentityDiagnosticKind, SchemaIdentityDomain,
-    SchemaResolution, StablePropertyId, StableTypeId, SystemColumns, SystemFieldRefIR,
-    SystemFieldRole, TableIncarnationId, TypeRefIR, initialize_schema_ir,
-    into_legacy_image_vintage, into_legacy_vintage, into_system_columns_vintage, is_known_feature,
-    is_supported_ir_version, required_features, required_ir_version, resolve_schema_ir,
-    schema_ir_hash, schema_ir_json, schema_ir_pretty_json, schema_shape_from_ir,
-    schema_shape_hash_from_ir, system_columns_for_features, validate_schema_ir,
+    InterfaceIR, NodeIR, PropertyIR, PropertyRefIR, SCHEMA_IR_VERSION_FEATURES,
+    SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_META, SYSTEM_COLUMNS_V3, SchemaIR,
+    SchemaIdentityDiagnostic, SchemaIdentityDiagnosticKind, SchemaIdentityDomain, SchemaResolution,
+    StablePropertyId, StableTypeId, SystemColumns, SystemFieldRefIR, SystemFieldRole,
+    TableIncarnationId, TypeRefIR, initialize_schema_ir, is_known_feature, is_supported_ir_version,
+    required_features, resolve_schema_ir, schema_ir_hash, schema_ir_json, schema_ir_pretty_json,
+    schema_shape_from_ir, schema_shape_hash_from_ir, validate_schema_ir,
 };
 pub use catalog::schema_plan::{
     SchemaMigrationPlan, SchemaMigrationStep, SchemaTypeKind, plan_schema_migration,
@@ -43,8 +41,9 @@ pub use ir::ParamMap;
 /// `(2, 0)` introduced the shared expression model;
 /// `(2, 1)` adds typed edge selections (`docs/rfcs/2026-09-30-typed-edge-alternation.md`);
 /// `(2, 2)` adds the `as commit` clause and the `commit publish` / `commit drop`
-/// statements (`docs/rfcs/2026-10-10-unpublished-graph-commits.md`).
-pub const GQ_LANGUAGE_VERSION: (u16, u16) = (2, 2);
+/// statements (`docs/rfcs/2026-10-10-unpublished-graph-commits.md`);
+/// `(2, 3)` adds `branch create <name> from commit "<id>"`.
+pub const GQ_LANGUAGE_VERSION: (u16, u16) = (2, 3);
 pub use ir::lower::{lower_mutation_query, lower_query};
 pub use lint::{DiagnosticCode, Family, SafetyTier, Severity};
 pub use query::ast::Literal;

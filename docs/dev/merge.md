@@ -4,21 +4,21 @@
 **Authority:** current merge routes and invariants; public conflict behavior is
 in [the user merge guide](../user/branching/merge.md)
 
-`Omnigraph::branch_merge` performs a graph-level three-way merge from the
+`Session::branch_merge` performs a graph-level three-way merge from the
 source branch into a target branch. The merge base, source, and target are
 resolved once; final publication revalidates their exact graph and native-ref
 identities.
 
 Merge first tries to prove the same merge base from the captured recent commits
-and already cached history, within a fixed visit budget. An inconclusive proof
-uses the full lineage reader. A successful proof does not validate unread
+and already cached history, within a fixed visit budget. An inconclusive proof runs the lazy
+ancestry walk below, which reads only the history blocks it addresses. A successful proof does not validate unread
 history: missing, malformed, or conflicting settled records outside the proof
 may remain undetected until a history read reaches them.
 
 The inconclusive case walks the commit graph from both heads by generation
 (`commit_graph.rs`, `lazy_merge_base_search`), reading a commit it does not
 hold from its `__history` block. Each branch's `__manifest` also carries a
-block registry (`history_block` and `history_merge` rows, storage format 15):
+block registry (`history_block` and `history_merge` rows). It records
 one row per released first-parent run of a block, with its slot range, the
 generation and parent of its first slot, and one row per merge commit inside
 the run. The walk crosses a registered block from its last slot to its first
@@ -49,9 +49,12 @@ The table classifier chooses one of four routes:
 1. **No change:** source contributes nothing.
 2. **Pointer adoption:** target still equals the base and the exact source table
    state can become the target's visible pointer without copying rows.
-3. **Proven insertion replay:** target still permits data replay and the
-   complete retained source interval proves a contiguous sequence of exact-ID,
-   insertion-only transactions.
+3. **Proven insertion replay** applies when the target is `main` and the
+   source table names a native dataset branch. The complete retained source
+   interval proves a contiguous sequence of
+   exact-ID, insertion-only transactions, and main applies them on its own
+   lineage. On every other adopt the same proof only feeds validation, and the
+   publish is a pointer switch.
 4. **General merge:** compare base/source/target through proven lineage
    candidates or an ordered full walk, and stage the selected delta.
 
@@ -68,27 +71,29 @@ process-local scratch directory. The merge truth table runs it before every
 cell's merge and holds it to the merge's outcome and to zero object-store
 writes.
 
-On the adopt route, every target, main included, selects the source's exact
-table ref, version and pin: the target's registration takes the source's
-`staged_version` in the same dataset, with no fenced insert, keyed update or
-payload copy, and external blob descriptors stay external. Numeric table
-versions are not compared across refs: the publication's manifest version
-orders the registration within the graph branch (RFC 0062). Main is the
-exception twice: after an empty source delta it keeps its own registration
-(see Publication and recovery), and for a source table on a pre-v11 fork it
-applies the delta at a new version of its own lineage.
+A named target takes the source's exact registration. So does `main` when
+the source table has no native dataset branch. This pointer switch copies
+the pin without a fenced insert, keyed update or payload copy. External
+Blob descriptors stay external. The publication's manifest version orders
+registrations within the graph branch (RFC 0062).
+
+When the source table names a native dataset branch, `main` applies any
+delta to its own lineage. For an empty delta it keeps its own version
+(`adopt_advances_head` and `plan_adopted_source_state` in `exec/merge.rs`).
 
 The source's registration metadata stays with an adopted pointer. A later
 target write stages detached on that same dataset from the adopted pin; no
 table fork is created. Pointer adoption still computes any required
 validation delta and runs the shared constraint evaluator, except for a
 `FastForward` whose candidates are all proven pure inserts into node types
-with no `@unique`, `@range`, `@check` or enum property
-(`proven_fast_forward_needs_no_validation`). For that delta the evaluator reads
+with no `@unique`, `@range`, `@check` or enum property and no edge type with a
+non-zero `@card` minimum from them (`proven_fast_forward_needs_no_validation`):
+a source node inserted alone is below such a minimum, which only a branch
+written before inserted nodes were counted can hold. For that delta the evaluator reads
 nothing from the target; it would only check that no two new rows share a key,
 which the source's certified exact-`id` inserts already rule out. The skip
-follows the outcome, so it also bypasses the 32 MiB validation budget: such a
-`FastForward` can publish a delta larger than a `Merged` merge accepts.
+follows the outcome, so it also bypasses the 32 MiB validation key budget: such
+a `FastForward` can publish a delta whose keys a `Merged` merge would refuse.
 
 ## Proven insertion route
 
@@ -98,7 +103,8 @@ parent. Merge accepts it only when every version in the complete source
 interval is present and structurally proves:
 
 - one exact previous-version link and transaction UUID;
-- an insertion-only filtered Update over exactly physical `id`;
+- an insertion-only filtered Update over exactly physical `id`, or an
+  index-only commit, which moves no row and is crossed as a link;
 - no removed/updated fragments or unrelated maintenance effect;
 - complete nested schema/index-coverage metadata;
 - physical-row totals matching the manifest delta;
@@ -111,7 +117,7 @@ within a 1,024-version limit. Missing or unprovable history falls back.
 The route stages bounded immutable fragments, then commits the same certified
 filter-bearing Update shape. It performs no target MergeInsert join or target
 ID preflight. The marker is not a signature and raw Lance writers remain
-unsupported. RFC 0023 owns the detailed proof and performance evidence.
+unsupported.
 
 The effective `write_max_bytes` is captured once. It accompanies the exact
 planned chunk rows through staging and publication, so scanner batch choices
@@ -125,10 +131,27 @@ read by the merge from its session) derives candidate IDs from
 compatible pinned fragment and deletion metadata. Deletion differences remain
 compressed until bounded offset chunks are needed; known positions use direct
 reads against the pinned before-image. The 32 MiB candidate budget is checked
-before keys are copied. Candidate row filters may still scan data when a
-usable ID index is absent. A proof or budget miss falls back to the ordered
-walk. `off` uses that walk directly; `verify` executes both classifiers and
+before keys are copied. Candidate rows are read by an `id IN (...)` filter
+scoped to the fragments that can hold them (`LineageMergePlan::three_way_fragments`):
+the base over both sides' base scopes, each side over its own changed
+fragments plus the base fragments the other side changed, since a candidate
+only one side changed is live on the other at its base position. Within those
+fragments the filter may still scan data when a usable ID index is absent. A
+proof or budget miss falls back to the ordered walk. `off` uses that walk directly; `verify` executes both classifiers and
 compares their results.
+
+The same setting selects how an adopt (a table the target left at the base
+while the source changed it, so a fast forward too) computes the validation
+delta a proven pure-insert history does not discharge. At `on` the plan's
+base-to-source candidates are read from the base and the source by the same
+`id IN (...)` filter, each end scanned only over its scope
+(`LineageSideScope`): the fragments that end lacks, rewrote or deleted rows
+from relative to the other. A row outside the scope is live at the same
+position on both ends, and the exact-id primary key makes a live id unique
+within a version, so every candidate's live rows lie inside the scope. The
+delta then costs the changed fragments, not the table. `off` and a gate miss
+walk both ends in full; `verify` runs both and fails the merge on any
+difference in the ids it deletes, inserts or updates.
 
 The fallback is an ordered three-way cursor merge. Each cursor streams one
 snapshot's rows in `id` order in two phases so no payload column ever reaches
@@ -150,13 +173,84 @@ the same cursor (`crates/omnigraph/src/ordered_cursor.rs`):
   operation-wide `write_max_bytes` allowance (default 32 MiB), independent of
   the row-and-descriptor allowance used for each write chunk;
 - selected new IDs stage as strict inserts, existing IDs as known-present
-  updates, and removals as deletes;
-- the transaction plan is pre-minted and bounded before recovery arm;
-- selected validation deltas share one operation-wide memory budget.
+  updates, and removals as deletes selected by the `_rowid` the target-side
+  read returned (the target's own row, or the base row while the target pins
+  the base), which Lance takes without an index or a data-column scan;
+- each table's detached chain is bounded at 1,024 links
+  (`MAX_BRANCH_MERGE_DATA_TRANSACTIONS`) before the first effect;
+- selected validation deltas share one operation-wide budget for the keys
+  validation keeps (see [Constraint validation](#constraint-validation)).
 
 Logical conflicts are computed before effects. Value constraints, uniqueness,
 referential integrity, and cardinality run through the shared validator against
 the target plus the complete selected delta.
+
+## Constraint validation
+
+`validate_merge_candidates` plans every candidate table's `Validate` node at
+the target's pinned version (`plan_write`, `WriteKind::BranchMerge`), with the
+exact row counts the staged delta datasets and the proven-insert intervals
+already hold, then streams each table's delta through the judge's one sweep
+(`validate::load::Sweep::streamed`): in judgment order, added rows before
+changed ones, projected to the scalar columns (vectors and Blobs are never
+read), in 8,192-row and 32 MiB batches with Lance's read-ahead capped as an
+engine read caps it (`ScanTuning::pipelined`: `PIPELINED_READAHEAD`,
+`PIPELINED_IO_BUFFER_BYTES`; `fragment_readahead` keeps Lance's default). A
+batch is let go once the sweep has extracted its facts, so a value that only
+a row-local check reads (value, enum, `@range`, `@check`) is never retained,
+whatever its width. No batch has a byte bound of its own on either route: a
+row wider than 32 MiB was written under a raised `write_max_bytes`; a merge
+that writes it again (a staged chunk, or a proven-insert replay) bounds it by
+the merge's own captured allowance, and a pointer adoption writes no row. The
+proven-insert route keeps its 8,192-row bound per batch, and a source that
+yields other than its declared rows fails the merge.
+
+What the sweep keeps is what the cross-row checks judge across the whole
+delta at once: the facts keyed by the ids, each uniqueness group's values,
+an edge's source under `@card`, the id and endpoint columns of an edge table
+whose endpoint checks probe after the sweep, and the removed ids
+(`Sweep::fact_columns`). A streamed sweep copies each kept column out of its
+batch (`copy_batch_range`), so a kept column never pins a decode buffer
+another batch shares. `MergeValidationBudget` charges those columns' bytes as
+each batch is swept (`Sweep::fact_bytes`), and every removed id as it is
+copied out of the delete plan, against `MERGE_VALIDATION_MAX_BYTES` (32 MiB);
+crossing it refuses the merge as `branch-merge retained validation key bytes`
+before the first effect. The charge limits the keys validation takes in; the
+memory of the facts built from them is proportional to that count, not bounded
+by it. Each fact copies its key into an owned string and hash entries of its
+own, so a short id costs about ten times its bytes; the other staged routes
+leave the same facts unaccounted.
+
+The charge counts values, not buffers, because Arrow lets a null string own
+bytes and a Lance 13 scan returns such nulls: two rows of one fragment, a
+wide value and a null, can come back as two one-row batches over one decode
+buffer, the null's offsets spanning the wide value, so its slice size and
+its allocation both count the wide value again. `table_store` owns the two
+answers: `column_logical_bytes` (with `batch_logical_bytes`) counts what a
+batch's rows hold, every non-null value plus offsets or views and validity,
+and `copy_batch_range` copies rows with `take`, which copies valid values
+alone. `batch_slice_memory_size` counts every slot's offset range, which is
+what a `concat` copies. Publication rebuilds a planned chunk the scan returned
+as several batches by copying each with `copy_batch_range` before
+concatenating them (`next_exact_staged_chunk`), and copies a single slice
+whose buffers hold more than its logical bytes. The proven-insert
+publication still plans its prefixes by `batch_slice_memory_size`, which
+subtracts each Blob payload's offset range: a null's span there can only
+shrink a chunk, never refuse one.
+
+The budget is fixed. It limits what validation keeps, not a write, so
+`write_max_bytes`, which a pointer adoption that writes no row never meets,
+does not move it. It applies to the whole delta since the merge base. The
+supported route past it is a merge in stages: a branch created at an
+intermediate source commit and merged first moves the base of the next merge
+past that commit ([user guide](../user/branching/merge.md#validation-limit)).
+Removing the ceiling needs the cross-row checks to judge in bounded passes:
+uniqueness and `@card` partition cleanly by their key and source, while the
+exemptions that consult the delta's ids (a committed holder or edge the delta
+itself changes or removes) and endpoint settlement need either the whole id
+set or a probe of the staged delta datasets by id. The sweep reads every
+source from storage, so such passes can read it again, and exact accounting
+of each pass's facts against the query memory pool fits there.
 
 ## Cost model
 
@@ -168,11 +262,15 @@ versions, and `C` the bounded publish chunks.
 |---|---|---|
 | Pointer adoption | Metadata-only when no validation delta is needed; otherwise the delta may require base/source ordered scans | Manifest-pointer change; no table fork or row copy |
 | Proven insertion replay | Walk `K <= 1,024` transaction records and scan only the certified source interval | `C <= 1,024` join-free fenced inserts; no target ID preflight or MergeInsert join |
-| Adopt with delta | At least two full ordered scans, base and source | New rows use preflighted fenced inserts; changed rows use update-only `KnownPresentUpdate`; deletes are chunked |
-| General three-way | Lineage candidate discovery and filtered reads when proven; otherwise at least three full ordered scans | New rows use preflighted fenced inserts; existing rows use `KnownPresentUpdate`; deletes are chunked |
+| Adopt with delta | Lineage candidate discovery and reads scoped to the changed fragments when proven; otherwise at least two full ordered scans, base and source | New rows use preflighted fenced inserts; changed rows use update-only `KnownPresentUpdate`; deletes are chunked and taken by `_rowid` |
+| General three-way | Lineage candidate discovery and filtered reads when proven; otherwise at least three full ordered scans | New rows use preflighted fenced inserts; existing rows use `KnownPresentUpdate`; deletes are chunked and taken by `_rowid` |
 
-Strict insertion keeps Lance's index-disabled, filter-bearing path so the
-transaction carries the exact-`id` conflict proof. `KnownPresentUpdate` can use an `id` index
+Strict insertion probes the pinned target for its ids, then stages a
+join-free, insert-only `Update` carrying the exact-`id` key filter. That
+filter backs Omnigraph's own insertion-absence certificate
+(`omnigraph.insert_absence`), not a Lance conflict check: a detached commit
+runs no Lance conflict pass, and the `__manifest` publish CAS orders
+concurrent writers. `KnownPresentUpdate` can use an `id` index
 when its coverage is safe, falls back to the full join otherwise, and never
 inserts.
 
@@ -195,26 +293,22 @@ cursor-context failures name the table and base/source/target snapshot role.
 The 8,192-row and 32 MiB scanner settings are batch targets, not hard
 decoded-batch limits.
 
-Validation is delta-scoped and retains at most 32 MiB of projected scalar
-state. Usable physical indexes reduce uniqueness and relationship probe cost;
-missing coverage falls back to scans without changing correctness. Tables and
-chunks publish sequentially inside the one recovery envelope, and all routes
+Validation is delta-scoped, reads its delta once a batch at a time, and
+retains at most 32 MiB of keys ([Constraint validation](#constraint-validation)).
+Usable physical indexes reduce uniqueness and relationship probe cost;
+missing coverage falls back to scans without changing correctness. Tables and chunks stage sequentially before the one manifest CAS, and all routes
 defer index construction to reconciliation.
 
 Cost tests cap common fast-forward manifest opens/scans at three and diverged
 merges at four, five for a non-bound target. A `FastForward` whose target head
 is not the merge base, such as a second merge from the same source, opens the
-base like a diverged merge and compares the two states in memory. Every
-publish rewrites the live
-`__manifest` rows into new files, normally one fragment (Lance splits a write
-at 1,048,576 rows per file), so a scan no longer pays per-fragment and
-per-deletion-file requests. Pages within a file are still read separately; the
-local history curve measured 40-41 requests per write from 1 to 1,024 prior
-publications, which is a measurement, not a guarantee. The rows hold the
+base like a diverged merge and compares the two states in memory. Every publish rewrites the hot `__manifest` rows into exactly one new
+fragment and names the cold registry fragments again, so a scan pays no
+per-fragment or per-deletion-file requests for them. Pages within a file are
+still read separately. The rows hold the
 `table` rows, the head `graph_commit` row and the buffered `settled_commit`
 and `replaced_table` rows, which `HISTORY_RELEASE_BYTES` (or the lower
-`history_release_bytes` a session set) bounds, so the bytes
-decoded per scan no longer grow with retained history; older commits live in
+`history_release_bytes` a session set) bounds, so the bytes decoded per scan do not grow with retained history; older commits live in
 `__history` and are read only when a history read needs them. Read-only scans
 reduce one Arrow batch at a time; the publish scan retains every batch,
 because the copy-on-write publish rewrites them. Each `__manifest` version
@@ -236,9 +330,7 @@ it unset, so timing does not read the clock. Its top-level timing flow is:
 
 `OuterPrepare` -> ((`ProvenInsertHistory` -> `ProvenInsertPlanScan`) | `TableWalk`)
 -> `CandidateValidation` -> `FinalRevalidation` -> `PhysicalPublish` ->
-`ManifestPublish` -> `OuterRestoreRefresh`. The `RecoveryArm`,
-`RecoveryConfirm` and `RecoveryCleanup` phases retired with the merge
-sidecar (RFC 0067).
+`ManifestPublish` -> `OuterRestoreRefresh`.
 
 The parenthesized classification routes are chosen per table, so a mixed-table
 operation can record both route families. `TableWalk` covers one general
@@ -256,7 +348,7 @@ below correspond to
 | Route | Ordered cursors | Fenced inserts | Known-present updates | MergeInsert upserts | Strict-insert preflights |
 |---|---:|---:|---:|---:|---:|
 | Proven insertion replay | `0` | `C` | `0` | `0` | `0` |
-| Adopt with delta | at least `2` | insert chunks | changed-row chunks | `0` | insert chunks |
+| Adopt with delta | `0` for lineage candidates; at least `2` for ordered fallback | insert chunks | changed-row chunks | `0` | insert chunks |
 | General three-way | `0` for lineage candidates; at least `3` for ordered fallback | insert chunks | updated-row chunks | `0` | insert chunks |
 
 Blob descriptor selection can add cursor passes, so the fallback counts are
@@ -273,8 +365,9 @@ ordered-cursor counts do not measure. Other useful signals are:
 - high `KeyedStage` means target lookup/join or Blob materialization dominates;
 - high `ManifestPublish` with a tiny delta points to manifest history or CAS
   retries;
-- validation projected-byte counters expose pressure on the 32 MiB delta
-  budget, while Blob payload and external-probe counters isolate object cost.
+- validation projected-byte counters show what the validation sweep read,
+  of which only key columns count toward the 32 MiB validation budget, while
+  Blob payload and external-probe counters isolate object cost.
 
 The probe set also records requested cursor batch bounds, raw proven-insert
 batch sizes, and legacy whole-delta scans. `stage_vector_index_calls` and
@@ -297,12 +390,14 @@ structured result to its public 409 representation.
 
 ## Publication and recovery
 
-A merge into a named branch with physical table effects chains each merged
-table's chunks as detached commits on the target's pin and publishes one pin
-per table, `base + 1` as its `published_dataset_version` and the chain's
-tip as its `staged_version` (RFC 0067, detached-only). A merge onto main is
-a pointer switch: main's registration takes the source's pin, and the merge
-stages nothing; an empty source delta leaves main's registration untouched.
+The route is chosen per table. A table the target changed since the merge base
+chains its chunks as detached commits on the target's pin, on main as on a
+named branch, and publishes one pin per table: the target's version plus the
+chain's link count as its `published_dataset_version` and the chain's tip as
+its `staged_version` (RFC 0067, detached-only). When the target still
+matches the base, it takes the source's pin without staging unless `main`
+is adopting a table from a native dataset branch. In that case `main`
+stages any delta on its own lineage and keeps its version for an empty delta.
 Pointer-only siblings ride the same manifest CAS, and no table fork is
 created. The pure-insert proof walks the source's commit chain by
 `read_version` links from the source pin to the base pin
@@ -316,12 +411,13 @@ fragments, within the candidate budget.
 A failure anywhere before the CAS returns the original error and leaves the
 target untouched: the chunk chains are unpublished staging that `cleanup`'s
 collector reclaims, and a retry plans from scratch. A target that advanced
-meanwhile makes the merge lose its CAS and return the ordinary conflict. After
-the CAS the merge is complete; nothing follows the publication.
+meanwhile makes the merge lose its CAS and return the ordinary conflict. After the CAS the merge is complete:
+no recovery step follows the publication. The merge-input tags are then
+released, and `cleanup` releases any that are left.
 
 ## Outcomes
 
-The engine returns `MergeResult { outcome, commit }`. `MergeOutcome` is one of:
+The engine returns `MergeResult { outcome, commit, plans }`. `MergeOutcome` is one of:
 
 - `AlreadyUpToDate` — source adds no target-visible change;
 - `FastForward` — the target's state equals the merge base's: equal
@@ -330,14 +426,13 @@ The engine returns `MergeResult { outcome, commit }`. `MergeOutcome` is one of:
   (`head_is_base`). Every publishing merge, a fast forward included, writes its
   own commit, so after a fast forward the target head is no longer the base of
   the next merge from the same source, and the state comparison decides it.
-  The comparison is by registration, so it can answer `Merged` when an earlier
-  fast forward left main on its own registration for a table: after an empty
-  source delta (see Publication and recovery), or for a source table on a
-  pre-v11 fork, whose delta main applies at a new version of its own lineage;
+  The comparison is by registration. It can answer `Merged` when a prior
+  fast forward applied a source table's delta to `main`'s own lineage or
+  kept its own version for an empty delta (see Publication and recovery).
 - `Merged` — a productive three-way merge publishes a new graph commit.
 
 Both publishing outcomes carry their own `GraphCommit`; `AlreadyUpToDate`
-carries `None`. Return this value through the server and CLI without rereading
+carries `None`, and a dry run reports its outcome with `commit: None`. Return this value through the server and CLI without rereading
 HEAD or history: a concurrent writer may have advanced the target already.
 Optional source deletion is a subsequent action with its own authorization and
 structured error; it cannot replace the successful merge receipt. See
@@ -348,7 +443,21 @@ structured error; it cannot replace the successful merge receipt. See
 - `crates/omnigraph/src/exec/merge.rs` — classification and execution.
 - `crates/omnigraph/tests/integration/merge_truth_table.rs` — operation-pair semantics.
 - `crates/omnigraph/tests/integration/merge_fast_forward.rs` — pointer/proven-insert routes
-  and bounded fallback.
+  and bounded fallback, and the validation key budget: wide non-key columns
+  sweep through (`branch_merge_validation_streams_wide_non_key_columns_issue_1427`)
+  while keys past 32 MiB refuse before the first effect
+  (`branch_merge_validation_delta_is_aggregate_bounded_pre_arm`).
+- `crates/omnigraph/src/validate/load.rs` — the judge's sweep (`Sweep`) the merge
+  streams its delta through; `table_store.rs` owns the bytes it charges and
+  the copies it keeps
+  (`column_logical_bytes_count_values_not_their_buffers_issue_1427`); in
+  `exec/merge.rs`, `staged_publication_copies_no_bytes_a_null_spans_issue_1427`
+  owns the publication rebuild. The `.gqt` cases
+  `issue_1427_three_way_merge_past_validation_budget.gqt`,
+  `issue_1427_wide_row_merges_on_the_proven_insert_route.gqt`,
+  `issue_1427_merge_rows_sharing_a_fragment_with_nulls.gqt` and
+  `issue_1427_merge_in_stages_past_validation_key_limit.gqt` own the merge's
+  observable validation limit on both routes and the staged recovery.
 - `crates/omnigraph/tests/integration/branching.rs` — branch identity and Blob behavior.
 - `crates/omnigraph/tests/integration/merge_cost.rs` — delta scope and manifest-history
   cost contracts, not semantics.

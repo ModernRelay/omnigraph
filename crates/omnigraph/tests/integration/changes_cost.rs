@@ -26,14 +26,10 @@
 
 use crate::helpers;
 
-use std::sync::Arc;
-
 use crate::helpers::cost::{IoCounts, assert_flat, assert_grows, cost_harness, measure};
-use lance::Dataset;
-use lance::dataset::UpdateBuilder;
 use omnigraph::IndexCoverage;
 use omnigraph::changes::ChangeFeedScope;
-use omnigraph::db::{Omnigraph, ReadTarget, RepairOptions};
+use omnigraph::db::{Omnigraph, ReadTarget};
 use omnigraph::loader::LoadMode;
 use omnigraph_compiler::ir::ParamMap;
 
@@ -85,7 +81,7 @@ node Company {
                     } else {
                         format!(r#"{{"type":"Company","data":{{"slug":"filler-{commit}"}}}}"#)
                     };
-                    db.load_with_receipt("main", &batch, LoadMode::Merge)
+                    db.load_with_receipt("main", &batch, LoadMode::Replace)
                         .await
                         .unwrap();
                 }
@@ -93,11 +89,11 @@ node Company {
                     // Build full coverage, then append a new parent fragment.
                     // The measured update therefore runs with a normal partial
                     // / stale index state. The false arm never builds an index.
-                    db.ensure_indices().await.unwrap();
+                    db.ensure_indices_as(None).await.unwrap();
                     db.load_with_receipt(
                         "main",
                         r#"{"type":"Person","data":{"name":"stale-index-tail","age":1}}"#,
-                        LoadMode::Merge,
+                        LoadMode::Replace,
                     )
                     .await
                     .unwrap();
@@ -125,7 +121,7 @@ node Company {
                     .load_with_receipt(
                         "main",
                         r#"{"type":"Person","data":{"name":"p00000","age":2}}"#,
-                        LoadMode::Merge,
+                        LoadMode::Replace,
                     )
                     .await
                     .unwrap();
@@ -218,7 +214,7 @@ node Document {
         db.load(
             "main",
             r#"{"type":"Document","data":{"slug":"seed"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -231,7 +227,7 @@ node Document {
             .collect::<Vec<_>>()
             .join("\n");
         let inserted = db
-            .load_with_receipt("main", &batch, LoadMode::Merge)
+            .load_with_receipt("main", &batch, LoadMode::Replace)
             .await
             .unwrap();
 
@@ -303,118 +299,149 @@ node Document {
     .await;
 }
 
-/// Multi-version graph intervals are intentionally outside the candidate
-/// contract. The fixture advances one physical dataset twice, then adopts both
-/// logical updates in one forced repair graph commit. Two stateless
-/// `max_changes=1` pages must each fall back before reading either transaction;
-/// the page count cannot multiply a transaction-history walk.
+/// On the adjacent path, only the candidate ids can contribute payload
+/// rows, at most one child and one matching parent per id in a page walk.
+/// Dense matches must still batch.
 #[tokio::test]
-#[ignore = "the multi-version interval is built by `repair`, which promotes at head; phase 4 of RFC \"Detached-only tables\" restates it over a detached chain"]
-async fn changes_page_size_one_skips_transaction_history_for_multi_version_intervals() {
+async fn changes_page_parent_hydration_is_flat_in_touched_fragment_extent() {
+    use omnigraph::changes::ChangeOpKind;
+    use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
+
     cost_harness(async {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Omnigraph::init(
-            dir.path().to_str().unwrap(),
-            "node Person {\n    name: String @key\n    age: I32?\n}",
-        )
-        .await
-        .unwrap();
-        let db = helpers::session(db);
-        db.load_with_receipt(
-            "main",
-            concat!(
-                r#"{"type":"Person","data":{"name":"alice","age":1}}"#,
-                "\n",
-                r#"{"type":"Person","data":{"name":"bob","age":1}}"#,
-            ),
-            LoadMode::Merge,
-        )
-        .await
-        .unwrap();
-        let snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
-        let entry = snapshot.dataset("node:Person").unwrap();
-        let before = entry.published_dataset_version;
-        let dataset_uri = format!(
-            "{}/{}",
-            db.uri().trim_end_matches('/'),
-            entry.dataset_path.trim_start_matches('/')
-        );
-
-        let dataset = Dataset::open(&dataset_uri).await.unwrap();
-        let dataset = UpdateBuilder::new(Arc::new(dataset))
-            .update_where("name = 'alice'")
-            .unwrap()
-            .set("age", "2")
-            .unwrap()
-            .build()
-            .unwrap()
-            .execute()
-            .await
-            .unwrap()
-            .new_dataset;
-        let dataset = UpdateBuilder::new(dataset)
-            .update_where("name = 'bob'")
-            .unwrap()
-            .set("age", "3")
-            .unwrap()
-            .build()
-            .unwrap()
-            .execute()
-            .await
-            .unwrap()
-            .new_dataset;
-        assert_eq!(dataset.version().version, before + 2);
-
-        let repair = db
-            .repair(RepairOptions {
-                confirm: true,
-                force: true,
-            })
+        let sparse = &[None, Some(1), Some(2)][..];
+        let batched = &[None][..];
+        let mut cases = Vec::new();
+        for extent in [512u64, 8_192] {
+            cases.extend([
+                ("first then gap", extent, vec![0, 128], sparse, None),
+                ("insert between updates", extent, vec![0, 64, 128], sparse, Some(64)),
+                (
+                    "spread",
+                    extent,
+                    vec![extent / 4, extent / 2, extent * 3 / 4],
+                    sparse,
+                    None,
+                ),
+                (
+                    "alternating",
+                    extent,
+                    (0..256).step_by(2).collect(),
+                    batched,
+                    None,
+                ),
+                (
+                    "run then gap",
+                    extent,
+                    (0..128).chain([extent - 8]).collect(),
+                    batched,
+                    None,
+                ),
+                ("contiguous", extent, (0..256).collect(), batched, None),
+            ]);
+        }
+        let dense: Vec<_> = (0..4_096).step_by(4).collect();
+        let dense_pages = [None, Some(dense.len())];
+        cases.push(("dense", 4_096, dense, &dense_pages, None));
+        for (name, extent, touched, page_sizes, inserted) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Omnigraph::init(
+                dir.path().to_str().unwrap(),
+                "node Person {\n    name: String @key\n    age: I32?\n}\n",
+            )
             .await
             .unwrap();
-        assert!(repair.graph_manifest_version.is_some());
-        let repair_commit = db
-            .list_commits(None)
-            .await
-            .unwrap()
-            .first()
-            .expect("repair publishes a graph lineage commit")
-            .graph_commit_id
-            .clone();
+            let db = helpers::session(db);
+            let person = |index: u64, age: u64| {
+                format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":{age}}}}}"#)
+            };
+            let rows: Vec<String> = (0..extent)
+                .filter(|&index| Some(index) != inserted)
+                .map(|index| person(index, 0))
+                .collect();
+            db.load_with_receipt("main", &rows.join("\n"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let updates: Vec<String> = touched.iter().map(|&index| person(index, 1)).collect();
+            let updated = db
+                .load_with_receipt("main", &updates.join("\n"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let expected: Vec<String> =
+                touched.iter().map(|index| format!("p{index:06}")).collect();
 
-        let (first, first_io) = measure(db.commit_changes_page(
-            &repair_commit,
-            &ChangeFeedScope::default(),
-            None,
-            Some(1),
-            None,
-        ))
-        .await;
-        let first = first.unwrap();
-        assert_eq!(first.block.changes.len(), 1);
-        let token = first.next_page_token.expect("two updates need two pages");
-        assert_eq!(
-            first_io.candidate_transaction_reads, 0,
-            "first multi-version page must fall back before transaction-history I/O"
-        );
-
-        let (second, second_io) = measure(db.commit_changes_page(
-            &repair_commit,
-            &ChangeFeedScope::default(),
-            Some(&token),
-            Some(1),
-            None,
-        ))
-        .await;
-        let second = second.unwrap();
-        assert_eq!(second.block.changes.len(), 1);
-        assert!(second.next_page_token.is_none());
-        assert_ne!(first.block.changes[0].id, second.block.changes[0].id);
-        for io in [first_io, second_io] {
-            assert_eq!(
-                io.candidate_transaction_reads, 0,
-                "every stateless multi-version page must skip transaction-history I/O"
-            );
+            for &page_size in page_sizes {
+                let case = format!("{name}, extent {extent}, page size {page_size:?}");
+                let probes = MergeWriteProbes::default();
+                let mut token = None;
+                let mut ids = Vec::new();
+                loop {
+                    let before = probes.ordered_cursor_hydration_rows();
+                    let (page, io) = measure(with_merge_write_probes(
+                        probes.clone(),
+                        db.commit_changes_page(
+                            &updated.commit.graph_commit_id,
+                            &ChangeFeedScope::default(),
+                            token.as_deref(),
+                            page_size,
+                            None,
+                        ),
+                    ))
+                    .await;
+                    let page = page.unwrap();
+                    assert_eq!(
+                        io.candidate_transaction_reads, 1,
+                        "the update's page takes the adjacent candidate path"
+                    );
+                    assert_eq!(
+                        io.candidate_rows_examined,
+                        page.block.changes.len() as u64 + u64::from(page.next_page_token.is_some()),
+                        "{case}: examined the page and its continuation sentinel"
+                    );
+                    // A final chunk can prefetch candidates beyond the sentinel.
+                    // On a complete page the two bounds coincide.
+                    let hydrated = probes.ordered_cursor_hydration_rows() - before;
+                    let remaining = (expected.len() - ids.len()) as u64;
+                    // Each candidate has a child image. Only updates have a parent.
+                    let images = |count: u64| {
+                        let candidates = &touched[ids.len()..][..count as usize];
+                        count + candidates.iter().filter(|&&id| Some(id) != inserted).count() as u64
+                    };
+                    assert!(
+                        (images(io.candidate_rows_examined)..=images(remaining)).contains(&hydrated),
+                        "{case}: hydrated {hydrated} rows for {} examined of {remaining} candidates",
+                        io.candidate_rows_examined
+                    );
+                    for change in &page.block.changes {
+                        if Some(touched[ids.len()]) == inserted {
+                            assert_eq!(change.op, ChangeOpKind::Insert);
+                            assert!(change.before.is_none());
+                        } else {
+                            assert_eq!(change.op, ChangeOpKind::Update, "{}", change.id);
+                            assert_eq!(
+                                change.before.as_ref().unwrap().properties["age"],
+                                serde_json::json!(0)
+                            );
+                        }
+                        assert_eq!(
+                            change.after.as_ref().unwrap().properties["age"],
+                            serde_json::json!(1)
+                        );
+                        ids.push(change.id.clone());
+                    }
+                    match page.next_page_token {
+                        Some(next) => token = Some(next),
+                        None => break,
+                    }
+                }
+                assert_eq!(ids, expected, "{case}");
+                if page_size.is_none() {
+                    assert!(
+                        probes.ordered_cursor_hydration_calls() <= 64,
+                        "{case}: expected batched hydration, got {} scans",
+                        probes.ordered_cursor_hydration_calls()
+                    );
+                }
+            }
         }
     })
     .await;
@@ -449,7 +476,7 @@ async fn changes_page_unproven_op_scan_term_grows_with_table_extent() {
                 } else {
                     format!(r#"{{"type":"Company","data":{{"slug":"filler-{commit}"}}}}"#)
                 };
-                db.load_with_receipt("main", &batch, LoadMode::Merge)
+                db.load_with_receipt("main", &batch, LoadMode::Replace)
                     .await
                     .unwrap();
             }
@@ -503,6 +530,36 @@ async fn changes_page_unproven_op_scan_term_grows_with_table_extent() {
     .await;
 }
 
+const REVISED_DOCUMENT: &str =
+    r#"{"type":"Document","data":{"title":"d000","note":"revised","payload":"base64:QQ=="}}"#;
+
+async fn blob_documents(uri: &str, blob_rows: u64) -> omnigraph::Session {
+    let db = Omnigraph::init(
+        uri,
+        r#"
+node Document {
+    title: String @key
+    note: String?
+    payload: Blob?
+}
+"#,
+    )
+    .await
+    .unwrap();
+    let db = helpers::session(db);
+    let batch: Vec<String> = (0..blob_rows)
+        .map(|i| {
+            format!(
+                r#"{{"type":"Document","data":{{"title":"d{i:03}","note":"one","payload":"base64:QQ=="}}}}"#
+            )
+        })
+        .collect();
+    db.load_with_receipt("main", &batch.join("\n"), LoadMode::Replace)
+        .await
+        .unwrap();
+    db
+}
+
 /// Blob laziness: a Δ=1 scalar-only update on a Blob-bearing table pays
 /// payload I/O only for the one emitted image. Unchanged sibling rows compare
 /// by descriptor identity and are never dereferenced, so total data reads stay
@@ -515,35 +572,9 @@ async fn changes_page_blob_payload_work_tracks_emitted_changes_not_scanned_rows(
         let mut curve: Vec<(u64, IoCounts)> = Vec::new();
         for blob_rows in [8u64, 32] {
             let dir = tempfile::tempdir().unwrap();
-            let db = Omnigraph::init(
-                dir.path().to_str().unwrap(),
-                r#"
-node Document {
-    title: String @key
-    note: String?
-    payload: Blob?
-}
-"#,
-            )
-            .await
-            .unwrap();
-            let db = helpers::session(db);
-            let batch: Vec<String> = (0..blob_rows)
-                .map(|i| {
-                    format!(
-                        r#"{{"type":"Document","data":{{"title":"d{i:03}","note":"one","payload":"base64:QQ=="}}}}"#
-                    )
-                })
-                .collect();
-            db.load_with_receipt("main", &batch.join("\n"), LoadMode::Merge)
-                .await
-                .unwrap();
+            let db = blob_documents(dir.path().to_str().unwrap(), blob_rows).await;
             let updated = db
-                .load_with_receipt(
-                    "main",
-                    r#"{"type":"Document","data":{"title":"d000","note":"revised","payload":"base64:QQ=="}}"#,
-                    LoadMode::Merge,
-                )
+                .load_with_receipt("main", REVISED_DOCUMENT, LoadMode::Replace)
                 .await
                 .unwrap();
 
@@ -577,6 +608,176 @@ node Document {
     .await;
 }
 
+/// Contract E7. The cache eliminates data reads only after the pin is
+/// verified. A child changing one document reads exactly its two images.
+#[tokio::test]
+async fn fingerprint_reuses_the_pin_and_reads_only_changed_blob_cells() {
+    use omnigraph::db::FingerprintMode::{Full, Reuse};
+    use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
+
+    cost_harness(async {
+        for blob_rows in [8u64, 32] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = blob_documents(dir.path().to_str().unwrap(), blob_rows).await;
+            let read = async |target: ReadTarget, mode| {
+                let probes = MergeWriteProbes::default();
+                let (result, io) = measure(with_merge_write_probes(
+                    probes.clone(),
+                    db.fingerprint_for_bench(target, mode),
+                ))
+                .await;
+                let (report, stats) = result.unwrap();
+                assert_eq!((io.data_writes, io.manifest_writes), (0, 0));
+                (report, stats, io, probes.blob_payload_read_calls())
+            };
+
+            let (base, cold, _, cells) = read(ReadTarget::branch("main"), Reuse).await;
+            assert!(cold.payload_bytes > 0);
+            assert_eq!(cells, blob_rows);
+            let (repeated, warm, io, cells) = read(ReadTarget::branch("main"), Reuse).await;
+            assert_eq!(base, repeated);
+            assert_eq!(warm.reused_types, 1);
+            assert_eq!((io.data_scan_reads, warm.payload_bytes, cells), (0, 0, 0));
+
+            db.branch_create("fork").await.unwrap();
+            db.load("fork", REVISED_DOCUMENT, LoadMode::Replace)
+                .await
+                .unwrap();
+            let (changed, delta, io, cells) = read(ReadTarget::branch("fork"), Reuse).await;
+            assert_ne!(base.graph_digest, changed.graph_digest);
+            assert_eq!((delta.incremental_types, delta.fallbacks), (1, 0));
+            assert!(io.candidate_fragment_metadata_steps > 0);
+            assert_eq!(cells, 2, "one before-image and one after-image");
+            let (reference, _, _, cells) = read(ReadTarget::branch("fork"), Full).await;
+            assert_eq!(cells, blob_rows);
+            assert_eq!(changed, reference);
+
+            // An older cached base must not trigger a history walk on an exact hit.
+            let (_, repeat, _, cells) = read(ReadTarget::branch("fork"), Reuse).await;
+            assert_eq!(
+                (repeat.reused_types, repeat.lineage_checks, cells),
+                (1, 0, 0)
+            );
+
+            // A main-bound reader gets the fork's buffered ancestry and the
+            // selected generation even after a newer commit lands on the fork.
+            let revise = |note: &str| REVISED_DOCUMENT.replace("revised", note);
+            db.load("fork", &revise("second"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let pinned = ReadTarget::snapshot(db.resolve_snapshot("fork").await.unwrap());
+            db.load("fork", &revise("third"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let reader = Omnigraph::open(db.uri()).await.unwrap();
+            reader
+                .fingerprint(ReadTarget::snapshot(
+                    db.resolve_snapshot("main").await.unwrap(),
+                ))
+                .await
+                .unwrap();
+            let (expected, _, _, _) = read(pinned.clone(), Full).await;
+            for attempt in 0..2 {
+                let probes = MergeWriteProbes::default();
+                let (actual, stats) = with_merge_write_probes(
+                    probes.clone(),
+                    reader.fingerprint_for_bench(pinned.clone(), Reuse),
+                )
+                .await
+                .unwrap();
+                assert_eq!(actual, expected);
+                if attempt == 0 {
+                    assert_eq!((stats.incremental_types, stats.fallbacks), (1, 0));
+                    assert_eq!(probes.blob_payload_read_calls(), 2);
+                } else {
+                    assert_eq!(
+                        (
+                            stats.reused_types,
+                            stats.lineage_checks,
+                            stats.payload_bytes
+                        ),
+                        (1, 0, 0)
+                    );
+                }
+            }
+        }
+    })
+    .await;
+}
+
+/// The fingerprint commits to each byte-range component without asking
+/// the object store whether this forbidden object exists.
+#[cfg(feature = "failpoints")]
+#[tokio::test]
+async fn fingerprint_never_probes_or_reads_external_blob_payloads() {
+    use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = Omnigraph::init(uri, "node Document { title: String @key content: Blob? }")
+        .await
+        .unwrap();
+    helpers::seed_ranged_external_blob_row(&db, uri).await;
+    let probes = MergeWriteProbes::default();
+    let read =
+        || with_merge_write_probes(probes.clone(), helpers::checked_fingerprint(&db, "main"));
+    let initial = read().await;
+    helpers::replace_ranged_external_blob_range(&db, uri, 5, 8).await;
+    let shifted = read().await;
+    helpers::replace_ranged_external_blob_range(&db, uri, 5, 9).await;
+    let longer = read().await;
+    assert_ne!(initial.graph_digest, shifted.graph_digest);
+    assert_ne!(shifted.graph_digest, longer.graph_digest);
+    assert_eq!(probes.external_blob_probe_calls(), 0);
+    assert_eq!(probes.external_blob_payload_read_calls(), 0);
+    assert_eq!(probes.blob_payload_read_calls(), 0);
+    assert_eq!(probes.blob_managed_batch_read_calls(), 0);
+}
+
+/// One more insertion than the native row-identity candidate limit must
+/// trigger one target scan, with no candidate or base payloads first.
+#[tokio::test]
+async fn fingerprint_falls_back_once_above_the_candidate_limit() {
+    use omnigraph::db::FingerprintMode::{Full, Reuse};
+    use std::fmt::Write as _;
+
+    const ROWS: u64 = 65_537;
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(
+            dir.path().to_str().unwrap(),
+            "node Person { name: String @key }",
+        )
+        .await
+        .unwrap(),
+    );
+    db.load_jsonl(
+        r#"{"type":"Person","data":{"name":"seed"}}"#,
+        LoadMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    db.fingerprint(ReadTarget::branch("main")).await.unwrap();
+
+    let mut input = String::new();
+    for i in 0..ROWS {
+        writeln!(input, r#"{{"type":"Person","data":{{"name":"p{i}"}}}}"#).unwrap();
+    }
+    db.load_jsonl(&input, LoadMode::Overwrite).await.unwrap();
+    let (result, io) = measure(db.fingerprint_for_bench(ReadTarget::branch("main"), Reuse)).await;
+    let (changed, stats) = result.unwrap();
+    assert!(io.candidate_fragment_metadata_steps > 0);
+    assert_eq!((stats.incremental_types, stats.fallbacks), (0, 1));
+    let (reference, full) = db
+        .fingerprint_for_bench(ReadTarget::branch("main"), Full)
+        .await
+        .unwrap();
+    assert_eq!(reference.types[0].row_count, ROWS);
+    assert_eq!(changed, reference);
+    assert!(full.payload_bytes > 0);
+    assert_eq!(stats.payload_bytes, full.payload_bytes);
+}
+
 /// A caught-up poll examines zero commits: it captures the cut, proves the
 /// cursor current, and touches NO data tables — so data work is flat (zero
 /// opens) regardless of dataset extent. The manifest capture term is printed as
@@ -600,7 +801,7 @@ async fn change_feed_caught_up_poll_is_data_flat() {
             let batch: Vec<String> = (0..rows)
                 .map(|i| format!(r#"{{"type":"Person","data":{{"name":"p{i:05}","age":1}}}}"#))
                 .collect();
-            db.load_with_receipt("main", &batch.join("\n"), LoadMode::Merge)
+            db.load_with_receipt("main", &batch.join("\n"), LoadMode::Replace)
                 .await
                 .unwrap();
             let now = db
@@ -676,7 +877,7 @@ async fn change_feed_caught_up_poll_manifest_reads_are_flat_in_history() {
                 db.load_with_receipt(
                     "main",
                     &format!(r#"{{"type":"Person","data":{{"name":"p{i:05}","age":1}}}}"#),
-                    LoadMode::Merge,
+                    LoadMode::Replace,
                 )
                 .await
                 .unwrap();
@@ -753,7 +954,7 @@ async fn graph_diff_side_resolution_is_flat_in_live_branches() {
             db.load_with_receipt(
                 "main",
                 r#"{"type":"Person","data":{"name":"base","age":1}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
@@ -765,7 +966,7 @@ async fn graph_diff_side_resolution_is_flat_in_live_branches() {
                     "\n",
                     r#"{"type":"Person","data":{"name":"feature-two","age":3}}"#,
                 ),
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
@@ -841,6 +1042,117 @@ async fn graph_diff_side_resolution_is_flat_in_live_branches() {
     .await;
 }
 
+/// Lance can split a targeted payload read into additional encoded ranges
+/// as the file grows. Check a fixed physical budget over all three sizes
+/// and verify the engine still reads the two images of each changed row.
+fn assert_targeted_diff_reads(curve: &[(u64, IoCounts)], max_reads: u64) {
+    for (rows_per_load, io) in curve {
+        assert_eq!(io.change_intervals_row_identity, 1);
+        assert_eq!(io.change_intervals_exact_merge, 0);
+        assert_eq!(io.change_images_materialized, 20);
+        assert_eq!(io.candidate_fragment_metadata_steps, 6);
+        assert!(
+            io.data_reads <= max_reads,
+            "{rows_per_load} rows per fragment: {} reads exceeds the {max_reads} request budget",
+            io.data_reads
+        );
+    }
+}
+
+/// A diff across compaction pairs live rows by stable identity and reads
+/// only the payloads of ten updated rows.
+#[tokio::test]
+async fn graph_diff_across_a_compaction_reads_data_flat_in_table_extent() {
+    use omnigraph::changes::{GraphDiffRequest, GraphDiffSides};
+
+    const COMMITS: u64 = 4;
+    cost_harness(async {
+        let mut curve: Vec<(u64, IoCounts)> = Vec::new();
+        for rows_per_load in [64u64, 1024, 4096] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Omnigraph::init(
+                dir.path().to_str().unwrap(),
+                "node Person {\n    name: String @key\n    age: I32?\n}\n",
+            )
+            .await
+            .unwrap();
+            let db = helpers::session(db);
+            let mut from_commit = None;
+            for commit in 0..COMMITS {
+                let rows: Vec<String> = (0..rows_per_load)
+                    .map(|row| {
+                        let index = commit * rows_per_load + row;
+                        format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":0}}}}"#)
+                    })
+                    .collect();
+                let receipt = db
+                    .load_with_receipt("main", &rows.join("\n"), LoadMode::Replace)
+                    .await
+                    .unwrap();
+                from_commit = Some(receipt.commit.graph_commit_id.clone());
+            }
+            let from_commit = from_commit.unwrap();
+            let stats = db
+                .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+                .await
+                .unwrap();
+            let person = stats
+                .datasets
+                .iter()
+                .find(|stat| stat.type_key == "node:Person")
+                .expect("optimize reports the Person table");
+            assert!(
+                person.fragments_removed >= 2 && person.fragments_added >= 1,
+                "the window must cross a rewrite: removed {} added {}",
+                person.fragments_removed,
+                person.fragments_added,
+            );
+            let updates: Vec<String> = (0..10u64)
+                .map(|index| {
+                    format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":1}}}}"#)
+                })
+                .collect();
+            db.load_with_receipt("main", &updates.join("\n"), LoadMode::Replace)
+                .await
+                .unwrap();
+
+            let request = GraphDiffRequest {
+                sides: GraphDiffSides::Between {
+                    from: from_commit.clone(),
+                    to: "main".to_string(),
+                },
+                scope: ChangeFeedScope::default(),
+                page_token: None,
+                max_changes: None,
+                max_bytes: None,
+            };
+            let (page, io) = measure(db.diff_page(&request)).await;
+            let page = page.unwrap();
+            assert_eq!(page.changes.len(), 10, "ten updates across the compaction");
+            assert!(page.next_page_token.is_none());
+            assert_eq!(
+                (
+                    io.change_intervals_row_identity,
+                    io.change_intervals_exact_merge
+                ),
+                (1, 0),
+                "the one changed type took the row-identity route"
+            );
+            eprintln!(
+                "DIFF across optimize rows_per_load={rows_per_load}: data_reads={} \
+                 data_scan_reads={} manifest_reads={} candidate_fragment_metadata_steps={}",
+                io.data_reads,
+                io.data_scan_reads,
+                io.manifest_reads,
+                io.candidate_fragment_metadata_steps,
+            );
+            curve.push((rows_per_load, io));
+        }
+        assert_targeted_diff_reads(&curve, 33);
+    })
+    .await;
+}
+
 /// A backlog walk reads the records of the commits it examines in one scan of
 /// `__history`, so its manifest reads are flat in the backlog, and pays at
 /// most two data opens per effectful commit, a term that grows with it.
@@ -880,7 +1192,7 @@ async fn change_feed_backlog_walk_grows_with_commits_examined() {
                 db.load_with_receipt(
                     "main",
                     &format!(r#"{{"type":"Person","data":{{"name":"b-{row}","age":1}}}}"#),
-                    LoadMode::Merge,
+                    LoadMode::Replace,
                 )
                 .await
                 .unwrap();
@@ -976,7 +1288,7 @@ async fn change_feed_small_ceiling_poll_is_bounded_across_backlog_depths() {
                 db.load_with_receipt(
                     "main",
                     &format!(r#"{{"type":"Person","data":{{"name":"b-{row}","age":1}}}}"#),
-                    LoadMode::Merge,
+                    LoadMode::Replace,
                 )
                 .await
                 .unwrap();
@@ -1027,6 +1339,364 @@ async fn change_feed_small_ceiling_poll_is_bounded_across_backlog_depths() {
             0,
             "small-ceiling poll opens only its one commit's changed interval",
         );
+    })
+    .await;
+}
+
+/// The issue 969 shape: a two-point diff and a branch review over several
+/// commits read data flat in the table's extent for a fixed change set, and
+/// the route counter pins that the row-identity rule drew the flat line.
+#[tokio::test]
+async fn graph_diff_over_several_commits_reads_data_flat_in_table_extent() {
+    use omnigraph::changes::{GraphDiffRequest, GraphDiffSides};
+
+    const COMMITS: u64 = 4;
+    cost_harness(async {
+        let mut two_point: Vec<(u64, IoCounts)> = Vec::new();
+        let mut review: Vec<(u64, IoCounts)> = Vec::new();
+        for rows_per_load in [64u64, 1024, 4096] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Omnigraph::init(
+                dir.path().to_str().unwrap(),
+                "node Person {\n    name: String @key\n    age: I32?\n}\n",
+            )
+            .await
+            .unwrap();
+            let db = helpers::session(db);
+            let mut from_commit = None;
+            for commit in 0..COMMITS {
+                let rows: Vec<String> = (0..rows_per_load)
+                    .map(|row| {
+                        let index = commit * rows_per_load + row;
+                        format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":0}}}}"#)
+                    })
+                    .collect();
+                let receipt = db
+                    .load_with_receipt("main", &rows.join("\n"), LoadMode::Replace)
+                    .await
+                    .unwrap();
+                from_commit = Some(receipt.commit.graph_commit_id.clone());
+            }
+            let from_commit = from_commit.unwrap();
+            db.branch_create("review").await.unwrap();
+            for (branch, age, first) in [("main", 1, 0u64), ("review", 2, 10)] {
+                for half in 0..2u64 {
+                    let updates: Vec<String> = (first + half * 5..first + half * 5 + 5)
+                        .map(|index| {
+                            format!(
+                                r#"{{"type":"Person","data":{{"name":"p{index:06}","age":{age}}}}}"#
+                            )
+                        })
+                        .collect();
+                    db.load_with_receipt(branch, &updates.join("\n"), LoadMode::Replace)
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let request = GraphDiffRequest {
+                sides: GraphDiffSides::Between {
+                    from: from_commit.clone(),
+                    to: "main".to_string(),
+                },
+                scope: ChangeFeedScope::default(),
+                page_token: None,
+                max_changes: None,
+                max_bytes: None,
+            };
+            let (page, io) = measure(db.diff_page(&request)).await;
+            let page = page.unwrap();
+            assert_eq!(page.changes.len(), 10, "ten updates on main");
+            assert!(page.next_page_token.is_none());
+            assert_eq!(
+                (
+                    io.change_intervals_row_identity,
+                    io.change_intervals_exact_merge
+                ),
+                (1, 0),
+                "a window of two update commits has no adjacency proof and took the \
+                 row-identity route"
+            );
+            eprintln!(
+                "DIFF two-point rows_per_load={rows_per_load}: data_reads={} \
+                 manifest_reads={} total_reads={}",
+                io.data_reads,
+                io.manifest_reads,
+                io.total_reads(),
+            );
+            two_point.push((rows_per_load, io));
+
+            let request = GraphDiffRequest {
+                sides: GraphDiffSides::Branch {
+                    source: "review".to_string(),
+                    target: "main".to_string(),
+                },
+                scope: ChangeFeedScope::default(),
+                page_token: None,
+                max_changes: None,
+                max_bytes: None,
+            };
+            let (page, io) = measure(db.diff_page(&request)).await;
+            let page = page.unwrap();
+            assert_eq!(page.changes.len(), 10, "ten updates on review");
+            assert!(page.next_page_token.is_none());
+            assert_eq!(
+                (
+                    io.change_intervals_row_identity,
+                    io.change_intervals_exact_merge
+                ),
+                (1, 0),
+                "the branch review took the row-identity route"
+            );
+            eprintln!(
+                "DIFF branch review rows_per_load={rows_per_load}: data_reads={} \
+                 manifest_reads={} total_reads={}",
+                io.data_reads,
+                io.manifest_reads,
+                io.total_reads(),
+            );
+            review.push((rows_per_load, io));
+        }
+        assert_targeted_diff_reads(&two_point, 46);
+        assert_targeted_diff_reads(&review, 41);
+    })
+    .await;
+}
+
+/// A diff of two diverged heads takes the exact merge, as does any window
+/// under `change_lineage = off`; the same window under `on` and `verify`
+/// takes the row-identity route, with the same answer, until a fast forward
+/// puts a merge commit in it.
+#[tokio::test]
+async fn graph_diff_of_diverged_heads_takes_the_exact_merge() {
+    use omnigraph::changes::{ChangeOpKind, GraphDiffRequest, GraphDiffSides};
+
+    cost_harness(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Omnigraph::init(
+            dir.path().to_str().unwrap(),
+            "node Person {\n    name: String @key\n    age: I32?\n}\n",
+        )
+        .await
+        .unwrap();
+        let db = helpers::session(db);
+        let rows: Vec<String> = (0..64u64)
+            .map(|index| format!(r#"{{"type":"Person","data":{{"name":"p{index:03}","age":0}}}}"#))
+            .collect();
+        let loaded = db
+            .load_with_receipt("main", &rows.join("\n"), LoadMode::Replace)
+            .await
+            .unwrap();
+        db.branch_create("side-a").await.unwrap();
+        db.branch_create("side-b").await.unwrap();
+        db.load_with_receipt(
+            "side-a",
+            r#"{"type":"Person","data":{"name":"p003","age":1}}"#,
+            LoadMode::Replace,
+        )
+        .await
+        .unwrap();
+        let on_a = db
+            .load_with_receipt(
+                "side-a",
+                r#"{"type":"Person","data":{"name":"p001","age":1}}"#,
+                LoadMode::Replace,
+            )
+            .await
+            .unwrap();
+        let on_b = db
+            .load_with_receipt(
+                "side-b",
+                r#"{"type":"Person","data":{"name":"p002","age":2}}"#,
+                LoadMode::Replace,
+            )
+            .await
+            .unwrap();
+        let between = |from: &str, to: &str| GraphDiffRequest {
+            sides: GraphDiffSides::Between {
+                from: from.to_string(),
+                to: to.to_string(),
+            },
+            scope: ChangeFeedScope::default(),
+            page_token: None,
+            max_changes: None,
+            max_bytes: None,
+        };
+
+        let heads = between(&on_a.commit.graph_commit_id, &on_b.commit.graph_commit_id);
+        let (page, io) = measure(db.diff_page(&heads)).await;
+        let page = page.unwrap();
+        let ids: Vec<(&str, ChangeOpKind)> = page
+            .changes
+            .iter()
+            .map(|change| (change.id.as_str(), change.op))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("p001", ChangeOpKind::Update),
+                ("p002", ChangeOpKind::Update),
+                ("p003", ChangeOpKind::Update),
+            ]
+        );
+        assert_eq!(
+            (
+                io.change_intervals_row_identity,
+                io.change_intervals_exact_merge
+            ),
+            (0, 1),
+            "diverged heads take the exact merge"
+        );
+
+        let window = between(&loaded.commit.graph_commit_id, "side-a");
+        let mut lineage_io: Vec<(&str, IoCounts)> = Vec::new();
+        for (value, expected_routes) in [("off", (0, 1)), ("on", (1, 0)), ("verify", (1, 0))] {
+            let session = helpers::with_setting(&db, "change_lineage", value);
+            let (page, io) = measure(session.diff_page(&window)).await;
+            let page = page.unwrap();
+            let ids: Vec<&str> = page
+                .changes
+                .iter()
+                .map(|change| change.id.as_str())
+                .collect();
+            assert_eq!(ids, vec!["p001", "p003"], "change_lineage = {value}");
+            assert_eq!(
+                (
+                    io.change_intervals_row_identity,
+                    io.change_intervals_exact_merge
+                ),
+                expected_routes,
+                "change_lineage = {value} selects the route of a two-commit window, which \
+                 no adjacency proof covers"
+            );
+            eprintln!(
+                "DIFF change_lineage={value}: internal_open_count={} data_reads={} \
+                 manifest_reads={}",
+                io.internal_open_count, io.data_reads, io.manifest_reads
+            );
+            lineage_io.push((value, io));
+        }
+        let (off, on) = (&lineage_io[0].1, &lineage_io[1].1);
+        assert!(
+            off.internal_open_count < on.internal_open_count
+                && off.manifest_reads < on.manifest_reads
+                && off.data_reads > on.data_reads,
+            "`off` opens no coordinator for the ancestry answer, which `on` opens right after \
+             it into the cold merge-authority cache, two version-file requests through main's \
+             rows; `off` reads more data for it, the exact merge's images beside row identity's: \
+             off {} opens / {} manifest reads / {} data reads, on {} / {} / {}",
+            off.internal_open_count,
+            off.manifest_reads,
+            off.data_reads,
+            on.internal_open_count,
+            on.manifest_reads,
+            on.data_reads
+        );
+
+        // Main fast-forwards to side-a: the same window, now ending at main,
+        // crosses a merge commit, whose pins came from the merged branch.
+        let fast_forward = db.branch_merge("side-a", "main").await.unwrap();
+        assert_eq!(
+            fast_forward.outcome,
+            omnigraph::db::MergeOutcome::FastForward
+        );
+        let across = between(&loaded.commit.graph_commit_id, "main");
+        for value in ["off", "on", "verify"] {
+            let session = helpers::with_setting(&db, "change_lineage", value);
+            let (page, io) = measure(session.diff_page(&across)).await;
+            let page = page.unwrap();
+            let ids: Vec<&str> = page
+                .changes
+                .iter()
+                .map(|change| change.id.as_str())
+                .collect();
+            assert_eq!(ids, vec!["p001", "p003"], "change_lineage = {value}");
+            assert_eq!(
+                (
+                    io.change_intervals_row_identity,
+                    io.change_intervals_exact_merge
+                ),
+                (0, 1),
+                "change_lineage = {value}: a window across a merge commit takes the exact merge"
+            );
+        }
+    })
+    .await;
+}
+
+/// Issue #1264: an `update` that patches a column in place leaves the
+/// touched-fragment suffix empty, since no row moves, so a diff of that one
+/// commit pairs the touched fragment's rows by stable row id and reads only
+/// the patched ones: the row-identity route, never the exact merge. The
+/// images carry the unchanged vector, and in a debug build every answer is
+/// checked against the exact merge.
+#[tokio::test]
+async fn diff_of_a_column_patch_commit_takes_row_identity_issue_1264() {
+    use omnigraph::changes::{ChangeOpKind, GraphDiffRequest, GraphDiffSides};
+
+    cost_harness(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = helpers::session(
+            Omnigraph::init(
+                dir.path().to_str().unwrap(),
+                "node Doc {\n    slug: String @key\n    age: I32\n    score: I32?\n    emb: Vector(16)?\n}\n",
+            )
+            .await
+            .unwrap(),
+        );
+        let rows: Vec<String> = (0..64)
+            .map(|row| {
+                let emb = (0..16).map(|i| (row * 16 + i) as f32).collect::<Vec<_>>();
+                serde_json::json!({"type": "Doc", "data": {
+                    "slug": format!("d{row:02}"), "age": row, "emb": emb}})
+                .to_string()
+            })
+            .collect();
+        let seeded = db
+            .load_with_receipt("main", &rows.join("\n"), LoadMode::Overwrite)
+            .await
+            .unwrap()
+            .commit
+            .graph_commit_id;
+        db.mutate(
+            "main",
+            "query bump() { update Doc set { score: 3 } where age >= 32 }",
+            "bump",
+            &ParamMap::new(),
+        )
+        .await
+        .unwrap();
+
+        let request = GraphDiffRequest {
+            sides: GraphDiffSides::Between {
+                from: seeded,
+                to: "main".to_string(),
+            },
+            scope: ChangeFeedScope::default(),
+            page_token: None,
+            max_changes: None,
+            max_bytes: None,
+        };
+        let (page, io) = measure(db.diff_page(&request)).await;
+        let page = page.unwrap();
+        assert_eq!(page.changes.len(), 32, "the thirty-two patched rows");
+        assert_eq!(
+            (
+                io.change_intervals_row_identity,
+                io.change_intervals_exact_merge
+            ),
+            (1, 0),
+            "the adjacent column patch took the row-identity route"
+        );
+        for change in &page.changes {
+            assert_eq!(change.op, ChangeOpKind::Update);
+            let before = &change.before.as_ref().unwrap().properties;
+            let after = &change.after.as_ref().unwrap().properties;
+            assert_eq!(before["score"], serde_json::Value::Null);
+            assert_eq!(after["score"], serde_json::json!(3));
+            assert_eq!(before["emb"], after["emb"], "{}: the vector is unchanged", change.id);
+            assert_eq!(before["age"], after["age"]);
+        }
     })
     .await;
 }

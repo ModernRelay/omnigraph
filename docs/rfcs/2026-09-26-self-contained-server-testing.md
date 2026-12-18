@@ -135,8 +135,8 @@ query names() {
 p.name: String
 ```
 
-The step's `via http` derives the `omnigraph-server` route (RFC 0045
-§Execution routes): the runner creates the graph and cluster configuration,
+The step's `via http` derives the `omnigraph-server` route
+([Execution routes](#execution-routes)): the runner creates the graph and cluster configuration,
 starts an owned server on loopback, verifies readiness and sends the query
 through HTTP. It compares executed types and rows, then settles and contains
 the execution before deleting its resources. Provisioning and readiness count
@@ -198,6 +198,144 @@ The server calls the engine in process. Independent testing does not introduce
 a network service between them. Engine tests use a workload driver; server
 component tests use the same declared operation contract as composition.
 
+### Execution routes
+
+> RFC 0045 designed this section and the next one, and this draft depends on
+> them. They moved here when RFC 0045 was archived. Neither is built: today an
+> environment has a `target` field and a step cannot name its route
+> ([the `.gqt` format](../../crates/omnigraph-gqt/FORMAT.md)).
+
+Every `--- query` and `--- mutate` step other than a settings or show step names the ***API*** it goes through,
+the path from the case file to the engine and back:
+
+| API | Where the step goes |
+|---|---|
+| `engine` | Direct `Omnigraph` calls in the runner process. |
+| `http` | The server's HTTP API through the runner's HTTP client. |
+| `mcp` | The server's MCP surface at `/mcp` (`crates/omnigraph-server/src/mcp.rs`, streamable HTTP, mounted only when an OIDC resource is configured). Its shipped tools invoke stored reads only, so `via mcp` is refused before fixture effects as `unsupported_capability: mcp` until a tool that executes an authored GQ read exists ([RFC 0003](0003-mcp-server-surface.md) or its amendment); `via mcp` is admitted on `--- query` only. |
+
+The CLI is a fourth path, spelled as its own step kind, `--- cli`, because
+its result is an exit code and two streams rather than rows. For route
+derivation a `--- cli` step counts as naming the API `cli`; `via cli` is
+refused with the three API names. The ***execution route*** of each
+environment entry is derived from the set of APIs the file's steps name and
+from that entry's `seeds`; the file declares no route, and a file may carry
+environments with different routes.
+
+| APIs named in the file | `seeds` | Route |
+|---|---|---|
+| `engine` only | absent | `omnigraph-engine`: the engine embedded in the runner process, no server. |
+| any of `http`, `mcp`, `cli` | absent | `omnigraph-server`: a runner-owned local server process for `local-filesystem`; for external backends the connection profile (defined below) defines the server lifecycle. |
+| `engine` only | present | `omnigraph-engine-dst`: direct engine execution under the seeded DST environment. |
+| `http` or `mcp`, without `cli` | present | `omnigraph-server-dst`: the server's HTTP API with server tasks and its embedded engine under a qualified seeded DST environment. |
+| `cli` | present | `invalid_case`: a process cannot run inside the simulated environment. |
+
+Settings and show steps name no API and do not enter this derivation; a
+setting applies to every later step whatever its API.
+
+`--- query via engine` in a file that also names a server API is a ***physical read***:
+a read-only open of the owned root, admitted only after a sequential
+lifecycle step has contained the serving process and refused before it at
+preflight, by step order: a `via engine` step must follow a kill or shutdown
+step with no restart step between them; the refusal is `invalid_case` naming
+both steps (Sequential server lifecycle steps). `--- mutate via engine` in
+such a file is refused as `invalid_case`. A `--- query` may name several
+server APIs (`engine` never joins a list; the form becomes usable once a
+second server API is admitted);
+the step then executes once per API in listed order and every execution is
+compared against the same expect and shape sections, so one step asserts that
+the APIs agree. A `--- mutate` names exactly one API, `engine` or `http`.
+
+`via` and `seeds` are the only route selectors. There is no `target`,
+`runtime` or DST-mode field. The server embeds `Omnigraph`; the route names
+do not assert an independent server-to-engine network connection. The report,
+the evidence record and the rerun command name the derived route. Server-DST
+requires its own execution qualification; engine-DST qualification alone
+cannot establish it.
+
+| Storage | Meaning |
+|---|---|
+| `local-filesystem` | A fresh temporary directory on the local filesystem. |
+| `in-memory-object-store` | An injected object store whose contents live in process memory. |
+| `s3-compatible` | An explicitly configured S3-compatible service. |
+| `azure-blob-storage` | An explicitly configured Azure Blob service or emulator. |
+| `google-cloud-storage` | An explicitly configured Google Cloud Storage bucket, or under `omnigraph-engine-dst` a simulated one that conditions writes on the object generation. |
+
+These names are GQT configuration values. `StorageAdapter` is the existing
+Rust interface, and `ObjectStorageAdapter` provides these storage
+implementations. Selecting a control-object adapter alone is insufficient:
+the environment must connect Lance dataset I/O to the corresponding
+isolated storage too. The storage name does not certify a provider's
+compatibility or change its existing qualification status.
+
+| Route roadmap | Local filesystem | In-memory object store | S3-compatible | Azure Blob |
+|---|---|---|---|---|
+| `omnigraph-engine` | Intended | Intended | Intended | Intended |
+| `omnigraph-engine-dst` | Refused | Intended | Refused | Refused |
+| `omnigraph-server` | Intended | Refused | Intended | Intended |
+| `omnigraph-server-dst` | Refused | Intended | Refused | Refused |
+
+`Intended` means potential support gated by Rollout; it does not mean
+implemented or qualified. Initial implementation admission is limited to
+`omnigraph-engine` with `local-filesystem` and no seam directives, and
+`omnigraph-engine-dst` with `in-memory-object-store`. Every other combination
+must report `unsupported_environment` before case setup. Further routes,
+storage combinations and controls require their own acceptance evidence.
+A requested combination unavailable in the running build
+fails before case setup. There is no automatic substitution or skip.
+
+The `omnigraph-server` route on `local-filesystem` requires no
+connection profile (defined below).
+It cannot select an ambient server, because the environment entry refuses
+unknown fields (`deny_unknown_fields`) and the worker starts from a cleared
+environment (`env_clear()`). GQT owns fresh graph state, cluster
+configuration, required local credentials, launch and cleanup. For the local
+server route the worker generates the bearer token from its own entropy, writes it
+to a worker-owned file passed as `OMNIGRAPH_SERVER_BEARER_TOKENS_FILE`, and
+the report records no credential; the token appears in neither input
+nor report. The server is cluster-only: provisioning follows the cluster-boot
+lifecycle of the CLI/server process support (`converged_loaded_cluster` and
+`spawn_server_with_cluster` in `crates/omnigraph-cli/tests/support/mod.rs`),
+not a graph-creation HTTP endpoint. The proposed architecture and
+qualification are in this RFC.
+Naming this combination does not change its current admission status.
+
+S3 and Azure environments will require a ***connection profile*** once one is
+specified; today no `profile` key is parsed and one is refused as an unknown
+field. A connection profile supplies connection details and lifecycle control
+outside the case. A profile cannot override the route, storage, seeds, a step's API, faults, assertions or
+the file budget. The report records resolved non-secret configuration and its
+digest; credentials remain excluded. Provider identity and effective retry
+options distinguish environments. Such profiles and external-service testing
+are not introduced by the local-server extension.
+
+A selected environment must prove exclusive state, actual backend, required
+result types and requested controls. A URL and credentials alone cannot
+satisfy that contract. Unsupported combinations fail without substitution.
+
+### Sequential server lifecycle steps
+
+A server epoch is identified by the server alias and a boot ordinal; restart
+steps create a new epoch and the report records both.
+
+Each Failure cell is a requirement.
+
+| Semantic control | Operands and success evidence | Failure behavior |
+|---|---|---|
+| Request shutdown | Server epoch; admission-close and lifecycle observations | Watchdog/worker timeout cannot count as orderly shutdown |
+| Kill or restart process | Owned server/root identity; server pid reaped and no surviving descendant of it, the worker excluded; fresh boot/readiness evidence | Handle reopen or modeled death cannot satisfy actual process death |
+| Physical read (`--- query via engine` after containment) | Owned root after containment; a read-only open comparing rows/pins against expectation | Refused while a serving process owns the root |
+
+These are sequential steps under the same one-at-a-time rule as every other
+step in a case. A `--- concurrent` block's sessions are engine sessions on
+the case handle, not server clients; named server clients, holds and joins
+at the server are a separate proposal.
+This amendment spells no lifecycle step; until a later amendment adds their
+`--- <step>` forms no file contains one, and `via engine` in a file naming a
+server API is refused as `unsupported_capability: physical_read`; once they
+exist, the step-order rule of Execution routes applies. A server API step after a kill or shutdown step and
+before a restart step is refused at preflight.
+
 ### Request path per API
 
 Every query, mutate and CLI step names its API in its header, the path it takes from the case file
@@ -209,7 +347,7 @@ that path.
 | Step header | Where the step goes under the `omnigraph-server` route |
 |---|---|
 | `via http` | The runner's real HTTP client, kernel TCP on loopback, the real server process and its listener, `axum::serve`, router, authorization, handler, the embedded engine, and the response back over the same socket. |
-| `via mcp` | The server's MCP surface at `/mcp` (`crates/omnigraph-server/src/mcp.rs`, streamable HTTP, mounted only when an OIDC resource is configured). A `--- query` step runs its authored GQ read through the `read` tool ([RFC 0003](0003-mcp-server-surface.md)), so the owned server starts with `--mcp-allow-adhoc`; `via mcp` is admitted on `--- query` only. |
+| `via mcp` | The server's MCP surface at `/mcp` (`crates/omnigraph-server/src/mcp.rs`, streamable HTTP, mounted only when an OIDC resource is configured). A `--- query` step runs its authored GQ read through the `query` tool with source ([RFC 0003](0003-mcp-server-surface.md)); `via mcp` is admitted on `--- query` only. |
 | `--- cli` | The `omnigraph` binary spawned by the runner in served mode against the same listener, so the CLI's own HTTP client crosses the same socket path; its evidence is exit code, stdout and stderr. |
 | `via engine` | On a `--- query`, a read-only `Omnigraph` open of the owned root, admitted only after a lifecycle step has contained the serving process: the physical read. `--- mutate via engine` in such a file is refused as `invalid_case`. |
 
@@ -629,7 +767,7 @@ owners and follow [the Lance reading protocol](../dev/lance.md).
 | Phase | Deliverable and independent stopping point | Gate |
 |---|---|---|
 | Local HTTP | Automatically provisioned ordinary server and existing sequential comparisons. Prerequisite: executed result-type witness on the HTTP read response (additive `ReadOutput` field; owner RFC 0051 or its amendment). Move the cluster-boot lifecycle into a library test-support module both `omnigraph-cli` tests and `omnigraph-gqt` depend on; convergence through `omnigraph_cluster::apply_config_dir`, not the CLI binary, unless the case is a CLI scenario. Preflight resolves the server (and CLI) executable, records path and digest in the immutable input; the worker receives them through the input. | Executed result column types over HTTP, isolation, guarded partial setup and whole-process containment; refusal messages name the route, the step's API and storage, never a mode |
-| Sequential lifecycle steps | Process kill/restart, request shutdown and physical assertion after containment as step kinds; syntax owned by RFC 0045 | Parser and admission tests, distinct evidence for handle reopen and real process restart, process-group containment |
+| Sequential lifecycle steps | Process kill/restart, request shutdown and physical assertion after containment as step kinds; syntax owned by this RFC | Parser and admission tests, distinct evidence for handle reopen and real process restart, process-group containment |
 | Sequential lifecycle coverage | Process restart between requests (T7.restart) | Rows without any prerequisite |
 | Coverage expansion | Deployment identity, feeds, generators and additional protocols; server-DST and server concurrent controls arrive with their own proposals | Product prerequisites plus independent evidence for each selected assertion; historical-serving extensions remain outside scope |
 | Measurements | Server workload adapter for `omnigraph-bench` | Real measurements and verification under RFC 0039; variance established before broader automation |

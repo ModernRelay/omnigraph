@@ -14,6 +14,7 @@ use omnigraph_compiler::query::ast::QueryFile;
 use omnigraph_compiler::query::parser::parse_query;
 use omnigraph_compiler::query::typecheck::typecheck_query_decl;
 use omnigraph_compiler::schema::parser::parse_schema;
+use omnigraph_formats::cluster::ledger;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -22,20 +23,37 @@ use time::format_description::well_known::Rfc3339;
 use ulid::Ulid;
 
 pub mod seams;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_support;
 
 mod admission;
 mod authorization;
 mod config;
 mod deployment;
 mod diff;
+mod gate;
+mod graph_id;
 mod graph_read;
+mod lease;
+mod operations;
+mod policy_analysis;
+mod policy_binding;
 mod serve;
 mod state_lock;
 mod store;
 mod types;
+pub use lease::{LeaseFence, LeaseFenced};
+/// The lease protocol's parts, for deterministic simulation of an owner's
+/// death and a successor's takeover.
+#[cfg(any(test, feature = "test-util"))]
+pub mod lease_protocol {
+    pub use crate::lease::{LeaseKeeper, Watch, lease_dir, watch_and_claim};
+    pub use crate::state_lock::leased_lock_record;
+}
 pub use admission::{
-    ClusterAdmission, ClusterAdmissionPurpose, acquire_cluster_admission, acquire_graph_admission,
-    canonical_graph_uri,
+    ClusterAdmission, ClusterAdmissionPurpose, DirectGraphAdmissions, OperationsLock,
+    OperationsUpdate, acquire_cluster_admission, acquire_graph_admission,
+    acquire_graph_admission_with_binding, canonical_graph_uri,
 };
 pub use authorization::{
     AuthorizedEffect, AuthorizedPlanOutput, IdentityAuthorization, PlanAuthorization,
@@ -47,16 +65,29 @@ use config::{
 };
 pub use deployment::*;
 use diff::{ResourceKind, compute_blast_radius, resource_kind};
+pub use graph_id::{GRAPH_ID_MAX_LEN, graph_id_violation};
 pub use graph_read::GraphReadAuthority;
+pub use operations::{
+    AdmissionRefusal, AdmissionScope, Admitted, CLUSTER_OPERATIONS_FILE, CancellationOutcome,
+    CancellationRequest, KindStates, MAX_CANCELLATION_ACTOR_BYTES, MAX_OPERATION_BYTES,
+    MAX_OUTCOME_DETAIL_BYTES, MAX_TABLE_OUTCOMES, MAX_TERMINAL_OPERATIONS,
+    MAX_TERMINAL_OPERATIONS_BYTES, MAX_UNRESOLVED_OPERATIONS, Operation, OperationKind,
+    OperationOutcome, OperationRecord, OperationRequest, OperationState, OperationTimings,
+    OperationWrite, OptimizeOptions, OptimizeOutcome, OptimizeState, Resolution,
+    ResolutionProgress, TableOutcome, TailOutcome, canonical_operation_id, new_operation_id,
+    operation_id_time_ms, operation_request_digest, truncate_detail,
+};
 #[cfg(any(test, feature = "test-util"))]
 pub use serve::read_serving_snapshot_with_display_root;
 pub use serve::{
-    AdmittedServingSnapshot, RootBoundServingSnapshot, ServingBlockedGraph, ServingGraph,
-    ServingPolicy, ServingQuery, ServingSnapshot, acquire_serving_admission,
-    admit_serving_snapshot, cluster_graph_ids, cluster_root_for_graph_uri,
-    read_deployment_serving_snapshot, read_root_bound_serving_snapshot,
+    AdmittedServingSnapshot, ClusterGraphLocation, RootBoundServingSnapshot, ServingBlockedGraph,
+    ServingGraph, ServingPolicy, ServingQuery, ServingSnapshot, acquire_serving_admission,
+    admit_serving_snapshot, admit_serving_snapshot_over, cluster_graph_for_graph_binding,
+    cluster_graph_ids, cluster_graph_ids_with_binding, cluster_root_for_graph_binding,
+    cluster_root_for_graph_uri, read_deployment_serving_snapshot, read_root_bound_serving_snapshot,
     read_root_bound_serving_snapshot_from_storage, read_serving_snapshot,
-    read_serving_snapshot_from_storage, resolve_graph_storage_uri,
+    read_serving_snapshot_from_storage, read_serving_snapshot_with_binding,
+    resolve_graph_storage_uri, resolve_graph_storage_uri_with_binding,
 };
 use store::ClusterStore;
 pub use types::*;
@@ -74,12 +105,87 @@ pub const CLUSTER_RECOVERIES_DIR: &str = "__cluster/recoveries";
 fn store_for(config_dir: &Path, storage_root: Option<&str>) -> Result<ClusterStore, Diagnostic> {
     match storage_root {
         Some(root) => ClusterStore::for_storage_root(root),
-        None => Ok(ClusterStore::for_config_dir(config_dir)),
+        None => ClusterStore::for_config_dir(config_dir),
     }
 }
 
+/// The root a store is selected at, as written: the declared `storage:` text,
+/// else the config directory. A report about a root no store could be opened
+/// at names it by this text.
+fn raw_store_root(config_dir: &Path, storage_root: Option<&str>) -> String {
+    storage_root.map(str::to_owned).unwrap_or_else(|| {
+        std::path::absolute(config_dir)
+            .unwrap_or_else(|_| config_dir.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
+/// The store and the observations of a report: the refusal of a root joins
+/// `diagnostics`, and the report then carries the raw root with no store.
+fn open_store(
+    selected: Result<ClusterStore, Diagnostic>,
+    raw_root: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> (Option<ClusterStore>, StateObservations) {
+    match selected {
+        Ok(store) => {
+            let observations = store.observations();
+            (Some(store), observations)
+        }
+        Err(diagnostic) => {
+            diagnostics.push(diagnostic);
+            (None, StateObservations::unread(raw_root))
+        }
+    }
+}
+
+fn parsed_storage_root(raw: Option<&RawClusterConfig>) -> Option<&str> {
+    raw.and_then(|raw| raw.storage.as_deref())
+        .map(str::trim)
+        .filter(|root| !root.is_empty())
+}
+
+fn store_for_parsed_config(
+    config_dir: &Path,
+    raw: Option<&RawClusterConfig>,
+) -> Result<ClusterStore, Diagnostic> {
+    store_for(config_dir, parsed_storage_root(raw))
+}
+
 pub fn validate_config_dir(config_dir: impl AsRef<Path>) -> ValidateOutput {
-    let mut outcome = load_desired(config_dir.as_ref());
+    let config::CapturedDesired {
+        mut outcome,
+        sources,
+    } = config::capture_desired_source(config_dir.as_ref());
+    if !has_errors(&outcome.diagnostics)
+        && let Some(desired) = &outcome.desired
+    {
+        let mut remaining = deployment::MAX_BUNDLE_BYTES;
+        let inputs = desired.policy_bindings.iter().map(|(address, bindings)| {
+            let source = desired
+                .resource_digests
+                .get(address)
+                .and_then(|digest| sources.get(digest));
+            (address, bindings.as_slice(), source.map(AsRef::as_ref))
+        });
+        for (address, bindings, source) in inputs.clone() {
+            policy_analysis::analyze(
+                address,
+                bindings,
+                source,
+                &mut remaining,
+                &mut outcome.diagnostics,
+            );
+        }
+        if let Err(diagnostic) = policy_analysis::enforce(
+            inputs.map(|(_, bindings, source)| (bindings, source)),
+            None,
+            &BTreeSet::new(),
+        ) {
+            outcome.diagnostics.push(diagnostic);
+        }
+    }
     // This release intentionally tightens the historical permissive URI
     // behavior. Keep the notice on the validate surface (rather than every
     // plan/apply invocation): a valid graph with no bases must make its
@@ -144,6 +250,43 @@ pub async fn plan_config_dir_as(config_dir: impl AsRef<Path>, actor: Option<Stri
         actor,
         None,
         &mut None,
+        None,
+        None,
+    ))
+    .await
+}
+
+/// Plan source files against a separately selected direct storage root.
+/// The source's optional storage declaration is an equality assertion only.
+pub async fn plan_config_dir_at_root_as(
+    config_dir: impl AsRef<Path>,
+    root: &str,
+    actor: Option<String>,
+) -> PlanOutput {
+    Box::pin(plan_config_dir_impl(
+        config_dir.as_ref(),
+        actor,
+        None,
+        &mut None,
+        Some(root),
+        None,
+    ))
+    .await
+}
+
+/// Plan source against a target with provider authority already captured.
+pub async fn plan_config_dir_with_binding_as(
+    config_dir: impl AsRef<Path>,
+    binding: &omnigraph_storage::CapturedStorageBinding,
+    actor: Option<String>,
+) -> PlanOutput {
+    Box::pin(plan_config_dir_impl(
+        config_dir.as_ref(),
+        actor,
+        None,
+        &mut None,
+        Some(binding.uri()),
+        Some(binding),
     ))
     .await
 }
@@ -159,6 +302,8 @@ pub async fn plan_config_dir_authorized(
         None,
         Some(identity),
         &mut authorization,
+        None,
+        None,
     ))
     .await;
     AuthorizedPlanOutput {
@@ -172,23 +317,29 @@ async fn plan_config_dir_impl(
     actor: Option<String>,
     identity: Option<&IdentityAuthorization>,
     authorization: &mut Option<PlanAuthorization>,
+    selected_root: Option<&str>,
+    binding: Option<&omnigraph_storage::CapturedStorageBinding>,
 ) -> PlanOutput {
     let authority = LedgerAuthority::Observed;
-    let captured = config::capture_desired(config_dir);
+    let captured = match selected_root {
+        Some(root) => config::capture_desired_at_root(config_dir, root),
+        None => config::capture_desired(config_dir),
+    };
     let outcome = captured.outcome;
     let mut diagnostics = outcome.diagnostics;
     let storage_root = outcome
         .desired
         .as_ref()
         .and_then(|desired| desired.storage_root.clone());
-    let backend = match store_for(&outcome.config_dir, storage_root.as_deref()) {
-        Ok(backend) => backend,
-        Err(diagnostic) => {
-            diagnostics.push(diagnostic);
-            ClusterStore::for_config_dir(&outcome.config_dir)
-        }
+    let selected_store = match binding {
+        Some(binding) => ClusterStore::for_storage_binding(binding),
+        None => store_for(&outcome.config_dir, storage_root.as_deref()),
     };
-    let mut observations = backend.observations();
+    let raw_root = binding.map_or_else(
+        || raw_store_root(&outcome.config_dir, storage_root.as_deref()),
+        |binding| binding.uri().to_owned(),
+    );
+    let (backend, mut observations) = open_store(selected_store, &raw_root, &mut diagnostics);
 
     let Some(desired) = outcome.desired else {
         return PlanOutput {
@@ -208,23 +359,26 @@ async fn plan_config_dir_impl(
         };
     };
 
-    if has_errors(&diagnostics) {
-        return PlanOutput {
-            ok: false,
-            authority,
-            config_dir: display_path(&desired.config_dir),
-            desired_revision: DesiredRevision {
-                config_digest: Some(desired.config_digest),
-            },
-            input_digest: None,
-            resource_digests: desired.resource_digests,
-            dependencies: desired.dependencies,
-            state_observations: observations,
-            changes: Vec::new(),
-            blast_radius: Vec::new(),
-            diagnostics,
-        };
-    }
+    let backend = match backend {
+        Some(backend) if !has_errors(&diagnostics) => backend,
+        _ => {
+            return PlanOutput {
+                ok: false,
+                authority,
+                config_dir: display_path(&desired.config_dir),
+                desired_revision: DesiredRevision {
+                    config_digest: Some(desired.config_digest),
+                },
+                input_digest: None,
+                resource_digests: desired.resource_digests,
+                dependencies: desired.dependencies,
+                state_observations: observations,
+                changes: Vec::new(),
+                blast_radius: Vec::new(),
+                diagnostics,
+            };
+        }
+    };
 
     backend
         .observe_lock(&mut observations, &mut diagnostics)
@@ -236,7 +390,7 @@ async fn plan_config_dir_impl(
     let mut prior_state: Option<ClusterState> = None;
     let mut prior_cas = None;
     if !has_errors(&diagnostics) {
-        match backend.read_state(&mut observations).await {
+        match backend.read_state_for(&mut observations, gate::PLAN).await {
             Ok(snapshot) => {
                 prior_cas = snapshot.state_cas;
                 if let Some(state) = snapshot.state {
@@ -265,22 +419,23 @@ async fn plan_config_dir_impl(
     } else {
         Vec::new()
     };
-    // The same v2 scope rules govern previews and execution. A refused scope
+    // The same deployment scope rules govern previews and execution. A refused scope
     // is wholly pre-effect; no approval artifact can authorize a removed path.
     let scope_error = prior_state.as_ref().and_then(|state| {
-        if state.version != 2 {
-            return Some(Diagnostic::error(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "convert the stopped cluster ledger to v2 before planning deployments",
-            ));
+        if let Err(error) = gate::ledger(gate::PREFLIGHT, state.version) {
+            return Some(error);
         }
         match &bundle {
             Ok(bundle) => preview_deployment_scope(state, bundle).err(),
             Err(error) => Some(error.clone()),
         }
     });
-    if let Err(error) = annotate_plan_changes(&backend, &mut changes, scope_error.as_ref()) {
+    if let Err(error) = annotate_plan_changes(
+        &backend,
+        prior_state.as_ref(),
+        &mut changes,
+        scope_error.as_ref(),
+    ) {
         diagnostics.push(error);
     }
     if let Some(error) = scope_error {
@@ -290,12 +445,13 @@ async fn plan_config_dir_impl(
     let snapshot = store::StateSnapshot {
         state: prior_state,
         state_cas: prior_cas,
+        version_token: None,
     };
 
     if !has_errors(&diagnostics) {
         if let (Some(identity), Ok(captured)) = (identity, &bundle) {
             match authorization::authorize_candidate(
-                &backend, &desired, captured, &snapshot, &changes, identity, false,
+                &backend, &desired, captured, &snapshot, &changes, identity,
             )
             .await
             {
@@ -314,7 +470,15 @@ async fn plan_config_dir_impl(
             None => DeploymentCaller::storage_owner(actor),
         };
         let preflight = match bundle {
-            Ok(bundle) => preflight_deployment_at(&bundle, &caller, snapshot).await,
+            Ok(bundle) => preflight_deployment_at(
+                &bundle,
+                &caller,
+                snapshot,
+                &backend,
+                Some(&mut diagnostics),
+            )
+            .await
+            .inspect(|_| policy_analysis::captured(&bundle, &mut diagnostics)),
             Err(error) => Err(error),
         };
         match preflight {
@@ -361,25 +525,18 @@ async fn plan_config_dir_impl(
 pub async fn status_config_dir(config_dir: impl AsRef<Path>) -> StatusOutput {
     let parsed = parse_cluster_config(config_dir.as_ref());
     let mut diagnostics = parsed.diagnostics;
-    let storage_root = parsed.raw.as_ref().and_then(|raw| {
-        raw.storage
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| root.trim_end_matches('/').to_string())
-    });
-    let backend = match store_for(&parsed.config_dir, storage_root.as_deref()) {
-        Ok(backend) => backend,
-        Err(diagnostic) => {
-            diagnostics.push(diagnostic);
-            ClusterStore::for_config_dir(&parsed.config_dir)
-        }
-    };
-    let mut observations = backend.observations();
-    backend
-        .observe_lock(&mut observations, &mut diagnostics)
-        .await;
-    warn_pending_recovery_sidecars(&backend, &mut diagnostics).await;
+    let raw_root = raw_store_root(&parsed.config_dir, parsed_storage_root(parsed.raw.as_ref()));
+    let (backend, mut observations) = open_store(
+        store_for_parsed_config(&parsed.config_dir, parsed.raw.as_ref()),
+        &raw_root,
+        &mut diagnostics,
+    );
+    if let Some(backend) = &backend {
+        backend
+            .observe_lock(&mut observations, &mut diagnostics)
+            .await;
+        warn_pending_recovery_sidecars(backend, &mut diagnostics).await;
+    }
 
     let mut resource_digests = BTreeMap::new();
     let mut resource_statuses = BTreeMap::new();
@@ -387,14 +544,14 @@ pub async fn status_config_dir(config_dir: impl AsRef<Path>) -> StatusOutput {
 
     if let Some(raw) = parsed.raw.as_ref() {
         let _settings = validate_cluster_header(raw, &mut diagnostics);
-        if !has_errors(&diagnostics) {
+        if let (Some(backend), false) = (&backend, has_errors(&diagnostics)) {
             match backend.read_state(&mut observations).await {
                 Ok(snapshot) => {
                     if let Some(state) = snapshot.state {
                         // Read-only point-in-time catalog check: report the
                         // findings as diagnostics. Status never rewrites the
                         // achieved revision or adopts observed graph state.
-                        for (address, finding) in verify_catalog_payloads(&backend, &state).await {
+                        for (address, finding) in verify_catalog_payloads(backend, &state).await {
                             diagnostics.push(payload_finding_diagnostic(&address, &finding));
                         }
                         resource_digests = state_resource_digests(&state);
@@ -430,26 +587,17 @@ pub async fn force_unlock_config_dir(
 ) -> ForceUnlockOutput {
     let parsed = parse_cluster_config(config_dir.as_ref());
     let mut diagnostics = parsed.diagnostics;
-    let storage_root = parsed.raw.as_ref().and_then(|raw| {
-        raw.storage
-            .as_deref()
-            .map(str::trim)
-            .filter(|root| !root.is_empty())
-            .map(|root| root.trim_end_matches('/').to_string())
-    });
-    let backend = match store_for(&parsed.config_dir, storage_root.as_deref()) {
-        Ok(backend) => backend,
-        Err(diagnostic) => {
-            diagnostics.push(diagnostic);
-            ClusterStore::for_config_dir(&parsed.config_dir)
-        }
-    };
-    let mut observations = backend.observations();
+    let raw_root = raw_store_root(&parsed.config_dir, parsed_storage_root(parsed.raw.as_ref()));
+    let (backend, mut observations) = open_store(
+        store_for_parsed_config(&parsed.config_dir, parsed.raw.as_ref()),
+        &raw_root,
+        &mut diagnostics,
+    );
     let mut lock_removed = false;
 
     if let Some(raw) = parsed.raw.as_ref() {
         let _settings = validate_cluster_header(raw, &mut diagnostics);
-        if !has_errors(&diagnostics) {
+        if let (Some(backend), false) = (&backend, has_errors(&diagnostics)) {
             match backend
                 .force_unlock(lock_id.as_ref(), &mut observations)
                 .await
@@ -472,40 +620,86 @@ pub async fn force_unlock_config_dir(
 /// Inspect the current catalog and graph observations without changing authority.
 /// The ledger bytes, revision and ownership lock remain untouched.
 pub async fn observe_config_dir(config_dir: impl AsRef<Path>) -> StateSyncOutput {
-    let outcome = load_desired(config_dir.as_ref());
+    observe_desired(load_desired(config_dir.as_ref()), None).await
+}
+
+/// Observe the selected direct root using local source solely as desired input.
+pub async fn observe_config_dir_at_root(
+    config_dir: impl AsRef<Path>,
+    root: &str,
+) -> StateSyncOutput {
+    observe_desired(
+        config::capture_desired_at_root(config_dir.as_ref(), root).outcome,
+        None,
+    )
+    .await
+}
+
+/// Observe the selected root using its captured provider authority.
+pub async fn observe_config_dir_with_binding(
+    config_dir: impl AsRef<Path>,
+    binding: &omnigraph_storage::CapturedStorageBinding,
+) -> StateSyncOutput {
+    observe_desired(
+        config::capture_desired_at_root(config_dir.as_ref(), binding.uri()).outcome,
+        Some(binding),
+    )
+    .await
+}
+
+async fn observe_desired(
+    outcome: LoadOutcome,
+    binding: Option<&omnigraph_storage::CapturedStorageBinding>,
+) -> StateSyncOutput {
     let mut diagnostics = outcome.diagnostics;
-    let backend = match store_for(
-        &outcome.config_dir,
-        outcome
-            .desired
-            .as_ref()
-            .and_then(|desired| desired.storage_root.as_deref()),
-    ) {
-        Ok(backend) => backend,
-        Err(diagnostic) => {
-            diagnostics.push(diagnostic);
-            ClusterStore::for_config_dir(&outcome.config_dir)
-        }
+    let source_store = || {
+        store_for(
+            &outcome.config_dir,
+            outcome
+                .desired
+                .as_ref()
+                .and_then(|desired| desired.storage_root.as_deref()),
+        )
     };
-    let mut observations = backend.observations();
-    backend
-        .observe_lock(&mut observations, &mut diagnostics)
-        .await;
-    warn_pending_recovery_sidecars(&backend, &mut diagnostics).await;
-    let mut state = if has_errors(&diagnostics) {
-        None
-    } else {
-        match backend.read_state(&mut observations).await {
+    let raw_root = binding.map_or_else(
+        || {
+            raw_store_root(
+                &outcome.config_dir,
+                outcome
+                    .desired
+                    .as_ref()
+                    .and_then(|desired| desired.storage_root.as_deref()),
+            )
+        },
+        |binding| binding.uri().to_owned(),
+    );
+    let (backend, mut observations) = open_store(
+        binding
+            .map(ClusterStore::for_storage_binding)
+            .unwrap_or_else(source_store),
+        &raw_root,
+        &mut diagnostics,
+    );
+    if let (Some(backend), false) = (&backend, has_errors(&diagnostics)) {
+        backend
+            .observe_lock(&mut observations, &mut diagnostics)
+            .await;
+        warn_pending_recovery_sidecars(backend, &mut diagnostics).await;
+    }
+    let mut state = match backend.as_ref().filter(|_| !has_errors(&diagnostics)) {
+        None => None,
+        Some(backend) => match backend
+            .read_state_for(&mut observations, gate::OBSERVE)
+            .await
+        {
             Ok(snapshot) => match snapshot.state {
-                Some(state) if state.version == 2 => Some(state),
-                Some(_) => {
-                    diagnostics.push(Diagnostic::error(
-                        "ledger_upgrade_required",
-                        CLUSTER_STATE_FILE,
-                        "convert the stopped cluster ledger to v2 before observing its graphs",
-                    ));
-                    None
-                }
+                Some(state) => match gate::ledger(gate::LIVE, state.version) {
+                    Ok(_) => Some(state),
+                    Err(error) => {
+                        diagnostics.push(error);
+                        None
+                    }
+                },
                 None => {
                     diagnostics.push(Diagnostic::error(
                         "state_missing",
@@ -519,11 +713,11 @@ pub async fn observe_config_dir(config_dir: impl AsRef<Path>) -> StateSyncOutput
                 diagnostics.push(diagnostic);
                 None
             }
-        }
+        },
     };
-    if let Some(state) = state.as_mut() {
+    if let (Some(state), Some(backend)) = (state.as_mut(), backend.as_ref()) {
         if validate_state_graph_resource_digests(state, &mut diagnostics) {
-            for (address, finding) in verify_catalog_payloads(&backend, state).await {
+            for (address, finding) in verify_catalog_payloads(backend, state).await {
                 diagnostics.push(payload_finding_diagnostic(&address, &finding));
                 let (status, code, message) = match finding {
                     PayloadFinding::Missing => (
@@ -543,7 +737,7 @@ pub async fn observe_config_dir(config_dir: impl AsRef<Path>) -> StateSyncOutput
                 set_resource_status(state, &address, status, code, &message);
             }
             if let Some(desired) = outcome.desired {
-                if observe_declared_graphs(&desired, &backend, state).await > 0 {
+                if observe_declared_graphs(&desired, backend, state).await > 0 {
                     diagnostics.push(Diagnostic::error(
                         "graph_observation_error",
                         CLUSTER_GRAPHS_DIR,
@@ -573,8 +767,22 @@ pub async fn observe_config_dir(config_dir: impl AsRef<Path>) -> StateSyncOutput
 }
 
 async fn warn_pending_recovery_sidecars(backend: &ClusterStore, diagnostics: &mut Vec<Diagnostic>) {
-    for location in backend.list_recovery_sidecar_locations(diagnostics).await {
-        diagnostics.push(Diagnostic::warning("legacy_recovery_pending", location, "legacy recovery evidence must be resolved before explicit ledger conversion; this build never sweeps or adopts it"));
+    let locations = match backend.list_recovery_sidecar_locations().await {
+        Ok(locations) => locations,
+        Err(error) => {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                ..error
+            });
+            return;
+        }
+    };
+    for location in locations {
+        diagnostics.push(Diagnostic::warning(
+            "legacy_recovery_pending",
+            location,
+            "resolve the recovery evidence with the build that wrote it before applying changes",
+        ));
     }
 }
 
@@ -609,7 +817,10 @@ async fn verify_catalog_payloads(
             }
             Ok(None) => findings.push((address.clone(), PayloadFinding::Missing)),
             Err(err) => {
-                findings.push((address.clone(), PayloadFinding::ReadError(err)));
+                findings.push((
+                    address.clone(),
+                    PayloadFinding::ReadError(format!("could not read catalog payload: {err}")),
+                ));
             }
         }
     }
@@ -621,13 +832,13 @@ fn payload_finding_diagnostic(address: &str, finding: &PayloadFinding) -> Diagno
         PayloadFinding::Missing => Diagnostic::warning(
             "catalog_payload_missing",
             address,
-            "catalog payload blob is missing; re-run `cluster apply` to republish",
+            "catalog payload blob is missing; restore the authoritative payload matching its recorded digest",
         ),
         PayloadFinding::Mismatch { actual_digest } => Diagnostic::warning(
             "catalog_payload_mismatch",
             address,
             format!(
-                "catalog payload blob does not match the recorded digest (actual sha256:{actual_digest}); re-run `cluster apply` to republish"
+                "catalog payload blob does not match the recorded digest (actual sha256:{actual_digest}); restore the authoritative payload matching its recorded digest"
             ),
         ),
         // An unverifiable blob must not report healthy.

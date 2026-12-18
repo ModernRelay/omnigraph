@@ -44,7 +44,7 @@ load_target    = { load_kind ~ ":" ~ type_name }
 load_kind      = @{ ("node" | "edge") ~ !(ASCII_ALPHANUMERIC | "_") }
 load_option    = { load_mode | load_delimiter | load_header | load_columns }
 load_mode      = { kw_mode ~ load_mode_name }
-load_mode_name = @{ ("overwrite" | "append" | "merge") ~ !(ASCII_ALPHANUMERIC | "_") }
+load_mode_name = @{ ident }
 load_delimiter = { kw_delimiter ~ string_lit }
 load_header    = { kw_header }
 load_columns   = { kw_columns ~ "(" ~ ident ~ ("," ~ ident)* ~ ")" }
@@ -54,7 +54,10 @@ kw_mode      = @{ "mode" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_delimiter = @{ "delimiter" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_header    = @{ "header" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_columns   = @{ "columns" ~ !(ASCII_ALPHANUMERIC | "_") }
-branch_create = { kw_create ~ branch_name ~ (kw_from ~ branch_name)? }
+branch_create = { kw_create ~ branch_name ~ (kw_from ~ (create_from_commit | branch_name))? }
+// `from commit "<id>"`: the new branch starts at that graph commit. A bare
+// `commit` with no quoted id after it names a branch called `commit`.
+create_from_commit = { kw_commit ~ string_lit }
 branch_delete = { kw_delete ~ branch_name }
 branch_merge  = { kw_merge ~ branch_name ~ (kw_into ~ branch_name)? ~ (as_commit_clause | dry_run_clause)? }
 branch_list   = { kw_list }
@@ -126,7 +129,8 @@ read_query_body = {
 }
 
 mutation_stmt = { insert_stmt | update_stmt | delete_stmt }
-insert_stmt = { "insert" ~ type_name ~ "{" ~ mutation_assignment+ ~ "}" }
+insert_stmt = { insert_mode ~ type_name ~ "{" ~ mutation_assignment+ ~ "}" }
+insert_mode = @{ ("insert" | "upsert" | "replace") ~ !(ASCII_ALPHANUMERIC | "_") }
 update_stmt = { "update" ~ type_name ~ "set" ~ "{" ~ mutation_assignment+ ~ "}" ~ "where" ~ mutation_predicate }
 delete_stmt = { "delete" ~ type_name ~ "where" ~ mutation_predicate }
 mutation_assignment = { ident ~ ":" ~ expr ~ ","? }
@@ -260,12 +264,15 @@ edge_ident = @{ !reserved ~ (ASCII_ALPHA_LOWER | "_") ~ (ASCII_ALPHANUMERIC | "_
 type_name = @{ "@"? ~ ASCII_ALPHA_UPPER ~ (ASCII_ALPHANUMERIC | "_")* }
 ident = @{ (ASCII_ALPHA_LOWER | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 
-literal = { list_lit | datetime_lit | date_lit | string_lit | float_lit | integer | bool_lit }
+// A number literal may carry a leading minus; `integer` has none, so a count
+// (`limit`, `{min,max}` bounds, `Vector(N)`, a setting value) stays unsigned.
+literal = { list_lit | datetime_lit | date_lit | string_lit | float_lit | int_lit | bool_lit }
 date_lit = { "date" ~ "(" ~ string_lit ~ ")" }
 datetime_lit = { "datetime" ~ "(" ~ string_lit ~ ")" }
 list_lit = { "[" ~ (literal ~ ("," ~ literal)*)? ~ "]" }
 string_lit = @{ "\"" ~ string_char* ~ "\"" }
 string_char = @{ !("\"" | "\\") ~ ANY | "\\" ~ ANY }
-float_lit = @{ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
+float_lit = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
+int_lit = @{ "-"? ~ ASCII_DIGIT+ }
 integer = @{ ASCII_DIGIT+ }
 bool_lit = @{ ("true" | "false") ~ !(ASCII_ALPHANUMERIC | "_") }

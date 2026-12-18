@@ -7,7 +7,7 @@ implementation: not-started
 authors:
   - azimafroozeh
 created: 2026-10-12
-updated: 2026-10-18
+updated: 2026-12-18
 discussion: null
 supersedes: []
 superseded_by: []
@@ -20,6 +20,11 @@ blocked_on:
 > A term set in ***bold italics*** is being defined at that exact spot.
 
 ## Summary
+
+This is an independent proposal. [Polymorphic types: interfaces, unions and polymorphic edges](2026-10-07-polymorphic-types.md)
+can start with read-only bindings on the existing string identity. The
+packed layout below would require its own compatibility and migration
+decision. The two proposals do not implicitly enable one another.
 
 Every node and every edge row gets its identity from the engine instead of
 from the user. The identity column `__id` (`id` on legacy-vintage graphs)
@@ -52,13 +57,9 @@ properties (`loader/mod.rs`) for a keyed type, a minted ULID for an unkeyed
 one. The string is unique inside one table and nowhere else: `Person "acme"`
 and `Organization "acme"` are two legal nodes. An edge column holds the bare
 string and relies on the edge declaration to say which table it means. That
-works as long as every edge side names exactly one type, and it is why the
-polymorphic types RFC ([2026-10-07-polymorphic-types](2026-10-07-polymorphic-types.md))
-had to add a tag column, a metadata-only migration to put the tag on existing
-tables, a rule for images from before the tag, and a refusal to generalize
-keyed edges whose ids were derived without a type. Its prototype found four
-defects (P1, P2, P4, P6) that were all one shape: a code path compared bare
-ids where the pair was needed.
+works as long as every side names one concrete type. The polymorphism
+proposal instead explores type tags for abstract endpoints, with explicit
+validation of legacy rows and a refusal of abstract endpoint key positions.
 
 The string also sits in the hot path. Every join, dedup, cycle check,
 anti-join and traversal frontier compares and hashes strings, and the graph
@@ -99,8 +100,8 @@ and it introduces the first consumer of the distributed sequence.
   `$e.@src` and `$e.@dst` render the endpoint node's public address: its key
   for a keyed node, or `Type:number` for an unkeyed one. Filtering these
   pseudo-properties resolves the address against the captured schema and
-  compares typed identities. A multi-member endpoint requires the typed form
-  from the polymorphic RFC; a bare key cannot select an arbitrary member.
+  compares typed identities. An abstract endpoint requires a typed reference even
+  with one current member. A bare key cannot select an arbitrary member.
 - Result ordering tie-breaks, `@type` ordering and dedup are unchanged in
   meaning. Rows that tie on every sort key now tie-break on the packed
   reference, so a result's order within ties may differ from the string
@@ -449,9 +450,10 @@ each image's captured contract for endpoint rendering.
 A branch cannot be created at a pre-identity snapshot, and merge refuses any
 source, target or merge base at the old identity format. Writes to such a
 snapshot refuse; they do not perform an implicit upgrade. The offline route
-above upgrades current main only. Historical abstract bindings remain the
-polymorphic RFC's explicit refusal. These admission checks apply before
-staging and leave read-only history accessible.
+above upgrades current main only. This proposal refuses historical abstract
+bindings that cross its identity boundary until it can decode both formats
+at their recorded commits. These checks apply before staging and leave
+compatible read-only history accessible.
 
 ## Invariants
 
@@ -509,7 +511,7 @@ lock presented as fencing (the sequence RFC's conditional put is the fence).
 
 | Alternative | Reason not selected |
 |---|---|
-| Keep the string key as identity and add a type tag column on polymorphic edge sides (the polymorphic RFC's original storage design) | The minus-one-mechanism design. Two identity rules, bare id and pair, chosen per site by context; the prototype's P1, P2, P4 and P6 are four sites that chose wrong. Strings stay in the hot path. The tag's migration needs an unproven constant-column `Operation::Merge`, a historical-image rule and a keyed-edge refusal |
+| Keep the string key as identity and add a type tag column on polymorphic edge sides (the polymorphism proposal) | The minus-one-mechanism design. Two identity rules, bare id and pair, chosen per site by context; the prototype's P1, P2, P4 and P6 are four sites that chose wrong. Strings stay in the hot path. A nullable tag still needs a proof of legacy provenance or a detached rewrite, a historical-image rule and a keyed-edge refusal |
 | Globally unique user keys | Breaks two legal nodes with the same key in two types; rewrites every key users chose |
 | A type-name prefix in the id string, `"Person:acme"` | Stringly typed; a rename rewrites every row; every consumer parses |
 | Two columns per endpoint, type and id | Same information, pairing by convention; a type-only filter needs a second indexed column; nothing it does that one packed value does not |
@@ -593,7 +595,7 @@ Surfaces surveyed: `physical_table_schema`, `SystemFieldRole`,
 `canonical_key_id`, the ULID mint in the loader, `TypeIndex`, the merge row
 outcome classification in `exec/merge.rs`, `ChangeEndpointsOutput`,
 `system_column_upgrade.rs`, Lance 11 scalar indexes on `UInt64` as probed by
-the polymorphic RFC.
+the [October experiments](https://github.com/ragnorc/omnigraph/blob/24b60eba9e37e50c7f6af6d2d416a4d072b5b320/docs/rfcs/2026-10-07-polymorphic-types.md#code-validation).
 
 ## Rollout
 
@@ -615,9 +617,8 @@ phase 3.
 - **Exposing keyed `__id`.** The numeric field is admitted only for unkeyed
   rows in this version. Azim decides any future keyed-row preservation
   contract, including natural-key conflicts, before admitting it.
-- **Global ordinal space for the graph index.** Deferred to the polymorphic
-  RFC's later phase, whose authors own that decision; this RFC keeps per-type
-  dense spaces.
+- **Global ordinal space for the graph index.** Deferred until typed graph-index
+  acceleration is proposed. This RFC keeps per-type dense spaces.
 
 ## Decision log
 
@@ -635,3 +636,7 @@ Recorded the group-commit admission rule for allocated ids.
 
 2026-10-18: a handle parses at its last `:`, so qualified names from Schema
 namespaces fit, and a namespace move respells handles as any rename does.
+
+
+2026-12-18. Separate the integer identity decision from the GQ 3
+polymorphism proposal. Clarify the independent history and migration gates.

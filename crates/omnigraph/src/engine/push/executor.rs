@@ -176,6 +176,7 @@ fn require_push_node(node: &PhysicalNode) -> Result<()> {
         | PhysicalNode::HydrateColumns { .. }
         | PhysicalNode::Limit { .. }
         | PhysicalNode::CsvSource { .. }
+        | PhysicalNode::DeltaSource { .. }
         | PhysicalNode::Validate { .. }
         | PhysicalNode::FragmentWrite { .. }) => Err(ExecError::internal(format!(
             "`{}` is a read node; the engine's runner executes it, not the push pipeline",
@@ -394,10 +395,18 @@ pub async fn build(plan: &PhysicalPlan, ctx: &ExecContext) -> Result<Pipeline> {
     };
     let mut drained = HashMap::new();
     for spec in &specs {
-        let PipelineSink::Node(sink) = spec.sink else {
-            return Err(ExecError::internal(
-                "only the last pipeline feeds the consumer".to_string(),
-            ));
+        let sink = match spec.sink {
+            PipelineSink::Node(sink) => sink,
+            PipelineSink::Consumer => {
+                return Err(ExecError::internal(
+                    "only the last pipeline feeds the consumer".to_string(),
+                ));
+            }
+            PipelineSink::Breaker(id) => {
+                return Err(ExecError::internal(format!(
+                    "physical node {id} holds its whole input; the push executor drains only build sides"
+                )));
+            }
         };
         let spec_source = source(plan, ctx, &spec.source, &mut drained).await?;
         let schema = spec_source.schema();
@@ -414,7 +423,6 @@ pub async fn build(plan: &PhysicalPlan, ctx: &ExecContext) -> Result<Pipeline> {
     Ok(Pipeline::new(root_source, operators, ctx.targets.rows))
 }
 
-/// Build and drive `plan` into `sink`.
 pub async fn run(plan: &PhysicalPlan, ctx: &ExecContext, sink: &mut dyn Sink) -> Result<()> {
     build(plan, ctx).await?.drain(sink).await
 }

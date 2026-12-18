@@ -18,10 +18,13 @@ use crate::operation::TableRef;
 use crate::physical::{PhysicalNode, PhysicalPlan};
 use crate::source::{MemorySource, NodeTypeSpec};
 
+#[path = "../../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
+
 const SCHEMA: &str = r#"
 node Doc {
     slug: String @key
-    title: String
+    title: String @index
     year: I64
     open: Bool
     rank: I32?
@@ -61,7 +64,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(query: &str, params: &[(&str, Literal)]) -> Self {
-        let catalog = build_catalog(&parse_schema(SCHEMA).unwrap()).unwrap();
+        Self::with_schema(SCHEMA, query, params)
+    }
+
+    fn with_schema(schema: &str, query: &str, params: &[(&str, Literal)]) -> Self {
+        let catalog = build_catalog(&parse_schema(schema).unwrap()).unwrap();
         let decl = omnigraph_compiler::find_named_query(query, "q").unwrap();
         let checked = CheckedRead::check(&catalog, &decl).unwrap();
         let ir = omnigraph_compiler::lower_query(&catalog, checked.query()).unwrap();
@@ -141,7 +148,6 @@ impl Fixture {
         accept(plan, &input, derivation)
     }
 
-    /// The check that refuses `plan`, which must be refused.
     fn refused(&self, plan: PhysicalPlan) -> (&'static str, String) {
         match self.accept(plan) {
             Err(ValidationError::Violated { check, detail }) => (check, detail),
@@ -177,6 +183,71 @@ fn filtered() -> Fixture {
 
 fn ranked() -> Fixture {
     Fixture::new(RANKED, &[("q", Literal::String("graph".into()))])
+}
+
+#[test]
+fn stored_writer_specimens() {
+    use omnigraph_formats::engine;
+
+    let fixture = filtered();
+    let accepted = fixture.accept(fixture.plan()).unwrap().bind(ValueTable {
+        params: Arc::new(fixture.params.clone()),
+        ..ValueTable::default()
+    });
+    let input = format!("Schema {SCHEMA} with table versions 1, min = 2001 and {FILTERED}");
+    let check = |id: &str, version: u32, bytes: &[u8], expected: &str| {
+        let original = specimen::specimen(
+            id,
+            version,
+            "body.json",
+            bytes,
+            specimen::Description {
+                input: &input,
+                expected,
+                varying: "none",
+            },
+        );
+        assert_eq!(bytes, original, "{id} writer changed");
+        original
+    };
+    let bound = check(
+        engine::bound::FORMAT.id,
+        crate::bound::BOUND_PLAN_VERSION,
+        &serde_json::to_vec(accepted.bound()).unwrap(),
+        "The decoded physical plan and its bound minimum year equal the accepted plan",
+    );
+    assert_eq!(
+        &serde_json::from_slice::<BoundPlan>(&bound).unwrap(),
+        accepted.bound()
+    );
+
+    // Rules and semantics are carried by the replay envelope. Capture the
+    // whole carrier for each version so replay exercises the production gates.
+    let envelope = ReplayEnvelope::new(
+        FILTERED,
+        "q",
+        accepted.bound().clone(),
+        accepted.evidence(),
+        catalog_digest(&fixture.catalog),
+    );
+    let encoded = envelope.to_bytes();
+    for (id, version) in [
+        (engine::replay::FORMAT.id, envelope.replay_version),
+        (engine::rules::FORMAT.id, envelope.rules_version),
+        (engine::semantics::FORMAT.id, envelope.semantics_version),
+    ] {
+        let original = check(
+            id,
+            version,
+            &encoded,
+            "Replay accepts the same filtered plan and values in the exact subset",
+        );
+        let decoded = decode_replay(&original, ValidationLimits::DEFAULT).unwrap();
+        assert_eq!(decoded, envelope);
+        let replayed = accept_replay(decoded, &fixture.input()).unwrap();
+        assert_eq!(replayed.evidence().scope(), ValidationScope::ExactSubset);
+        assert_eq!(replayed.bound(), accepted.bound());
+    }
 }
 
 #[test]
@@ -330,7 +401,6 @@ fn a_dropped_conjunct_fails_predicate_retention() {
     assert_eq!(check, "predicate retention", "{detail}");
 }
 
-/// The strategy of every block of `plan` set to `strategy`.
 fn relabel_blocks(plan: &mut PhysicalPlan, strategy: crate::AntiJoinStrategy) {
     for id in node_ids(plan, |node| matches!(node, PhysicalNode::AntiJoin { .. })) {
         if let Some(PhysicalNode::AntiJoin {
@@ -1017,7 +1087,6 @@ fn nearest() -> Fixture {
     )
 }
 
-/// The ranked scan of `plan` and its access, mutably.
 fn ranked_access(plan: &mut PhysicalPlan) -> &mut crate::physical::RankedAccess {
     let id = node_ids(plan, |node| node.ranked().is_some())[0];
     match plan.node_mut(id) {
@@ -1395,5 +1464,124 @@ fn a_distinct_return_sorts_its_groups() {
             .accept(fixture.plan())
             .unwrap_or_else(|error| panic!("{query}: {error:?}"));
         assert_eq!(accepted.scope(), ValidationScope::InvariantsOnly, "{query}");
+    }
+}
+
+/// A full-text call reads its property's index segment, which carries the
+/// analyzer: planning refuses an absent one with the typed conflict (for a
+/// search filter and for a bm25 order alike), and acceptance refuses a plan
+/// that records no coverage, or an absent one, for a call it makes.
+#[test]
+fn a_full_text_call_needs_a_recorded_index_segment() {
+    use crate::source::FullTextCoverage;
+    let search = r#"query q($q: String) {
+    match { $d: Doc search($d.title, $q) }
+    return { $d.slug }
+}"#;
+    let inherited = r#"query q($q: String) {
+    match { $d: Doc not { $d cites $x search($d.title, $q) } }
+    return { $d.slug }
+}"#;
+    let nested = r#"query q($q: String) {
+    match {
+        $p: Doc
+        not {
+            $p cites $d
+            not { $d cites $x search($d.title, $q) }
+        }
+    }
+    return { $p.slug }
+}"#;
+    for query in [search, RANKED, inherited, nested] {
+        let mut fixture = Fixture::new(query, &[("q", Literal::String("graph".into()))]);
+        fixture.source = std::mem::take(&mut fixture.source).with_full_text_coverage(
+            "node:Doc",
+            "title",
+            FullTextCoverage::Absent,
+        );
+        match crate::gate::plan_traced(&fixture.ir, &fixture.source, &BOUNDS, false).err() {
+            Some(crate::gate::Unrouted::FullTextIndexRequired { index }) => {
+                assert_eq!(index, "Doc.title", "{query}")
+            }
+            other => panic!("{query}: an absent index plans: {other:?}"),
+        }
+    }
+
+    let fixture = Fixture::new(search, &[("q", Literal::String("graph".into()))]);
+    let plan = fixture.plan();
+    let key = crate::physical::Assumptions::full_text_key("node:Doc", "title");
+    assert_eq!(
+        plan.assumptions().full_text.get(&key),
+        Some(&FullTextCoverage::Partial),
+        "planning records the coverage a search filter reads"
+    );
+    fixture
+        .accept(plan.clone())
+        .expect("a recorded segment is accepted");
+    for recorded in [None, Some(FullTextCoverage::Absent)] {
+        let mut edited = plan.clone();
+        let mut assumptions = edited.assumptions().clone();
+        match recorded {
+            None => assumptions.full_text.remove(&key),
+            Some(coverage) => assumptions.full_text.insert(key.clone(), coverage),
+        };
+        edited.set_assumptions(assumptions);
+        let (check, detail) = fixture.refused(edited);
+        assert_eq!(check, "prerequisite", "{recorded:?}: {detail}");
+        assert!(detail.contains("Doc.title"), "{detail}");
+    }
+
+    // Sibling blocks have independent local bindings. Each `$d.title`
+    // needs its own type's coverage, even when the other sibling has it.
+    let schema = format!(
+        "{SCHEMA}\nnode Note {{ slug: String @key title: String @index }}\nedge Annotates: Doc -> Note"
+    );
+    let query = r#"query q($q: String) {
+    match {
+        $p: Doc
+        not { $d: Doc $p cites $d search($d.title, $q) }
+        not { $d: Note $p annotates $d search($d.title, $q) }
+    }
+    return { $p.slug }
+}"#;
+    let mut fixture =
+        Fixture::with_schema(&schema, query, &[("q", Literal::String("graph".into()))]);
+    fixture.source = std::mem::take(&mut fixture.source).with_edge_version("Annotates", 1);
+    let plan = fixture.plan();
+    fixture
+        .accept(plan.clone())
+        .expect("both sibling blocks' recorded segments are accepted");
+    for type_name in ["Doc", "Note"] {
+        let type_key = format!("node:{type_name}");
+        let key = crate::physical::Assumptions::full_text_key(&type_key, "title");
+        let index = format!("{type_name}.title");
+        for recorded in [None, Some(FullTextCoverage::Absent)] {
+            let mut edited = plan.clone();
+            let mut assumptions = edited.assumptions().clone();
+            match recorded {
+                None => assumptions.full_text.remove(&key),
+                Some(coverage) => assumptions.full_text.insert(key.clone(), coverage),
+            };
+            edited.set_assumptions(assumptions);
+            let (check, detail) = fixture.refused(edited);
+            assert_eq!(check, "prerequisite", "{index}: {recorded:?}: {detail}");
+            assert!(detail.contains(&index), "{detail}");
+        }
+        fixture.source = std::mem::take(&mut fixture.source).with_full_text_coverage(
+            &type_key,
+            "title",
+            FullTextCoverage::Absent,
+        );
+        match crate::gate::plan_traced(&fixture.ir, &fixture.source, &BOUNDS, false).err() {
+            Some(crate::gate::Unrouted::FullTextIndexRequired { index: refused }) => {
+                assert_eq!(refused, index)
+            }
+            other => panic!("{index}: an absent sibling's index plans: {other:?}"),
+        }
+        fixture.source = std::mem::take(&mut fixture.source).with_full_text_coverage(
+            &type_key,
+            "title",
+            FullTextCoverage::Partial,
+        );
     }
 }

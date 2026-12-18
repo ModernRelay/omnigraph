@@ -66,6 +66,7 @@ mod fts_compat_tests {
                 &[IndexBuildSpec::FullText {
                     column: "body".into(),
                 }],
+                &crate::table_store::MaintenanceBudget::default(),
             )
             .await
             .unwrap();
@@ -112,11 +113,20 @@ mod fts_compat_tests {
         verify_index(&cloud_reader, &index).await.unwrap();
         let cold = tracked_store.io_stats_incremental();
         let methods: Vec<_> = cold.requests.iter().map(|request| request.method).collect();
-        assert_eq!(
-            methods,
-            vec!["get_opts", "get_ranges"],
-            "HEAD then payload GET"
-        );
+        // Lance labels get_opts with its HEAD flag separately from a payload
+        // read. The second request must span exactly the validated extent.
+        assert_eq!(methods, vec!["head", "get_opts"], "HEAD then payload GET");
+        let certificate_bytes = index
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|file| file.path == CERTIFICATE_FILE)
+            .unwrap()
+            .size_bytes;
+        assert_eq!(cold.requests[0].range, None);
+        assert_eq!(cold.requests[1].range, Some(0..certificate_bytes));
+        assert!(cold.requests.iter().all(|request| request.path == path));
         verify_index(&cloud_reader, &index).await.unwrap();
         assert!(tracked_store.io_stats_incremental().requests.is_empty());
 
@@ -146,16 +156,12 @@ mod fts_compat_tests {
             &mut dataset,
             "certificate-clone",
             version,
+            None,
         )
         .await
         .unwrap();
-        let mut cloned =
-            // forbidden-api-allow: test-only same-session clone proves certificate ownership cannot alias by UUID.
-            lance::dataset::builder::DatasetBuilder::from_uri(clone_uri.to_str().unwrap())
-                .with_session(dataset.session())
-                .load()
-                .await
-                .unwrap();
+        let mut cloned = dataset.checkout_branch("certificate-clone").await.unwrap();
+        assert_ne!(cloned.uri(), dataset.uri());
         let clone_index = cloned.load_indices().await.unwrap()[0].clone();
         assert_eq!(clone_index.uuid, index.uuid);
         assert!(Arc::ptr_eq(&cloned.session(), &dataset.session()));
@@ -240,239 +246,11 @@ mod fts_compat_tests {
             verify_index(&cold, &index).await,
             Err(OmniError::FullTextIndexRebuildRequired { .. })
         ));
-        // forbidden-api-allow: test-only cold clone must observe deletion at its source-owned certificate path.
-        let cold_clone = Dataset::open(clone_uri.to_str().unwrap()).await.unwrap();
+        let cold_clone = cold.checkout_branch("certificate-clone").await.unwrap();
         assert!(matches!(
             verify_index(&cold_clone, &clone_index).await,
             Err(OmniError::FullTextIndexRebuildRequired { .. })
         ));
-    }
-}
-
-mod branch_control_tests {
-    #[cfg(feature = "failpoints")]
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
-    use arrow_schema::{DataType, Field, Schema};
-    use lance::Dataset;
-    #[cfg(feature = "failpoints")]
-    use lance::dataset::refs::branch_contents_path;
-    use lance::dataset::{WriteMode, WriteParams};
-
-    use crate::branch_control::*;
-    #[cfg(feature = "failpoints")]
-    use crate::error::OmniError;
-
-    async fn test_dataset(dir: &tempfile::TempDir) -> Dataset {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(vec![1]))],
-        )
-        .unwrap();
-        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        let path = dir.path().to_str().unwrap().replace('\\', "/");
-        let path_prefix = if path.starts_with('/') { "" } else { "/" };
-        let uri = format!("file-object-store://{path_prefix}{path}");
-        // forbidden-api-allow: test-only raw Lance fixture for native branch-control truth cells
-        Dataset::write(
-            reader,
-            &uri,
-            Some(WriteParams {
-                mode: WriteMode::Create,
-                auto_cleanup: None,
-                skip_auto_cleanup: true,
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap()
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn retire_classifies_durable_metadata_after_lost_ack_and_retries() {
-        let _scenario = crate::seams::FailScenario::setup();
-        let dir = tempfile::tempdir().unwrap();
-        let mut dataset = test_dataset(&dir).await;
-        let version = dataset.version().version;
-        dataset
-            .create_branch("feature", version, None)
-            .await
-            .unwrap();
-        let mut metadata = HashMap::new();
-        metadata.insert("external".to_string(), "preserved".to_string());
-        dataset
-            .branches()
-            .replace_metadata("feature", metadata)
-            .await
-            .unwrap();
-        let original = dataset.branches().get("feature").await.unwrap();
-        {
-            let _lost_ack = BRANCH_DELETE_POST_NATIVE.fire_always();
-            retire_branch_recoverably(&dataset, "feature", &original.identifier)
-                .await
-                .unwrap();
-        }
-        let retired = archived_manifest_branch(&dataset, "feature")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(retired.identifier, original.identifier);
-        assert_eq!(
-            retired.metadata.get("external").map(String::as_str),
-            Some("preserved")
-        );
-        assert!(!manifest_branch_is_live("feature", &retired).unwrap());
-        assert!(
-            !list_branch_contents(&dataset)
-                .await
-                .unwrap()
-                .contains_key("feature")
-        );
-        assert!(
-            !list_live_manifest_branch_contents(&dataset)
-                .await
-                .unwrap()
-                .contains_key("feature")
-        );
-        assert!(matches!(
-            get_live_manifest_branch_contents(&dataset, "feature").await,
-            Err(OmniError::BranchNotFound { .. })
-        ));
-        let historical = dataset
-            .checkout_version(lance::dataset::refs::Ref::Version(
-                Some("feature".to_string()),
-                Some(version),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(historical.version().version, version);
-        retire_branch_recoverably(&dataset, "feature", &original.identifier)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(
-                archived_manifest_branch(&dataset, "feature")
-                    .await
-                    .unwrap()
-                    .unwrap()
-            )
-            .unwrap(),
-            serde_json::to_value(retired).unwrap(),
-        );
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn retirement_archive_retry_preserves_legacy_identity_and_ref_until_valid() {
-        let _scenario = crate::seams::FailScenario::setup();
-        for legacy in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut dataset = test_dataset(&dir).await;
-            let version = dataset.version().version;
-            dataset
-                .create_branch("feature", version, None)
-                .await
-                .unwrap();
-            let root = dataset.branch_location().find_main().unwrap().path;
-            let store = dataset.object_store(None).await.unwrap();
-            if legacy {
-                let mut value =
-                    serde_json::to_value(dataset.branches().get("feature").await.unwrap()).unwrap();
-                value.as_object_mut().unwrap().remove("identifier");
-                store
-                    .put(
-                        &branch_contents_path(&root, "feature"),
-                        &serde_json::to_vec(&value).unwrap(),
-                    )
-                    .await
-                    .unwrap();
-            }
-            let expected = dataset.branches().get("feature").await.unwrap().identifier;
-            {
-                let _interrupted = BRANCH_DELETE_POST_ARCHIVE.fire_always();
-                retire_branch_recoverably(&dataset, "feature", &expected)
-                    .await
-                    .unwrap_err();
-            }
-            let pending = dataset.branches().get("feature").await.unwrap();
-            assert!(!manifest_branch_is_live("feature", &pending).unwrap());
-            assert_eq!(pending.identifier, expected);
-            let archived = archived_manifest_branch(&dataset, "feature")
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(archived.identifier, expected);
-            let archive_path = retirement_archive_path_for_test(&dataset, "feature").unwrap();
-            store.put(&archive_path, b"{").await.unwrap();
-            retire_branch_recoverably(&dataset, "feature", &expected)
-                .await
-                .unwrap_err();
-            assert_eq!(
-                dataset.branches().get("feature").await.unwrap().identifier,
-                expected
-            );
-            assert!(list_archived_manifest_branches(&dataset).await.is_err());
-            store
-                .put(&archive_path, &serde_json::to_vec(&archived).unwrap())
-                .await
-                .unwrap();
-            archive_retired_manifest_branches(&dataset).await.unwrap();
-            assert!(matches!(
-                dataset.branches().get("feature").await,
-                Err(lance::Error::RefNotFound { .. })
-            ));
-            retire_branch_recoverably(&dataset, "feature", &expected)
-                .await
-                .unwrap();
-            assert!(
-                reclaim_ref_absent_tree(&mut dataset, "feature")
-                    .await
-                    .is_err()
-            );
-            assert_eq!(
-                list_archived_manifest_branches(&dataset).await.unwrap()["feature"].identifier,
-                expected
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn retirement_archive_preserves_nested_native_path_ownership() {
-        #[cfg(feature = "failpoints")]
-        let _scenario = crate::seams::FailScenario::setup();
-        let dir = tempfile::tempdir().unwrap();
-        let mut dataset = test_dataset(&dir).await;
-        let native = "team/data/feature";
-        let version = dataset.version().version;
-        dataset.create_branch(native, version, None).await.unwrap();
-        let identifier = dataset.branches().get(native).await.unwrap().identifier;
-        retire_branch_recoverably(&dataset, native, &identifier)
-            .await
-            .unwrap();
-        assert!(
-            dir.path()
-                .join("tree/team/data/feature")
-                .join(RETIRED_BRANCH_ARCHIVE)
-                .exists()
-        );
-        let archives = list_archived_manifest_branches(&dataset).await.unwrap();
-        assert_eq!(archives.len(), 1);
-        assert_eq!(archives[native].identifier, identifier);
-        assert!(matches!(
-            dataset.branches().get(native).await,
-            Err(lance::Error::RefNotFound { .. })
-        ));
-        let error = create_branch_recoverably(&mut dataset, "team/data/feature/child", version)
-            .await
-            .err()
-            .expect("retired path must refuse a descendant");
-        assert!(error.to_string().contains("retired branch"), "{error}");
     }
 }
 

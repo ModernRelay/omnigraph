@@ -7,8 +7,8 @@ use super::*;
 use crate::api::branch_statement_refusals as refusals;
 use omnigraph::loader::CsvLoadRequest;
 use omnigraph_compiler::query::ast::{
-    BranchDiffSides, BranchRead, BranchStmt, BranchWrite, CommitWrite, EXPLAIN_STATEMENT_NAME,
-    LoadStmt, SettingStmt, show_statement_name,
+    BranchCreateFrom, BranchDiffSides, BranchRead, BranchStmt, BranchWrite, CommitWrite,
+    EXPLAIN_STATEMENT_NAME, LoadStmt, SettingStmt, show_statement_name,
 };
 use omnigraph_compiler::settings::{SettingId, SettingRow};
 
@@ -60,14 +60,26 @@ impl ReadDispatch {
     }
 }
 
-/// The `process` scope rule at a remote door: a `set` or `reset` of a
-/// `process` setting in a request's text is refused before anything runs.
+/// The scope rules at a remote door, before anything runs: a `set` or
+/// `reset` of a `process` setting in a request's text is refused, and so is a
+/// `set` that raises a resource budget past the server's own value
+/// ([`crate::refuse_raised_budgets`]).
 pub(super) fn refuse_process_settings(
     settings: &[SettingStmt],
+    server: &omnigraph::settings::SessionSettings,
 ) -> std::result::Result<(), ApiError> {
     for id in settings.iter().filter_map(SettingStmt::id) {
         id.refuse_from_request()
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    }
+    for stmt in settings {
+        if let SettingStmt::Set { id, value } = stmt {
+            let mut requested = server.clone();
+            requested
+                .set(*id, value)
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            crate::refuse_raised_budgets(&requested, server)?;
+        }
     }
     Ok(())
 }
@@ -173,6 +185,9 @@ pub(super) async fn run_load_statement(
             .load_csv_as_with_receipt(&branch, &request, actor_id.as_deref())
             .await
             .map_err(ApiError::from_omni)?;
+        let executed = receipt.executed_plan().map(api::load_executed_output);
+        let (indexes_not_current, index_check_error) =
+            api::load_index_check_output(&receipt.index_status);
         Ok(ChangeOutput {
             branch: receipt.result.branch,
             query_name,
@@ -181,6 +196,9 @@ pub(super) async fn run_load_statement(
             actor_id,
             commit: Some(api::commit_output(&receipt.commit)),
             outcome: None,
+            executed,
+            indexes_not_current,
+            index_check_error,
         })
     })
     .await
@@ -229,6 +247,7 @@ pub(super) async fn branch_read_body(
     match read {
         BranchRead::Diff { sides, page } => {
             let scope = omnigraph::changes::ChangeFeedScope::default();
+            let lineage = session.settings().change_lineage();
             let diff = match sides {
                 BranchDiffSides::Branch { source, into } => {
                     branch_diff_page(
@@ -239,12 +258,22 @@ pub(super) async fn branch_read_body(
                         scope,
                         page.after_page,
                         page.limit,
+                        lineage,
                     )
                     .await?
                 }
                 BranchDiffSides::Between { from, to } => {
-                    two_point_diff_page(handle, actor, from, to, scope, page.after_page, page.limit)
-                        .await?
+                    two_point_diff_page(
+                        handle,
+                        actor,
+                        from,
+                        to,
+                        scope,
+                        page.after_page,
+                        page.limit,
+                        lineage,
+                    )
+                    .await?
                 }
             };
             api::branch_diff_read_output(&diff).map_err(render_error)
@@ -321,12 +350,22 @@ pub(super) async fn run_branch_statement(
     let actor_id = actor.map(|actor| actor.actor_id.as_ref().to_string());
     let (branch, commit, outcome) = match write {
         BranchWrite::Create { name, from } => {
-            let from = from.unwrap_or_else(|| "main".to_string());
-            branch_create_body(state, handle, actor, ingress, &from, &name).await?;
+            let start = match from {
+                Some(BranchCreateFrom::Commit(commit)) => {
+                    ReadTarget::snapshot(SnapshotId::new(commit))
+                }
+                Some(BranchCreateFrom::Branch(branch)) => ReadTarget::branch(branch),
+                None => ReadTarget::branch("main"),
+            };
+            let created = branch_create_body(state, handle, actor, ingress, start, &name).await?;
             (
                 name.clone(),
                 None,
-                api::BranchOutcomeOutput::Created { from, name },
+                api::BranchOutcomeOutput::Created {
+                    from: created.from,
+                    name,
+                    from_commit_id: created.from_commit_id,
+                },
             )
         }
         BranchWrite::Delete { name } => {
@@ -368,6 +407,9 @@ pub(super) async fn run_branch_statement(
         actor_id,
         commit,
         outcome: Some(outcome),
+        executed: None,
+        indexes_not_current: None,
+        index_check_error: None,
     })
 }
 
@@ -397,6 +439,9 @@ pub(super) async fn run_commit_statement(
         actor_id,
         commit,
         outcome: Some(outcome),
+        executed: None,
+        indexes_not_current: None,
+        index_check_error: None,
     })
 }
 

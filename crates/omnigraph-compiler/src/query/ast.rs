@@ -74,13 +74,18 @@ impl LoadTarget {
     }
 }
 
-/// `mode overwrite | append | merge`, the load modes `omnigraph load` takes.
+/// The modes shared by `load csv` and data ingestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", try_from = "String")]
 pub enum LoadStmtMode {
+    /// Replace the whole table.
     Overwrite,
+    /// Add new rows, refusing an existing identity.
     Append,
-    Merge,
+    /// Write whole rows, clearing omitted nullable properties.
+    Replace,
+    /// Preserve omitted properties of existing rows.
+    Upsert,
 }
 
 impl LoadStmtMode {
@@ -88,8 +93,34 @@ impl LoadStmtMode {
         match self {
             LoadStmtMode::Overwrite => "overwrite",
             LoadStmtMode::Append => "append",
-            LoadStmtMode::Merge => "merge",
+            LoadStmtMode::Replace => "replace",
+            LoadStmtMode::Upsert => "upsert",
         }
+    }
+}
+
+impl std::str::FromStr for LoadStmtMode {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "overwrite" => Ok(Self::Overwrite),
+            "append" => Ok(Self::Append),
+            "replace" => Ok(Self::Replace),
+            "upsert" => Ok(Self::Upsert),
+            "merge" => Err(
+                "mode merge was removed: use replace for whole rows or upsert to preserve omitted fields".into(),
+            ),
+            _ => Err("load mode must be overwrite, append, replace or upsert".into()),
+        }
+    }
+}
+
+impl TryFrom<String> for LoadStmtMode {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        name.parse()
     }
 }
 
@@ -390,14 +421,14 @@ impl BranchRead {
     }
 }
 
-/// A control write: `branch create <name> [from <parent>]`,
+/// A control write: `branch create <name> [from <parent> | from commit "<id>"]`,
 /// `branch delete <name>`, or `branch merge <source> [into <target>] [as commit]`.
 /// `from` and `into` are `None` when unspelled; no default is filled here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchWrite {
     Create {
         name: String,
-        from: Option<String>,
+        from: Option<BranchCreateFrom>,
     },
     Delete {
         name: String,
@@ -408,6 +439,16 @@ pub enum BranchWrite {
         /// `as commit`: the merge result is an unpublished commit.
         as_commit: bool,
     },
+}
+
+/// Where `branch create` starts the new branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchCreateFrom {
+    /// `from <parent>`: the new branch starts at the parent's head.
+    Branch(String),
+    /// `from commit "<id>"`: the new branch starts at that published graph
+    /// commit.
+    Commit(String),
 }
 
 impl BranchWrite {
@@ -713,7 +754,6 @@ pub enum Expr {
 }
 
 impl Expr {
-    /// `left <op> right` as one comparison node.
     pub fn comparison(left: Expr, op: CompOp, right: Expr) -> Self {
         Expr::Binary {
             left: Box::new(left),
@@ -1011,7 +1051,10 @@ impl std::fmt::Display for AggFunc {
 pub enum Literal {
     Null,
     String(String),
-    Integer(i64),
+    /// An integer value, exact for every declared integer type: `I32`, `I64`,
+    /// `U32` and `U64` share the one spelling, and a value is narrowed only at
+    /// a typed boundary, from the declared type.
+    Integer(i128),
     Float(f64),
     Bool(bool),
     Date(String),
@@ -1057,8 +1100,8 @@ impl std::hash::Hash for Literal {
 }
 
 /// The literal as explain text. It is the spelling the parser accepts except
-/// for `null`, a negative number and a non-finite float, which GQ has no
-/// literal for. A float prints in fixed notation with a decimal point.
+/// for `null` and a non-finite float, which GQ has no literal for. A float
+/// prints in fixed notation with a decimal point.
 impl std::fmt::Display for Literal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1138,8 +1181,30 @@ pub enum Mutation {
     Delete(DeleteMutation),
 }
 
+/// The intent of a row write. Only `insert` admits an unkeyed target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InsertMode {
+    /// Refuse an existing key.
+    Insert,
+    /// Preserve omitted properties on a match, require a complete row on a miss.
+    Upsert,
+    /// Supply a complete row whether or not the key exists.
+    Replace,
+}
+
+impl InsertMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Upsert => "upsert",
+            Self::Replace => "replace",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InsertMutation {
+    pub mode: InsertMode,
     pub type_name: String,
     pub assignments: Vec<MutationAssignment>,
 }
@@ -1161,8 +1226,7 @@ pub struct DeleteMutation {
     pub predicate: Expr,
 }
 
-/// `property: value` in an insert or update; `value` is a constant as in
-/// [`PropMatch`].
+/// `property: value` in a mutation. As in [`PropMatch`], `value` is a constant.
 #[derive(Debug, Clone)]
 pub struct MutationAssignment {
     pub property: String,

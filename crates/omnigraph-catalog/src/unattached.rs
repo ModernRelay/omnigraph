@@ -29,7 +29,7 @@ use omnigraph_core::graph_commit_id::canonical_ulid;
 use crate::commit_graph::{CommitGraph, GraphCommit, GraphCommitKind, HistoryCache};
 use crate::error::{OmniError, Result};
 use crate::history::HistoryRecord;
-use crate::migrations::{read_stamp, require_unattached_branches};
+use crate::migrations::guard_stamp;
 use crate::publisher::{
     GraphHeadExpectation, UnattachedIntent, UnattachedOutcome, UnattachedWriteBase,
 };
@@ -37,13 +37,14 @@ use crate::retention::{ManifestTagInventory, list_native_tag_names, read_native_
 use crate::seams::{decide_seam, fail};
 use crate::state::{GraphLineageRow, read_manifest_rows_projected};
 use crate::unpublished::{
-    UNPUBLISHED_COMMIT_PROPERTY, UnpublishedCommitProperty, resolve_recorded_target,
+    UNPUBLISHED_COMMIT_PROPERTY, UNPUBLISHED_PROPERTY_VERSION, UnpublishedCommitProperty,
+    resolve_recorded_target,
 };
 use crate::{ManifestCoordinator, open_manifest_dataset_native_with_session};
 
 /// The layout version of [`UnattachedCommitProperty`]; version 1 is the
 /// publishable proposal, any other is refused.
-pub const UNATTACHED_PROPERTY_VERSION: u32 = 2;
+pub const UNATTACHED_PROPERTY_VERSION: u32 = omnigraph_formats::catalog::candidate_property::V2;
 
 /// The transaction property of an unattached snapshot's detached version:
 /// its place in its chain and the target authority its root captured.
@@ -76,6 +77,12 @@ impl UnattachedCommitProperty {
     /// The transaction properties of the detached version that carries this
     /// record, under the key version 1 proposals share.
     pub fn encode(&self) -> Result<HashMap<String, String>> {
+        omnigraph_formats::catalog::candidate_property::FORMAT
+            .select(
+                omnigraph_formats::Purpose("unattached branch"),
+                self.version,
+            )
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
         let value = serde_json::to_string(self).map_err(|error| {
             OmniError::manifest_internal(format!(
                 "failed to encode the unattached commit property: {error}"
@@ -121,7 +128,13 @@ impl UnattachedCommitProperty {
                 self.graph_commit_id
             ))
         };
-        if self.version != UNATTACHED_PROPERTY_VERSION {
+        if omnigraph_formats::catalog::candidate_property::FORMAT
+            .admit(
+                omnigraph_formats::Purpose("unattached branch"),
+                self.version,
+            )
+            .is_err()
+        {
             return Err(mismatch("property version"));
         }
         if canonical_ulid(&self.graph_commit_id).is_none() {
@@ -176,24 +189,22 @@ impl CandidateProperty {
     }
 
     pub(crate) fn decode_value(value: &str) -> Result<Self> {
-        let peeked: serde_json::Value = serde_json::from_str(value).map_err(|error| {
-            OmniError::manifest_internal(format!("the candidate property does not decode: {error}"))
-        })?;
-        match peeked.get("version").and_then(serde_json::Value::as_u64) {
-            Some(1) => UnpublishedCommitProperty::decode_value(value).map(Self::Unpublished),
-            Some(2) => serde_json::from_str(value)
-                .map(Self::Unattached)
-                .map_err(|error| {
-                    OmniError::manifest_internal(format!(
-                        "the unattached commit property does not decode: {error}"
-                    ))
-                }),
-            other => Err(OmniError::manifest_internal(format!(
-                "candidate property version {} is neither the proposal layout 1 nor the \
-                 unattached layout {UNATTACHED_PROPERTY_VERSION} this binary reads",
-                other.map_or_else(|| "(absent)".to_string(), |version| version.to_string())
-            ))),
+        let version = crate::unpublished::candidate_version(value)?;
+        if version == UNPUBLISHED_PROPERTY_VERSION {
+            return UnpublishedCommitProperty::decode_value(value).map(Self::Unpublished);
         }
+        omnigraph_formats::catalog::candidate_property::FORMAT
+            .admit(omnigraph_formats::Purpose("unattached branch"), version)
+            .map_err(|error| OmniError::manifest_internal(format!(
+                "candidate property version {version} is neither the proposal layout {UNPUBLISHED_PROPERTY_VERSION} nor the unattached layout {UNATTACHED_PROPERTY_VERSION} this binary reads: {error}; use a compatible build"
+            )))?;
+        serde_json::from_str(value)
+            .map(Self::Unattached)
+            .map_err(|error| {
+                OmniError::manifest_internal(format!(
+                    "the unattached commit property does not decode: {error}"
+                ))
+            })
     }
 }
 
@@ -258,11 +269,18 @@ impl UnattachedCommit {
     }
 
     /// The snapshot's view, labelled with its physical coordinate.
-    pub fn snapshot(&self, root_uri: &str) -> Result<crate::Snapshot> {
+    /// Its reads go through the store registry of `session`, the reading
+    /// handle's control session.
+    pub fn snapshot(
+        &self,
+        root_uri: &str,
+        session: &Arc<lance::session::Session>,
+    ) -> Result<crate::Snapshot> {
         let mut snapshot = self.record.snapshot_as(
             root_uri,
             self.detached_version,
             self.property.native_branch.as_deref(),
+            session,
         )?;
         snapshot.graph_branch = self.property.graph_branch.clone();
         Ok(snapshot)
@@ -352,9 +370,13 @@ pub async fn release_unattached_tag(dataset: &Dataset, name: &str) -> Result<()>
 
 /// Delete a reserved candidate tag and confirm its absence by a read: a
 /// tag still listed, or a read that fails, leaves the release in doubt.
-pub async fn release_unattached_tag_confirmed(dataset: &Dataset, name: &str) -> Result<()> {
+pub async fn release_unattached_tag_confirmed(
+    dataset: &Dataset,
+    name: &str,
+    graph_commit_id: &str,
+) -> Result<()> {
     release_unattached_tag(dataset, name).await?;
-    confirm_tag_released(dataset, name).await
+    confirm_tag_released(dataset, name, graph_commit_id).await
 }
 
 /// Reads snapshots against one captured tag inventory, sharing ancestry and
@@ -699,10 +721,7 @@ impl ManifestCoordinator {
             .checkout_version(Ref::Version(tag.branch.clone(), Some(tag.version)))
             .await
             .map_err(OmniError::storage)?;
-        let stamp = read_stamp(&detached).ok_or_else(|| {
-            OmniError::manifest_internal(format!("the version tag '{name}' names carries no stamp"))
-        })?;
-        require_unattached_branches(stamp)?;
+        guard_stamp(&detached)?;
         let transaction = detached
             .read_transaction()
             .await
@@ -884,10 +903,20 @@ impl ManifestCoordinator {
         let main =
             open_manifest_dataset_native_with_session(root_uri, None, control_session).await?;
         for descendant in descendants {
-            release_unattached_tag_confirmed(&main, &descendant.tag_name()).await?;
+            release_unattached_tag_confirmed(
+                &main,
+                &descendant.tag_name(),
+                &descendant.property.graph_commit_id,
+            )
+            .await?;
             fail(&UNATTACHED_DROP_POST_DESCENDANT_PRE_PARENT)?;
         }
-        release_unattached_tag_confirmed(&main, &candidate.tag_name()).await
+        release_unattached_tag_confirmed(
+            &main,
+            &candidate.tag_name(),
+            &candidate.property.graph_commit_id,
+        )
+        .await
     }
 }
 
@@ -913,18 +942,21 @@ fn descend<'a>(
     Ok(())
 }
 
-/// The deletion of the candidate tag `name`, confirmed by a read: a tag
-/// still listed, or a read that fails, leaves the release in doubt.
-async fn confirm_tag_released(main: &Dataset, name: &str) -> Result<()> {
+/// The deletion of the candidate tag `name`, which addresses graph commit
+/// `graph_commit_id`, confirmed by a read: a tag still listed, or a read that
+/// fails, leaves the release in doubt.
+async fn confirm_tag_released(main: &Dataset, name: &str, graph_commit_id: &str) -> Result<()> {
     match main.tags().get(name).await {
-        Ok(_) => Err(OmniError::manifest_publish_in_doubt(format!(
-            "the candidate tag '{name}' is still listed after its deletion"
-        ))),
+        Ok(_) => Err(OmniError::manifest_publish_in_doubt(
+            graph_commit_id,
+            format!("the candidate tag '{name}' is still listed after its deletion"),
+        )),
         Err(lance::Error::RefNotFound { .. }) => Ok(()),
         Err(error) if error.is_not_found() => Ok(()),
-        Err(error) => Err(OmniError::manifest_publish_in_doubt(format!(
-            "the deletion of the candidate tag '{name}' could not be confirmed: {error}"
-        ))),
+        Err(error) => Err(OmniError::manifest_publish_in_doubt(
+            graph_commit_id,
+            format!("the deletion of the candidate tag '{name}' could not be confirmed: {error}"),
+        )),
     }
 }
 
@@ -962,7 +994,7 @@ mod tests {
     }
 
     fn version_1_value() -> String {
-        serde_json::to_string(&UnpublishedCommitProperty {
+        UnpublishedCommitProperty {
             version: crate::unpublished::UNPUBLISHED_PROPERTY_VERSION,
             graph_commit_id: HEAD.to_string(),
             intent_nonce: "01ARZ3NDEKTSV4RRFFQ69G5FAW".to_string(),
@@ -977,7 +1009,10 @@ mod tests {
             history_release_bytes: 0,
             expected_table_versions: Vec::new(),
             merge: None,
-        })
+        }
+        .encode()
+        .unwrap()
+        .remove(UNPUBLISHED_COMMIT_PROPERTY)
         .unwrap()
     }
 
@@ -1017,18 +1052,50 @@ mod tests {
 
     #[test]
     fn candidate_property_dispatches_on_the_stored_version() {
-        let version_1 = version_1_value();
+        let capture = |version, value: &str, input, expected| {
+            String::from_utf8(crate::tests::current_specimen(
+                &omnigraph_formats::catalog::candidate_property::FORMAT,
+                version,
+                "property.json",
+                value.as_bytes(),
+                input,
+                expected,
+            ))
+            .unwrap()
+        };
+        let version_1 = capture(
+            crate::unpublished::UNPUBLISHED_PROPERTY_VERSION,
+            &version_1_value(),
+            "Main proposal at manifest version 4, parent 01ARZ3NDEKTSV4RRFFQ69G5FAV, no table changes, timestamp 7.",
+            "A publishable proposal for slot 3 of its history block.",
+        );
         assert!(matches!(
             CandidateProperty::decode_value(&version_1).unwrap(),
             CandidateProperty::Unpublished(property) if property.graph_commit_id == HEAD
         ));
 
+        let missing_authority = version_1.replace(r#""inherited_head":false,"#, "");
+        assert!(CandidateProperty::decode_value(&missing_authority).is_err());
         let version_3 = version_1.replacen("\"version\":1", "\"version\":3", 1);
         assert_ne!(version_3, version_1);
         let refused = CandidateProperty::decode_value(&version_3)
             .unwrap_err()
             .to_string();
         assert!(refused.contains("version 3 is neither"), "{refused}");
+        let future = r#"{"future":[],"version":9}"#;
+        assert!(
+            CandidateProperty::decode_value(future)
+                .unwrap_err()
+                .to_string()
+                .contains("graph.candidate_property")
+        );
+        let duplicate = version_1.replacen('{', r#"{"version":9,"#, 1);
+        assert!(
+            CandidateProperty::decode_value(&duplicate)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate field")
+        );
 
         let absent = "{\"graph_commit_id\":\"x\"}";
         let refused = CandidateProperty::decode_value(absent)
@@ -1037,7 +1104,16 @@ mod tests {
         assert!(refused.contains("version (absent) is neither"), "{refused}");
 
         let encoded = root_property().encode().unwrap();
-        let value = &encoded[UNPUBLISHED_COMMIT_PROPERTY];
+        let value = capture(
+            UNATTACHED_PROPERTY_VERSION,
+            &encoded[UNPUBLISHED_COMMIT_PROPERTY],
+            "Root of an unattached chain on feature with actor alice and timestamp 7.",
+            "An unattached root with parent equal to the captured head.",
+        );
+        assert_eq!(
+            CandidateProperty::decode_value(&value).unwrap(),
+            CandidateProperty::Unattached(root_property())
+        );
         let with_kind = value.replacen("{", "{\"kind\":\"unattached\",", 1);
         let refused = CandidateProperty::decode_value(&with_kind)
             .unwrap_err()

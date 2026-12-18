@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 
-use axum::{
-    Extension, Json,
-    extract::{Path, State},
-    http::StatusCode,
-};
+use axum::{Extension, Json, extract::State, http::StatusCode};
+
+/// The request's resolved actor. A server without authentication resolves
+/// none, and its handlers refuse instead of failing on a missing extension.
+type Actor = Option<Extension<AuthenticatedActor>>;
 use omnigraph_cluster::{
     CapturedDeployment, DeploymentCaller, DeploymentLookup, DeploymentStatus,
     GraphDeploymentResult, IdentityAuthorization,
@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, oneshot};
 use tokio::time::{Duration, Instant};
 use utoipa::ToSchema;
 
+use crate::extract::{ApiJson, ApiPath};
 use crate::operations::{OperationRuntime, OwnedResponse, OwnedResult};
 use crate::workload::IngressLease;
 use crate::{
@@ -136,7 +137,7 @@ pub(crate) struct PlanRequest {
 }
 
 #[derive(Serialize, ToSchema)]
-pub(crate) struct DeploymentResponse {
+pub(crate) struct DeploymentOutput {
     #[schema(value_type = Object)]
     deployment: DeploymentLookup,
     active: bool,
@@ -144,40 +145,78 @@ pub(crate) struct DeploymentResponse {
 }
 
 #[derive(Serialize, ToSchema)]
-pub(crate) struct DeploymentStatusResponse {
+pub(crate) struct DeploymentStatusOutput {
     #[schema(value_type = Object)]
     status: DeploymentStatus,
     active: bool,
     in_progress: bool,
 }
 
+/// The authenticated actor a deployment route acts for. A server that resolves
+/// none, as one run without authentication does, has no identity to record
+/// or to authorize, so the route is refused before any effect.
+fn authenticated(actor: Actor) -> Result<AuthenticatedActor, ApiError> {
+    actor.map(|Extension(actor)| actor).ok_or_else(|| {
+        ApiError::forbidden(
+            "deployment routes require an authenticated actor; this server resolves none",
+        )
+    })
+}
+
 fn caller(state: &AppState, actor: &AuthenticatedActor) -> Result<DeploymentCaller, ApiError> {
-    crate::handlers::authorize_request(
-        Some(actor),
-        state
-            .routing
-            .registry
-            .snapshot_ref()
-            .server_policy
-            .as_deref(),
-        PolicyRequest {
-            action: PolicyAction::ConfigManage,
-            branch: None,
-            target_branch: None,
-        },
-    )?;
+    // Both grants admit the route. Audit only the deciding grant from this
+    // snapshot. The cluster checks the proposed effects against applied policy
+    // before serving preflight resolves any provider credentials.
+    let snapshot = state.routing.registry.snapshot_ref();
+    let policy = snapshot.server_policy.as_deref();
+    let request = PolicyRequest {
+        action: PolicyAction::ConfigManage,
+        branch: None,
+        target_branch: None,
+    };
+    let manager = policy
+        .map(|engine| engine.authorize(actor.actor_id_str(), &request))
+        .transpose()
+        .map_err(|err| ApiError::internal(format!("policy: {err}")))?;
+    if let Some(decision) = manager.filter(|decision| decision.allowed) {
+        crate::handlers::log_policy_decision(actor, &request, &decision);
+    } else {
+        crate::handlers::authorize_request(
+            Some(actor),
+            policy,
+            PolicyRequest {
+                action: PolicyAction::Deploy,
+                ..request
+            },
+        )?;
+    }
     Ok(DeploymentCaller::AuthenticatedIdentity(
         IdentityAuthorization::authenticated(actor.actor_id_str()).map_err(refusal)?,
     ))
 }
 
 fn admission(state: &AppState) -> Result<&omnigraph_cluster::ClusterAdmission, ApiError> {
-    state.cluster_admission.as_ref().ok_or_else(|| {
-        ApiError::conflict("online deployment requires a v2 cluster with serving admission")
-    })
+    state
+        .cluster_admission
+        .as_ref()
+        .ok_or_else(|| ApiError::conflict("online deployment requires cluster serving admission"))
+}
+
+/// A cluster root read through a base serves the cluster its base holds, so
+/// a deployment is refused before it is planned or applied.
+fn refuse_on_a_clone_root(owner: &omnigraph_cluster::ClusterAdmission) -> Result<(), ApiError> {
+    if owner.reads_through_base() {
+        return Err(ApiError::conflict(
+            "this server serves a graph shallow clone of a base cluster root; a clone root takes no deployment",
+        ));
+    }
+    Ok(())
 }
 
 fn refusal(error: omnigraph_cluster::Diagnostic) -> ApiError {
+    if let Some(answer) = ApiError::failed_control_read(&error) {
+        return answer;
+    }
     let message = format!("[{}] {}", error.code, error.message);
     if matches!(
         error.code.as_str(),
@@ -189,13 +228,16 @@ fn refusal(error: omnigraph_cluster::Diagnostic) -> ApiError {
     }
 }
 
+fn admission_refusal(state: &AppState, error: omnigraph_cluster::Diagnostic) -> ApiError {
+    state.operations.retire_if_displaced(&error);
+    refusal(error)
+}
+
 fn observation_changed() -> ApiError {
-    let mut error = ApiError::conflict(
+    ApiError::new(
+        crate::api::ErrorCode::ServiceUnavailable,
         "deployment ownership changed during observation; repeat this status request",
-    );
-    error.status = StatusCode::SERVICE_UNAVAILABLE;
-    error.code = None;
-    error
+    )
 }
 
 fn uncertain(message: impl Into<String>) -> ApiError {
@@ -310,63 +352,99 @@ fn active_result(
 
 #[utoipa::path(
     get, path = "/cluster/deployments", tag = "cluster", operation_id = "deployment_status",
-    responses((status = 200, body = DeploymentStatusResponse), (status = 403, body = crate::api::ErrorOutput),
-        (status = 503, description = "Deployment ownership changed during the bounded ledger observation; retry this GET within the caller deadline", body = crate::api::ErrorOutput)),
+    responses((status = 200, body = DeploymentStatusOutput), (status = 403, body = crate::api::ErrorOutput),
+        (status = 409, description = "Conflict (code `conflict`), for example a cluster control object whose stored text is corrupt: an applied policy payload that does not match its recorded digest, or a state file that is not valid cluster state; restore the object from a trusted copy. Its bytes failing to decode as text answer 500 instead", body = crate::api::ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`) while evaluating deployment access, or a storage read of a cluster control object (the state file, its lock or a catalog payload) that fails the same way on every read, such as bytes that are not text (`effects: none`)", body = crate::api::ErrorOutput),
+        (status = 503, description = "Deployment ownership changed during the bounded ledger observation; retry this GET within the caller deadline. Also a storage read of a cluster control object (the state file, its lock or a catalog payload) that failed temporarily or for an unknown reason (`effects: none`; retry)", body = crate::api::ErrorOutput)),
     security(("bearer_token" = []))
 )]
 pub(crate) async fn status(
     State(state): State<AppState>,
-    Extension(actor): Extension<AuthenticatedActor>,
-) -> Result<Json<DeploymentStatusResponse>, ApiError> {
+    actor: Actor,
+) -> Result<Json<DeploymentStatusOutput>, ApiError> {
+    let actor = authenticated(actor)?;
     lookup_status(&state, &actor, None).await.map(Json)
 }
 
 #[utoipa::path(
-    get, path = "/cluster/deployments/{id}", tag = "cluster", operation_id = "deployment_lookup",
-    params(("id" = String, Path, description = "Original deployment identity")),
-    responses((status = 200, body = DeploymentResponse), (status = 403, body = crate::api::ErrorOutput),
-        (status = 503, description = "Deployment ownership changed during the bounded ledger observation; retry this GET within the caller deadline", body = crate::api::ErrorOutput)),
+    get, path = "/cluster/deployments/{deployment_id}", tag = "cluster", operation_id = "deployment_lookup",
+    params(("deployment_id" = String, Path, description = "Original deployment identity")),
+    responses((status = 200, body = DeploymentOutput), (status = 403, body = crate::api::ErrorOutput),
+        (status = 409, description = "Conflict (code `conflict`), for example a cluster control object whose stored text is corrupt: an applied policy payload that does not match its recorded digest, or a state file that is not valid cluster state; restore the object from a trusted copy. Its bytes failing to decode as text answer 500 instead", body = crate::api::ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`), or a storage read of a cluster control object (the state file, its lock or a catalog payload) that fails the same way on every read, such as bytes that are not text (`effects: none`)", body = crate::api::ErrorOutput),
+        (status = 503, description = "Deployment ownership changed during the bounded ledger observation; retry this GET within the caller deadline. Also a storage read of a cluster control object (the state file, its lock or a catalog payload) that failed temporarily or for an unknown reason (`effects: none`; retry)", body = crate::api::ErrorOutput)),
     security(("bearer_token" = []))
 )]
 pub(crate) async fn lookup(
     State(state): State<AppState>,
-    Extension(actor): Extension<AuthenticatedActor>,
-    Path(id): Path<String>,
-) -> Result<Json<DeploymentResponse>, ApiError> {
+    actor: Actor,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<DeploymentOutput>, ApiError> {
+    let actor = authenticated(actor)?;
     let owner = admission(&state)?;
     let identity = IdentityAuthorization::authenticated(actor.actor_id_str()).map_err(refusal)?;
     let ((deployment, revision), in_progress) = state
         .deployments
         .observe(Some(&id), || async {
-            omnigraph_cluster::deployment_receipt(owner.canonical_root(), &id, &identity)
-                .await
-                .map_err(refusal)
+            let receipt = if owner.reads_through_base() {
+                omnigraph_cluster::deployment_receipt_under_admission(owner, &id, &identity).await
+            } else {
+                omnigraph_cluster::deployment_receipt(owner.canonical_root(), &id, &identity).await
+            };
+            receipt.map_err(refusal)
         })
         .await?;
-    Ok(Json(DeploymentResponse {
+    Ok(Json(DeploymentOutput {
         active: active_result(&state, Some(&deployment), revision),
         deployment,
         in_progress,
     }))
 }
 
+/// Report the observed status even if it proves another process owns the lock.
+async fn observe_status(
+    state: &AppState,
+    owner: &omnigraph_cluster::ClusterAdmission,
+    id: Option<&str>,
+    caller: &DeploymentCaller,
+) -> Result<(DeploymentStatus, Option<ApiError>), ApiError> {
+    let status = match owner.storage_binding() {
+        _ if owner.reads_through_base() => {
+            omnigraph_cluster::deployment_status_under_admission(owner, id, caller).await
+        }
+        Some(binding) => {
+            omnigraph_cluster::deployment_status_with_binding(binding, id, caller).await
+        }
+        None => omnigraph_cluster::deployment_status(owner.canonical_root(), id, caller).await,
+    }
+    .map_err(refusal)?;
+    let lost = (status.lock_id.as_deref() != Some(owner.lock_id())).then(|| {
+        state.operations.contain();
+        ApiError::conflict(format!(
+            "[cluster_admission_lost] admission {} has lost its exact lock; inspect the current owner and look up submitted work by its original ID",
+            owner.lock_id(),
+        ))
+    });
+    Ok((status, lost))
+}
+
 async fn lookup_status(
     state: &AppState,
     actor: &AuthenticatedActor,
     id: Option<&str>,
-) -> Result<DeploymentStatusResponse, ApiError> {
+) -> Result<DeploymentStatusOutput, ApiError> {
     let caller = caller(state, actor)?;
     let owner = admission(state)?;
     let (status, in_progress) = state
         .deployments
         .observe(id, || async {
-            omnigraph_cluster::deployment_status(owner.canonical_root(), id, &caller)
+            observe_status(state, owner, id, &caller)
                 .await
-                .map_err(refusal)
+                .map(|(status, _)| status)
         })
         .await?;
     let active = active_result(state, status.lookup.as_ref(), status.result_revision);
-    Ok(DeploymentStatusResponse {
+    Ok(DeploymentStatusOutput {
         status,
         active,
         in_progress,
@@ -377,25 +455,29 @@ async fn lookup_status(
     post, path = "/cluster/plan", tag = "cluster", operation_id = "deployment_plan",
     request_body = PlanRequest,
     responses((status = 200, body = Object), (status = 400, body = crate::api::ErrorOutput),
-        (status = 403, body = crate::api::ErrorOutput), (status = 409, body = crate::api::ErrorOutput),
-        (status = 413, body = crate::api::ErrorOutput)),
+        (status = 403, body = crate::api::ErrorOutput), (status = 409, description = "Conflict (code `conflict`), including a cluster control object whose stored text is corrupt: a catalog payload that does not match its recorded digest, or a state file that is not valid cluster state; restore the object from a trusted copy. Its bytes failing to decode as text answer 500 instead", body = crate::api::ErrorOutput),
+        (status = 413, body = crate::api::ErrorOutput), (status = 415, body = crate::api::ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`) while evaluating deployment access or planning, or a storage read of a cluster control object (the state file, its lock or a catalog payload) that fails the same way on every read, such as bytes that are not text (`effects: none`)", body = crate::api::ErrorOutput),
+        (status = 503, description = "Nothing was planned: a storage read of a cluster control object (the state file, its lock or a catalog payload) that failed temporarily or for an unknown reason (`effects: none`; retry)", body = crate::api::ErrorOutput)),
     security(("bearer_token" = []))
 )]
 pub(crate) async fn plan(
     State(state): State<AppState>,
-    Extension(actor): Extension<AuthenticatedActor>,
-    request: Result<Json<PlanRequest>, axum::extract::rejection::JsonRejection>,
+    actor: Actor,
+    request: Result<ApiJson<PlanRequest>, ApiError>,
 ) -> Result<Json<omnigraph_cluster::PlanOutput>, ApiError> {
-    let caller = caller(&state, &actor)?;
-    let Json(request) = request.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    // Authorization precedes the body's own refusals, which keep their status.
+    let caller = caller(&state, &authenticated(actor)?)?;
+    let ApiJson(request) = request?;
     let owner = admission(&state)?;
+    refuse_on_a_clone_root(owner)?;
     let _gate = state.deployments.gate.try_lock().map_err(|_| {
         ApiError::conflict("deployment planning or apply is already running; observe submitted work by its original identity")
     })?;
     let preview =
         omnigraph_cluster::prepare_deployment_preview(&request.deployment, owner, &caller)
             .await
-            .map_err(refusal)?;
+            .map_err(|error| admission_refusal(&state, error))?;
     validate_serving_candidate(&state, owner, preview.serving)?;
     let live = state
         .routing
@@ -407,26 +489,31 @@ pub(crate) async fn plan(
     omnigraph_cluster::plan_captured_deployment(&request.deployment, owner, &caller, &live)
         .await
         .map(Json)
-        .map_err(refusal)
+        .map_err(|error| admission_refusal(&state, error))
 }
 
 #[utoipa::path(
     post, path = "/cluster/deployments", tag = "cluster", operation_id = "deployment_apply",
     request_body = DeploymentRequest,
-    responses((status = 200, body = DeploymentResponse), (status = 202, description = "Durably accepted; poll the exact receipt until in_progress is false and inspect active", body = DeploymentResponse), (status = 400, body = crate::api::ErrorOutput),
-        (status = 403, body = crate::api::ErrorOutput), (status = 409, body = crate::api::ErrorOutput),
-        (status = 413, body = crate::api::ErrorOutput), (status = 503, body = crate::api::ErrorOutput)),
+    responses((status = 200, body = DeploymentOutput), (status = 202, description = "Durably accepted; poll the exact receipt until in_progress is false and inspect active", body = DeploymentOutput), (status = 400, body = crate::api::ErrorOutput),
+        (status = 403, body = crate::api::ErrorOutput), (status = 409, description = "Conflict (code `conflict`), including a cluster control object whose stored text is corrupt: a catalog payload that does not match its recorded digest, or a state file that is not valid cluster state; restore the object from a trusted copy. Its bytes failing to decode as text answer 500 instead", body = crate::api::ErrorOutput),
+        (status = 413, body = crate::api::ErrorOutput), (status = 415, body = crate::api::ErrorOutput),
+        (status = 500, description = "Internal failure (code `internal`), or unsettled deployment completion (code `outcome_unknown`); reconcile the original deployment identity before submitting another deployment. Also, before any effect, a storage read of a cluster control object (the state file, its lock or a catalog payload) that fails the same way on every read, such as bytes that are not text (`effects: none`)", body = crate::api::ErrorOutput),
+        (status = 503, description = "Nothing changed: before any effect, a storage read of a cluster control object (the state file, its lock or a catalog payload) that failed temporarily or for an unknown reason (`effects: none`; retry)", body = crate::api::ErrorOutput)),
     security(("bearer_token" = []))
 )]
 pub(crate) async fn apply(
     State(state): State<AppState>,
-    Extension(actor): Extension<AuthenticatedActor>,
+    actor: Actor,
     Extension(ingress): Extension<IngressLease>,
-    request: Result<Json<DeploymentRequest>, axum::extract::rejection::JsonRejection>,
-) -> Result<(StatusCode, Json<DeploymentResponse>), ApiError> {
+    request: Result<ApiJson<DeploymentRequest>, ApiError>,
+) -> Result<(StatusCode, Json<DeploymentOutput>), ApiError> {
+    // Authorization precedes the body's own refusals, which keep their status.
+    let actor = authenticated(actor)?;
     let caller = caller(&state, &actor)?;
-    let Json(request) = request.map_err(|error| ApiError::bad_request(error.body_text()))?;
+    let ApiJson(request) = request?;
     let owner = admission(&state)?.clone();
+    refuse_on_a_clone_root(&owner)?;
     if owner.canonical_root() != request.deployment.canonical_root() {
         return Err(ApiError::conflict(
             "deployment root differs from the serving cluster",
@@ -437,6 +524,7 @@ pub(crate) async fn apply(
             "a canonical deployment_id is required",
         ));
     }
+    crate::telemetry::deployment_id(&request.deployment_id);
     let gate = state
         .deployments
         .gate
@@ -467,7 +555,7 @@ pub(crate) async fn apply(
         biased;
         result = &mut result => result.map(|response| (StatusCode::OK, Json(response))),
         accepted = acceptance => match accepted {
-            Ok(deployment) => Ok((StatusCode::ACCEPTED, Json(DeploymentResponse {
+            Ok(deployment) => Ok((StatusCode::ACCEPTED, Json(DeploymentOutput {
                 deployment, active: false, in_progress: true,
             }))),
             Err(_) => result.await.map(|response| (StatusCode::OK, Json(response))),
@@ -481,16 +569,14 @@ async fn execute(
     caller: DeploymentCaller,
     request: DeploymentRequest,
     accepted: oneshot::Sender<DeploymentLookup>,
-) -> Result<DeploymentResponse, ApiError> {
+) -> Result<DeploymentOutput, ApiError> {
     // An original identity is observation-only. Validate immutable input through
     // the shared executor before returning it, without closing graph admission.
-    let status = omnigraph_cluster::deployment_status(
-        owner.canonical_root(),
-        Some(&request.deployment_id),
-        &caller,
-    )
-    .await
-    .map_err(refusal)?;
+    let (status, lost) =
+        observe_status(&state, &owner, Some(&request.deployment_id), &caller).await?;
+    if let Some(error) = lost {
+        return Err(error);
+    }
     if !matches!(status.lookup, Some(DeploymentLookup::NotRecorded)) {
         let mut effects_started = false;
         let deployment = omnigraph_cluster::apply_captured_deployment(
@@ -504,8 +590,8 @@ async fn execute(
             &mut effects_started,
         )
         .await
-        .map_err(refusal)?;
-        return Ok(DeploymentResponse {
+        .map_err(|error| admission_refusal(&state, error))?;
+        return Ok(DeploymentOutput {
             active: active_result(&state, Some(&deployment), status.result_revision),
             deployment,
             in_progress: false,
@@ -516,7 +602,7 @@ async fn execute(
     let preview =
         omnigraph_cluster::prepare_deployment_preview(&request.deployment, &owner, &caller)
             .await
-            .map_err(refusal)?;
+            .map_err(|error| admission_refusal(&state, error))?;
     let affected = preview.affected_graphs;
     validate_serving_candidate(&state, &owner, preview.serving)?;
     let desired = request.deployment.graph_ids();
@@ -550,6 +636,22 @@ async fn execute(
         .map_err(|error| ApiError::conflict(error.to_string()))?
         .close()
         .map_err(|error| ApiError::conflict(error.to_string()))?;
+    // A recorded run on an affected graph stops at its next safe boundary;
+    // the drain then waits for at most one table's rewrite, the publication,
+    // the configuration clear and an issued artifact write. The cancel comes
+    // after admission closed and under the record gate: a submission that
+    // already holds its graph request either became live before this (and is
+    // told) or finds its graph closed when it takes the gate and accepts
+    // nothing.
+    {
+        let lock = owner.lock_operations().await;
+        state.recorded.cancel_under(
+            &lock,
+            None,
+            Some(&affected),
+            &format!("deployment {}", request.deployment_id),
+        );
+    }
     if let Err(error) = transition.wait_requests().await {
         return Err(abort_before_effects(
             &state,
@@ -602,6 +704,9 @@ async fn execute(
     .await;
     let applied = match applied {
         Ok(applied) => applied,
+        Err(error) if state.operations.retire_if_displaced(&error) && !effects_started => {
+            return Err(refusal(error));
+        }
         Err(error) if !effects_started => {
             return Err(abort_before_effects(&state, transition, refusal(error)));
         }
@@ -618,24 +723,22 @@ async fn execute(
         transition
             .resume_same_views()
             .map_err(|error| uncertain(error.to_string()))?;
-        return Ok(DeploymentResponse {
+        return Ok(DeploymentOutput {
             active: active_result(&state, Some(&applied), status.result_revision),
             deployment: applied,
             in_progress: false,
         });
     };
-    let contracts = omnigraph_cluster::applied_deployment_contracts(&owner, result.result_revision)
+    let (snapshot, contracts) = owner
+        .activation_snapshot(result.result_revision, &affected)
         .await
         .map_err(|error| {
+            state.operations.retire_if_displaced(&error);
             uncertain(format!(
-                "deployment applied; activation contracts unavailable: {}",
+                "deployment applied; achieved serving snapshot unavailable: {}",
                 error.message
             ))
         })?;
-    let snapshot =
-        omnigraph_cluster::read_deployment_serving_snapshot(owner.canonical_root(), &affected)
-            .await
-            .map_err(|_| uncertain("deployment applied; achieved serving snapshot unavailable"))?;
     let settings = crate::settings::deployment_settings_from_snapshot(
         std::path::Path::new(owner.canonical_root()),
         snapshot,
@@ -685,11 +788,15 @@ async fn execute(
                 )));
             }
         };
-        prepared.io_scope = state
-            .cluster_admission
-            .as_ref()
-            .and_then(omnigraph_cluster::ClusterAdmission::io_scope);
+        prepared.admission = Some(owner.clone());
         if let Some(engine) = live.get(&id) {
+            let live_root = omnigraph_cluster::canonical_graph_uri(engine.uri())
+                .map_err(|error| uncertain(error.message))?;
+            if live_root != uri {
+                return Err(uncertain(format!(
+                    "live graph {id} differs from its achieved storage root"
+                )));
+            }
             let policy = prepared
                 .pending
                 .policy
@@ -725,6 +832,12 @@ async fn execute(
         } else {
             match crate::open_prepared_graph(prepared).await {
                 Ok(opened) => handles.push((opened.handle, contract)),
+                Err(error) if error.admission_superseded() => {
+                    state.operations.contain();
+                    return Err(uncertain(format!(
+                        "deployment activation lost admission: {error}"
+                    )));
+                }
                 Err(error) => unavailable.push(Arc::new(crate::BlockedGraph {
                     key,
                     uri,
@@ -765,7 +878,7 @@ async fn execute(
             activation,
         )
         .map_err(|error| uncertain(format!("deployment applied; activation refused: {error}")))?;
-    Ok(DeploymentResponse {
+    Ok(DeploymentOutput {
         active: active_result(&state, Some(&applied), result.result_revision),
         deployment: applied,
         in_progress: false,
@@ -787,10 +900,10 @@ fn validate_serving_candidate(
         true,
         snapshot,
     )
-    .map_err(|error| {
-        ApiError::conflict(format!(
-            "deployment serving configuration is invalid: {error}"
-        ))
+    .map_err(|_| {
+        // The settings loader logs the rejected binding. Its diagnostic can
+        // name server environment variables, even for unchanged providers.
+        ApiError::conflict("deployment serving configuration is invalid. Check the server logs")
     })?;
     let crate::ServerConfigMode::Multi {
         graphs,
@@ -865,6 +978,41 @@ fn abort_before_effects(
 mod tests {
     use super::*;
     use axum::response::IntoResponse;
+
+    /// A failed storage read of a control object, met before any effect, is
+    /// answered by the storage crate's class of the failure, on the deployment
+    /// routes as on the recorded-operation routes, which share the mapping.
+    /// Marking the answer as following an owned write proves it says
+    /// `effects: none` even there. Any other diagnostic keeps its answer.
+    #[test]
+    fn a_failed_control_read_answers_by_its_storage_class_issue_1356() {
+        use crate::api::{DispositionAction, DispositionEffects};
+        use omnigraph::error::StorageFailureKind as Kind;
+        let read = |storage_failure| omnigraph_cluster::Diagnostic {
+            code: "state_read_error".into(),
+            severity: omnigraph_cluster::DiagnosticSeverity::Error,
+            path: "__cluster/state.json".into(),
+            message: "could not read state file".into(),
+            detail: None,
+            storage_failure,
+        };
+        for (kind, status, action) in [
+            (Kind::Transient, 503, DispositionAction::Retry),
+            (Kind::Unknown, 503, DispositionAction::Retry),
+            (Kind::Configuration, 500, DispositionAction::Refresh),
+            (Kind::Permanent, 500, DispositionAction::Refresh),
+            (Kind::NotFound, 500, DispositionAction::Refresh),
+            (Kind::Precondition, 409, DispositionAction::Refresh),
+        ] {
+            let answer = refusal(read(Some(kind))).after_owned_write();
+            assert_eq!(answer.status().as_u16(), status, "{kind:?}");
+            let disposition = answer.disposition();
+            assert_eq!(disposition.effects, DispositionEffects::None, "{kind:?}");
+            assert_eq!(disposition.action, action, "{kind:?}");
+        }
+        let other = refusal(read(None));
+        assert_eq!(other.status(), StatusCode::CONFLICT);
+    }
 
     // The same observer serves aggregate status and exact receipts. Suspend its
     // read after capturing old ledger data, then cross real owner boundaries.
@@ -1023,6 +1171,11 @@ mod tests {
                     .as_str()
                     .unwrap()
                     .contains("repeat this status request")
+            );
+            assert_eq!(body["code"], "service_unavailable");
+            assert_eq!(
+                body["disposition"],
+                serde_json::json!({"effects": "none", "action": "retry"})
             );
             assert!(body.get("deployment").is_none());
             assert!(body.get("active").is_none());

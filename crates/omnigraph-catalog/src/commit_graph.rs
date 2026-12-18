@@ -33,6 +33,10 @@ impl GraphCommitKind {
 pub struct GraphCommit {
     pub graph_commit_id: String,
     pub graph_branch: Option<String>,
+    /// Physical origin from the catalog's lineage row. The public wire
+    /// representation exposes the logical branch name.
+    #[serde(skip)]
+    pub native_branch: Option<String>,
     pub graph_manifest_version: u64,
     /// The greatest generation among the commit's parents plus one; the
     /// genesis commit is generation 0.
@@ -124,13 +128,60 @@ pub struct HistoryCache {
     /// by data file: written once and named by every later version, where
     /// fragment ids repeat across Lance branches and file names do not.
     cold: Arc<Mutex<HashMap<String, Arc<LineageRegistry>>>>,
+    /// The `__manifest` branch where a lookup last found a buffered commit of
+    /// each history block: its native name, or `None` for main. One native
+    /// branch writes a block, so its other commits are buffered there too
+    /// until they are released or merged. A hint for where to look first,
+    /// never an answer: a branch that no longer holds the commit drops it.
+    /// It cannot alternate: a block is released to `__history` whole by the
+    /// branch that writes it (a publish continues a block only on its own
+    /// native branch), and the hint is learned only by the live-branch scan,
+    /// which runs only while `__history` lacks the commit, so the writer then
+    /// buffers the whole block. A fork holding a prefix of it costs one miss,
+    /// after which the scan finds the writer.
+    homes: Arc<Mutex<HashMap<Ulid, Option<String>>>>,
 }
 
 /// Cold registry files held per handle before the ones a read did not name
 /// are dropped: a few branches' worth of logarithmic fragment counts.
 const COLD_REGISTRY_FILES: usize = 64;
 
+/// Block homes held per handle. At the bound, remembering a new block drops
+/// one other, chosen arbitrarily: a lookup of the dropped block scans every
+/// live branch once and learns it again.
+const BLOCK_HOMES: usize = 4096;
+
 impl HistoryCache {
+    /// Where a lookup last found a buffered commit of `block`.
+    pub(crate) fn block_home(&self, block: Ulid) -> Option<Option<String>> {
+        self.homes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&block)
+            .cloned()
+    }
+
+    /// Remember that the branch `native` (`None` for main) buffered a commit
+    /// of `block` when a lookup read it.
+    pub(crate) fn remember_block_home(&self, block: Ulid, native: Option<String>) {
+        let mut homes = self.homes.lock().unwrap_or_else(PoisonError::into_inner);
+        if homes.len() >= BLOCK_HOMES
+            && !homes.contains_key(&block)
+            && let Some(evicted) = homes.keys().next().copied()
+        {
+            homes.remove(&evicted);
+        }
+        homes.insert(block, native);
+    }
+
+    /// Forget where `block` was found: that branch no longer holds it.
+    pub(crate) fn forget_block_home(&self, block: Ulid) {
+        self.homes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&block);
+    }
+
     /// The registry rows of the cold fragments of `dataset`'s version,
     /// cached by data-file path while retained in this handle.
     pub(crate) async fn cold_registry(&self, dataset: &Dataset) -> Result<LineageRegistry> {
@@ -234,13 +285,18 @@ impl HistoryCache {
         Ok(None)
     }
 
-    /// Forget every settled commit and every `__history` object: the root was
-    /// replaced under this handle, so nothing held describes the new root.
-    /// Reaches every clone sharing this cache, unlike a new `HistoryCache`.
+    /// Forget every settled commit, every `__history` object, every cold
+    /// registry file and every block home: the root was replaced under this
+    /// handle, so nothing held describes the new root. Reaches every clone
+    /// sharing this cache, unlike a new `HistoryCache`.
     pub fn reset(&self) {
         *self.settled.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.objects.clear();
         self.cold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.homes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -475,11 +531,29 @@ impl CommitGraph {
         buffered: &[crate::GraphLineageRow],
         history: HistoryCache,
     ) -> Self {
+        Self::from_commit(
+            root_uri,
+            session,
+            graph_commit_from_manifest_row(head),
+            buffered,
+            history,
+        )
+    }
+
+    /// A graph rooted at an admitted commit and the buffered parents that
+    /// accompanied it, even when the commit itself was in a branch buffer.
+    pub fn from_commit(
+        root_uri: &str,
+        session: Arc<lance::session::Session>,
+        head: GraphCommit,
+        buffered: &[crate::GraphLineageRow],
+        history: HistoryCache,
+    ) -> Self {
         Self {
             root_uri: root_uri.trim_end_matches('/').to_string(),
             session,
             held: HeldCommits {
-                head: graph_commit_from_manifest_row(head),
+                head,
                 buffered: buffered
                     .iter()
                     .cloned()
@@ -511,15 +585,20 @@ impl CommitGraph {
         Ok(registry)
     }
 
+    /// Test-only: production reads pass the reading handle's control session.
+    #[cfg(any(test, feature = "test-util"))]
     pub async fn open(root_uri: &str) -> Result<Self> {
         Self::open_branch(root_uri, None).await
     }
 
     /// Fails with the typed branch miss when `branch` is not a live branch.
+    /// Test-only: production reads pass the reading handle's control session.
+    #[cfg(any(test, feature = "test-util"))]
     pub async fn open_at_branch(root_uri: &str, branch: &str) -> Result<Self> {
         Self::open_branch(root_uri, Some(branch)).await
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     async fn open_branch(root_uri: &str, branch: Option<&str>) -> Result<Self> {
         let session = crate::lance_access::control_session();
         let (rows, dataset) =
@@ -604,7 +683,7 @@ impl CommitGraph {
             &index,
             |ids, remaining_bytes| async move {
                 let ids: Vec<_> = ids.iter().map(String::as_str).collect();
-                let mut found: HashMap<_, _> = history::read_lineage_of_bounded_in(
+                let found = history::read_lineage_of_bounded_in(
                     &self.root_uri,
                     &self.session,
                     self.history.objects(),
@@ -613,16 +692,8 @@ impl CommitGraph {
                 )
                 .await?
                 .into_iter()
-                .map(|(id, row)| (id, Some(graph_commit_from_manifest_row(row))))
+                .map(|(id, row)| (id, graph_commit_from_manifest_row(row)))
                 .collect();
-                let missing: Vec<_> = ids
-                    .iter()
-                    .copied()
-                    .filter(|id| !found.contains_key(*id))
-                    .collect();
-                for id in self.listed_absent(&missing).await? {
-                    found.insert(id.to_string(), None);
-                }
                 Ok(found)
             },
             |block, slot, remaining_bytes| async move {
@@ -646,29 +717,18 @@ impl CommitGraph {
     /// The lineage of the head. Reads the lineage columns of `__history`
     /// unless the head and the buffer name no parent outside them, or the
     /// cache holds every such parent, which its closure under parents makes
-    /// the whole ancestry. A merged parent the legacy directory lists as absent
-    /// counts as held: the storage upgrade found no ref holding it. The
-    /// directory is requested only for a parent the read of `__history` lacks.
+    /// the whole ancestry.
     pub async fn lineage(&self) -> Result<Lineage> {
         let outside: Vec<&str> = self.held.outside_parents().collect();
-        let missing = |settled: &SettledCommits| -> Vec<&str> {
+        let missing = |settled: &SettledCommits| {
             outside
                 .iter()
                 .copied()
-                .filter(|id| !settled.contains_key(*id))
-                .collect()
+                .find(|id| !settled.contains_key(*id))
         };
         let held = self.history.held();
-        let complete = held.as_ref().is_some_and(|settled| {
-            let directory = self.history.objects().known_legacy_directory();
-            missing(settled).into_iter().all(|id| {
-                directory
-                    .as_ref()
-                    .is_some_and(|directory| directory.lists_absent(id))
-            })
-        });
         let settled = match held {
-            Some(settled) if complete => settled,
+            Some(settled) if missing(&settled).is_none() => settled,
             None if outside.is_empty() => {
                 let settled = SettledCommits::default();
                 self.history.replace(Arc::clone(&settled));
@@ -687,41 +747,13 @@ impl CommitGraph {
                 settled
             }
         };
-        if let Some(parent) = self.unlisted_absent(&missing(&settled)).await? {
+        if let Some(parent) = missing(&settled) {
             return Err(missing_parent(parent));
         }
         Ok(Lineage {
             held: self.held.clone(),
             settled,
         })
-    }
-
-    /// The first of `ids` the legacy directory does not list as an absent
-    /// merged parent, every one of them when the root has no directory;
-    /// `None` when it lists them all. No ids read nothing.
-    async fn unlisted_absent<'a>(&self, ids: &[&'a str]) -> Result<Option<&'a str>> {
-        let listed = self.listed_absent(ids).await?;
-        Ok(ids.iter().copied().find(|id| !listed.contains(id)))
-    }
-
-    /// The `ids` the legacy directory lists as absent merged parents: the
-    /// storage upgrade found no ref holding them. No ids read nothing.
-    async fn listed_absent<'a>(&self, ids: &[&'a str]) -> Result<Vec<&'a str>> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let directory =
-            history::legacy_directory(&self.root_uri, &self.session, Some(self.history.objects()))
-                .await?;
-        Ok(ids
-            .iter()
-            .copied()
-            .filter(|id| {
-                directory
-                    .as_ref()
-                    .is_some_and(|directory| directory.lists_absent(id))
-            })
-            .collect())
     }
 
     /// The commits of the branch in [`GraphCommit::lineage_key`] order.
@@ -746,12 +778,82 @@ impl CommitGraph {
         start: &str,
         limit: usize,
     ) -> Result<Option<FirstParentPage>> {
+        let (commits, end) = self.read_first_parents(start, limit).await?;
+        match end {
+            ChainEnd::Missing(_) if commits.is_empty() => Ok(None),
+            ChainEnd::Missing(id) => Err(missing_parent(&id)),
+            ChainEnd::Root => Ok(Some(FirstParentPage {
+                commits,
+                next: None,
+            })),
+            ChainEnd::Next(next) => Ok(Some(FirstParentPage {
+                commits,
+                next: Some(next),
+            })),
+        }
+    }
+
+    /// Whether `descendant` descends from `commit_id` through first parents
+    /// with no merge commit after it: `commit_id` is on the first-parent chain
+    /// from `descendant`, read as [`Self::first_parent_page`] reads it, `limit`
+    /// commits at a time, and no commit above it on that chain names a merged
+    /// parent. The walk stops at the commit, at the first merge commit above
+    /// it, or at a different commit at or below its generation, so the
+    /// reads follow the distance between the two. `generation` is that
+    /// generation when the caller knows it; otherwise the commit is read
+    /// first. A commit neither the held commits nor `__history` hold, either
+    /// end or one the chain names, ends the walk with `false`: the caller's
+    /// fallback needs no lineage.
+    pub async fn descends_linearly_from(
+        &self,
+        descendant: &str,
+        commit_id: &str,
+        generation: Option<u64>,
+        limit: usize,
+    ) -> Result<bool> {
+        if descendant == commit_id {
+            return Ok(true);
+        }
+        let generation = match generation {
+            Some(generation) => generation,
+            None => match self.read_first_parents(commit_id, 1).await?.0.first() {
+                Some(commit) => commit.generation,
+                None => return Ok(false),
+            },
+        };
+        let mut start = descendant.to_string();
+        loop {
+            let (commits, end) = self.read_first_parents(&start, limit).await?;
+            for commit in &commits {
+                if commit.graph_commit_id == commit_id {
+                    return Ok(true);
+                }
+                if commit.merged_parent_commit_id.is_some() || commit.generation <= generation {
+                    return Ok(false);
+                }
+            }
+            match end {
+                ChainEnd::Next(next) => start = next,
+                ChainEnd::Root | ChainEnd::Missing(_) => return Ok(false),
+            }
+        }
+    }
+
+    /// Up to `limit` commits of the first-parent chain from `start`, newest
+    /// first, and how the run ended.
+    async fn read_first_parents(
+        &self,
+        start: &str,
+        limit: usize,
+    ) -> Result<(Vec<GraphCommit>, ChainEnd)> {
         let settled = self.history.held();
         let mut read: HashMap<String, GraphCommit> = HashMap::new();
         let mut commits: Vec<GraphCommit> = Vec::with_capacity(limit.min(PAGE_PREALLOCATED));
         let mut next = Some(start.to_string());
         while commits.len() < limit {
-            let Some(id) = next.take() else { break };
+            let Some(id) = next.take() else {
+                return Ok((commits, ChainEnd::Root));
+            };
             let held = self
                 .held
                 .get(&id)
@@ -776,8 +878,7 @@ impl CommitGraph {
                     );
                     match read.get(&id) {
                         Some(commit) => commit.clone(),
-                        None if commits.is_empty() => return Ok(None),
-                        None => return Err(missing_parent(&id)),
+                        None => return Ok((commits, ChainEnd::Missing(id))),
                     }
                 }
             };
@@ -795,8 +896,22 @@ impl CommitGraph {
             next = commit.parent_commit_id.clone();
             commits.push(commit);
         }
-        Ok(Some(FirstParentPage { commits, next }))
+        Ok((
+            commits,
+            match next {
+                Some(next) => ChainEnd::Next(next),
+                None => ChainEnd::Root,
+            },
+        ))
     }
+}
+
+/// How a run of first parents ended: at the root, at the commit the next run
+/// starts from, or at a commit neither the held commits nor `__history` hold.
+enum ChainEnd {
+    Root,
+    Next(String),
+    Missing(String),
 }
 
 /// Commits a page reserves room for before it learns how long its chain is.
@@ -817,6 +932,7 @@ pub fn graph_commit_from_manifest_row(row: crate::GraphLineageRow) -> GraphCommi
     GraphCommit {
         graph_commit_id: row.graph_commit_id,
         graph_branch: row.graph_branch,
+        native_branch: row.native_branch,
         graph_manifest_version: row.graph_manifest_version,
         generation: row.generation,
         parent_commit_id: row.parent_commit_id,
@@ -1467,8 +1583,8 @@ fn partial_merge_base_search<'a>(
 }
 
 /// The lowest common ancestor with parked parents fetched in bounded batches
-/// and the registry runs of `index` crossed without a read; a parent `fetch`
-/// reports as `None` is a leaf, `fetch_slot` reads a candidate reached by slot.
+/// and registry runs crossed without a read. A missing parent cannot
+/// establish a merge base. A candidate reached by slot requires a record.
 async fn lazy_merge_base_search<'a, F, Fut, S, SFut>(
     get: &impl Fn(&str) -> Option<&'a GraphCommit>,
     source: &str,
@@ -1481,7 +1597,7 @@ async fn lazy_merge_base_search<'a, F, Fut, S, SFut>(
 ) -> Result<Option<GraphCommit>>
 where
     F: FnMut(Vec<String>, usize) -> Fut,
-    Fut: Future<Output = Result<HashMap<String, Option<GraphCommit>>>>,
+    Fut: Future<Output = Result<HashMap<String, GraphCommit>>>,
     S: FnMut(Ulid, u16, usize) -> SFut,
     SFut: Future<Output = Result<Option<GraphCommit>>>,
 {
@@ -1547,13 +1663,7 @@ where
             return Err(missing_parent(&unresolved[0].0));
         }
         let fetched = fetch(requested.clone(), walk.remaining_bytes()).await?;
-        let mut leaves = BTreeSet::new();
         for (key, commit) in fetched {
-            let Some(commit) = commit else {
-                walk.charge(key.len() + 128)?;
-                leaves.insert(key);
-                continue;
-            };
             if key != commit.graph_commit_id {
                 return Err(OmniError::manifest_internal(
                     "history lookup returned a different commit id",
@@ -1571,9 +1681,8 @@ where
             walk.charge(key.len() + commit_bytes(&commit))?;
             loaded.insert(key, commit);
         }
-        walk.forget(leaves.iter().map(String::as_str));
         for id in requested {
-            if get(&id).is_none() && !loaded.contains_key(&id) && !leaves.contains(&id) {
+            if get(&id).is_none() && !loaded.contains_key(&id) {
                 walk.charge(id.len() + 128)?;
                 absent.insert(id);
             }
@@ -1674,6 +1783,7 @@ mod tests {
         GraphCommit {
             graph_commit_id: id.to_string(),
             graph_branch: None,
+            native_branch: None,
             graph_manifest_version: version,
             generation,
             parent_commit_id: parent.map(str::to_string),
@@ -2004,7 +2114,7 @@ mod tests {
                             commit.graph_commit_id.len() + commit_bytes(commit),
                             allowance,
                         )?;
-                        Ok((commit.graph_commit_id.clone(), Some(commit.clone())))
+                        Ok((commit.graph_commit_id.clone(), commit.clone()))
                     })
                     .collect::<Result<HashMap<_, _>>>();
                 std::future::ready(result)
@@ -2089,12 +2199,11 @@ mod tests {
         ];
         let get = |id: &str| held.iter().find(|commit| commit.graph_commit_id == id);
         let none = RegistryIndex::default();
-        let no_fetch =
-            |_: Vec<String>,
-             _: usize|
-             -> std::future::Ready<Result<HashMap<String, Option<GraphCommit>>>> {
-                panic!("`base` is popped with both flags before its parent is examined")
-            };
+        let no_fetch = |_: Vec<String>,
+                        _: usize|
+         -> std::future::Ready<Result<HashMap<String, GraphCommit>>> {
+            panic!("`base` is popped with both flags before its parent is examined")
+        };
         assert_eq!(
             lazy_merge_base_search(
                 &get,
@@ -2145,23 +2254,6 @@ mod tests {
             error.to_string().contains("missing"),
             "the missing node is bounded at generation 2 and could reach target, so a lookup \
              that finds nothing must be an error, not a miss: {error}"
-        );
-        let listed_absent = lazy_merge_base_search(
-            &get,
-            "source",
-            "target",
-            &none,
-            |ids, _| std::future::ready(Ok(ids.into_iter().map(|id| (id, None)).collect())),
-            no_slot,
-            100,
-            LAZY_MERGE_BYTES,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            listed_absent.unwrap().graph_commit_id,
-            "base",
-            "a merged parent the legacy directory lists as absent is a leaf, as `lineage` holds"
         );
         let error = lazy_merge_base_search(
             &get,
@@ -2293,7 +2385,7 @@ mod tests {
                             std::future::ready(Ok(ids
                                 .into_iter()
                                 .map(|id| {
-                                    let record = by_id(&id).cloned();
+                                    let record = by_id(&id).unwrap().clone();
                                     (id, record)
                                 })
                                 .collect()))
@@ -2369,7 +2461,7 @@ mod tests {
             &index,
             |ids: Vec<String>,
              _: usize|
-             -> std::future::Ready<Result<HashMap<String, Option<GraphCommit>>>> {
+             -> std::future::Ready<Result<HashMap<String, GraphCommit>>> {
                 panic!("every parent is covered by the run: {ids:?}")
             },
             |read_block, slot, _| {
@@ -2459,7 +2551,7 @@ mod tests {
                         assert!(commit_bytes(&middle) <= allowance);
                         std::future::ready(Ok(HashMap::from([(
                             middle.graph_commit_id.clone(),
-                            Some(middle.clone()),
+                            middle.clone(),
                         )])))
                     },
                     |block, slot, allowance| {
@@ -2539,8 +2631,8 @@ mod tests {
                     |wanted, _| {
                         assert_eq!(wanted, std::slice::from_ref(&middle.graph_commit_id));
                         std::future::ready(Ok(HashMap::from([
-                            (middle.graph_commit_id.clone(), Some(middle.clone())),
-                            (base.graph_commit_id.clone(), Some(base.clone())),
+                            (middle.graph_commit_id.clone(), middle.clone()),
+                            (base.graph_commit_id.clone(), base.clone()),
                         ])))
                     },
                     |_, _, _| -> std::future::Ready<Result<Option<GraphCommit>>> {
@@ -2595,7 +2687,7 @@ mod tests {
                 );
                 std::future::ready(Ok(HashMap::from([(
                     middle.graph_commit_id.clone(),
-                    Some(middle.clone()),
+                    middle.clone(),
                 )])))
             },
             no_slot,

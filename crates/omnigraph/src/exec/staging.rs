@@ -30,7 +30,7 @@ use crate::storage_layer::{
     DeletedIdBudget, KEYED_WRITE_MAX_ROWS, KeyedWriteSemantics, PendingUsage, SnapshotHandle,
     StagedHandle, WriteBudget, retain_keyed_batch, retained_keyed_bytes,
 };
-use arrow_array::{Array, RecordBatch, StringArray, UInt32Array};
+use arrow_array::{Array, BooleanArray, RecordBatch, StringArray, UInt32Array};
 use arrow_schema::SchemaRef;
 use datafusion::prelude::Expr;
 use futures::stream::StreamExt;
@@ -39,7 +39,7 @@ use omnigraph_compiler::SystemColumns;
 use crate::db::{DatasetUpdate, MutationOpKind};
 use crate::error::{OmniError, Result};
 use crate::seams::{catalog, decide_seam, fail};
-use crate::table_store::ExternalBlobUriCollector;
+use crate::table_store::{ExternalBlobUriCollector, OverwriteChunk};
 
 /// Logical semantics for one accumulated table write.
 ///
@@ -51,6 +51,12 @@ pub(crate) enum PendingMode {
     StrictInsert,
     Upsert,
     Overwrite,
+    /// An `update` that patches columns of present rows (issue #1264): its
+    /// batch carries every column except the unassigned Blob and vector
+    /// columns, for validation, and stages only `id` plus the table's
+    /// [`PendingTable::patch_columns`]. It is the only write to its table in
+    /// the mutation, so it never mixes with another mode.
+    ColumnPatch,
 }
 
 /// Per-table accumulator. Each insert/update op pushes a `RecordBatch` into
@@ -61,6 +67,9 @@ pub(crate) struct PendingTable {
     pub(crate) schema: SchemaRef,
     pub(crate) mode: PendingMode,
     pub(crate) batches: Vec<RecordBatch>,
+    /// [`PendingMode::ColumnPatch`]: `id` and the assigned columns, schema
+    /// order, the columns Lance writes.
+    pub(crate) patch_columns: Vec<String>,
 }
 
 impl PendingTable {
@@ -69,6 +78,7 @@ impl PendingTable {
             schema,
             mode,
             batches: Vec::new(),
+            patch_columns: Vec::new(),
         }
     }
 
@@ -82,6 +92,15 @@ impl PendingTable {
             bytes
                 .checked_add(batch_bytes)
                 .ok_or_else(|| OmniError::manifest_internal("pending keyed byte count overflow"))
+        })
+    }
+
+    fn total_payload_bytes(&self) -> Result<u64> {
+        self.batches.iter().try_fold(0_u64, |bytes, batch| {
+            let batch_payload = crate::table_store::write_batch_bytes(batch)?.payload;
+            bytes.checked_add(batch_payload).ok_or_else(|| {
+                OmniError::manifest_internal("pending Blob payload byte count overflow")
+            })
         })
     }
 }
@@ -117,7 +136,11 @@ pub(crate) struct MutationStaging {
     pub(crate) paths: HashMap<String, StagedTablePath>,
     /// In-memory accumulated batches per table (insert/update path).
     pub(crate) pending: HashMap<String, PendingTable>,
-    /// Monotonic retained-batch accounting, updated only by `append_batch`.
+    /// Insert-only obligations survive replacing the pending row. For a
+    /// mixed table, probe these ids together before validating the final image.
+    pub(crate) strict_keys: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    /// Retained-batch accounting over every table's pending batches, kept by
+    /// `append_batch` and `upsert_statement_batch`.
     pending_bytes: u64,
     pending_payload_bytes: u64,
     write_budget: WriteBudget,
@@ -130,6 +153,12 @@ pub(crate) struct MutationStaging {
     /// rows: validation recounts the srcs a delete empties, and the staged
     /// delete records them on its transaction as the commit's change set.
     pub(crate) deleted_ids: HashMap<String, Vec<String>>,
+    /// Row addresses removed per table, captured by the same scans as
+    /// `deleted_ids`, at the table's pinned version: the staged delete
+    /// writes their deletion vectors without scanning the table again.
+    /// Every recorded delete predicate records its addresses, so their
+    /// union is exactly the rows the combined predicate selects.
+    pub(crate) deleted_row_addrs: HashMap<String, (u64, lance_select::mask::RowAddrTreeMap)>,
     pub(crate) deleted_id_budget: DeletedIdBudget,
     /// Strictest [`MutationOpKind`] seen per table within this query. Drives
     /// the op-kind-aware drift check in [`StagedMutation::commit_all`]: for
@@ -140,6 +169,10 @@ pub(crate) struct MutationStaging {
     /// `RetryableCommitConflict` as a 500. See
     /// [`MutationOpKind::strict_pre_stage_version_check`].
     pub(crate) op_kinds: HashMap<String, MutationOpKind>,
+    /// The Lance writers one table's overwrite runs at once; `Default` leaves
+    /// 0 and the store treats 0 as one writer, [`Self::with_overwrite_writers`]
+    /// widens it.
+    overwrite_writers: usize,
 }
 
 decide_seam! {
@@ -156,8 +189,16 @@ impl MutationStaging {
         Self {
             write_budget,
             deleted_id_budget: DeletedIdBudget::new(write_budget),
+            overwrite_writers: 1,
             ..Self::default()
         }
+    }
+
+    /// Run each table's overwrite through up to `writers` Lance writers at
+    /// once; see `TableStore::stage_overwrite_batches`.
+    pub(crate) fn with_overwrite_writers(mut self, writers: usize) -> Self {
+        self.overwrite_writers = writers.max(1);
+        self
     }
 
     pub(crate) fn write_budget(&self) -> WriteBudget {
@@ -217,13 +258,55 @@ impl MutationStaging {
         Ok(())
     }
 
+    /// Refuse a batch that cannot join the table's accumulator: overwrite
+    /// mixed with an additive mode, a column patch beside another write, or a
+    /// schema that differs from the batches already pending.
+    fn check_accumulable(
+        &self,
+        table_key: &str,
+        mode: PendingMode,
+        batch: &RecordBatch,
+    ) -> Result<()> {
+        if let Some(existing) = self.pending.get(table_key) {
+            if existing.mode == PendingMode::Overwrite || mode == PendingMode::Overwrite {
+                if existing.mode != mode {
+                    return Err(OmniError::manifest_internal(format!(
+                        "table '{}' cannot mix overwrite staging with append/merge staging",
+                        table_key
+                    )));
+                }
+            }
+            if existing.mode == PendingMode::ColumnPatch || mode == PendingMode::ColumnPatch {
+                return Err(OmniError::manifest_internal(format!(
+                    "table '{table_key}' cannot stage a column patch beside another write"
+                )));
+            }
+            if !schemas_compatible(&existing.schema, &batch.schema()) {
+                return Err(OmniError::manifest(format!(
+                    "table '{}' accumulated mutation batches with mismatched schemas: \
+                     prior batches have {} columns, this batch has {}. \
+                     This typically happens on a blob-bearing table when one \
+                     op uses the full schema (e.g. an `insert`) and another \
+                     omits unassigned blob columns (e.g. an `update` that \
+                     doesn't set every blob property). Split the mutation \
+                     into two queries: one for the inserts, one for the \
+                     updates.",
+                    table_key,
+                    existing.schema.fields().len(),
+                    batch.schema().fields().len(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Append a batch to the per-table accumulator.
     ///
     /// `mode` is asserted-consistent with prior pushes for the same table:
     /// `StrictInsert`+`StrictInsert` stays strict; any `Upsert` upgrades the
     /// table to upsert (e.g. an update after an insert in one mutation). The
-    /// generated ids used by mutation insert make that upgrade semantics-safe;
-    /// bulk load uses one mode for the complete operation.
+    /// mutation retains the keyed inserts' separate strict probes in
+    /// `strict_keys`. A load uses one mode for the complete operation.
     pub(crate) fn append_batch(
         &mut self,
         table_key: &str,
@@ -246,31 +329,7 @@ impl MutationStaging {
         // surfacing it at the offending `append_batch` call gives the
         // caller a clearer point of failure attached to the specific
         // op that introduced the drift.
-        if let Some(existing) = self.pending.get(table_key) {
-            if existing.mode == PendingMode::Overwrite || mode == PendingMode::Overwrite {
-                if existing.mode != mode {
-                    return Err(OmniError::manifest_internal(format!(
-                        "table '{}' cannot mix overwrite staging with append/merge staging",
-                        table_key
-                    )));
-                }
-            }
-            if !schemas_compatible(&existing.schema, &batch.schema()) {
-                return Err(OmniError::manifest(format!(
-                    "table '{}' accumulated mutation batches with mismatched schemas: \
-                     prior batches have {} columns, this batch has {}. \
-                     This typically happens on a blob-bearing table when one \
-                     op uses the full schema (e.g. an `insert`) and another \
-                     omits unassigned blob columns (e.g. an `update` that \
-                     doesn't set every blob property). Split the mutation \
-                     into two queries: one for the inserts, one for the \
-                     updates.",
-                    table_key,
-                    existing.schema.fields().len(),
-                    batch.schema().fields().len(),
-                )));
-            }
-        }
+        self.check_accumulable(table_key, mode, &batch)?;
         let batch_usage = crate::table_store::write_batch_bytes(&batch)?;
         let batch_bytes = batch_usage.rows;
         let pending_payload_bytes = self
@@ -279,7 +338,10 @@ impl MutationStaging {
             .ok_or_else(|| {
                 OmniError::manifest_internal("pending Blob payload byte count overflow")
             })?;
-        let pending_bytes = if matches!(mode, PendingMode::StrictInsert | PendingMode::Upsert) {
+        let pending_bytes = if matches!(
+            mode,
+            PendingMode::StrictInsert | PendingMode::Upsert | PendingMode::ColumnPatch
+        ) {
             let existing_rows = self
                 .pending
                 .get(table_key)
@@ -329,6 +391,173 @@ impl MutationStaging {
         Ok(())
     }
 
+    /// Append a batch to the per-table accumulator with statement-ordered
+    /// keyed replacement: an `Upsert` batch replaces prior pending rows for
+    /// the same `id` on this table.
+    ///
+    /// This gives mutations a consistent keyed image for read-your-writes,
+    /// bounding pending rows to distinct entities per type (issue #925).
+    /// Unordered bulk loads use [`Self::append_batch`] directly, so duplicate
+    /// intake keys across load batches continue to fail validation.
+    pub(crate) fn upsert_statement_batch(
+        &mut self,
+        table_key: &str,
+        schema: SchemaRef,
+        mode: PendingMode,
+        batch: RecordBatch,
+        system_columns: SystemColumns,
+    ) -> Result<()> {
+        if mode != PendingMode::Upsert || !self.pending.contains_key(table_key) {
+            return self.append_batch(table_key, schema, mode, batch);
+        }
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        self.check_accumulable(table_key, mode, &batch)?;
+        let existing = &self.pending[table_key];
+
+        let mut incoming_ids = HashSet::new();
+        if let Some(id_col) = batch.column_by_name(system_columns.id) {
+            if let Some(str_arr) = id_col.as_any().downcast_ref::<StringArray>() {
+                for i in 0..str_arr.len() {
+                    if str_arr.is_valid(i) {
+                        incoming_ids.insert(str_arr.value(i));
+                    }
+                }
+            }
+        }
+
+        if incoming_ids.is_empty() {
+            return self.append_batch(table_key, schema, mode, batch);
+        }
+
+        let mut replacement_batches = Vec::with_capacity(existing.batches.len());
+        for existing_batch in &existing.batches {
+            let Some(id_col) = existing_batch.column_by_name(system_columns.id) else {
+                replacement_batches.push(existing_batch.clone());
+                continue;
+            };
+            let Some(str_arr) = id_col.as_any().downcast_ref::<StringArray>() else {
+                replacement_batches.push(existing_batch.clone());
+                continue;
+            };
+
+            let mut keep_mask = Vec::with_capacity(existing_batch.num_rows());
+            let mut any_evicted = false;
+            for i in 0..existing_batch.num_rows() {
+                if str_arr.is_valid(i) && incoming_ids.contains(str_arr.value(i)) {
+                    keep_mask.push(false);
+                    any_evicted = true;
+                } else {
+                    keep_mask.push(true);
+                }
+            }
+
+            if any_evicted {
+                let mask = BooleanArray::from(keep_mask);
+                let filtered = arrow_select::filter::filter_record_batch(existing_batch, &mask)
+                    .map_err(OmniError::arrow_internal)?;
+                if filtered.num_rows() > 0 {
+                    replacement_batches.push(filtered);
+                }
+            } else {
+                replacement_batches.push(existing_batch.clone());
+            }
+        }
+
+        let incoming_usage = crate::table_store::write_batch_bytes(&batch)?;
+        let incoming_bytes = incoming_usage.rows;
+        let incoming_payload = incoming_usage.payload;
+
+        let post_eviction_rows: usize = replacement_batches.iter().map(|b| b.num_rows()).sum();
+        let post_eviction_bytes: u64 = replacement_batches.iter().try_fold(0_u64, |b, batch| {
+            let bytes = crate::table_store::write_batch_bytes(batch)?.rows;
+            b.checked_add(bytes)
+                .ok_or_else(|| OmniError::manifest_internal("pending keyed byte count overflow"))
+        })?;
+        let post_eviction_payload: u64 =
+            replacement_batches.iter().try_fold(0_u64, |p, batch| {
+                let bytes = crate::table_store::write_batch_bytes(batch)?.payload;
+                p.checked_add(bytes).ok_or_else(|| {
+                    OmniError::manifest_internal("pending Blob payload byte count overflow")
+                })
+            })?;
+
+        let new_table_rows = post_eviction_rows
+            .checked_add(batch.num_rows())
+            .ok_or_else(|| OmniError::manifest_internal("pending keyed row count overflow"))?;
+        if new_table_rows > KEYED_WRITE_MAX_ROWS {
+            return Err(OmniError::resource_limit(
+                format!("keyed entities for {table_key}"),
+                KEYED_WRITE_MAX_ROWS as u64,
+                new_table_rows as u64,
+            ));
+        }
+
+        let new_table_bytes = post_eviction_bytes
+            .checked_add(incoming_bytes)
+            .ok_or_else(|| OmniError::manifest_internal("pending keyed byte count overflow"))?;
+        self.write_budget.check(
+            format!("keyed entity bytes for {table_key}"),
+            new_table_bytes,
+        )?;
+
+        let old_table_bytes = existing.total_bytes()?;
+        let other_tables_bytes = self.pending_bytes.saturating_sub(old_table_bytes);
+        let new_global_bytes = other_tables_bytes
+            .checked_add(new_table_bytes)
+            .ok_or_else(|| OmniError::manifest_internal("pending keyed byte count overflow"))?;
+        self.write_budget
+            .check("retained keyed batch bytes per operation", new_global_bytes)?;
+
+        let old_table_payload = existing.total_payload_bytes()?;
+        let other_tables_payload = self.pending_payload_bytes.saturating_sub(old_table_payload);
+        let new_global_payload = other_tables_payload
+            .checked_add(post_eviction_payload)
+            .and_then(|p| p.checked_add(incoming_payload))
+            .ok_or_else(|| {
+                OmniError::manifest_internal("pending Blob payload byte count overflow")
+            })?;
+        self.write_budget
+            .check("decoded blob input bytes per operation", new_global_payload)?;
+
+        let entry = self.pending.get_mut(table_key).unwrap();
+        replacement_batches.push(batch);
+        entry.batches = replacement_batches;
+        if entry.mode == PendingMode::StrictInsert {
+            entry.mode = PendingMode::Upsert;
+        }
+
+        self.pending_bytes = new_global_bytes;
+        self.pending_payload_bytes = new_global_payload;
+        Ok(())
+    }
+
+    /// Stage an `update`'s column patch: `batch` holds every carried column
+    /// of the matched rows (validation reads them), `patch_columns` the `id`
+    /// and assigned columns Lance writes. The table must have nothing pending.
+    pub(crate) fn append_column_patch(
+        &mut self,
+        table_key: &str,
+        batch: RecordBatch,
+        patch_columns: Vec<String>,
+    ) -> Result<()> {
+        let schema = batch.schema();
+        if let Some(missing) = patch_columns
+            .iter()
+            .find(|name| schema.column_with_name(name).is_none())
+        {
+            return Err(OmniError::manifest_internal(format!(
+                "column patch of '{table_key}' names '{missing}', which its batch lacks"
+            )));
+        }
+        self.append_batch(table_key, schema, PendingMode::ColumnPatch, batch)?;
+        if let Some(entry) = self.pending.get_mut(table_key) {
+            entry.patch_columns = patch_columns;
+        }
+        Ok(())
+    }
+
     /// Record a delete predicate for `table_key`. The caller must have already
     /// called `ensure_path` (via `open_table_for_mutation`) so the table's
     /// path/version/op-kind are captured. D₂ guarantees a delete-touched table
@@ -355,17 +584,28 @@ impl MutationStaging {
             .extend(ids);
     }
 
-    /// Delete predicates already recorded for `table_key` by earlier delete
-    /// statements in this query. Read before recording the current statement's
-    /// predicate so its `affected_*` count can exclude rows a prior statement
-    /// already scheduled for deletion (deletes stage, so the committed snapshot
-    /// is unchanged across statements — without this, overlapping predicates
-    /// would double-count). `&[]` if none.
-    pub(crate) fn recorded_delete_predicates(&self, table_key: &str) -> &[Expr] {
-        self.delete_predicates
-            .get(table_key)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
+    /// Record the row addresses, at table version `version`, of the rows a
+    /// delete op on `table_key` removes; see `deleted_row_addrs`. A second
+    /// version for one table is an internal contract failure (one pin per
+    /// table per query).
+    pub(crate) fn record_deleted_row_addrs(
+        &mut self,
+        table_key: &str,
+        version: u64,
+        addrs: lance_select::mask::RowAddrTreeMap,
+    ) -> Result<()> {
+        let entry = self
+            .deleted_row_addrs
+            .entry(table_key.to_string())
+            .or_insert_with(|| (version, lance_select::mask::RowAddrTreeMap::new()));
+        if entry.0 != version {
+            return Err(OmniError::manifest_internal(format!(
+                "delete row addresses for '{table_key}' captured at versions {} and {version}",
+                entry.0
+            )));
+        }
+        entry.1 |= addrs;
+        Ok(())
     }
 
     /// Read-your-writes accessor: the accumulated pending batches for
@@ -375,37 +615,6 @@ impl MutationStaging {
             .get(table_key)
             .map(|p| p.batches.as_slice())
             .unwrap_or(&[])
-    }
-
-    /// Build the validation [`ChangeSet`](crate::validate::ChangeSet) for this
-    /// staging: every touched table's accumulated rows as the `changed` delta
-    /// (record-batch clone is Arc-cheap — no data copy). Shared by the mutation
-    /// and loader write paths so their validation input cannot drift.
-    pub(crate) fn to_changeset(&self) -> crate::validate::ChangeSet {
-        let mut changeset = crate::validate::ChangeSet::new();
-        let mut __dst_pk: Vec<_> = self.pending.keys().collect();
-        __dst_pk.sort();
-        for table_key in __dst_pk {
-            let batches = self.pending_batches(table_key);
-            if batches.is_empty() {
-                continue;
-            }
-            let mut change = crate::validate::TableChange::default();
-            change.changed.extend(batches.iter().cloned());
-            changeset.insert(table_key.clone(), change);
-        }
-        // Deletes (disjoint from `pending` by D₂) carry their removed ids so the
-        // evaluator recounts the srcs a delete empties (`@card`) and sees removed
-        // rows for RI — the faithful change-set the merge path also builds.
-        let mut __dst_di: Vec<_> = self.deleted_ids.iter().collect();
-        __dst_di.sort_by(|a, b| a.0.cmp(b.0));
-        for (table_key, ids) in __dst_di {
-            if ids.is_empty() {
-                continue;
-            }
-            changeset.entry(table_key.clone()).or_default().deleted_ids = ids.clone();
-        }
-        changeset
     }
 
     /// Schema of the accumulated batches for `table_key`, or `None` if no
@@ -441,17 +650,10 @@ impl MutationStaging {
         self.pending.is_empty() && self.delete_predicates.is_empty()
     }
 
-    /// Total count of pending rows across all tables. Used by tests and
-    /// (eventually) memory-budget enforcement.
-    #[allow(dead_code)]
-    pub(crate) fn pending_row_count(&self) -> usize {
-        self.pending.values().map(|p| p.total_rows()).sum()
-    }
-
     /// End-of-query: for each pending table, concat batches and stage
     /// uncommitted fragments for every table in `pending`. No Lance commit,
     /// no manifest publish. Returns a [`StagedMutation`] carrying the
-    /// staged transactions so a future MR-686 queue acquisition step can
+    /// staged transactions so that the queue acquisition can
     /// run between staging (slow S3 PUTs, no queue) and commit (fast,
     /// under per-`(table_key, branch)` queue).
     ///
@@ -476,13 +678,16 @@ impl MutationStaging {
             expected_versions,
             paths,
             pending,
+            strict_keys: _,
             pending_bytes: _,
             pending_payload_bytes: _,
             write_budget,
             delete_predicates,
             deleted_ids,
+            mut deleted_row_addrs,
             deleted_id_budget: _,
             op_kinds: _,
+            overwrite_writers,
         } = self;
 
         let mut stage_inputs: Vec<(String, PreparedPendingTable, StagedTablePath, u64)> =
@@ -613,7 +818,16 @@ impl MutationStaging {
                     if stage_idx > 0 {
                         fail(&LOAD_BETWEEN_TABLE_STAGES)?;
                     }
-                    stage_pending_table(db, table_key, table, path, expected, write_budget).await
+                    stage_pending_table(
+                        db,
+                        table_key,
+                        table,
+                        path,
+                        expected,
+                        write_budget,
+                        overwrite_writers,
+                    )
+                    .await
                 },
             ))
             .buffered(concurrency)
@@ -650,41 +864,154 @@ impl MutationStaging {
                     table_key
                 ))
             })?;
-            let Some(combined) = predicates.into_iter().reduce(Expr::or) else {
+            let Some(combined) = combine_delete_predicates(predicates) else {
                 continue;
             };
             let removed_ids = deleted_ids.get(&table_key).cloned().unwrap_or_default();
-            if let Some(entry) =
-                stage_delete_table(db, table_key, combined, path, expected, removed_ids).await?
+            let row_addrs = deleted_row_addrs.remove(&table_key);
+            if let Some(entry) = stage_delete_table(
+                db,
+                table_key,
+                combined,
+                path,
+                expected,
+                removed_ids,
+                row_addrs,
+            )
+            .await?
             {
                 staged_entries.push(entry);
             }
         }
 
-        let expected_versions = expected_versions
-            .iter()
-            .map(|(table_key, table_version)| {
-                let path = paths.get(table_key).ok_or_else(|| {
-                    OmniError::manifest_internal(format!(
-                        "MutationStaging::stage_all: missing path for table '{table_key}'"
-                    ))
-                })?;
-                Ok((
-                    path.identity,
-                    crate::db::manifest::TableVersionExpectation {
-                        table_key: table_key.clone(),
-                        table_version: *table_version,
-                        native_ref: path.pinned_native_ref.clone(),
-                    },
-                ))
-            })
-            .collect::<Result<crate::db::manifest::ExpectedTableVersions>>()?;
+        let expected_versions = expected_table_versions(&expected_versions, &paths)?;
 
         Ok(StagedMutation {
             staged: staged_entries,
             expected_versions,
         })
     }
+}
+
+impl MutationStaging {
+    /// Stage one table's overwrite from chunks as the load's sink cuts them,
+    /// the table registered by [`Self::ensure_path`] and nothing else
+    /// pending: every batch passes the keyed-write contract and its external
+    /// Blob references are authorized per chunk before that chunk's writer
+    /// starts, then `TableStorage::stage_overwrite_stream` writes it. The
+    /// result is the [`StagedMutation`] `stage_all` would build for the table.
+    pub(crate) async fn stage_overwrite_stream<S>(
+        self,
+        db: &crate::db::Omnigraph,
+        table_key: &str,
+        chunks: S,
+        schema: SchemaRef,
+    ) -> Result<StagedMutation>
+    where
+        S: futures::Stream<Item = Result<OverwriteChunk>> + Send,
+    {
+        let MutationStaging {
+            expected_versions,
+            paths,
+            pending,
+            write_budget,
+            overwrite_writers,
+            ..
+        } = self;
+        if !pending.is_empty() {
+            return Err(OmniError::manifest_internal(
+                "MutationStaging::stage_overwrite_stream: the staging also holds pending batches",
+            ));
+        }
+        let path = paths.get(table_key).cloned().ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "MutationStaging::stage_overwrite_stream: missing path for table '{table_key}'"
+            ))
+        })?;
+        let expected = *expected_versions.get(table_key).ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "MutationStaging::stage_overwrite_stream: missing expected version for table '{table_key}'"
+            ))
+        })?;
+        let ds = db
+            .open_pinned_for_write(&path.full_path, &path.entry)
+            .await?;
+        let system_columns = db.catalog().system_columns;
+        let prepared = chunks.then(|chunk| async move {
+            let mut chunk = chunk?;
+            let mut uris = ExternalBlobUriCollector::default();
+            for batch in &chunk.batches {
+                db.storage()
+                    .validate_keyed_write_batch(table_key, batch, system_columns)?;
+                uris.include_batch(batch)?;
+            }
+            if !uris.as_slice().is_empty() {
+                let preflight = db
+                    .storage()
+                    .preflight_external_blob_uris(uris.as_slice())
+                    .await?;
+                for batch in chunk.batches.iter_mut() {
+                    *batch = db
+                        .storage()
+                        .prepare_overwrite_blob_references_with_preflight(
+                            table_key,
+                            batch.clone(),
+                            &preflight,
+                            system_columns,
+                        )?;
+                }
+            }
+            Ok(chunk)
+        });
+        let staged = db
+            .storage()
+            .stage_overwrite_stream(
+                &ds,
+                Box::pin(prepared),
+                Some(schema),
+                write_budget,
+                overwrite_writers,
+            )
+            .await?;
+        let staged_entries = vec![StagedTableEntry {
+            table_key: table_key.to_string(),
+            path,
+            expected_version: expected,
+            dataset: ds,
+            staged_write: Some(staged),
+        }];
+        let expected_versions = expected_table_versions(&expected_versions, &paths)?;
+        Ok(StagedMutation {
+            staged: staged_entries,
+            expected_versions,
+        })
+    }
+}
+
+/// The publisher's CAS fence from the staging's pins: every touched table's
+/// identity with the version and native ref it was read at.
+fn expected_table_versions(
+    expected_versions: &HashMap<String, u64>,
+    paths: &HashMap<String, StagedTablePath>,
+) -> Result<crate::db::manifest::ExpectedTableVersions> {
+    expected_versions
+        .iter()
+        .map(|(table_key, table_version)| {
+            let path = paths.get(table_key).ok_or_else(|| {
+                OmniError::manifest_internal(format!(
+                    "MutationStaging::stage_all: missing path for table '{table_key}'"
+                ))
+            })?;
+            Ok((
+                path.identity,
+                crate::db::manifest::TableVersionExpectation {
+                    table_key: table_key.clone(),
+                    table_version: *table_version,
+                    native_ref: path.pinned_native_ref.clone(),
+                },
+            ))
+        })
+        .collect()
 }
 
 /// One table's input as its Lance writer consumes it: a keyed adapter takes
@@ -730,7 +1057,10 @@ fn prepare_pending_table(
         )));
     }
 
-    if matches!(table.mode, PendingMode::StrictInsert | PendingMode::Upsert) {
+    if matches!(
+        table.mode,
+        PendingMode::StrictInsert | PendingMode::Upsert | PendingMode::ColumnPatch
+    ) {
         let (rows, bytes) =
             table
                 .batches
@@ -775,6 +1105,26 @@ fn prepare_pending_table(
         PendingMode::Overwrite => PreparedPendingTable::Overwrite {
             batches: table.batches,
         },
+        PendingMode::ColumnPatch => {
+            let carried = dedupe_merge_batches_by_id(&table.schema, table.batches, system_columns)?;
+            let indices = table
+                .patch_columns
+                .iter()
+                .map(|name| {
+                    carried.schema().index_of(name).map_err(|_| {
+                        OmniError::manifest_internal(format!(
+                            "column patch of '{table_key}' lacks its column '{name}'"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            PreparedPendingTable::Keyed {
+                semantics: KeyedWriteSemantics::KnownPresentColumnPatch,
+                batch: carried
+                    .project(&indices)
+                    .map_err(OmniError::arrow_internal)?,
+            }
+        }
     })
 }
 
@@ -785,6 +1135,7 @@ async fn stage_pending_table(
     path: StagedTablePath,
     expected: u64,
     write_budget: WriteBudget,
+    overwrite_writers: usize,
 ) -> Result<Option<StagedTableEntry>> {
     let ds = db
         .open_pinned_for_write(&path.full_path, &path.entry)
@@ -811,7 +1162,9 @@ async fn stage_pending_table(
                 .await?
         }
         PreparedPendingTable::Overwrite { batches } => {
-            db.storage().stage_overwrite_batches(&ds, batches).await?
+            db.storage()
+                .stage_overwrite_batches(&ds, batches, write_budget, overwrite_writers)
+                .await?
         }
     };
     Ok(Some(StagedTableEntry {
@@ -821,6 +1174,19 @@ async fn stage_pending_table(
         dataset: ds,
         staged_write: Some(staged),
     }))
+}
+
+/// The rows of a table that any of a mutation's delete statements matched.
+/// One predicate is used as written. Several are joined as
+/// `p1 IS TRUE OR p2 IS TRUE`, which selects the same rows as `p1 OR p2`, but
+/// keeps one statement's tests from sitting beside another's: Lance's
+/// simplifier folds two disjoint `NOT IN` tests of one nullable column to
+/// `true`, which would also delete the rows whose value is null (#1277).
+fn combine_delete_predicates(predicates: Vec<Expr>) -> Option<Expr> {
+    if predicates.len() < 2 {
+        return predicates.into_iter().next();
+    }
+    predicates.into_iter().map(Expr::is_true).reduce(Expr::or)
 }
 
 /// Stage a delete on `table_key` from a combined predicate, mirroring
@@ -838,11 +1204,24 @@ async fn stage_delete_table(
     path: StagedTablePath,
     expected: u64,
     deleted_ids: Vec<String>,
+    row_addrs: Option<(u64, lance_select::mask::RowAddrTreeMap)>,
 ) -> Result<Option<StagedTableEntry>> {
     let ds = db
         .open_pinned_for_write(&path.full_path, &path.entry)
         .await?;
-    match db.storage().stage_delete(&ds, predicate).await? {
+    // The delete ops captured the matched rows' addresses at the pin; stage
+    // their deletion vectors directly. Addresses from another version than
+    // the one reopened here would name other rows, so that case (and a
+    // predicate recorded without addresses) takes Lance's scanning delete.
+    let staged = match row_addrs {
+        Some((version, addrs)) if version == ds.version() => {
+            db.storage()
+                .stage_delete_rows(&ds, &predicate, &addrs)
+                .await?
+        }
+        _ => db.storage().stage_delete(&ds, predicate).await?,
+    };
+    match staged {
         Some(mut staged) => {
             staged
                 .record_deleted_ids(ds.dataset(), &deleted_ids)
@@ -890,7 +1269,7 @@ impl StagedMutation {
 }
 
 /// Per-table state from `stage_all` for `commit_all`: the opened snapshot and
-/// its staged Lance transaction, both opaque storage handles (MR-793 §III.9).
+/// its staged Lance transaction, both opaque storage handles.
 struct StagedTableEntry {
     table_key: String,
     path: StagedTablePath,
@@ -918,6 +1297,11 @@ pub(crate) struct CommittedMutation {
     /// set across manifest publish (see `commit_all`) so no same-process
     /// writer interleaves after revalidation.
     pub(crate) gates: crate::db::write_queue::HeldWriteGates,
+    /// The attempt re-anchored on the current head when revalidation carried
+    /// it over publications that changed no row; the publisher must expect
+    /// that head, not the captured one. `None` when the captured authority
+    /// was current.
+    pub(crate) carried_txn: Option<crate::db::WriteTxn>,
 }
 
 decide_seam! {
@@ -947,17 +1331,22 @@ impl StagedMutation {
     /// a table this attempt does not write. Under the ordered gates we compare
     /// the complete immutable token. A safe insert/Append/Merge caller discards
     /// and fully reprepares; strict Update/Delete/Overwrite returns
-    /// `ReadSetChanged`. Both outcomes occur before any detached commit, so
-    /// staged transaction files remain unreferenced and reclaimable.
+    /// `ReadSetChanged`, unless every publication in between changed no row
+    /// and only Lance refused the carry (`attempt` records it, and the write
+    /// prepares again). Both outcomes occur before any detached commit, so
+    /// staged transaction files remain unreferenced and reclaimable. An
+    /// attempt that prepared under its writer gates brings them in `attempt`.
     pub(crate) async fn commit_all(
         self,
         db: &crate::db::Omnigraph,
         branch: Option<&str>,
         txn: &crate::db::WriteTxn,
+        early: Option<crate::db::EarlyRevalidation>,
+        attempt: &mut crate::db::reprepare::WriteAttempt,
     ) -> Result<CommittedMutation> {
         let StagedMutation {
-            staged,
-            expected_versions,
+            mut staged,
+            mut expected_versions,
         } = self;
 
         // Per-(table_key, branch) queues for every touched table. Sorted by
@@ -975,27 +1364,50 @@ impl StagedMutation {
         // exclusive side excludes every writer, RFC
         // 2026-09-18-shared-schema-gate), branch gate, then sorted
         // per-table gates. Hold the full set through manifest publish.
-        let schema = db.write_queue().acquire_schema_shared().await;
-        let branch_guard = db.write_queue().acquire_branch(branch).await;
-        let table_guards = db.write_queue().acquire_many(&queue_keys).await;
-        let gates = crate::db::write_queue::HeldWriteGates::new(schema, branch_guard, table_guards);
+        let branch_gates = match attempt.admitted_gates()? {
+            Some(held) if held.branch_key() == branch => held,
+            Some(held) => {
+                return Err(OmniError::manifest_internal(format!(
+                    "a write on branch '{}' prepared under the gates of branch '{}'",
+                    branch.unwrap_or("main"),
+                    held.branch_key().unwrap_or("main"),
+                )));
+            }
+            None => db.write_queue().acquire_branch_write_gates(branch).await?,
+        };
+        let table_guards = db.write_queue().acquire_many(&queue_keys).await?;
+        let gates = branch_gates.with_tables(table_guards);
 
-        // Re-capture manifest pins under the queue (PR 2 / MR-686).
+        // Re-capture manifest pins under the queue.
         //
         // expected_versions was captured when the mutation first opened
-        // each table for mutation (the query's read-time pin). For
-        // Any writer may advance the branch while we stage reclaimable files
-        // outside the gate. RFC-022 does not patch those prepared table pins or
-        // transparently rebase a validated transaction: every mismatch rejects
-        // the complete attempt before effects. Mutation inserts and load
-        // append/merge may then reprepare at their outer bounded retry loop;
-        // strict read-modify-write operations return the typed conflict.
-        let snapshot = db.revalidate_write_txn(txn).await?;
+        // each table for mutation (the query's read-time pin). Any writer may
+        // advance the branch while we stage reclaimable files outside the
+        // gate. A mismatch rejects the complete attempt before effects, unless
+        // every publication since the capture changed no row (optimize
+        // compaction, index builds): the captured authority is then still
+        // logically current, and the attempt is re-anchored on the current
+        // head. Each staged table whose pin such a publication moved is carried
+        // over that pin's chain by Lance's own conflict resolver, so its
+        // detached commit reads the table's current pin; a table the write
+        // only read keeps its moved pin. Otherwise mutation inserts and load
+        // append/merge reprepare at their outer bounded retry loop, and strict
+        // read-modify-write operations return the typed conflict.
+        let (snapshot, carried_txn, mut carried) = match db
+            .revalidate_write_txn_carrying(txn, early)
+            .await?
+        {
+            crate::db::WriteRevalidation::Current(snapshot) => (*snapshot, None, HashMap::new()),
+            crate::db::WriteRevalidation::RowPreserving { txn, tables } => {
+                (txn.base.clone(), Some(txn), tables)
+            }
+        };
+        let txn = carried_txn.as_deref().unwrap_or(txn);
         let pins = txn
             .unattached_base
             .as_ref()
             .map_or(&snapshot, |_| &txn.base);
-        for entry in &staged {
+        for entry in &mut staged {
             let current = pins
                 .dataset(&entry.table_key)
                 .map(|e| e.published_dataset_version)
@@ -1005,19 +1417,57 @@ impl StagedMutation {
                         entry.table_key,
                     ))
                 })?;
-
-            // RFC-022-enrolled mutation/load attempts never patch a prepared
-            // table expectation to a newer manifest pin. The complete branch
-            // token was just revalidated; any remaining table mismatch is a
-            // stale/internally-inconsistent read set and must restart the
-            // whole validation attempt before effects.
-            if entry.expected_version != current {
-                return Err(OmniError::manifest_read_set_changed(
-                    format!("published_dataset_version:{}", entry.table_key),
-                    Some(entry.expected_version.to_string()),
-                    Some(current.to_string()),
-                ));
+            if entry.expected_version == current {
+                continue;
             }
+            let refused = OmniError::manifest_read_set_changed(
+                format!("published_dataset_version:{}", entry.table_key),
+                Some(entry.expected_version.to_string()),
+                Some(current.to_string()),
+            );
+            // Without a row-preserving chain, a moved pin is a stale read set:
+            // restart the whole validation attempt before effects.
+            let Some(table) = carried.remove(&entry.table_key) else {
+                return Err(refused);
+            };
+            let Some(staged_write) = entry.staged_write.take() else {
+                return Err(refused);
+            };
+            match db
+                .storage()
+                .rebase_staged_write(&entry.dataset, staged_write, &table.current, &table.chain)
+                .await?
+            {
+                Ok(rebased) => {
+                    entry.staged_write = Some(rebased);
+                    entry.dataset = table.current;
+                    entry.expected_version = current;
+                    entry.path.entry = table.entry;
+                    if let Some(expected) = expected_versions.get_mut(&entry.path.identity) {
+                        expected.table_version = current;
+                    }
+                }
+                Err(reason) => {
+                    tracing::debug!(
+                        table = %entry.table_key,
+                        %reason,
+                        "Lance's conflict rules refuse to carry the staged write over the table's \
+                         row-preserving commits"
+                    );
+                    return Err(refused);
+                }
+            }
+        }
+        // A touched table without a staged effect (a delete that matched no
+        // row) stages nothing to carry; its rows are unchanged, so it expects
+        // its current pin.
+        if carried_txn.is_some() {
+            for expected in expected_versions.values_mut() {
+                if let Some(entry) = pins.dataset(&expected.table_key) {
+                    expected.table_version = entry.published_dataset_version;
+                }
+            }
+            crate::instrumentation::record_write_carried_over_row_preserving();
         }
         // An empty load/mutation has no independently durable table effect.
         // It may still publish its fixed lineage intent.
@@ -1027,6 +1477,7 @@ impl StagedMutation {
                 expected_versions,
                 detached: Vec::new(),
                 gates,
+                carried_txn: carried_txn.map(|txn| *txn),
             });
         }
 
@@ -1045,9 +1496,8 @@ impl StagedMutation {
         fail(&catalog::FORK_BEFORE_CLASSIFY)?;
 
         let witness = txn.authority.staging_witness()?;
-        let mut updates: Vec<DatasetUpdate> = Vec::with_capacity(staged.len());
-        let mut detached_tables = Vec::with_capacity(staged.len());
-        for entry in staged {
+        let witness = &witness;
+        let commits = staged.into_iter().map(|entry| async move {
             let StagedTableEntry {
                 table_key,
                 path,
@@ -1067,7 +1517,7 @@ impl StagedMutation {
             );
             let (detached, identity) = db
                 .storage()
-                .commit_staged_detached(dataset, staged_write, &witness, &declared_full_text)
+                .commit_staged_detached(dataset, staged_write, witness, &declared_full_text)
                 .await?;
             let state = db.storage().table_state(&path.full_path, &detached).await?;
             let target = expected_version + 1;
@@ -1076,16 +1526,35 @@ impl StagedMutation {
                 .with_table_fork_owner(table_fork_owner)
                 .with_staged(state.version, identity.uuid.clone())
                 .with_last_linear_version(path.entry.version_metadata.last_linear_version());
-            detached_tables.push((table_key.clone(), detached));
-            updates.push(DatasetUpdate {
+            db.read_caches()
+                .handles
+                .insert(
+                    &path.entry.dataset_path,
+                    path.table_branch.as_deref(),
+                    target,
+                    Some(state.version),
+                    version_metadata.e_tag(),
+                    detached.dataset().clone(),
+                )
+                .await;
+            let update = DatasetUpdate {
                 identity: path.identity,
-                type_key: table_key,
+                type_key: table_key.clone(),
                 published_dataset_version: target,
                 native_dataset_branch: path.table_branch,
                 entity_count: state.row_count,
                 version_metadata,
-            });
+            };
             fail(&MUTATION_POST_TABLE_COMMIT)?;
+            Ok::<_, OmniError>((table_key, detached, update))
+        });
+        let committed = futures::future::join_all(commits).await;
+        let mut updates: Vec<DatasetUpdate> = Vec::with_capacity(committed.len());
+        let mut detached_tables = Vec::with_capacity(committed.len());
+        for result in committed {
+            let (table_key, detached, update) = result?;
+            detached_tables.push((table_key, detached));
+            updates.push(update);
         }
 
         Ok(CommittedMutation {
@@ -1093,20 +1562,11 @@ impl StagedMutation {
             expected_versions,
             detached: detached_tables,
             gates,
+            carried_txn: carried_txn.map(|txn| *txn),
         })
     }
 }
 
-/// Walk `batches` in reverse, tracking seen `id` values; for each row
-/// whose id we have NOT seen yet, mark it as a keeper. After the walk,
-/// take the kept rows in forward (input) order and concat into one batch.
-///
-/// Result: a deduped batch where each `id` appears at most once, with
-/// the LAST occurrence's column values. Required by `stage_merge_insert`,
-/// which needs unique source keys (Lance's `MergeInsertBuilder` produces
-/// arbitrary results on duplicates).
-///
-/// `batches` must be non-empty and all share `schema` (caller enforces).
 /// Compare two schemas for the purposes of `MutationStaging::append_batch`'s
 /// accumulator-compatibility check. We treat schemas as compatible if
 /// they have the same field names and data types in the same order.
@@ -1125,6 +1585,11 @@ fn schemas_compatible(a: &SchemaRef, b: &SchemaRef) -> bool {
     true
 }
 
+/// Fold pending upserts to unique ids before `stage_keyed_write`, which
+/// rejects duplicate source ids. Walking backwards keeps the last occurrence's
+/// values; the result retains input order among the surviving rows.
+///
+/// `batches` must be non-empty and all share `schema` (caller enforces).
 fn dedupe_merge_batches_by_id(
     schema: &SchemaRef,
     batches: Vec<RecordBatch>,
@@ -1212,4 +1677,31 @@ fn dedupe_merge_batches_by_id(
         return Ok(sliced.into_iter().next().unwrap());
     }
     arrow_select::concat::concat_batches(schema, &sliced).map_err(OmniError::arrow_internal)
+}
+
+#[cfg(test)]
+mod delete_predicate_tests {
+    use super::combine_delete_predicates;
+    use crate::engine::lance_filter_support::selected_rows;
+    use datafusion::prelude::{col, lit, not};
+
+    /// Two statements whose disjoint `NOT IN` tests are null for the row whose
+    /// `s` is null matched only the other rows, and the combined predicate
+    /// that Lance's scanning delete takes deletes only those.
+    #[test]
+    fn combined_disjoint_not_in_statements_leave_a_null_row_issue_1277() {
+        let combined = combine_delete_predicates(vec![
+            not(col("s").in_list(vec![lit("y")], false)),
+            not(col("s").in_list(vec![lit("x")], false)),
+        ])
+        .expect("two predicates");
+        assert_eq!(selected_rows(combined.clone(), false), vec![1, 2]);
+        assert_eq!(selected_rows(combined, true), vec![1, 2]);
+        let single = not(col("s").in_list(vec![lit("y")], false));
+        assert_eq!(
+            combine_delete_predicates(vec![single.clone()]),
+            Some(single)
+        );
+        assert_eq!(combine_delete_predicates(Vec::new()), None);
+    }
 }
