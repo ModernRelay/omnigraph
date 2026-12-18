@@ -125,6 +125,34 @@ fn gq_2_names_every_one_way_schema_construct() {
         );
     }
 
+    // Respell an existing model while adding an unrelated property. Only the
+    // latter changes the IR, but both changes reach the stored source together.
+    let (dir, graph) = graph_for(
+        "respelled",
+        r#"node Doc { title: String emb: Vector(4)? @embed("title", model="m") }"#,
+    );
+    let next = r#"node Doc { title: String emb: Vector(4)? @embed(title, model: "m") }"#;
+    let text_only = apply(&dir, &graph, next);
+    assert_eq!(text_only["applied"], false);
+    assert!(text_only.get("one_way_constructs").is_none());
+    let snapshot = || {
+        run_binary(
+            &old,
+            &["snapshot", "--target", graph.to_str().unwrap(), "--json"],
+        )
+    };
+    assert_ok("GQ 2 after a text-only edit", &snapshot());
+    let applied = apply(
+        &dir,
+        &graph,
+        r#"node Doc { title: String emb: Vector(4)? @embed(title, model: "m") note: String? }"#,
+    );
+    assert_eq!(
+        applied["one_way_constructs"][0]["construct"],
+        "property_named_argument"
+    );
+    assert!(!snapshot().status.success());
+
     let (dir, graph) = graph_for(
         "outside",
         "node Doc { slug: String @key title: String tags: [String] }\n",

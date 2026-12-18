@@ -299,44 +299,40 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   that property. In a type that also declares a property named `fulltext` it
   is refused as ambiguous; write `@index` on the property the index is for.
   Before, it declared an index on the property `fulltext`.
-- A graph stores its schema text, and an earlier binary parses it again on
-  every open. A schema apply that stores one of these constructs makes every
-  earlier binary refuse the whole graph, every read, write, export and index
-  pass, until a later apply stores none of them or the backup taken before
-  the upgrade is restored:
+- Older binaries parse the whole stored schema on every open. These constructs
+  block all operations, including export, until a later apply removes them
+  or you restore a pre-upgrade backup.
 
-  | Construct | `construct` | First read by |
-  |---|---|---|
-  | an explicit `distance` on a Vector, `l2` included | `vector_distance` | 0.18.0 |
-  | `@index` on a List property | `list_index` | 0.18.0 |
-  | `@index(fulltext)`, with or without options | `full_text_index` | 0.18.0 |
-  | an `analyzer` in `@index(fulltext, …)` | `full_text_analyzer` | 0.18.0 |
-  | a `scorer` in `@index(fulltext, …)` | `full_text_scorer` | 0.18.0 |
+  | Stored syntax | `construct` |
+  |---|---|
+  | An explicit `distance` on a Vector, including `l2` | `vector_distance` |
+  | `@index` on a List property | `list_index` |
+  | `@index(fulltext)`, with or without options | `full_text_index` |
+  | An `analyzer` in `@index(fulltext, …)` | `full_text_analyzer` |
+  | A `scorer` in `@index(fulltext, …)` | `full_text_scorer` |
+  | A named argument with `:` in another property annotation, such as `@embed(title, model: "m")` | `property_named_argument` |
+  | A named argument with `:` in an annotation on a type | `declaration_named_argument` |
 
-  A plan with a step (`schema plan`, `schema apply`, `cluster plan`) names
-  each one the schema it applies holds, under `one_way_constructs`: its
-  `construct`, `description`, `first_release` (the first release that reads
-  it), `type_name`, `property` and position. A construct of a whole
-  declaration, which a later release can add, names no `property`. The
-  report ends with the line `binaries before 0.18.0 refuse the whole graph
-  after this apply, until an apply stores none of these constructs or the
-  backup taken before the upgrade is restored`, naming the latest
-  `first_release` among them; the human report also ends each construct's
-  line with `first read by 0.18.0`. A plan with no step applies nothing, so it names
-  none, whatever the stored schema holds. They report only; nothing gates the
-  apply.
+  `schema plan`, `schema apply` and `cluster plan` list `one_way_constructs`
+  with each construct's description, `first_release`, type, property (if any)
+  and source position. The warning does not block the apply. Check
+  `omnigraph version --json` on every reader. A build without `gq_language`
+  cannot reopen the graph, even if its package version matches.
 
-  Where the schema allows the change, a later apply by this release takes a
-  construct back, and an earlier binary opens the graph once none is stored:
-  `@index(fulltext, …)` respelled as a plain `@index`, a `distance` other than
-  `l2` omitted again (the field's distance becomes `l2`, and the next `index
-  build` replaces its index), or the property dropped. Removing an `analyzer` or a `scorer` alone
-  leaves `@index(fulltext)`, which is one-way too. Removing an `@index` is
-  refused, so `@index` on a List is taken back only by dropping the property,
-  and an explicit `distance: l2` is never taken back by omitting it, since
-  that apply has no step. An earlier binary's full-text reads over an index
-  this release built stay refused until its own
-  `index rebuild --kind full-text`.
+  **Check the whole schema, even when adding an unrelated field.** Changing
+  `@embed("title", model="m")` to `@embed(title, model: "m")` alone leaves
+  the stored source untouched. Adding a nullable property in the same apply
+  stores the entire new source. The earlier parser then refuses the graph
+  at `model:` even though the model and stored vectors are unchanged.
+  Keep a whole-root backup for rollback. A colon inside a quoted description
+  is ordinary text.
+
+  To restore compatibility, change `@index(fulltext, …)` to `@index` or
+  drop the property. Removing only its analyzer or scorer leaves a full-text
+  declaration. A List index requires dropping its property. Omitting a
+  non-default distance switches it to `l2` and the next build replaces its
+  index. Omitting explicit `l2` alone stores nothing. Earlier binaries need
+  their own `index rebuild --kind full-text` to read newer full-text indexes.
   Upgrade every binary that opens the graph before applying such a schema
   ([analyzers](../search/analyzers.md)). A body-level `@index(tags)` over a
   list, a plain `@index` on a String and an added property or type are not

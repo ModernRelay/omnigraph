@@ -28,7 +28,7 @@ pub fn one_way_note<'a>(first_releases: impl IntoIterator<Item = &'a str>) -> Op
         .into_iter()
         .max_by_key(|release| release_order(release))?;
     Some(format!(
-        "binaries before {release} refuse the whole graph after this apply, until an apply stores none of these constructs or the backup taken before the upgrade is restored"
+        "binaries before {release} and builds without gq_language in omnigraph version --json refuse the whole graph after this apply. To roll back, apply a schema that stores none of these constructs or restore a pre-upgrade backup."
     ))
 }
 
@@ -41,7 +41,7 @@ fn release_order(release: &str) -> [u64; 3] {
 
 /// The release that ships GQ 3, the first to read every construct of
 /// today's rows.
-const GQ_3_RELEASE: &str = "0.18.0";
+const GQ_3_RELEASE: &str = "0.18.2";
 
 /// One property declaration as the one-way rows read it: its syntax, before
 /// any desugaring that would forget how it was written (an explicit `l2`
@@ -57,6 +57,8 @@ pub struct PropertySyntax {
     /// The option names of `@index(fulltext, ...)` after the property, when
     /// one is written.
     pub full_text_options: Option<Vec<String>>,
+    /// An ordinary annotation writes a named argument with a colon.
+    pub colon_separator: bool,
 }
 
 /// One interface, node or edge declaration as the one-way rows read it: its
@@ -69,6 +71,8 @@ pub struct DeclarationSyntax {
     pub implements: Vec<String>,
     /// The names of the annotations on the declaration itself.
     pub annotations: Vec<String>,
+    /// An annotation on the declaration writes a named argument with a colon.
+    pub colon_separator: bool,
     /// An edge's written source and target types.
     pub endpoints: Option<(String, String)>,
 }
@@ -149,6 +153,22 @@ pub const ONE_WAY_CONSTRUCTS: &[OneWayRow] = &[
         }),
         before: "node Doc { slug: String @key title: String }\n",
         after: "node Doc { slug: String @key title: String @index(fulltext, scorer: none) }\n",
+    },
+    OneWayRow {
+        id: "property_named_argument",
+        first_release: GQ_3_RELEASE,
+        description: "a named argument written with `:` in a property annotation",
+        matches: OneWayMatch::Property(|p| p.colon_separator),
+        before: "node Doc { slug: String @key title: String }\n",
+        after: r#"node Doc { slug: String @key title: String emb: Vector(4)? @embed(title, model: "m") }"#,
+    },
+    OneWayRow {
+        id: "declaration_named_argument",
+        first_release: GQ_3_RELEASE,
+        description: "a named argument written with `:` in a type annotation",
+        matches: OneWayMatch::Declaration(|d| d.colon_separator),
+        before: "node Doc { slug: String @key }\n",
+        after: r#"node Doc @description("Article", lang: "en") { slug: String @key title: String? }"#,
     },
 ];
 
@@ -231,6 +251,16 @@ fn constructs_of(source: &str, rows: &[OneWayRow]) -> Result<Vec<OneWayConstruct
     Ok(found)
 }
 
+// The old reader accepts `=`. Only the separator in source distinguishes
+// the two spellings after a schema change that keeps the annotation's value.
+fn uses_colon_separator(annotation: &Pair<'_, Rule>) -> bool {
+    annotation
+        .clone()
+        .into_inner()
+        .flatten()
+        .any(|part| part.as_rule() == Rule::kwarg_sep && part.as_str() == ":")
+}
+
 /// The declaration syntax of `items`, a declaration's parts after its kind
 /// keyword: its name first.
 fn declaration_syntax(kind: &'static str, items: &[Pair<'_, Rule>]) -> DeclarationSyntax {
@@ -259,6 +289,10 @@ fn declaration_syntax(kind: &'static str, items: &[Pair<'_, Rule>]) -> Declarati
             .filter_map(|pair| pair.clone().into_inner().next())
             .map(|name| name.as_str().to_string())
             .collect(),
+        colon_separator: items
+            .iter()
+            .filter(|item| item.as_rule() == Rule::annotation)
+            .any(uses_colon_separator),
         endpoints: match type_names.as_slice() {
             [source, target] if kind == "edge" => Some((source.clone(), target.clone())),
             _ => None,
@@ -300,10 +334,12 @@ fn property_syntax(prop: Pair<'_, Rule>) -> (String, PropertySyntax) {
                         .collect(),
                 );
             }
-            Rule::annotation
-                if item.clone().into_inner().next().map(|n| n.as_str()) == Some("index") =>
-            {
-                syntax.plain_index = true;
+            Rule::annotation => {
+                syntax.colon_separator |= uses_colon_separator(&item);
+                syntax.plain_index |= item
+                    .into_inner()
+                    .next()
+                    .is_some_and(|name| name.as_str() == "index");
             }
             _ => {}
         }
@@ -405,7 +441,7 @@ mod tests {
         // The note names the latest release among the matches.
         assert_eq!(
             one_way_note(found.iter().map(|c| c.first_release.as_str())).unwrap(),
-            "binaries before 0.19.0 refuse the whole graph after this apply, until an apply stores none of these constructs or the backup taken before the upgrade is restored"
+            "binaries before 0.19.0 and builds without gq_language in omnigraph version --json refuse the whole graph after this apply. To roll back, apply a schema that stores none of these constructs or restore a pre-upgrade backup."
         );
         assert_eq!(one_way_note([]), None);
     }
@@ -430,7 +466,7 @@ mod tests {
 interface Named { name: String @key }
 node Doc implements Named {
     name: String @key
-    title: String @index
+    title: String @index @description("Title: model: example")
     flag: Bool @index
     n: I64? @index
     emb: Vector(4) @index @embed(title)
@@ -441,11 +477,15 @@ edge Cites: Doc -> Doc { note: String? @index }
 "#;
         crate::schema::parser::parse_schema(source).unwrap();
         assert_eq!(ids(source), Vec::<String>::new());
+        assert!(
+            ids(r#"node Doc { title: String emb: Vector(4)? @embed("title", model="m") }"#)
+                .is_empty()
+        );
     }
 
     #[test]
     fn a_property_reports_every_row_it_writes_with_its_position() {
-        let source = "node Doc {\n  slug: String @key\n  body: String @index(fulltext, analyzer: english_v1, scorer: bm25_v1)\n  emb: Vector(2, distance: cosine)\n}\n";
+        let source = "node Doc {\n  slug: String @key\n  body: String @index(fulltext, analyzer: english_v1, scorer: bm25_v1)\n  emb: Vector(2, distance: cosine) @embed(body, model: \"m\")\n}\n";
         let found = one_way_constructs(source).unwrap();
         let rows: Vec<_> = found
             .iter()
@@ -465,13 +505,14 @@ edge Cites: Doc -> Doc { note: String? @index }
                 ("full_text_analyzer", "body", 3, 3),
                 ("full_text_scorer", "body", 3, 3),
                 ("vector_distance", "emb", 4, 3),
+                ("property_named_argument", "emb", 4, 3),
             ]
         );
         assert!(found.iter().all(|c| c.type_name == "Doc"));
         assert!(found.iter().all(|c| c.first_release == GQ_3_RELEASE));
         assert_eq!(
             one_way_note(found.iter().map(|c| c.first_release.as_str())).unwrap(),
-            "binaries before 0.18.0 refuse the whole graph after this apply, until an apply stores none of these constructs or the backup taken before the upgrade is restored"
+            "binaries before 0.18.2 and builds without gq_language in omnigraph version --json refuse the whole graph after this apply. To roll back, apply a schema that stores none of these constructs or restore a pre-upgrade backup."
         );
     }
 }
