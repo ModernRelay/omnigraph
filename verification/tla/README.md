@@ -217,8 +217,8 @@ the pull-request tier take 481 s together and peak at 5.9 GB
    new states of a level until it has merged them, so peak memory follows the
    widest level and the number of workers, not the number of states. A run
    that stops at its first violation stops with a wide level in memory. The same
-   run, `GraphLog_drafted_cold` at its former bounds (750,555 states): 483 MB with
-   one worker (43 s) and 5,949 MB with four (20 s). `drafted_epoch` (52,034
+   run, `GraphLog_reuse_cold` at its former bounds (750,555 states): 483 MB with
+   one worker (43 s) and 5,949 MB with four (20 s). `reuse_epoch` (52,034
    states) takes 533 MB with four workers and 1,114 MB with 32. So "memory per
    state" has no meaning across worker counts: the 9 KB a state of a failing
    run seemed to need was this effect, and a machine with more cores needs more
@@ -233,7 +233,7 @@ the pull-request tier take 481 s together and peak at 5.9 GB
    `clk`) 2%. No part is large enough to give a large saving. Two cuts that the
    model could make saved 3% (the record of the last reply of each name) and
    6% (a short value for the request, operation and reply of an idle writer) of
-   the peak of `drafted_cold`, and 9% together (5,949 to 5,427 MB, measured on
+   the peak of `reuse_cold`, and 9% together (5,949 to 5,427 MB, measured on
    copies). Neither is worth a harder model. Splitting the rejected variants
    (`FixNamespace`, which `names` shows failing, and `FixCas` and `FixAge`,
    which no configuration here turns on) out of the module would save under
@@ -315,17 +315,18 @@ differ, as their rows say.
 
 `GraphLog`: one collector and one branch. Three writers, except in the lost-reply
 configurations and the reader configurations, which have two. The names say
-which protocol runs: `drafted` is the RFC as first drafted (the collector
-deletes entries below a watermark), `floor` adds a floor record in the log,
+which protocol runs: in `reuse` the collector deletes entries below a
+watermark, so a collected position can be written again (this is the RFC as
+first drafted), `floor` adds a floor record in the log,
 `names` puts the writer's epoch in the entry name, and `tomb` replaces a
 collected entry with a tombstone at the same name.
 
-The reader configurations (`drafted_cold`, `drafted_coldMonotone`,
-`drafted_refresh`, `drafted_regress`, `drafted_refreshFresh`, `floor_refresh`,
+The reader configurations (`reuse_cold`, `reuse_coldMonotone`,
+`reuse_refresh`, `reuse_regress`, `reuse_refreshFresh`, `floor_refresh`,
 `tomb_cold`, `tomb_refresh`) share their bounds: two writers, five positions,
 one takeover, three commits, four operations for each writer, one reader that
 reads or refreshes twice, and a collector that may also act on a bound it read
-earlier (`GcStaleOn`). Each `drafted` configuration differs from the `tomb` one
+earlier (`GcStaleOn`). Each `reuse` configuration differs from the `tomb` one
 that checks the same property in one constant, `FixTombstone`, so a pass under
 tombstones comes with the failure it removes. Sizes are distinct states, time
 and peak memory of one everystate run on four cores (a failing run stops at
@@ -333,15 +334,15 @@ its first violation).
 
 | Configuration | Expect | What it shows | Size |
 |---|---|---|---|
-| `drafted_lostAck` | `NoLostAck` fails | a late create lands in a collected position and is acknowledged; the fold of the store does not hold it | 11,161, under 1 s, 0.2 GB |
-| `drafted_cold` | `ColdFoldExact` fails | a cold reader that walks back while the collector deletes returns a history that never existed. The reader never gets the newest entry twice, so the failure is a race on an older entry | 678,575, 15 s, 2.8 GB |
-| `drafted_coldMonotone` | `ColdMonotone` fails | a later cold fold does not extend an earlier one | 1,161,084, 27 s, 3.3 GB |
-| `drafted_refresh` / `drafted_regress` | `RefreshPrefix` / `RefreshNoRegress` fail | a refreshing reader applies a late entry out of order | 58,192, 1 s, 0.5 GB; 102,669, 2 s, 0.7 GB |
-| `drafted_refreshFresh` | `RefreshFresh` fails | a refresh completes without a commit that was acknowledged before it began (`read:2`): the commit landed late in a collected position, or the reader applied a late entry in its place | 103,011, 2 s, 0.7 GB |
+| `reuse_lostAck` | `NoLostAck` fails | a late create lands in a collected position and is acknowledged; the fold of the store does not hold it | 11,161, under 1 s, 0.2 GB |
+| `reuse_cold` | `ColdFoldExact` fails | a cold reader that walks back while the collector deletes returns a history that never existed. The reader never gets the newest entry twice, so the failure is a race on an older entry | 678,575, 15 s, 2.8 GB |
+| `reuse_coldMonotone` | `ColdMonotone` fails | a later cold fold does not extend an earlier one | 1,161,084, 27 s, 3.3 GB |
+| `reuse_refresh` / `reuse_regress` | `RefreshPrefix` / `RefreshNoRegress` fail | a refreshing reader applies a late entry out of order | 58,192, 1 s, 0.5 GB; 102,669, 2 s, 0.7 GB |
+| `reuse_refreshFresh` | `RefreshFresh` fails | a refresh completes without a commit that was acknowledged before it began (`read:2`): the commit landed late in a collected position, or the reader applied a late entry in its place | 103,011, 2 s, 0.7 GB |
 | `floor_refresh` | `RefreshPrefix` fails | the floor record does not save the refreshing reader: the late create still lands, and the reader lists it | 1,022,151, 23 s, 5.9 GB |
-| `drafted_epoch` | `UniqueEpochOwner` fails | a late claim lands in a collected position and is acknowledged: two writers are told they hold one epoch | 52,062, 1 s, 0.5 GB |
-| `drafted_fenced` | `FencedNoAck` fails | after a claim to a higher epoch has landed, an old writer's late commit lands in a collected position and is acknowledged | 52,979, 1 s, 0.5 GB |
-| `drafted_claimNoFence` | `AckedClaimFences` fails | a late claim lands in a collected position and is acknowledged, and it fences nobody: it is not the next entry, so no writer or reader sees it | 9,881, under 1 s, 0.2 GB |
+| `reuse_epoch` | `UniqueEpochOwner` fails | a late claim lands in a collected position and is acknowledged: two writers are told they hold one epoch | 52,062, 1 s, 0.5 GB |
+| `reuse_fenced` | `FencedNoAck` fails | after a claim to a higher epoch has landed, an old writer's late commit lands in a collected position and is acknowledged | 52,979, 1 s, 0.5 GB |
+| `reuse_claimNoFence` | `AckedClaimFences` fails | a late claim lands in a collected position and is acknowledged, and it fences nobody: it is not the next entry, so no writer or reader sees it | 9,881, under 1 s, 0.2 GB |
 | `floor_noClaimCheck` | `UniqueEpochOwner` fails | with the floor check on commits only, a late claim still gives two holders of one epoch (six positions) | 470,344, 15 s, 3.0 GB |
 | `names` | `NoLostAck` fails | epoch in the name alone does not close the lost acknowledgement | 11,161, under 1 s, 0.2 GB |
 | `tomb` | pass | never-vacated positions: the writer properties hold (`NoLostAck`, `FencedNoAck`, `UniqueEpochOwner`, `AckedClaimFences`, `ClaimFromFirstRead`), with replies never lost | 782,070, 41 s, 0.8 GB |
@@ -360,7 +361,7 @@ its first violation).
 | `tomb_resend` | pass | a client whose writer crashed, gave up or refused sends the same request again, once, to either writer, as a request of its own. A writer first looks for the identity among every commit of the branch (`RequestWindow = "history"`), also when it is fenced. `AppliedOnce`, `NoLostAck` and the claim properties hold with lost replies and a collector, at five positions, so a request can be sent again after a collection (two operations for each writer). This is conditional: it assumes a writer can find every applied request, and the receipt is not compared with the first answer | 4,135,481, 140 s, 3.0 GB |
 | `tomb_resend_noWindow` | `AppliedOnce` fails | the same without the lookup (`"none"`): the request sent again lands a second time | 743, under 1 s, 0.1 GB |
 | `tomb_resend_uncovered` | `AppliedOnce` fails | the same with the lookup the RFC's cold read supports (`"uncovered"`: the commits above the covered position): after a checkpoint covers the first commit, the writer no longer finds it, and the request sent again lands a second time. This is the open question the RFC lists for the request window | 6,757, under 1 s, 0.1 GB |
-| `probe_*` (twelve) | a `Sanity` invariant fails | not promises: each shows that a state the model guards is reachable. Six set `Probes = TRUE`. Under the drafted protocol (`delete`, `holeAttempt`, `zombie`): a collector deleted; a create arrived below the newest entry; a create landed where it is not the next entry. Under the floor variant with the claim check off, at six positions (`refusedAck`): an acknowledgement was refused. Under tombstones, with two writers and six positions (`holeAfterGc`, `ackAfterGc`): a create arrived below the newest entry after a takeover and a collection; a commit landed as the next entry after a takeover and a collection and was acknowledged. `lossyTombAfterTakeover`: with lost replies, after a takeover, a writer that got no answer for a commit is about to read its position back and finds the tombstone of that commit. `secondEpoch`: a second takeover while a writer holds the first epoch. Four are the reader paths a pass under tombstones relies on (`coldReturn`, `coldAtTomb`, `refreshApplied`, `refreshAtTomb`): a cold reader returned two folds, the later one longer, or is about to read a tombstone; a refreshing reader holds two commits after a refresh that completed with acknowledged commits to hold, or is about to apply a tombstone | under 1 s each and 0.4 GB at most, except `lossyTombAfterTakeover` (259,197, 4 s, 1.7 GB) |
+| `probe_*` (twelve) | a `Sanity` invariant fails | not promises: each shows that a state the model guards is reachable. Six set `Probes = TRUE`. Under `reuse` (`delete`, `holeAttempt`, `zombie`): a collector deleted; a create arrived below the newest entry; a create landed where it is not the next entry. Under the floor variant with the claim check off, at six positions (`refusedAck`): an acknowledgement was refused. Under tombstones, with two writers and six positions (`holeAfterGc`, `ackAfterGc`): a create arrived below the newest entry after a takeover and a collection; a commit landed as the next entry after a takeover and a collection and was acknowledged. `lossyTombAfterTakeover`: with lost replies, after a takeover, a writer that got no answer for a commit is about to read its position back and finds the tombstone of that commit. `secondEpoch`: a second takeover while a writer holds the first epoch. Four are the reader paths a pass under tombstones relies on (`coldReturn`, `coldAtTomb`, `refreshApplied`, `refreshAtTomb`): a cold reader returned two folds, the later one longer, or is about to read a tombstone; a refreshing reader holds two commits after a refresh that completed with acknowledged commits to hold, or is about to apply a tombstone | under 1 s each and 0.4 GB at most, except `lossyTombAfterTakeover` (259,197, 4 s, 1.7 GB) |
 
 ## What the models leave out
 

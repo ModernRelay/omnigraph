@@ -43,7 +43,8 @@
      landed in log order (landing at newest+1), `gEpoch` = highest epoch a
      claim has landed for, `acked` = acknowledged commits with how they landed.
 
-  Fix flags (all FALSE = the protocol as written):
+  Fix flags.  All FALSE is the variant the configurations call `reuse`: the collector
+  deletes an entry, so its position can be written again.  It is the RFC as first drafted.
    FixFloorLog  1: floor record in the log; GC deletes below the published
                    floor; writer re-reads newest entry after its create lands
                    and refuses to acknowledge when its position is at or below
