@@ -208,13 +208,9 @@ edge Supports: Source -> Claim
 
 ```gq
 query sources_for_claim($claim: String) {
-  match {
-    $source: Source
-    $c: Claim { slug: $claim }
-    $source supports $c
-  }
-  return { $source.title as source }
-  order { source asc }
+  match { $source: Source, $c: Claim, $source supports $c, $c.slug = $claim }
+  return { $source.title as $source }
+  order { $source }
 }
 ```
 
@@ -247,7 +243,7 @@ told you or from files they point you to. Nodes and edges can share a file:
 omnigraph load --data seed.jsonl --mode replace --target ./graph.omni
 ```
 
-Use `replace` for complete rows or `upsert` for partial keyed edits. See [data changes](data.md) for
+`--mode` is required; `replace` writes each record's whole row by key. See [data changes](data.md) for
 the other modes and for `mutate`.
 
 ## 6. Query it

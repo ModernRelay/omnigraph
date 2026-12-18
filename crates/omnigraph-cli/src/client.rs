@@ -24,7 +24,7 @@ use omnigraph_api_types::{
     snapshot_payload,
 };
 use omnigraph_compiler::catalog::Catalog;
-use omnigraph_compiler::query::ast::{BranchCreateFrom, BranchRead, BranchWrite, CommitWrite};
+use omnigraph_compiler::query::file::{BranchCreateFrom, BranchRead, BranchWrite, CommitWrite};
 use omnigraph_compiler::query::parser::parse_query;
 use omnigraph_compiler::result::QueryResult;
 use reqwest::header::{CONTENT_RANGE, RANGE};
@@ -36,6 +36,7 @@ use crate::blob_cli::{
     external_response_headers, managed_response_headers, map_embedded_blob_error,
     remote_blob_error, whole_external_uri,
 };
+use crate::cli::CliLoadMode;
 use crate::command_outcome::{EngineWrite as _, EngineWriteError};
 #[cfg(test)]
 use crate::graph_http::ApiContractError;
@@ -48,7 +49,6 @@ use crate::helpers::{
 };
 use crate::operator::InvocationConfig;
 use crate::targets::{ResolvedTarget, TargetBinding};
-use omnigraph::loader::LoadMode;
 
 /// What a load does beyond its mode: a dry run, and bounded skipping of
 /// record-level faults.
@@ -634,7 +634,6 @@ impl GraphClient {
             id.refuse_from_request()?;
             given.set(*id, value)?;
             match id {
-                SettingId::Engine => request.engine = Some(given.engine()),
                 SettingId::MergeLineage => request.merge_lineage = Some(given.merge_lineage()),
                 SettingId::ChangeLineage => request.change_lineage = Some(given.change_lineage()),
                 SettingId::AnnNprobes => {
@@ -643,6 +642,12 @@ impl GraphClient {
                 SettingId::TraversalWorkLimit => {
                     request.traversal_work_limit =
                         Some(given.get(SettingId::TraversalWorkLimit).parse()?)
+                }
+                SettingId::ReadWorkLimit => {
+                    request.read_work_limit = Some(given.get(SettingId::ReadWorkLimit).parse()?)
+                }
+                SettingId::PlanBudgetLimit => {
+                    request.plan_budget_limit = Some(given.get(SettingId::PlanBudgetLimit).parse()?)
                 }
                 SettingId::WriteMaxBytes => {
                     request.write_max_bytes = Some(given.get(SettingId::WriteMaxBytes).parse()?)
@@ -1425,7 +1430,7 @@ impl GraphClient {
         branch: &str,
         from: Option<&str>,
         data: &str,
-        mode: LoadMode,
+        mode: CliLoadMode,
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<LoadReportOutput> {
@@ -1449,7 +1454,7 @@ impl GraphClient {
         branch: &str,
         from: Option<&str>,
         data: &str,
-        mode: LoadMode,
+        mode: CliLoadMode,
         settings: &[(SettingId, SettingValue)],
         options: LoadRequestOptions,
         stderr: &mut dyn Write,
@@ -1502,7 +1507,7 @@ impl GraphClient {
                         || report.index_check_error.is_some()
                         || report.branch != branch
                         || report.base_branch.as_deref() != from
-                        || report.mode != mode)
+                        || report.mode != mode.into())
                 {
                     return Err(ContradictoryReply::report(
                         "invalid load check response. Effects are unknown. Check branch history before retrying.",
@@ -1553,7 +1558,7 @@ impl GraphClient {
                         branch,
                         from,
                         &data,
-                        mode,
+                        mode.into(),
                         actor.as_deref(),
                         engine_options,
                     )
@@ -1563,7 +1568,7 @@ impl GraphClient {
                     None,
                     &outcome,
                     &session.catalog(),
-                    mode,
+                    mode.into(),
                     actor.clone(),
                 ))
             }
@@ -1637,7 +1642,7 @@ impl GraphClient {
                     let decl = omnigraph_compiler::find_named_query(query_source, &selected_name)?;
                     crate::admission::require_publishing(matches!(
                         decl.write_mode,
-                        omnigraph_compiler::query::ast::MutationWriteMode::Publish
+                        omnigraph_compiler::query::file::MutationWriteMode::Publish
                     ))?;
                 }
                 let session =
@@ -1965,7 +1970,7 @@ impl GraphClient {
         &self,
         branch: Option<&str>,
         query_source: &str,
-        stmt: omnigraph_compiler::query::ast::LoadStmt,
+        stmt: omnigraph_compiler::query::file::LoadStmt,
         external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
@@ -2376,7 +2381,7 @@ impl GraphClient {
         &self,
         target: ReadTarget,
         query_source: &str,
-        stmt: omnigraph_compiler::query::ast::LoadStmt,
+        stmt: omnigraph_compiler::query::file::LoadStmt,
         external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
         settings: &[(SettingId, SettingValue)],
     ) -> Result<ReadOutput> {
@@ -2398,7 +2403,7 @@ impl GraphClient {
         &self,
         target: ReadTarget,
         query_source: &str,
-        stmt: omnigraph_compiler::query::ast::LoadStmt,
+        stmt: omnigraph_compiler::query::file::LoadStmt,
         external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
         settings: &[(SettingId, SettingValue)],
     ) -> Result<EngineRead> {
@@ -3613,11 +3618,10 @@ mod tests {
 
         let target = IntentApiFixture::new(vec![]);
         crate::operator_routing::test_transport_scope(&[&target.origin], async {
-            let cases: [(u16, Vec<(String, String)>); 11] = [
+            let cases: [(u16, Vec<(String, String)>); 10] = [
                 (200, vec![]),
                 (200, vec![(HEADER.into(), "0.11".into())]),
                 (200, vec![(HEADER.into(), "0.12".into())]),
-                (200, vec![(HEADER.into(), "0.13".into())]),
                 (200, vec![(HEADER.into(), "0.14".into())]),
                 (200, vec![(HEADER.into(), "0.16".into())]),
                 (
@@ -3985,7 +3989,7 @@ mod tests {
                                 "main",
                                 None,
                                 file.path().to_str().unwrap(),
-                                LoadMode::Append,
+                                CliLoadMode::Insert,
                                 &[],
                                 &mut std::io::sink(),
                             )
@@ -4858,7 +4862,7 @@ mod tests {
             ),
             (
                 BranchRead::Diff {
-                    sides: omnigraph_compiler::query::ast::BranchDiffSides::Branch {
+                    sides: omnigraph_compiler::query::file::BranchDiffSides::Branch {
                         source: "review".into(),
                         into,
                     },

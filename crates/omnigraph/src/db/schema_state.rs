@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use omnigraph_compiler::schema::parser::parse_schema;
+use omnigraph_compiler::schema::parser::parse_persisted_schema_contract;
 use omnigraph_compiler::{
     SchemaIR, SchemaIdentityDomain, SchemaShape, compile_schema_shape, schema_ir_hash,
     schema_ir_pretty_json, schema_shape_hash, schema_shape_hash_from_ir, validate_schema_ir,
@@ -313,7 +313,7 @@ pub(crate) fn validate_current_source_matches(
 
 /// Compile stored and new sources under the same rules.
 pub(crate) fn compile_schema_source(source: &str) -> Result<SchemaShape> {
-    let schema = parse_schema(source).map_err(|err| {
+    let schema = parse_persisted_schema_contract(source).map_err(|err| {
         schema_lock_conflict(format!(
             "schema-contract source is not a valid accepted schema definition: {}",
             err

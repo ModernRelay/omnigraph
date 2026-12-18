@@ -1,0 +1,168 @@
+# issue: none
+# red_on: e28b7957: a test written between a binding and the triple that reaches it split them, so the binding was scanned alone and joined back by identity and the block stayed `correlated`.
+# notes: A test that cannot fail commutes with every binding and triple of its scope, so where
+# notes: it is written decides no step: each query is written three ways (the test in braces
+# notes: on its binding, the test between the binding and its triple, the test last) and every
+# notes: spelling plans the same and returns the same rows. In a block the bounded binding is
+# notes: reached by its triple, and the block runs once from the key set.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Channel { slug: String @key }
+node Source { slug: String @key }
+node Touchpoint {
+    slug: String @key
+    action: String
+}
+node ExternalID { slug: String @key }
+edge ChannelWatchesSource: Channel -> Source
+edge TouchpointOnSource: Touchpoint -> Source
+edge TouchpointByIdentity: Touchpoint -> ExternalID
+
+--- seed
+{"type":"Channel","data":{"slug":"c1"}}
+{"type":"Source","data":{"slug":"s1"}}
+{"type":"Source","data":{"slug":"s2"}}
+{"type":"Source","data":{"slug":"s3"}}
+{"type":"ExternalID","data":{"slug":"x1"}}
+{"type":"ExternalID","data":{"slug":"x2"}}
+{"type":"ExternalID","data":{"slug":"x3"}}
+{"type":"Touchpoint","data":{"slug":"t1","action":"star"}}
+{"type":"Touchpoint","data":{"slug":"t2","action":"fork"}}
+{"type":"Touchpoint","data":{"slug":"t3","action":"star"}}
+{"type":"Touchpoint","data":{"slug":"t4","action":"fork"}}
+{"edge":"ChannelWatchesSource","from":"c1","to":"s1"}
+{"edge":"ChannelWatchesSource","from":"c1","to":"s2"}
+{"edge":"TouchpointOnSource","from":"t1","to":"s1"}
+{"edge":"TouchpointOnSource","from":"t2","to":"s1"}
+{"edge":"TouchpointOnSource","from":"t3","to":"s2"}
+{"edge":"TouchpointOnSource","from":"t4","to":"s3"}
+{"edge":"TouchpointByIdentity","from":"t1","to":"x1"}
+{"edge":"TouchpointByIdentity","from":"t2","to":"x1"}
+{"edge":"TouchpointByIdentity","from":"t3","to":"x2"}
+{"edge":"TouchpointByIdentity","from":"t4","to":"x3"}
+
+--- query
+query watched_in_braces() {
+    match { $c: Channel, $s: Source { slug: "s1" }, $c channelWatchesSource $s }
+    return { $c.slug, $s.slug }
+}
+
+--- expect unordered
+{"c.slug": "c1", "s.slug": "s1"}
+
+--- expect shape
+c.slug: String
+s.slug: String
+
+--- expect plan
+scan Source as $s: filter reads [s.slug]
+expand $c ChannelWatchesSource $s: mode indexed_scan
+hash join $s
+pipeline 0: Scan => HashJoin(build)
+pipeline 1: Scan -> Expand -> HashJoin(probe) -> Projection => consumer after 0
+
+--- query
+query watched_test_between() {
+    match { $c: Channel, $s: Source, $s.slug = "s1", $c channelWatchesSource $s }
+    return { $c.slug, $s.slug }
+}
+
+--- expect unordered
+{"c.slug": "c1", "s.slug": "s1"}
+
+--- expect shape
+c.slug: String
+s.slug: String
+
+--- expect plan
+scan Source as $s: filter reads [s.slug]
+expand $c ChannelWatchesSource $s: mode indexed_scan
+hash join $s
+pipeline 0: Scan => HashJoin(build)
+pipeline 1: Scan -> Expand -> HashJoin(probe) -> Projection => consumer after 0
+
+--- query
+query watched_test_last() {
+    match { $c: Channel, $s: Source, $c channelWatchesSource $s, $s.slug = "s1" }
+    return { $c.slug, $s.slug }
+}
+
+--- expect unordered
+{"c.slug": "c1", "s.slug": "s1"}
+
+--- expect shape
+c.slug: String
+s.slug: String
+
+--- expect plan
+scan Source as $s: filter reads [s.slug]
+expand $c ChannelWatchesSource $s: mode indexed_scan
+hash join $s
+pipeline 0: Scan => HashJoin(build)
+pipeline 1: Scan -> Expand -> HashJoin(probe) -> Projection => consumer after 0
+
+--- query
+query never_forked_in_braces() {
+    match { $x: ExternalID, not exists { $t0: Touchpoint { action: "fork" }, $t0 touchpointByIdentity $x } }
+    return { $x.slug }
+}
+
+--- expect unordered
+{"x.slug": "x2"}
+
+--- expect shape
+x.slug: String
+
+--- expect plan
+anti join $x: key_set
+scan Touchpoint as $t0: filter reads [t0.action]
+expand $t0 TouchpointByIdentity $x: mode indexed_scan
+pipeline 0: Scan -> Expand => AntiJoin(inner)
+pipeline 1: Scan => AntiJoin
+pipeline 2: AntiJoin -> Projection => consumer after 0, 1
+
+--- query
+query never_forked_test_between() {
+    match { $x: ExternalID, not exists { $t0: Touchpoint, $t0.action = "fork", $t0 touchpointByIdentity $x } }
+    return { $x.slug }
+}
+
+--- expect unordered
+{"x.slug": "x2"}
+
+--- expect shape
+x.slug: String
+
+--- expect plan
+anti join $x: key_set
+scan Touchpoint as $t0: filter reads [t0.action]
+expand $t0 TouchpointByIdentity $x: mode indexed_scan
+pipeline 0: Scan -> Expand => AntiJoin(inner)
+pipeline 1: Scan => AntiJoin
+pipeline 2: AntiJoin -> Projection => consumer after 0, 1
+
+--- query
+query never_forked_test_last() {
+    match { $x: ExternalID, not exists { $t0: Touchpoint, $t0 touchpointByIdentity $x, $t0.action = "fork" } }
+    return { $x.slug }
+}
+
+--- expect unordered
+{"x.slug": "x2"}
+
+--- expect shape
+x.slug: String
+
+--- expect plan
+anti join $x: key_set
+scan Touchpoint as $t0: filter reads [t0.action]
+expand $t0 TouchpointByIdentity $x: mode indexed_scan
+pipeline 0: Scan -> Expand => AntiJoin(inner)
+pipeline 1: Scan => AntiJoin
+pipeline 2: AntiJoin -> Projection => consumer after 0, 1

@@ -25,7 +25,7 @@ node Person {
 
 const QUERY: &str = r#"
 query find_person($name: String) {
-  match { $p: Person { name: $name } }
+  match { $p: Person, $p.name = $name }
   return { $p.name, $p.age }
 }
 "#;
@@ -121,6 +121,21 @@ async fn identity_manifest_version(dir: &Path) -> u64 {
         .await
         .unwrap()
         .graph_manifest_version()
+}
+
+/// The ids of the graph commits on `main`. An apply under a new admission
+/// claims `main`, which moves its manifest version and adds no graph commit.
+async fn identity_main_commits(dir: &Path) -> Vec<String> {
+    let uri = applied_graph_path(dir, "knowledge");
+    let db = Omnigraph::open_read_only(uri.to_str().unwrap())
+        .await
+        .unwrap();
+    db.list_commits(Some("main"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|commit| commit.graph_commit_id)
+        .collect()
 }
 
 pub(crate) fn expand_identity_schema(dir: &Path) {
@@ -3181,6 +3196,46 @@ async fn plan_embeds_migration_preview_for_schema_update() {
             .contains("add_property"),
         "{migration:?}"
     );
+    assert!(migration.one_way_constructs.is_empty(), "{migration:?}");
+    assert!(migration.one_way_note.is_none(), "{migration:?}");
+    let additive = fs::read_to_string(dir.path().join("people.pg")).unwrap();
+
+    // A change that stores a construct an older binary refuses names it.
+    fs::write(
+        dir.path().join("people.pg"),
+        additive.replace("bio: String?", "bio: String? @index(fulltext)"),
+    )
+    .unwrap();
+    let out = plan_config_dir_as(dir.path(), Some("principal:owner".into())).await;
+    assert!(out.ok, "{:?}", out.diagnostics);
+    let migration = out
+        .changes
+        .iter()
+        .find(|change| change.resource == "schema.knowledge")
+        .and_then(|change| change.migration.as_ref())
+        .unwrap();
+    let named: Vec<_> = migration
+        .one_way_constructs
+        .iter()
+        .map(|c| {
+            (
+                c.construct.as_str(),
+                c.type_name.as_str(),
+                c.property.as_deref(),
+                c.first_release.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [("full_text_index", "Person", Some("bio"), "0.19.0")]
+    );
+    assert_eq!(
+        migration.one_way_note,
+        omnigraph_compiler::schema::one_way::one_way_note(["0.19.0"])
+    );
+
+    fs::write(dir.path().join("people.pg"), additive).unwrap();
 
     let caller = DeploymentCaller::storage_owner(Some("principal:owner".into()));
     let root = applied_graph_path(dir.path(), "knowledge");
@@ -3209,6 +3264,85 @@ async fn plan_embeds_migration_preview_for_schema_update() {
     );
     assert_eq!(identity_manifest_version(dir.path()).await, version);
     assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
+}
+
+/// Text that keeps the accepted identity plans no step: the plan names it
+/// text only, apply publishes no graph commit and the graph keeps its
+/// accepted source, and the ledger records the configured text's digest
+/// beside the unchanged contract, so the next plan sees no change.
+#[tokio::test]
+async fn a_text_only_schema_change_publishes_no_graph_commit() {
+    let dir = identity_fixture();
+    apply_identity_fixture(dir.path()).await;
+    fs::write(
+        dir.path().join("people.pg"),
+        format!("// reworded comment\n{SCHEMA}"),
+    )
+    .unwrap();
+    let commits = identity_main_commits(dir.path()).await;
+    let ledger = |dir: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(dir.join(CLUSTER_STATE_FILE)).unwrap()).unwrap()
+    };
+    let contract = ledger(dir.path())["applied_revision"]["schema_contracts"]["knowledge"].clone();
+    let out = plan_config_dir_as(dir.path(), Some("principal:owner".into())).await;
+    assert!(out.ok, "{:?}", out.diagnostics);
+    let change = out
+        .changes
+        .iter()
+        .find(|change| change.resource == "schema.knowledge")
+        .unwrap();
+    assert!(change.text_only, "{change:?}");
+    assert!(
+        change
+            .migration
+            .as_ref()
+            .is_some_and(|plan| plan.supported && plan.steps.is_empty())
+    );
+    let configured = change.after_digest.clone().unwrap();
+    let applied = apply_deployment(
+        dir.path(),
+        None,
+        &DeploymentCaller::storage_owner(Some("principal:owner".into())),
+        |_, _, _| {},
+    )
+    .await
+    .unwrap();
+    let DeploymentLookup::Complete { result } = applied else {
+        panic!("{applied:?}");
+    };
+    assert!(result.converged, "{result:?}");
+    assert!(
+        matches!(
+            &result.graphs["knowledge"],
+            GraphDeploymentResult::Schema {
+                result: omnigraph::db::SchemaApplySettlement::NoOp { .. }
+            }
+        ),
+        "{:?}",
+        result.graphs
+    );
+    assert_eq!(identity_main_commits(dir.path()).await, commits);
+    let achieved = ledger(dir.path());
+    assert_eq!(
+        achieved["applied_revision"]["resources"]["schema.knowledge"]["digest"],
+        configured.as_str()
+    );
+    assert_eq!(
+        achieved["applied_revision"]["schema_contracts"]["knowledge"],
+        contract
+    );
+    assert_ne!(contract["source_hash"], configured.as_str());
+    let db = Omnigraph::open_read_only(
+        applied_graph_path(dir.path(), "knowledge")
+            .to_str()
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.schema_source().as_str(), SCHEMA);
+    drop(db);
+    let out = plan_config_dir_as(dir.path(), Some("principal:owner".into())).await;
+    assert!(out.ok && out.changes.is_empty(), "{out:?}");
 }
 
 #[tokio::test]
@@ -3481,7 +3615,7 @@ fn queries_directory_discovers_every_declaration() {
     fs::create_dir(dir.path().join("queries")).unwrap();
     fs::write(
             dir.path().join("queries/people.gq"),
-            "\nquery find_person($name: String) {\n  match { $p: Person { name: $name } }\n  return { $p.name }\n}\n\nquery all_people() {\n  match { $p: Person }\n  return { $p.name }\n}\n",
+            "\nquery find_person($name: String) {\n  match { $p: Person, $p.name = $name }\n  return { $p.name }\n}\n\nquery all_people() {\n  match { $p: Person }\n  return { $p.name }\n}\n",
         )
         .unwrap();
     fs::write(
@@ -3655,7 +3789,7 @@ fn queries_list_and_single_file_forms_discover() {
     .unwrap();
     fs::write(
             dir.path().join("a.gq"),
-            "\nquery find_person($name: String) {\n  match { $p: Person { name: $name } }\n  return { $p.name }\n}\n",
+            "\nquery find_person($name: String) {\n  match { $p: Person, $p.name = $name }\n  return { $p.name }\n}\n",
         )
         .unwrap();
     fs::write(
@@ -3705,7 +3839,7 @@ fn query_discovery_rejects_duplicates_and_parse_errors() {
         "\nnode Person {\n  name: String @key\n}\n",
     )
     .unwrap();
-    let decl = "\nquery find_person($name: String) {\n  match { $p: Person { name: $name } }\n  return { $p.name }\n}\n";
+    let decl = "\nquery find_person($name: String) {\n  match { $p: Person, $p.name = $name }\n  return { $p.name }\n}\n";
     fs::write(dir.path().join("a.gq"), decl).unwrap();
     fs::write(dir.path().join("b.gq"), decl).unwrap();
     fs::write(
@@ -3722,6 +3856,22 @@ fn query_discovery_rejects_duplicates_and_parse_errors() {
         "{:?}",
         out.diagnostics
     );
+
+    // One name declared twice in one file is the compiler's `T83`.
+    fs::write(dir.path().join("twice.gq"), format!("{decl}{decl}")).unwrap();
+    fs::write(
+        dir.path().join("cluster.yaml"),
+        "version: 1\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries: ./twice.gq\n",
+    )
+    .unwrap();
+    let out = validate_config_dir(dir.path());
+    assert!(!out.ok);
+    let diagnostic = out
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "query_parse_error")
+        .unwrap_or_else(|| panic!("{:?}", out.diagnostics));
+    assert_eq!(diagnostic.detail.as_ref().unwrap().code.as_str(), "T83");
 
     fs::write(
         dir.path().join("broken.gq"),

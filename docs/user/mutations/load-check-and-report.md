@@ -19,8 +19,8 @@ Use `--check` with the same mode and input as the intended load. The second
 example uses a [registered server target](../cli/targets.md) named `standalone`.
 
 ```bash
-omnigraph load --mode replace --check --data people.jsonl --target ./graph.omni
-omnigraph load --mode replace --check --json --data people.jsonl --target standalone --graph knowledge
+omnigraph load --mode upsert --check --data people.jsonl --target ./graph.omni
+omnigraph load --mode upsert --check --json --data people.jsonl --target standalone --graph knowledge
 ```
 
 For remote checks the updated CLI sends raw NDJSON to
@@ -31,7 +31,7 @@ the server refuses a malformed boolean. Servers through 0.18.1 lack these
 routes and refuse the request. The CLI never falls back to a write route.
 
 ```bash
-curl -fsS "$SERVER/graphs/knowledge/load/ndjson/check?mode=replace" \
+curl -fsS "$SERVER/graphs/knowledge/load/ndjson/check?mode=upsert" \
   -H 'Omnigraph-Http-Api: 0.15' \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/x-ndjson' \
@@ -76,7 +76,10 @@ whichever step of the load notices them:
 
 - a line that is not valid JSON, or not one record of the strict envelope;
 - a record that names an unknown type or edge, or an unknown property;
-- a record that lacks a required property or its `@key`;
+- a record that lacks its `@key` or a required property. An `upsert` can
+  omit a required property if a stored row supplies it. For a new key,
+  `skip` rejects the incomplete record at its original line number.
+  Without `skip`, the load fails.
 - a record whose values its type refuses (a string for an `I32`), or that breaks
   a constraint on its own values: `@range`, `@check` or an enum;
 - an edge whose endpoint node was rejected. It is rejected with the reason

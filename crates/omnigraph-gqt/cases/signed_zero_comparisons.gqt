@@ -1,5 +1,5 @@
 # issue: none
-# red_on: b28cd8b0 selects and deletes integer zero for n = -0.0.
+# notes: Both signs compare equal in a predicate. Ordering still distinguishes them.
 # notes: contract: read:10, read:11, write:1. Compare the same rows in projections, filters and mutations.
 # notes: Integer zero widens to positive zero. A missing operand must stay null even under negation.
 
@@ -32,12 +32,12 @@ node P {
 --- query
 query projected() {
     match { $p: P }
-    return { $p.slug, $p.n = -0.0 as integer_zero, $p.f = -0.0 as negative_zero, $p.f in [0.0] as positive_zero }
+    return { $p.slug, $p.n = -0.0 as $integer_zero, $p.f = -0.0 as $negative_zero, $p.f in [0.0] as $positive_zero }
 }
 
 --- expect unordered
-{"p.slug":"minus","integer_zero":false,"negative_zero":true,"positive_zero":false}
-{"p.slug":"plus","integer_zero":false,"negative_zero":false,"positive_zero":true}
+{"p.slug":"minus","integer_zero":true,"negative_zero":true,"positive_zero":true}
+{"p.slug":"plus","integer_zero":true,"negative_zero":true,"positive_zero":true}
 {"p.slug":"one","integer_zero":false,"negative_zero":false,"positive_zero":false}
 {"p.slug":"missing"}
 
@@ -49,18 +49,20 @@ positive_zero: Bool?
 
 --- query
 query integer_zero() {
-    match { $p: P $p.n = -0.0 }
+    match { $p: P, $p.n = -0.0 }
     return { $p.slug }
 }
 
 --- expect unordered
+{"p.slug":"minus"}
+{"p.slug":"plus"}
 
 --- expect shape
 p.slug: String
 
 --- query
 query reversed($bound: F64) {
-    match { $p: P $bound < $p.n and not ($p.n in [-0.0, 1.0]) }
+    match { $p: P, $bound < $p.n and not ($p.n in [-0.0, 1.0]) }
     return { $p.slug }
 }
 
@@ -68,15 +70,13 @@ query reversed($bound: F64) {
 {"bound":-0.0}
 
 --- expect unordered
-{"p.slug":"minus"}
-{"p.slug":"plus"}
 
 --- expect shape
 p.slug: String
 
 --- query
 query list_parameter($zeros: [F64]) {
-    match { $p: P ($zeros contains $p.f) }
+    match { $p: P, ($p.f in $zeros) }
     return { $p.slug }
 }
 
@@ -84,6 +84,7 @@ query list_parameter($zeros: [F64]) {
 {"zeros":[0.0]}
 
 --- expect unordered
+{"p.slug":"minus"}
 {"p.slug":"plus"}
 
 --- expect shape
@@ -91,49 +92,46 @@ p.slug: String
 
 --- query
 query list_property() {
-    match { $p: P $p.fs contains -0.0 }
+    match { $p: P, -0.0 in $p.fs }
     return { $p.slug }
 }
 
 --- expect unordered
 {"p.slug":"minus"}
+{"p.slug":"plus"}
 
 --- expect shape
 p.slug: String
 
 --- query
 query compare_columns() {
-    match { $p: P $p.f < $p.n }
+    match { $p: P, $p.f < $p.n }
     return { $p.slug }
 }
 
 --- expect unordered
-{"p.slug":"minus"}
 
 --- expect shape
 p.slug: String
 
 --- query
 query both_signs() {
-    match { $p: P $p.f in [-0.0, 0.0] and $p.f != -0.0 }
+    match { $p: P, $p.f in [-0.0, 0.0] and $p.f != -0.0 }
     return { $p.slug }
 }
 
 --- expect unordered
-{"p.slug":"plus"}
 
 --- expect shape
 p.slug: String
 
 --- query
 query disjoint() {
-    match { $p: P not ($p.f = -0.0 and $p.f = 0.0) }
+    match { $p: P, not ($p.f = -0.0 and $p.f = 0.0) }
     return { $p.slug }
 }
 
 --- expect unordered
-{"p.slug":"minus"}
-{"p.slug":"plus"}
 {"p.slug":"one"}
 
 --- expect shape
@@ -141,24 +139,25 @@ p.slug: String
 
 --- mutate
 query mark_positive() {
-    update P set { tag: "positive" } where f > -0.0 and f <= 0.0
-}
-
---- expect affected: nodes=1 edges=0
-
---- mutate
-query keep_integer_zero() {
-    delete P where n = -0.0
+    match { $x: P, $x.f > -0.0 and $x.f <= 0.0 }
+    update $x set { tag: "positive" }
 }
 
 --- expect affected: nodes=0 edges=0
 
 --- mutate
-query delete_negative_and_one() {
-    delete P where f in [-0.0, 1.0]
+query delete_integer_zero() {
+    match { $p: P, $p.n = -0.0 } delete $p
 }
 
 --- expect affected: nodes=2 edges=0
+
+--- mutate
+query delete_negative_and_one() {
+    match { $x: P, $x.f in [-0.0, 1.0] } delete $x
+}
+
+--- expect affected: nodes=1 edges=0
 
 --- query
 query survivors() {
@@ -167,7 +166,6 @@ query survivors() {
 }
 
 --- expect unordered
-{"p.slug":"plus","p.tag":"positive"}
 {"p.slug":"missing"}
 
 --- expect shape

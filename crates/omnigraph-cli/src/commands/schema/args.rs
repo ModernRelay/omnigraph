@@ -18,8 +18,10 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct LintArgs {
+    /// Check one .gq file without changing it
     #[arg(long)]
     pub(crate) query: PathBuf,
+    /// Check against this schema file or, if omitted, the target graph's schema
     #[arg(long)]
     pub(crate) schema: Option<PathBuf>,
     #[arg(long)]

@@ -599,7 +599,7 @@ mod tests {
 
         db.load_jsonl(
             r#"{"type":"A","id":"a","data":{"n":-42}}"#,
-            crate::loader::LoadMode::Append,
+            crate::loader::LoadMode::Insert,
         )
         .await
         .unwrap();

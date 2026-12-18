@@ -9,13 +9,15 @@ environments:
 
 --- mutate
 query update_tables() {
-    update T0 set { value: 1 } where key = "row"
-    update T1 set { value: 1 } where key = "row"
+    match { $x: T0, $x.key = "row" }
+    update $x set { value: 1 }
+    match { $x: T1, $x.key = "row" }
+    update $x set { value: 1 }
 }
 --- expect affected: nodes=2 edges=0
 
 --- query branch: main
-query current_rows() { match { $r: T0 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T0 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":1}
 --- expect shape
@@ -23,7 +25,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: T1 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T1 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":1}
 --- expect shape
@@ -31,7 +33,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: T2 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T2 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":0}
 --- expect shape
@@ -39,7 +41,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: T3 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T3 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":0}
 --- expect shape
@@ -49,7 +51,7 @@ value: I64
 --- restart
 
 --- query branch: main
-query current_rows() { match { $r: T0 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T0 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":1}
 --- expect shape
@@ -57,7 +59,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: T1 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T1 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":1}
 --- expect shape
@@ -65,7 +67,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: T2 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T2 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":0}
 --- expect shape
@@ -73,7 +75,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: T3 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T3 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":0}
 --- expect shape

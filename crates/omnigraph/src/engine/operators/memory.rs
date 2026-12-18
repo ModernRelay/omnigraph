@@ -34,7 +34,11 @@ pub(in crate::engine) struct QueryResources {
     read_seams: crate::instrumentation::ExternalReadSeams,
     buffers: Mutex<BufferRegistry>,
     registry_memory: MemoryReservation,
-    traversal: TraversalWork,
+    /// The edge rows and hops of a statement with alternatives or a
+    /// wildcard, against `traversal_work_limit`.
+    traversal: WorkBudget,
+    /// The read's row work, against `read_work_limit`.
+    read: WorkBudget,
     work: QueryWorkScope,
     /// A csv load's shares of this pool, carved per run by `ValidateExec`.
     load_budget: Mutex<Option<Arc<LoadBudget>>>,
@@ -43,14 +47,21 @@ pub(in crate::engine) struct QueryResources {
 /// Monotonic statement-wide work admission. Child operators and repeated
 /// search passes share this counter; releasing memory never refunds work.
 #[derive(Debug)]
-struct TraversalWork {
+struct WorkBudget {
+    /// The setting the limit came from, which a refusal names.
+    resource: &'static str,
     limit: Option<NonZeroU64>,
     used: AtomicU64,
 }
 
-impl TraversalWork {
+impl WorkBudget {
     fn new(limit: Option<NonZeroU64>) -> Self {
+        Self::named("traversal_work_limit", limit)
+    }
+
+    fn named(resource: &'static str, limit: Option<NonZeroU64>) -> Self {
         Self {
+            resource,
             limit,
             used: AtomicU64::new(0),
         }
@@ -68,7 +79,7 @@ impl TraversalWork {
             .map(|_| ())
             .map_err(|used| {
                 super::external(OmniError::resource_limit(
-                    "traversal_work_limit",
+                    self.resource,
                     limit.get(),
                     used.saturating_add(additional),
                 ))
@@ -162,6 +173,34 @@ fn charged_size(buffer: &Buffer) -> usize {
         .saturating_add(std::mem::size_of::<BufferCharge>() + 32)
 }
 
+/// The buffers, null bitmaps and child buffers of `batch`, each counted.
+fn buffer_count(batch: &RecordBatch) -> usize {
+    fn buffers(data: &ArrayData) -> usize {
+        data.buffers().len()
+            + usize::from(data.nulls().is_some())
+            + data.child_data().iter().map(buffers).sum::<usize>()
+    }
+    batch
+        .columns()
+        .iter()
+        .map(|column| buffers(&column.to_data()))
+        .sum()
+}
+
+/// The handle metadata a lease of `buffers` buffers holds.
+fn handle_bytes(buffers: usize) -> usize {
+    buffers.saturating_add(1).saturating_mul(64)
+}
+
+/// What holding `batch` charges, at most: its Arrow bytes (`batch_bytes`,
+/// which counts a buffer the holder already holds again) and its lease's
+/// handle metadata. A holder that gathers batches up to a byte target
+/// measures them by this, since for a batch of few rows the metadata and
+/// the per-buffer charges outweigh the values.
+pub(in crate::engine) fn held_bytes(batch: &RecordBatch) -> usize {
+    batch_bytes(batch).saturating_add(handle_bytes(buffer_count(batch)))
+}
+
 /// Target bytes per producer batch under a pool of `limit` bytes: what
 /// [`WorkMemory::batch_bytes`] returns, and what planning sizes a scan's Lance
 /// batches by before any pool exists.
@@ -205,10 +244,21 @@ impl QueryResources {
         Self::with_traversal_limit(pool, limit, None, QueryWorkScope::default())
     }
 
+    #[cfg(test)]
     pub(in crate::engine) fn with_traversal_limit(
         pool: Arc<dyn MemoryPool>,
         limit: u64,
         traversal_limit: Option<NonZeroU64>,
+        work: QueryWorkScope,
+    ) -> Self {
+        Self::with_work_limits(pool, limit, traversal_limit, None, work)
+    }
+
+    pub(in crate::engine) fn with_work_limits(
+        pool: Arc<dyn MemoryPool>,
+        limit: u64,
+        traversal_limit: Option<NonZeroU64>,
+        read_limit: Option<NonZeroU64>,
         work: QueryWorkScope,
     ) -> Self {
         crate::instrumentation::record_query_memory_pool(&pool);
@@ -220,7 +270,8 @@ impl QueryResources {
             probes: crate::instrumentation::current_query_memory_probes(),
             read_seams: crate::instrumentation::capture_external_read_seams(),
             buffers: Mutex::new(BufferRegistry::default()),
-            traversal: TraversalWork::new(traversal_limit),
+            traversal: WorkBudget::new(traversal_limit),
+            read: WorkBudget::named("read_work_limit", read_limit),
             work,
             load_budget: Mutex::new(None),
         }
@@ -264,17 +315,8 @@ impl QueryResources {
     }
 
     fn batch(&self, batch: &RecordBatch, share: Option<&LoadShare>) -> DfResult<BatchLease> {
-        fn buffers(data: &ArrayData) -> usize {
-            data.buffers().len()
-                + usize::from(data.nulls().is_some())
-                + data.child_data().iter().map(buffers).sum::<usize>()
-        }
-        let count: usize = batch
-            .columns()
-            .iter()
-            .map(|column| buffers(&column.to_data()))
-            .sum();
-        let metadata = self.handles(count.saturating_add(1).saturating_mul(64), share.is_some())?;
+        let count = buffer_count(batch);
+        let metadata = self.handles(handle_bytes(count), share.is_some())?;
         let mut leases = Vec::with_capacity(count);
         let mut registry = locked(&self.buffers);
         registry.sweep();
@@ -657,6 +699,13 @@ impl WorkMemory {
         )
     }
 
+    /// The bytes the query's pool has free now: its limit less every charge
+    /// it holds.
+    pub(in crate::engine) fn free_bytes(&self) -> u64 {
+        let reserved = u64::try_from(self.resources.pool.reserved()).unwrap_or(u64::MAX);
+        self.resources.limit.saturating_sub(reserved)
+    }
+
     /// Target bytes per producer batch, leaving room for queued batches and consumers.
     pub(in crate::engine) fn batch_bytes(&self) -> usize {
         batch_bytes_for_limit(self.resources.limit)
@@ -681,6 +730,15 @@ impl WorkMemory {
     pub(in crate::engine) fn charge_traversal(&self, additional: u64) -> DfResult<()> {
         self.check()?;
         self.resources.traversal.charge(additional)
+    }
+
+    /// Charge `rows` of work against the read's budget, `read_work_limit`:
+    /// every row an expansion or a join produces (a keyed lookup's
+    /// included), every pair a cross join forms, every neighbor a
+    /// hop-range walk examines, and the terms and term comparisons of the
+    /// exact lexical scan.
+    pub(in crate::engine) fn charge_produced(&self, rows: u64) -> DfResult<()> {
+        self.resources.read.charge(rows)
     }
 
     pub(in crate::engine) fn cancel_on_drop(&self) -> CancelOnDrop {
@@ -757,7 +815,12 @@ impl WorkMemory {
     }
 
     pub(in crate::engine) fn string(&self, bytes: usize) -> DfResult<()> {
-        self.grow(bytes.saturating_mul(2).saturating_add(32))
+        self.grow(Self::string_bytes(bytes))
+    }
+
+    /// What [`Self::string`] charges for a string of `bytes`.
+    pub(in crate::engine) fn string_bytes(bytes: usize) -> usize {
+        bytes.saturating_mul(2).saturating_add(32)
     }
 
     pub(in crate::engine) fn hold(&self, batch: &RecordBatch) -> DfResult<()> {
@@ -1390,7 +1453,7 @@ mod tests {
 
     #[test]
     fn traversal_work_concurrent_admission_never_exceeds_cap_issue_659() {
-        let work = TraversalWork::new(NonZeroU64::new(1_000));
+        let work = WorkBudget::new(NonZeroU64::new(1_000));
         let accepted = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
                 .map(|_| scope.spawn(|| (0..1_000).filter(|_| work.charge(1).is_ok()).count()))
@@ -1406,7 +1469,7 @@ mod tests {
 
     #[test]
     fn traversal_work_refuses_overflow_without_wrapping_issue_659() {
-        let work = TraversalWork::new(NonZeroU64::new(u64::MAX));
+        let work = WorkBudget::new(NonZeroU64::new(u64::MAX));
         work.charge(u64::MAX).unwrap();
         assert!(work.charge(1).is_err());
         assert_eq!(work.used.load(Ordering::Relaxed), u64::MAX);
@@ -1414,12 +1477,62 @@ mod tests {
 
     #[test]
     fn traversal_work_refusal_does_not_admit_partial_request_issue_659() {
-        let work = TraversalWork::new(NonZeroU64::new(7));
+        let work = WorkBudget::new(NonZeroU64::new(7));
         work.charge(3).unwrap();
         assert!(work.charge(5).is_err());
         assert_eq!(work.used.load(Ordering::Relaxed), 3);
         work.charge(4).unwrap();
         assert!(work.charge(1).is_err());
+    }
+
+    /// `held_bytes` bounds what holding a batch charges, the buffers'
+    /// bookkeeping included, so a holder gathering many small batches up to
+    /// a byte target holds no more than the target: 64 one-row batches of
+    /// their own allocations reserve at most their `held_bytes` beside the
+    /// buffer registry's own memory, and the bookkeeping outweighs the
+    /// values.
+    #[test]
+    fn held_bytes_bounds_what_holding_small_batches_charges() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let batches: Vec<RecordBatch> = (0..64)
+            .map(|row| {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(vec![row as i64])),
+                        Arc::new(arrow_array::StringArray::from(vec![Some(format!(
+                            "k{row:05}"
+                        ))])),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect();
+        let limit = 64 * 1024 * 1024;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let resources = Arc::new(QueryResources::new(Arc::clone(&pool), limit as u64));
+        let ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(SessionConfig::new().with_extension(Arc::clone(&resources))),
+        );
+        let holder = WorkMemory::new(Arc::clone(&ctx), "test holder").unwrap();
+        for batch in &batches {
+            holder.hold(batch).unwrap();
+        }
+        let held: usize = batches.iter().map(held_bytes).sum();
+        let values: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+        let registry = resources.registry_memory.size();
+        assert!(
+            pool.reserved() <= held + registry,
+            "reserved {} over held {held} and registry {registry}",
+            pool.reserved()
+        );
+        assert!(held > values, "bookkeeping {held} over values {values}");
+        drop(holder);
+        drop(ctx);
     }
 
     /// Reads the pool's reserved bytes between two holds; a case sees rows and errors only.

@@ -1,0 +1,288 @@
+# issue: none
+# notes: A binding's property braces are defined by their desugaring alone: `$x: T { p: e, … }` is
+# notes: `$x: T, $x.p = e, …`, equality only. Each pair of steps writes one query both ways, for each
+# notes: kind of value (a literal, a parameter, another binding's property, an expression) and in each
+# notes: element list (a block, `not exists`, `optional`, a write group's `match`): the two return the
+# notes: same rows and the same plan. `property_braces_compare_with_now.gqt` holds `now()`.
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Person {
+    handle: String @key
+    name: String
+    age: I32?
+}
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"handle":"ada","name":"Ada","age":36}}
+{"type":"Person","data":{"handle":"bob","name":"Bob","age":41}}
+{"type":"Person","data":{"handle":"cy","name":"Cy","age":null}}
+{"edge":"Knows","from":"ada","to":"bob"}
+{"edge":"Knows","from":"bob","to":"cy"}
+
+--- query
+query a_literal_braces() {
+    match { $p: Person { handle: "ada" } }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name":"Ada"}
+
+--- expect shape
+p.name: String
+
+--- expect plan
+scan Person as $p: filter reads [p.handle]
+
+--- query
+query a_literal_written_out() {
+    match { $p: Person, $p.handle = "ada" }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name":"Ada"}
+
+--- expect shape
+p.name: String
+
+--- expect plan
+scan Person as $p: filter reads [p.handle]
+
+--- query
+query parameters_braces($n: String, $a: I32) {
+    match { $p: Person { name: $n, age: $a } }
+    return { $p.handle }
+}
+
+--- params
+{"n":"Bob","a":41}
+
+--- expect unordered
+{"p.handle":"bob"}
+
+--- expect shape
+p.handle: String
+
+--- expect plan
+scan Person as $p: filter reads [p.age, p.name]
+
+--- query
+query parameters_written_out($n: String, $a: I32) {
+    match { $p: Person, $p.name = $n, $p.age = $a }
+    return { $p.handle }
+}
+
+--- params
+{"n":"Bob","a":41}
+
+--- expect unordered
+{"p.handle":"bob"}
+
+--- expect shape
+p.handle: String
+
+--- expect plan
+scan Person as $p: filter reads [p.age, p.name]
+
+--- query
+query another_bindings_property_braces() {
+    match { $a: Person { handle: "bob" }, $b knows $a, $b: Person { age: $a.age - 5 } }
+    return { $b.handle }
+}
+
+--- expect unordered
+{"b.handle":"ada"}
+
+--- expect shape
+b.handle: String
+
+--- expect plan
+scan Person as $a: filter reads [a.handle]
+
+--- query
+query another_bindings_property_written_out() {
+    match { $a: Person, $a.handle = "bob", $b knows $a, $b: Person, $b.age = $a.age - 5 }
+    return { $b.handle }
+}
+
+--- expect unordered
+{"b.handle":"ada"}
+
+--- expect shape
+b.handle: String
+
+--- expect plan
+scan Person as $a: filter reads [a.handle]
+
+--- query
+query an_expression_braces() {
+    match { $p: Person { age: 40 + 1, name: concat("B", "ob") } }
+    return { $p.handle }
+}
+
+--- expect unordered
+{"p.handle":"bob"}
+
+--- expect shape
+p.handle: String
+
+--- expect plan
+scan Person as $p: no filter
+filter reads [p.age]
+filter reads [p.name]
+
+--- query
+query an_expression_written_out() {
+    match { $p: Person, $p.age = 40 + 1, $p.name = concat("B", "ob") }
+    return { $p.handle }
+}
+
+--- expect unordered
+{"p.handle":"bob"}
+
+--- expect shape
+p.handle: String
+
+--- expect plan
+scan Person as $p: no filter
+filter reads [p.age]
+filter reads [p.name]
+
+--- query
+query in_a_block_braces() {
+    match { $p: Person, exists { $p knows $q, $q: Person { age: 41 } } }
+    return { $p.handle }
+}
+
+--- expect unordered
+{"p.handle":"ada"}
+
+--- expect shape
+p.handle: String
+
+--- expect plan
+scan Person as $p: no filter
+scan Person as $q: filter reads [q.age]
+
+--- query
+query in_a_block_written_out() {
+    match { $p: Person, exists { $p knows $q, $q: Person, $q.age = 41 } }
+    return { $p.handle }
+}
+
+--- expect unordered
+{"p.handle":"ada"}
+
+--- expect shape
+p.handle: String
+
+--- expect plan
+scan Person as $p: no filter
+scan Person as $q: filter reads [q.age]
+
+--- query
+query in_not_exists_braces() {
+    match { $p: Person, not exists { $p knows $q, $q: Person { handle: "cy" } } }
+    return { $p.handle }
+}
+
+--- expect unordered
+{"p.handle":"ada"}
+{"p.handle":"cy"}
+
+--- expect shape
+p.handle: String
+
+--- expect plan
+scan Person as $p: no filter
+scan Person as $q: filter reads [q.handle]
+
+--- query
+query in_not_exists_written_out() {
+    match { $p: Person, not exists { $p knows $q, $q: Person, $q.handle = "cy" } }
+    return { $p.handle }
+}
+
+--- expect unordered
+{"p.handle":"ada"}
+{"p.handle":"cy"}
+
+--- expect shape
+p.handle: String
+
+--- expect plan
+scan Person as $p: no filter
+scan Person as $q: filter reads [q.handle]
+
+--- query
+query in_optional_braces() {
+    match { $p: Person, optional { $p knows $q, $q: Person { name: "Cy" } } }
+    return { $p.handle, $q.handle as $friend }
+}
+
+--- expect unordered
+{"p.handle":"ada"}
+{"p.handle":"bob","friend":"cy"}
+{"p.handle":"cy"}
+
+--- expect shape
+p.handle: String
+friend: String?
+
+--- expect plan
+scan Person as $p: no filter
+scan Person as $q: filter reads [q.name]
+
+--- query
+query in_optional_written_out() {
+    match { $p: Person, optional { $p knows $q, $q: Person, $q.name = "Cy" } }
+    return { $p.handle, $q.handle as $friend }
+}
+
+--- expect unordered
+{"p.handle":"ada"}
+{"p.handle":"bob","friend":"cy"}
+{"p.handle":"cy"}
+
+--- expect shape
+p.handle: String
+friend: String?
+
+--- expect plan
+scan Person as $p: no filter
+scan Person as $q: filter reads [q.name]
+
+--- mutate
+query a_write_group_braces() {
+    match { $p: Person { handle: "cy" } }
+    update $p set { age: 7 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query a_write_group_written_out() {
+    match { $p: Person, $p.handle = "cy", $p.age = 7 }
+    update $p set { age: 8 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- query
+query after_the_writes() {
+    match { $p: Person { handle: "cy" } }
+    return { $p.age }
+}
+
+--- expect unordered
+{"p.age":8}
+
+--- expect shape
+p.age: I32?

@@ -36,7 +36,7 @@ name,title
 carol,cfo
 
 --- mutate
-load csv "new_person.csv" into node:Person mode append header
+load csv "new_person.csv" into node:Person mode insert header
 
 --- expect error: @card violation on edge WorksAt: source 'carol' has 0 edges (min 1)
 
@@ -97,11 +97,7 @@ load csv "bob_only.csv" into edge:WorksAt mode overwrite header
 
 --- query
 query employment() {
-    match {
-        $p: Person
-        $c: Company
-        $p worksAt $c
-    }
+    match { $p: Person, $c: Company, $p worksAt $c }
     return { $p.name, $p.title, $c.name }
 }
 

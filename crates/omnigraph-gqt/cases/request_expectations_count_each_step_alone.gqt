@@ -1,8 +1,8 @@
 # issue: none
 # notes: Two steps each carry a request expectation and each is counted under its own label: the first
-# notes: insert's fourteen requests (a cold table reads no table manifest) do not join the second's
-# notes: fifteen, so each step's exact total holds and the first step's one data file put is exact. A
-# notes: count carried from one step into the next would fail the second line.
+# notes: insert's fourteen requests do not join the second's fourteen, so each step's exact total holds
+# notes: and the first step's one data file put is exact. A count carried from one step into the next
+# notes: would make the second twenty-eight and fail its line.
 
 --- runner
 timeout_ms: 10000
@@ -30,4 +30,4 @@ table_data.put = 1
 query second() { insert Person { name: "carol" } }
 --- expect affected: nodes=1 edges=0
 --- expect requests
-total = 15
+total = 14

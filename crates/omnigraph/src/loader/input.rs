@@ -130,7 +130,8 @@ impl Preparation<'_> {
         };
         let budget = PendingScanBudget::new(table, initial, self.write_budget);
         let batch =
-            crate::exec::upsert::fill_rows(self.db, self.txn, table, batch, &masks, budget).await?;
+            crate::exec::upsert::fill_rows(self.db, self.txn, table, batch, &masks, budget, &[])
+                .await?;
         let mut keep = vec![true; batch.num_rows()];
         for (column, field) in batch.columns().iter().zip(schema.fields()) {
             if field.is_nullable() || column.null_count() == 0 {

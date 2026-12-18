@@ -832,7 +832,8 @@ impl ServerHost {
                     let request = IngestRequest {
                         branch: args.branch,
                         from: args.from,
-                        mode: args.mode.parse().map_err(ApiError::bad_request)?,
+                        mode: omnigraph::loader::LoadMode::parse(&args.mode)
+                            .map_err(ApiError::bad_request)?,
                         data: args.data,
                         check: args.check,
                     };

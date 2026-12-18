@@ -23,8 +23,8 @@ node Person {
 
 --- query
 query exact_total() {
-    match { $p: Person $p.team = "cancel" }
-    return { sum($p.amount) as total }
+    match { $p: Person, $p.team = "cancel" }
+    return { sum($p.amount) as $total }
 }
 --- expect unordered
 {"total":1.0}
@@ -38,8 +38,8 @@ result columns [total: F64?]
 --- query
 query grouped_total() {
     match { $p: Person }
-    return { sum($p.amount) as total, $p.team }
-    order { total desc, $p.team }
+    return { sum($p.amount) as $total, $p.team }
+    order { $total desc, $p.team }
     limit 2
 }
 --- expect unordered
@@ -54,15 +54,15 @@ aggregate total: sum(I64) exact_integer round_to_nearest -> F64?
 result columns [total: F64?, p.team: String]
 
 --- query
-query unchanged_average() {
-    match { $p: Person $p.team = "cancel" }
-    return { avg($p.amount) as mean }
+query exact_average() {
+    match { $p: Person, $p.team = "cancel" }
+    return { avg($p.amount) as $mean }
 }
 --- expect unordered
-{"mean":0.0}
+{"mean":0.5}
 --- expect shape
 mean: F64
 --- expect plan
 type $p.amount: I64
-aggregate mean: avg(I64) float64 round_to_nearest -> F64?
+aggregate mean: avg(I64) exact_integer round_to_nearest -> F64?
 result columns [mean: F64?]

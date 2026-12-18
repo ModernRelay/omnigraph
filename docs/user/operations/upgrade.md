@@ -5,6 +5,12 @@ pointing a new binary at existing data. Compare the graph format with
 `internal_schema_version` from `snapshot --json` using the source binary.
 Plan to move the CLI, server and integrations together.
 
+## Query language
+
+Omnigraph 0.19.0 removes query forms that earlier releases accepted, with no deprecation release: a stored query or `.gq` file that uses one fails to compile, and [Upgrading queries](../queries/upgrading-queries.md) maps each removed form to its current form. Validate stored queries with the new binary first (`omnigraph queries validate`), rewrite the failing ones from their printed fixes, and apply the rewritten registry in the same step as the binary switch, since an older server cannot load the new syntax ([procedure](../queries/upgrading-queries.md#stored-queries-at-upgrade)). Each declaration of a stored file is available on its own: one that fails is unavailable with its own diagnostic, one that calls it is unavailable naming it, and the rest of the file serves. `omnigraph version` and `/healthz` report the GQ language version (`gq_language`, `3.0`); a binary that reports none is a release before 0.19.0.
+
+A schema apply that stores a [one-way construct](../queries/upgrading-queries.md#schemas), which `schema plan` and `cluster plan` name first with the first release that reads it, makes every binary before that release refuse the whole graph until a later apply stores none of those constructs, where the schema allows the change, or the backup is restored.
+
 ## Storage upgrade
 
 **Only graphs created fresh at format v20 can open.** Omnigraph 0.18.0
@@ -30,20 +36,34 @@ uncertain operations with the originating build. Quiesce writers, verify a
 backup of the entire root, and keep the source executables and operator home.
 For local credentials and journals see [operator configuration](../cli/targets.md#upgrade-from-the-old-format).
 
+## Index rollback
+
+Before switching binaries, check which branches have had indexes built or
+rebuilt by this release. Earlier binaries refuse full-text reads on those
+indexes because the certificate now records the field's
+[analyzer profile](../search/analyzers.md). They can read BITMAP, LABEL_LIST
+and NGRAM indexes, but may replace a lagging one with a BTREE or fail.
+On this release, `index build` restores the [declared index](../schema/index.md#what-index-builds).
+
+To roll back, restore the whole-root backup, or rebuild indexes with the
+previous binary on each live branch. For full-text indexes, use `index rebuild
+--kind full-text`. Rebuilding indexes cannot undo a one-way schema change.
+
 ## Full-text index upgrade
 
-On a graph this build can open, check each branch with [index status](index-status.md).
-Lance 15 retains English negation. A query for `not` now matches “not once seen”.
-On each live branch that uses full-text search, rebuild indexes built with the previous analyzer:
+Check each branch with [index status](index-status.md). This release evaluates
+full-text queries by scanning the data. Rebuild an older index to record its
+current analyzer profile with the following command.
 
 ```bash
 omnigraph index rebuild --kind full-text --target ./graph.omni --branch main --as operator --json
 ```
 
 Follow the [full-text maintenance procedure](maintenance.md#rebuild-full-text-indexes)
-for authorization, tokenizer changes and result checks. A rebuild publishes one
-graph commit. Earlier snapshots keep their original indexes and may refuse full-text search.
-Running `optimize` preserves their analyzer generation.
+for authorization, tokenizer changes and result checks. Rebuilding a live branch
+publishes its indexes in one graph commit and leaves earlier snapshots
+unchanged; a search reads no index, so it answers alike on either. `optimize`
+is not a replacement for an analyzer rebuild.
 
 ### Unsupported index inventory
 
@@ -155,11 +175,10 @@ At minimum:
 Embeddings are copied as stored vectors; they are not regenerated. If the model
 changed, re-embed after the import.
 
-External Blob references require the target graph's allow-list to admit the
-same sources. A direct-store CLI has no cluster allow-list and therefore cannot
-admit new external references. Rebuild such data through a configured cluster
-server or an embedded host that installs the policy. See
-[Blob values](../blobs.md).
+External Blob references require the target graph's allow-list to admit the same
+sources. A direct-store CLI has no cluster allow-list and therefore cannot admit
+new external references. Rebuild such data through a configured cluster server
+or an embedded host that installs the policy. See [Blob values](../blobs.md).
 
 ## Cluster cutover
 

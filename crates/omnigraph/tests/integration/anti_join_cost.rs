@@ -20,7 +20,7 @@ use std::time::Instant;
 use omnigraph::db::Omnigraph;
 use omnigraph::loader::LoadMode;
 use omnigraph_compiler::ir::ParamMap;
-use omnigraph_compiler::query::ast::Literal;
+use omnigraph_compiler::query::value::Literal;
 use omnigraph_planner::{AntiJoinStrategy, PhysicalNode};
 
 use crate::helpers::*;
@@ -40,29 +40,29 @@ edge TouchpointByIdentity: Touchpoint -> ExternalID
 "#;
 
 const OUTER: &str = r#"
-        $c: Channel { slug: $channel }
-        $s: Source
-        $c channelWatchesSource $s
-        $t: Touchpoint { action: "star" }
-        $t touchpointOnSource $s
-        $t.observed_at >= $since
-        $x: ExternalID
-        $t touchpointByIdentity $x
+        $c: Channel,
+        $s: Source,
+        $c channelWatchesSource $s,
+        $t: Touchpoint,
+        $t touchpointOnSource $s,
+        $x: ExternalID,
+        $t touchpointByIdentity $x,
 "#;
 
+const WHERE: &str = r#"$c.slug = $channel and $t.action = "star" and $t.observed_at >= $since"#;
+
 const BLOCK: &str = r#"
-        not {
-            $s0: Source { slug: $exclude }
-            $t0: Touchpoint
-            $t0 touchpointOnSource $s0
-            $t0 touchpointByIdentity $x
-            FORCE
+      and not exists {
+            $s0: Source,
+            $t0: Touchpoint,
+            $t0 touchpointOnSource $s0,
+            $t0 touchpointByIdentity $x, $s0.slug = $excludeFORCE
         }
 "#;
 
 const RETURN: &str = r#"
-    return { $x.slug, count($t) as repos, max($t.observed_at) as latest }
-    order { repos desc }
+    return { $x.slug, count($t) as $repos, max($t.observed_at) as $latest }
+    order { $repos desc }
     limit 500
 "#;
 
@@ -71,7 +71,7 @@ const RETURN: &str = r#"
 fn reads() -> [(&'static str, String); 3] {
     let query = |block: &str| {
         format!(
-            "query lookalikes($channel: String, $since: DateTime, $exclude: String) {{\n    match {{{OUTER}{block}    }}{RETURN}}}"
+            "query lookalikes($channel: String, $since: DateTime, $exclude: String) {{\n    match {{{OUTER}, {WHERE}{block}{RETURN}    }}}}"
         )
     };
     [
@@ -79,7 +79,7 @@ fn reads() -> [(&'static str, String); 3] {
         ("key_set", query(&BLOCK.replace("FORCE", ""))),
         (
             "correlated",
-            query(&BLOCK.replace("FORCE", "$x.slug = $x.slug")),
+            query(&BLOCK.replace("FORCE", " and $x.slug = $x.slug")),
         ),
     ]
 }
@@ -210,7 +210,7 @@ async fn correlated_block_strategy_rows_and_time() {
             let uri = dir.path().to_str().unwrap().to_string();
             let db = session(Omnigraph::init(&uri, SCHEMA).await.unwrap());
             for batch in synthetic_batches(48) {
-                db.load_jsonl(&batch, LoadMode::Append).await.unwrap();
+                db.load_jsonl(&batch, LoadMode::Insert).await.unwrap();
             }
             uri
         }

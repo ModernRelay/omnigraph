@@ -19,7 +19,7 @@ use datafusion::arrow::csv::ReaderBuilder;
 use datafusion::arrow::csv::reader::Format;
 use omnigraph_compiler::SystemColumns;
 use omnigraph_compiler::catalog::{Catalog, EdgeType, NodeType};
-use omnigraph_compiler::query::ast::{LoadStmt, LoadTarget};
+use omnigraph_compiler::query::file::{LoadStmt, LoadTarget};
 use omnigraph_compiler::types::{PropType, ScalarType};
 
 use super::{
@@ -155,7 +155,7 @@ pub(super) async fn capture_csv_source(
     bytes: &CsvBytes,
     request: &CsvLoadRequest,
     source_max_bytes: u64,
-    source_charge: Arc<crate::engine::LoadCharge>,
+    source_charge: Arc<crate::engine::PoolCharge>,
 ) -> Result<CapturedSource> {
     let mut capture = match bytes {
         #[cfg(test)]
@@ -1364,7 +1364,7 @@ fn parse_records(
 ) -> Result<Vec<RecordBatch>> {
     let parse_error = |error| csv_parse_error(&request.source, table_key, error);
     let row_limit = match request.mode {
-        LoadMode::Append | LoadMode::Replace | LoadMode::Upsert => Some(KEYED_WRITE_MAX_ROWS),
+        LoadMode::Insert | LoadMode::Replace | LoadMode::Upsert => Some(KEYED_WRITE_MAX_ROWS),
         LoadMode::Overwrite => None,
     };
     let batch_rows = row_limit
@@ -1705,7 +1705,7 @@ mod tests {
 
     #[test]
     fn keyed_modes_read_the_row_cap_as_one_batch_and_refuse_one_more() {
-        for mode in [LoadMode::Append, LoadMode::Replace, LoadMode::Upsert] {
+        for mode in [LoadMode::Insert, LoadMode::Replace, LoadMode::Upsert] {
             let at_cap = key_source(KEYED_WRITE_MAX_ROWS);
             let batches = parse_records(
                 at_cap.as_bytes(),

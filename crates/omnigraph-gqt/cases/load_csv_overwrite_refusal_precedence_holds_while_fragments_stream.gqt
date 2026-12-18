@@ -155,7 +155,7 @@ load csv "mixed.csv" into node:Item mode overwrite header
 --- query
 query after_mixed() {
     match { $i: Item }
-    return { count($i) as c, sum($i.n) as s }
+    return { count($i) as $c, sum($i.n) as $s }
 }
 
 --- expect unordered
@@ -296,7 +296,7 @@ load csv "clean.csv" into node:Item mode overwrite header
 --- query
 query reloaded() {
     match { $i: Item }
-    return { count($i) as c, sum($i.n) as s }
+    return { count($i) as $c, sum($i.n) as $s }
 }
 
 --- expect unordered

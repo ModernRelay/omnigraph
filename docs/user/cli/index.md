@@ -57,9 +57,12 @@ Other graph commands take their destination through `--target`.
 
 - `overwrite` replaces each node or edge type represented in the batch. Types
   absent from the batch are unchanged.
-- `append` inserts new entities and rejects duplicate IDs.
-- `upsert` creates a keyed row or changes just the supplied properties. Explicit null clears a nullable property.
-- `replace` writes complete rows by ID. It clears omitted nullable properties, including Blobs and vectors. This is the former `merge` behavior.
+- `insert` inserts new entities and fails on an existing ID (`key_conflict`).
+- `upsert` inserts new IDs and sets the properties a record names on existing
+  ones, keeping the others.
+- `replace` inserts new IDs and replaces existing IDs whole: a property a
+  record omits becomes null.
+- `append` and `merge` are refused with `insert` and `replace` as the fixes.
 
 For a stored query, omit `--query`; the positional name selects the query from
 the selected backend's registry.

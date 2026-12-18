@@ -67,7 +67,7 @@ branch merge b1 into main
 --- expect outcome: fast_forward
 
 --- query
-query docs() { match { $d: Doc } return { count($d) as n } }
+query docs() { match { $d: Doc } return { count($d) as $n } }
 --- expect unordered
 {"n": 5}
 --- expect shape

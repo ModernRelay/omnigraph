@@ -51,10 +51,7 @@ query ins_t() { insert Person { name: "t1", value: 2000, text: "needle" } }
 
 --- query branch: tgt
 query scalar_read() {
-    match {
-        $p: Person
-        $p.value = 0
-    }
+    match { $p: Person, $p.value = 0 }
     return { $p.name }
 }
 
@@ -66,11 +63,8 @@ p.name: String
 
 --- query branch: tgt
 query text_read() {
-    match {
-        $p: Person
-        search($p.text, "needle")
-    }
-    return { count($p) as n }
+    match { $p: Person, match_terms($p.text, terms("needle", mode: any)) }
+    return { count($p) as $n }
 }
 
 --- expect unordered
