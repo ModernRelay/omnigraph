@@ -60,7 +60,8 @@ For `load`, a missing target branch is created only when the caller explicitly s
 
 Load modes are shared across the surfaces:
 
-- `merge` upserts by exact `id`;
+- `upsert` fills omitted properties from a keyed match before validation.
+- `replace` writes a complete row by exact `id`.
 - `append` strictly inserts absent IDs;
 - `overwrite` replaces each named table's contents.
 

@@ -578,10 +578,6 @@ async fn run_resolved(
                         command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
                     }
                     | Command::RebuildFullTextIndexes(_)
-                    | Command::Schema {
-                        command: SchemaCommand::UpgradeSystemColumns { check: false, .. },
-                        ..
-                    }
             );
         let drops_commit = matches!(
             cli.command,
@@ -715,7 +711,7 @@ async fn dispatch(
             .await?
         }
         Command::Config { command } => {
-            commands::targets::run_config(&operator, target.as_ref(), command, stdout, stderr)?
+            commands::targets::run_config(&operator, command, stdout, stderr)?
         }
         Command::Credential { command } => {
             commands::targets::run_credential(
@@ -771,6 +767,7 @@ async fn dispatch(
             );
         }
         Command::Skill { command } => commands::local::run_skill(command, stdout)?,
+        Command::Formats { json } => commands::local::run_formats(json, stdout)?,
         Command::Version { json } => commands::local::run_version(json, stdout)?,
         Command::Embed(args) => commands::local::run_embed(args, stdout).await?,
         Command::Init(args) => {
@@ -989,21 +986,6 @@ async fn dispatch(
                     operator: &operator,
                     target: required_target(),
                     graph: cli.graph.as_deref(),
-                },
-                stdout,
-                stderr,
-            )
-            .await;
-        }
-        Command::Upgrade(args) => {
-            return commands::maintenance::run_upgrade(
-                args,
-                commands::maintenance::MaintenanceScope {
-                    operator: &operator,
-                    target: required_target(),
-                    graph: cli.graph.as_deref(),
-                    actor: cli.as_actor.as_deref(),
-                    yes: cli.yes,
                 },
                 stdout,
                 stderr,

@@ -45,16 +45,15 @@ claim, not a restart or recovery path; see
 
 ### Logs
 
-Use [server logs and traces](observability.md) for JSON logging, optional OTLP
-export and correlation with incoming W3C trace context.
+See [server logs and traces](observability.md) for JSON logs, OTLP export and W3C trace context.
 
 ## HTTP contract
 
-Upgrade the CLI, server and HTTP integrations together and regenerate SDKs ([0.14 release notes](../../releases/v0.14.0.md)).
+Upgrade the CLI, server and integrations together for contract `0.15`. Review [keyed writes](../mutations/index.md#insert-and-update-identity).
 Every protected graph, registry and deployment request, including `/graphs/discovery`, streams and Blob GET/HEAD,
-requires exactly one `Omnigraph-Http-Api: 0.14`. Missing, duplicate, combined or unsupported values return
-`400 api_contract_mismatch` after authentication and before graph lookup, decoding or execution. The header
-grants no permission and identifies neither package nor storage version. Earlier builds can share this header.
+requires exactly one `Omnigraph-Http-Api: 0.15`. Missing, duplicate, combined or unsupported values return
+`400 api_contract_mismatch` after authentication and before graph lookup, decoding or execution.
+The header grants no permission and identifies neither package nor storage version.
 
 Proxies must preserve the header both ways. Check it on all ordinary responses, including errors and streams,
 before decoding or emitting the body. A missing or incompatible response header leaves effects unknown. Never replay on that basis.
@@ -140,8 +139,8 @@ cluster id, and cluster incarnation. Invalid trust or a root mismatch refuses
 startup before graphs open. Trust alone requires bearer authentication. The
 server verifies tokens locally; it does not contact an identity or control
 service. The provisioning operator owns supplying the correct identity binding.
-The [trust and credential format](../../rfcs/0053-offline-data-token-verification.md#public-trust-and-root-binding)
-defines the machine-written file.
+[Data credential trust](identity-trust-files.md#data-credential-trust) is the
+reference for the machine-written file and the credential.
 
 Signed credentials use the actor `principal:<immutable-principal-id>`. A caller
 cannot change its actor through request headers or JSON. The server accepts
@@ -195,8 +194,8 @@ unqualified machine identities refuse. Every refresh must request the exact
 resource again and check the returned audience.
 
 Supply at most four RSA keys, 1,000 subject mappings and 256 KiB per public file.
-The [resource identity contract](../../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients)
-defines the versioned format. Authority is held by whoever can publish this
+[OIDC identity admission](identity-trust-files.md#oidc-identity-admission) is the
+reference for the file and the token. Authority is held by whoever can publish this
 file; it contains no provider secret or graph policy. Protect its filesystem
 permissions and publish complete updates atomically.
 
@@ -251,7 +250,7 @@ parameter; see [Session settings](../queries/index.md#session-settings).
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/query \
-  -H 'Omnigraph-Http-Api: 0.14' \
+  -H 'Omnigraph-Http-Api: 0.15' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{
@@ -270,7 +269,7 @@ writes go to `/mutate` and may select a target `branch`.
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/queries/find_person \
-  -H 'Omnigraph-Http-Api: 0.14' \
+  -H 'Omnigraph-Http-Api: 0.15' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{"params":{"name":"Ada"}}'
@@ -287,7 +286,7 @@ acting on:
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/mutate/if-graph-commit \
-  -H 'Omnigraph-Http-Api: 0.14' \
+  -H 'Omnigraph-Http-Api: 0.15' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -H 'Omnigraph-If-Graph-Commit: <graph_commit_id>' \
@@ -312,10 +311,10 @@ no matches, a checked load or a load that rejects every record returns `"commit"
 
 `POST /graphs/{graph_id}/load/ndjson` takes one bounded atomic batch of
 [node and edge records](../mutations/index.md) with `Content-Type: application/x-ndjson`.
-Split larger feeds and read each [load report](../mutations/load-check-and-report.md)
-before acknowledging the batch upstream. HTTP defaults to `mode=merge` and branch
-`main`. A missing target requires `from`. The CLI requires `--mode`.
-For [CSV statements](../mutations/index.md#csv-loading), use `/mutate`.
+Split larger feeds and read each [report](../mutations/load-check-and-report.md) before acknowledging upstream.
+The branch defaults to `main`. A missing target requires `from`.
+JSON and NDJSON loads and checks require `mode`. Choose `append`, `upsert`, `replace` or `overwrite`.
+Omitted and retired modes fail before branch creation. Send [CSV statements](../mutations/index.md#csv-loading) to `/mutate`.
 
 For validation, append `/check` to the NDJSON or JSON load path. Proxies must
 preserve that suffix. Removing it can publish the batch. **Upgrade the CLI and

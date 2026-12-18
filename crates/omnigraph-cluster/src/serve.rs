@@ -44,7 +44,7 @@ pub struct ServingBlockedGraph {
     pub root: PathBuf,
 }
 
-/// Everything a server needs to boot from the cluster catalog (RFC-005 §D2).
+/// Everything a server needs to boot from the cluster catalog (RFC 0005).
 #[derive(Debug, Clone)]
 pub struct ServingSnapshot {
     pub graphs: Vec<ServingGraph>,
@@ -59,9 +59,7 @@ pub struct ServingSnapshot {
     pub state_cas: Option<String>,
     /// Every graph the applied revision names, sorted.
     pub applied_graphs: Vec<String>,
-    /// Applied graphs refused by legacy recovery-evidence or external Blob
-    /// safety checks, sorted. Evidence for an unregistered graph never adds
-    /// that graph to the applied inventory.
+    /// Applied graphs refused by external Blob safety checks, sorted.
     pub quarantined_graphs: Vec<ServingBlockedGraph>,
 }
 
@@ -242,8 +240,8 @@ pub async fn acquire_serving_admission(
 
 /// Read the applied revision as a serving snapshot — the read-only loader for
 /// server boot. Cluster-global readiness failures are all-or-nothing;
-/// graph-attributed legacy evidence or unsafe Blob bindings quarantine their
-/// graphs. This loader never runs recovery or converts a legacy ledger.
+/// retired recovery records block the entire root. Unsafe Blob bindings
+/// quarantine only their affected graphs. This loader never runs recovery.
 /// Takes no lock: the state file is replaced atomically, so this reads a
 /// consistent point-in-time ledger.
 pub async fn read_serving_snapshot(
@@ -292,7 +290,7 @@ pub async fn read_deployment_serving_snapshot(
 ) -> Result<ServingSnapshot, Vec<Diagnostic>> {
     let backend =
         ClusterStore::for_storage_root(storage_root).map_err(|diagnostic| vec![diagnostic])?;
-    read_snapshot_impl(&backend, false, None, Some(affected), None).await
+    read_snapshot_impl(&backend, None, Some(affected), None).await
 }
 
 impl crate::ClusterAdmission {
@@ -303,7 +301,7 @@ impl crate::ClusterAdmission {
     ) -> Result<ServingSnapshot, Vec<Diagnostic>> {
         let store = self.store();
         let captured = store
-            .read_state(&mut store.observations())
+            .read_state_for(&mut store.observations(), gate::SERVE)
             .await
             .map_err(|err| vec![err])?;
         let revision = captured
@@ -312,7 +310,7 @@ impl crate::ClusterAdmission {
             .ok_or_else(|| vec![missing_state_diagnostic(store.display_root())])?;
         self.verify_ledger_stamp(&revision.0)
             .map_err(|err| vec![err])?;
-        read_snapshot_impl(&store, false, None, None, Some(revision)).await
+        read_snapshot_impl(&store, None, None, Some(revision)).await
     }
 
     /// Capture the achieved graph roots, runtime bindings and schema contracts
@@ -334,15 +332,9 @@ impl crate::ClusterAdmission {
             .schema_contracts
             .clone()
             .expect("validated ledger");
-        let snapshot = read_snapshot_impl(
-            &self.store(),
-            false,
-            None,
-            Some(affected),
-            Some((state, cas)),
-        )
-        .await
-        .map_err(|mut diagnostics| diagnostics.remove(0))?;
+        let snapshot = read_snapshot_impl(&self.store(), None, Some(affected), Some((state, cas)))
+            .await
+            .map_err(|mut diagnostics| diagnostics.remove(0))?;
         Ok((snapshot, contracts))
     }
 }
@@ -383,7 +375,6 @@ pub async fn read_root_bound_serving_snapshot(
     read_root_bound_snapshot_with_store(&backend).await
 }
 
-/// Read a root-bound applied snapshot directly from its storage URI.
 pub async fn read_root_bound_serving_snapshot_from_storage(
     storage_root: &str,
 ) -> Result<RootBoundServingSnapshot, Vec<Diagnostic>> {
@@ -502,16 +493,12 @@ async fn cluster_graph_impl(
                 // not operate the ledger, the ledger's version refusal says
                 // which build does, as it does for the cluster target. A
                 // ledger that cannot be read keeps the path refusal.
-                match store.read_state(&mut store.observations()).await {
-                    Ok(snapshot) => {
-                        if let Some(state) = snapshot.state {
-                            crate::admission::require_current_version(&state)?;
-                        }
-                    }
-                    Err(error) if crate::admission::refused_for_version(&error) => {
-                        return Err(error);
-                    }
-                    Err(_) => {}
+                if let Err(error) = store
+                    .read_state_for(&mut store.observations(), gate::GRAPH)
+                    .await
+                    && crate::admission::refused_for_version(&error)
+                {
+                    return Err(error);
                 }
                 return Err(mismatch());
             };
@@ -565,11 +552,12 @@ async fn resolve_graph_storage_uri_with_store(
 ) -> Result<String, Diagnostic> {
     let cluster = backend.display_root();
     let mut observations = backend.observations();
-    let snapshot = backend.read_state(&mut observations).await?;
+    let snapshot = backend
+        .read_state_for(&mut observations, gate::GRAPH)
+        .await?;
     let state = snapshot
         .state
         .ok_or_else(|| missing_state_diagnostic(cluster))?;
-    crate::admission::require_current_version(&state)?;
     let address = format!("graph.{graph_id}");
     if !state.applied_revision.resources.contains_key(&address) {
         let applied = applied_graph_ids(&state);
@@ -606,11 +594,12 @@ pub async fn cluster_graph_ids_with_binding(
 async fn cluster_graph_ids_with_store(backend: &ClusterStore) -> Result<Vec<String>, Diagnostic> {
     let cluster = backend.display_root();
     let mut observations = backend.observations();
-    let snapshot = backend.read_state(&mut observations).await?;
+    let snapshot = backend
+        .read_state_for(&mut observations, gate::GRAPH)
+        .await?;
     let state = snapshot
         .state
         .ok_or_else(|| missing_state_diagnostic(cluster))?;
-    crate::admission::require_current_version(&state)?;
     Ok(applied_graph_ids(&state))
 }
 
@@ -657,15 +646,7 @@ fn cluster_graph_of_layout(graph_uri: &str) -> Option<(String, String)> {
 pub(crate) async fn read_snapshot_with_store(
     backend: &ClusterStore,
 ) -> Result<ServingSnapshot, Vec<Diagnostic>> {
-    read_snapshot_impl(backend, false, None, None, None).await
-}
-
-/// Decode and validate legacy applied facts only for stopped-writer conversion.
-/// This is never authority to serve a v1 ledger or execute a v1 operation.
-pub(crate) async fn read_snapshot_for_ledger_upgrade(
-    backend: &ClusterStore,
-) -> Result<ServingSnapshot, Vec<Diagnostic>> {
-    read_snapshot_impl(backend, true, None, None, None).await
+    read_snapshot_impl(backend, None, None, None).await
 }
 
 /// Use the ordinary serving projector with already validated frozen candidate
@@ -679,7 +660,6 @@ pub(crate) async fn preview_snapshot_with_store(
 ) -> Result<ServingSnapshot, Vec<Diagnostic>> {
     read_snapshot_impl(
         backend,
-        false,
         Some(candidate),
         Some(affected),
         Some((state, state_cas)),
@@ -708,7 +688,6 @@ async fn serving_payload(
 
 async fn read_snapshot_impl(
     backend: &ClusterStore,
-    legacy_conversion: bool,
     candidate: Option<&crate::CapturedDeployment>,
     affected: Option<&[String]>,
     captured: Option<(ClusterState, String)>,
@@ -718,48 +697,21 @@ async fn read_snapshot_impl(
     let mut startup_diagnostics: Vec<Diagnostic> = Vec::new();
     let mut quarantined_graphs: BTreeSet<String> = BTreeSet::new();
 
-    // Do not sweep at serve time. Valid graph-attributed sidecars quarantine
-    // that graph; malformed/unattributable sidecars remain cluster-fatal
-    // because serving cannot prove their blast radius.
-    let sidecar_diag_start = diagnostics.len();
-    let sidecars = backend.list_recovery_sidecars(&mut diagnostics).await;
-    // Every diagnostic `list_recovery_sidecars` appends is a genuine
-    // read/parse/version failure (emitted as a warning by `store::list_json_dir`)
-    // whose blast radius serving cannot prove — promote each to a cluster-fatal
-    // error. This depends on that listing only ever emitting failure diagnostics;
-    // if it grows a benign/informational one, promote by code instead.
-    for diagnostic in diagnostics.iter_mut().skip(sidecar_diag_start) {
-        diagnostic.severity = DiagnosticSeverity::Error;
-    }
-    for (path, sidecar) in sidecars {
-        if sidecar.graph_id.trim().is_empty() {
-            diagnostics.push(Diagnostic::error(
-                "cluster_recovery_unattributed",
-                path,
-                "legacy recovery evidence has no graph id; resolve it with the build that wrote it before ledger conversion",
-            ));
-            continue;
-        }
-        quarantined_graphs.insert(sidecar.graph_id.clone());
-        startup_diagnostics.push(Diagnostic::warning(
-            "cluster_recovery_pending",
-            graph_address(&sidecar.graph_id),
-            format!(
-                "graph `{}` is quarantined because legacy interrupted operation `{}` awaits recovery; resolve it with the build that wrote the evidence",
-                sidecar.graph_id, sidecar.operation_id
-            ),
-        ));
-    }
-    if has_errors(&diagnostics) {
-        return Err(diagnostics);
+    // An admitted capture has already checked for old recovery evidence
+    // before stamping the ledger. A read-only projection has no admission.
+    if captured.is_none() {
+        crate::authorization::refuse_pending_recovery(backend)
+            .await
+            .map_err(|error| vec![error])?;
     }
 
     let mut observations = backend.observations();
     let state = if let Some((state, cas)) = captured {
+        gate::ledger(gate::SERVE, state.version).map_err(|error| vec![error])?;
         observations.state_cas = Some(cas);
         Some(state)
     } else {
-        match backend.read_state(&mut observations).await {
+        match backend.read_state_for(&mut observations, gate::SERVE).await {
             Ok(snapshot) => match snapshot.state {
                 Some(state) => Some(state),
                 None => {
@@ -781,9 +733,6 @@ async fn read_snapshot_impl(
         diagnostics.extend(startup_diagnostics);
         return Err(diagnostics);
     };
-    if !legacy_conversion {
-        crate::admission::require_current_version(&state).map_err(|error| vec![error])?;
-    }
     if let Some(candidate) = candidate {
         // Read-only preflight projects the candidate through the same checks;
         // revision/CAS still identify the captured achieved base, not approval.
@@ -810,9 +759,6 @@ async fn read_snapshot_impl(
         .into_iter()
         .filter(|id| selected(id))
         .collect();
-    let recovery_pending = boot_applied_graphs
-        .iter()
-        .any(|graph_id| quarantined_graphs.contains(graph_id));
     for (graph_id, conflict) in
         overlapping_served_external_blob_policies(&state, backend.display_root())
     {
@@ -887,9 +833,6 @@ async fn read_snapshot_impl(
         diagnostics.push(diagnostic);
     }
     let projected_root = |graph: &str| -> Result<PathBuf, Diagnostic> {
-        if legacy_conversion {
-            return backend.legacy_graph_root(graph).map(PathBuf::from);
-        }
         backend.applied_graph_root(&state, graph).map(PathBuf::from)
     };
     let mut graphs = Vec::new();
@@ -1017,11 +960,7 @@ async fn read_snapshot_impl(
         if saw_applied_graph {
             diagnostics.push(Diagnostic::error(
                 "cluster_no_healthy_graphs",
-                if recovery_pending {
-                    CLUSTER_RECOVERIES_DIR
-                } else {
-                    CLUSTER_STATE_FILE
-                },
+                CLUSTER_STATE_FILE,
                 "all applied graphs are quarantined by startup safety checks; resolve the graph-specific diagnostics, then retry",
             ));
         } else if boot_state_revision == 0

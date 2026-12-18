@@ -51,16 +51,13 @@ target references it and pins cluster identity/incarnation plus an optional data
 endpoint. Whole-document structural validation precedes selected credential and
 runtime capability checks. Registration consumes authenticated endpoint attestation;
 refresh verifies unchanged incarnation and never synthesizes a route. This does
-not qualify BYOC private routing. See the [operator reference](../user/cli/targets.md)
-and [decision](../rfcs/2026-10-20-operator-connections-and-credential-providers.md).
+not qualify BYOC private routing. See the [operator reference](../user/cli/targets.md).
 
-Pending/accepted lifecycle evidence remains separate from configuration and
-credential custody. Preserve it across removal, logout and upgrade. Retiring the
-old grammar does not authorize discarding unresolved work or replaying it under
-a new identity. `config recover-operations --source DIR --profile NAME`
-preserves matching legacy folder evidence without accepting old configuration
-or submitting remote operations; `managed::lifecycle::pending` (in `omnigraph-cli`) owns that copy/retire
-protocol.
+Pending and accepted lifecycle records remain separate from configuration
+and credentials. Preserve them across removal and logout. Finish outstanding
+work with the CLI that wrote the records before switching releases. The CLI
+refuses older bindings and journals. It cannot import prior project records
+or replay unresolved work under a new identity.
 
 The CLI's managed HTTP adapter obtains current access before each new request,
 including status polls. A rotating credential pair lives only in the OS
@@ -69,9 +66,9 @@ Profile-scoped coordination and a persisted pending marker prevent duplicate
 client exchanges; the provider owns credential rotation and session authority.
 The API verifies provider access and maps it to a stable principal. An uncertain
 exchange never authorizes a write replay.
-The protocol and cache compatibility boundaries are specified in
-[the identity and applied-policy RFC](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients); user behavior and limits
-are in the [CLI reference](../user/cli/reference.md#managed-cluster-commands).
+The retry budgets are constants of
+`crates/omnigraph-cli/src/managed/auth/renewal.rs`; session lifetimes and cache
+compatibility are in [managed data access](../user/cli/managed-data.md#cached-access-and-routing).
 
 Ordinary managed deployment uses immutable `/plans` previews and scoped
 `/deployments` delivery, separate from cloud lifecycle operations. The adapter
@@ -95,7 +92,7 @@ scope, response validation and refusal tests.
 |---|---|
 | `__cluster/state.json` | Applied resources, outstanding deployment authority, bounded results and the admission stamp |
 | `__cluster/resources/` | Content-addressed queries, policies and immutable deployment bundles |
-| `__cluster/recoveries/` | Legacy evidence, never executed or swept: serving quarantines a graph a sidecar names, plan/status/observe warn, an identity-authorized plan refuses, and ledger conversion requires it resolved |
+| `__cluster/recoveries/` | Retired evidence. Operation IDs cannot identify a graph. Serving and writer admission refuse pending records without reading their bodies. Plan, status and observe report their locations. |
 | `__cluster/approvals/` | Preserved legacy audit artifacts; no operational approval writer |
 | `__cluster/lock.json` | Persisted control lock for lifetime cluster admission |
 | `__cluster/lease/<lock_id>/` | Heartbeats and the takeover claim of a leased S3 serving lock |
@@ -106,8 +103,8 @@ All stored control objects use the shared storage adapter. Filesystem replacemen
 
 The engine has no ordinary graph recovery sidecar: schema, table pins and
 lineage publish together in `__manifest`. The deployment ledger stores prepared schema and
-graph-birth and graph-deletion authority in one outstanding record. Legacy control evidence is
-preserved for explicit conversion checks, never executed by a fallback sweep.
+graph-birth and graph-deletion authority in one outstanding record. Only the
+build that wrote older recovery evidence can resolve it.
 
 ## Operation record
 
@@ -160,10 +157,10 @@ stamp attempt, up to six submissions per object per admission. An unresolved
 response requires read-back or recovery. When a served deployment or operation-record
 request detects a replaced lock or stamp, it closes process admission before
 returning, including for read-only observations. Only fresh bootstrap initializes
-ledger v5. Ordinary serving and writes refuse earlier ledger versions.
-The historical stopped-writer converter handles v1 and v2 and writes v2.
-Unknown versions and `state.lock: false` refuse. There is no offline/online
-mode field or legacy apply, import, refresh or approval executor.
+ledger v5. Readers check the version before decoding the ledger body. Every
+other version fails with `unsupported_state_version`, including during plan,
+status and observe. There is no offline converter. Deployment refuses
+`state.lock: false`.
 
 Apply manages graphs, schemas, queries, policies and provider/Blob bindings.
 Runtime changes are validated before effects and activated with the achieved
@@ -171,10 +168,11 @@ revision. Retained roots, trust and storage format stay fixed. Removing a graph
 from desired configuration deletes its exact managed root, including all branches,
 retained history and managed Blob bytes. It does not follow external Blob
 references or delete peer roots. Adoption, missing-root recreation and catalog
-repair refuse. Normal engine open requires v14 to v20; server HTTP requires v0.14.
+repair refuse. Engine open requires graph stamp 20 and schema IR 5. The server
+requires HTTP contract 0.15.
 
 The applied revision and every achieved base retain each graph's exact source/IR
-digests and identity domain/version, captured coherently during conversion and
+digests and identity domain/version, captured at graph creation and
 advanced by successful schema outcomes. Serving and preparation of every affected graph compare
 this identity even after receipt eviction, rejecting a recreated graph with
 identical schema text. Unaffected graph opens are skipped. Ordinary apply never
@@ -565,7 +563,7 @@ revision alone. Old-ID submission validates immutable input and returns the
 original record before graph closure; it cannot reinstall an old view. Boot
 digests remain boot facts. Explicit OIDC public-admission refresh is separate below.
 
-Protected graph and registry HTTP calls require the v0.14 contract header after
+Protected graph and registry HTTP calls require the v0.15 contract header after
 authentication and before graph resolution. CLI discovery and response validation
 are specified by [wire compatibility](versioning.md#wire-compatibility); the
 managed control-plane API and standard MCP/OAuth protocols are separate surfaces.
@@ -573,7 +571,7 @@ managed control-plane API and standard MCP/OAuth protocols are separate surfaces
 
 Bearer authentication is a server concern. Cedar mutation enforcement also lives in the engine's `_as` APIs so embedded and CLI writers cannot bypass it. Cluster policy application publishes the bundles and bindings; it does not replace either enforcement layer.
 
-The optional [offline signed-token trust](../rfcs/0053-offline-data-token-verification.md)
+The optional [offline signed-token trust](../user/operations/identity-trust-files.md#data-credential-trust)
 uses immutable public trust loaded before graph open. The Core's opt-in
 root-bound serving snapshot supplies the canonical storage root from the same
 resolution as the applied revision; the server checks that root against trust
@@ -582,8 +580,8 @@ without reading a managed identity marker. The verifier resolves
 fields and unsupported token versions are refused. The common authorization
 gate requires applied Cedar policy for protected operations, with no token-derived
 graph/action ceiling. Static credential authority remains unchanged. Issuer
-reachability is outside the serving request path. The profile boundary and
-applied-policy ownership are described in
+reachability is outside the serving request path. Why the
+credential carries no permissions is in
 [Identity credentials and applied policy authorization](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md).
 
 `GET /graphs/discovery` accepts only the verified identity profile and returns IDs and display names for every graph in the current
@@ -713,9 +711,9 @@ replacement, cleanup or replay. Schema activation has a narrower proof: it
 retains the same engine and immutable read-tail owners, finishes interfering
 writers/controls, and never reclaims old inputs. Native accepted-I/O settlement,
 protected completion capacity, generic engine reuse and a process-RSS bound
-remain unqualified. The accepted
-[Owned server operations](../rfcs/2026-09-30-owned-server-operations.md) decision
-owns this boundary and its evidence; the [workload module](../../crates/omnigraph-server/src/workload.rs)
+remain unqualified. Why the server owns
+an admitted write is in
+[Owned server operations](../rfcs/2026-09-30-owned-server-operations.md); the [workload module](../../crates/omnigraph-server/src/workload.rs)
 owns admission limits.
 
 ### Public embedding APIs
@@ -833,7 +831,7 @@ The server reads no provider secret and performs no request-time network calls.
 An external publisher refreshes a bounded, revisioned snapshot; local checks
 run every five seconds and access refuses at the original 300-second snapshot
 or token expiry. The exact format and limits are in
-[Identity credentials and applied policy authorization](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients).
+[identity trust files](../user/operations/identity-trust-files.md#oidc-identity-admission).
 
 The server mounts `/mcp` whenever it has a bearer credential source: static
 tokens, signed data tokens or OIDC. OIDC additionally enables

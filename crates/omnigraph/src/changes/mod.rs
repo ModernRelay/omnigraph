@@ -1,6 +1,7 @@
 pub(crate) mod candidate_scan;
 pub(crate) mod enumerate;
 pub(crate) mod feed;
+pub(crate) mod fingerprint;
 pub mod model;
 pub(crate) mod row_compare;
 pub(crate) mod row_identity;

@@ -34,7 +34,7 @@ use crate::helpers::{
 // ── (A) The internal-table LOCK — the acceptance test for step 2 (compaction) ──
 //
 // The `__manifest` scan on a write must be O(1) in commit-history depth **on a
-// compacted graph**. Graph lineage lives in `__manifest` (RFC-013 Phase 7 — the
+// compacted graph**. Graph lineage lives in `__manifest` (RFC-013 — the
 // `_graph_commits`/`_graph_commit_actors` tables are retired), so the manifest scan
 // also covers the lineage and actor rows the authenticated write path appends.
 // Without internal-table compaction these scans are O(fragments) and grow forever;
@@ -485,7 +485,7 @@ async fn branch_claim_adds_no_request_to_a_write() {
 /// documented ceiling. Fails the moment a change *adds* a round-trip on the write
 /// path — the "no new round-trip" guard.
 ///
-/// Two folds keep the count low: RFC-013 Phase 7 put the `graph_commit` +
+/// Two folds keep the count low: RFC-013 put the `graph_commit` +
 /// `graph_head` rows in the same publish merge-insert (no extra `__manifest`
 /// write/scan per commit), and RFC-013 P2 collapsed the publish path's FOUR
 /// `__manifest` scans (table locations + version entries + tombstones + a
@@ -917,7 +917,7 @@ async fn load_csv_reuses_endpoint_reads_and_falls_back_under_a_small_pool() {
         let source_dir = tempfile::tempdir().unwrap();
         let csv_path = source_dir.path().join("knows.csv");
         std::fs::write(&csv_path, "from,to\nAlice,Bob\nBob,Alice\n").unwrap();
-        for mode in [LoadMode::Overwrite, LoadMode::Append, LoadMode::Merge] {
+        for mode in [LoadMode::Overwrite, LoadMode::Append, LoadMode::Replace] {
             let mut counts = Vec::new();
             for budget in [3 * 1024 * 1024, 150 * 1024 * 1024] {
                 let policy = ExternalBlobPolicy::allow(vec![

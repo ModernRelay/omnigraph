@@ -100,9 +100,8 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
             catalogue: false,
         },
         Command::Init(_)
-        | Command::Upgrade(_)
         | Command::Schema {
-            command: SchemaCommand::Apply { .. } | SchemaCommand::UpgradeSystemColumns { .. },
+            command: SchemaCommand::Apply { .. },
         } => Standalone,
         Command::Schema {
             command: SchemaCommand::Plan { .. },
@@ -145,8 +144,7 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
             | ClusterCommand::Apply { .. }
             | ClusterCommand::Status { .. } => Deployment,
             ClusterCommand::Observe { .. }
-            | ClusterCommand::ForceUnlock { .. }
-            | ClusterCommand::UpgradeLedger { .. } => Root,
+            | ClusterCommand::ForceUnlock { .. } => Root,
             ClusterCommand::Create { .. } | ClusterCommand::List { .. } => ManagedAccount,
             ClusterCommand::Members { .. }
             | ClusterCommand::Pull { .. }
@@ -178,13 +176,11 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
         Command::Target {
             command: TargetCommand::Refresh { .. },
         } => ManagedCluster,
-        Command::Config {
-            command: crate::commands::targets::ConfigCommand::RecoverOperations { .. },
-        } => ManagedAccount,
         Command::Target { .. }
         | Command::Config { .. }
         | Command::Embed(_)
         | Command::Skill { .. }
+        | Command::Formats { .. }
         | Command::Version { .. } => Local,
     }
 }
@@ -207,8 +203,7 @@ pub(crate) fn admits_inline_s3_root(command: &Command) -> bool {
             command: ClusterCommand::Plan { .. }
                 | ClusterCommand::Apply { .. }
                 | ClusterCommand::Status { .. }
-                | ClusterCommand::ForceUnlock { .. }
-                | ClusterCommand::UpgradeLedger { .. },
+                | ClusterCommand::ForceUnlock { .. },
         } | Command::Optimize(_)
             | Command::Index { .. }
             | Command::Cleanup(_)
@@ -260,7 +255,7 @@ pub(crate) fn admits_inline_s3_graph(command: &Command) -> bool {
 /// The commands that open a direct graph as a shallow clone under `--base`:
 /// the reads and writes the embedded client serves. Maintenance, schema
 /// changes and deployment keep the one root they are given, since what a
-/// `cleanup`, an `optimize` or an upgrade leaves in a clone root is not
+/// a `cleanup` or an `optimize` leaves in a clone root is not
 /// defined. Under an `s3://` base these commands name the clone's `s3://`
 /// prefix inline (`scope::resolve`), the pair `open_clone` puts on one
 /// endpoint, where a registered direct target admits `file://` only.
@@ -312,15 +307,6 @@ pub(crate) fn guard_addressing(cli: &Cli) -> Result<()> {
         && (cli.target.is_some() == cli.profile.is_some())
     {
         bail!("credentials requires exactly one explicit --profile or --target");
-    }
-    if matches!(
-        cli.command,
-        Command::Config {
-            command: crate::commands::targets::ConfigCommand::RecoverOperations { .. }
-        }
-    ) && cli.profile.is_none()
-    {
-        bail!("operation recovery requires explicit --profile");
     }
     if matches!(
         cli.command,
@@ -410,17 +396,13 @@ fn accepts_actor(command: &Command) -> bool {
         },
         Command::Schema { command } => match command {
             SchemaCommand::Apply { .. } => true,
-            SchemaCommand::Plan { .. }
-            | SchemaCommand::Show { .. }
-            | SchemaCommand::UpgradeSystemColumns { .. } => false,
+            SchemaCommand::Plan { .. } | SchemaCommand::Show { .. } => false,
         },
         Command::Cluster { command } => match command {
-            // Plan checks the intended actor; apply and upgrade attribute it.
+            // Plan checks the intended actor; apply attributes it.
             // A served plan or apply asserts it; validate_target refuses
             // --as on managed targets.
-            ClusterCommand::Plan { .. }
-            | ClusterCommand::Apply { .. }
-            | ClusterCommand::UpgradeLedger { .. } => true,
+            ClusterCommand::Plan { .. } | ClusterCommand::Apply { .. } => true,
             ClusterCommand::Validate { .. }
             | ClusterCommand::Status { .. }
             | ClusterCommand::Observe { .. }
@@ -451,7 +433,6 @@ fn accepts_actor(command: &Command) -> bool {
         | Command::Policy { .. }
         | Command::Organization { .. }
         | Command::Init(_)
-        | Command::Upgrade(_)
         | Command::Lint(_)
         | Command::Alias(_)
         | Command::Embed(_)
@@ -462,6 +443,7 @@ fn accepts_actor(command: &Command) -> bool {
         | Command::Credential { .. }
         | Command::Studio(_)
         | Command::Skill { .. }
+        | Command::Formats { .. }
         | Command::Version { .. } => false,
     }
 }
@@ -676,9 +658,7 @@ pub(crate) fn validate_target(
                     bail!("--wait requires a server or managed target");
                 }
             }
-            ClusterCommand::ForceUnlock { .. } | ClusterCommand::UpgradeLedger { .. }
-                if !target.is_explicit() =>
-            {
+            ClusterCommand::ForceUnlock { .. } if !target.is_explicit() => {
                 bail!("recovery effects require explicit --target")
             }
             _ => {}
@@ -689,6 +669,7 @@ pub(crate) fn validate_target(
 
 pub(crate) fn command_label(cmd: &Command) -> &'static str {
     match cmd {
+        Command::Formats { .. } => "formats",
         Command::Version { .. } => "version",
         Command::Login { .. } => "login",
         Command::Logout { .. } => "logout",
@@ -717,7 +698,6 @@ pub(crate) fn command_label(cmd: &Command) -> &'static str {
             SchemaCommand::Plan { .. } => "schema plan",
             SchemaCommand::Apply { .. } => "schema apply",
             SchemaCommand::Show { .. } => "schema show",
-            SchemaCommand::UpgradeSystemColumns { .. } => "schema upgrade-system-columns",
         },
         Command::Lint(_) => "lint",
         Command::Queries { command } => match command {
@@ -749,7 +729,6 @@ pub(crate) fn command_label(cmd: &Command) -> &'static str {
         Command::Mutate(_) => "mutate",
         Command::Alias(_) => "alias",
         Command::Policy { .. } => "policy",
-        Command::Upgrade(_) => "upgrade",
         Command::Optimize(_) => "optimize",
         Command::Index { command } => match command {
             IndexCommand::Build(_) => "index build",
@@ -860,10 +839,8 @@ mod tests {
             (&["schema", "apply", "--schema", "s.pg"], true),
             (&["schema", "plan", "--schema", "s.pg"], false),
             (&["schema", "show"], false),
-            (&["schema", "upgrade-system-columns"], false),
             (&["cluster", "plan"], true),
             (&["cluster", "apply"], true),
-            (&["cluster", "upgrade-ledger", "--writers-stopped"], true),
             (&["cluster", "validate"], false),
             (&["cluster", "status"], false),
             (&["cluster", "observe"], false),

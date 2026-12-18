@@ -95,7 +95,7 @@ fn coverage_requires_every_endpoint_and_every_candidate_to_be_complete() {
 
 /// GQT cannot omit fields from an accepted saved-plan envelope.
 #[test]
-fn bound_expand_coverage_defaults_only_missing_provenance_to_legacy() {
+fn bound_expand_coverage_requires_pinned_provenance() {
     let op = ir(
         vec![scan("a"), expand("a", "b", vec![])],
         vec![prop("b", "slug")],
@@ -139,35 +139,17 @@ fn bound_expand_coverage_defaults_only_missing_provenance_to_legacy() {
         }
     }
     for coverage in [IndexCoverage::Indexed, IndexCoverage::Degraded] {
-        for (provenance, expected) in [
-            (None, CoverageProvenance::LegacyAssumed),
-            (Some("legacy_assumed"), CoverageProvenance::LegacyAssumed),
-            (
-                Some("pinned_index_facts"),
-                CoverageProvenance::PinnedIndexFacts,
-            ),
-        ] {
+        for provenance in [None, Some("legacy_assumed"), Some("future_provenance")] {
             let mut bytes = encoded.clone();
             edit(&mut bytes, coverage, provenance);
-            let decoded: omnigraph_planner::BoundPlan = serde_json::from_value(bytes).unwrap();
-            assert_eq!(expand_inputs(&decoded.plan).coverage, coverage);
-            assert_eq!(expand_inputs(&decoded.plan).coverage_provenance, expected);
-            assert_eq!(
-                serde_json::from_value::<omnigraph_planner::BoundPlan>(
-                    serde_json::to_value(&decoded).unwrap()
-                )
-                .unwrap(),
-                decoded
-            );
+            assert!(serde_json::from_value::<omnigraph_planner::BoundPlan>(bytes).is_err());
         }
+        let mut bytes = encoded.clone();
+        edit(&mut bytes, coverage, Some("pinned_index_facts"));
+        let decoded: omnigraph_planner::BoundPlan = serde_json::from_value(bytes.clone()).unwrap();
+        assert_eq!(expand_inputs(&decoded.plan).coverage, coverage);
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), bytes);
     }
-    let mut invalid = encoded;
-    edit(
-        &mut invalid,
-        IndexCoverage::Indexed,
-        Some("future_provenance"),
-    );
-    assert!(serde_json::from_value::<omnigraph_planner::BoundPlan>(invalid).is_err());
 }
 
 #[test]

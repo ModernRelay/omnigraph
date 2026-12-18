@@ -35,6 +35,10 @@ query insert_person($name: String, $age: I32) {
     insert Person { name: $name, age: $age }
 }
 
+query upsert_person($name: String, $age: I32) {
+    upsert Person { name: $name, age: $age }
+}
+
 query add_friend($from: String, $to: String) {
     insert Knows { from: $from, to: $to }
 }
@@ -257,74 +261,30 @@ pub fn is_incarnation_of(name: &str, logical: &str) -> bool {
         })
 }
 
-/// The rows of main's latest version of the `__manifest` `ds` is a handle of,
-/// at or above the branch-row stamp.
+/// Live branch registrations on the latest main manifest.
 pub async fn branch_rows(ds: &lance::Dataset) -> omnigraph_catalog::BranchRows {
-    assert!(
-        omnigraph_catalog::has_branch_rows(ds),
-        "branch rows are read at or above the branch-row stamp"
-    );
     let latest = ds.latest_version_id().await.unwrap();
     let main = ds.checkout_version(latest).await.unwrap();
     omnigraph_catalog::BranchRows::decode(main.manifest()).unwrap()
 }
 
-/// The lifetime identifier of the live LOGICAL branch: from its row at or
-/// above the branch-row stamp, from its native ref below it; `None` when the
-/// branch is not live.
+/// The lifetime identifier of the live logical branch.
 pub async fn branch_identifier_for(
     ds: &lance::Dataset,
     logical: &str,
 ) -> Option<lance::dataset::refs::BranchIdentifier> {
-    if omnigraph_catalog::has_branch_rows(ds) {
-        return branch_rows(ds)
-            .await
-            .by_logical(logical)
-            .map(|row| row.identifier.clone());
-    }
-    let native = native_ref_for(ds, logical).await?;
-    Some(ds.branches().get(&native).await.unwrap().identifier)
+    branch_rows(ds)
+        .await
+        .by_logical(logical)
+        .map(|row| row.identifier.clone())
 }
 
-/// The live native name of the LOGICAL branch on the `__manifest` `ds` is a
-/// handle of: at or above the branch-row stamp the live row of main's latest
-/// version, below it the ULID-suffixed native ref when one exists, else the
-/// bare (legacy) name if present; `None` when the branch is not live. More
-/// than one listed incarnation is a fixture bug — fail loudly rather than
-/// pick one.
+/// The native name registered for the live logical branch.
 pub async fn native_ref_for(ds: &lance::Dataset, logical: &str) -> Option<String> {
-    if omnigraph_catalog::has_branch_rows(ds) {
-        let latest = ds.latest_version_id().await.unwrap();
-        let main = ds.checkout_version(latest).await.unwrap();
-        return omnigraph_catalog::BranchRows::decode(main.manifest())
-            .unwrap()
-            .by_logical(logical)
-            .map(|row| row.native.clone());
-    }
-    let branches = ds.list_branches().await.unwrap();
-    let mut lives = Vec::new();
-    for (name, contents) in branches {
-        if let Some(marker) = contents.metadata.get("omnigraph.retired_manifest_branch") {
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Retirement {
-                version: u32,
-                native_branch: String,
-                identifier: lance::dataset::refs::BranchIdentifier,
-            }
-            let retirement: Retirement = serde_json::from_str(marker).unwrap();
-            assert_eq!(retirement.version, 1);
-            assert_eq!(retirement.native_branch, name);
-            assert_eq!(retirement.identifier, contents.identifier);
-        } else if is_incarnation_of(&name, logical) {
-            lives.push(name);
-        }
-    }
-    assert!(
-        lives.len() <= 1,
-        "ambiguous incarnations for logical branch '{logical}': {lives:?}"
-    );
-    lives.pop()
+    branch_rows(ds)
+        .await
+        .by_logical(logical)
+        .map(|row| row.native.clone())
 }
 
 /// Check the naming shape of an already selected published table ref.
@@ -406,7 +366,6 @@ pub async fn init_and_load_at(uri: &str, schema: &str) -> Session {
     db
 }
 
-/// Read all rows from a sub-table by table_key.
 pub async fn read_table(db: &Omnigraph, table_key: &str) -> Vec<RecordBatch> {
     let snap = snapshot_main(db).await.unwrap();
     let ds = snap.open_dataset(table_key).await.unwrap();
@@ -457,7 +416,6 @@ pub async fn assert_stable_property_markers(db: &Omnigraph, table_key: &str) {
     }
 }
 
-/// Read all rows from a branch-local sub-table by table_key.
 pub async fn read_table_branch(db: &Omnigraph, branch: &str, table_key: &str) -> Vec<RecordBatch> {
     let snap = snapshot_branch(db, branch).await.unwrap();
     let ds = snap.open_dataset(table_key).await.unwrap();
@@ -470,14 +428,12 @@ pub async fn read_table_branch(db: &Omnigraph, branch: &str, table_key: &str) ->
         .unwrap()
 }
 
-/// Count rows in a sub-table.
 pub async fn count_rows(db: &Omnigraph, table_key: &str) -> usize {
     let snap = snapshot_main(db).await.unwrap();
     let ds = snap.open_dataset(table_key).await.unwrap();
     ds.count_rows(None).await.unwrap()
 }
 
-/// Count rows in a branch-local sub-table.
 pub async fn count_rows_branch(db: &Omnigraph, branch: &str, table_key: &str) -> usize {
     let snap = snapshot_branch(db, branch).await.unwrap();
     let ds = snap.open_dataset(table_key).await.unwrap();
@@ -563,14 +519,14 @@ pub async fn mutate_branch(
     db.mutate(branch, query_source, query_name, params).await
 }
 
-/// Advance the manifest version `n` times (one commit per insert), building
-/// deep commit history for cost-budget tests (history depth, not row count).
+/// Advance the manifest version `n` times. Repeated calls intentionally reuse
+/// the same keys so cost tests can grow history independently of row count.
 pub async fn commit_many(db: &Session, n: usize) {
     for i in 0..n {
         mutate_main(
             db,
             MUTATION_QUERIES,
-            "insert_person",
+            "upsert_person",
             &mixed_params(&[("$name", &format!("commit_many_{i}"))], &[("$age", 30)]),
         )
         .await
@@ -585,7 +541,7 @@ pub async fn commit_many_as(db: &Session, n: usize, actor: &str) {
         db.mutate_as(
             "main",
             MUTATION_QUERIES,
-            "insert_person",
+            "upsert_person",
             &mixed_params(
                 &[("$name", &format!("commit_many_as_{i}"))],
                 &[("$age", 30)],
@@ -625,6 +581,23 @@ pub async fn sync_named_branch(db: &Omnigraph, branch: &str) -> Result<()> {
 
 pub async fn snapshot_id(db: &Omnigraph, branch: &str) -> Result<SnapshotId> {
     db.resolve_snapshot(branch).await
+}
+
+/// Compare a potentially warmed handle with a fresh reader at the same stable head.
+pub async fn checked_fingerprint(db: &Omnigraph, branch: &str) -> omnigraph::db::GraphFingerprint {
+    let report = db.fingerprint(ReadTarget::branch(branch)).await.unwrap();
+    let cold = Box::pin(Omnigraph::open(db.uri())).await.unwrap();
+    assert_eq!(report.algorithm, "og-logical-v1");
+    assert_eq!(report.branch.as_ref().unwrap().name, branch);
+    assert_eq!(
+        report.commit_id,
+        Box::pin(snapshot_id(&cold, branch)).await.unwrap().as_str()
+    );
+    assert_eq!(
+        report,
+        cold.fingerprint(ReadTarget::branch(branch)).await.unwrap()
+    );
+    report
 }
 
 /// One change of a graph diff flattened for assertions: the entity's kind,
@@ -747,7 +720,6 @@ pub async fn lance_delete_inline(ds: &mut lance::Dataset, filter: &str) -> usize
     result.num_deleted_rows as usize
 }
 
-/// Build a ParamMap from string key-value pairs.
 pub fn params(pairs: &[(&str, &str)]) -> ParamMap {
     pairs
         .iter()
@@ -769,7 +741,6 @@ pub fn int_params(pairs: &[(&str, i64)]) -> ParamMap {
         .collect()
 }
 
-/// Build a ParamMap from mixed string + integer pairs.
 pub fn mixed_params(str_pairs: &[(&str, &str)], int_pairs: &[(&str, i64)]) -> ParamMap {
     let mut map = params(str_pairs);
     for (k, v) in int_pairs {
@@ -779,7 +750,6 @@ pub fn mixed_params(str_pairs: &[(&str, &str)], int_pairs: &[(&str, i64)]) -> Pa
     map
 }
 
-/// Build a ParamMap with a single vector parameter.
 pub fn vector_param(name: &str, values: &[f32]) -> ParamMap {
     let key = name.strip_prefix('$').unwrap_or(name).to_string();
     let lit = Literal::List(values.iter().map(|v| Literal::Float(*v as f64)).collect());
@@ -788,7 +758,6 @@ pub fn vector_param(name: &str, values: &[f32]) -> ParamMap {
     map
 }
 
-/// Build a ParamMap with two vector params.
 pub fn two_vector_params(name1: &str, vals1: &[f32], name2: &str, vals2: &[f32]) -> ParamMap {
     let mut map = vector_param(name1, vals1);
     let key = name2.strip_prefix('$').unwrap_or(name2).to_string();
@@ -797,7 +766,6 @@ pub fn two_vector_params(name1: &str, vals1: &[f32], name2: &str, vals2: &[f32])
     map
 }
 
-/// Build a ParamMap with a vector param and a string param.
 pub fn vector_and_string_params(
     vec_name: &str,
     vec_values: &[f32],
@@ -816,7 +784,7 @@ pub fn vector_and_string_params(
 /// HEAD-ahead-of-manifest drift scenarios.
 ///
 /// This mirrors the body of the engine's inline-commit
-/// `TableStore::append_batch` (which is `pub(crate)` after MR-854) —
+/// `TableStore::append_batch` (which is `pub(crate)`) —
 /// kept here as a test helper because integration tests need to
 /// simulate drift without depending on the demoted crate-internal API.
 pub async fn lance_append_inline(ds: &mut lance::Dataset, batch: RecordBatch) {

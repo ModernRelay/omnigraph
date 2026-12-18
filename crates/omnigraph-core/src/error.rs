@@ -288,9 +288,6 @@ fn format_key_conflict(type_key: &str) -> String {
 pub enum BranchStartRefusal {
     /// The commit was written under another accepted schema than the graph's.
     SchemaChanged,
-    /// The commit's `__manifest` version predates the storage upgrade; this
-    /// build reads it only through the legacy history.
-    EarlierStorageFormat,
     /// The branch incarnation that wrote the commit was deleted: its name
     /// names no branch now, or a later branch created under the same name.
     BranchDeleted { branch: String },
@@ -316,9 +313,6 @@ fn format_branch_start_refusal(graph_commit_id: &str, reason: &BranchStartRefusa
     let why = match reason {
         BranchStartRefusal::SchemaChanged => "it was written under an earlier schema; start the \
              branch at a commit written under the current schema"
-            .to_string(),
-        BranchStartRefusal::EarlierStorageFormat => "it was written before the storage upgrade; \
-             start the branch at a commit written after it"
             .to_string(),
         BranchStartRefusal::BranchDeleted { branch } => format!(
             "branch '{branch}', which wrote it, was deleted; start the branch at a commit of a \
@@ -587,7 +581,7 @@ pub enum OmniError {
         current_etag.as_deref().unwrap_or("<none>")
     )]
     BlobWritePreconditionFailed { current_etag: Option<String> },
-    /// Engine-layer policy enforcement (MR-722). Wraps either a policy
+    /// Engine-layer policy enforcement. Wraps either a policy
     /// denial ("you can't do that") or a policy-evaluation failure
     /// ("the policy engine itself blew up"). The HTTP layer maps
     /// denials to 403 and evaluation failures to 500; CLI and embedded

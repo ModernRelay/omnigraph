@@ -1,7 +1,6 @@
 //! Arguments for graph loads, exports and Blob transfers.
 use clap::{Args, Subcommand, ValueEnum};
 use omnigraph::loader::LoadMode;
-use serde::Serialize;
 use std::path::PathBuf;
 
 #[derive(Debug, Args)]
@@ -15,10 +14,12 @@ pub(crate) struct LoadArgs {
     /// Without this flag a missing branch is an error, never a fork.
     #[arg(long)]
     pub(crate) from: Option<String>,
-    /// How existing entities are handled: overwrite | append | merge.
-    /// Required — overwrite is destructive, so there is no default.
+    /// Choose a mode even for --check. `append` refuses existing entities.
+    /// `replace` writes complete entities and clears omitted nullable properties.
+    /// `upsert` requires @key and keeps omitted properties on a match.
+    /// `overwrite` replaces all entities of each supplied type.
     #[arg(long)]
-    pub(crate) mode: CliLoadMode,
+    pub(crate) mode: LoadMode,
     /// Session setting for this invocation (repeatable): `name=value` in
     /// GQ spelling, e.g. `--set stage_write_concurrency=8`. Embedded
     /// stores only: no served load route carries a `settings` field.
@@ -190,31 +191,4 @@ pub(crate) enum BlobCommand {
         #[arg(long)]
         json: bool,
     },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CliLoadMode {
-    Overwrite,
-    Append,
-    Merge,
-}
-
-impl From<CliLoadMode> for LoadMode {
-    fn from(value: CliLoadMode) -> Self {
-        match value {
-            CliLoadMode::Overwrite => LoadMode::Overwrite,
-            CliLoadMode::Append => LoadMode::Append,
-            CliLoadMode::Merge => LoadMode::Merge,
-        }
-    }
-}
-impl CliLoadMode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            CliLoadMode::Overwrite => "overwrite",
-            CliLoadMode::Append => "append",
-            CliLoadMode::Merge => "merge",
-        }
-    }
 }

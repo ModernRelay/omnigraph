@@ -164,8 +164,7 @@ impl IndexRemedy {
     }
 }
 
-/// How many indexes are in each state: the one tally every surface (`/readyz`,
-/// `upgrade --check`) derives from a report.
+/// Shared index state counts for readiness and operator reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexStateCounts {
     pub current: u64,
@@ -297,7 +296,6 @@ impl UnsupportedIndex {
     }
 }
 
-/// One declared index of a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DeclaredIndex {
     /// The public name: a declared property, the comma-joined properties of a
@@ -405,7 +403,6 @@ pub(super) fn logical_index_property(catalog: &Catalog, column: &str) -> String 
     }
 }
 
-/// Whether `segment` is one of the declared `kind`'s segments.
 fn is_segment_of_kind(kind: BuiltIndexKind, segment: &IndexMetadata) -> bool {
     match kind {
         BuiltIndexKind::Btree => crate::dataset_index::is_btree_details(segment),
@@ -755,7 +752,6 @@ pub struct IndexBuildResult {
     pub pending: Vec<PendingIndex>,
 }
 
-/// One index an index build published.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltIndex {
     pub type_key: String,
@@ -1410,7 +1406,6 @@ async fn maintain_indices_for_branch(
     })
 }
 
-/// The columns whose full-text index `specs` build whole.
 fn full_text_columns(specs: &[crate::storage_layer::IndexBuildSpec]) -> Vec<&str> {
     specs
         .iter()
@@ -1516,7 +1511,7 @@ pub(crate) fn declared_full_text_columns(catalog: &Catalog, table_key: &str) -> 
 /// that stages nothing) and by the vector build arm (so
 /// vector staging is only attempted when it can succeed, keeping genuine
 /// build errors fatal instead of swallowed as pending). If index params
-/// become size-aware (dev-graph iss-687), this threshold moves with them.
+/// become size-aware, this threshold moves with them.
 async fn vector_column_trainable(
     db: &Omnigraph,
     ds: &SnapshotHandle,
@@ -1616,13 +1611,13 @@ async fn plan_full_text_rebuild(
     // rebuilt. Validate the unfiltered manifest before accepting that view.
     for index in &raw_indexes {
         if index.index_details.is_none() {
-            // Supported engine-created v6 indexes (Lance 9/10) carry kind
+            // Engine-created indexes carry kind
             // metadata. Older/external unknown-kind artifacts are outside this
             // automatic rebuild: guessing from a text declaration could drop a
             // BTREE companion instead of replacing full-text postings.
             return Err(OmniError::manifest(format!(
                 "cannot rebuild full-text indexes on {}: index '{}' has no index-kind \
-                 metadata, outside the supported automatic upgrade; see \
+                 metadata, outside the supported automatic rebuild. See \
                  docs/user/operations/upgrade.md#unsupported-index-inventory for a controlled \
                  export/import rebuild; no indexes were published",
                 dataset_subject(table_key),

@@ -1,8 +1,10 @@
-//! Public output/diagnostic types and internal state/sidecar/approval
+//! Public output/diagnostic types and internal state/approval
 //! models (moved verbatim from lib.rs in the modularization).
 
 use super::*;
 pub(crate) use crate::state_lock::StateLockFile;
+#[cfg(test)]
+pub(crate) use omnigraph_formats::cluster::ledger::STAMPED as STAMPED_LEDGER_VERSION;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -243,7 +245,7 @@ pub struct PlanChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_change: Option<PlanMetadataChange>,
     /// For schema updates: the engine's migration plan against the live
-    /// graph (RFC-004 §D7's data-aware preview). Absent when the preview is
+    /// graph (RFC 0004). Absent when the preview is
     /// unavailable (error `schema_preview_unavailable`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub migration: Option<SchemaMigrationPlan>,
@@ -486,7 +488,7 @@ impl From<ExternalBlobScopeConfig> for omnigraph::ExternalBlobExecutionScope {
     }
 }
 
-/// A named cluster embedding provider profile (RFC-012 Phase 5). `kind`/`base_url`/
+/// A named cluster embedding provider profile (RFC-012). `kind`/`base_url`/
 /// `model` default exactly as the engine's `EmbeddingConfig::from_env` does.
 /// `api_key`, when required, must be a `${NAME}` env reference resolved at
 /// serving boot, never an inline secret.
@@ -603,12 +605,6 @@ pub(crate) struct PolicyConfig {
     pub(crate) applies_to: Vec<String>,
 }
 
-/// Current writable format: admission stamps and per-creation graph roots,
-/// each recorded by name. v4 recorded each root's location under the same
-/// field, so the two take different versions: a build refuses the other's
-/// ledger before it changes it.
-pub(crate) const STAMPED_LEDGER_VERSION: u32 = 5;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AdmissionStamp {
@@ -629,7 +625,6 @@ impl AdmissionStamp {
     }
 }
 
-// Historical audit sections survive explicit v1 conversion as data only.
 // No approval or recovery sidecar authorizes a deployment operation.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -726,42 +721,6 @@ impl ClusterState {
     pub(crate) fn outstanding_deployment_id(&self) -> Option<&str> {
         self.outstanding.as_ref().map(|pending| pending.id.as_str())
     }
-}
-
-/// Recovery-intent record for a graph-moving apply operation (RFC-004 §D2).
-/// Written under the state lock before the engine call that can create or
-/// move a graph manifest; deleted only after the cluster state CAS that
-/// records the outcome lands. The sweep (§D3) classifies survivors.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RecoverySidecar {
-    pub(crate) schema_version: u32,
-    pub(crate) operation_id: String,
-    pub(crate) started_at: String,
-    #[serde(default)]
-    pub(crate) actor: Option<String>,
-    pub(crate) kind: RecoverySidecarKind,
-    pub(crate) graph_id: String,
-    pub(crate) graph_uri: String,
-    #[serde(default)]
-    pub(crate) observed_manifest_version: Option<u64>,
-    #[serde(default)]
-    pub(crate) expected_manifest_version: Option<u64>,
-    pub(crate) desired_schema_digest: String,
-    #[serde(default)]
-    pub(crate) state_cas_base: Option<String>,
-    /// For graph_delete: the approval this operation consumes; lets a sweep
-    /// roll-forward consume it too.
-    #[serde(default)]
-    pub(crate) approval_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RecoverySidecarKind {
-    GraphCreate,
-    SchemaApply,
-    GraphDelete,
 }
 
 #[cfg(test)]

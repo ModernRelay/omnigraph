@@ -34,7 +34,6 @@ use crate::exec::staging::MutationStaging;
 use crate::loader::STAGED_WRITE_INPUT_BYTES_RESOURCE;
 use crate::table_store::{OverwriteChunk, overwrite_chunk_rows, write_batch_bytes};
 
-/// The `staged_rows` metric: the rows the sink staged.
 pub(crate) const STAGED_ROWS: &str = "staged_rows";
 
 pub(crate) struct LanceFragmentSink {

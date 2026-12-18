@@ -178,13 +178,13 @@ Review and merge use the existing branch operations and their separate
 permissions; a load does not merge its target branch.
 
 One managed load accepts at most **32 MiB (33,554,432 bytes)** of input. The
-CLI checks this before sending the request. Incremental `append` and `merge`
+CLI checks this before sending the request. Incremental `append`, `upsert` and `replace`
 also retain the engine's **8,192 rows and 32 MiB per keyed table** bounds, plus
 **32 MiB across retained keyed batches** and a separate parsed-payload estimate
 across types. Strict loads check projected in-memory size too. The NDJSON byte
 bound does not prove that a batch fits those
 [engine limits](../mutations/index.md#limits-and-conflicts).
-Split prepared `append` and `merge` inputs into suitable batches, preserving
+Split prepared `append`, `upsert` and `replace` inputs into suitable batches, preserving
 endpoint dependencies and recording each batch's returned commit. Blob values carry
 their own [limits](../blobs.md#limits).
 
@@ -198,7 +198,7 @@ the same allowance. No setting changes it. An overwrite cannot be split; a
 delete can be split into several commits.
 
 The server allows **30 seconds by default** to receive the entire request
-body ([server settings](../deployment.md)). Use smaller `append` or `merge`
+body ([server settings](../deployment.md)). Use smaller `append`, `upsert` or `replace`
 batches if uploads approach this deadline. When the server returns HTTP 408
 with `request_timeout` and confirms `effects: none`, `action: retry`, the
 CLI retries the identical batch up to twice with backoff. Attempts and

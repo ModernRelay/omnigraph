@@ -15,7 +15,6 @@ use super::wire::{INVALID_PARAMS, refusal_data};
 
 /// The resource that lists the server's graphs.
 const GRAPHS_RESOURCE: &str = "omnigraph://graphs";
-/// The prefix of a resource that names one graph.
 const GRAPH_RESOURCE_PREFIX: &str = "omnigraph://graphs/";
 /// The tool that lists the server's graphs.
 const GRAPHS_TOOL: &str = "graphs";

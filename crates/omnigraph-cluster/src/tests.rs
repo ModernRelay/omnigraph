@@ -3,6 +3,9 @@
 //! (cluster.yaml/JSON bodies) are content, not formatting.
 #![allow(clippy::all)]
 
+#[path = "tests/format_coverage.rs"]
+mod format_coverage;
+
 use std::fs;
 use std::path::Path;
 
@@ -954,7 +957,7 @@ fn serving_quarantines_applied_policies_overlapping_storage_root() {
         )
     };
     let state: ClusterState = serde_json::from_value(json!({
-        "version": 1,
+        "version": types::STAMPED_LEDGER_VERSION,
         "state_revision": 1,
         "applied_revision": {
             "resources": {
@@ -1410,38 +1413,19 @@ policies:
 #[tokio::test]
 async fn existing_state_plans_update_and_delete_deterministically() {
     let dir = fixture();
-    let first = plan_config_dir(dir.path()).await;
-    let state_dir = dir.path().join("__cluster");
-    fs::create_dir_all(&state_dir).unwrap();
-    fs::write(
-        state_dir.join("state.json"),
-        serde_json::to_string_pretty(&json!({
-            "version": 1,
-            "applied_revision": {
-                "config_digest": "old",
-                "resources": {
-                    "graph.knowledge": { "digest": first.resource_digests["graph.knowledge"] },
-                    "policy.old": { "digest": "abc" },
-                    "schema.knowledge": { "digest": "old-schema" }
-                }
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let out = plan_config_dir(dir.path()).await;
-    assert!(!out.ok);
-    assert!(
-        out.diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "ledger_upgrade_required")
+    fs::write(dir.path().join("base.policy.yaml"), IDENTITY_GRAPH_POLICY).unwrap();
+    let config = dir.path().join(CLUSTER_CONFIG_FILE);
+    let desired = fs::read_to_string(&config).unwrap();
+    let prior = desired.replace("  base:", "  old:").replace(
+        "    queries:\n      find_person:\n        file: ./people.gq\n",
+        "",
     );
-    assert!(
-        out.changes
-            .iter()
-            .all(|change| change.disposition == Some(ApplyDisposition::Blocked))
-    );
+    fs::write(&config, prior).unwrap();
+    Box::pin(apply_identity_fixture(dir.path())).await;
+    fs::write(&config, desired).unwrap();
+    expand_identity_schema(dir.path());
+    let out = plan_config_dir_as(dir.path(), Some("principal:owner".into())).await;
+    assert!(out.ok, "{:?}", out.diagnostics);
     let rendered: Vec<_> = out
         .changes
         .iter()
@@ -1450,6 +1434,7 @@ async fn existing_state_plans_update_and_delete_deterministically() {
     assert_eq!(
         rendered,
         vec![
+            ("graph.knowledge", &PlanOperation::Update),
             ("policy.base", &PlanOperation::Create),
             ("policy.old", &PlanOperation::Delete),
             ("query.knowledge.find_person", &PlanOperation::Create),
@@ -1459,71 +1444,82 @@ async fn existing_state_plans_update_and_delete_deterministically() {
 }
 
 #[tokio::test]
-async fn legacy_state_reports_original_revision_but_refuses_deployment_planning() {
+async fn noncurrent_ledgers_refuse_inspection_and_deployment_without_writes() {
     let dir = fixture();
-    let state_dir = dir.path().join(CLUSTER_STATE_DIR);
-    fs::create_dir_all(&state_dir).unwrap();
-    fs::write(
-        state_dir.join("state.json"),
-        r#"{
-  "version": 1,
-  "applied_revision": {
-    "config_digest": "old",
-    "resources": {
-      "graph.knowledge": { "digest": "old-graph" }
+    let root = dir.path().to_str().unwrap();
+    let path = dir.path().join(CLUSTER_STATE_FILE);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let caller = DeploymentCaller::storage_owner(None);
+    for version in [1, 2, 3, 4, 6] {
+        // Unknown body fields must not hide the version refusal.
+        let bytes = serde_json::to_vec(&json!({
+            "version": version, "state_revision": 42, "obsolete": true
+        }))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let before = crate::test_support::file_bytes(dir.path());
+        let plan = plan_config_dir(dir.path()).await;
+        let status = status_config_dir(dir.path()).await;
+        let observed = observe_config_dir(dir.path()).await;
+        assert!(!plan.ok && !status.ok && !observed.ok);
+        assert!(plan.changes.is_empty() && observed.resource_statuses.is_empty());
+        for diagnostics in [
+            &plan.diagnostics,
+            &status.diagnostics,
+            &observed.diagnostics,
+        ] {
+            let refusal = diagnostics
+                .iter()
+                .find(|d| d.code == "unsupported_state_version")
+                .unwrap();
+            assert!(
+                refusal
+                    .message
+                    .contains(&format!("cluster.ledger version {version}")),
+                "{refusal:?}"
+            );
+            assert!(refusal.message.contains("reads 5"), "{refusal:?}");
+        }
+        let inspection = deployment_status(root, None, &caller).await.unwrap_err();
+        assert_eq!(inspection.code, "unsupported_state_version");
+        let apply = Box::pin(apply_deployment(dir.path(), None, &caller, |_, _, _| {
+            panic!("noncurrent ledger admitted a deployment")
+        }))
+        .await
+        .unwrap_err();
+        assert_eq!(apply.code, "unsupported_state_version");
+        let serve = acquire_serving_admission(root).await.unwrap_err();
+        assert_eq!(serve[0].code, "unsupported_state_version");
+        assert_eq!(crate::test_support::file_bytes(dir.path()), before);
     }
-  }
-}"#,
-    )
-    .unwrap();
-
-    let out = plan_config_dir(dir.path()).await;
-    assert!(!out.ok);
-    assert!(
-        out.diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code == "ledger_upgrade_required")
-    );
-    assert!(
-        out.changes
-            .iter()
-            .all(|change| change.disposition == Some(ApplyDisposition::Blocked))
-    );
-    assert_eq!(out.state_observations.state_revision, 0);
-    assert!(out.state_observations.state_cas.is_some());
-    assert!(out.changes.iter().any(|change| {
-        change.resource == "graph.knowledge" && change.operation == PlanOperation::Update
-    }));
 }
 
 #[tokio::test]
 async fn extended_state_json_status_surfaces_statuses() {
     let dir = fixture();
-    let state_dir = dir.path().join(CLUSTER_STATE_DIR);
-    fs::create_dir_all(&state_dir).unwrap();
-    let state = r#"{
-  "version": 1,
-  "state_revision": 42,
-  "applied_revision": {
-    "config_digest": "applied-config",
-    "resources": {
-      "graph.knowledge": { "digest": "graph-digest" }
-    }
-  },
-  "resource_statuses": {
-    "graph.knowledge": {
-      "status": "applied",
-      "conditions": ["healthy"],
-      "message": "ready"
-    }
-  },
-  "approval_records": {},
-  "recovery_records": {},
-  "observations": {
-    "graph.knowledge": { "manifest_version": 12 }
-  }
-}"#;
-    fs::write(state_dir.join("state.json"), state).unwrap();
+    write_applyable_state(dir.path());
+    let path = dir.path().join(CLUSTER_STATE_FILE);
+    let mut state = read_state_json(dir.path());
+    let digest = state["applied_revision"]["resources"]["graph.knowledge"]["digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    state["state_revision"] = json!(42);
+    state["resource_statuses"] = json!({
+        "graph.knowledge": {"status":"applied", "conditions":["healthy"], "message":"ready"}
+    });
+    state["observations"] = json!({"graph.knowledge": {"manifest_version":12}});
+    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    let refused = status_config_dir(dir.path()).await;
+    assert!(
+        refused
+            .diagnostics
+            .iter()
+            .any(|error| error.code == "invalid_state")
+    );
+    state["observations"] = json!({"graph.knowledge": {"graph_manifest_version":12}});
+    let state = serde_json::to_string(&state).unwrap();
+    fs::write(path, &state).unwrap();
 
     let out = status_config_dir(dir.path()).await;
     assert!(out.ok, "{:?}", out.diagnostics);
@@ -1537,7 +1533,7 @@ async fn extended_state_json_status_surfaces_statuses() {
         out.resource_digests
             .get("graph.knowledge")
             .map(String::as_str),
-        Some("graph-digest")
+        Some(digest.as_str())
     );
     assert_eq!(
         out.resource_statuses["graph.knowledge"].status,
@@ -1863,34 +1859,10 @@ async fn external_state_backend_plan_rejected() {
 async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
     let dir = fixture();
     let store = ClusterStore::for_config_dir(dir.path()).unwrap();
-    let desired = config::load_desired(dir.path()).desired.unwrap();
-    let mut state = config::initial_import_state(&desired);
+    let mut state =
+        deployment::bootstrap_state(types::AdmissionStamp::first(&Ulid::new().to_string()));
     let mut observations = store.observations();
     let path = dir.path().join(CLUSTER_STATE_FILE);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(
-        &path,
-        format!("{}\n", serde_json::to_string_pretty(&state).unwrap()),
-    )
-    .unwrap();
-    store.read_state(&mut observations).await.unwrap();
-    let legacy = fs::read_to_string(&path).unwrap();
-    assert_eq!(
-        legacy,
-        format!("{}\n", serde_json::to_string_pretty(&state).unwrap())
-    );
-    let stamped_dir = fixture();
-    let store = ClusterStore::for_config_dir(stamped_dir.path()).unwrap();
-    let path = stamped_dir.path().join(CLUSTER_STATE_FILE);
-    let mut observations = store.observations();
-    state.version = types::STAMPED_LEDGER_VERSION;
-    state.admission_stamp = Some(types::AdmissionStamp::first(&Ulid::new().to_string()));
-    state.ledger_id = Some(Ulid::new().to_string());
-    state.next_sequence = Some(1);
-    state.deployment_results = Some(Vec::new());
-    state.applied_revision.result_revision = Some(0);
-    assert!(state.applied_revision.resources.is_empty());
-    state.applied_revision.schema_contracts = Some(BTreeMap::new());
     store
         .write_state(&state, None, &mut observations)
         .await
@@ -1907,6 +1879,60 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
         cas
     );
 
+    // An unknown child must refuse even a stamp-only rewrite. Deliberately
+    // leave both its body and the rest of the parent invalid for this build.
+    for (child, id) in [
+        ("authorization", "cluster.deployment_authorization"),
+        ("create", "graph.prepared_create"),
+        ("intent", "graph.prepared_schema_apply"),
+        ("settlement", "graph.prepared_schema_settlement"),
+    ] {
+        let future = json!({"extra":true, "version":99});
+        let outstanding = if child == "authorization" {
+            json!({"authorization":future})
+        } else {
+            json!({"graphs":{"knowledge":{(child):future}}})
+        };
+        let bytes = serde_json::to_vec(&json!({"version":5,"outstanding":outstanding})).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let refused =
+            acquire_cluster_admission(dir.path().to_str().unwrap(), ClusterAdmissionPurpose::Serve)
+                .await
+                .unwrap_err();
+        assert_eq!(refused.code, "unsupported_state_version");
+        assert!(refused.message.contains(id), "{refused:?}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
+    }
+    // Positional structs must refuse at the probe even when Serde could
+    // otherwise decode the nested body from a sequence.
+    for invalid in [
+        r#"{"version":5,"outstanding":["id","digest",{"version":99},{},0,0]}"#,
+        r#"{"version":5,"outstanding":{"graphs":{"g":[{"version":99}]}}}"#,
+    ] {
+        let refusal = gate::probe_ledger(invalid, gate::SERVE).unwrap_err();
+        assert_eq!(refusal.code, "invalid_state_json", "{invalid}");
+    }
+    for invalid in [
+        r#"{"version":5,"version":6}"#,
+        r#"{"version":5,"outstanding":{"authorization":{"version":99,"version":2}}}"#,
+        r#"{"version":5,"outstanding":{"graphs":{"g":{"intent":{"version":2,"version":99}}}}}"#,
+        r#"{"version":5,"outstanding":{"graphs":{"g":{"intent":{"version":2,"extra":true}}}}}"#,
+        r#"{"version":5,"outstanding":{"graphs":{"g":{},"g":{"intent":{"version":99}}}}}"#,
+        r#"{"version":"5"}"#,
+        r#"{"version":-1}"#,
+        r#"{"version":5.0}"#,
+        r#"{"version":4294967296}"#,
+        r#"{}"#,
+    ] {
+        fs::write(&path, invalid).unwrap();
+        let error = store
+            .read_state(&mut store.observations())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_state_json", "{invalid}");
+    }
+    fs::write(&path, &compact).unwrap();
     for stamp in [
         None,
         Some(types::AdmissionStamp {
@@ -1926,26 +1952,27 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
         );
     }
 
-    let mut invalid = state.clone();
-    invalid.version = 1;
-    assert_eq!(
-        store
+    for version in [1, 2, 3, 4, 6] {
+        let mut invalid = state.clone();
+        invalid.version = version;
+        let error = store
             .write_state(&invalid, cas.as_deref(), &mut observations)
             .await
-            .unwrap_err()
-            .code,
-        "invalid_state_version"
-    );
-    let legacy_state = config::initial_import_state(&desired);
-    assert_eq!(
-        store
-            .write_state(&legacy_state, cas.as_deref(), &mut observations)
+            .unwrap_err();
+        assert_eq!(error.code, "unsupported_state_version");
+        assert_eq!(fs::read_to_string(&path).unwrap(), compact);
+
+        let old = serde_json::to_string(&invalid).unwrap();
+        fs::write(&path, &old).unwrap();
+        let previous_cas = format!("sha256:{}", sha256_hex(old.as_bytes()));
+        let error = store
+            .write_state(&state, Some(&previous_cas), &mut observations)
             .await
-            .unwrap_err()
-            .code,
-        "unsupported_state_version"
-    );
-    assert_eq!(fs::read_to_string(&path).unwrap(), compact);
+            .unwrap_err();
+        assert_eq!(error.code, "unsupported_state_version");
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        fs::write(&path, &compact).unwrap();
+    }
 
     state.observations.insert(
         "oversized".to_string(),
@@ -1968,15 +1995,6 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
             .unwrap_err()
             .code,
         "state_read_error"
-    );
-    fs::write(&path, serde_json::to_string(&invalid).unwrap()).unwrap();
-    assert_eq!(
-        store
-            .read_state(&mut store.observations())
-            .await
-            .unwrap_err()
-            .code,
-        "invalid_state_version"
     );
 }
 
@@ -2011,7 +2029,33 @@ async fn durable_store_verifies_immutable_bundle_bytes_and_encoded_bound() {
         digest
     );
 
-    fs::write(&path, "{}").unwrap();
+    let future = r#"{"extra":true,"version":3}"#;
+    let error = serde_json::from_str::<CapturedDeployment>(future).unwrap_err();
+    assert!(
+        error.to_string().contains("cluster.deployment_bundle"),
+        "{error}"
+    );
+    let error = serde_json::from_str::<PlanAuthorization>(future).unwrap_err();
+    assert!(
+        error.to_string().contains("cluster.plan_authorization"),
+        "{error}"
+    );
+    let future_digest = sha256_hex(future.as_bytes());
+    let future_path = path.with_file_name(format!("{future_digest}.json"));
+    fs::write(&future_path, future).unwrap();
+    let error = store
+        .read_deployment_bundle(&future_digest)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "deployment_bundle_invalid");
+    assert!(
+        error.message.contains("cluster.deployment_bundle"),
+        "{error:?}"
+    );
+    fs::remove_file(future_path).unwrap();
+
+    // Digest verification precedes admission, including for a future version.
+    fs::write(&path, future).unwrap();
     assert_eq!(
         store
             .read_deployment_bundle(&digest)
@@ -2028,7 +2072,7 @@ async fn durable_store_verifies_immutable_bundle_bytes_and_encoded_bound() {
             .code,
         "deployment_bundle_write"
     );
-    assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), future);
     assert_eq!(
         store
             .read_deployment_bundle("../invalid")
@@ -2060,275 +2104,6 @@ async fn durable_store_verifies_immutable_bundle_bytes_and_encoded_bound() {
             .unwrap_err()
             .code,
         "deployment_bundle_read"
-    );
-}
-
-#[tokio::test]
-async fn offline_deployment_upgrade_preserves_data_history_and_applied_facts() {
-    let dir = identity_fixture();
-    apply_identity_fixture(dir.path()).await;
-    let legacy_path = dir.path().join(CLUSTER_STATE_FILE);
-    let mut legacy = read_state_json(dir.path());
-    legacy["version"] = json!(2);
-    legacy.as_object_mut().unwrap().remove("admission_stamp");
-    fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    // Earlier v2 builds persisted runtime claims in terminal receipts. Only
-    // explicit stopped conversion may discard those claims; exact outcomes,
-    // ledger identity, sequence, achieved resources and graph history survive.
-    let root = dir.path().to_str().unwrap();
-    let caller = DeploymentCaller::storage_owner(Some("principal:owner".into()));
-    let graph_before = identity_manifest_version(dir.path()).await;
-    for activated in [false, true] {
-        let current = read_state_json(dir.path());
-        let mut previous = current.clone();
-        let receipts = previous["deployment_results"].as_array_mut().unwrap();
-        assert!(!receipts.is_empty());
-        for receipt in receipts {
-            receipt["restart_required"] = json!(!activated);
-            if activated {
-                receipt["activation"] = json!({
-                    "process_incarnation": "01K00000000000000000000001",
-                    "result_revision": receipt["result_revision"],
-                    "config_digest": receipt["config_digest"],
-                });
-            }
-        }
-        let previous_bytes = serde_json::to_vec(&previous).unwrap();
-        fs::write(&legacy_path, &previous_bytes).unwrap();
-        let needs_upgrade = deployment_status(root, None, &caller).await.unwrap_err();
-        assert_eq!(needs_upgrade.code, "ledger_upgrade_required");
-        assert!(needs_upgrade.message.contains(
-            "omnigraph cluster upgrade-ledger --target <cluster-root> --writers-stopped"
-        ));
-        assert_eq!(fs::read(&legacy_path).unwrap(), previous_bytes);
-        assert_eq!(
-            upgrade_deployment_ledger(root, false, &caller)
-                .await
-                .unwrap_err()
-                .code,
-            "writers_stopped_required"
-        );
-        for invalid in ["unknown", "runtime_type", "activation", "pending"] {
-            let mut corrupt = previous.clone();
-            match invalid {
-                "unknown" => corrupt["deployment_results"][0]["unknown_field"] = json!(true),
-                "runtime_type" => {
-                    corrupt["deployment_results"][0]["restart_required"] = json!("false")
-                }
-                "activation" => {
-                    corrupt["deployment_results"][0]["restart_required"] = json!(false);
-                    corrupt["deployment_results"][0]["activation"] = json!({
-                        "process_incarnation": "01K00000000000000000000001",
-                        "result_revision": u64::MAX,
-                        "config_digest": corrupt["deployment_results"][0]["config_digest"],
-                    });
-                }
-                "pending" => corrupt["outstanding"] = json!({"id": "originating-build-required"}),
-                _ => unreachable!(),
-            }
-            let corrupt_bytes = serde_json::to_vec(&corrupt).unwrap();
-            fs::write(&legacy_path, &corrupt_bytes).unwrap();
-            assert_eq!(
-                deployment_status(root, None, &caller)
-                    .await
-                    .unwrap_err()
-                    .code,
-                "invalid_state_json",
-                "{invalid} must not be diagnosed as a qualified ledger conversion",
-            );
-            let refused = upgrade_deployment_ledger(root, true, &caller)
-                .await
-                .unwrap_err();
-            assert_eq!(
-                refused.code,
-                if invalid == "pending" {
-                    "ledger_upgrade_pending"
-                } else {
-                    "invalid_state_json"
-                }
-            );
-            assert_eq!(fs::read(&legacy_path).unwrap(), corrupt_bytes);
-            assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
-        }
-        for member in ["version", "input_digest", "restart_required"] {
-            let prefix = format!("\"{member}\":");
-            let duplicate = String::from_utf8(previous_bytes.clone()).unwrap().replacen(
-                &prefix,
-                &format!("{prefix}null,{prefix}"),
-                1,
-            );
-            fs::write(&legacy_path, &duplicate).unwrap();
-            assert_eq!(
-                upgrade_deployment_ledger(root, true, &caller)
-                    .await
-                    .unwrap_err()
-                    .code,
-                "invalid_state_json"
-            );
-            assert_eq!(fs::read_to_string(&legacy_path).unwrap(), duplicate);
-            assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());
-        }
-        fs::write(&legacy_path, &previous_bytes).unwrap();
-        let converted = upgrade_deployment_ledger(root, true, &caller)
-            .await
-            .unwrap();
-        let mut expected = current;
-        expected["state_revision"] = json!(expected["state_revision"].as_u64().unwrap() + 1);
-        assert_eq!(read_state_json(dir.path()), expected);
-        assert!(converted.lock_id.is_none());
-        assert_eq!(identity_manifest_version(dir.path()).await, graph_before);
-        let converted_bytes = fs::read(&legacy_path).unwrap();
-        upgrade_deployment_ledger(root, true, &caller)
-            .await
-            .unwrap();
-        assert_eq!(fs::read(&legacy_path).unwrap(), converted_bytes);
-    }
-    let modern_root = applied_graph_path(dir.path(), "knowledge");
-    let legacy_root = dir.path().join("graphs/knowledge.omni");
-    fs::rename(&modern_root, &legacy_root).unwrap();
-    legacy["version"] = json!(1);
-    for key in [
-        "ledger_id",
-        "next_sequence",
-        "outstanding",
-        "deployment_results",
-    ] {
-        legacy.as_object_mut().unwrap().remove(key);
-    }
-    for key in ["result_revision", "schema_contracts", "graph_roots"] {
-        legacy["applied_revision"]
-            .as_object_mut()
-            .unwrap()
-            .remove(key);
-    }
-    fs::write(legacy_path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
-    let root = dir.path().to_str().unwrap();
-    let graph_uri = legacy_root.to_string_lossy().into_owned();
-    let db = omnigraph::Session::from_defaults(
-        std::sync::Arc::new(Omnigraph::open(&graph_uri).await.unwrap()),
-        omnigraph::settings::SessionSettings::default(),
-    );
-    db.load_jsonl(
-        r#"{"type":"Person","data":{"name":"Ada","age":37}}"#,
-        omnigraph::loader::LoadMode::Merge,
-    )
-    .await
-    .unwrap();
-    db.branch_create("feature").await.unwrap();
-    let rows = db.export_jsonl("main", &[]).await.unwrap();
-    let history = serde_json::to_value(db.list_commits(None).await.unwrap()).unwrap();
-    let main_version = db
-        .snapshot_of(ReadTarget::branch("main"))
-        .await
-        .unwrap()
-        .graph_manifest_version();
-    let branch_version = db
-        .snapshot_of(ReadTarget::branch("feature"))
-        .await
-        .unwrap()
-        .graph_manifest_version();
-    drop(db);
-    let before = read_state_json(dir.path());
-    let caller = DeploymentCaller::AuthenticatedIdentity(
-        IdentityAuthorization::authenticated("principal:owner").unwrap(),
-    );
-    let state_bytes = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
-    assert_eq!(
-        upgrade_deployment_ledger(root, false, &caller)
-            .await
-            .unwrap_err()
-            .code,
-        "writers_stopped_required"
-    );
-    assert_eq!(
-        fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap(),
-        state_bytes
-    );
-    // Root-addressed conversion must not parse desired configuration.
-    fs::remove_file(dir.path().join(CLUSTER_CONFIG_FILE)).unwrap();
-    fs::remove_file(dir.path().join("people.pg")).unwrap();
-    let graph_path = legacy_root.clone();
-    let unavailable = dir.path().join("temporarily-unavailable.omni");
-    fs::rename(&graph_path, &unavailable).unwrap();
-    let refused = upgrade_deployment_ledger(root, true, &caller)
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code, "graph_unavailable");
-    assert!(!dir.path().join("__cluster/lock.json").exists());
-    assert_eq!(
-        fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap(),
-        state_bytes
-    );
-    fs::rename(&unavailable, &graph_path).unwrap();
-    // The v1 bytes fit, but adding exact v2 contracts exceeds the ledger cap.
-    // This deterministic encoding refusal must happen before the conversion CAS.
-    let mut full: serde_json::Value = serde_json::from_slice(&state_bytes).unwrap();
-    full["approval_records"]["retained_audit"] = json!("");
-    let padding = deployment::MAX_LEDGER_BYTES - serde_json::to_vec(&full).unwrap().len();
-    full["approval_records"]["retained_audit"] = json!("x".repeat(padding));
-    let full_bytes = serde_json::to_vec(&full).unwrap();
-    assert_eq!(full_bytes.len(), deployment::MAX_LEDGER_BYTES);
-    fs::write(dir.path().join(CLUSTER_STATE_FILE), &full_bytes).unwrap();
-    let refused = upgrade_deployment_ledger(root, true, &caller)
-        .await
-        .unwrap_err();
-    assert_eq!(refused.code, "deployment_bounds");
-    assert!(!dir.path().join("__cluster/lock.json").exists());
-    assert_eq!(
-        fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap(),
-        full_bytes
-    );
-    fs::write(dir.path().join(CLUSTER_STATE_FILE), &state_bytes).unwrap();
-
-    let status = upgrade_deployment_ledger(root, true, &caller)
-        .await
-        .unwrap();
-    assert_eq!(status.next_sequence, 1);
-    assert_eq!(status.result_revision, 0);
-    assert!(status.lock_id.is_none());
-    let after = read_state_json(dir.path());
-    assert_eq!(
-        after["applied_revision"]["resources"],
-        before["applied_revision"]["resources"]
-    );
-    assert_eq!(
-        after["applied_revision"]["config_digest"],
-        before["applied_revision"]["config_digest"]
-    );
-    assert_eq!(after["observations"], before["observations"]);
-    assert_eq!(after["resource_statuses"], before["resource_statuses"]);
-    let db = Omnigraph::open_read_only(&graph_uri).await.unwrap();
-    assert_eq!(db.export_jsonl("main", &[]).await.unwrap(), rows);
-    assert_eq!(
-        serde_json::to_value(db.list_commits(None).await.unwrap()).unwrap(),
-        history
-    );
-    assert_eq!(
-        db.snapshot_of(ReadTarget::branch("main"))
-            .await
-            .unwrap()
-            .graph_manifest_version(),
-        main_version
-    );
-    assert_eq!(
-        db.snapshot_of(ReadTarget::branch("feature"))
-            .await
-            .unwrap()
-            .graph_manifest_version(),
-        branch_version
-    );
-    assert_eq!(db.schema_source().as_str(), SCHEMA);
-    let bytes = fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
-    assert_eq!(
-        upgrade_deployment_ledger(root, true, &caller)
-            .await
-            .unwrap()
-            .ledger_id,
-        status.ledger_id
-    );
-    assert_eq!(
-        fs::read(dir.path().join(CLUSTER_STATE_FILE)).unwrap(),
-        bytes
     );
 }
 
@@ -3288,7 +3063,6 @@ async fn durable_store_payload_writes_verify_existing_bytes_without_overwrite() 
     );
 }
 
-/// Converge a fixture dir and return the query blob path.
 async fn converge_fixture(config_dir: &Path) -> std::path::PathBuf {
     apply_identity_fixture(config_dir).await;
     let desired = validate_config_dir(config_dir);
@@ -3340,7 +3114,7 @@ async fn verification_skips_graph_and_schema_resources() {
     );
 }
 
-// ---- recovery sidecars + sweep (Stage 4A) ----
+// ---- deployment and legacy recovery refusal ----
 
 /// The root name a hand-written fixture ledger records for a graph.
 fn derived_graph_name(graph_id: &str) -> String {
@@ -3465,32 +3239,6 @@ async fn plan_refuses_when_live_graph_is_unavailable() {
     );
 }
 
-fn write_schema_apply_sidecar(
-    config_dir: &Path,
-    graph_id: &str,
-    desired_schema_digest: &str,
-    operation_id: &str,
-) -> PathBuf {
-    let dir = config_dir.join(CLUSTER_RECOVERIES_DIR);
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{operation_id}.json"));
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&json!({
-            "schema_version": 1,
-            "operation_id": operation_id,
-            "started_at": "1970-01-01T00:00:00Z",
-            "kind": "schema_apply",
-            "graph_id": graph_id,
-            "graph_uri": derived_graph_uri(config_dir, graph_id),
-            "desired_schema_digest": desired_schema_digest,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    path
-}
-
 #[test]
 fn storage_root_azure_uri_is_accepted_and_canonicalized() {
     let dir = fixture();
@@ -3605,7 +3353,7 @@ async fn serving_snapshot_refuses_missing_state() {
 }
 
 #[tokio::test]
-async fn serving_snapshot_quarantines_one_graph_with_pending_recovery() {
+async fn retired_recovery_evidence_blocks_the_entire_root_before_admission() {
     let dir = fixture();
     fs::write(
         dir.path().join(CLUSTER_CONFIG_FILE),
@@ -3659,18 +3407,36 @@ graphs:
             ("schema.archive", schema_digest.as_str()),
         ],
     );
-    write_schema_apply_sidecar(dir.path(), "knowledge", "whatever", "01SERVE2");
-
+    let root = dir.path().to_str().unwrap();
     let snapshot = read_serving_snapshot(dir.path()).await.unwrap();
-    assert_eq!(snapshot.graphs.len(), 1);
-    assert_eq!(snapshot.graphs[0].graph_id, "archive");
-    assert!(snapshot.queries.is_empty());
-    assert!(snapshot.policies.is_empty());
-    assert!(snapshot.diagnostics.iter().any(|diagnostic| {
-        diagnostic.code == "cluster_recovery_pending"
-            && diagnostic.path == "graph.knowledge"
-            && diagnostic.severity == DiagnosticSeverity::Warning
-    }));
+    assert_eq!(snapshot.graphs.len(), 2);
+
+    // Even a record naming just one graph cannot be trusted to scope the
+    // failure. Unknown and non-UTF-8 bytes must give the same refusal.
+    let sidecar = write_create_sidecar(dir.path(), "knowledge", "whatever", "01SERVE2");
+    for bytes in [
+        fs::read(&sidecar).unwrap(),
+        br#"{"future":true,"schema_version":2}"#.to_vec(),
+        vec![0xff],
+    ] {
+        fs::write(&sidecar, &bytes).unwrap();
+        let before = crate::test_support::file_bytes(dir.path());
+        let errors = read_serving_snapshot(dir.path()).await.unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, "policy_recovery_required");
+        assert_eq!(errors[0].path, CLUSTER_RECOVERIES_DIR);
+        assert_eq!(errors[0].severity, DiagnosticSeverity::Error);
+        for purpose in [
+            ClusterAdmissionPurpose::Serve,
+            ClusterAdmissionPurpose::GraphOperation,
+            ClusterAdmissionPurpose::Deployment,
+        ] {
+            let error = acquire_cluster_admission(root, purpose).await.unwrap_err();
+            assert_eq!(error.code, "policy_recovery_required");
+            assert_eq!(error.path, CLUSTER_RECOVERIES_DIR);
+        }
+        assert_eq!(crate::test_support::file_bytes(dir.path()), before);
+    }
 }
 
 #[tokio::test]
@@ -4108,7 +3874,7 @@ async fn read_only_commands_ignore_missing_recovery_sidecar_dir() {
     assert!(
         !status.diagnostics.iter().any(|diagnostic| matches!(
             diagnostic.code.as_str(),
-            "recovery_sidecar_read_error" | "cluster_recovery_pending"
+            "recovery_sidecar_read_error" | "legacy_recovery_pending"
         )),
         "{:?}",
         status.diagnostics
@@ -4119,7 +3885,7 @@ async fn read_only_commands_ignore_missing_recovery_sidecar_dir() {
     assert!(
         !plan.diagnostics.iter().any(|diagnostic| matches!(
             diagnostic.code.as_str(),
-            "recovery_sidecar_read_error" | "cluster_recovery_pending"
+            "recovery_sidecar_read_error" | "legacy_recovery_pending"
         )),
         "{:?}",
         plan.diagnostics

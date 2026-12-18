@@ -237,7 +237,7 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
             .arg(temp.path().join("seed.jsonl"))
             .args([
                 "--mode",
-                "merge",
+                "replace",
                 "--target",
                 KEYED_SERVER_NAME,
                 "--graph",
@@ -584,13 +584,6 @@ fn cluster_e2e_offline_deployment_has_root_only_receipts_and_explicit_unlock() {
             fs::read(temp.path().join("__cluster/state.json")).unwrap(),
             before
         );
-        let converted = parse_stdout_json(&output_success(&mut rooted(&[
-            "upgrade-ledger",
-            "--writers-stopped",
-            "--json",
-        ])));
-        assert_eq!(converted["next_sequence"], 2);
-        assert_eq!(converted["result_revision"], 1);
         fs::rename(temp.path().join("saved-cluster.yaml"), &config_path).unwrap();
         fs::write(
             temp.path().join("people.pg"),
@@ -652,7 +645,6 @@ fn cluster_e2e_offline_deployment_has_root_only_receipts_and_explicit_unlock() {
         assert_eq!(refused.status.code(), Some(64));
         assert!(String::from_utf8_lossy(&refused.stderr).contains("unexpected argument"));
         for args in [
-            vec!["cluster", "upgrade-ledger", "--writers-stopped"],
             vec!["cluster", "status", "--deployment-id", id],
             vec![
                 "cluster",

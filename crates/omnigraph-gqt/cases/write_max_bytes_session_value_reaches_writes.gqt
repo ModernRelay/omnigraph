@@ -1,6 +1,7 @@
 # issue: none
 # notes: Under write_max_bytes = 1 every row exceeds the row allowance, so each refusal is forced by the setting; the same insert under the default is admitted.
 # notes: A set prefix lowers only its own step; a settings-only step lowers every later write, survives a restart, and reset restores the default; a refused insert leaves no row, so its retry inserts the key once.
+# notes: Two upserts of the same type use whole rows. Even a null placeholder for an omitted required vector allocates its full width before the key lookup.
 
 --- runner
 timeout_ms: 10000
@@ -15,8 +16,22 @@ environments:
 node Doc {
     slug: String @key
 }
+node Embedding {
+    slug: String @key
+    first: Vector(1024)
+    second: Vector(1024)
+}
 
 --- seed
+
+--- mutate
+set write_max_bytes = 6144;
+query sparse() {
+    upsert Embedding { slug: "a" }
+    upsert Embedding { slug: "b" }
+}
+
+--- expect error: resource limit exceeded for vector placeholder bytes: actual 8192, limit 6144
 
 --- mutate
 set write_max_bytes = 1;

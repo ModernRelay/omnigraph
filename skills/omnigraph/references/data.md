@@ -20,11 +20,12 @@ edits.
 | Task | Command | Why |
 |------|---------|-----|
 | Add/update a single entity | `mutate` with a named mutation | typechecked, parameterized, auditable |
-| Bulk upsert by logical entity ID | `load --mode merge` | preserves rows not in the file; keyed node and edge IDs derive from `@key` |
+| Partial keyed records | `load --mode upsert` | Omitted values stay on a match. |
+| Complete records by id | `load --mode replace` | Omitted nullable properties are cleared. |
 | Additive-only bulk | `load --mode append` | fails on key collision |
 | Replace complete batches by type | `load --mode overwrite` | **destructive for represented types**; absent types remain |
-| Bulk load onto a fresh review branch | `load --from main --mode merge --branch <name>` | forks `<name>` from `main`, loads onto it, leaves it for review |
-| Load one CSV object into one type | `mutate -e 'load csv "<uri>" into node:<Type> mode merge header'` | typed by the `.pg`; `omnigraph load` reads JSONL only; the source must sit under the graph's external Blob policy (a direct run admits its own `file://` directory, outside the cluster's storage root) and within `load_source_max_bytes` |
+| Bulk load onto a fresh review branch | `load --from main --mode replace --branch <name>` | forks `<name>` from `main`, loads onto it, leaves it for review |
+| Load one CSV object into one type | `mutate -e 'load csv "<uri>" into node:<Type> mode replace header'` | typed by the `.pg`; `omnigraph load` reads JSONL only; the source must sit under the graph's external Blob policy (a direct run admits its own `file://` directory, outside the cluster's storage root) and within `load_source_max_bytes` |
 
 > **`--mode` is required** — there is no default. Overwrite is destructive, so
 > the CLI never picks a mode for you.
@@ -53,7 +54,7 @@ edits.
 > `timings`. A limit refusal names the setting, its environment variable, its `--set` spelling and a
 > value that would pass. Out-of-the-box limits change with the planned resource-control redesign.
 
-> **Per-load bounds.** One keyed load (`append`/`merge`)
+> **Per-load bounds.** One keyed load (`append`/`upsert`/`replace`)
 > stages at most **8,192 entities and 32 MiB of Arrow memory per touched type**; a larger
 > batch is refused up front (HTTP 413, typed `resource_limit`) with no durable
 > effect — split it into chunks, each an atomic graph commit. Two further
@@ -131,11 +132,8 @@ JSONL format:
   string such as `["alice","bob"]`; omit `id` or supply exactly that value. An
   unkeyed edge gets a generated id unless top-level `id` supplies one.
 
-`data` holds user properties. On new graphs, `data.id` is a declared user
-property and `data.__id` is refused. A legacy graph (physical `id`/`src`/`dst`)
-also accepts `data.id` as identity when top-level `id` is absent; supplying
-both identity placements is refused.
-Exports put entity `id` at the top level on both vintages.
+`data` holds user properties. Use `data.id` only for a declared property.
+`data.__id` is refused. Load and export use top-level `id` for identity.
 
 `Date` accepts integer day counts or calendar-date strings; a datetime string is
 refused. `DateTime` accepts integer millisecond counts or datetime strings; a
@@ -151,7 +149,7 @@ and omits null-valued property keys; change images keep explicit nulls.
 Load command:
 
 ```bash
-omnigraph load --data seed.jsonl --mode merge --target ./spike-intel.omni
+omnigraph load --data seed.jsonl --mode replace --target ./spike-intel.omni
 ```
 
 `--from <base>` forks a missing `--branch` from `<base>` before loading (the
@@ -164,12 +162,15 @@ one-shot review-branch flow below). Without `--from`, the target `--branch`
   edge type present in the batch; types absent from the batch stay unchanged.
   The loader validates constraints and referential integrity before publication.
   Use a review branch for an established graph.
-- **`merge`** (upsert) — inserts or updates each row by logical entity `id`
-  (derived from the typed `@key` tuple for keyed nodes and keyed edges). Rows
-  not in the file are preserved. The safe default for incremental bulk updates.
-  An unkeyed edge without a supplied `id` never matches an existing row, so
-  re-running the same merge file duplicates it; declare `@key(@src, @dst)` when
-  creating the edge type if repeated loads must converge.
+- **`upsert`** changes only supplied properties on an existing key. Omitted
+  properties keep their values. Supplying null clears a nullable property.
+  New rows need every required property. Each type needs a declared `@key`.
+  If a whole-row rewrite cannot retain an omitted external Blob reference,
+  the load fails before publication.
+- **`replace`** writes complete rows by logical id. Omitted nullable values,
+  including vectors and Blobs, are cleared. Use this mode for the old `merge`
+  behavior and to replay complete records. An unkeyed edge without an
+  explicit id creates another edge on replay.
 - **`append`** (strict insert) — fails on entity-ID collision. Use when you're
   certain every row is new.
 
@@ -183,7 +184,7 @@ branch operation had no effect. See [branch outcome details](changes.md#branch-s
 
 ### Embeddings are explicit input
 
-`@embed` does not populate vectors during `merge` or `overwrite`. Supply
+`@embed` does not populate vectors during a load. Supply
 vectors in the JSONL, or run the offline `omnigraph embed` file transformation
 and load its output. See [`search.md`](search.md).
 
@@ -205,8 +206,8 @@ REPO=./spike-intel.omni
 # 1. Create feature branch from main
 omnigraph branch create --from main staging-2026-04-14 --target $REPO
 
-# 2. Load delta onto the branch (merge mode is typical for review)
-omnigraph load --data delta.jsonl --branch staging-2026-04-14 --mode merge --target $REPO
+# 2. Load delta onto the branch (choose the mode by input completeness)
+omnigraph load --data delta.jsonl --branch staging-2026-04-14 --mode replace --target $REPO
 
 # 3. Verify on the branch (reads can target --branch or --snapshot)
 omnigraph query recent_signals --query queries/signals.gq --branch staging-2026-04-14 --target $REPO
@@ -230,7 +231,8 @@ Use `--from` for anything you want reviewed before it touches `main`.
 
 Long-lived branches compound merge risk. The usual flow is: create → load →
 verify → `merge --delete-branch`, all in the same session. Source deletion only
-happens after a successful merge publication.
+happens after a successful merge publication, and keeps a branch that took a
+write during the merge (`branch_deleted: false`, code `precondition_failed`).
 
 Deleting a parent branch is supported while descendants remain. Logical deletion
 retains the native history descendants need; only explicit `cleanup` reclaims
@@ -246,7 +248,7 @@ HTTP `409`). The same edge inserted on both branches depends on its identity:
 unkeyed edges are both kept; `@unique(@src, @dst)` reports `unique_violation`;
 `@key(@src, @dst)` converges identical inserts to one row and reports
 `divergent_insert` (with the derived id) when non-key properties differ —
-re-insert the agreed values on one branch, then merge again. A branch both
+upsert the agreed values on one branch, then merge again. A branch both
 sides merged earlier stays their merge base after it is deleted, and `cleanup`
 keeps the history that base needs.
 

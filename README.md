@@ -226,7 +226,7 @@ and support different features.
 
 ## Docs
 
-- [0.18.0 highlights and upgrade steps](docs/releases/v0.18.0-overview.md) · [User guide](docs/user/index.md)
+- [Storage requirements and rebuilds](docs/user/operations/upgrade.md) · [User guide](docs/user/index.md)
 - [Cluster guide](docs/user/clusters/index.md) · [Deployment guide](docs/user/deployment.md) · [CLI reference](docs/user/cli/reference.md)
 - [Schema](docs/user/schema/index.md) · [Queries](docs/user/queries/index.md) · [Search](docs/user/search/index.md) · [Policy](docs/user/operations/policy.md)
 

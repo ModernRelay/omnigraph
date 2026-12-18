@@ -934,12 +934,19 @@ update Event set { updated_at: now() } where updated_at = now()
 
 #[test]
 fn test_lower_multi_mutation() {
-    let catalog = setup();
+    let schema = parse_schema(
+        "node Person { name: String @key age: I32 }
+         edge Knows: Person -> Person { @key(@src, @dst) }",
+    )
+    .unwrap();
+    let catalog = build_catalog(&schema).unwrap();
     let qf = parse_query(
         r#"
 query q($name: String, $age: I32, $friend: String) {
 insert Person { name: $name, age: $age }
 insert Knows { from: $name, to: $friend }
+upsert Person { name: $name }
+replace Knows { from: $name, to: $friend }
 }
 "#,
     )
@@ -949,7 +956,7 @@ insert Knows { from: $name, to: $friend }
         panic!("expected a mutation context");
     };
     let ir = lower_mutation_query(&catalog, &ctx).unwrap();
-    assert_eq!(ir.ops.len(), 2);
+    assert_eq!(ir.ops.len(), 4);
     let targets = ctx
         .ops
         .iter()
@@ -964,17 +971,32 @@ insert Knows { from: $name, to: $friend }
             &MutationTarget::Edge {
                 type_name: "Knows".into()
             },
+            &MutationTarget::Node {
+                type_name: "Person".into()
+            },
+            &MutationTarget::Edge {
+                type_name: "Knows".into()
+            },
         ]
     );
-    for (op, expected) in ir.ops.iter().zip(targets) {
+    let modes = [
+        (InsertMode::Insert, 2),
+        (InsertMode::Insert, 2),
+        (InsertMode::Upsert, 1),
+        (InsertMode::Replace, 2),
+    ];
+    for ((op, expected), (expected_mode, count)) in ir.ops.iter().zip(targets).zip(modes) {
         let MutationOpIR::Insert {
+            mode,
             target,
-            assignments: _,
+            assignments,
         } = op
         else {
             panic!("expected an insert");
         };
         assert_eq!(target, expected);
+        assert_eq!(*mode, expected_mode);
+        assert_eq!(assignments.len(), count);
     }
 }
 
@@ -1047,7 +1069,6 @@ return { $c.name }
     ));
 }
 
-/// Reverse traversal: source binding is deferred when destination is the root.
 #[test]
 fn test_lower_reverse_traversal_defers_source_binding() {
     let catalog = setup();
@@ -1079,7 +1100,6 @@ return { $p.name }
     ));
 }
 
-/// Independent bindings (no traversal) still cross-join.
 #[test]
 fn test_lower_independent_bindings_still_cross_join() {
     let catalog = setup();
@@ -1104,7 +1124,6 @@ return { $p.name, $c.name }
     assert!(matches!(&ir.pipeline[1], IROp::NodeScan { variable, .. } if variable == "c"));
 }
 
-/// Destination binding without filters: no NodeScan, no post-expand filter.
 #[test]
 fn test_lower_destination_binding_without_filters() {
     let catalog = setup();
@@ -1175,7 +1194,6 @@ return { $c.name }
     ));
 }
 
-/// Wildcard $_ must not bridge unrelated components in the adjacency graph.
 #[test]
 fn test_lower_wildcard_does_not_bridge_components() {
     let catalog = setup();
@@ -1326,7 +1344,6 @@ return { $a.name }
     assert!(matches!(&ir.pipeline[3], IROp::Filter(_)));
 }
 
-/// Multiple filters on a single deferred binding.
 #[test]
 fn test_lower_multiple_filters_on_deferred_binding() {
     let catalog = setup();
@@ -1355,7 +1372,6 @@ return { $f.name }
     ));
 }
 
-/// Parameter in a deferred binding filter (unit test level).
 #[test]
 fn test_lower_param_filter_on_deferred_binding() {
     let catalog = setup();

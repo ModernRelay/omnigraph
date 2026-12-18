@@ -899,7 +899,7 @@ fn openapi_mutate_is_not_deprecated() {
 
 #[test]
 fn openapi_load_is_not_deprecated() {
-    // RFC-009 Phase 5: /load is the canonical bulk-load endpoint.
+    // /load is the canonical bulk-load endpoint (RFC-009).
     let doc = openapi_json();
     assert!(doc["paths"]["/graphs/{graph_id}/load"]["post"].is_object());
     let deprecated = doc["paths"]["/graphs/{graph_id}/load"]["post"]
@@ -927,14 +927,9 @@ fn openapi_raw_graph_batch_has_ndjson_body_and_logical_result() {
             "#/components/schemas/LoadReportOutput"
         );
         let parameters = operation["parameters"].as_array().unwrap();
-        for name in [
-            "branch",
-            "from",
-            "mode",
-            "check",
-            "on_error",
-            "max_rejected",
-        ] {
+        let mode = parameters.iter().find(|p| p["name"] == "mode").unwrap();
+        assert_eq!(mode["required"], true, "{path}: {mode}");
+        for name in ["branch", "from", "check", "on_error", "max_rejected"] {
             assert!(
                 parameters.iter().any(|parameter| parameter["name"] == name),
                 "raw graph-batch endpoint must document query parameter {name}"
@@ -1543,7 +1538,6 @@ fn error_output_schema_has_expected_fields() {
         doc["components"]["schemas"]["BranchStartRefusalReason"]["enum"],
         serde_json::json!([
             "schema_changed",
-            "earlier_storage_format",
             "branch_deleted",
             "unpublished_commit",
             "unattached_snapshot",
@@ -1810,15 +1804,19 @@ fn entity_kind_output_schema_has_node_and_edge_variants() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn load_mode_schema_has_three_variants() {
+fn load_mode_schema_has_four_variants_and_no_default_issue_1278() {
     let doc = openapi_json();
     let schema = &doc["components"]["schemas"]["LoadMode"];
     let variants = schema["enum"].as_array().unwrap();
-    assert_eq!(variants.len(), 3);
     let values: HashSet<&str> = variants.iter().map(|v| v.as_str().unwrap()).collect();
-    assert!(values.contains("overwrite"));
-    assert!(values.contains("append"));
-    assert!(values.contains("merge"));
+    assert_eq!(
+        values,
+        HashSet::from(["append", "overwrite", "replace", "upsert"])
+    );
+    let required = doc["components"]["schemas"]["IngestRequest"]["required"]
+        .as_array()
+        .unwrap();
+    assert!(required.iter().any(|field| field == "mode"));
 }
 
 #[test]
@@ -2469,7 +2467,7 @@ fn openapi_spec_is_up_to_date() {
 }
 
 // ---------------------------------------------------------------------------
-// MR-668 — multi-mode OpenAPI cluster filter
+// Multi-mode OpenAPI cluster filter
 // ---------------------------------------------------------------------------
 //
 // In multi-graph mode, `/openapi.json` reports cluster routes

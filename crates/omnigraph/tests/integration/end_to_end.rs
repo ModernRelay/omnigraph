@@ -66,7 +66,6 @@ async fn load_populates_all_types() {
 
     let snap = snapshot_main(&db).await.unwrap();
 
-    // 4 persons
     let person_ds = snap.open_dataset("node:Person").await.unwrap();
     assert_eq!(person_ds.count_rows(None).await.unwrap(), 4);
 
@@ -74,11 +73,9 @@ async fn load_populates_all_types() {
     let company_ds = snap.open_dataset("node:Company").await.unwrap();
     assert_eq!(company_ds.count_rows(None).await.unwrap(), 2);
 
-    // 3 Knows edges
     let knows_ds = snap.open_dataset("edge:Knows").await.unwrap();
     assert_eq!(knows_ds.count_rows(None).await.unwrap(), 3);
 
-    // 2 WorksAt edges
     let works_at_ds = snap.open_dataset("edge:WorksAt").await.unwrap();
     assert_eq!(works_at_ds.count_rows(None).await.unwrap(), 2);
 }
@@ -226,7 +223,6 @@ async fn edge_src_dst_reference_node_ids() {
         .downcast_ref::<StringArray>()
         .unwrap();
 
-    // Collect all (src, dst) pairs
     let mut edges: Vec<(&str, &str)> = (0..batch.num_rows())
         .map(|i| (srcs.value(i), dsts.value(i)))
         .collect();
@@ -270,7 +266,6 @@ async fn overwrite_replaces_data() {
     let uri = dir.path().to_str().unwrap();
     let db = helpers::session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
 
-    // Load full data
     db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
 
     // Overwrite to a small SELF-CONSISTENT image. Overwrite is per-table, so a
@@ -312,8 +307,6 @@ async fn append_adds_rows() {
     let ds = snap.open_dataset("node:Person").await.unwrap();
     assert_eq!(ds.count_rows(None).await.unwrap(), 2);
 }
-
-// ─── Load from fixture file ─────────────────────────────────────────────────
 
 #[tokio::test]
 async fn load_from_file_works() {
@@ -640,8 +633,6 @@ query unemployed() {
     assert_eq!(result.num_rows(), 0);
 }
 
-// ─── Mutations ───────────────────────────────────────────────────────────────
-
 #[tokio::test]
 async fn mutation_insert_node() {
     let dir = tempfile::tempdir().unwrap();
@@ -916,23 +907,25 @@ async fn mutation_delete_edge() {
 }
 
 #[tokio::test]
-async fn mutation_insert_duplicate_key_upserts() {
+async fn mutation_insert_refuses_duplicate_key_then_upsert_updates() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
+    let before = version_main(&db).await.unwrap();
+    let values = mixed_params(&[("$name", "Alice")], &[("$age", 99)]);
+    let error = mutate_main(&db, MUTATION_QUERIES, "insert_person", &values)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        OmniError::KeyConflict { type_key, entity_id: Some(id) }
+            if type_key == "node:Person" && id == "Alice"
+    ));
+    assert_eq!(version_main(&db).await.unwrap(), before);
 
-    // Alice already exists with age=30. Insert again with age=99.
-    let result = mutate_main(
-        &db,
-        MUTATION_QUERIES,
-        "insert_person",
-        &mixed_params(&[("$name", "Alice")], &[("$age", 99)]),
-    )
-    .await
-    .unwrap();
-
+    let result = mutate_main(&db, MUTATION_QUERIES, "upsert_person", &values)
+        .await
+        .unwrap();
     assert_eq!(result.affected_nodes, 1);
-
-    // Should still be exactly 1 Alice (upsert, not duplicate)
     let qr = query_main(
         &db,
         TEST_QUERIES,
@@ -1603,8 +1596,6 @@ async fn blob_read_after_mutation_insert() {
     assert_eq!(&bytes[..], &[1, 2, 3]);
 }
 
-// ─── Blob low-level: probe BlobHandling::BlobsDescriptions ───────────────
-
 #[tokio::test]
 async fn blob_scan_with_descriptions_on_nonempty_dataset() {
     use lance::datatypes::BlobHandling;
@@ -1984,8 +1975,6 @@ edge WorksAt: Person -> Company @card(0..1)
     assert_eq!(ds.count_rows(None).await.unwrap(), 1);
 }
 
-// ─── Regression: apply_assignments with blob mid-schema ──────────────────────
-
 #[tokio::test]
 async fn update_with_blob_mid_schema_does_not_panic() {
     // Blob column in the MIDDLE of schema — not last. This previously caused
@@ -2056,8 +2045,6 @@ query get_article($slug: String) {
     .await;
     assert!(attachment.is_empty());
 }
-
-// ─── Regression: blob update null → non-null → null ──────────────────────────
 
 #[tokio::test]
 async fn blob_update_null_round_trip() {
@@ -2465,7 +2452,7 @@ async fn assert_graph_root_refuses_overlapping_bases(
             "data": {"title": "seed", "content": "base64:AQID"},
         })
         .to_string(),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2552,7 +2539,7 @@ async fn assert_graph_root_refuses_overlapping_bases(
                 },
             })
             .to_string(),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap_err();
@@ -2573,16 +2560,17 @@ async fn assert_graph_root_refuses_overlapping_bases(
     );
     assert!(db.shares_runtime_owner(&denied));
     assert!(matches!(
-        denied.load_jsonl(&row, LoadMode::Merge).await.unwrap_err(),
+        denied
+            .load_jsonl(&row, LoadMode::Replace)
+            .await
+            .unwrap_err(),
         OmniError::ExternalBlobPolicy { .. }
     ));
     assert_eq!(graph_state(graph_uri).await, before);
     // The old admitted view keeps its allow-list; the replacement denies new
     // external ingestion without changing the old policy or graph ownership.
-    db.load_jsonl(&row, LoadMode::Merge).await.unwrap();
+    db.load_jsonl(&row, LoadMode::Replace).await.unwrap();
 }
-
-// ─── Regression: blob load with external file URI ────────────────────────────
 
 #[tokio::test]
 async fn blob_load_external_file_uri() {
@@ -2827,8 +2815,6 @@ async fn blob_load_external_file_uri() {
     assert!(cleared.to_string().contains("is null"), "{cleared}");
 }
 
-// ─── Regression: execute_update on edge type ─────────────────────────────────
-
 #[tokio::test]
 async fn update_edge_type_returns_error_not_panic() {
     let dir = tempfile::tempdir().unwrap();
@@ -2850,8 +2836,6 @@ query update_edge($from: String) {
     .await;
     assert!(result.is_err(), "should return error, not panic");
 }
-
-// ─── Regression: Date/DateTime SQL literal escaping ──────────────────────────
 
 #[tokio::test]
 async fn date_literal_with_quote_is_escaped() {
@@ -2878,8 +2862,6 @@ query filter_date($d: String) {
     assert_eq!(result.num_rows(), 0);
 }
 
-// ─── Regression: manifest row_count tracks total, not batch size ─────────────
-
 #[tokio::test]
 async fn append_mode_manifest_row_count_is_total() {
     let dir = tempfile::tempdir().unwrap();
@@ -2900,8 +2882,6 @@ async fn append_mode_manifest_row_count_is_total() {
         entry.entity_count
     );
 }
-
-// ─── Regression: cardinality violation must not commit manifest ───────────────
 
 #[tokio::test]
 async fn cardinality_violation_does_not_commit_manifest() {
@@ -2934,8 +2914,6 @@ edge WorksAt: Person -> Company @card(0..1)
     // Manifest must NOT have advanced — invalid data was not committed
     assert_eq!(version_main(&db).await.unwrap(), v_before);
 }
-
-// ─── Regression: dangling edge references are rejected ───────────────────────
 
 #[tokio::test]
 async fn dangling_edge_dst_rejected_on_load() {
@@ -2978,8 +2956,6 @@ async fn dangling_edge_src_rejected_on_load() {
         err
     );
 }
-
-// ─── Regression: ensure_indices is idempotent ────────────────────────────────
 
 #[tokio::test]
 async fn ensure_indices_does_not_error_on_repeated_call() {

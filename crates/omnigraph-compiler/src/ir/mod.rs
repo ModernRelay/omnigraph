@@ -15,7 +15,8 @@ use std::collections::HashMap;
 
 use crate::error::{CompilerError, Result};
 use crate::query::ast::{
-    AggFunc, BinaryOp, CompOp, Literal, MutationWriteMode, NOW_PARAM_NAME, Param, Precedence,
+    AggFunc, BinaryOp, CompOp, InsertMode, Literal, MutationWriteMode, NOW_PARAM_NAME, Param,
+    Precedence,
 };
 use crate::query::typecheck::MutationTarget;
 use crate::traversal::EdgeSelection;
@@ -98,6 +99,7 @@ pub struct MutationIR {
 #[derive(Debug, Clone)]
 pub enum MutationOpIR {
     Insert {
+        mode: InsertMode,
         target: MutationTarget,
         assignments: Vec<IRAssignment>,
     },
@@ -665,7 +667,6 @@ impl IRExpr {
         Ok(())
     }
 
-    /// `left <op> right` as one comparison node.
     pub fn comparison(left: IRExpr, op: CompOp, right: IRExpr) -> Self {
         IRExpr::binary(left, BinaryOp::Compare(op), right)
     }

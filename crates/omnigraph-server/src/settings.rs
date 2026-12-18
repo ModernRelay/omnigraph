@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::Path;
 
 /// Build serving settings from a cluster directory's applied revision
-/// (RFC-005 §D2): graphs at their recorded roots, stored queries from verified
+/// (RFC 0005): graphs at their recorded roots, stored queries from verified
 /// catalog blob content, policy bundles from blob paths with their applied
 /// bindings. Always multi-graph routing.
 pub(crate) async fn load_cluster_settings(
@@ -183,7 +183,7 @@ fn settings_from_snapshot_inner(
                 name: query.name.clone(),
                 source: query.source.clone(),
                 // The §D5 bridge: the cluster registry has no expose flag
-                // (exposure becomes a policy decision in Phase 6) — cluster
+                // (exposure becomes a policy decision in RFC 0005, Phase 6) — cluster
                 // mode lists every stored query.
                 expose: true,
                 tool_name: None,
@@ -514,7 +514,7 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// MR-723 server runtime state, classified from the three-state matrix
+/// The server's runtime state, classified from the three-state matrix
 /// of (bearer tokens configured) × (policy file configured) at startup.
 ///
 /// * **Open** — neither tokens nor policy; requires explicit
@@ -1369,11 +1369,9 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn serve_refuses_to_start_with_policy_but_no_tokens_multi_mode() {
-        // Bug 2 from the bot-review pass: multi-mode startup was missing
-        // the "policy requires tokens" check that single-mode enforces.
-        // After centralizing the check in `classify_server_runtime_state`,
-        // both modes get the same enforcement. This test guards the
-        // multi-mode propagation path.
+        // `classify_server_runtime_state` makes the "policy requires tokens" check
+        // for both modes. This test guards its propagation through multi-mode
+        // startup.
         //
         // Sibling test below pins single mode. Together they pin that
         // the classifier is called from both branches of `serve()`.
@@ -1430,7 +1428,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn serve_refuses_to_start_in_state_1_without_unauthenticated() {
-        // MR-723 PR A: pin the integration boundary that the classifier
+        // Pin the integration boundary that the classifier
         // is actually called by `serve()` before any side-effecting
         // work (Lance dataset open, TcpListener::bind). The classifier
         // itself is unit-tested above; this test guards the propagation

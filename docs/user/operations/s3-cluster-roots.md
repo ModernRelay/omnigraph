@@ -2,7 +2,7 @@
 
 A cluster whose server is stopped has no served route for deployment, recovery
 or maintenance. For that case `cluster plan`, `cluster apply`, `cluster status`,
-`cluster force-unlock`, `cluster upgrade-ledger` and the four
+`cluster force-unlock` and the four
 [maintenance commands](maintenance.md) (`optimize`, `index build`, `index rebuild`
 and `cleanup`, and the deprecated `rebuild-full-text-indexes`) accept an
 inline `s3://` cluster root. Maintenance selects its graph with `--graph`. The
@@ -53,7 +53,7 @@ that create and fill a graph (`init`, `schema apply`, `load`) accept an inline
 
 ```bash
 omnigraph init s3://bucket/bench/main/graph --schema schema.pg
-omnigraph load --target s3://bucket/bench/main/graph --mode merge --data rows.jsonl
+omnigraph load --target s3://bucket/bench/main/graph --mode replace --data rows.jsonl
 omnigraph query --target s3://bucket/bench/main/graph -e 'query q() { match { $r: BenchmarkRun } return { $r.p50_us } limit 5 }'
 omnigraph query --target s3://bucket/cluster --graph results -e '…'
 ```

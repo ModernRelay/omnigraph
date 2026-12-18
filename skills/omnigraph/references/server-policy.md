@@ -77,7 +77,7 @@ send `"dry_run": true` in the JSON body. Unknown JSON request fields and
 branch selectors return `400`. Older servers can ignore them and write to `main`.
 
 Every request to a graph, registry or deployment route must carry exactly one
-`Omnigraph-Http-Api: 0.14` header; a missing, repeated or other value is
+`Omnigraph-Http-Api: 0.15` header; a missing, repeated or other value is
 refused with `400 api_contract_mismatch` before graph access. Responses carry
 the same header. `/healthz`, `/readyz` and `/openapi.json` need none. Upgrade
 the CLI, server and HTTP clients together.
@@ -96,7 +96,7 @@ create`, `branch delete`, `branch merge`, `commit publish` and `commit drop`
 with no request target, name or params, and `load csv` with the request
 `branch` as its target. Branch and commit statements return branch outcomes, not ordinary data-mutation receipts; see
 [branch statements](changes.md#branch-statements). `/schema` reports the graph's
-physical `system_columns`; GQ uses `@id`/`@src`/`@dst` on either storage vintage.
+physical `system_columns`; GQ uses `@id`/`@src`/`@dst`.
 
 `/readyz` is unauthenticated and contains no graph names. It identifies the
 applied revision this process booted from, reports `ready: false`/HTTP 503 while

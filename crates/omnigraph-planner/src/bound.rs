@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use omnigraph_compiler::ir::ParamMap;
+use omnigraph_formats::{Purpose, engine::bound::FORMAT};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -25,13 +26,18 @@ use crate::physical::{NodeId, PhysicalPlan};
 /// `source` (`dataset` or `catalogue`) and the assumptions' catalogue
 /// fingerprints. Version 11 adds to version 10 a literal arm for an integer
 /// outside the `i64` range, carried as its decimal text.
-pub const BOUND_PLAN_VERSION: u32 = 11;
+pub const BOUND_PLAN_VERSION: u32 = omnigraph_formats::engine::bound::V11;
 
 /// The envelope omits top-level `plan` and `values` so unversioned readers reject it.
 #[derive(Serialize, Deserialize)]
 struct BoundPlanEnvelope {
     bound_plan_version: u32,
     body: BoundPlanMirror,
+}
+
+#[derive(Deserialize)]
+struct PlanHeader {
+    bound_plan_version: u32,
 }
 
 /// The values of one run: every parameter as the engine resolved it (`now()`
@@ -53,7 +59,10 @@ pub struct BoundPlan {
 impl Serialize for BoundPlan {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         BoundPlanEnvelope {
-            bound_plan_version: BOUND_PLAN_VERSION,
+            bound_plan_version: FORMAT
+                .select(Purpose("save"), BOUND_PLAN_VERSION)
+                .map_err(serde::ser::Error::custom)?
+                .number(),
             body: BoundPlanMirror::from(self),
         }
         .serialize(serializer)
@@ -62,17 +71,24 @@ impl Serialize for BoundPlan {
 
 impl<'de> Deserialize<'de> for BoundPlan {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let envelope = BoundPlanEnvelope::deserialize(deserializer).map_err(|error| {
+        // Keep the original JSON until the header is admitted. A Value map
+        // would lose duplicate versions and duplicate fields inside the body.
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        let invalid = |error| {
             D::Error::custom(format!(
-                "cannot read saved bound plan; regenerate it with this version: {error}"
+                "cannot read saved bound plan ({error}). Please regenerate it with this version"
             ))
-        })?;
-        if envelope.bound_plan_version != BOUND_PLAN_VERSION {
-            return Err(D::Error::custom(format!(
-                "unsupported bound plan version {}; expected {}; regenerate the saved plan",
-                envelope.bound_plan_version, BOUND_PLAN_VERSION
-            )));
-        }
+        };
+        let header: PlanHeader = serde_json::from_str(raw.get()).map_err(invalid)?;
+        FORMAT
+            .admit(Purpose("load"), header.bound_plan_version)
+            .map_err(|error| {
+                D::Error::custom(format!(
+                    "unsupported bound plan version {}. {error}. Please regenerate the saved plan",
+                    error.found
+                ))
+            })?;
+        let envelope: BoundPlanEnvelope = serde_json::from_str(raw.get()).map_err(invalid)?;
         Self::try_from(envelope.body).map_err(D::Error::custom)
     }
 }

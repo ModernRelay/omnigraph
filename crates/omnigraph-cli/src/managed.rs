@@ -6,7 +6,6 @@ use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 use url::Url;
@@ -20,14 +19,6 @@ mod lifecycle;
 mod members;
 mod organization;
 pub(crate) use auth::{OrganizationChoice, ProfileRegistration, VerifiedIdentity};
-
-pub(crate) fn import_custody(
-    source: &Path,
-    home: &Path,
-    binding: &Binding,
-) -> color_eyre::Result<()> {
-    lifecycle::pending::import(source, home, binding)
-}
 
 /// Managed transports must not render an endpoint's reflected credential.
 pub(crate) fn scrub_response_error(text: String, secret: &str) -> String {

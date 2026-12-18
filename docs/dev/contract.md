@@ -210,18 +210,19 @@ Operation names are those of the shared inventory in
 
 | Kind | Operations |
 |---|---|
-| `read` | `query`, `query invoke` of a stored read, `queries list`, `export`, `blob get`, `blob stat`, `schema show`, `schema plan`, `lint`, `snapshot`, `index status`, `commit list`, `commit show`, `commit changes`, `diff`, `branch list`, `branch diff`, `branch merge base`, `changes poll`, `changes baseline` |
+| `read` | `query`, `query invoke` of a stored read, `queries list`, `export`, `fingerprint` (embedded Rust), `blob get`, `blob stat`, `schema show`, `schema plan`, `lint`, `snapshot`, `index status`, `commit list`, `commit show`, `commit changes`, `diff`, `branch list`, `branch diff`, `branch merge base`, `changes poll`, `changes baseline` |
 | `write` | `mutate`, `query invoke` of a stored mutation, `load`, `blob put`, `blob clear`, `commit publish`; a mutation written `as commit` or `as unattached branch` stores its commit on no branch |
 | `merge` | `branch merge` |
 | `schema` | `schema apply` |
 | `branch` | `branch create`, `branch delete`, `commit drop`; the serving claim on `main` and an explicit direct `--claim` |
-| `maintain` | `optimize`, `index build`, `index rebuild`, `upgrade`, `schema upgrade-system-columns` |
+| `maintain` | `optimize`, `index build`, `index rebuild` |
 | `reclaim` | `cleanup`; removing a graph from a cluster deployment |
 
 Two operations are two steps:
 
 - `load` onto a branch that does not exist yet: `branch`, then `write` `D14`.
-- `branch merge` that also deletes its source: `merge`, then `branch`.
+- `branch merge` that also deletes its source: `merge`, then `branch`. The
+  delete applies only while the source's head is the commit the merge read.
 
 The steps are not all-or-nothing together. If a later step fails, the earlier
 one stays, and the answer says so (`effects: partial`) `D12`.
@@ -365,7 +366,7 @@ and where a wait is long today is in `D7` and `D8`.
 
 | Pair | One side is refused when |
 |---|---|
-| `read+schema`, `read+branch`, `read+maintain`, `read+reclaim` | An export or a `changes baseline` runs beside a schema apply, a branch create or delete, `optimize` or `cleanup`: each refuses the other. Two exports refuse each other `D7` |
+| `read+schema`, `read+branch`, `read+maintain`, `read+reclaim` | An export, `fingerprint` or `changes baseline` and a schema apply, a branch create or delete, `optimize` or `cleanup` refuse each other. Only one of those three reads can run at a time on a root in one process `D7` |
 | `read+reclaim` | The read names a commit that `cleanup` removes `G5` |
 | `write+schema` | The write selects rows and was prepared on the old schema `D8` |
 | `write+branch` | The write lands after its branch was deleted |
@@ -405,7 +406,9 @@ the guide has the full rules and this page keeps the promise.
    reads, monotonic writes, writes-follow-reads) with no session token.
 3. `read:3` A past state is read by commit id, through today's schema. The
    read is refused when a property it asks for was added, renamed, dropped
-   or created again since that commit `D18`.
+   or created again since that commit `D18`. A fingerprint checks historical
+   access through today's catalog and describes the complete schema accepted
+   at the selected commit. If that schema is unavailable the read refuses.
 4. `read:4` `nearest` applies the query's filters before it ranks, and says
    whether it searched everything (`exhaustive`); only a result that is not
    exhaustive can miss a nearer row. Its distance is exact, so it compares
@@ -428,7 +431,10 @@ the guide has the full rules and this page keeps the promise.
    A change is the net change of its commit against its first parent: the
    entity after an insert, before and after an update, before a delete.
 6. `read:6` Any two commits can be compared, except across a schema change
-   over tables that hold rows, which is refused.
+   over tables that hold rows, which is refused. A fingerprint independently
+   describes one commit. Under the same algorithm, equal accepted schemas,
+   logical IDs, typed values and directed endpoints give equal graph digests
+   even on different roots. External Blobs compare by reference.
 7. `read:7` `changes baseline` returns an exact snapshot of one commit and a
    cursor that resumes the feed with the first commit after it. A consumer
    installs the snapshot before it saves the cursor.
@@ -465,18 +471,21 @@ Full rules: [queries](../user/queries/index.md),
 
 ### write
 
-1. `write:1` Inside one mutation, a later insert or update sees the earlier
+1. `write:1` Inside one mutation, each insert, upsert, replace or update sees earlier
    statements' rows. Its delete statements all read the starting commit and
-   remove everything they match. A mutation holds inserts and updates, or
+   remove everything they match. A mutation holds inserts, upserts, replacements and updates, or
    deletes, never both. An assigned value is a constant for the request (a
    literal, a parameter or `now()`) and cannot read the stored value, so an
    increment is a read followed by a write with a named head `D25`. So a
    writer that records a position (a sync's
    place in its source) can commit it with its inserts and updates, and
    needs a second commit for deletes.
-2. `write:2` A strict insert never becomes an upsert. An insert into a `@key`
-   type is an upsert by design. A key cannot be updated: changing it deletes
-   one entity and inserts another `D25`.
+2. `write:2` An `insert` only creates. It refuses an existing key, even one
+   created earlier in the mutation. With a declared key, `upsert` changes
+   only the properties supplied on a match and `replace` writes the entire
+   row, clearing omitted nullable properties. Both create on a miss.
+   Creation and replacement need every required value. An explicit null
+   clears a nullable property. A key cannot be updated.
 3. `write:3` A write with a named head applies only if that commit is still
    the head; the comparison is made at publication with the current head,
    never with the view the write was prepared on. Without one, a write
@@ -490,12 +499,13 @@ Full rules: [queries](../user/queries/index.md),
 4. `write:4` A revert publishes the inverse of one commit or one merge as a
    new commit, and leaves every other change in place. It is refused where a
    later commit depends on what it would undo `G8`.
-5. `write:5` A `load` has a mode. `append` refuses an id that exists.
-   `merge` upserts by id, and the last duplicate in the input wins.
-   `overwrite` makes each type in the batch exactly the batch's rows, so it
-   removes the entities the batch omits; types not in the batch are
-   unchanged. `merge` and `overwrite` are safe to send again; `append` is
-   refused the second time `D25`.
+5. `write:5` Every load names a mode. `append` refuses an existing id.
+   `replace` writes complete rows by id. `upsert` requires a declared key
+   and follows `write:2` independently for every record. Missing CSV
+   columns are omitted properties. A present empty cell supplies null.
+   Duplicate declared keys in one input are refused. For an unkeyed edge
+   with a repeated explicit id, `replace` keeps the last row. `overwrite`
+   makes each supplied type exactly the batch's rows. Other types are unchanged.
 6. `write:6` An edge whose `src` or `dst` does not exist is refused before
    publication, at every door. Deleting a node in a mutation deletes its
    edges in both directions in the same commit. A `load` that would leave a
@@ -600,7 +610,7 @@ Full rules: [schema](../user/schema/index.md).
 2. `maintain:2` On a served cluster, `optimize` runs only through the
    server, as a recorded operation the operator enables. `index build`,
    `index rebuild` and `cleanup` are refused while the server holds the
-   cluster, and `upgrade` refuses any graph inside a cluster.
+   cluster.
 3. `maintain:3` Between maintenance runs the cost of a read can grow with the
    writes since the last `optimize`, and storage grows with retained commits
    until `cleanup`. Neither is bounded by the engine `D17`.
@@ -707,6 +717,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | `G14` | `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), draft: one total order for every read |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
+| `G16` | Boundary, Versions | A format number identifies an encoding. Two different releases that write stamp 20 cannot distinguish their releases by the stamp. | [Storage upgrade support matrix](versioning.md#storage-upgrade-support-matrix) |
 
 ## Decisions
 
@@ -726,7 +737,7 @@ says so in its contract line.
 | `D4` † | `write.sees` | A named head is refused by any commit in between, related or not | A condition as narrow as what the caller read, so that an unrelated commit does not refuse a decision. How narrow: an entity, a property, a search? |
 | `D5` † | `merge.refuses` | Two agents that changed different properties of one entity conflict | Merge by property? It can build an entity neither branch wrote, so the merge would have to check per-entity constraints too |
 | `D6` † | `schema.refuses`, `schema+branch` | Schema apply runs on `main` only, with no other branch live | A schema change made on a branch and merged, under the same review as data? The test would be that each side's schema reads the other's data: additions optional or defaulted, no identity reused |
-| `D7` | `read+schema`, `read+branch`, `read+maintain` | On one server a read can wait behind schema apply, branch create or `schema upgrade-system-columns`. The refusals between an export or `changes baseline` and other kinds hold on one server only; nothing excludes them across servers | Reads never wait or refuse? |
+| `D7` | `read+schema`, `read+branch`, `read+maintain` | On one server a read can wait behind schema apply, or branch create. The refusals between an export, `fingerprint` or `changes baseline` and other kinds hold in one process only; nothing excludes them across servers | Reads never wait or refuse? |
 | `D8` † | `write+schema`, `write+maintain`, `write+reclaim` | Writers wait while schema apply or `cleanup` runs, and writers on `main` wait while `optimize` runs, for a time a run started without the server does not bound | Reads and writes served without pause through maintenance? |
 | `D9` | `E6` | Reads are checked at the server only. Policy scope stops at the branch class. A write needs no permission to read, so a refusal such as `key_conflict` can name an entity on a branch its caller cannot read. A denial is recorded in server logs only | Check reads at every door? Scope by type and property? Require read for a write that can reveal? Record denials where an operator can read them? |
 | `D10` | `read:1` | Groups that tie on the sort keys come back in no stated order | One total order for every sorted read? |
@@ -743,7 +754,7 @@ says so in its contract line.
 | `D22` † | Definitions, Commit | When a fact held true is an ordinary property, and nothing ranks, filters or supersedes by it | Valid time and supersession as a schema convention, or as a construct? |
 | `D23` † | Boundary, Versions | Every process on a graph is upgraded together | Old and new releases serving one graph while one replaces the other? |
 | `D24` † | Boundary, Failures covered | Nothing checks stored state against its history, so storage that lies is not detected | A check an operator can run? |
-| `D25` | `read:1`, `read:4`, `read:10`, `write:1`, `write:2`, `write:5` | These statements describe the language as it is. [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), a draft, changes each: a keyed `insert` becomes strict, beside `upsert` and `replace`; the load modes are renamed; an assignment can read the stored value; a write is a series of groups; a full-text search with no index is answered by a scan; one total order covers every read | Accept GQ 3? Then these statements change in the same pull request |
+| `D25` | `read:1`, `read:4`, `read:10`, `write:1` | These statements describe the language as it is. [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), a draft, changes each: an assignment can read the stored value; a write is a series of groups; a full-text search with no index is answered by a scan; one total order covers every read | Accept GQ 3? Then these statements change in the same pull request |
 | `D26` | Boundary, Versions | No document promises that error codes, query syntax or the export encoding stay the same across releases | Which of them are stable, and from which release? |
 
 ## Boundary
@@ -789,10 +800,9 @@ says so in its contract line.
   `G2` `G13`. A reader added for capacity still reads the head at start: it
   never answers from a head it has not checked (`read:2`).
 - **Versions.** An older release refuses a graph that a newer release has
-  written to, before it reads anything, and never misreads it. So every
-  process on a graph is upgraded together `D23`. A newer release opens the
-  storage versions its support matrix lists and refuses the others, naming
-  `upgrade` or a rebuild. A client and a server speak one HTTP contract
+  written to, before it reads anything, and never misreads it `G16`. So every
+  process on a graph is upgraded together `D23`. A release accepts only its current
+  storage formats and refuses others before recovery. A client and a server speak one HTTP contract
   version, and a mismatch is refused before anything runs. Nothing is
   promised across releases for error codes, query syntax or the export
   encoding `D26` ([versioning](versioning.md)).

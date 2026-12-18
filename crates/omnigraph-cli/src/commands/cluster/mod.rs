@@ -127,48 +127,6 @@ pub(crate) async fn run(
                 .await?;
             }
         }
-        ClusterCommand::UpgradeLedger {
-            writers_stopped,
-            json,
-        } => {
-            if !target.is_explicit() {
-                bail!("upgrade-ledger requires an explicit --target");
-            }
-            let caller = omnigraph_cluster::DeploymentCaller::storage_owner(resolve_actor(
-                scope.operator,
-                scope.actor,
-                stderr,
-            )?);
-            let status = retain_delivery_identity(
-                core_deployment_result(
-                    omnigraph_cluster::upgrade_deployment_ledger_with_binding(
-                        &binding,
-                        writers_stopped,
-                        &caller,
-                    )
-                    .await,
-                    json,
-                    stdout,
-                ),
-                format!(
-                    "Cluster-root: {}; inspect this root's ledger status before further recovery actions",
-                    omnigraph::storage::redacted_storage_uri(root)
-                ),
-            )?;
-            let outcome_report = (|| -> Result<()> {
-                write_json(&status, stdout)?;
-                stdout.flush()?;
-                Ok(())
-            })();
-            let lock_report = report_deployment_lock(&status, stderr);
-            retain_delivery_identity(
-                finish_deployment_reports(outcome_report, lock_report),
-                format!(
-                    "{}; inspect this root's ledger status before further recovery actions",
-                    deployment_status_identity(&status)
-                ),
-            )?;
-        }
         ClusterCommand::Status {
             json,
             deployment_id,

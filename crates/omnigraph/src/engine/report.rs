@@ -229,7 +229,6 @@ impl ExecutionReport {
         &self.rows
     }
 
-    /// The `spill` entries of node `id`, as `(rung, spilled)`.
     #[cfg(test)]
     pub(crate) fn spills(&self, id: NodeId) -> Vec<(usize, Spilled)> {
         self.spill

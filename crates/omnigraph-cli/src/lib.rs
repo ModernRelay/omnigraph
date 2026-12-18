@@ -41,6 +41,7 @@ mod graph_http;
 mod helpers;
 mod input;
 mod invocation;
+mod local_record;
 mod managed;
 #[cfg(test)]
 #[path = "../tests/support/managed_http.rs"]
@@ -48,7 +49,6 @@ mod managed_http_fixture;
 mod output;
 mod planes;
 mod presentation;
-mod schema_upgrade;
 mod scope;
 mod skill;
 mod stats;
@@ -60,14 +60,12 @@ mod toon;
 #[cfg(all(test, unix))]
 #[path = "../tests/support/unix_gateway.rs"]
 mod unix_gateway_fixture;
-mod upgrade;
 use cli::*;
 use helpers::*;
 use invocation::{MachineErrors, ParsedInvocation};
 
 pub mod app;
 use app::{error_output_of, sync_dir};
-use output::*;
 
 #[cfg(test)]
 #[path = "main_tests.rs"]

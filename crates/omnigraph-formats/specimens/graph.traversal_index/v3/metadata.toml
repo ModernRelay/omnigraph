@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Person nodes a, b and c. Knows edges a to b, b to c and a to c. Table 1:2 at version 7 with a staged pin and etag-1."
+expected = "The stamped Knows adjacency contains b and c as neighbors of a, and a and b as predecessors of c."
+varying = "none"
+
+[files]
+"csr-current.bin" = "79a8da581e71887b60854922a418094db97b7ae639275b0fea5d475a3e44effb"

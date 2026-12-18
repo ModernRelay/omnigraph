@@ -2595,7 +2595,7 @@ async fn redeclared_graph_is_isolated_from_delayed_old_storage_requests() {
             omnigraph::settings::SessionSettings::default(),
         );
         let row = serde_json::json!({"type":"Person","data":{"name":name}});
-        db.load_jsonl(&row.to_string(), omnigraph::loader::LoadMode::Merge)
+        db.load_jsonl(&row.to_string(), omnigraph::loader::LoadMode::Replace)
             .await
             .unwrap();
         db.snapshot_of("main").await.unwrap()
@@ -3083,7 +3083,10 @@ async fn catalogue_policy_deploys_without_a_managed_graph_and_survives_projectio
         .await
         .unwrap_err();
     assert_eq!(error.code, "unsupported_state_version");
-    assert!(error.message.contains("v4"), "{error:?}");
+    assert!(
+        error.message.contains("cluster.ledger version 4"),
+        "{error:?}"
+    );
     assert_eq!(fs::read(&state).unwrap(), earlier);
     assert!(!dir.path().join(CLUSTER_GRAPHS_DIR).exists());
     assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());

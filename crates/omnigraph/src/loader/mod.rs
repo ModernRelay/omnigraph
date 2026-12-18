@@ -16,15 +16,15 @@ use arrow_array::{
 use arrow_schema::{DataType, SchemaRef};
 use base64::Engine;
 use lance::blob::BlobArrayBuilder;
+use omnigraph_compiler::SystemColumns;
 use omnigraph_compiler::catalog::{Catalog, EdgeType, NodeType};
 use omnigraph_compiler::types::PropType;
-use omnigraph_compiler::{SYSTEM_COLUMNS_LEGACY, SystemColumns};
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value as JsonValue;
 
 use omnigraph_compiler::ir::{DeltaClass, LoadCheck, WriteKind, lower_load};
-use omnigraph_compiler::query::ast::{LoadStmt, LoadStmtMode, LoadTarget};
+use omnigraph_compiler::query::ast::{LoadStmt, LoadTarget};
 use omnigraph_planner::{
     BoundPlan, CommittedSide, Decision, MemorySource, Operation, RouteOverride, Side, SideId,
     TableRef, ValueTable, route,
@@ -39,14 +39,11 @@ use crate::error::{
 use crate::exec::staging::{MutationStaging, PendingMode, StagedMutation};
 use crate::seams::{catalog, decide_seam, fail};
 use crate::session::Session;
-use crate::storage_layer::{
-    DeletedIdBudget, KEYED_WRITE_MAX_BYTES, WriteBudget, retain_keyed_batch,
-};
+use crate::storage_layer::{DeletedIdBudget, KEYED_WRITE_MAX_BYTES, WriteBudget};
 use crate::table_store::CapturedSource;
 use crate::validate::load::{JudgedSide, LoadAdmission, RepeatRule, Report, WriteJudge};
 use crate::validate::plan::{WriteTable, judgment_rank, node_type_spec};
 
-/// Result of a load operation.
 #[derive(Debug, Clone, Default)]
 pub struct LoadResult {
     /// Branch the load landed on (`"main"` when no branch was given).
@@ -237,8 +234,8 @@ impl LoadIndexStatus {
 
 impl LoadReceipt {
     /// The measurement of a plan the engine ran: `Some` for a `load csv`
-    /// overwrite, whose operators recorded their rows; `None` for an append
-    /// or merge, which the keyed adapters run with no plan executed, and for
+    /// overwrite, whose operators recorded their rows; `None` for an append,
+    /// replace or upsert, which use the keyed adapters, and for
     /// a JSONL load.
     pub fn executed_plan(&self) -> Option<&LoadExecuted> {
         (self.plan.is_some() && !self.executed.operators.is_empty()).then_some(&self.executed)
@@ -253,7 +250,7 @@ pub struct LoadExecuted {
     pub source_bytes: u64,
     /// One entry per node of the executed plan in post-order, the source
     /// first, read from the node's operator after the plan ran; empty for a
-    /// load the engine did not run (append and merge).
+    /// load the engine did not run (append, replace and upsert).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<LoadOperatorExecuted>,
 }
@@ -328,23 +325,15 @@ pub struct IngestResult {
     pub declarations: Vec<IngestDeclarationResult>,
 }
 
-/// Load mode for data ingestion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LoadMode {
-    /// Overwrite existing data.
-    Overwrite,
-    /// Append to existing data.
-    Append,
-    /// Merge by `id` key (upsert).
-    Merge,
-}
+/// The same write intent for JSON loads and GQ CSV statements.
+pub use omnigraph_compiler::query::ast::LoadStmtMode as LoadMode;
 
 pub mod csv;
+mod input;
 pub(crate) mod read_reuse;
 pub use csv::{CSV_SOURCE_BYTES_RESOURCE, CSV_SOURCE_READ_DEADLINE, CsvLoadRequest};
 
-/// How the load input is read: lenient JSON, strict NDJSON envelopes, or
+/// How the load input is read: streamed JSON, strict NDJSON envelopes, or
 /// one CSV object fetched under the external Blob policy. Every shape ends
 /// in the same per-type Arrow batches and the same load transaction.
 #[derive(Clone, Copy)]
@@ -612,13 +601,12 @@ impl Session {
 
     /// Load a strict graph-shaped NDJSON batch onto `branch`.
     ///
-    /// Each nonblank line must be exactly one node or edge envelope. Unlike
-    /// [`Self::load_as`], this boundary rejects duplicate JSON members,
-    /// unknown or physical fields, noncanonical supplied ids, and compatibility
-    /// coercions. Omitted ids retain ordinary loader semantics: node `@key`
-    /// values derive canonical ids and other entities receive generated ids. The
-    /// operation otherwise uses the same transaction, validation, and
-    /// graph-level publication path as the ordinary loader.
+    /// Each nonblank line must be exactly one node or edge envelope. All
+    /// modes reject duplicate JSON members, unknown or physical fields,
+    /// noncanonical supplied ids and compatibility coercions. [`Self::load_as`]
+    /// shares those checks for `upsert` while accepting multiline JSON.
+    /// Omitted ids derive from `@key` or are generated on unkeyed types.
+    /// Both loaders use the same transaction, validation and publication path.
     pub async fn load_graph_batch_as(
         &self,
         branch: &str,
@@ -804,7 +792,7 @@ impl Omnigraph {
         write_budget: WriteBudget,
         query_memory_bytes: u64,
     ) -> Result<LoadOutcome> {
-        // Engine-layer policy gate (MR-722 fan-out / PR #3). Scope is
+        // Engine-layer policy gate. Scope is
         // `Branch(branch)` to match the HTTP-layer Change convention.
         // When a fork happens below, `branch_create_from_as` additionally
         // checks `BranchCreate` — both authorities are genuinely needed
@@ -1056,16 +1044,6 @@ impl Omnigraph {
     }
 }
 
-impl LoadMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            LoadMode::Overwrite => "overwrite",
-            LoadMode::Append => "append",
-            LoadMode::Merge => "merge",
-        }
-    }
-}
-
 impl LoadResult {
     fn into_ingest_result(self, mode: LoadMode) -> IngestResult {
         let declarations = self.to_ingest_declarations();
@@ -1161,18 +1139,6 @@ async fn load_jsonl_data(
     }
 }
 
-/// Retain CSV append/merge input against the shared keyed-write ceiling.
-fn admit_csv_batches(
-    prepared: &csv::PreparedCsvBatch,
-    mut prepared_keyed_bytes: u64,
-    write_budget: WriteBudget,
-) -> Result<u64> {
-    for batch in &prepared.batches {
-        prepared_keyed_bytes = retain_keyed_batch(prepared_keyed_bytes, batch, write_budget)?;
-    }
-    Ok(prepared_keyed_bytes)
-}
-
 async fn load_jsonl_reader_once<R: BufRead>(
     db: &Omnigraph,
     branch: Option<&str>,
@@ -1201,9 +1167,16 @@ async fn load_jsonl_reader_once<R: BufRead>(
             error.without_pre_effect_evidence()
         }
     })?;
-    // An overwrite replaces the rows it finds; an append or a merge only
-    // adds or upserts by key (`WriteAttempt::admit`).
-    attempt.admit(&txn, matches!(mode, LoadMode::Overwrite))?;
+    // Overwrite replaces the rows it finds. Upsert selects the prior row
+    // to fill omitted properties. Both depend on the captured identity.
+    attempt.admit(&txn, matches!(mode, LoadMode::Overwrite | LoadMode::Upsert))?;
+    let mut preparation = input::Preparation {
+        db,
+        txn: &txn,
+        mode,
+        write_budget,
+        retained: Default::default(),
+    };
     let catalog = Arc::clone(&txn.catalog);
     let snapshot = txn.base.clone();
     let mut planning = snapshot.clone();
@@ -1222,10 +1195,10 @@ async fn load_jsonl_reader_once<R: BufRead>(
         ..KeyedInputBudget::default()
     };
     // Strict syntax is independent of the keyed-write transaction ceiling.
-    // Append/Merge route through the bounded keyed adapter; Overwrite stages a
+    // Append, replace and upsert route through the bounded keyed adapter; Overwrite stages a
     // Lance replacement transaction and must retain the bulk-replacement
     // contract. Strict normalization still preflights its Arrow allocation.
-    let bounded_keyed_input = matches!(mode, LoadMode::Append | LoadMode::Merge);
+    let bounded_keyed_input = mode != LoadMode::Overwrite;
 
     let csv_buffers = memory.charge("load CSV input")?;
     let mut csv_batch = None;
@@ -1268,21 +1241,28 @@ async fn load_jsonl_reader_once<R: BufRead>(
         let (judged, explain) = crate::validate::plan::judged_table(
             decision,
             request.target.table_key(),
-            if mode == LoadMode::Merge {
-                DeltaClass::Upsert
-            } else {
-                DeltaClass::Insert
-            },
+            mode.delta(),
             Vec::new(),
         )?;
         load_plan = Some(explain);
         csv_judged = Some(judged);
         let capture = source.capture(request).await?;
         let decoding = memory.charge("load CSV decoding")?;
-        let prepared = csv::prepare_csv_batches(&catalog, request, capture, &mut |bytes| {
+        let mut prepared = csv::prepare_csv_batches(&catalog, request, capture, &mut |bytes| {
             decoding.grow(bytes)
         })?;
-        for batch in &prepared.batches {
+        for batch in &mut prepared.batches {
+            if mode == LoadMode::Upsert {
+                *batch = preparation
+                    .resolve_omissions(
+                        &prepared.table_key,
+                        batch.clone(),
+                        |_, name| prepared.supplied.contains(name),
+                        |_, reason| Err(OmniError::manifest(reason)),
+                    )
+                    .await?;
+            }
+            preparation.retain(batch)?;
             csv_buffers.hold(batch)?;
         }
         csv_batch = Some(prepared);
@@ -1294,6 +1274,24 @@ async fn load_jsonl_reader_once<R: BufRead>(
             &mut keyed_input_budget,
             &mut rejects,
         )?;
+    } else if mode == LoadMode::Upsert {
+        for (index, parsed) in serde_json::Deserializer::from_reader(reader)
+            .into_iter::<UniqueJsonValue>()
+            .enumerate()
+        {
+            let record = index + 1;
+            let UniqueJsonValue(value) = parsed.map_err(|e| {
+                OmniError::manifest(format!("invalid JSON at record {record}: {e}"))
+            })?;
+            push_strict_record(
+                &mut strict_rows,
+                &catalog,
+                value,
+                record,
+                bounded_keyed_input,
+                &mut keyed_input_budget,
+            )?;
+        }
     } else {
         // Parse a stream of JSON values. Accepts both compact JSONL (one object
         // per line) and pretty-printed JSON where a single object spans multiple
@@ -1424,49 +1422,34 @@ async fn load_jsonl_reader_once<R: BufRead>(
     // identity form one immutable authority unit.
     let mut staging = MutationStaging::new(write_budget);
     let pending_mode = match mode {
-        LoadMode::Merge => PendingMode::Upsert,
+        LoadMode::Replace | LoadMode::Upsert => PendingMode::Upsert,
         // Append mode is a strict exact-id insert. Every physical graph table
         // has `id` as its Lance PK in format v6, including edges and node types
         // without a user-declared @key; no keyed table has an Append side door.
-        // Merge mode applies last-write-wins source dedupe before fenced upsert.
         LoadMode::Append => PendingMode::StrictInsert,
         LoadMode::Overwrite => PendingMode::Overwrite,
     };
-    // Map LoadMode to the early table-version policy. Append/Merge may stage
+    // Map LoadMode to the early table-version policy. Keyed modes may stage
     // reclaimable files before the effect gates, then revalidate the complete
     // branch token and fully reprepare on a bounded pre-effect conflict.
     // Overwrite keeps the strict early check because it replaces the image; its
     // later branch-wide mismatch surfaces `ReadSetChanged` without replay.
     let load_op_kind = match mode {
         LoadMode::Append => crate::db::MutationOpKind::Insert,
-        LoadMode::Merge => crate::db::MutationOpKind::Merge,
+        LoadMode::Replace | LoadMode::Upsert => crate::db::MutationOpKind::Merge,
         LoadMode::Overwrite => crate::db::MutationOpKind::SchemaRewrite,
     };
     let StrictGraphRows {
-        nodes: mut strict_nodes,
-        edges: mut strict_edges,
+        nodes: strict_nodes,
+        edges: strict_edges,
         node_lines,
         edge_lines,
     } = strict_rows;
-    // A `skip` load types each record alone, so a fault one record carries is
-    // rejected by its line instead of failing the whole batch.
-    if rejects.skipping() {
-        reject_faulty_strict_records(
-            &catalog,
-            &mut strict_nodes,
-            &node_lines,
-            &mut strict_edges,
-            &edge_lines,
-            &mut rejects,
-            write_budget,
-        )?;
-    }
+    let mut rejected_nodes = input::RejectedNodes::default();
     let validate_started = std::time::Instant::now();
 
-    // Phase 2a: build and validate every node batch up front. Cheap and
-    // synchronous — surfaces validation errors before any S3 traffic.
+    // Phase 2a: build complete node batches before staging any table.
     let mut node_id_remap = TypedNodeIdRemap::default();
-    let mut prepared_keyed_bytes = 0;
     let mut prepared_nodes: Vec<(String, String, Vec<RecordBatch>, usize)> =
         Vec::with_capacity(node_rows.len().saturating_add(strict_nodes.len()));
     let mut __dst_nr: Vec<_> = node_rows.into_iter().collect();
@@ -1480,9 +1463,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
             catalog.system_columns,
             write_budget,
         )?;
-        if bounded_keyed_input {
-            prepared_keyed_bytes = retain_keyed_batch(prepared_keyed_bytes, &batch, write_budget)?;
-        }
+        preparation.retain(&batch)?;
         // Validation (value/enum/unique) runs end-of-load via the evaluator.
         let loaded_count = batch.num_rows();
         let table_key = format!("node:{}", type_name);
@@ -1498,10 +1479,19 @@ async fn load_jsonl_reader_once<R: BufRead>(
         let _entry = snapshot
             .dataset(&table_key)
             .ok_or_else(|| OmniError::manifest(missing_graph_type_at_snapshot(&table_key)))?;
-        let batch = normalize_strict_json_rows(&catalog, &table_key, &rows, write_budget)?;
-        if bounded_keyed_input {
-            prepared_keyed_bytes = retain_keyed_batch(prepared_keyed_bytes, &batch, write_budget)?;
-        }
+        let Some(batch) = preparation
+            .strict_batch(
+                &table_key,
+                rows,
+                &node_lines[&type_name],
+                &mut rejects,
+                &mut rejected_nodes,
+            )
+            .await?
+        else {
+            continue;
+        };
+        preparation.retain(&batch)?;
         let loaded_count = batch.num_rows();
         prepared_nodes.push((type_name, table_key, vec![batch], loaded_count));
     }
@@ -1509,7 +1499,6 @@ async fn load_jsonl_reader_once<R: BufRead>(
         let _entry = snapshot.dataset(&prepared.table_key).ok_or_else(|| {
             OmniError::manifest(missing_graph_type_at_snapshot(&prepared.table_key))
         })?;
-        prepared_keyed_bytes = admit_csv_batches(&prepared, prepared_keyed_bytes, write_budget)?;
         prepared_nodes.push((
             prepared.type_name,
             prepared.table_key,
@@ -1528,7 +1517,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
     for (type_name, table_key, batches, loaded_count) in prepared_nodes {
         // The loader only needs the captured expected version (the publisher's
         // CAS fence) for `ensure_path` — it discards the handle. With a
-        // non-strict load op (Merge/Append) and a `WriteTxn`, collapse #1 skips
+        // non-strict load op and a `WriteTxn`, collapse #1 skips
         // the dataset open and returns the pinned base version directly.
         let opened = db
             .open_for_mutation_on_branch(branch, &table_key, load_op_kind, Some(&txn))
@@ -1570,9 +1559,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
             catalog.system_columns,
             write_budget,
         )?;
-        if bounded_keyed_input {
-            prepared_keyed_bytes = retain_keyed_batch(prepared_keyed_bytes, &batch, write_budget)?;
-        }
+        preparation.retain(&batch)?;
         // Validation (enum/unique, edge-RI, @card) runs end-of-load via the evaluator.
         let loaded_count = batch.num_rows();
         let table_key = format!("edge:{}", edge_name);
@@ -1588,10 +1575,19 @@ async fn load_jsonl_reader_once<R: BufRead>(
         let _entry = snapshot
             .dataset(&table_key)
             .ok_or_else(|| OmniError::manifest(missing_graph_type_at_snapshot(&table_key)))?;
-        let batch = normalize_strict_json_rows(&catalog, &table_key, &rows, write_budget)?;
-        if bounded_keyed_input {
-            prepared_keyed_bytes = retain_keyed_batch(prepared_keyed_bytes, &batch, write_budget)?;
-        }
+        let Some(batch) = preparation
+            .strict_batch(
+                &table_key,
+                rows,
+                &edge_lines[&edge_name],
+                &mut rejects,
+                &mut rejected_nodes,
+            )
+            .await?
+        else {
+            continue;
+        };
+        preparation.retain(&batch)?;
         let loaded_count = batch.num_rows();
         prepared_edges.push((edge_name, table_key, vec![batch], loaded_count));
     }
@@ -1599,7 +1595,6 @@ async fn load_jsonl_reader_once<R: BufRead>(
         let _entry = snapshot.dataset(&prepared.table_key).ok_or_else(|| {
             OmniError::manifest(missing_graph_type_at_snapshot(&prepared.table_key))
         })?;
-        admit_csv_batches(&prepared, prepared_keyed_bytes, write_budget)?;
         prepared_edges.push((
             prepared.type_name,
             prepared.table_key,
@@ -1804,105 +1799,6 @@ async fn load_jsonl_reader_once<R: BufRead>(
     }))
 }
 
-/// Type each strict record alone and reject the ones that carry a fault of
-/// their own ([`Fault::Record`]), by source line: a value its type refuses, a
-/// constraint on the entity's own values (`@range`, `@check`, an enum), a
-/// missing required property or key, an unknown property. Then reject each edge
-/// whose endpoint was rejected, with the reason `endpoint rejected at line N`:
-/// the edge cannot load without its node, and the rejected node is the cause,
-/// so the edge counts against the bound too. A fault of the set (a duplicate
-/// key, an endpoint that exists nowhere, a cardinality) is the judge's, later,
-/// and is never skipped; an error that is not a record's propagates.
-///
-/// An endpoint is identified only when the rejected record named it (its `id`,
-/// or its `@key` values): a record rejected before its identity was read (a
-/// line that does not parse) leaves its edges to the judge, which refuses the
-/// load for an endpoint that exists nowhere. An edge to a rejected record is
-/// rejected even if an older node of that id is stored: the load asked to
-/// replace that node and did not.
-fn reject_faulty_strict_records(
-    catalog: &Catalog,
-    nodes: &mut HashMap<String, Vec<JsonValue>>,
-    node_lines: &HashMap<String, Vec<usize>>,
-    edges: &mut HashMap<String, Vec<JsonValue>>,
-    edge_lines: &HashMap<String, Vec<usize>>,
-    rejects: &mut RejectCollector,
-    write_budget: WriteBudget,
-) -> Result<()> {
-    let line_of = |lines: &HashMap<String, Vec<usize>>, name: &str, index: usize| {
-        lines
-            .get(name)
-            .and_then(|lines| lines.get(index))
-            .copied()
-            .unwrap_or(0)
-    };
-    // (node type, id) of every rejected node, with the line it sat on.
-    let mut rejected_nodes: HashMap<(String, String), usize> = HashMap::new();
-
-    let mut names: Vec<String> = nodes.keys().cloned().collect();
-    names.sort();
-    for name in names {
-        let originals = nodes.remove(&name).unwrap_or_default();
-        let mut kept = Vec::with_capacity(originals.len());
-        for (index, row) in originals.into_iter().enumerate() {
-            match record_fault(catalog, &format!("node:{name}"), &row, write_budget)? {
-                None => kept.push(row),
-                Some(reason) => {
-                    let line = line_of(node_lines, &name, index);
-                    if let Some(id) = rejected_node_id(catalog, &name, &row, write_budget) {
-                        rejected_nodes.entry((name.clone(), id)).or_insert(line);
-                    }
-                    rejects.reject(line, reason)?;
-                }
-            }
-        }
-        if !kept.is_empty() {
-            nodes.insert(name, kept);
-        }
-    }
-
-    let columns = catalog.system_columns;
-    let mut names: Vec<String> = edges.keys().cloned().collect();
-    names.sort();
-    for name in names {
-        let edge_type = catalog.edge_types.get(&name);
-        let originals = edges.remove(&name).unwrap_or_default();
-        let mut kept = Vec::with_capacity(originals.len());
-        for (index, row) in originals.into_iter().enumerate() {
-            let line = line_of(edge_lines, &name, index);
-            if let Some(reason) =
-                record_fault(catalog, &format!("edge:{name}"), &row, write_budget)?
-            {
-                rejects.reject(line, reason)?;
-                continue;
-            }
-            let rejected_endpoint = edge_type.and_then(|edge_type| {
-                [
-                    (columns.src, &edge_type.from_type),
-                    (columns.dst, &edge_type.to_type),
-                ]
-                .into_iter()
-                .find_map(|(column, node_type)| {
-                    let id = row.get(column)?.as_str()?;
-                    rejected_nodes
-                        .get(&(node_type.clone(), id.to_string()))
-                        .copied()
-                })
-            });
-            match rejected_endpoint {
-                Some(endpoint_line) => {
-                    rejects.reject(line, format!("endpoint rejected at line {endpoint_line}"))?
-                }
-                None => kept.push(row),
-            }
-        }
-        if !kept.is_empty() {
-            edges.insert(name, kept);
-        }
-    }
-    Ok(())
-}
-
 /// The fault of one record typed alone, if it carries one: the error of its
 /// typing or of a constraint on its own values, as long as [`classify`] calls
 /// it the record's. `Err` is an error that is not.
@@ -1910,9 +1806,16 @@ fn record_fault(
     catalog: &Catalog,
     table_key: &str,
     row: &JsonValue,
+    schema: &SchemaRef,
     write_budget: WriteBudget,
 ) -> Result<Option<String>> {
-    match normalize_strict_json_rows(catalog, table_key, std::slice::from_ref(row), write_budget) {
+    match normalize_strict_json_rows(
+        catalog,
+        table_key,
+        std::slice::from_ref(row),
+        schema,
+        write_budget,
+    ) {
         Ok(batch) => {
             let type_name = table_key
                 .split_once(':')
@@ -2154,11 +2057,7 @@ pub(crate) async fn plan_load(
     let stmt = LoadStmt {
         source: request.source.clone(),
         target: request.target.clone(),
-        mode: match request.mode {
-            LoadMode::Overwrite => LoadStmtMode::Overwrite,
-            LoadMode::Append => LoadStmtMode::Append,
-            LoadMode::Merge => LoadStmtMode::Merge,
-        },
+        mode: request.mode,
         delimiter: request.delimiter,
         header: request.header,
         columns: request.columns.clone(),
@@ -2454,10 +2353,17 @@ impl<'de> Deserialize<'de> for UniqueJsonValue {
     where
         D: Deserializer<'de>,
     {
-        deserializer
-            .deserialize_any(UniqueJsonVisitor)
-            .map(UniqueJsonValue)
+        deserialize_unique_json(deserializer).map(UniqueJsonValue)
     }
+}
+
+/// A cluster record may be deserialized as part of a larger JSON object.
+/// Reject duplicate keys before a version probe could lose one of them.
+#[doc(hidden)]
+pub fn deserialize_unique_json<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<JsonValue, D::Error> {
+    deserializer.deserialize_any(UniqueJsonVisitor)
 }
 
 struct UniqueJsonVisitor;
@@ -2569,119 +2475,14 @@ fn parse_strict_graph_rows<R: BufRead>(
                 serde_json::from_slice::<UniqueJsonValue>(&line).map_err(|e| {
                     OmniError::manifest(format!("invalid strict JSON at line {line_number}: {e}"))
                 })?;
-            let mut envelope = match value {
-                JsonValue::Object(envelope) => envelope,
-                _ => {
-                    return Err(OmniError::manifest(format!(
-                        "line {line_number}: graph batch record must be one JSON object"
-                    )));
-                }
-            };
-
-            match (envelope.contains_key("type"), envelope.contains_key("edge")) {
-                (true, false) => {
-                    validate_strict_envelope_fields(
-                        line_number,
-                        &envelope,
-                        &["type", "id", "data"],
-                    )?;
-                    let type_name = take_required_string(&mut envelope, "type", line_number)?;
-                    let identity = take_optional_string(&mut envelope, "id", line_number)?;
-                    let mut data = take_object_or_empty(&mut envelope, "data", line_number)?;
-                    if !catalog.node_types.contains_key(&type_name) {
-                        return Err(OmniError::manifest(format!(
-                            "line {line_number}: unknown node type '{type_name}'"
-                        )));
-                    }
-                    place_identity(
-                        format_args!("line {line_number}"),
-                        &mut data,
-                        identity,
-                        &catalog.node_types[&type_name].properties,
-                        catalog.system_columns,
-                    )?;
-                    let table_key = format!("node:{type_name}");
-                    let row = JsonValue::Object(data);
-                    if bounded_keyed_input {
-                        account_keyed_json_row(
-                            &table_key,
-                            &row,
-                            0,
-                            &catalog.node_types[&type_name].properties,
-                            keyed_input_budget,
-                        )?;
-                    }
-                    rows.node_lines
-                        .entry(type_name.clone())
-                        .or_default()
-                        .push(line_number);
-                    rows.nodes.entry(type_name).or_default().push(row);
-                }
-                (false, true) => {
-                    validate_strict_envelope_fields(
-                        line_number,
-                        &envelope,
-                        &["edge", "id", "from", "to", "data"],
-                    )?;
-                    let edge_name = take_required_string(&mut envelope, "edge", line_number)?;
-                    let identity = take_optional_string(&mut envelope, "id", line_number)?;
-                    let from = take_required_string(&mut envelope, "from", line_number)?;
-                    let to = take_required_string(&mut envelope, "to", line_number)?;
-                    let mut data = take_object_or_empty(&mut envelope, "data", line_number)?;
-                    for reserved in [catalog.system_columns.src, catalog.system_columns.dst] {
-                        if data.contains_key(reserved) {
-                            return Err(OmniError::manifest(format!(
-                                "line {line_number}: edge data field '{reserved}' is reserved structural state"
-                            )));
-                        }
-                    }
-                    let edge_type = catalog.lookup_edge_by_name(&edge_name).ok_or_else(|| {
-                        OmniError::manifest(format!(
-                            "line {line_number}: unknown edge type '{edge_name}'"
-                        ))
-                    })?;
-                    place_identity(
-                        format_args!("line {line_number}"),
-                        &mut data,
-                        identity,
-                        &edge_type.properties,
-                        catalog.system_columns,
-                    )?;
-                    let canonical = edge_type.name.clone();
-                    let table_key = format!("edge:{canonical}");
-                    if bounded_keyed_input {
-                        account_keyed_json_row(
-                            &table_key,
-                            &JsonValue::Object(data.clone()),
-                            from.len().saturating_add(to.len()),
-                            &edge_type.properties,
-                            keyed_input_budget,
-                        )?;
-                    }
-                    data.insert(
-                        catalog.system_columns.src.to_string(),
-                        JsonValue::String(from),
-                    );
-                    data.insert(
-                        catalog.system_columns.dst.to_string(),
-                        JsonValue::String(to),
-                    );
-                    rows.edge_lines
-                        .entry(canonical.clone())
-                        .or_default()
-                        .push(line_number);
-                    rows.edges
-                        .entry(canonical)
-                        .or_default()
-                        .push(JsonValue::Object(data));
-                }
-                _ => {
-                    return Err(OmniError::manifest(format!(
-                        "line {line_number}: graph batch record must contain exactly one of 'type' or 'edge'"
-                    )));
-                }
-            }
-            Ok(())
+            push_strict_record(
+                &mut rows,
+                catalog,
+                value,
+                line_number,
+                bounded_keyed_input,
+                keyed_input_budget,
+            )
         })();
         match outcome {
             Ok(()) => {}
@@ -2695,8 +2496,129 @@ fn parse_strict_graph_rows<R: BufRead>(
     Ok(rows)
 }
 
-/// Place the envelope identity under the graph's physical spelling. Legacy
-/// graphs also accept `data.id`; current graphs reserve it for declared properties.
+/// Preserve the JSON stream framing on the compatibility route, while
+/// requiring typed, unambiguous fields for every partial update. A type
+/// mismatch must never be interpreted as a request to clear a nullable cell.
+fn push_strict_record(
+    rows: &mut StrictGraphRows,
+    catalog: &Catalog,
+    value: JsonValue,
+    line_number: usize,
+    bounded_keyed_input: bool,
+    keyed_input_budget: &mut KeyedInputBudget,
+) -> Result<()> {
+    let mut envelope = match value {
+        JsonValue::Object(envelope) => envelope,
+        _ => {
+            return Err(OmniError::manifest(format!(
+                "line {line_number}: graph batch record must be one JSON object"
+            )));
+        }
+    };
+
+    match (envelope.contains_key("type"), envelope.contains_key("edge")) {
+        (true, false) => {
+            validate_strict_envelope_fields(line_number, &envelope, &["type", "id", "data"])?;
+            let type_name = take_required_string(&mut envelope, "type", line_number)?;
+            let identity = take_optional_string(&mut envelope, "id", line_number)?;
+            let mut data = take_object_or_empty(&mut envelope, "data", line_number)?;
+            if !catalog.node_types.contains_key(&type_name) {
+                return Err(OmniError::manifest(format!(
+                    "line {line_number}: unknown node type '{type_name}'"
+                )));
+            }
+            place_identity(
+                format_args!("line {line_number}"),
+                &mut data,
+                identity,
+                &catalog.node_types[&type_name].properties,
+                catalog.system_columns,
+            )?;
+            let table_key = format!("node:{type_name}");
+            let row = JsonValue::Object(data);
+            if bounded_keyed_input {
+                account_keyed_json_row(
+                    &table_key,
+                    &row,
+                    0,
+                    &catalog.node_types[&type_name].properties,
+                    keyed_input_budget,
+                )?;
+            }
+            rows.node_lines
+                .entry(type_name.clone())
+                .or_default()
+                .push(line_number);
+            rows.nodes.entry(type_name).or_default().push(row);
+        }
+        (false, true) => {
+            validate_strict_envelope_fields(
+                line_number,
+                &envelope,
+                &["edge", "id", "from", "to", "data"],
+            )?;
+            let edge_name = take_required_string(&mut envelope, "edge", line_number)?;
+            let identity = take_optional_string(&mut envelope, "id", line_number)?;
+            let from = take_required_string(&mut envelope, "from", line_number)?;
+            let to = take_required_string(&mut envelope, "to", line_number)?;
+            let mut data = take_object_or_empty(&mut envelope, "data", line_number)?;
+            for reserved in [catalog.system_columns.src, catalog.system_columns.dst] {
+                if data.contains_key(reserved) {
+                    return Err(OmniError::manifest(format!(
+                        "line {line_number}: edge data field '{reserved}' is reserved structural state"
+                    )));
+                }
+            }
+            let edge_type = catalog.lookup_edge_by_name(&edge_name).ok_or_else(|| {
+                OmniError::manifest(format!(
+                    "line {line_number}: unknown edge type '{edge_name}'"
+                ))
+            })?;
+            place_identity(
+                format_args!("line {line_number}"),
+                &mut data,
+                identity,
+                &edge_type.properties,
+                catalog.system_columns,
+            )?;
+            let canonical = edge_type.name.clone();
+            let table_key = format!("edge:{canonical}");
+            if bounded_keyed_input {
+                account_keyed_json_row(
+                    &table_key,
+                    &JsonValue::Object(data.clone()),
+                    from.len().saturating_add(to.len()),
+                    &edge_type.properties,
+                    keyed_input_budget,
+                )?;
+            }
+            data.insert(
+                catalog.system_columns.src.to_string(),
+                JsonValue::String(from),
+            );
+            data.insert(
+                catalog.system_columns.dst.to_string(),
+                JsonValue::String(to),
+            );
+            rows.edge_lines
+                .entry(canonical.clone())
+                .or_default()
+                .push(line_number);
+            rows.edges
+                .entry(canonical)
+                .or_default()
+                .push(JsonValue::Object(data));
+        }
+        _ => {
+            return Err(OmniError::manifest(format!(
+                "line {line_number}: graph batch record must contain exactly one of 'type' or 'edge'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The envelope owns identity. A declared property named `id` is ordinary data.
 fn place_identity(
     location: fmt::Arguments<'_>,
     data: &mut serde_json::Map<String, JsonValue>,
@@ -2704,16 +2626,13 @@ fn place_identity(
     properties: &HashMap<String, PropType>,
     system_columns: SystemColumns,
 ) -> Result<()> {
-    if system_columns != SYSTEM_COLUMNS_LEGACY
-        && data.contains_key("id")
-        && !properties.contains_key("id")
-    {
+    if data.contains_key("id") && !properties.contains_key("id") {
         return Err(OmniError::manifest(format!(
             "{location}: unknown input field 'id': move data.id to the top-level 'id' field; \
              data.id is only valid when the schema declares an 'id' property"
         )));
     }
-    if system_columns != SYSTEM_COLUMNS_LEGACY && data.contains_key(system_columns.id) {
+    if data.contains_key(system_columns.id) {
         return Err(OmniError::manifest(format!(
             "{location}: data field '{}' is reserved physical state; the entity id \
              is the top-level 'id' field",
@@ -2721,13 +2640,6 @@ fn place_identity(
         )));
     }
     if let Some(identity) = identity {
-        if system_columns == SYSTEM_COLUMNS_LEGACY && data.contains_key(system_columns.id) {
-            return Err(OmniError::manifest(format!(
-                "{location}: the entity id is given both as the top-level 'id' and \
-                 as data.{}",
-                system_columns.id
-            )));
-        }
         data.insert(system_columns.id.to_string(), JsonValue::String(identity));
     }
     Ok(())
@@ -3285,10 +3197,11 @@ fn edge_key_columns(
 /// Normalize a bounded group of caller-shaped rows into one dense logical
 /// Arrow batch. This keeps strict validation at the graph facade without
 /// paying one RecordBatch allocation per NDJSON line.
-pub(crate) fn normalize_strict_json_rows(
+fn normalize_strict_json_rows(
     catalog: &Catalog,
     table_key: &str,
     rows: &[JsonValue],
+    schema: &SchemaRef,
     write_budget: WriteBudget,
 ) -> Result<RecordBatch> {
     if rows.is_empty() {
@@ -3301,13 +3214,25 @@ pub(crate) fn normalize_strict_json_rows(
             .node_types
             .get(type_name)
             .ok_or_else(|| OmniError::manifest(format!("unknown node type '{type_name}'")))?;
-        normalize_strict_node_rows(node_type, rows, catalog.system_columns, write_budget)
+        normalize_strict_node_rows(
+            node_type,
+            Arc::clone(schema),
+            rows,
+            catalog.system_columns,
+            write_budget,
+        )
     } else if let Some(type_name) = table_key.strip_prefix("edge:") {
         let edge_type = catalog
             .edge_types
             .get(type_name)
             .ok_or_else(|| OmniError::manifest(format!("unknown edge type '{type_name}'")))?;
-        normalize_strict_edge_rows(edge_type, rows, catalog.system_columns, write_budget)
+        normalize_strict_edge_rows(
+            edge_type,
+            Arc::clone(schema),
+            rows,
+            catalog.system_columns,
+            write_budget,
+        )
     } else {
         Err(OmniError::manifest(format!(
             "invalid table key '{table_key}'"
@@ -3317,6 +3242,7 @@ pub(crate) fn normalize_strict_json_rows(
 
 fn normalize_strict_node_rows(
     node_type: &NodeType,
+    schema: SchemaRef,
     rows: &[JsonValue],
     system_columns: SystemColumns,
     write_budget: WriteBudget,
@@ -3334,7 +3260,6 @@ fn normalize_strict_node_rows(
         validate_optional_row_id(&node_type.name, object, system_columns)?;
     }
 
-    let schema = Arc::clone(&node_type.arrow_schema);
     preflight_strict_rows_arrow_bytes(
         &schema,
         &objects,
@@ -3426,6 +3351,7 @@ fn normalize_strict_node_rows(
 
 fn normalize_strict_edge_rows(
     edge_type: &EdgeType,
+    schema: SchemaRef,
     rows: &[JsonValue],
     system_columns: SystemColumns,
     write_budget: WriteBudget,
@@ -3445,7 +3371,6 @@ fn normalize_strict_edge_rows(
         validate_required_row_string(&edge_type.name, system_columns.dst, object)?;
     }
 
-    let schema = Arc::clone(&edge_type.arrow_schema);
     preflight_strict_rows_arrow_bytes(
         &schema,
         &objects,
@@ -6144,7 +6069,7 @@ node Doc {
 
     #[tokio::test]
     #[allow(deprecated)]
-    async fn test_ingest_existing_branch_ignores_from_and_merges_data() {
+    async fn test_ingest_existing_branch_ignores_from_and_replaces_data() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let db = Session::from_defaults(
@@ -6162,7 +6087,7 @@ node Doc {
                 Some("missing-base"),
                 r#"{"type":"Person","data":{"name":"Bob","age":26}}
 {"type":"Person","data":{"name":"Eve","age":31}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
@@ -6170,7 +6095,7 @@ node Doc {
         assert_eq!(result.branch, "feature");
         assert_eq!(result.base_branch, "missing-base");
         assert!(!result.branch_created);
-        assert_eq!(result.mode, LoadMode::Merge);
+        assert_eq!(result.mode, LoadMode::Replace);
         assert_eq!(
             result.declarations,
             vec![IngestDeclarationResult {
@@ -6258,7 +6183,7 @@ node Doc {
         );
 
         let result = db
-            .load_as("feature", Some("main"), TEST_DATA, LoadMode::Merge, None)
+            .load_as("feature", Some("main"), TEST_DATA, LoadMode::Replace, None)
             .await
             .unwrap();
 
@@ -6279,7 +6204,7 @@ node Doc {
                 "feature",
                 Some("main"),
                 r#"{"type":"Person","data":{"name":"Bob","age":26}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
                 None,
             )
             .await
@@ -6298,7 +6223,7 @@ node Doc {
         );
 
         let result = db
-            .load_as("nonexistent", None, TEST_DATA, LoadMode::Merge, None)
+            .load_as("nonexistent", None, TEST_DATA, LoadMode::Replace, None)
             .await;
         assert!(
             result.is_err(),

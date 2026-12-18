@@ -860,7 +860,7 @@ async fn optimize_counts_index_remapping_before_writes_and_preserves_coverage() 
                 "data": {"slug": slug, "n": n, "embedding": [n as f32, 0.0, 0.0, 0.0]},
             })
             .to_string(),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -919,7 +919,7 @@ async fn optimize_byte_budget_defers_the_tables_after_it_and_resumes_there() {
     for name in ["Acme", "Beta", "Cygnus", "Delta"] {
         db.load_jsonl(
             &serde_json::json!({"type": "Company", "data": {"name": name}}).to_string(),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1298,7 +1298,7 @@ async fn optimize_preserves_manifest_registry_fragments() {
         !stats
             .iter()
             .any(|s| s.type_key == "_graph_commits" || s.type_key == "_graph_commit_actors"),
-        "no commit-graph datasets exist after Phase B — optimize must not report them"
+        "no commit-graph datasets exist — optimize must not report them"
     );
 
     let recovery_dir = dir.path().join("__recovery");
@@ -1477,7 +1477,7 @@ node Doc {
     db.load_jsonl(
         "{\"type\":\"Doc\",\"data\":{\"slug\":\"d1\",\"rank\":1}}\n\
          {\"type\":\"Doc\",\"data\":{\"slug\":\"d2\",\"rank\":2}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1488,7 +1488,7 @@ node Doc {
     db.load_jsonl(
         "{\"type\":\"Doc\",\"data\":{\"slug\":\"d3\",\"rank\":3}}\n\
          {\"type\":\"Doc\",\"data\":{\"slug\":\"d4\",\"rank\":4}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1653,14 +1653,14 @@ node Tag {\n    slug: String @key\n}\n";
     db.load_jsonl(
         "{\"type\":\"Doc\",\"data\":{\"slug\":\"d2\",\"content\":\"base64:\"}}\n\
          {\"type\":\"Doc\",\"data\":{\"slug\":\"d3\",\"content\":\"base64:cm93LXRocmVl\"}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
     db.load_jsonl(
         "{\"type\":\"Doc\",\"data\":{\"slug\":\"d4\",\"content\":\"base64:cm93LWZvdXI=\"}}\n\
          {\"type\":\"Doc\",\"data\":{\"slug\":\"d5\",\"content\":\"base64:cm93LWZpdmU=\"}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1682,16 +1682,17 @@ node Tag {\n    slug: String @key\n}\n";
         "test precondition: valid empty must lead the second of three fragments"
     );
     // Plain table, also multi-fragment so it has something to compact.
-    db.load_jsonl("{\"type\":\"Tag\",\"data\":{\"slug\":\"t1\"}}\n{\"type\":\"Tag\",\"data\":{\"slug\":\"t2\"}}", LoadMode::Merge, )
+    db.load_jsonl("{\"type\":\"Tag\",\"data\":{\"slug\":\"t1\"}}\n{\"type\":\"Tag\",\"data\":{\"slug\":\"t2\"}}", LoadMode::Replace, )
     .await
     .unwrap();
     db.load_jsonl(
         "{\"type\":\"Tag\",\"data\":{\"slug\":\"t3\"}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
 
+    let original = helpers::checked_fingerprint(&db, "main").await;
     let commits_before = db.list_commits(None).await.unwrap();
     let head_before = commits_before
         .first()
@@ -1735,6 +1736,10 @@ node Tag {\n    slug: String @key\n}\n";
         doc.fragments_added
     );
     assert!(tag.committed(), "plain table compaction must be published");
+    let compacted = helpers::checked_fingerprint(&db, "main").await;
+    assert_ne!(original.commit_id, compacted.commit_id);
+    assert_eq!(original.graph_digest, compacted.graph_digest);
+    assert_eq!(original.types, compacted.types);
 
     // Both productive tables share one graph visibility point. Physical
     // __manifest compaction below may add Lance versions, so lineage is the
@@ -1812,7 +1817,7 @@ async fn optimize_compacts_large_blob_rows_in_bounded_batches() {
         let mode = if load == 0 {
             LoadMode::Overwrite
         } else {
-            LoadMode::Merge
+            LoadMode::Replace
         };
         db.load_jsonl(&lines.join("\n"), mode).await.unwrap();
     }
@@ -1992,7 +1997,7 @@ async fn optimize_sizes_a_blob_batch_by_the_sum_of_a_rows_blob_columns() {
         let mode = if load == 0 {
             LoadMode::Overwrite
         } else {
-            LoadMode::Merge
+            LoadMode::Replace
         };
         db.load_jsonl(&line, mode).await.unwrap();
     }
@@ -2069,7 +2074,7 @@ async fn optimize_compacts_blob_fragments_with_deleted_rows() {
         let mode = if load == 0 {
             LoadMode::Overwrite
         } else {
-            LoadMode::Merge
+            LoadMode::Replace
         };
         db.load_jsonl(&lines.join("\n"), mode).await.unwrap();
     }
@@ -2151,7 +2156,7 @@ async fn optimize_sizes_each_compaction_task_from_its_own_fragments() {
         let mode = if load == 0 {
             LoadMode::Overwrite
         } else {
-            LoadMode::Merge
+            LoadMode::Replace
         };
         db.load_jsonl(&line, mode).await.unwrap();
         if load == 1 {
@@ -2229,7 +2234,7 @@ async fn optimize_does_not_size_a_blob_batch_by_external_references() {
     db.load_jsonl(&lines[0].to_string(), LoadMode::Overwrite)
         .await
         .unwrap();
-    db.load_jsonl(&lines[1].to_string(), LoadMode::Merge)
+    db.load_jsonl(&lines[1].to_string(), LoadMode::Replace)
         .await
         .unwrap();
     let external = db
@@ -2532,7 +2537,7 @@ async fn optimize_then_cleanup_erases_dropped_property_values() {
     db.load(
         "retained",
         r#"{"type":"Tag","data":{"slug":"u","icon":"base64:dQ=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2746,8 +2751,6 @@ async fn foreign_drift_is_listed_without_publishing_and_schema_apply_stages_on_t
     );
 }
 
-/// A foreign raw delete is listed by the collector, never adopted, and reads
-/// still resolve the pin.
 #[tokio::test]
 async fn a_foreign_delete_is_listed_by_the_collector_and_never_adopted() {
     let dir = tempfile::tempdir().unwrap();
@@ -2868,7 +2871,7 @@ async fn full_text_rebuild_replaces_all_columns_and_segments_in_one_publication(
     )
     .await
     .unwrap();
-    db.load_jsonl(r#"{"type":"Person","data":{"name":"Alice","age":30,"biography":"organism university running"}}"#, LoadMode::Merge, )
+    db.load_jsonl(r#"{"type":"Person","data":{"name":"Alice","age":30,"biography":"organism university running"}}"#, LoadMode::Replace, )
     .await
     .unwrap();
     db.ensure_indices_as(None).await.unwrap();
@@ -3051,7 +3054,7 @@ async fn index_build_on_a_branch_builds_missing_and_lagging_indexes_issue_840() 
             "\n",
             r#"{"type":"Person","data":{"name":"Eve","age":41}}"#,
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -3244,7 +3247,7 @@ query patch($v: Vector(4)?) {
             "\n",
             r#"{"type":"D","data":{"slug":"k5","v":[1.0,-2.0,-2.0,-1.0]}}"#,
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -3710,7 +3713,7 @@ async fn cleanup_older_than_zero_preserves_head() {
 
     // Smoke test: after aggressive cleanup, we can still read and write the
     // graph — head wasn't pruned.
-    db.load_jsonl(TEST_DATA, LoadMode::Merge).await.unwrap();
+    db.load_jsonl(TEST_DATA, LoadMode::Replace).await.unwrap();
 }
 
 #[tokio::test]
@@ -3795,11 +3798,11 @@ async fn cleanup_retains_the_commit_a_branch_starts_at() {
         &db,
         MUTATION_QUERIES,
         "insert_person",
-        &mixed_params(&[("$name", "Eve")], &[("$age", 40)]),
+        &mixed_params(&[("$name", "Ian")], &[("$age", 40)]),
     )
     .await
     .unwrap();
-    let eve = db.list_commits(Some("main")).await.unwrap()[0]
+    let ian = db.list_commits(Some("main")).await.unwrap()[0]
         .graph_commit_id
         .clone();
     add_person_fragments(&db).await;
@@ -3826,15 +3829,15 @@ async fn cleanup_retains_the_commit_a_branch_starts_at() {
         .expect("a commit a live branch starts at stays retained");
 
     let refused = db
-        .branch_create_from(at(&eve), "at-eve")
+        .branch_create_from(at(&ian), "at-ian")
         .await
-        .expect_err("cleanup reclaimed the Person version Eve's commit pins")
+        .expect_err("cleanup reclaimed the Person version Ian's commit pins")
         .into_completion_evidence()
         .0;
     assert!(
         matches!(
             &refused,
-            OmniError::SnapshotReleased { graph_commit_id } if graph_commit_id == &eve
+            OmniError::SnapshotReleased { graph_commit_id } if graph_commit_id == &ian
         ),
         "{refused:?}"
     );
@@ -3843,7 +3846,7 @@ async fn cleanup_retains_the_commit_a_branch_starts_at() {
             .await
             .unwrap()
             .iter()
-            .any(|branch| branch == "at-eve")
+            .any(|branch| branch == "at-ian")
     );
 }
 
@@ -4180,7 +4183,7 @@ async fn cleanup_then_optimize_preserves_rows_and_table_remains_writable() {
     assert_eq!(count_rows(&db, "node:Company").await, companies_before);
 
     // Table is still writable after the cleanup+optimize sequence.
-    db.load_jsonl(TEST_DATA, LoadMode::Merge).await.unwrap();
+    db.load_jsonl(TEST_DATA, LoadMode::Replace).await.unwrap();
     assert_eq!(count_rows(&db, "node:Person").await, people_before);
 }
 
@@ -4367,7 +4370,7 @@ async fn cleanup_reconciles_live_branch_orphan_fork_and_keeps_the_branch_write()
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"Acme"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -4468,7 +4471,7 @@ async fn cleanup_age_window_preserves_a_recent_snapshot_across_a_pointer_switch(
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"RecentCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -4489,7 +4492,7 @@ async fn cleanup_age_window_preserves_a_recent_snapshot_across_a_pointer_switch(
         "main",
         None,
         r#"{"type":"Company","data":{"name":"LaterCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -4911,7 +4914,7 @@ async fn cleanup_preserves_the_pin_a_lazy_child_reads_after_its_parent_retires()
             "feature",
             None,
             r#"{"type":"Company","data":{"name":"BorrowedCo"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
             None,
         )
         .await
@@ -4929,7 +4932,7 @@ async fn cleanup_preserves_the_pin_a_lazy_child_reads_after_its_parent_retires()
             "main",
             None,
             r#"{"type":"Company","data":{"name":"MainCo"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
             None,
         )
         .await
@@ -4966,7 +4969,7 @@ async fn cleanup_preserves_the_pin_a_lazy_child_reads_after_its_parent_retires()
                 "child",
                 None,
                 r#"{"type":"Company","data":{"name":"ChildCo"}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
                 None,
             )
             .await
@@ -5028,7 +5031,7 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"Acme"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -5147,7 +5150,7 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
     assert!(Dataset::open(&replacement_uri).await.is_ok());
 }
 
-// Regression (iss-848): a table with rows but NULL vectors (the load-before-
+// A table with rows but NULL vectors (the load-before-
 // embed window) must remain writable and reconcilable. RFC-022-enrolled writes
 // publish only their logical data effect; physical indexes are derived work.
 // The vector (IVF) index cannot train on 0 vectors, so the index chokepoint must
@@ -5168,7 +5171,7 @@ async fn index_build_tolerates_null_vector_rows() {
     db.load_jsonl(
         "{\"type\":\"Doc\",\"data\":{\"slug\":\"d1\",\"n\":1}}\n\
          {\"type\":\"Doc\",\"data\":{\"slug\":\"d2\",\"n\":2}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("load rows with null embeddings");
@@ -5212,12 +5215,11 @@ async fn index_build_tolerates_null_vector_rows() {
     assert!(!ds.has_vector_index("embedding").await.unwrap());
 }
 
-// iss-848: `optimize` converges declared-but-unbuilt indexes. After an @index is
+// `optimize` converges declared-but-unbuilt indexes. After an @index is
 // added post-data (a metadata-only apply that defers the physical build), the
 // column is unindexed and reads scan. `optimize` — the operator's reconciler,
 // run on a cron — must materialize it, by composing the ensure_indices
-// reconciler after the compaction sweep. Pre-iss-848 optimize only maintained
-// coverage of EXISTING indexes (optimize_indices) and never created missing ones.
+// reconciler after the compaction sweep.
 #[tokio::test]
 async fn optimize_materializes_index_declared_but_unbuilt() {
     let dir = tempfile::tempdir().unwrap();
@@ -5227,13 +5229,13 @@ async fn optimize_materializes_index_declared_but_unbuilt() {
     db.load_jsonl(
         "{\"type\":\"Doc\",\"data\":{\"slug\":\"d1\",\"rank\":1}}\n\
          {\"type\":\"Doc\",\"data\":{\"slug\":\"d2\",\"rank\":2}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
 
     // Add @index on `rank` after data exists: a metadata-only apply that defers
-    // the physical build (iss-848), so the column is declared-indexed but unbuilt.
+    // the physical build, so the column is declared-indexed but unbuilt.
     let v2 = "node Doc {\n    slug: String @key\n    rank: I32 @index\n}\n";
     db.apply_schema(v2).await.expect("index-only apply");
 
@@ -5267,7 +5269,7 @@ async fn optimize_materializes_index_declared_but_unbuilt() {
     );
 }
 
-// iss-848 (PR review): the rename path also defers index building. A RenameType
+// The rename path also defers index building. A RenameType
 // migration writes the renamed table as a new dataset with the existing rows
 // but no indexes (its inline build was removed). optimize must then materialize
 // the declared index on the renamed table.
@@ -5280,7 +5282,7 @@ async fn optimize_materializes_index_after_type_rename() {
     db.load_jsonl(
         "{\"type\":\"Doc\",\"data\":{\"slug\":\"d1\",\"rank\":1}}\n\
          {\"type\":\"Doc\",\"data\":{\"slug\":\"d2\",\"rank\":2}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();

@@ -1,70 +1,35 @@
 //! The cluster lock's lease: heartbeats, self-fencing and takeover.
 //!
-//! A held version-3 lock (`state_lock`) carries `lease_seconds`; only a
-//! server's lock on S3 is leased. Its owner renews it by creating
-//! `__cluster/lease/<lock_id>/beat-<seq>.json`, put-if-absent, every third
-//! of a lease. A successor that finds the lock held watches those beats: a
-//! new beat means the owner is alive, and the successor refuses. When no
-//! beat appears for a lease and a half of the successor's own monotonic
-//! time, counted up to the send of a listing that still finds none, the
-//! successor creates `__cluster/lease/<lock_id>/superseded.json` if absent,
-//! then replaces `lock.json` with its own record by if-match on the version
-//! it first read. The if-match, never the claim, decides the next owner: of
-//! two successors, or of a successor and the old owner's release, exactly
-//! one applies. A claim left by a successor that stopped before its if-match
-//! decides nothing, so the next start takes the lock over the same way.
+//! Only a server's lock on S3 is leased: its version-3 record (`state_lock`) carries
+//! `lease_seconds`. The owner renews it by creating
+//! `__cluster/lease/<lock_id>/beat-<seq>.json`, put-if-absent, every third of a lease.
+//! A successor that sees no new beat for long enough creates `superseded.json` beside
+//! the beats, which is its claim, then replaces `lock.json` by if-match on the version
+//! it first read. The if-match decides the next owner, never the claim: of two
+//! successors, or of a successor and the old owner's release, exactly one applies. A
+//! claim left by a successor that stopped before its if-match does not block the next
+//! takeover.
 //!
-//! The owner fences itself first. It measures from the start of its last
-//! acknowledged beat, and when two thirds of a lease pass without a newer
-//! one it stops: the holder closes admission and storage mutation and exits,
-//! and never resumes, because a successor may already act. The gap between
-//! the owner's two thirds of a lease and the successor's lease and a half
-//! covers clock-rate drift and scheduling delay; the protocol needs no
-//! synchronized clocks.
+//! The owner fences itself two thirds of a lease after the start of its last
+//! acknowledged beat. It then stops and never resumes, because a successor may already
+//! act. A successor waits a lease and a half of silence, on its own monotonic clock.
+//! The gap between the two covers clock-rate drift and scheduling delay, so the
+//! protocol needs no synchronized clocks.
 //!
-//! An owner whose clock stopped, as in a suspended VM, resumes with that
-//! deadline still ahead, after a successor may have taken over. So before
-//! each beat the owner reads the claim and `lock.json`, and stops when a
-//! claim names its lock or the record no longer holds it: the claim stops
-//! it before the successor's if-match, and the record, which never names
-//! that lock id again once replaced, after. A takeover leaves the old lease
-//! directory in place, so an owner that reads only the claim stops too. An
-//! owner that cannot read either sends no beat, so reads that keep failing
-//! end at its deadline.
+//! Beats, the reads before them, the watch and the claim go through the root outside
+//! the owner's storage scope, on a client with the backend's own retries. Only the
+//! owner creates a beat, under a lock id no other process uses, so one that lands late
+//! only keeps a successor waiting.
 //!
-//! The first beat races the same deadline, counted from the send of the
-//! lock's own write, because a successor may count silence from the moment
-//! the record is visible: a holder whose first beat is not acknowledged in
-//! time gets no lease and must not serve. When the lease fences, it fences
-//! the holder's storage scope before it reports the fence: every later
-//! request is refused and every admitted one is cancelled, so the holder
-//! sends nothing after a successor may claim, however long its process
-//! lives. The scope also holds the deadline itself, moved forward with each
-//! acknowledged beat, and fences at it whichever task runs first after a
-//! pause of the whole process; no beat starts at or after it either.
+//! The protocol needs create-if-absent, list, read, delete of the owner's own keys, and
+//! if-match. Local roots have no conditional update, so a successor could not replace a
+//! record without racing its owner's release. Their locks carry no lease, and a dead
+//! owner's lock waits for an operator's exact-ID unlock.
 //!
-//! Heartbeats and the reads before them, the watch and the claim go through
-//! the root outside the owner's storage scope, on a client with the
-//! backend's own retries. A beat is a key only its owner creates, under a
-//! lock id no other process uses, so a request that lands late only keeps a
-//! successor waiting. A beat that is already present when its owner sends it
-//! is that owner's own earlier request, which landed after the beat's first
-//! attempt started: the owner counts it as acknowledged from that start. A
-//! beat that gets no answer is sent again soon, under the same key, until
-//! the owner's deadline.
-//!
-//! Only operations S3 provides are used: create-if-absent, list, read,
-//! delete of this owner's own keys, and the if-match replacement of
-//! `lock.json`. Local roots have no conditional update, so a successor could
-//! not replace a record without racing its owner's release; their locks
-//! carry no lease, and a dead owner's lock waits for an operator's exact-ID
-//! unlock as before.
-//!
-//! The lease coordinates liveness. It is not a fence for the requests a dead
-//! owner sent before it fenced: those are fresh keys, which stay unreachable,
-//! conditional publications, which apply at most once against the version
-//! the successor also writes, or the audited mutable keys whose late landing
-//! is harmless.
+//! The lease coordinates liveness. It does not fence the requests a dead owner sent
+//! before it fenced. Those are fresh keys, which stay unreachable; conditional
+//! publications, which apply at most once against the version the successor also
+//! writes; or the audited mutable keys whose late landing is harmless.
 
 use std::future::poll_fn;
 use std::sync::Arc;
@@ -77,21 +42,16 @@ use tokio::time::Instant;
 
 use crate::state_lock::{LOCK_RECORD_MAX_BYTES, StateLockFile};
 
-/// The lease a new lock records unless `OMNIGRAPH_CLUSTER_LEASE_SECONDS`
-/// sets another.
 pub(crate) const DEFAULT_LEASE_SECONDS: u32 = 30;
 pub(crate) const LEASE_SECONDS_ENV: &str = "OMNIGRAPH_CLUSTER_LEASE_SECONDS";
 const MIN_LEASE_SECONDS: u32 = 2;
 const MAX_LEASE_SECONDS: u32 = 600;
 
-/// Whether a recorded lease is one this protocol accepts, so a corrupt record
-/// cannot hold a successor off indefinitely.
+/// Out of range, a corrupt record could hold a successor off indefinitely.
 pub(crate) fn valid_lease_seconds(seconds: u32) -> bool {
     (MIN_LEASE_SECONDS..=MAX_LEASE_SECONDS).contains(&seconds)
 }
 
-/// The lease a new lock records: the environment's value within
-/// `2..=600` seconds, else [`DEFAULT_LEASE_SECONDS`].
 pub(crate) fn configured_lease_seconds() -> u32 {
     std::env::var(LEASE_SECONDS_ENV)
         .ok()
@@ -104,24 +64,19 @@ fn lease(seconds: u32) -> Duration {
     Duration::from_secs(u64::from(seconds))
 }
 
-/// How often the owner beats: a third of the lease.
 fn beat_interval(seconds: u32) -> Duration {
     lease(seconds) / 3
 }
 
-/// The owner fences when this long has passed since the start of its last
-/// acknowledged beat: two beat intervals.
 fn owner_deadline(seconds: u32) -> Duration {
     lease(seconds) * 2 / 3
 }
 
-/// How soon a beat that got no answer is sent again: a quarter of a beat
-/// interval, so several attempts fit before the owner's deadline.
+/// A quarter of a beat interval, so several attempts fit before the owner's deadline.
 fn reissue_pause(seconds: u32) -> Duration {
     beat_interval(seconds) / 4
 }
 
-/// A successor takes over after this much beat silence: a lease and a half.
 fn successor_silence(seconds: u32) -> Duration {
     lease(seconds) * 3 / 2
 }
@@ -138,7 +93,6 @@ fn claim_uri(dir: &str) -> String {
     format!("{dir}/superseded.json")
 }
 
-/// The newest beat a listing of `dir` holds.
 async fn newest_beat(
     adapter: &dyn StorageAdapter,
     dir: &str,
@@ -158,24 +112,22 @@ async fn newest_beat(
         .max())
 }
 
-/// Why an owner fenced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaseFenced {
-    /// Two beats in a row went unacknowledged: a successor may take over.
+    /// No beat was acknowledged before the deadline: a successor may take over.
     Lapsed,
-    /// The lock is no longer this owner's: a successor claimed it, or
-    /// `lock.json` no longer holds it.
+    /// A successor claimed the lock, or `lock.json` no longer holds it for this owner.
     Superseded,
 }
 
-/// A holder's watch on its lease, detached from the admission it came from.
+/// A holder's watch on its lease, detached from the admission it came from. `None` for
+/// an unleased lock, which never fences.
 #[derive(Debug, Clone)]
 pub struct LeaseFence(pub(crate) Option<watch::Receiver<Option<LeaseFenced>>>);
 
 impl LeaseFence {
-    /// Resolves once the lease fenced: a successor may take over, so the
-    /// holder must stop writing and must not release. Never resolves for an
-    /// unleased lock.
+    /// Resolves once the lease fenced: the holder must stop writing and must not
+    /// release.
     pub async fn fenced(mut self) -> LeaseFenced {
         if let Some(fenced) = self.0.as_mut() {
             loop {
@@ -201,20 +153,17 @@ pub struct LeaseKeeper {
 }
 
 impl LeaseKeeper {
-    /// Start beating for `lock_id`, whose lock record at `lock_uri` was
-    /// written by a request sent at `lock_sent`.
+    /// Start beating for `lock_id`. `lock_sent` is when the request that wrote its
+    /// record was sent.
     ///
-    /// A successor may start counting silence as soon as the record is
-    /// visible, which is no earlier than `lock_sent`, so the first beat races
-    /// the owner's deadline counted from there, like every later one. When
-    /// it is not acknowledged in time, or the lock is already no longer this
-    /// owner's, this returns the fence and no keeper: the caller must not
-    /// serve.
+    /// A successor may count silence as soon as the record is visible, so the first
+    /// beat's deadline counts from `lock_sent`. If that beat is not acknowledged in
+    /// time, or the lock is already no longer this owner's, the result is the fence,
+    /// and the caller must not serve.
     ///
-    /// When the lease fences, `scope` closes before the fence is published,
-    /// so the holder sends no storage mutation after a successor may act.
-    /// `scope` holds the owner's deadline too, and fences itself at it
-    /// before any task sends a request past it.
+    /// `scope` holds the owner's deadline too, moved forward with each acknowledged
+    /// beat. So after a pause of the whole process it fences itself, whichever task
+    /// runs first.
     pub async fn start(
         adapter: Arc<dyn StorageAdapter>,
         root: &str,
@@ -284,7 +233,6 @@ impl LeaseKeeper {
         })
     }
 
-    /// Resolves once the lease fenced; never resolves while it holds.
     pub fn fenced(&self) -> watch::Receiver<Option<LeaseFenced>> {
         self.fenced.clone()
     }
@@ -293,8 +241,8 @@ impl LeaseKeeper {
         &self.dir
     }
 
-    /// Stop beating, for a clean release. A successor still sees the lock
-    /// until the release writes it.
+    /// Stop beating, for a clean release. The lock stays held until the release writes
+    /// it.
     pub(crate) async fn stop(mut self) {
         self.stop.notify_one();
         if let Some(task) = self.task.take() {
@@ -311,8 +259,8 @@ impl Drop for LeaseKeeper {
     }
 }
 
-/// Count a ready answer at the deadline. If the runtime resumes strictly
-/// later, fence before polling a pending request or starting its next step.
+/// An answer that is ready at the deadline counts. After it, this fences before it
+/// polls `attempt`, so a process that resumes late sends nothing more.
 async fn before_deadline<T>(
     deadline: Instant,
     attempt: impl Future<Output = Result<T, LeaseFenced>>,
@@ -345,8 +293,8 @@ struct Beat {
     request: HeartbeatRequest,
 }
 
-/// A dropped request has no storage result. Keep its identity across the
-/// select so the keeper can report which request its timer interrupted.
+/// The request in flight. A `select!` drops it without a result, so its identity is
+/// kept here for the warning.
 #[derive(Default)]
 struct HeartbeatRequest {
     pending: Option<(u64, &'static str, Instant)>,
@@ -395,8 +343,9 @@ impl Beat {
         Ok(())
     }
 
-    /// Close storage before reporting the fence. Even a blocked log writer
-    /// must not let the holder send another mutation after its lease expires.
+    /// Fence the scope before the log write, which can block, and before the fence is
+    /// published: the holder must send nothing once a successor may claim, however long
+    /// its process lives.
     fn fence_holder(&mut self, scope: Option<&StorageIoScope>, fence: LeaseFenced) {
         if let Some(scope) = scope {
             scope.fence();
@@ -408,8 +357,9 @@ impl Beat {
         );
     }
 
-    /// Read the claim and the record again after the first acknowledged beat.
-    /// All admission attempts share the original lock write's deadline.
+    /// Beat until one is acknowledged, then read the claim and the record again, since
+    /// a successor may have claimed while the beat was in flight. Every attempt shares
+    /// the deadline of the lock's own write.
     async fn first(&mut self, seconds: u32, deadline: Instant) -> Result<u64, LeaseFenced> {
         loop {
             let acknowledged = self.once(deadline).await?;
@@ -424,8 +374,8 @@ impl Beat {
         }
     }
 
-    /// Give a stale beat one delete attempt during the wait for renewal.
-    /// The next beat starts on schedule even if the delete is still in flight.
+    /// Wait for the next beat's time and prune one stale beat meanwhile. A delete that
+    /// hangs does not delay the beat.
     async fn wait(&mut self, acknowledged: Option<u64>, seconds: u32, deadline: Instant) {
         let Some(beat) = acknowledged else {
             tokio::time::sleep(reissue_pause(seconds)).await;
@@ -453,7 +403,13 @@ impl Beat {
         tokio::time::sleep_until(next).await;
     }
 
-    /// Whether the claim and held record still identify this owner.
+    /// Whether the claim and the record still give this owner the lock.
+    ///
+    /// An owner whose clock stopped, as in a suspended VM, resumes with its deadline
+    /// still ahead, after a successor may have taken over. The claim stops it before
+    /// the successor's if-match, and the record after, since a replaced record never
+    /// names this lock id again. A takeover leaves the old lease directory in place, so
+    /// the claim alone also stops an owner.
     async fn holds(&mut self, beat: u64) -> omnigraph_storage::Result<bool> {
         let claim = self
             .request
@@ -480,8 +436,10 @@ impl Beat {
             .is_some_and(|lock| !lock.is_released() && lock.lock_id() == self.lock_id))
     }
 
-    /// Report the acknowledged sequence, or None to retry the same beat.
-    /// A retry always counts from the first attempt, including its reads.
+    /// Send beat `seq`, unless the lock is lost. `None` means no answer: send the same
+    /// beat again soon. An owner that cannot read the claim or the record sends no
+    /// beat, so reads that keep failing end at its deadline. A retry counts from the
+    /// first attempt, including its reads.
     async fn once(&mut self, deadline: Instant) -> Result<Option<u64>, LeaseFenced> {
         if Instant::now() >= deadline {
             return Err(LeaseFenced::Lapsed);
@@ -507,8 +465,8 @@ impl Beat {
         {
             return Ok(None);
         }
-        // An already-present key proves the same owner's earlier attempt
-        // landed. Use that attempt's start for either kind of acknowledgement.
+        // A key that is already present is this owner's own earlier attempt, so both
+        // answers count from the first attempt's start.
         self.acknowledged = started;
         self.seq += 1;
         self.first_attempt = None;
@@ -516,28 +474,24 @@ impl Beat {
     }
 }
 
-/// What a successor found when it watched a held version-3 lock.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Watch {
-    /// A beat appeared, or the beats it saw were removed by a release or a
-    /// takeover: the lock is not this successor's to take now.
+    /// A beat appeared, or the beats were removed by a release or a takeover: the lock
+    /// is not this successor's to take now.
     Alive,
-    /// No beat for a lease and a half, and the claim is in place: the owner
-    /// has fenced. The successor may replace `lock.json` by if-match on the
-    /// version it read, which alone decides the next owner.
+    /// No beat for a lease and a half, and the claim is in place. The successor may
+    /// replace `lock.json` by if-match on the version it read.
     Silent,
 }
 
-/// Watch `lock_id`'s beats for a lease and a half of silence, then make sure
-/// the claim exists. A claim already there, from this successor or another,
-/// changes nothing: it only fences an owner that is somehow still running,
-/// and the silence is this successor's own observation.
+/// Watch `lock_id`'s beats for a lease and a half of silence, then make sure the claim
+/// exists. A claim already there changes nothing: the silence is this successor's own
+/// observation, and the claim only fences an owner that is somehow still running.
 ///
-/// Storage reads a listing at some moment after its send, so its answer
-/// proves silence only up to that send. An answer that stalled, or that
-/// this successor reads late after a pause, proves nothing about the time
-/// since: the silence ends at the send of a listing that found no newer
-/// beat, and the last listing is sent when the silence would end.
+/// Storage reads a listing at some moment after its send, and the answer can arrive
+/// late, after a stall or a pause of this process. So an answer proves silence only up
+/// to its send: the silence ends at the send of a listing that found no newer beat, and
+/// the last listing is sent when the silence would end.
 pub async fn watch_and_claim(
     adapter: &dyn StorageAdapter,
     root: &str,
@@ -573,7 +527,6 @@ pub async fn watch_and_claim(
         "newest_beat": newest,
     })
     .to_string();
-    // Created or already present, the claim is in place either way.
     adapter.write_text_if_absent(&claim, &payload).await?;
     Ok(Watch::Silent)
 }
@@ -606,13 +559,9 @@ mod tests {
     const SECONDS: u32 = 30;
     const BACKEND_DETAIL: &str = "request failed at private.invalid/cluster/test-object";
 
-    /// An in-memory store that can stop acknowledging beats, the way a
-    /// partitioned owner's requests stop coming back; fail some beats
-    /// without applying them; lose the answer to beats it applied; leave
-    /// beats unanswered for good; let a successor claim while a beat is in
-    /// flight; fail reads of the claim and the lock record; and answer one
-    /// listing two leases after it read the beats, as a stalled request or
-    /// a successor paused after sending it would see it.
+    /// An in-memory store with faults. `failures` fails beats without applying them,
+    /// `lost_answers` applies beats and loses the answer, and the listing numbered
+    /// `late_listing` answers two leases after it read the beats.
     #[derive(Debug)]
     struct Beats {
         inner: Arc<dyn StorageAdapter>,
@@ -656,8 +605,6 @@ mod tests {
                 .unwrap()
         }
 
-        /// A read of the claim or the lock record that fails, without an
-        /// answer.
         fn read_fails(&self, uri: &str) -> omnigraph_storage::Result<()> {
             let checked = uri.ends_with("/superseded.json") || uri.ends_with("/lock.json");
             if uri.ends_with("/lock.json") && self.lock_unreadable.load(Ordering::SeqCst) {
@@ -687,8 +634,6 @@ mod tests {
             .is_ok()
     }
 
-    /// Write `lock_id`'s held record, as its acquisition does, and start
-    /// its lease.
     async fn start(store: &Arc<Beats>, lock_id: &str) -> LeaseKeeper {
         start_scoped(store, lock_id, None).await
     }
@@ -776,7 +721,6 @@ mod tests {
             }
             let created = self.inner.write_text_if_absent(uri, contents).await?;
             if beat && self.claim_with_next_beat.swap(false, Ordering::SeqCst) {
-                // A successor claims while this beat is in flight.
                 let dir = uri.rsplit_once('/').unwrap().0;
                 self.inner
                     .write_text_if_absent(&claim_uri(dir), "{}")
@@ -804,8 +748,6 @@ mod tests {
             let listed = self.inner.list_dir(dir_uri).await;
             let ordinal = self.listings.fetch_add(1, Ordering::SeqCst) + 1;
             if ordinal == self.late_listing.load(Ordering::SeqCst) {
-                // Storage listed the beats now; the successor reads the
-                // answer two leases later.
                 tokio::time::sleep(lease(SECONDS) * 2).await;
             }
             listed
@@ -856,8 +798,6 @@ mod tests {
             .ok()
     }
 
-    /// A live owner keeps a successor out: its beats keep appearing, and the
-    /// successor refuses without claiming the lock.
     #[tokio::test(start_paused = true)]
     async fn a_successor_refuses_while_the_owner_beats_issue_1067() {
         let store = Beats::new();
@@ -882,11 +822,8 @@ mod tests {
         );
     }
 
-    /// A dead owner's beats stop. Each successor finds it silent after a
-    /// lease and a half of its own observation, never sooner, and the claim
-    /// is in place. The claim elects nobody: two successors both find the
-    /// owner silent, and their if-match on `lock.json` picks one
-    /// (`state_lock`).
+    /// The claim elects nobody: both successors find the owner silent, and their
+    /// if-match on `lock.json` picks one (`state_lock`).
     #[tokio::test(start_paused = true)]
     async fn a_successor_finds_a_silent_owner_after_a_lease_and_a_half_issue_1067() {
         let store = Beats::new();
@@ -911,10 +848,8 @@ mod tests {
         );
     }
 
-    /// An owner whose beats go unacknowledged fences itself after two missed
-    /// beats, well before any successor may take over. So does an owner that
-    /// cannot read whether its lock is still its own: it sends no beat it
-    /// cannot vouch for, so a claim it cannot see still stops it.
+    /// An owner that cannot read whether the lock is still its own sends no beat, so a
+    /// claim it cannot see still stops it.
     #[tokio::test(start_paused = true)]
     async fn an_owner_fences_itself_when_its_beats_lapse_issue_1067() {
         for unreadable in [false, true] {
@@ -949,8 +884,8 @@ mod tests {
         tokio::time::timeout(lease(SECONDS), reading.notified())
             .await
             .expect("the owner started checking its lock for beat 1");
-        // Resume with both the read and fence timers ready. The holder hasn't
-        // attempted any writes that would discover the expired storage scope.
+        // Resume with both the read and the fence timers ready. The holder has
+        // attempted no write that would discover the expired scope.
         tokio::time::advance(lease(SECONDS) + Duration::from_secs(1)).await;
         assert_eq!(
             fenced_within(&keeper, Duration::from_millis(1)).await,
@@ -974,8 +909,8 @@ mod tests {
             .expect("pruning starts after beat 2");
         assert!(store.has_beat(&keeper, 2).await);
 
-        // Beat 1's deadline passes with the DELETE of beat 0 unanswered.
-        // Beat 3 lands but loses its answer. Only beat 2 can authorize the write.
+        // Beat 1's deadline passes with the DELETE of beat 0 unanswered. Beat 3 lands
+        // but loses its answer. Only beat 2 can authorize the write.
         store.lost_answers.store(1, Ordering::SeqCst);
         tokio::time::sleep(beat_interval(SECONDS) + Duration::from_millis(1)).await;
         assert!(store.has_beat(&keeper, 0).await);
@@ -1009,8 +944,8 @@ mod tests {
         .await;
         assert!(store.has_beat(&keeper, 1).await);
         store.hang.store(true, Ordering::SeqCst);
-        // The acknowledged retry found the original beat. A subsequent hung
-        // PUT must fence at the first send plus the owner deadline.
+        // The retry found the original beat, so the hung PUT after it must fence at the
+        // first send plus the owner deadline.
         let deadline = started + beat_interval(SECONDS) + owner_deadline(SECONDS);
         tokio::time::sleep_until(deadline - Duration::from_millis(1)).await;
         assert!(!scope.is_fenced());
@@ -1097,9 +1032,6 @@ mod tests {
         }
     }
 
-    /// A beat the store refused is sent again soon, under the same key, until
-    /// the deadline. A failed heartbeat, or several in a row within the
-    /// deadline, never fences a live owner.
     #[tokio::test(start_paused = true)]
     async fn one_failed_heartbeat_does_not_fence_a_live_owner_issue_1067() {
         let store = Beats::new();
@@ -1111,17 +1043,12 @@ mod tests {
         store.failures.store(3, Ordering::SeqCst);
         assert_eq!(fenced_within(&keeper, lease(SECONDS) * 2).await, None);
         assert_eq!(store.failures.load(Ordering::SeqCst), 0);
-        // So do three unanswered reads of the claim or the lock record: the
-        // beat waits for an answer, it does not fence.
+        // So do three unanswered reads of the claim or the lock record.
         store.read_failures.store(3, Ordering::SeqCst);
         assert_eq!(fenced_within(&keeper, lease(SECONDS) * 2).await, None);
         assert_eq!(store.read_failures.load(Ordering::SeqCst), 0);
     }
 
-    /// A beat the store applied but whose answer was lost is the owner's own:
-    /// the owner sends it again soon, finds it present, and counts it from
-    /// its first send. Lost answers never fence a live owner, and a
-    /// successor keeps seeing its beats.
     #[tokio::test(start_paused = true)]
     async fn a_landed_beat_whose_ack_was_lost_refreshes_the_owner_issue_1067() {
         let store = Beats::new();
@@ -1141,10 +1068,6 @@ mod tests {
         );
     }
 
-    /// A successor that claimed and then stopped before its if-match leaves
-    /// the claim behind and `lock.json` unchanged. The claim must not stop
-    /// the next start: that successor, or another, waits out its own lease
-    /// and a half of silence and finds the owner silent.
     #[tokio::test(start_paused = true)]
     async fn a_claim_left_by_a_stopped_successor_does_not_block_takeover_issue_1067() {
         let store = Beats::new();
@@ -1172,11 +1095,6 @@ mod tests {
         }
     }
 
-    /// The lock is visible before the first beat lands, and a successor may
-    /// count silence from then. A first beat that never answers fences the
-    /// owner at its deadline, counted from the lock's write: `start` returns
-    /// the fence and no keeper, before a successor can claim, and the
-    /// holder's storage scope is closed.
     #[tokio::test(start_paused = true)]
     async fn a_hung_first_beat_fences_before_a_successor_can_claim_issue_1067() {
         let store = Beats::new();
@@ -1223,11 +1141,8 @@ mod tests {
         );
     }
 
-    /// A pause of the whole process past the owner's deadline ends the
-    /// lease whichever task resumes first. A holder's write that runs first
-    /// is refused before it is sent; the lease, running first, starts no
-    /// beat that would renew it. Either way the owner fences. While the
-    /// owner beats, its deadline moves with each beat and the holder writes.
+    /// `writer_first` picks the task that resumes first after the pause: the holder's
+    /// write or the lease.
     #[tokio::test(start_paused = true)]
     async fn a_paused_owner_sends_nothing_after_its_deadline_issue_1067() {
         let dir = tempfile::tempdir().unwrap();
@@ -1257,8 +1172,7 @@ mod tests {
                 .await
                 .expect("a beating owner's deadline moves with each beat");
 
-            // The clock jumps a lease, and the next line runs before any
-            // other task.
+            // The clock jumps a lease, and the next line runs before any other task.
             let mut pause = std::pin::pin!(tokio::time::advance(lease(SECONDS)));
             std::future::poll_fn(|cx| {
                 let _ = pause.as_mut().poll(cx);
@@ -1286,8 +1200,6 @@ mod tests {
         }
     }
 
-    /// A claim that appears while beat 0 is in flight keeps the holder from
-    /// serving: the claim is read again after the beat, before admission.
     #[tokio::test(start_paused = true)]
     async fn a_claim_during_the_first_beat_keeps_the_holder_from_serving_issue_1067() {
         let store = Beats::new();
@@ -1309,11 +1221,6 @@ mod tests {
         assert_eq!(started.err(), Some(LeaseFenced::Superseded));
     }
 
-    /// The owner fences at its next beat once its lock is no longer its
-    /// own: a claim names it, or `lock.json`, the record whose if-match
-    /// decides the owner, names another owner, was released, or was removed
-    /// by an exact-ID unlock. The record never names a lock id again once it
-    /// stops, so the owner fences whatever became of its lease directory.
     #[tokio::test(start_paused = true)]
     async fn a_claim_or_a_lost_record_fences_the_owner_issue_1067() {
         for change in ["claim", "replaced", "released", "removed"] {
@@ -1348,13 +1255,8 @@ mod tests {
         }
     }
 
-    /// A listing shows the beats as storage read them, which can be long
-    /// before the successor reads the answer: the request stalled, or the
-    /// successor paused after sending it. Silence counts only up to the send
-    /// of a listing, so a late answer never makes a beating owner look
-    /// silent, wherever it falls in the watch: the successor's next listing
-    /// finds a newer beat and refuses, claims nothing, and the owner keeps
-    /// its lease.
+    /// Wherever the late answer falls in the watch, the next listing finds a newer
+    /// beat.
     #[tokio::test(start_paused = true)]
     async fn a_late_listing_cannot_unseat_a_beating_owner_issue_1067() {
         for late in 1..=4 {
@@ -1384,9 +1286,9 @@ mod tests {
     #[test]
     fn the_owner_fences_before_any_successor_may_take_over() {
         for seconds in [MIN_LEASE_SECONDS, DEFAULT_LEASE_SECONDS, MAX_LEASE_SECONDS] {
-            // The owner's last chance to notice is its deadline plus one
-            // beat interval; a successor waits a lease and a half after the
-            // beat it saw, which was sent no later than it was seen.
+            // The owner's last chance to notice is its deadline plus one beat interval.
+            // A successor counts from the beat it saw, which was sent no later than it
+            // was seen.
             assert!(
                 owner_deadline(seconds) + beat_interval(seconds) < successor_silence(seconds),
                 "{seconds}"

@@ -2235,7 +2235,7 @@ fn dst_predict_triage() {
             .expect("triage window in catalog");
         for base in [40_000u64, 50_000, 60_000] {
             let sc = Scenario {
-                seed: base + idx as u64,
+                seed: base + catalog::census_seed_offset(idx),
                 ops: 30,
                 probe_window: Some(window),
                 reach_target: Some(window),
@@ -2822,12 +2822,12 @@ fn commit_changes_cost_rows(replay: &str) -> String {
                 format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":{age}}}}}"#)
             };
             let rows: Vec<_> = (0..self.extent).map(|index| person(index, 0)).collect();
-            db.load("main", &rows.join("\n"), LoadMode::Merge)
+            db.load("main", &rows.join("\n"), LoadMode::Replace)
                 .await
                 .unwrap();
             let updates = [0, 128].map(|index| person(index, 1));
             let updated = db
-                .load_with_receipt("main", &updates.join("\n"), LoadMode::Merge)
+                .load_with_receipt("main", &updates.join("\n"), LoadMode::Replace)
                 .await
                 .unwrap();
             let detached = db.detach();
@@ -3133,36 +3133,36 @@ query widen($title: String) {
 /// One-row keyed writes on an indexed table, measured on a reopened handle at
 /// two table sizes: 2 and 16 fragments of 8 people, the id BTREE covering
 /// all of them (one index page at both sizes, so a lookup reads the same
-/// index bytes). A keyed `insert` (`KeyedInsert`), a whole-row `update`
-/// (`KeyedUpdate`) and a `load --mode merge` of one present and one new row
-/// (`MergeLoadPresent`, `MergeLoadNew`) reach their rows through the index:
-/// the update's `<key> = v` match adds the derived id conjunct, and an upsert
-/// whose rows are all new or all present skips Lance's full-table merge
-/// join. Their calls do not follow the fragment count. The rows of the two
-/// sizes differ only in one GET of `KeyedInsert`, the first write after the
-/// reopen, which the forced join paid as well (it read 10 and 25). At 2
-/// fragments the two writes before `MergeLoadPresent` leave as many fragments
-/// uncovered as covered, so it keeps the join; each write after the first
-/// finds the dataset the previous one committed in the handle cache, so that
-/// join reads no more objects than the probe does at 16 fragments.
+/// index bytes). Measure the strict insert, update and whole replacements
+/// of one present and one new id, then a sparse load and mutation of the
+/// same id. Both sparse writes keep `age` while changing `note` and probe
+/// the pinned image. The earlier writes leave uncovered fragments, so the
+/// two sizes can take different read paths. The call counts must stay
+/// bounded even when the fragment count grows eightfold.
 fn keyed_write_table_size_cost_rows(replay: &str) -> String {
-    const SCHEMA: &str = "node Person {\n    slug: String @key\n    age: I32\n}\n";
+    const SCHEMA: &str =
+        "node Person {\n    slug: String @key\n    age: I32\n    note: String?\n}\n";
     const WRITES: &str = r#"
 query insert_one() {
     insert Person { slug: "new-0", age: 1 }
+}
+query partial() {
+    upsert Person { slug: "p0005", note: "updated" }
 }
 query update_one() {
     update Person set { age: 2 } where slug = "p0003"
 }
 "#;
-    const SIZES: [(u32, [&str; 4]); 2] = [
+    const SIZES: [(u32, [&str; 6]); 2] = [
         (
             2,
             [
                 "KeyedInsertFragments2",
                 "KeyedUpdateFragments2",
-                "MergeLoadPresentFragments2",
-                "MergeLoadNewFragments2",
+                "ReplaceLoadPresentFragments2",
+                "ReplaceLoadNewFragments2",
+                "UpsertLoadFragments2",
+                "UpsertStatementFragments2",
             ],
         ),
         (
@@ -3170,15 +3170,17 @@ query update_one() {
             [
                 "KeyedInsertFragments16",
                 "KeyedUpdateFragments16",
-                "MergeLoadPresentFragments16",
-                "MergeLoadNewFragments16",
+                "ReplaceLoadPresentFragments16",
+                "ReplaceLoadNewFragments16",
+                "UpsertLoadFragments16",
+                "UpsertStatementFragments16",
             ],
         ),
     ];
 
     struct KeyedWriteCost {
         fragments: u32,
-        labels: [&'static str; 4],
+        labels: [&'static str; 6],
     }
 
     impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for KeyedWriteCost {
@@ -3229,17 +3231,26 @@ query update_one() {
             omnigraph_dst::cost::set_label(self.labels[2]);
             db.load_jsonl(
                 r#"{"type":"Person","data":{"slug":"p0005","age":50}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
             omnigraph_dst::cost::set_label(self.labels[3]);
             db.load_jsonl(
                 r#"{"type":"Person","data":{"slug":"new-1","age":51}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
+            omnigraph_dst::cost::set_label(self.labels[4]);
+            db.load_jsonl(
+                r#"{"type":"Person","data":{"slug":"p0005","note":"load"}}"#,
+                LoadMode::Upsert,
+            )
+            .await
+            .unwrap();
+            omnigraph_dst::cost::set_label(self.labels[5]);
+            db.mutate("main", WRITES, "partial", &params).await.unwrap();
             omnigraph_dst::cost::set_label("_keyed_write_verify");
             assert_eq!(
                 count_rows(&db, "node:Person").await,
@@ -3288,6 +3299,11 @@ fn warm_read_labels(commits: u64) -> Vec<String> {
         "ReadWarmHop",
         "ReadStaleLookup",
         "ReadStaleHop",
+        "FingerprintCold",
+        "FingerprintWarm",
+        "FingerprintDelta",
+        "FingerprintPinnedFork",
+        "FingerprintPinnedRepeat",
     ]
     .iter()
     .map(|label| format!("{label}History{commits}"))
@@ -3422,6 +3438,61 @@ impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for W
             .to_rust_json()
             .unwrap();
         assert_eq!(bob, serde_json::json!([{"p.name": "Bob", "p.age": 40}]));
+
+        // Start the fingerprint with a fresh handle, then measure both
+        // reuse paths. The writer has never fingerprinted this graph.
+        let target = || omnigraph::db::ReadTarget::branch("main");
+        let fresh = Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+            .await
+            .unwrap();
+        omnigraph_dst::cost::set_label(&labels[7]);
+        let cold = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label(&labels[8]);
+        let warm = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_external_commit");
+        writer
+            .mutate(
+                "main",
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Bob")], &[("$age", 41)]),
+            )
+            .await
+            .unwrap();
+        omnigraph_dst::cost::set_label(&labels[9]);
+        let delta = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_verify");
+        let reference = writer.fingerprint(target()).await.unwrap();
+        assert_eq!(cold.graph_digest, warm.graph_digest);
+        assert_ne!(warm.graph_digest, delta.graph_digest);
+        assert_eq!(delta.graph_digest, reference.graph_digest);
+
+        // Pin the fork by ID from a reader bound to main. On the repeat the
+        // cache holds both the initial base and the selected fork.
+        writer.branch_create("copy").await.unwrap();
+        writer
+            .mutate(
+                "copy",
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Bob")], &[("$age", 42)]),
+            )
+            .await
+            .unwrap();
+        let pinned =
+            omnigraph::db::ReadTarget::snapshot(writer.resolve_snapshot("copy").await.unwrap());
+        omnigraph_dst::cost::set_label(&labels[10]);
+        let fork = fresh.fingerprint(pinned.clone()).await.unwrap();
+        omnigraph_dst::cost::set_label(&labels[11]);
+        let repeat = fresh.fingerprint(pinned).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_verify");
+        let expected = writer
+            .fingerprint(omnigraph::db::ReadTarget::branch("copy"))
+            .await
+            .unwrap();
+        assert_ne!(delta.graph_digest, fork.graph_digest);
+        assert_eq!(fork.graph_digest, expected.graph_digest);
+        assert_eq!(fork, repeat);
     }
 }
 
@@ -3966,7 +4037,7 @@ query patch($v: Vector(4)) {
                     "\n",
                     r#"{"type":"D","data":{"slug":"k5","v":[1.0,-2.0,-2.0,-1.0]}}"#,
                 ),
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
@@ -6292,7 +6363,7 @@ fn dst_window_reach_probe() {
         let mut verdict: Result<bool, ()> = Ok(false);
         for (attempt, base) in [40_000u64, 50_000, 60_000].into_iter().enumerate() {
             let sc = Scenario {
-                seed: base + idx as u64,
+                seed: base + catalog::census_seed_offset(idx),
                 ops: 30,
                 setup_crash: omnigraph_dst::harness::setup_crash_for(window),
                 probe_window: Some(window),

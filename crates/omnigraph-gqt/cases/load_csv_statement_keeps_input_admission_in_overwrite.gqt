@@ -150,7 +150,7 @@ load csv "counters.csv" into node:Counter mode append header
 
 --- mutate
 set write_max_bytes = 256;
-load csv "counters.csv" into node:Counter mode merge header
+load csv "counters.csv" into node:Counter mode replace header
 
 --- expect error: retained keyed batch bytes per operation
 
@@ -8368,7 +8368,7 @@ load csv "row_limit.csv" into node:Counter mode append header
 --- expect error: keyed entities for node:Counter: actual 8193, limit 8192
 
 --- mutate
-load csv "row_limit.csv" into node:Counter mode merge header
+load csv "row_limit.csv" into node:Counter mode replace header
 --- expect error: keyed entities for node:Counter: actual 8193, limit 8192
 
 --- query
@@ -8383,7 +8383,7 @@ load csv "row_limit.csv" into node:Unkeyed mode append header
 --- expect error: keyed entities for node:Unkeyed: actual 8193, limit 8192
 
 --- mutate
-load csv "row_limit.csv" into node:Unkeyed mode merge header
+load csv "row_limit.csv" into node:Unkeyed mode replace header
 --- expect error: keyed entities for node:Unkeyed: actual 8193, limit 8192
 
 --- query

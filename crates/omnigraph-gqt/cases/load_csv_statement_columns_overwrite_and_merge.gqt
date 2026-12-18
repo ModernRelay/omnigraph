@@ -1,6 +1,6 @@
 # issue: none
 # notes: Without a header, `columns (…)` names the properties by position and the delimiter
-# notes: defaults to a comma; `mode merge` upserts by the `@key`, an empty field stores null,
+# notes: defaults to a comma; `mode replace` writes a whole row by `@key`, an empty field stores null,
 # notes: a key repeated inside one file is refused by the `@unique` check, and `mode overwrite`
 # notes: replaces the whole type.
 
@@ -55,7 +55,7 @@ id,name,age
 4,dave,19
 
 --- mutate
-load csv "repeated_key.csv" into node:Person mode merge header
+load csv "repeated_key.csv" into node:Person mode replace header
 
 --- expect error: @unique violation on Person.id
 
@@ -65,7 +65,7 @@ id,name,age
 4,dave,
 
 --- mutate
-load csv "merge.csv" into node:Person mode merge header
+load csv "merge.csv" into node:Person mode replace header
 
 --- expect ok
 
@@ -79,6 +79,42 @@ query merged() {
 {"p.id": 1, "p.name": "alice", "p.age": 31}
 {"p.id": 2, "p.name": "bob", "p.age": 41}
 {"p.id": 3, "p.name": "carol", "p.age": 52}
+{"p.id": 4, "p.name": "dave"}
+
+--- expect shape
+p.id: I64
+p.name: String
+p.age: I32?
+
+--- csv partial.csv
+id,age
+1,
+2,42
+
+--- mutate
+load csv "partial.csv" into node:Person mode upsert header
+
+--- expect ok
+
+--- csv short.csv
+id,name
+3,new
+
+--- mutate
+load csv "short.csv" into node:Person mode replace header
+
+--- expect ok
+
+--- query
+query partial() {
+    match { $p: Person }
+    return { $p.id, $p.name, $p.age }
+}
+
+--- expect unordered
+{"p.id": 1, "p.name": "alice"}
+{"p.id": 2, "p.name": "bob", "p.age": 42}
+{"p.id": 3, "p.name": "new"}
 {"p.id": 4, "p.name": "dave"}
 
 --- expect shape
