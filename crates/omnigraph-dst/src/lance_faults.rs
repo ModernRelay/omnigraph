@@ -520,6 +520,47 @@ pub fn set_publication_fault(fault: Option<Arc<PublicationFault>>) {
     *PUBLICATION_FAULT.write().unwrap() = fault;
 }
 
+/// Run `call` until the store holds its conditional create of a `__manifest`
+/// version, and stop waiting for it there: the held request, or the answer of
+/// a call that ended without sending one. The call is dropped before its
+/// reply, so the request stays in flight with no sender waiting.
+///
+/// # Panics
+/// When the outcome and the fault's count disagree: a held request the fault
+/// did not hit once, a held key that is no `__manifest` version, or a call
+/// that ended although the fault held a request of it.
+pub async fn hold_manifest_create<T>(call: impl Future<Output = T>) -> Result<HeldPut, T> {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let fault = PublicationFault::new(
+        PublicationTarget::ManifestVersion,
+        PublicationFaultMode::Hold(sender),
+        1,
+    );
+    set_publication_fault(Some(Arc::clone(&fault)));
+    let outcome = tokio::select! {
+        result = call => Err(result),
+        received = receiver.recv() => {
+            Ok(received.expect("the fault's sender lives as long as the fault"))
+        }
+    };
+    set_publication_fault(None);
+    match &outcome {
+        Ok((key, _)) => {
+            assert_eq!(fault.hits(), 1, "one request is held");
+            assert!(
+                key.as_ref().contains("/__manifest/_versions/"),
+                "the held request is a `__manifest` version: {key}"
+            );
+        }
+        Err(_) => assert_eq!(
+            fault.hits(),
+            0,
+            "the call ended although its manifest create was held"
+        ),
+    }
+    outcome
+}
+
 fn publication_fault() -> Option<Arc<PublicationFault>> {
     PUBLICATION_FAULT.read().unwrap().clone()
 }

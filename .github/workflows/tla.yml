@@ -20,7 +20,9 @@ on:
       # What makes the recordings of trace validation (each model's
       # trace/SOURCE `files:`; trace.py lint refuses a path missing here).
       - "crates/omnigraph-dst/src/lance_faults.rs"
+      - "crates/omnigraph-dst/tests/integration/main.rs"
       - "crates/omnigraph-dst/tests/integration/writer_fence_trace.rs"
+      - "crates/omnigraph-dst/tests/support/cluster.rs"
       - "crates/omnigraph-storage/src/simulated_bucket.rs"
       # The code the models describe (each model's MIRRORS file; check.py
       # refuses a path missing here).
@@ -42,7 +44,9 @@ on:
       # What makes the recordings of trace validation (each model's
       # trace/SOURCE `files:`; trace.py lint refuses a path missing here).
       - "crates/omnigraph-dst/src/lance_faults.rs"
+      - "crates/omnigraph-dst/tests/integration/main.rs"
       - "crates/omnigraph-dst/tests/integration/writer_fence_trace.rs"
+      - "crates/omnigraph-dst/tests/support/cluster.rs"
       - "crates/omnigraph-storage/src/simulated_bucket.rs"
       # The code the models describe (each model's MIRRORS file; check.py
       # refuses a path missing here).
@@ -84,7 +88,8 @@ jobs:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     # Cold budget: the uncached build of the dst test graph (see dst.yml).
-    # Warm, the run is the recording (seconds) and sixteen checks (a minute).
+    # Warm, the run is the recording (seconds) and its checks (a minute): sixteen
+    # seeds and the five directed universes.
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
@@ -114,7 +119,7 @@ jobs:
           echo "$RUNNER_TEMP/everystate/node_modules/.bin" >> "$GITHUB_PATH"
       - name: The recording's source files are triggers of this workflow
         run: verification/tla/trace.sh lint WriterFence
-      - name: Validate sixteen seeded runs of the code
+      - name: Validate sixteen seeded runs of the code and the directed ones
         run: verification/tla/trace.sh check WriterFence --seeds 16
 
   tla-full:
@@ -166,8 +171,9 @@ jobs:
         with:
           workspaces: |
             . -> target
-          key: tla-trace
-          save-if: false
+          # Its own cache, saved by this job: a rust-cache key carries the job, so
+          # the `tla-trace` cache is not restorable here.
+          key: tla-trace-full
       - name: Run sccache
         uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
         with:

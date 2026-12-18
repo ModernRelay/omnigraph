@@ -75,15 +75,16 @@ code needs. Either way the two have to be compared again.
 | | |
 |---|---|
 | Source of runs | [`writer_fence_trace.rs`](../../crates/omnigraph-dst/tests/integration/writer_fence_trace.rs) in `omnigraph-dst`: seeded universes and a few directed ones that drive the real cluster lease, ledger stamp and writer epoch over one simulated bucket. A universe starts processes that take over a dead owner's lease, claim `main`, publish, send a publish and stop waiting for it, lose their lease and go on, and crash |
-| Recording | [`SimulatedBucket`'s `WriteLog`](../../crates/omnigraph-storage/src/simulated_bucket.rs): every write the bucket answered, in order, with whether it applied, and the bytes of `lock.json` and the ledger. The universe adds a note for each step of a process, and afterwards reads the writer epoch and admission rows of every `__manifest` version that landed. No production code is involved |
+| Recording | [`SimulatedBucket`'s `WriteLog`](../../crates/omnigraph-storage/src/simulated_bucket.rs): every way the bucket's objects changed, in order (a put of each mode, a completed multipart upload, a copy, a delete), each request the bucket refused, with how it was conditioned and whether it applied, and the bytes of `lock.json` and the ledger. The order is the order of effect because one thread drives a universe; two threads writing one key could log in the other order. The universe adds a note for each step of a process, and afterwards reads the writer epoch and admission rows of every `__manifest` version that landed. No production code is involved |
 | Mapping | `<Model>/trace/map.py`: one function from a recording to observations of the model's trace spec, and the one place that says what an event of the code is in the model |
-| Trace spec | `<Model>/trace/<Model>Trace.tla` extends the model and adds three ghost variables (what a reader of the store sees). It adds no step and no constraint |
+| Trace spec | `<Model>/trace/<Model>Trace.tla` extends the model and adds six ghost variables: what a reader of the store sees (the lock, the ledger, the head of `__manifest`), how the last request that took effect was conditioned, how many took effect, and how many publishes of each process landed. It adds no step and no constraint |
 | Checker | `everystate conform` (the same checker, so any model that has the two files above is validated by the same driver, [`trace.py`](trace.py)). Observations name the values of some variables after a step; the checker searches for the unrecorded steps between them (`-hidden`) |
 
 ```sh
 verification/tla/trace.sh check WriterFence                 # record 16 seeds and the directed universes, validate each
 verification/tla/trace.sh check WriterFence --seeds 200 --first-seed 1000
 verification/tla/trace.sh check WriterFence --raw DIR       # validate recordings already made (OMNIGRAPH_TRACE_DIR)
+verification/tla/trace.sh check WriterFence --keep DIR      # record into DIR and keep it; DIR is new or empty, never emptied
 verification/tla/trace.sh selftest WriterFence              # hand-mutated recordings must be rejected
 verification/tla/trace.sh mutants WriterFence               # a changed code must be rejected (needs a clean tree and a rebuild)
 verification/tla/trace.sh lint WriterFence                  # the recording's source files are triggers of tla.yml
@@ -91,13 +92,25 @@ verification/tla/trace.sh lint WriterFence                  # the recording's so
 
 A seed that fails replays with `OMNIGRAPH_DST_SEEDS=<seed>`, as every DST
 fleet does: `cd crates/omnigraph-dst && OMNIGRAPH_DST_SEEDS=7 OMNIGRAPH_TRACE_DIR=/tmp/t cargo test --test integration writer_fence_trace`.
+A seed fixes the schedule, not every byte: lock ids, timestamps and root
+names differ between two runs of one seed, and the lease runs on real time
+between calls.
+
+A run must write exactly the recordings `trace/SOURCE` names (`recording:`):
+one for each seed and one for each directed universe. A run that writes none
+(a test filter that matches nothing, a build without `--cfg tokio_unstable`,
+which an empty `RUSTFLAGS` causes) or leaves one out fails, and so does a
+check of an empty directory. The recorder writes every recording before it
+judges any, so a recording it refuses is still checked.
 
 Measured with a warm build, pinned to 4 cores (`taskset -c 0-3`), on the
 default 16 seeds and 5 directed universes: recording takes 7 s and validating
-takes 53 s (a recording is 0.1 to 10 s, the slowest, seed 7, 53 s and 299 MB:
-the checker keeps every state the unrecorded steps could have reached, and a
-zombie owner that goes on makes many). The 200 seeds from 1000 take 1,205
-CPU-seconds, about 5 minutes on 4 cores, and all 205 recordings conform.
+takes 24 s (a recording is 0.2 to 5 s; the slowest, seed 7, takes 24 s: the
+checker keeps every state the unrecorded steps could have reached, and a
+zombie owner that goes on makes many). Observing the whole store at every
+step cut the search: the same fleet took 53 s before. The 200 seeds from
+1000 validate in 26 s on a dev box with all its cores, and all 205 recordings
+conform.
 `selftest` takes about 2 minutes and each
 mutant about 2 minutes (a rebuild of the catalog crate and the crates above
 it, 40 s, then the recording and its validation). The cold build of the `dst`
@@ -116,7 +129,11 @@ What the validation of `WriterFence` observes, and what it does not:
 
 | Observed | How |
 |---|---|
-| Every write of `lock.json` that applied: who holds it, and its version | the bucket's log; the holder is the lock id a process reports |
+| Every write of `lock.json` that applied: who holds it, and its version | the bucket's log; the holder is the process that was starting when the lock id first appeared, and the lock id and generation that process then reports must be the ones the bucket holds |
+| How each of those writes was conditioned: created if absent, replaced if unchanged, or written blind | the bucket's log; `main` has no blind write, so one is rejected |
+| That nothing else was written: every observation names the whole store and the number of requests that took effect | a call that reports success without its write, and a write that takes effect twice, are rejected |
+| That a publish call that reports success landed one publish | the count of landed publishes of its process |
+| The request a sender stopped waiting for: its key is the version after the head, and the request that arrives later is that one, applied or refused as the bucket logged | notes of the universe against the bucket's log |
 | Every change of the ledger's admission stamp: generation and lock id | the bucket's log |
 | Every `__manifest` version of `main` that landed: its number, its writer epoch row, its admission row, its writer | the log gives the version and order; the rows are read from each version afterwards; the writer is the call running, or the held request that arrives |
 | Process steps: a lease held, the graph bound, a claim answered with its epoch, a sender that stopped waiting, a crash, a publish refused by the fence | notes of the universe |
@@ -128,6 +145,7 @@ What the validation of `WriterFence` observes, and what it does not:
 | Writes the store answered and did not apply | they change no state; they are among the unrecorded steps |
 | Beats, `superseded.json`, clean release, `force_unlock`, other ledger writes, other branches, table data | the model leaves them out (the header of `WriterFence.tla`). A ledger write that keeps the stamp is checked to keep it |
 | A lock write whose answer is lost, a stamp read back, a claim in doubt | no universe has a fault on the lock or the ledger yet: the bucket delivers every request of `lock.json` and the ledger to its sender |
+| A deposed owner that still holds its old epoch in memory | every owner of a universe lives in one test process and the catalog keeps held epochs in one process-wide registry, so a successor's claim replaces its predecessor's entry. The mapping still says the predecessor holds its epoch until its publish is fenced, as a separate process would; the code under test refuses it with no held epoch. The catalog's own tests cover a second registry |
 | A publish by a process that never claimed | the model has no such step. The code allows it on a branch no one claimed; a serving process always claims first, and so does every universe here |
 | The lease keeper, the process's own fence timer and the storage fence of a scoped handle | the model's `Fenced` is optional. A handle opened with its admission's storage scope stops at its first write when the lease is lost, so only an unscoped handle reaches the manifest's checks, as the model's `leaseOnly` world assumes. Universes open both |
 
@@ -142,10 +160,17 @@ version 1 and has crashed.
 `trace.py selftest` changes a recording of the code by hand and requires
 `main` to reject it: a deposed owner's publish lands after its successor's
 claim (also accepted under the model's `noEpoch` variant), a claim lands with
-the epoch of the one before, a claim lands with a lower admission.
+the epoch of the one before, a claim lands with a lower admission, a claim
+or a publish reports success without its `__manifest` write, a version is
+written blind instead of created, a version takes effect twice, a process
+reports another lock id than it wrote, a sender stops waiting for a request
+on another version.
 `trace.py mutants` applies a change to the code, records, and requires `main`
 to reject at least one recording and the model's variant that describes the
-change (`noEpoch`, `noStamp`) to accept at least one of the rejected ones:
+change (`noEpoch`, `noStamp`) to accept at least one of the rejected ones.
+The recorder's own assertions may refuse a mutant as well (the admission
+mutant lowers a row, which the test checks field by field); the recordings
+are written first, and the verdict asked for is the model's:
 
 | Mutant | Change | Model variant |
 |---|---|---|

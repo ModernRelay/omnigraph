@@ -5,12 +5,17 @@
 (* against it (verification/tla/README.md, "Trace validation").            *)
 (*                                                                         *)
 (* It adds no step and no constraint to WriterFence.  Each step is a step  *)
-(* of WriterFence, and three ghost variables copy what a reader of the     *)
-(* store sees after it: the lock record, the ledger record and the head of *)
-(* __manifest.  A recorded observation names the values of some variables  *)
-(* after one step; the checker searches for the unrecorded steps between   *)
-(* observations (everystate conform -hidden).  The store of WriterFence is *)
-(* a function on tuples, which a recording cannot name, so the ghost       *)
+(* of WriterFence, and ghost variables copy what the step did to the       *)
+(* store.  Three are what a reader of the store sees after it: the lock    *)
+(* record, the ledger record and the head of __manifest.  Three are what   *)
+(* the store's log shows: how the last request that took effect was        *)
+(* conditioned (create, replace or put), how many requests took effect,    *)
+(* and how many publishes of each process landed.  A recorded observation  *)
+(* names the values of some variables after one step; the checker searches *)
+(* for the unrecorded steps between observations (everystate conform       *)
+(* -hidden).  Every observation names all six, so an unrecorded step       *)
+(* cannot be a write the store did not answer.  The store of WriterFence   *)
+(* is a function on tuples, which a recording cannot name, so the ghost    *)
 (* variables carry its records.                                            *)
 (*                                                                         *)
 (* A version of __manifest carries the writer epoch and admission rows     *)
@@ -19,9 +24,9 @@
 (***************************************************************************)
 EXTENDS WriterFence
 
-VARIABLES oLock, oLedger, oHead
+VARIABLES oLock, oLedger, oHead, oOp, oWrites, oPubs
 
-tvars == <<vars, oLock, oLedger, oHead>>
+tvars == <<vars, oLock, oLedger, oHead, oOp, oWrites, oPubs>>
 
 HeadOf(s) == CHOOSE v \in 1..MaxVer : M(v) \in DOMAIN s /\ \A u \in 1..MaxVer : M(u) \in DOMAIN s => u <= v
 
@@ -31,12 +36,21 @@ Project ==
   /\ oLedger' = store'[Ledger]
   /\ oHead' = LET h == HeadOf(store')
               IN [ver |-> h, ep |-> store'[M(h)].ep, ad |-> store'[M(h)].ad, w |-> store'[M(h)].w]
+  \* Only Land takes a request out of `net`, one in a step: the request that landed.
+  /\ LET gone == net \ net'
+         effect == gone # {} /\ Lands(store, CHOOSE r \in gone : TRUE)
+     IN /\ oOp' = IF effect THEN (CHOOSE r \in gone : TRUE).op ELSE oOp
+        /\ oWrites' = IF effect THEN oWrites + 1 ELSE oWrites
+  /\ oPubs' = [p \in Procs |-> Cardinality({i \in 1..Len(log') : log'[i].w[1] = p})]
 
 TInit ==
   /\ Init
   /\ oLock = NoLock
   /\ oLedger = store[Ledger]
   /\ oHead = [ver |-> 1, ep |-> store[M(1)].ep, ad |-> store[M(1)].ad, w |-> store[M(1)].w]
+  /\ oOp = "none"
+  /\ oWrites = 0
+  /\ oPubs = [p \in Procs |-> 0]
 
 TNext == Next /\ Project
 

@@ -7,13 +7,17 @@ supports it has a directory `<Model>/trace/` with:
 
   SOURCE            how to record: `command:` (run from the repository root; `{dir}` and `{seeds}`
                     are replaced), `files:` (the paths that make the recording: each is a `paths:`
-                    entry of .github/workflows/tla.yml), `seeds:` (how many a run takes by default)
+                    entry of .github/workflows/tla.yml), `seeds:` (how many a run takes by default),
+                    `recording:` (the file name of each recording a run writes; `{seed}` stands for
+                    each seed). A run that does not write exactly those files fails: a test that
+                    was filtered out, compiled away or renamed records nothing and must not pass.
   map.py            the event mapping: `observations(lines) -> (observations, constants)`, MODULE,
                     SPEC, HIDDEN and the hand-mutated recordings MUTATIONS
   <MODULE>.tla      the trace spec, beside links to the model and ObjectStore.tla
   mutants/*.patch   optional: changes to the code that the model has a variant for (see `mutants`)
 
 Usage: trace.py check   <Model> [--seeds N] [--first-seed S] [--raw DIR] [--keep DIR]
+                                 --keep takes a directory that does not exist yet or is empty
        trace.py selftest <Model> [--seeds N] ...      hand-mutated recordings must be rejected
        trace.py mutants  <Model> [--seeds N] ...      a changed code must be rejected (needs a clean tree)
        trace.py lint     <Model>                      SOURCE `files:` are triggers of tla.yml
@@ -57,8 +61,25 @@ class Model:
                 self.source.setdefault(key.strip(), []).append(value.strip())
 
 
-def record(model, directory, seeds, first):
-    """Run the code and have it write one recording per seed into `directory`."""
+def expected_recordings(model, seeds, first):
+    """The file names a run of `seeds` seeds from `first` writes (SOURCE `recording:`)."""
+    patterns = model.source.get("recording", [])
+    if not patterns:
+        sys.exit(f"{model.name}/trace/SOURCE names no `recording:`")
+    names = set()
+    for pattern in patterns:
+        if "{seed}" in pattern:
+            names |= {pattern.replace("{seed}", str(first + i)) for i in range(seeds)}
+        else:
+            names.add(pattern)
+    return names
+
+
+def record(model, directory, seeds, first, may_fail=False):
+    """Run the code and have it write its recordings into `directory` (an absolute path: the
+    command changes directory). The run must write exactly the recordings SOURCE names.
+    `may_fail`: the code under test is a mutant, whose recorder may refuse what it recorded; the
+    recordings are still all there, because the recorder writes each before it judges any."""
     command = model.source["command"][0]
     numbers = ",".join(str(first + i) for i in range(seeds))
     env = dict(os.environ, OMNIGRAPH_TRACE_DIR=directory, OMNIGRAPH_DST_SEEDS=numbers)
@@ -67,7 +88,16 @@ def record(model, directory, seeds, first):
     done = subprocess.run(shell, shell=True, cwd=ROOT, env=env, capture_output=True, text=True)
     if done.returncode != 0:
         print(done.stdout[-3000:] + done.stderr[-3000:])
-        sys.exit(f"{model.name}: the recording run failed (exit {done.returncode}): {shell}")
+        if not may_fail:
+            sys.exit(f"{model.name}: the recording run failed (exit {done.returncode}): {shell}")
+        print(f"  the recording run itself failed (exit {done.returncode}): the recorder's own assertions refuse the change")
+    written = {os.path.basename(path) for path in glob.glob(os.path.join(directory, "*.jsonl"))}
+    expected = expected_recordings(model, seeds, first)
+    if written != expected:
+        print(done.stdout[-3000:] + done.stderr[-3000:])
+        sys.exit(f"{model.name}: the recording run did not write the recordings SOURCE names: "
+                 f"missing {sorted(expected - written, key=natural)}, unexpected {sorted(written - expected, key=natural)} "
+                 f"(a run that selects no test, or builds without `--cfg tokio_unstable`, writes none): {shell}")
     return time.time() - started
 
 
@@ -79,6 +109,10 @@ def conform(model, path, variant=None, workdir=None):
         observations, constants = model.map.observations(lines)
     except model.map.Unmodelled as problem:
         return "unmodelled", 0.0, str(problem)
+    except model.map.Contradiction as problem:
+        # No run of the model has two facts of the recording that disagree: the mapping refuses
+        # it before the checker, with the same verdict.
+        return "rejected", 0.0, f"the recording contradicts itself: {problem}"
     if variant:
         constants["Variant"] = f'"{variant}"'
     with tempfile.TemporaryDirectory(dir=workdir) as work:
@@ -110,6 +144,8 @@ def natural(text):
 def validate(model, directory, variant=None, jobs=None):
     """-> {seed: (verdict, seconds, detail)} for every recording in `directory`."""
     paths = sorted(glob.glob(os.path.join(directory, "*.jsonl")), key=natural)
+    if not paths:
+        sys.exit(f"{model.name}: no recording (*.jsonl) in {directory}: nothing was checked")
     results = {}
     with concurrent.futures.ThreadPoolExecutor(jobs or os.cpu_count() or 1) as pool:
         futures = {pool.submit(conform, model, path, variant): path for path in paths}
@@ -137,11 +173,20 @@ def report(model, results, show=True):
 def obtain(model, args):
     """The directory of recordings to check, and whether the caller owns it."""
     if args.raw:
-        return args.raw, False
-    directory = args.keep or tempfile.mkdtemp(prefix=f"{model.name}-trace-")
+        # Which seeds were recorded is not known here; the recordings SOURCE names without a seed are.
+        have = {os.path.basename(path) for path in glob.glob(os.path.join(args.raw, "*.jsonl"))}
+        missing = {name for name in model.source.get("recording", []) if "{seed}" not in name} - have
+        if missing:
+            sys.exit(f"{model.name}: {args.raw} lacks the recordings {sorted(missing)}")
+        return os.path.abspath(args.raw), False
     if args.keep:
-        shutil.rmtree(directory, ignore_errors=True)
-        os.makedirs(directory)
+        # Never delete what is there: the directory is new, or empty.
+        directory = os.path.abspath(args.keep)
+        if os.path.exists(directory) and (not os.path.isdir(directory) or os.listdir(directory)):
+            sys.exit(f"--keep {args.keep}: it exists and is not an empty directory; name a new one")
+        os.makedirs(directory, exist_ok=True)
+    else:
+        directory = tempfile.mkdtemp(prefix=f"{model.name}-trace-")
     seconds = record(model, directory, args.seeds or int(model.source["seeds"][0]), args.first_seed)
     print(f"recorded {len(glob.glob(os.path.join(directory, '*.jsonl')))} runs of the code in {seconds:.0f}s")
     return directory, not args.keep
@@ -224,8 +269,10 @@ def mutants(model, args):
         git("apply", patch)
         try:
             directory = tempfile.mkdtemp(prefix=f"{model.name}-{name}-")
-            print(f"mutant {name}: {open(patch).readline().strip('# \n')}")
-            seconds = record(model, directory, args.seeds or int(model.source["seeds"][0]), args.first_seed)
+            title = open(patch).readline().strip("# \n")
+            print(f"mutant {name}: {title}")
+            seconds = record(model, directory, args.seeds or int(model.source["seeds"][0]), args.first_seed,
+                             may_fail=True)
             print(f"  recorded in {seconds:.0f}s")
             results = validate(model, directory, jobs=args.jobs)
         finally:
@@ -247,15 +294,31 @@ def mutants(model, args):
     return 1 if failed else 0
 
 
+def trigger_paths(workflow):
+    """-> {trigger: the entries of its `paths:` list} for the triggers of a workflow that have one.
+    An entry is a list item of the block under `paths:`; a commented line is not one."""
+    found = {}
+    for trigger, body in re.findall(r"^  (\w+):\n((?:(?:    .*)?\n)+)", workflow, re.M):
+        block = re.search(r"^    paths:\n((?:(?:      .*)?\n)+)", body, re.M)
+        if block:
+            found[trigger] = set(re.findall(r'^      - "([^"]+)"[ \t]*(?:#.*)?$', block.group(1), re.M))
+    return found
+
+
 def lint(model, args):
-    workflow = open(WORKFLOW).read()
-    triggers = re.findall(r"^  (pull_request|push):\n((?:    .*\n)+)", workflow, re.M)
+    triggers = trigger_paths(open(WORKFLOW).read())
     found = []
-    for path in model.source.get("files", []):
+    files = model.source.get("files", [])
+    if not files:
+        found.append(f"{model.name}/trace/SOURCE names no `files:`")
+    for trigger in ("pull_request", "push"):
+        if trigger not in triggers:
+            found.append(f"tla.yml: no `{trigger}` trigger with a `paths:` list")
+    for path in files:
         if not os.path.exists(os.path.join(ROOT, path)):
             found.append(f"{model.name}/trace/SOURCE: {path} does not exist")
-        for trigger, body in triggers:
-            if f'- "{path}"' not in body:
+        for trigger, paths in triggers.items():
+            if trigger in ("pull_request", "push") and path not in paths:
                 found.append(f"{model.name}/trace/SOURCE: {path} is not a `paths:` entry of `{trigger}` in tla.yml")
     for line in found:
         print("FAIL", line)

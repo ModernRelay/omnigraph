@@ -21,13 +21,34 @@
 //! The recording is model-independent: a line is a store write or a process
 //! note, in order. `verification/tla/<Model>/trace/` maps it to the model's
 //! observations, and `verification/tla/trace.py` checks it ("Trace validation" in
-//! `verification/tla/README.md`). This test checks only that the universes
-//! run and that the recording is well formed; whether the model allows what
-//! the code did is the validator's verdict, not this test's.
+//! `verification/tla/README.md`). This test checks that the universes run,
+//! that the recording is well formed, that each directed universe took the
+//! course it is named for, and that no `__manifest` version lowered the writer
+//! epoch or the admission; whether the model allows what the code did is the
+//! validator's verdict, not this test's. It writes every recording before it
+//! fails on any of them, so a recording the test refuses can still be checked.
+//!
+//! What one process stands for. Every owner of a universe lives in this one
+//! test process, and the catalog keeps the writer epochs a process holds in
+//! one process-wide registry (`WriterEpochHolders::of_process`), keyed by root
+//! and branch. So a successor's claim replaces its predecessor's entry: a
+//! deposed owner here publishes with NO held epoch, where a deposed owner in
+//! its own process would still hold its old one. The refusal the universes
+//! exercise is therefore the one a publish gets when the manifest's rows are
+//! not its own; the refusal of a stale held epoch that is still in the
+//! registry, and its withdrawal, are exercised by the catalog's own tests
+//! (`crates/omnigraph-catalog/src/tests.rs`, which build a second registry),
+//! not here. The engine has no seam that gives one handle its own registry.
+//!
+//! A seed fixes the schedule, not every byte: lock ids, timestamps and graph
+//! root names differ between two runs of one seed, and the lease runs on real
+//! time between the calls (only a takeover's silence is skipped).
 //!
 //! Set `OMNIGRAPH_TRACE_DIR` to keep the recordings (`writer-fence-<seed>.jsonl`, and
 //! `writer-fence-<name>.jsonl` for each directed universe in [`directed`]) and
-//! `OMNIGRAPH_DST_SEEDS` to choose the seeds, as for every DST fleet.
+//! `OMNIGRAPH_DST_SEEDS` to choose the seeds, as for every DST fleet. The file
+//! names are listed in `verification/tla/WriterFence/trace/SOURCE`, which the
+//! validator holds a run to.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,16 +61,9 @@ use serial_test::serial;
 use omnigraph::Session;
 use omnigraph::db::Omnigraph;
 use omnigraph::settings::SessionSettings;
-use omnigraph_cluster::{
-    ClusterAdmission, ClusterAdmissionPurpose, DeploymentCaller, DeploymentLookup,
-    acquire_cluster_admission, apply_deployment, deployment_status, force_unlock_storage_root,
-};
-use omnigraph_dst::fixtures::{
-    MUTATION_QUERIES, TEST_SCHEMA, dst_seeds, mixed_params, mutate_main,
-};
-use omnigraph_dst::lance_faults::{
-    PublicationFault, PublicationFaultMode, PublicationTarget, set_publication_fault,
-};
+use omnigraph_cluster::{ClusterAdmission, ClusterAdmissionPurpose, acquire_cluster_admission};
+use omnigraph_dst::fixtures::{MUTATION_QUERIES, dst_seeds, mixed_params, mutate_main};
+use omnigraph_dst::lance_faults::hold_manifest_create;
 use omnigraph_dst::rand::SplitMix64;
 use omnigraph_storage::simulated_bucket::{Logged, Provider, SimulatedBucket, WriteLog};
 
@@ -78,16 +92,30 @@ struct Held {
 }
 
 /// One move of a directed universe: the same calls the random schedule makes, in an order
-/// the test chooses, to reach an interleaving the model's variants are about.
+/// the test chooses, to reach an interleaving the model's variants are about. A move names
+/// the outcome its universe is about, and an outcome that differs fails the test: a directed
+/// universe that did not take its course exercised nothing.
 #[derive(Clone, Copy)]
 enum Move {
-    Start { scoped: bool },
+    Start {
+        scoped: bool,
+    },
+    /// The claim succeeds.
     Claim(&'static str),
+    /// The claim is refused as fenced.
+    ClaimFenced(&'static str),
+    /// The publish succeeds.
     Publish(&'static str),
+    /// The publish is refused as fenced.
+    PublishFenced(&'static str),
+    /// The publish's `__manifest` create is held and its sender stops waiting.
     PublishAndStopWaiting(&'static str),
     LoseLease(&'static str),
     Crash(&'static str),
+    /// The held request arrives and the bucket applies it.
     Land,
+    /// The held request arrives and the bucket refuses it.
+    LandRefused,
 }
 
 /// The directed universes: a name and the moves. Each is one recording beside the seeded ones.
@@ -117,7 +145,7 @@ fn directed() -> Vec<(&'static str, Vec<Move>)> {
                 LoseLease("A"),
                 Start { scoped: false },
                 Claim("B"),
-                Publish("A"),
+                PublishFenced("A"),
                 Publish("B"),
             ],
         ),
@@ -132,7 +160,7 @@ fn directed() -> Vec<(&'static str, Vec<Move>)> {
                 Crash("A"),
                 Start { scoped: false },
                 Claim("B"),
-                Land,
+                LandRefused,
                 Publish("B"),
             ],
         ),
@@ -158,7 +186,7 @@ fn directed() -> Vec<(&'static str, Vec<Move>)> {
                 LoseLease("A"),
                 Start { scoped: false },
                 Claim("B"),
-                Claim("A"),
+                ClaimFenced("A"),
                 Publish("B"),
             ],
         ),
@@ -175,11 +203,29 @@ struct Universe {
     started: usize,
     held: Option<Held>,
     published: usize,
+    /// What the test refuses about this universe; judged after its recording is written.
+    refused: Vec<String>,
+}
+
+/// How a call ended: `Ok`, or the first line of its error.
+type Outcome = Result<(), String>;
+
+/// Whether an error is the writer fence's refusal (`ManifestConflictDetails::WriterFenced` and
+/// `WriterAdmissionSuperseded` both open with these words).
+fn fenced(outcome: &Outcome) -> bool {
+    matches!(outcome, Err(error) if error.starts_with("writer fenced"))
 }
 
 impl Universe {
     fn note(&self, note: Value) {
         self.log.note(note.to_string());
+    }
+
+    /// A directed move ended otherwise than its universe is about.
+    fn expect(&mut self, held: bool, what: &str, got: impl std::fmt::Debug) {
+        if !held {
+            self.refused.push(format!("{what}, got {got:?}"));
+        }
     }
 
     /// The owner whose lease is held.
@@ -236,16 +282,28 @@ impl Universe {
         });
     }
 
-    async fn claim(&mut self, at: usize) {
+    async fn claim(&mut self, at: usize) -> Outcome {
         let who = self.owners[at].name.clone();
         self.note(json!({"event": "claim_begin", "who": who}));
         let outcome = self.owners[at].session.claim_branch_writer("main").await;
         self.owners[at].claimed |= outcome.is_ok();
+        match outcome {
+            Ok(epoch) => {
+                self.note(json!({"event": "claim_end", "who": who, "ok": true, "epoch": epoch}));
+                Ok(())
+            }
+            Err(error) => {
+                let error = first_line(&error.to_string());
+                self.note(json!({"event": "claim_end", "who": who, "ok": false, "error": error}));
+                Err(error)
+            }
+        }
+    }
+
+    fn publish_ends(&self, who: &str, outcome: &Outcome) {
         self.note(match outcome {
-            Ok(epoch) => json!({"event": "claim_end", "who": who, "ok": true, "epoch": epoch}),
-            Err(error) => json!({
-                "event": "claim_end", "who": who, "ok": false, "error": first_line(&error.to_string()),
-            }),
+            Ok(()) => json!({"event": "publish_end", "who": who, "ok": true}),
+            Err(error) => json!({"event": "publish_end", "who": who, "ok": false, "error": error}),
         });
     }
 
@@ -255,7 +313,7 @@ impl Universe {
         mixed_params(&[("$name", name.as_str())], &[("$age", 1)])
     }
 
-    async fn publish(&mut self, at: usize) {
+    async fn publish(&mut self, at: usize) -> Outcome {
         let who = self.owners[at].name.clone();
         let params = self.insert_person();
         self.note(json!({"event": "publish_begin", "who": who}));
@@ -265,59 +323,54 @@ impl Universe {
             "insert_person",
             &params,
         )
-        .await;
-        self.note(match outcome {
-            Ok(_) => json!({"event": "publish_end", "who": who, "ok": true}),
-            Err(error) => json!({
-                "event": "publish_end", "who": who, "ok": false, "error": first_line(&error.to_string()),
-            }),
-        });
+        .await
+        .map(drop)
+        .map_err(|error| first_line(&error.to_string()));
+        self.publish_ends(&who, &outcome);
+        outcome
     }
 
     /// Send a publish and stop waiting for it once the bucket holds its request:
-    /// the request lands later, or never.
-    async fn publish_and_stop_waiting(&mut self, at: usize) {
+    /// the request lands later, or never. `Ok` when the request is held; a publish that
+    /// ended without sending one (a fenced one sends none) gives how it ended.
+    async fn publish_and_stop_waiting(&mut self, at: usize) -> Result<(), Outcome> {
         let who = self.owners[at].name.clone();
         let params = self.insert_person();
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let fault = PublicationFault::new(
-            PublicationTarget::ManifestVersion,
-            PublicationFaultMode::Hold(sender),
-            1,
-        );
         self.note(json!({"event": "publish_begin", "who": who}));
-        set_publication_fault(Some(fault));
-        let outcome = tokio::select! {
-            result = mutate_main(&self.owners[at].session, MUTATION_QUERIES, "insert_person", &params) => Err(result),
-            received = receiver.recv() => Ok(received),
-        };
-        set_publication_fault(None);
-        match outcome {
-            Ok(Some((key, put))) => {
+        let held = hold_manifest_create(mutate_main(
+            &self.owners[at].session,
+            MUTATION_QUERIES,
+            "insert_person",
+            &params,
+        ))
+        .await;
+        match held {
+            Ok((key, put)) => {
                 let key = key.to_string();
                 self.note(json!({"event": "sender_stopped_waiting", "who": who, "key": key}));
                 self.held = Some(Held { who, key, put });
+                Ok(())
             }
-            Ok(None) => unreachable!("the fault's sender lives as long as the fault"),
-            Err(result) => self.note(match result {
-                Ok(_) => json!({"event": "publish_end", "who": who, "ok": true}),
-                Err(error) => json!({
-                    "event": "publish_end", "who": who, "ok": false, "error": first_line(&error.to_string()),
-                }),
-            }),
+            Err(result) => {
+                let outcome = result
+                    .map(drop)
+                    .map_err(|error| first_line(&error.to_string()));
+                self.publish_ends(&who, &outcome);
+                Err(outcome)
+            }
         }
     }
 
-    /// The held request reaches the bucket.
-    async fn land_held(&mut self) {
-        let Some(Held { who, key, put }) = self.held.take() else {
-            return;
-        };
+    /// The held request reaches the bucket: whether the bucket applied it, or `None` when
+    /// no request is held.
+    async fn land_held(&mut self) -> Option<bool> {
+        let Held { who, key, put } = self.held.take()?;
         self.note(json!({"event": "held_request_arrives", "who": who, "key": key}));
         let applied = put.await.is_ok();
         self.note(
             json!({"event": "held_request_answered", "who": who, "key": key, "applied": applied}),
         );
+        Some(applied)
     }
 
     /// The process dies. Its lease stops beating and stays held; its requests in
@@ -337,9 +390,9 @@ impl Universe {
     /// process does, then publish.
     async fn act(&mut self, at: usize) {
         match (self.owners[at].claimed, self.rng.below(3)) {
-            (false, _) => self.claim(at).await,
-            (true, 0) if self.held.is_none() => self.publish_and_stop_waiting(at).await,
-            (true, _) => self.publish(at).await,
+            (false, _) => drop(self.claim(at).await),
+            (true, 0) if self.held.is_none() => drop(self.publish_and_stop_waiting(at).await),
+            (true, _) => drop(self.publish(at).await),
         }
     }
 
@@ -352,15 +405,58 @@ impl Universe {
 
     async fn directed_step(&mut self, step: Move) {
         match step {
-            Move::Start { scoped } => self.start(Some(scoped)).await,
-            Move::Claim(who) => self.claim(self.owner(who)).await,
-            Move::Publish(who) => self.publish(self.owner(who)).await,
+            Move::Start { scoped } => {
+                let before = self.owners.len();
+                self.start(Some(scoped)).await;
+                let up = self.owners.len() > before;
+                self.expect(up, "a process starts and binds", up);
+            }
+            Move::Claim(who) => {
+                let outcome = self.claim(self.owner(who)).await;
+                self.expect(outcome.is_ok(), &format!("{who} claims"), &outcome);
+            }
+            Move::ClaimFenced(who) => {
+                let outcome = self.claim(self.owner(who)).await;
+                self.expect(
+                    fenced(&outcome),
+                    &format!("{who}'s claim is fenced"),
+                    &outcome,
+                );
+            }
+            Move::Publish(who) => {
+                let outcome = self.publish(self.owner(who)).await;
+                self.expect(outcome.is_ok(), &format!("{who} publishes"), &outcome);
+            }
+            Move::PublishFenced(who) => {
+                let outcome = self.publish(self.owner(who)).await;
+                self.expect(
+                    fenced(&outcome),
+                    &format!("{who}'s publish is fenced"),
+                    &outcome,
+                );
+            }
             Move::PublishAndStopWaiting(who) => {
-                self.publish_and_stop_waiting(self.owner(who)).await
+                let held = self.publish_and_stop_waiting(self.owner(who)).await;
+                self.expect(
+                    held.is_ok(),
+                    &format!("{who}'s manifest create is held in flight"),
+                    &held,
+                );
             }
             Move::LoseLease(who) => self.lose_lease(self.owner(who)),
             Move::Crash(who) => self.crash(self.owner(who)),
-            Move::Land => self.land_held().await,
+            Move::Land => {
+                let applied = self.land_held().await;
+                self.expect(applied == Some(true), "the held request lands", applied);
+            }
+            Move::LandRefused => {
+                let applied = self.land_held().await;
+                self.expect(
+                    applied == Some(false),
+                    "the held request is refused",
+                    applied,
+                );
+            }
         }
     }
 
@@ -380,7 +476,7 @@ impl Universe {
         };
         match self.rng.below(12) {
             0..=4 => self.act(at).await,
-            5..=6 if self.held.is_some() => self.land_held().await,
+            5..=6 if self.held.is_some() => drop(self.land_held().await),
             7 => self.lose_lease(at),
             8..=9 => self.crash(at),
             _ => match self.deposed() {
@@ -477,8 +573,8 @@ fn keeps_body(key: &str) -> bool {
     key.ends_with("/__cluster/lock.json") || key.ends_with("/__cluster/state.json")
 }
 
-/// One universe: the recording as JSON lines.
-async fn universe(name: &str, seed: u64, script: Vec<Move>) -> Vec<String> {
+/// One universe: the recording as JSON lines, and what the test refuses about it.
+async fn universe(name: &str, seed: u64, script: Vec<Move>) -> (Vec<String>, Vec<String>) {
     let log = WriteLog::new(keeps_body);
     let bucket = SimulatedBucket::with_write_log(Provider::S3, log.clone());
     let bucket_name = format!("dst-writer-fence-{name}");
@@ -486,25 +582,7 @@ async fn universe(name: &str, seed: u64, script: Vec<Move>) -> Vec<String> {
     let root = format!("s3://{bucket_name}/cluster");
 
     // The cluster as an operator leaves it: applied, with a graph, and unlocked.
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("test.pg"), TEST_SCHEMA).unwrap();
-    std::fs::write(
-        dir.path().join("cluster.yaml"),
-        format!("version: 1\nstorage: {root}\ngraphs:\n  test:\n    schema: test.pg\n"),
-    )
-    .unwrap();
-    let caller = DeploymentCaller::storage_owner(None);
-    let applied = apply_deployment(dir.path(), None, &caller, |_, _, _| {})
-        .await
-        .unwrap();
-    assert!(matches!(applied, DeploymentLookup::Complete { result } if result.converged));
-    if let Some(id) = deployment_status(&root, None, &caller)
-        .await
-        .unwrap()
-        .lock_id
-    {
-        force_unlock_storage_root(&root, &id).await.unwrap();
-    }
+    crate::cluster_support::applied_unlocked_cluster(&root).await;
     let graph_uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "test")
         .await
         .unwrap();
@@ -520,6 +598,7 @@ async fn universe(name: &str, seed: u64, script: Vec<Move>) -> Vec<String> {
         started: 0,
         held: None,
         published: 0,
+        refused: Vec::new(),
     };
     universe.note(json!({"event": "serving_begins"}));
     if directed {
@@ -558,18 +637,26 @@ async fn universe(name: &str, seed: u64, script: Vec<Move>) -> Vec<String> {
             }
         }
     }
-    let mut last = (0, 0);
+    let mut refused = std::mem::take(&mut universe.refused);
+    let (mut last_epoch, mut last_admission) = (0, 0);
     for version in versions {
         let (epoch, admission) = writer_rows_at(&universe.graph_uri, version).await;
-        // The same promise the model's `RowsMonotone` states, read off the code's own rows.
-        assert!(
-            (epoch, admission.unwrap_or(0)) >= last,
-            "seed {seed}: version {version} lowered the writer epoch or admission"
-        );
-        last = (epoch, admission.unwrap_or(0));
+        // The promise the model's `RowsMonotone` states, read off the code's own rows: the
+        // epoch never decreases and the admission never decreases, each on its own.
+        if epoch < last_epoch || admission.unwrap_or(0) < last_admission {
+            refused.push(format!(
+                "version {version} lowered the writer epoch or the admission: \
+                 ({last_epoch}, {last_admission}) -> ({epoch}, {})",
+                admission.unwrap_or(0)
+            ));
+        }
+        (last_epoch, last_admission) = (epoch, admission.unwrap_or(0));
         lines.push(json!({"rows": {"version": version, "epoch": epoch, "admission": admission}}));
     }
-    lines.into_iter().map(|line| line.to_string()).collect()
+    (
+        lines.into_iter().map(|line| line.to_string()).collect(),
+        refused,
+    )
 }
 
 #[test]
@@ -583,30 +670,33 @@ fn writer_fence_universes_record_a_well_formed_trace() {
     let named = directed()
         .into_iter()
         .map(|(name, moves)| (name.to_string(), 0, moves));
+    let mut refused = Vec::new();
     for (name, seed, moves) in seeded.chain(named) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .rng_seed(tokio::runtime::RngSeed::from_bytes(&seed.to_le_bytes()))
             .enable_all()
             .build_local(Default::default())
             .expect("seeded runtime builds");
-        let lines = runtime.block_on(universe(&name, seed, moves));
-        let started = lines
-            .iter()
-            .filter(|line| line.contains("\"lease_held\""))
-            .count();
-        assert!(
-            started > 0,
-            "{name}: a universe starts at least one process"
-        );
-        assert!(
-            lines.iter().any(|line| line.contains("\"rows\"")),
-            "{name}: at least one `__manifest` version landed"
-        );
+        let (lines, universe_refused) = runtime.block_on(universe(&name, seed, moves));
+        // The recording is written before it is judged: the validator checks a recording
+        // this test refuses too (`trace.py mutants`).
         if let Some(directory) = &directory {
             std::fs::create_dir_all(directory).unwrap();
             let mut text = lines.join("\n");
             text.push('\n');
             std::fs::write(directory.join(format!("writer-fence-{name}.jsonl")), text).unwrap();
         }
+        refused.extend(
+            universe_refused
+                .into_iter()
+                .map(|what| format!("{name}: {what}")),
+        );
+        if !lines.iter().any(|line| line.contains("\"lease_held\"")) {
+            refused.push(format!("{name}: no process started"));
+        }
+        if !lines.iter().any(|line| line.contains("\"rows\"")) {
+            refused.push(format!("{name}: no `__manifest` version landed"));
+        }
     }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
