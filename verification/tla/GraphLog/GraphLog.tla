@@ -901,16 +901,18 @@ SanityNoAckAfterTakeoverAndGc == \A a \in acked : ~(a.post /\ a.valid)
 \* configuration under FixTombstone relies on.  Without them a pass could mean only that the
 \* reader never got anywhere.  A cold reader returned two folds, the later one longer; a cold
 \* reader is about to read a tombstone; a refreshing reader holds two commits; a refreshing
-\* reader is about to apply a tombstone; with lost replies, a writer that got no answer is about
-\* to read its position back and a tombstone is there, after a takeover.
+\* reader is about to apply a tombstone.
 AtTomb(p) == \E k \in DOMAIN log : k[2] = p /\ IsTomb(log[k])
-SanityNoReadBackAtTombAfterTakeover ==
-  ~(gEpoch[RB] >= 1 /\ \E w \in Writers : wSt[w] = "Unknown" /\ wReq[w].name \in DOMAIN log
-                                            /\ IsTomb(log[wReq[w].name]))
 SanityNoColdReturn == ~\E x, y \in returned : x[2] # <<>> /\ Len(x[2]) < Len(y[2])
 SanityNoColdAtTomb == \A r \in ColdReaders : ~(crSt[r] = "chase" /\ AtTomb(crCur[r]))
 SanityNoRefreshApplied == \A f \in Refreshers : Len(fHist[f]) < 2
 SanityNoRefreshAtTomb == \A f \in Refreshers : ~(fSt[f] = "apply" /\ fList[f] # {} /\ AtTomb(Min(fList[f])))
+\* contract: none.  A probe, expected to be violated: with lost replies, a writer that got no
+\* answer is about to read its position back and a tombstone is there, after a takeover.  It
+\* reads no probe variable, so it runs with the VIEW.
+SanityNoReadBackAtTombAfterTakeover ==
+  ~(gEpoch[RB] >= 1 /\ \E w \in Writers : wSt[w] = "Unknown" /\ wReq[w].name \in DOMAIN log
+                                            /\ IsTomb(log[wReq[w].name]))
 
 \* ----- Compact view used by TLC when printing counterexamples (ALIAS in the cfg).
 EStr(e) == <<e.rec.kind, e.rec.id, e.rec.ep, e.rec.prev, e.rec.new, e.rec.upto,
