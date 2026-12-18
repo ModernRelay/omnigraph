@@ -569,6 +569,16 @@ over its JUnit report, so an enrolled test that was renamed, filtered out or
 red fails the run, then runs the property tests at nightly breadth
 (`PROPTEST_CASES=48`); it is not a required context.
 
+`tla.yml` model-checks the protocol models under `verification/tla`
+([README](../../verification/tla/README.md)). A pull request or a push to
+`main` that touches a model, the workflow, [the contract](contract.md) the
+models cite or a source file a model's `MIRRORS` lists runs the quick
+configurations; the nightly run (cron 04:45
+UTC + manual dispatch) runs them and the `ci: skip` ones with everystate and
+TLC and compares the two (`check.sh --full --checker both`), then runs every
+configuration, the `ci: manual` ones included, with TLC alone
+(`check.sh --full --manual --checker tlc`). It is not a required context.
+
 ## Local pre-push checks
 
 Run the applicable commands before pushing. They report as checks on the pull
@@ -618,6 +628,7 @@ python3 scripts/check-workspace-test-owners.py --self-test   # after editing the
 python3 scripts/check-release-vocabulary-gates.py
 python3 scripts/check-container-binary-contract.py
 python3 scripts/check-azure-admission-boundary.py
+verification/tla/check.sh --list   # after a tla.yml, MIRRORS, model or contract edit: mirrored paths and contract citations (needs no checker)
 python3 scripts/check-dependency-sources.py   # no path copy, [patch] table, or source replacement
 cargo deny --locked check   # from the repository root, after Cargo.lock is current; allowlist in deny.toml
 typos                       # from the repository root; a subdirectory run scans only that subtree; exemptions in .typos.toml
