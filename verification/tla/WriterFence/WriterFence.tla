@@ -25,9 +25,10 @@
 (* at any later time, also after its sender crashed, restarted or stopped  *)
 (* waiting.  A sender that stopped waiting follows the code's in-doubt     *)
 (* path: a lock write ends the startup, a stamp is read back once          *)
-(* (stamps.rs StampBudget), a claim or a publish is returned in doubt and  *)
-(* the next attempt reads the head again (publisher.rs                     *)
-(* claim_outcome_in_doubt, publish_outcome_in_doubt).                      *)
+(* (stamps.rs StampBudget), a claim in doubt ends the startup (publisher.rs *)
+(* claim_outcome_in_doubt; the serving claim does not try again), and a    *)
+(* publish is returned in doubt and the next one reads the head again      *)
+(* (publish_outcome_in_doubt).                                             *)
 (*                                                                         *)
 (* Timing is not modelled.  A successor may take the lock at ANY time (the *)
 (* worst case of clock drift or a paused owner), so the check shows that   *)
@@ -145,7 +146,8 @@ TakeoverRead(p) ==
 
 \* take_over, step 2: after the silence window, write_text_if_match(lock.json, version read).
 \* The window is not modelled: the replacement may be sent at any time, and it alone decides the
-\* winner.  One that does not apply ends the attempt (Held: the server does not start).
+\* winner.  One that does not apply ends the startup (StateLockAcquire::Held, state_lock_held:
+\* the server does not start; another attempt is a new process with a new lock id).
 Takeover(p) ==
   /\ alive[p] /\ pc[p] = "watching" /\ tLock[p].ver < MaxVer
   /\ Send(p, ReplaceReq(Me(p), Label(p, "lock", 0), Lock, tLock[p], [holder |-> Me(p), ver |-> tLock[p].ver + 1]))
@@ -248,11 +250,11 @@ IsPublish(r) == r.what[1] = "publish"
 \* first read.
 Answer(p, r, ok) ==
   /\ wait' = Upd(wait, p, {})
-  /\ pc' = Upd(pc, p, CASE r.what[1] = "lock"  -> IF ok THEN "locked" ELSE "idle"
+  /\ pc' = Upd(pc, p, CASE r.what[1] = "lock"  -> IF ok THEN "locked" ELSE pc[p]
                         [] r.what[1] = "stamp" -> IF ok THEN "stamped" ELSE pc[p]
                         [] r.what[1] = "claim" -> IF ok THEN "claimed" ELSE "bound"
                         [] OTHER -> pc[p])
-  /\ alive' = IF r.what[1] = "stamp" /\ ~ok THEN Upd(alive, p, FALSE) ELSE alive
+  /\ alive' = IF r.what[1] \in {"lock", "stamp"} /\ ~ok THEN Upd(alive, p, FALSE) ELSE alive
   /\ adm' = IF r.what[1] = "stamp" /\ ok THEN Upd(adm, p, r.val.gen) ELSE adm
   /\ held' = IF r.what[1] = "claim" /\ ok THEN Upd(held, p, r.val.ep) ELSE held
   /\ first' = IF r.what[1] = "claim" /\ ok THEN Upd(first, p, {}) ELSE first
@@ -278,13 +280,11 @@ GiveUp(p) ==
   /\ alive[p] /\ wait[p] # {} /\ late < MaxLate
   /\ late' = late + 1 /\ wait' = Upd(wait, p, {})
   /\ LET r == CHOOSE q \in wait[p] : TRUE IN
-     /\ alive' = IF r.what[1] = "lock" THEN Upd(alive, p, FALSE) ELSE alive   \* never adopt a lock write whose answer was lost
-     /\ pc' = Upd(pc, p, CASE r.what[1] = "stamp" -> "stampDoubt"
-                           [] r.what[1] = "claim" -> "bound"                  \* claim_outcome_in_doubt: a new claim
-                           [] OTHER -> pc[p])
+     \* Never adopt a lock write whose answer was lost.  A claim in doubt ends the startup too.
+     /\ alive' = IF r.what[1] \in {"lock", "claim"} THEN Upd(alive, p, FALSE) ELSE alive
+     /\ pc' = Upd(pc, p, IF r.what[1] = "stamp" THEN "stampDoubt" ELSE pc[p])
      /\ ppc' = IF IsPublish(r) THEN Upd(ppc, p, "idle") ELSE ppc           \* publish_outcome_in_doubt
-     /\ first' = IF r.what[1] = "claim" THEN Upd(first, p, {}) ELSE first   \* the new claim reads for itself
-  /\ UNCHANGED <<store, net, log, adm, held, snap, tLock, crashes, restarts, inc, unheard>>
+  /\ UNCHANGED <<store, net, log, adm, held, snap, tLock, first, crashes, restarts, inc, unheard>>
 
 \* The process dies, is fenced by its own timer, or is deleted.  It cannot act afterwards.  Its
 \* requests stay in flight.
@@ -372,9 +372,14 @@ NothingLandsUnheard == ~unheard
 
 Serving(p) == alive[p] /\ pc[p] = "claimed" /\ held[p] = epochRow /\ epochRow > 0
 
+\* Every process has stopped and no restart is left.
+Spent == restarts = MaxRestart /\ \A p \in Procs : ~alive[p]
+
 \* contract: none.  Not a promise of the contract, which promises no availability: a check that
 \* the fences do not shut every writer out.  With a bounded number of crashes and fair steps, some
-\* live process is eventually and repeatedly the epoch holder.  It says nothing about one publish
-\* ending (E5): a holder may stay in a publish for ever here.
-Progress == []<>(\E p \in Procs : Serving(p))
+\* live process is eventually and repeatedly the epoch holder, unless every process has stopped
+\* and no restart is left (a startup that loses a race or cannot learn its outcome ends, and the
+\* model has a fixed number of restarts).  It says nothing about one publish ending (E5): a holder
+\* may stay in a publish for ever here.
+Progress == []<>(\E p \in Procs : Serving(p)) \/ <>[]Spent
 =============================================================================

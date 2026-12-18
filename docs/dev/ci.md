@@ -618,7 +618,7 @@ configurations; the nightly run (cron 04:45
 UTC + manual dispatch) runs them and the `ci: skip` ones with everystate and
 TLC and compares the two (`check.sh --full --checker both`), then runs every
 configuration, the `ci: manual` ones included, with TLC alone
-(`check.sh --manual --checker tlc`). It is not a required context. The same triggers
+(`check.sh --full --manual --checker tlc`). It is not a required context. The same triggers
 (and the files that make a recording,
 `verification/tla/WriterFence/trace/SOURCE`) run trace validation: the job
 `tla-trace` records 16 seeded runs of the real cluster lease and writer epoch

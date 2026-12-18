@@ -27,6 +27,7 @@ on:
       - "crates/omnigraph-storage/src/simulated_bucket.rs"
       # The code the models describe (each model's MIRRORS file; check.py
       # refuses a path missing here).
+      - "crates/omnigraph-catalog/src/commit.rs"
       - "crates/omnigraph-catalog/src/publisher.rs"
       - "crates/omnigraph-catalog/src/writer_epoch.rs"
       - "crates/omnigraph-cluster/src/admission.rs"
@@ -34,7 +35,9 @@ on:
       - "crates/omnigraph-cluster/src/lease.rs"
       - "crates/omnigraph-cluster/src/operations.rs"
       - "crates/omnigraph-cluster/src/state_lock.rs"
+      - "crates/omnigraph-cluster/src/store.rs"
       - "crates/omnigraph-server/src/lib.rs"
+      - "crates/omnigraph-server/src/operations.rs"
       - "crates/omnigraph-server/src/recorded_operations.rs"
       - "crates/omnigraph/src/db/omnigraph/optimize.rs"
   push:
@@ -54,6 +57,7 @@ on:
       - "crates/omnigraph-storage/src/simulated_bucket.rs"
       # The code the models describe (each model's MIRRORS file; check.py
       # refuses a path missing here).
+      - "crates/omnigraph-catalog/src/commit.rs"
       - "crates/omnigraph-catalog/src/publisher.rs"
       - "crates/omnigraph-catalog/src/writer_epoch.rs"
       - "crates/omnigraph-cluster/src/admission.rs"
@@ -61,7 +65,9 @@ on:
       - "crates/omnigraph-cluster/src/lease.rs"
       - "crates/omnigraph-cluster/src/operations.rs"
       - "crates/omnigraph-cluster/src/state_lock.rs"
+      - "crates/omnigraph-cluster/src/store.rs"
       - "crates/omnigraph-server/src/lib.rs"
+      - "crates/omnigraph-server/src/operations.rs"
       - "crates/omnigraph-server/src/recorded_operations.rs"
       - "crates/omnigraph/src/db/omnigraph/optimize.rs"
   schedule:
@@ -80,7 +86,7 @@ jobs:
     name: TLA+ models
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - name: Install everystate
@@ -155,7 +161,7 @@ jobs:
       # holds with everystate. TLC keeps its states on disk, so it checks
       # those here (the README states each size).
       - name: Check the manual configurations with TLC
-        run: verification/tla/check.sh --manual --checker tlc
+        run: verification/tla/check.sh --full --manual --checker tlc
 
   tla-trace-full:
     name: TLA+ trace validation (full)

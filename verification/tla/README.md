@@ -36,8 +36,12 @@ out.
    passing configuration checks must be the named failure of another
    configuration of the same model, or be listed `unplanted` with a reason.
    `check.sh` refuses a model that breaks this, a model with no
-   configuration, and a pass whose result it cannot read. A pass that cannot
-   fail proves nothing.
+   configuration, a run in which no passing configuration of a model ran,
+   and a pass whose result it cannot read. A pass that cannot fail proves
+   nothing. The reverse is checked too: a property that a failing
+   configuration names must pass in some configuration, or be listed
+   `only-fails` with a reason, so the one positive check of a property cannot
+   be dropped unseen.
 3. **A property names its promise.** The comment above each invariant or
    temporal property a configuration checks gives the contract statement it
    holds: `\* contract: E4, write:3 (G2).` and then the prose, or
@@ -55,7 +59,8 @@ out.
    one path per line. Each is a `paths:` entry of both triggers of
    [`tla.yml`](../../.github/workflows/tla.yml), so a change to that code
    runs the models. `check.sh` refuses a path that is missing there, is
-   commented out there, or no longer exists. A red run after such a change means the model and the code
+   commented out there, or no longer exists, and refuses a `!` exclusion in
+   those lists. A red run after such a change means the model and the code
    must be compared again; change the model in the same pull request when
    the protocol changes.
 5. **Two tiers, sized to the runner.** A pull request runs every
@@ -72,8 +77,8 @@ out.
    checker. The nightly run has two steps. `check.sh --full --checker both`
    runs every configuration but the manual ones with everystate and with
    TLC, the reference checker, and fails on any difference ([Two
-   checkers](#two-checkers)). `check.sh --manual --checker tlc` then runs
-   every configuration with TLC alone, which adds the manual ones.
+   checkers](#two-checkers)). `check.sh --full --manual --checker tlc` then
+   runs every configuration with TLC alone, which adds the manual ones.
 
 ## Trace validation
 
@@ -115,12 +120,10 @@ check of an empty directory. The recorder writes every recording before it
 judges any, so a recording it refuses is still checked.
 
 Measured with a warm build on a dev box, on the default 16 seeds and 5
-directed universes: recording takes 7 s and validating takes 59 s (a
-recording is 0.2 to 13 s; the slowest, seed 7, takes 59 s: the checker keeps
-every state the unrecorded steps could have reached, and a zombie owner that
-goes on makes many). Observing the whole store at every step cut the search
-by half; the model's retried-claim and lost-stamp refusals, which add a
-variable, doubled it again.
+directed universes: recording takes 7 s and validating takes 36 s (the
+slowest recording, seed 7, takes 36 s: the checker keeps every state the
+unrecorded steps could have reached, and a zombie owner that goes on makes
+many). Observing the whole store at every step cut the search by half.
 `selftest` takes about 2 minutes and each
 mutant about 2 minutes (a rebuild of the catalog crate and the crates above
 it, 40 s, then the recording and its validation). The cold build of the `dst`
@@ -224,6 +227,7 @@ A configuration is `<Model>/<Model>_<name>.cfg`. Its comment lines:
 | `\* ci: skip <why>` | Left out of the pull-request tier |
 | `\* ci: manual <why>` | Left out of both everystate tiers: it needs more memory than a CI runner has. `check.sh --manual` runs it, and the nightly job does so with TLC |
 | `\* unplanted: Name <why>` | `Name` needs no failing configuration, for the stated reason |
+| `\* only-fails: Name <why>` | `Name` is planted to fail and passes in no configuration, for the stated reason |
 | `\* tlc: skip <why>` | TLC does not check it, for the stated reason |
 
 ## Two checkers
@@ -255,18 +259,22 @@ Measured on the models of this directory, with the nightly job's four cores
 
 - Every configuration that both checkers enumerate and that passes has the same
   number of distinct states and of generated states: `RecordGate_post` and
-  `RecordGate_post_live` (301), `WriterFence_live` (109,658),
-  `WriterFence_live_late` (345,848) and `WriterFence_main` (3,203,012).
+  `RecordGate_post_live` (273), `WriterFence_live` (1,549,640),
+  `WriterFence_live_late` (1,639,808) and `WriterFence_main` (1,847,350).
   Every failing configuration fails in both checkers with the same property,
-  the two `unfair` ones included. `WriterFence_sim` passes and
-  `WriterFence_sim_noClaim` fails `NoInterleave` in both. The counts of a
+  the two `unfair` ones included. `WriterFence_sim` passes in both.
+  `WriterFence_sim_noClaim` fails `NoInterleave` with everystate; TLC's
+  20,000 walks with the same seed do not reach the failure, so it is marked
+  `tlc: skip`, and `noClaim` plants the same failure by enumeration in both. The counts of a
   failing run differ, as stated above. **No difference between the checkers
   was found.**
-- The whole `check.sh --full --checker both` takes 6 minutes on four cores.
-  TLC takes up to 4.2 GB (`WriterFence_main`, 81 s); everystate up to
-  2.0 GB (`WriterFence_live_late`).
+- The whole `check.sh --full --checker both` takes 13 minutes on four cores.
+  TLC takes up to 4.8 GB (`WriterFence_live`, 193 s); everystate up to
+  9.7 GB (`WriterFence_live`, 77 s). The pull-request tier (everystate alone)
+  takes about 5 minutes.
 - No configuration is marked `ci: manual` now. The nightly job still runs
-  `--manual --checker tlc`, which a later model's manual configuration needs.
+  `--full --manual --checker tlc`, which a later model's manual configuration
+  needs.
 
 ## Configurations
 
@@ -281,15 +289,17 @@ Measured on the models of this directory, with the nightly job's four cores
 | `postNoCopy` | `CancelKept` fails | mutation: the terminal write keeps the run's own copy of the record, not the stored `cancellation_request` (`OperationRecord::finish`) |
 | `unfair` | `RunEnds` fails | with no fairness nothing is promised to happen; shows the checker reports the property |
 
-`WriterFence`: two processes, one crash, one restart, and one sender that
-stops waiting, unless stated.
+`WriterFence`: each configuration's `CONSTANTS` line is the authority for
+its bounds. Most have two processes, one crash, one restart and one sender
+that stops waiting; `live`, `live_late`, `unfair` and the two `sim` ones
+differ, as their rows say.
 
 | Configuration | Expect | What it shows |
 |---|---|---|
 | `main` | pass | safety with every write landing at any later time |
-| `live` | pass | three processes, four restarts: some process is the epoch holder again (`Progress`). Not a contract promise, and it does not show that a publish ends |
+| `live` | pass | three processes, four restarts, no sender that stops waiting: some process is the epoch holder again, unless every process has stopped and no restart is left (`Progress`). Not a contract promise, and it does not show that a publish ends |
 | `live_late` | pass | two processes, four restarts and one sender that stops waiting: `Progress` again |
-| `sim` | pass | three processes, 20,000 random behaviours. Three processes with a sender that stops waiting are not enumerated, for safety or for `Progress`: the safety run passed 45 GB and was stopped, and the `Progress` run did not fit in 64 GB. Before the refusals of a retried claim and of a lost stamp were modelled, the `Progress` run had 3,242,297 states and passed |
+| `sim` | pass | three processes, two restarts, 20,000 random behaviours. Three processes with a sender that stops waiting are not enumerated, for safety or for `Progress`: the safety run passed 45 GB and was stopped, and the `Progress` run did not fit in 64 GB. Before the refusals of a retried claim and of a lost stamp were modelled, the `Progress` run had 3,242,297 states and passed |
 | `noClaim` / `sim_noClaim` | `NoInterleave` fails | the world before #1528: no epoch claim, so a deposed writer keeps publishing (A, B, A) |
 | `noEpoch` | `StalePublishRefused` fails | publish without `assert_writer_epoch`: a deposed writer's publish lands after its successor's claim, before the successor has published |
 | `noEpoch_monotone` | `EpochMonotone` fails | the same variant, seen in the history alone: it needs the successor to publish first, so its trace is longer |
@@ -297,7 +307,7 @@ stops waiting, unless stated.
 | `leaseOnly` | `UniqueVersions` fails | fencing by the lease alone (blind puts): heartbeat is not a fence. No sender stops waiting here, so the two publishes on one version come from two processes |
 | `leaseOnly_holder` | `SingleEpochHolder` fails | the same variant: two processes claim one epoch |
 | `unheard` | `NothingLandsUnheard` fails | not a promise: shows the model reaches a write that takes effect after its sender crashed or stopped waiting |
-| `unfair` | `Progress` fails | with no fairness nothing is promised to happen |
+| `unfair` | `Progress` fails | the bounds of `live` with no fairness: nothing is promised to happen |
 
 ## What the models leave out
 
@@ -330,10 +340,15 @@ claim, as it can in the code.
 
 `RecordGate` does not use `ObjectStore.tla`. Every step of it is one hold of
 the in-process gate that reads the record and writes it by compare-and-swap,
-so the model has no write that is sent in one step and lands in another. It
+and the model treats that write as one step. That is an abstraction, not a
+fact about the store: a record write whose answer is unclear can land after
+the gate is released, and the model does not show what happens then. It
 leaves out: the actor string and its bound, eviction of old terminal
 records, shutdown and deployment cancels (reason only, no request), the
-settlement-branch walk. It promises no settlement: an unresolved publication
+settlement-branch walk, the `unsettled` ending a deleted graph gives an
+unresolved record, a terminal write the store refuses and the pending ending
+saved for it. `RunEnds` assumes that write is not refused and that something
+reads the record after a displaced run. It promises no settlement: an unresolved publication
 may stay in doubt, so `RunEnds` stops at `unresolved`.
 
 `WriterFence` was last compared with the code at `c77b3876`. `RecordGate`
