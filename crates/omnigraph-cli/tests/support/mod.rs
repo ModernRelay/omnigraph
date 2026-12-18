@@ -323,8 +323,11 @@ pub fn parse_stdout_json(output: &Output) -> Value {
 }
 
 pub fn init_graph(graph: &Path) {
-    let schema = fixture("test.pg");
-    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(graph));
+    init_graph_from(graph, &fixture("test.pg"));
+}
+
+fn init_graph_from(graph: &Path, schema: &Path) {
+    output_success(cli().arg("init").arg("--schema").arg(schema).arg(graph));
 }
 
 pub fn load_fixture(graph: &Path) {
@@ -815,19 +818,29 @@ pub struct SystemGraph {
 }
 
 impl SystemGraph {
-    pub fn initialized() -> Self {
+    fn uninitialized() -> Self {
         let temp = tempdir().unwrap();
         let graph = graph_path(temp.path());
-        init_graph(&graph);
         Self { _temp: temp, graph }
     }
 
+    pub fn initialized() -> Self {
+        let graph = Self::uninitialized();
+        init_graph(graph.path());
+        graph
+    }
+
+    pub fn with_schema(source: &str) -> Self {
+        let graph = Self::uninitialized();
+        let schema = graph.write_file("schema.pg", source);
+        init_graph_from(graph.path(), &schema);
+        graph
+    }
+
     pub fn loaded() -> Self {
-        let temp = tempdir().unwrap();
-        let graph = graph_path(temp.path());
-        init_graph(&graph);
-        load_fixture(&graph);
-        Self { _temp: temp, graph }
+        let graph = Self::initialized();
+        load_fixture(graph.path());
+        graph
     }
 
     pub fn path(&self) -> &Path {
