@@ -36,9 +36,8 @@ Run `omnigraph <command> --help` for available flags. The
 [operator configuration](targets.md) is the primary reference for profiles,
 targets, authentication providers and the breaking format change.
 
-Upgrading an existing installation? Start with the
-[0.13 → 0.14 checklist](../operations/upgrade-0.14.md) for before/after YAML
-and command examples.
+For an existing installation, check [storage compatibility](../operations/upgrade.md)
+and [operator configuration](targets.md#upgrade-from-the-old-format) before switching.
 
 ## Create, load, and query a graph
 

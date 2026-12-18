@@ -22,7 +22,7 @@ use super::layout::{
     history_block_object_id, history_merge_object_id, replaced_table_object_id, table_object_id,
 };
 use super::metadata::TableVersionMetadata;
-use super::migrations::{guard_row_layout, read_stamp};
+use super::migrations::{guard_row_layout, guard_stamp};
 use super::{
     HistoryReleaseBytes, MAIN_BRANCH_HEAD_KEY, OBJECT_TYPE_GRAPH_COMMIT, OBJECT_TYPE_HISTORY_BLOCK,
     OBJECT_TYPE_HISTORY_MERGE, OBJECT_TYPE_REPLACED_TABLE, OBJECT_TYPE_SETTLED_COMMIT,
@@ -182,7 +182,6 @@ pub struct GraphLineageRow {
     pub graph_manifest_version: u64,
     /// The greatest generation among the commit's parents plus one; the
     /// genesis commit is generation 0.
-    #[serde(default)]
     pub generation: u64,
     pub parent_commit_id: Option<String>,
     pub merged_parent_commit_id: Option<String>,
@@ -1141,12 +1140,7 @@ pub(crate) async fn read_manifest_rows_with_contract_and_batch(
 ) -> Result<(ManifestRows, Result<SchemaContractRow>, Option<RecordBatch>)> {
     guard_row_layout(dataset)?;
     let content_shape = require_schema_content(dataset);
-    let scan_dataset = if content_shape.is_ok()
-        && !dataset
-            .schema()
-            .metadata
-            .contains_key(crate::migrations::UPGRADE_PENDING_KEY)
-    {
+    let scan_dataset = if content_shape.is_ok() {
         crate::instrumentation::manifest_scan_dataset(dataset).await?
     } else {
         dataset.clone()
@@ -1176,7 +1170,8 @@ async fn scan_manifest_rows(
     with_content: bool,
 ) -> Result<(ManifestRows, Option<OmniError>)> {
     guard_row_layout(dataset)?;
-    scan_rows_unguarded(dataset, with_content).await
+    let (rows, error, _) = scan_rows_and_batches(dataset, with_content).await?;
+    Ok((rows, error))
 }
 
 /// The fragment of a `__manifest` version that holds its head row, buffer,
@@ -1244,18 +1239,7 @@ pub(crate) async fn read_manifest_rows_and_batch(
     Ok((rows, batch))
 }
 
-/// [`scan_manifest_rows`] without the stamp and pending-key guard, which the
-/// caller has answered for. Reads the hot fragment only; the branch rows come
-/// from the version file the open already read.
-async fn scan_rows_unguarded(
-    dataset: &Dataset,
-    with_content: bool,
-) -> Result<(ManifestRows, Option<OmniError>)> {
-    let (rows, error, _) = scan_rows_and_batches(dataset, with_content).await?;
-    Ok((rows, error))
-}
-
-/// [`scan_rows_unguarded`] keeping the batches it decoded.
+/// Scan the hot fragment and retain the batches for the publisher.
 async fn scan_rows_and_batches(
     dataset: &Dataset,
     with_content: bool,
@@ -1288,6 +1272,7 @@ pub(crate) async fn read_cold_registry(
     dataset: &Dataset,
     fragments: &[Fragment],
 ) -> Result<LineageRegistry> {
+    guard_stamp(dataset)?;
     if fragments.is_empty() {
         return Ok(LineageRegistry::default());
     }
@@ -1668,35 +1653,6 @@ pub async fn read_manifest_state(dataset: &Dataset) -> Result<ManifestState> {
     )
 }
 
-/// The visible state and the schema contract of a version the offline storage
-/// upgrade wrote, from one scan. Unlike every other reader it reads through
-/// the pending key main's conversion carries, so the upgrade can compare and
-/// validate what it converted before it activates the root. The stamp must
-/// still be one this build serves, and the version must hold the contract.
-#[doc(hidden)]
-pub async fn read_converted_state(dataset: &Dataset) -> Result<(ManifestState, SchemaContractRow)> {
-    let version = dataset.version().version;
-    let stamp = read_stamp(dataset).ok_or_else(|| {
-        OmniError::manifest(format!(
-            "__manifest version {version} carries no internal-schema stamp that is a version \
-             number; a converted version is stamped"
-        ))
-    })?;
-    crate::migrations::refuse_if_stamp_unsupported(stamp)?;
-    require_schema_content(dataset)?;
-    let (rows, content_error) = scan_rows_unguarded(dataset, true).await?;
-    if let Some(error) = content_error {
-        return Err(error);
-    }
-    let state = rows.state(version, dataset.manifest().branch.as_deref())?;
-    let contract = finish_schema_contract_row(
-        rows.schema_contract,
-        rows.schema_contract_head.as_ref(),
-        version,
-    )?;
-    Ok((state, contract))
-}
-
 /// The visible table state of `dataset`'s version and the rows it was read
 /// from, the head commit's record among them, from one scan. Reads
 /// `__manifest` only.
@@ -1875,17 +1831,14 @@ pub(crate) fn schema_contract_from_batch(
 }
 
 fn require_schema_content(dataset: &Dataset) -> Result<()> {
-    let stamp = read_stamp(dataset);
-    if !stamp.is_some_and(crate::migrations::is_served_stamp)
-        || crate::record::SCHEMA_CONTENT_COLUMNS
-            .iter()
-            .any(|name| dataset.schema().field(name).is_none())
+    guard_stamp(dataset)?;
+    if crate::record::SCHEMA_CONTENT_COLUMNS
+        .iter()
+        .any(|name| dataset.schema().field(name).is_none())
     {
         return Err(OmniError::manifest_internal(format!(
-            "__manifest version {} carries no schema_contract row: it was written at internal \
-             schema v{}, before the contract lived in the manifest",
-            dataset.version().version,
-            stamp.map_or("?".to_string(), |stamp| stamp.to_string())
+            "__manifest version {} carries no schema_contract row: schema content columns are missing",
+            dataset.version().version
         )));
     }
     for name in crate::record::SCHEMA_CONTENT_COLUMNS {

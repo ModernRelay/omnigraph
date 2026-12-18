@@ -3330,8 +3330,6 @@ pub struct ChangeDiffRefusalOutput {
 pub enum BranchStartRefusalReason {
     /// HTTP 409: the commit was written under an earlier schema.
     SchemaChanged,
-    /// HTTP 409: the commit was written before the storage upgrade.
-    EarlierStorageFormat,
     /// HTTP 409: the branch that wrote the commit was deleted, and may have
     /// been created again under the same name since.
     BranchDeleted,

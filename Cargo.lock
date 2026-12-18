@@ -5502,6 +5502,7 @@ dependencies = [
  "object_store 0.14.2",
  "omnigraph-compiler",
  "omnigraph-core",
+ "omnigraph-formats",
  "omnigraph-seams",
  "omnigraph-storage",
  "serde",
@@ -5538,6 +5539,7 @@ dependencies = [
  "omnigraph-compiler",
  "omnigraph-config",
  "omnigraph-engine",
+ "omnigraph-formats",
  "omnigraph-policy",
  "omnigraph-server",
  "omnigraph-skill",
@@ -5569,6 +5571,7 @@ dependencies = [
  "omnigraph-compiler",
  "omnigraph-config",
  "omnigraph-engine",
+ "omnigraph-formats",
  "omnigraph-policy",
  "omnigraph-seams",
  "omnigraph-storage",
@@ -5597,6 +5600,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "chrono",
+ "omnigraph-formats",
  "pest",
  "pest_derive",
  "proptest",
@@ -5642,6 +5646,7 @@ dependencies = [
  "lance-tokenizer",
  "object_store 0.14.2",
  "omnigraph-compiler",
+ "omnigraph-formats",
  "omnigraph-seams",
  "omnigraph-storage",
  "serde",
@@ -5721,6 +5726,7 @@ dependencies = [
  "omnigraph-catalog",
  "omnigraph-compiler",
  "omnigraph-core",
+ "omnigraph-formats",
  "omnigraph-planner",
  "omnigraph-policy",
  "omnigraph-seams",
@@ -5744,6 +5750,18 @@ dependencies = [
  "ulid",
  "unicode-normalization",
  "url",
+]
+
+[[package]]
+name = "omnigraph-formats"
+version = "0.18.2"
+dependencies = [
+ "quote",
+ "serde_json",
+ "sha2 0.10.9",
+ "syn 2.0.118",
+ "toml",
+ "walkdir",
 ]
 
 [[package]]
@@ -5833,8 +5851,10 @@ dependencies = [
  "arrow-schema",
  "futures",
  "omnigraph-compiler",
+ "omnigraph-formats",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "syn 2.0.118",
  "tempfile",
  "thiserror",

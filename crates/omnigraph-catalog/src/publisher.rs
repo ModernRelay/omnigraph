@@ -44,10 +44,7 @@ use super::DatasetUpdate;
 use super::commit;
 use super::history;
 use super::metadata::parse_namespace_version_request;
-use super::migrations::{
-    guard_stamp, is_served_stamp, read_stamp, require_branch_rows, require_control_facts,
-    require_unpublished_commits,
-};
+use super::migrations::guard_stamp;
 use super::state::{
     BranchRecords, CommitBuffer, GraphLineageRow, HeldRecord, ManifestRows, ManifestState,
     ReplacedRow, ReplacedTable, TablePin, TableRow, TableState, WriterEpochRow, exact_head,
@@ -495,7 +492,7 @@ impl PublishedRows {
             .saturating_add(location.e_tag.as_ref().map_or(0, String::capacity))
             .saturating_add(std::mem::size_of::<Self>());
         if bytes > PUBLISHED_ROWS_CACHE_BYTES
-            || !read_stamp(dataset).is_some_and(is_served_stamp)
+            || guard_stamp(dataset).is_err()
             || manifest
                 .schema
                 .fields_pre_order()
@@ -1321,9 +1318,8 @@ impl GraphNamespacePublisher {
     }
 
     /// Check authority against this attempt's own scan (graph head) and the
-    /// branch's lifetime (its row on `main` at or above the branch-row stamp,
-    /// its ref below it), so a CAS loser cannot re-parent on its next attempt.
-    async fn check_publish_precondition(
+    /// branch's lifetime on main so a CAS loser cannot re-parent on its next attempt.
+    fn check_publish_precondition(
         &self,
         dataset: &Dataset,
         main: Option<&Dataset>,
@@ -1378,7 +1374,7 @@ impl GraphNamespacePublisher {
             ))
         })?;
         let observed_identifier = match (dataset.manifest().branch.as_deref(), main) {
-            (Some(native), Some(main)) if crate::layout::has_branch_rows(main) => {
+            (Some(native), Some(main)) => {
                 crate::BranchRows::decode(main.manifest()).and_then(|rows| {
                     rows.branch(native)
                         .map(|row| row.identifier.clone())
@@ -1387,11 +1383,9 @@ impl GraphNamespacePublisher {
                         })
                 })
             }
-            (Some(native), _) => {
-                crate::branch_control::get_live_manifest_branch_contents(dataset, native)
-                    .await
-                    .map(|contents| contents.identifier)
-            }
+            (Some(_), None) => Err(OmniError::manifest_internal(
+                "named publisher has no main manifest",
+            )),
             (None, _) => Ok(lance::dataset::refs::BranchIdentifier::main()),
         };
         let actual_branch_identifier = match observed_identifier {
@@ -1916,14 +1910,9 @@ impl GraphNamespacePublisher {
             main,
         } = self.load_publish_state().await?;
         self.refuse_tombstoned_chain(&branch_rows)?;
-        let stamp = read_stamp(&dataset).ok_or_else(|| {
-            OmniError::manifest_internal("the loaded `__manifest` carries no stamp")
-        })?;
-        require_unpublished_commits(stamp)?;
         let native_branch = dataset.manifest().branch.clone();
         let precondition = PublishPrecondition::ExactGraphHead(authority.clone());
-        self.check_publish_precondition(&dataset, main.as_ref(), &head, &precondition)
-            .await?;
+        self.check_publish_precondition(&dataset, main.as_ref(), &head, &precondition)?;
         let tables: TableRows = tables
             .into_iter()
             .map(|table| (table.registration.identity, table))
@@ -2090,8 +2079,7 @@ impl GraphNamespacePublisher {
                 EpochAssertion::Publish,
                 before_load,
             )?;
-            self.check_publish_precondition(&dataset, main.as_ref(), &head, precondition)
-                .await?;
+            self.check_publish_precondition(&dataset, main.as_ref(), &head, precondition)?;
 
             held.claim_order = loaded_claim;
 
@@ -2473,12 +2461,6 @@ impl GraphNamespacePublisher {
             mut rows,
             main,
         } = self.load_publish_state().await?;
-        let stamp = guard_stamp(&dataset)?;
-        if self.admission.is_some() {
-            super::migrations::require_admission_claim(stamp)?;
-        } else {
-            require_control_facts(stamp)?;
-        }
         let native = dataset.manifest().branch.clone();
         let current = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
         let read = *claim.read.get_or_insert(current);
@@ -2488,8 +2470,7 @@ impl GraphNamespacePublisher {
             EpochAssertion::Claim { read },
             before_load,
         )?;
-        self.check_publish_precondition(&dataset, main.as_ref(), &rows.head, &claim.identity)
-            .await?;
+        self.check_publish_precondition(&dataset, main.as_ref(), &rows.head, &claim.identity)?;
         let version = dataset.version().version;
         if verdict == EpochVerdict::AlreadyHeld {
             let known_state = rows.state(version, native.as_deref())?;
@@ -2961,12 +2942,6 @@ impl GraphNamespacePublisher {
         self.holder_key()?;
         let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
         let LoadedPublishState { dataset, rows, .. } = self.load_publish_state().await?;
-        let stamp = guard_stamp(&dataset)?;
-        if intent.kind == RowKind::CleanupRelease {
-            crate::cleanup_release::CleanupRelease::require_stamp(stamp)?;
-        } else if intent.chain.is_none() {
-            require_branch_rows(stamp)?;
-        }
         let native = dataset.manifest().branch.clone();
         intent.refuse_replaced_lifetime(native.as_deref())?;
         intent.refuse_moved_head(&rows.head.graph_commit_id)?;
@@ -3171,7 +3146,6 @@ impl GraphNamespacePublisher {
         authority: &GraphHeadExpectation,
         base: &UnattachedWriteBase,
     ) -> Result<StagedUnattached> {
-        use super::migrations::require_unattached_branches;
         use super::unattached::{UNATTACHED_PROPERTY_VERSION, UnattachedCommitProperty};
         use lance::dataset::refs::Ref;
 
@@ -3181,14 +3155,9 @@ impl GraphNamespacePublisher {
             main,
         } = self.load_publish_state().await?;
         self.refuse_tombstoned_chain(&live.branch_rows)?;
-        let stamp = read_stamp(&dataset).ok_or_else(|| {
-            OmniError::manifest_internal("the loaded `__manifest` carries no stamp")
-        })?;
-        require_unattached_branches(stamp)?;
         let native_branch = dataset.manifest().branch.clone();
         let precondition = PublishPrecondition::ExactGraphHead(authority.clone());
-        self.check_publish_precondition(&dataset, main.as_ref(), &live.head, &precondition)
-            .await?;
+        self.check_publish_precondition(&dataset, main.as_ref(), &live.head, &precondition)?;
         let branch = intent.branch.as_deref().filter(|branch| *branch != "main");
         if branch != self.branch.as_deref() {
             return Err(OmniError::manifest_internal(format!(

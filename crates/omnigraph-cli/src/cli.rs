@@ -17,9 +17,7 @@ use clap::{Parser, Subcommand};
 pub(crate) use crate::commands::history::{BranchCommand, ChangesCommand, CommitCommand};
 use crate::commands::history::{DiffArgs, SnapshotArgs};
 pub(crate) use crate::commands::maintenance::IndexCommand;
-use crate::commands::maintenance::{
-    CleanupArgs, OptimizeArgs, RebuildFullTextIndexesArgs, UpgradeArgs,
-};
+use crate::commands::maintenance::{CleanupArgs, OptimizeArgs, RebuildFullTextIndexesArgs};
 use crate::commands::query::{AliasArgs, CatalogueArgs, MutateArgs, QueryArgs};
 pub(crate) use crate::commands::schema::SchemaCommand;
 use crate::commands::schema::{InitArgs, LintArgs};
@@ -176,9 +174,6 @@ pub(crate) enum Command {
     // ── Storage / local graph ops ── direct storage or local files.
     /// Initialize a new graph from a schema
     Init(InitArgs),
-    /// Convert a standalone graph's storage offline from format v8, v9 or v13 to
-    /// v19; create a fresh graph and load exported data to use v20
-    Upgrade(UpgradeArgs),
     /// Compact small Lance fragments in every backing dataset of the graph
     Optimize(OptimizeArgs),
     /// Build or rebuild one branch's declared indexes

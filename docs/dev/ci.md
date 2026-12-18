@@ -37,7 +37,7 @@ puts each changed path in one class:
 
 | Class | Paths | Jobs that run |
 |---|---|---|
-| documentation | `docs/rfcs/**`, `docs/releases/**`, `docs/**` `.mdx`, `.rst` and `.adoc` files, `changelog.d/*.md`, `changelog.d/release.json`, `AGENTS.md`, `CLAUDE.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `LICENSE`, `LICENSE.md` | the always-on guards (`Classify Changes`, `Check AGENTS.md Links`, `Check Workflow Action Pins`, `Fix Regression Gate`, `PR Title`, `Storage Upgrade Compatibility`, `Dependency Guard (cargo deny)`, `CI Gate`). `Check AGENTS.md Links` reads documentation through `scripts/check-docs.py`, `Fix Regression Gate` requires `AGENTS.md` to name the corpus path `crates/omnigraph-gqt/cases/`, and `PR Title` reads the `changelog.d/` notes a pull request adds. `Test omnigraph-server --features aws` and the `GQ Logic Tests` cells start and report without building |
+| documentation | `docs/rfcs/**`, `docs/releases/**`, `docs/**` `.mdx`, `.rst` and `.adoc` files, `changelog.d/*.md`, `changelog.d/release.json`, `AGENTS.md`, `CLAUDE.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `LICENSE`, `LICENSE.md` | the always-on guards (`Classify Changes`, `Check AGENTS.md Links`, `Check Workflow Action Pins`, `Fix Regression Gate`, `PR Title`, `Dependency Guard (cargo deny)`, `CI Gate`). `Check AGENTS.md Links` reads documentation through `scripts/check-docs.py`, `Fix Regression Gate` requires `AGENTS.md` to name the corpus path `crates/omnigraph-gqt/cases/`, and `PR Title` reads the `changelog.d/` notes a pull request adds. `Test omnigraph-server --features aws` and the `GQ Logic Tests` cells start and report without building |
 | documented queries | every other `docs/**/*.md` and the root `README.md`, whose `gq` blocks the GQT query corpus test parses | the guards plus `GQ Logic Tests` and `Cross-Version Comparison` (`run_gqt`) |
 | GQT cases | `.gqt` files anywhere under `crates/omnigraph-gqt/cases/` (recursive discovery) | the guards plus `GQ Logic Tests` and `Cross-Version Comparison` (`run_gqt`) |
 | deployment | `Dockerfile`, `.dockerignore`, `docker/**`, `deploy/**` | the guards plus `Azure Contract Guards`, `Container Entrypoint`, `Azure Deployment Validation` (`run_deployment`) |
@@ -86,7 +86,7 @@ documentation-only entry skips the same work it skips on a pull request.
 Workspace tests fail fast as they do on pull requests. The PR metadata gates
 stay on `pull_request_target`; on the queue `Fix Regression Gate` reports a
 pass and `PR Title` checks the squash subject the entry is about to land; the
-vocabulary audit, Azurite, the format fence, the RustFS shards, the arm64
+vocabulary audit, Azurite, the RustFS shards, the arm64
 benchmark harness tests and the deployment jobs keep their pull-request or
 post-merge schedule and never run on the queue; the DST pinned suite runs
 there as a reporting context. Queue
@@ -97,12 +97,12 @@ Branch protection requires five contexts: `CI Gate`, `Check Workflow Action
 Pins`, `GQ Logic Tests`, `Fix Regression Gate` and `PR Title`. `CI Gate` is the `ci_gate`
 job of `ci.yml`: it needs `classify_changes`, `check_agents_md`,
 `workflow_action_pins`, `cargo_deny`, `graph_vocabulary_guard`, `fmt`,
-`lint`, `test`, `storage_upgrade_compatibility`, `cross_version` and
+`lint`, `test`, `cross_version` and
 `test_aws_feature`, runs
 under `if: always()`, and `scripts/ci_gate.py` turns their results into the
 verdict: `failure` and `cancelled` are red, and `skipped` is accepted only
 where the job's own `if:` was false on that event, as the script's table
-restates it. Those eleven jobs are what blocks `main`; a new blocking job joins
+restates it. A new blocking job joins
 `needs:` and the table in the same pull request, and
 `scripts/check-merge-group-triggers.py` holds the two equal and pins the
 gate's wiring. `Check Workflow Action Pins` is required on its own so a
@@ -111,59 +111,16 @@ Regression Gate` and `PR Title` are their own workflows and keep their own
 names. Details and the recovery
 routes: [branch-protection.md](branch-protection.md), CI Gate.
 
-`Storage Upgrade Compatibility` (`storage_upgrade_compatibility` in `ci.yml`)
-runs on every change and in the merge queue. It provisions five rows of the
-[predecessor registry](testing.md#predecessor-binaries) with the
-`./.github/actions/predecessors` action and `require: true`. It builds `stamp-13`,
-`lance-11` and `gq-2` from pinned commits in separate checkouts and target
-directories. For `release-0.10.0` and `release-0.11.0`, `scripts/install.sh`
-checks the pinned archive digests, with three attempts each. 0.11.0 writes stamp 9, and 0.10.0 followed by
-the 0.11.0 `upgrade` gives the stamp-8 source (`--to-format 8`) and the
-stamp-9 source its default target leaves. The one-way journeys use the
-`gq-2` build of the merge base to read back the graph. The action caches the provisioned rows under a key of what they are
-made from, so a cold source build runs only when a row, the provisioner or
-the installer changes. With `require`, a missing row fails the eight genuine
-journeys (`genuine_v13_storage_upgrade_preserves_history`,
-`genuine_lance11_storage_upgrade_round_trip`,
-`genuine_v0_11_0_storage_upgrade_preserves_history`,
-`genuine_v0_11_0_storage_upgrade_after_predecessor_cleanup`,
-`genuine_v0_10_0_to_stamp_8_storage_upgrade_preserves_history`,
-`genuine_v0_10_0_to_stamp_9_by_default_storage_upgrade_preserves_history`,
-`genuine_gq_2_storage_upgrade_names_every_one_way_schema_construct`,
-`genuine_gq_2_storage_upgrade_full_text_rebuild_is_undone_by_the_predecessor`)
-instead of skipping them; the `test` job provisions its rows without it. Four
-scopes then run, each checked against its log by
-`scripts/check-storage-upgrade-ci.py --check-log`: the `storage_upgrade`
-cases of `crossversion_upgrade.rs` (a module of the CLI's `integration`
-binary, run by the exact names `--list-cases crossversion --compiled` takes
-from a `-- --list` of the same feature graph, which must contain every
-source-derived name, generated to a file before the run so an empty inventory
-fails the step, and the run's log must equal that file), the
-engine `db::upgrade::tests`, `lance_version_columns` (a module of the
-engine's `integration` binary, selected as `lance_version_columns::`) and
-`forbidden_apis`. All four select the
-`Test Workspace` packages (`--workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude
-omnigraph-dst --features "$FAILPOINT_FEATURES"`), so the job resolves one
-graph, the one `Test Workspace` builds, and the engine scopes reuse the
-crossversion scope's build; a scope that selects `-p omnigraph-engine
---features failpoints` resolves a third graph, about 20 minutes warm. The
-script's `--self-test` pins
-the scopes, the predecessor step (with `require` and every row the
-`storage_upgrade` cases ask for) and the required case names, so removing or
-altering one fails `Check Workflow Action Pins` and this job. The 120-minute
-budget covers a cold predecessor cache, two source builds of about 25 minutes
-each, then the current tree's test targets.
-
 `Cross-Version Comparison` (`cross_version` in `ci.yml`) runs wherever
 `run_gqt` is true and blocks `main` through `CI Gate`. It builds the GQT runner
-of the registry’s `gq-2` commit, the merge base with `main` that the GQ 3 break
+of the commit pinned in `.github/gq-2-commit`, the merge base with `main` that the GQ 3 break
 was measured against, in a detached worktree into the job's target directory
 (inside that checkout, so its `tokio_unstable` cfg applies), copies the binary
 and the commit's `omnigraph` CLI out, cleans the path-package artifacts
-through both manifests as the storage job does, builds the current runner,
+through both manifests, builds the current runner,
 runs `scripts/cross-version.py run` over every case both commits hold, once
 for rows and once under `--measure` for store requests, then
-runs the two-version generated law (`law_two_versions`) with the GQ 2
+runs the CLI schema and full-text rollback tests (`gq_compat`) and the two-version generated law (`law_two_versions`) with the GQ 2
 CLI and `OMNIGRAPH_REQUIRE_GQ_2=1`, and the migration test for suggested edits
 (`fix_gq_2`) over the commit's worktree (`OMNIGRAPH_GQ_2_TREE`). A
 missing runner, CLI or tree fails the job; nothing skips. `GQT slow nightly` builds the same commit's CLI for the
@@ -448,7 +405,7 @@ The run step uses `cargo-nextest` (binary version pinned in the job through
 the commit-pinned `taiki-e/install-action`) rather than `cargo test`: `cargo
 test` runs the workspace's test binaries one after another, so the run's wall
 clock is the sum of the binaries' durations, and a binary whose remaining
-tests are few and process-bound (the CLI, server and upgrade journeys) holds
+tests are few and process-bound (the CLI and server journeys) holds
 the machine while they finish. nextest schedules every test of every binary
 through one queue, a process per test, so another binary's tests fill that
 time. Which journeys form the tail is a matter for the suite's per-test
@@ -456,9 +413,8 @@ timings, not asserted here. nextest runs no doctest, so the step keeps a
 `cargo test --doc` call on the same graph after it. The `ci` profile in
 `.config/nextest.toml` writes
 `target/nextest/ci/junit.xml` with captured output, and
-`scripts/check-workspace-test-owners.py` reads that report for the owners
-the job requires by name (the two upgrade journeys and the CLI/server/proxy
-journeys listed in the step) and for the upgrade journeys' captured notices.
+`scripts/check-workspace-test-owners.py` verifies that every CLI, server and
+proxy journey named in the step ran and passed.
 The same profile prints no line for
 a passing test (`status-level = "slow"`): the run's log holds the start line,
 the `SLOW` line of a test still running after a minute, each failure with its
@@ -554,12 +510,13 @@ every cache key, so the pin is what keeps caches warm across Rust releases.
 The release and publish workflows still build on the floating `stable`
 action and save their caches from the tag ref; they are outside this rule.
 
-The remaining jobs own contracts that need special infrastructure. They run after merge, on tags, and by manual dispatch; five of them, the format fence, the RustFS S3 integration, the Azurite Azure integration, the AWS feature build, and the arm64 benchmark harness tests, also run on pull requests:
+The remaining jobs check contracts that need special infrastructure. They run
+after merge, on tags and by manual dispatch. The Windows, RustFS, Azurite, AWS
+feature and arm64 benchmark jobs also report on pull requests.
 
 - **Graph vocabulary audit** checks OpenAPI, Rust presentation strings, and
   public Rust against the reviewed terminology inventory (audit steps currently
   disabled; see above).
-- **V5 ↔ V10 format fence** provisions the `stamp-5` predecessor (the final v5-writing commit, built from source) and proves mutual refusal plus the documented export/init/load rebuild. It also runs on every pull request that changes engine input, as a reporting context: the rebuild check compares the rebuilt export against the predecessor's, so a loss or a spelling change in what it compares reports on the pull request; wait for it before clicking Merge when ready. A red fence on a pull request that touched neither the export, the loader, nor the format is inherited from `main`: compare with the latest `main` run before reading it as the pull request's.
 - **Windows Local Roots** (`windows_local_roots` in `ci.yml`) runs the storage and cluster lib tests on `windows-latest` on every pull request that changes engine input, as a reporting context: the `cfg(windows)` code of `LocalRoot` (verbatim prefixes, drive letters, shares, reserved names) runs nowhere else. It is not part of `CI Gate`.
 - **RustFS S3 integration** runs configured S3 tests on each pull request that changes engine input and after merge. Wait for all three shards before merging. The default shard selects the engine, server, cluster, CLI and benchmark packages together for every Cargo invocation, so they share one cold dependency build. GQT's bucket clone test enables DST through its runner and builds separately. The failpoints shard builds the engine alone for the recovery tests. Running these builds in series previously exhausted a 60-minute job before the benchmark tests ran. Each shard keeps that ceiling and fails if an enrolled test is missing or emits its unconfigured skip. If a shard fails to pull the image, start RustFS, or finish within that budget, compare it with the latest `main` run. To reproduce locally, use the job's `env` block and the `Start RustFS` and `Create RustFS test bucket` steps in `ci.yml`.
 - **Azurite Azure integration** exercises configured storage, admission-lease,
@@ -673,8 +630,6 @@ python3 scripts/check-fix-regression.py --self-test
 python3 scripts/check-workflow-action-pins.py
 python3 scripts/check-classify-copy.py --self-test && python3 scripts/check-classify-copy.py       # after a workflow edit: the classifier copies match
 python3 scripts/check-change-classes.py --self-test && python3 scripts/check-change-classes.py     # after a classifier or path-filter edit
-python3 scripts/check-storage-upgrade-ci.py --self-test
-python3 scripts/predecessors.py --self-test   # after a predecessor row, a `predecessor("…")` request or a workflow `rows:` edit
 python3 scripts/check-merge-group-triggers.py --self-test   # after a workflow or branch-protection.json edit; also pins the CI Gate wiring
 python3 scripts/ci_gate.py --self-test   # after a ci.yml job `if:` change or an edit to the gate's needs/table
 python3 scripts/check-pr-title.py --self-test

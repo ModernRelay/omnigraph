@@ -34,14 +34,14 @@ const FORMAT_VERSION_DEFAULT_ANALYSIS: u32 = 1;
 /// A certificate of an analyzer profile: the field's declared analyzer
 /// fingerprint, the measured fingerprint of the native configuration the
 /// postings were built with, and that build's options.
-pub const CERTIFICATE_FORMAT_VERSION: u32 = 2;
+pub const CERTIFICATE_FORMAT_VERSION: u32 = omnigraph_formats::catalog::fts_compat::V2;
 pub const MAX_CERTIFICATE_BYTES: u64 = 64 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 4096;
 
 /// The one field read from a certificate of any format before it is parsed
 /// as the format it names.
 #[derive(Deserialize)]
-struct CertificateFormat {
+struct CertificateVersion {
     format_version: u32,
 }
 
@@ -132,23 +132,13 @@ pub async fn write_certificate(
             "certificate requires a fresh local index artifact",
         ));
     }
-    let certificate = Certificate {
-        format_version: CERTIFICATE_FORMAT_VERSION,
-        index_uuid: index.uuid.to_string(),
-        artifact_digest: artifact_digest(index, &files)?,
-        analyzer_fingerprint: fingerprint.to_owned(),
-        native_fingerprint: fts_analysis::measured(profile)?.native.clone(),
+    let payload = encode_payload(
+        index,
+        &files,
+        fingerprint,
+        &fts_analysis::measured(profile)?.native,
         native,
-    };
-    let payload = serde_json::to_vec(&certificate).map_err(|error| {
-        OmniError::manifest_internal(format!("encode FTS certificate: {error}"))
-    })?;
-    if payload.len() > MAX_PAYLOAD_BYTES {
-        return Err(rebuild_required(
-            index,
-            "new certificate exceeds its size bound",
-        ));
-    }
+    )?;
     let path = certificate_path(dataset, index)?;
     let store = dataset
         .object_store(None)
@@ -370,6 +360,39 @@ fn certificate_read_error(index: &IndexMetadata, error: lance::Error) -> OmniErr
     }
 }
 
+fn encode_payload(
+    index: &IndexMetadata,
+    files: &[&IndexFile],
+    fingerprint: &str,
+    native_fingerprint: &str,
+    native: NativeBuild,
+) -> Result<Vec<u8>> {
+    let certificate = Certificate {
+        format_version: omnigraph_formats::catalog::fts_compat::FORMAT
+            .select(
+                omnigraph_formats::Purpose("build"),
+                CERTIFICATE_FORMAT_VERSION,
+            )
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?
+            .number(),
+        index_uuid: index.uuid.to_string(),
+        artifact_digest: artifact_digest(index, files)?,
+        analyzer_fingerprint: fingerprint.to_owned(),
+        native_fingerprint: native_fingerprint.to_owned(),
+        native,
+    };
+    let payload = serde_json::to_vec(&certificate).map_err(|error| {
+        OmniError::manifest_internal(format!("encode FTS certificate: {error}"))
+    })?;
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(rebuild_required(
+            index,
+            "new certificate exceeds its size bound",
+        ));
+    }
+    Ok(payload)
+}
+
 fn verify_payload(
     index: &IndexMetadata,
     payload: &str,
@@ -379,24 +402,23 @@ fn verify_payload(
     running: &MeasuredAnalysis,
 ) -> Result<()> {
     let malformed = || rebuild_required(index, "analyzer certificate payload is malformed");
-    let format: CertificateFormat = serde_json::from_str(payload).map_err(|_| malformed())?;
-    match format.format_version {
-        CERTIFICATE_FORMAT_VERSION => {}
-        FORMAT_VERSION_DEFAULT_ANALYSIS => {
-            return Err(rebuild_required(
-                index,
-                "index was built with the analysis of a release before Omnigraph 0.19.0, which is \
-                 not an analyzer profile; \
-                 rebuild it with the field's profile",
-            ));
-        }
-        _ => {
-            return Err(rebuild_required(
-                index,
-                "analyzer certificate format is unsupported",
-            ));
-        }
-    }
+    let format: CertificateVersion = serde_json::from_str(payload).map_err(|_| malformed())?;
+    omnigraph_formats::catalog::fts_compat::FORMAT
+        .admit(omnigraph_formats::Purpose("verify"), format.format_version)
+        .map_err(|error| {
+            if format.format_version == FORMAT_VERSION_DEFAULT_ANALYSIS {
+                rebuild_required(
+                    index,
+                    "index was built with the analysis of a release before Omnigraph 0.19.0, \
+                     which is not an analyzer profile; rebuild it with the field's profile",
+                )
+            } else {
+                rebuild_required(
+                    index,
+                    &format!("analyzer certificate format is unsupported: {error}"),
+                )
+            }
+        })?;
     let certificate: Certificate = serde_json::from_str(payload).map_err(|_| malformed())?;
     if certificate.index_uuid != index.uuid.to_string() {
         return Err(rebuild_required(
@@ -733,14 +755,16 @@ mod tests {
     /// A profile certificate of `index` for `fingerprint`, built by a native
     /// pipeline measuring `native_fingerprint`.
     fn certificate(index: &IndexMetadata, fingerprint: &str, native_fingerprint: &str) -> String {
-        serde_json::to_string(&Certificate {
-            format_version: CERTIFICATE_FORMAT_VERSION,
-            index_uuid: index.uuid.to_string(),
-            artifact_digest: digest(index),
-            analyzer_fingerprint: fingerprint.into(),
-            native_fingerprint: native_fingerprint.into(),
-            native: native(),
-        })
+        String::from_utf8(
+            encode_payload(
+                index,
+                &inventory(index).unwrap(),
+                fingerprint,
+                native_fingerprint,
+                native(),
+            )
+            .unwrap(),
+        )
         .unwrap()
     }
 
@@ -766,9 +790,28 @@ mod tests {
                 &measured,
             )
         };
-        let valid: serde_json::Value =
-            serde_json::from_str(&certificate(&index, "sha256:english", "sha256:native")).unwrap();
-        check(&valid.to_string()).unwrap();
+        let emitted = certificate(&index, "sha256:english", "sha256:native").into_bytes();
+        let original = crate::specimen::specimen(
+            omnigraph_formats::catalog::fts_compat::FORMAT.id,
+            CERTIFICATE_FORMAT_VERSION,
+            "certificate.json",
+            &emitted,
+            crate::specimen::Description {
+                input: "index() and native() with synthetic sha256:english and sha256:native fingerprints",
+                expected: "English profile and native fingerprints match the exact UUID and artifact",
+                varying: "none",
+            },
+        );
+        assert_eq!(emitted, original);
+        check(std::str::from_utf8(&original).unwrap()).unwrap();
+        let valid: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        for future in [
+            r#"{"format_version":9,"index_uuid":[]}"#,
+            r#"{"new":true,"format_version":9}"#,
+        ] {
+            assert!(refused(check(future)).contains("graph.fts_compat"));
+        }
+        assert!(refused(check(r#"{"format_version":2,"format_version":9}"#)).contains("malformed"));
         for (key, value) in [
             ("format_version", serde_json::json!(3)),
             ("index_uuid", serde_json::json!("another UUID")),

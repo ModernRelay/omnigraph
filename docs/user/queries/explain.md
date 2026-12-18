@@ -40,7 +40,8 @@ null). Uncovered fragments still apply the full filter. `runtime` records a
 `reason`: ranking, search membership, join-generated filters or a dynamic
 expression can add inputs unavailable during planning. Those reads retain
 Lance's default. A dependent `id_lookup` adds `index`, its usable identity
-BTREE name or null. A saved plan predating these fields retains the default.
+BTREE name or null. Regenerate saved plans when switching builds. Replay refuses retired
+system column spellings and costed expansions without `pinned_index_facts` coverage provenance.
 
 A bare equality on a single String key can gain an identity predicate when
 its ID index is usable. The written equality remains. Other key types are

@@ -14,7 +14,7 @@
 //! writes GQ 2's null placement. Both printers exist only in this test.
 //!
 //! The law: the GQ 2 binary (`OMNIGRAPH_GQ_2_BIN`, the `omnigraph`
-//! CLI of the pinned merge base, `gq-2` in `.github/predecessors.toml`) and
+//! CLI of the pinned merge base, `.github/gq-2-commit`) and
 //! this tree's engine return equal rows under the read's order rule, or
 //! both refuse. The tree avoids the shapes whose answers the GQ 3 RFC's
 //! Compatibility section changes on purpose (a `limit` without a total

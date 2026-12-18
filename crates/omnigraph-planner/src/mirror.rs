@@ -17,9 +17,7 @@ use omnigraph_compiler::query::syntax::ArithOp;
 use omnigraph_compiler::query::value::{AggFunc, BinaryOp, CompOp, Literal};
 use omnigraph_compiler::traversal::{EdgeMember, EdgeSelection};
 use omnigraph_compiler::types::Direction;
-use omnigraph_compiler::{
-    SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_META, SYSTEM_COLUMNS_V3, SystemColumns,
-};
+use omnigraph_compiler::{SYSTEM_COLUMNS_META, SYSTEM_COLUMNS_V3, SystemColumns};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -401,7 +399,6 @@ pub enum NodeMirror {
         input: NodeId,
         table: String,
         checks: Vec<ValidateSpec>,
-        #[serde(default)]
         removal: ValidateRemoval,
         max_workers: u32,
     },
@@ -1202,8 +1199,8 @@ impl TryFrom<ScanSpecMirror> for ScanSpec {
     }
 }
 
-/// The three spellings a scan binds; read back by matching the compiler's
-/// constants, since the spelling is a `&'static str`.
+/// A scan binds current stored columns or metadata references. Bare names
+/// can identify user fields and cannot stand for system columns.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SystemColumnsMirror {
     pub id: String,
@@ -1225,14 +1222,12 @@ impl TryFrom<SystemColumnsMirror> for SystemColumns {
     type Error = PlanError;
 
     fn try_from(mirror: SystemColumnsMirror) -> Result<Self, PlanError> {
-        [
-            SYSTEM_COLUMNS_V3,
-            SYSTEM_COLUMNS_META,
-            SYSTEM_COLUMNS_LEGACY,
-        ]
-        .into_iter()
-        .find(|known| known.id == mirror.id && known.src == mirror.src && known.dst == mirror.dst)
-        .ok_or_else(|| internal(format!("unknown system-column spelling {mirror:?}")))
+        [SYSTEM_COLUMNS_V3, SYSTEM_COLUMNS_META]
+            .into_iter()
+            .find(|known| {
+                known.id == mirror.id && known.src == mirror.src && known.dst == mirror.dst
+            })
+            .ok_or_else(|| internal(format!("unknown system-column spelling {mirror:?}")))
     }
 }
 
@@ -2256,7 +2251,6 @@ impl From<OrderKeyMirror> for OrderKey {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PropertiesMirror {
     pub schema: Vec<FieldMirror>,
-    #[serde(default)]
     pub schema_metadata: HashMap<String, String>,
     pub ordering: Option<Vec<OrderKeyMirror>>,
     pub rows: Estimate,

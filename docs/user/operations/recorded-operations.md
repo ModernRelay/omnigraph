@@ -92,15 +92,11 @@ reason to resubmit the same work under the same id. If an optimize run observes
 a newer writer admission on main, the server stops. Look up its original operation
 id on the current server, which settles the saved run or publication record.
 
-Earlier edge builds wrote `tables` and `more_tables`. If the cluster's
-operation record contains either field, submit, lookup and cancel return
-HTTP 409 with `operation_record_invalid` after upgrading. No copy of that
-record is valid for this build, so restoring one does not help. To recover,
-stop the server, move `__cluster/operations.json` out of the cluster root and
-start the server again. Startup creates and stamps an empty record. The old
-record's results, resume position and eviction mark are lost: an earlier
-operation id answers `unknown` and is accepted as a new operation if it is
-submitted again, and the next full-catalog run starts at the first table.
+A record that contains retired fields such as `tables`, `more_tables` or
+`writer_yield_ms` is incompatible. Preserve the entire root and reconcile
+outstanding operations with the original build before [cutover](upgrade.md#cluster-cutover).
+Removing `__cluster/operations.json` loses results, the resume position and
+the eviction mark. It can allow a previously accepted id to run again.
 
 When restoring a valid copy of the operation record, stop the writer, confirm
 its I/O has settled and restart after restoration. Startup verifies the ledger ID

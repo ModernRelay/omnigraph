@@ -42,8 +42,7 @@ it with a `table version … already exists` error.
   history: a target merged again from a branch it fast-forwarded before, with
   no write in between, fast-forwards again. One exception: when a
   fast-forward into `main` carried a table whose changes cancel out on the
-  branch, or a table on a fork left by a branch created before storage format
-  v11, `main` ends on its own version of that table, so a later merge from
+  branch, `main` ends on its own version of that table, so a later merge from
   that branch can report **Merged**. The merged data is the same.
 - **Merged**: both branches changed, so Omnigraph performs a three-way,
   entity-level merge and creates a commit with two parents.

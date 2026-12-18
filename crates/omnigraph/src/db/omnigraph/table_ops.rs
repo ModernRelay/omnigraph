@@ -160,8 +160,7 @@ impl IndexRemedy {
     }
 }
 
-/// How many indexes are in each state: the one tally every surface (`/readyz`,
-/// `upgrade --check`) derives from a report.
+/// Shared index state counts for readiness and operator reports.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexStateCounts {
     pub current: u64,
@@ -1728,13 +1727,13 @@ async fn plan_full_text_rebuild(
     // rebuilt. Validate the unfiltered manifest before accepting that view.
     for index in &raw_indexes {
         if index.index_details.is_none() {
-            // Supported engine-created v6 indexes (Lance 9/10) carry kind
+            // Engine-created indexes carry kind
             // metadata. Older/external unknown-kind artifacts are outside this
             // automatic rebuild: guessing from a text declaration could drop a
             // BTREE companion instead of replacing full-text postings.
             return Err(OmniError::manifest(format!(
                 "cannot rebuild full-text indexes on {}: index '{}' has no index-kind \
-                 metadata, outside the supported automatic upgrade; see \
+                 metadata, outside the supported automatic rebuild. See \
                  docs/user/operations/upgrade.md#unsupported-index-inventory for a controlled \
                  export/import rebuild; no indexes were published",
                 dataset_subject(table_key),

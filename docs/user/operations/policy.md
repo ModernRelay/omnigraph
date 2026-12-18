@@ -255,21 +255,21 @@ With the [readers policy](#bind-a-policy), `act-alice` gets:
   OAuth client it was issued to. The actor stays the person's
   `principal:<id>`, so policy decides alike for every client a person uses.
 - `graph_wide` lists actions allowed with neither branch named. One rule
-must allow the action with every applicable scope omitted or set to `any`.
-Separate rules for protected and unprotected branches can cover all named
-branches while leaving the action out of `graph_wide`. See `actions` for the
-decision on a particular branch or pair. `read` here also decides the reads that
-name no branch: listing branches, the schema, `show` and `commit show`. A commit
-list authorizes `read` on its branch, `main` when the query names none. - With
-`branch`, `actions` lists the actions allowed on it: `read`, `export`, `change`
-and `maintain` (served optimize asks it on `main`), and `branch_delete`,
-`commit_publish`, `commit_drop` and `schema_apply` with that branch as their
-target. Schema apply and the system-column upgrade target `main` only, and a
-storage upgrade authorizes each live branch, so `schema_apply` on another branch
-does not make schema apply possible there. The direct CLI also checks
-`branch_claim` for an explicit `--claim`. The access report omits that direct
-action. - With `target_branch` as well, `actions` also lists `branch_create`
-from `branch` into the target and `branch_merge` of `branch` into it.
+  must allow the action with every applicable scope omitted or set to `any`.
+  Separate rules for protected and unprotected branches can cover all named
+  branches while leaving the action out of `graph_wide`. See `actions` for
+  the decision on a particular branch or pair.
+  `read` here also decides the reads that name no branch: listing branches, the
+  schema, `show` and `commit show`. A commit list authorizes `read` on its
+  branch, `main` when the query names none.
+- With `branch`, `actions` lists the actions allowed on it: `read`, `export`,
+  `change` and `maintain` (served optimize asks it on `main`), and
+  `branch_delete`, `commit_publish`, `commit_drop` and `schema_apply` with that
+  branch as their target. Schema apply targets `main` only, so `schema_apply` on
+  another branch does not make schema apply possible there. The direct CLI also checks `branch_claim` for an
+  explicit `--claim`. The access report omits that direct action.
+- With `target_branch` as well, `actions` also lists `branch_create` from
+  `branch` into the target and `branch_merge` of `branch` into it.
 
 The route evaluates the installed policy for the caller's resolved actor, each
 action shaped as the route that performs it shapes it, so it answers exactly as

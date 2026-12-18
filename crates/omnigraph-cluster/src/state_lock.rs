@@ -7,6 +7,10 @@
 use std::process;
 use std::sync::Arc;
 
+use omnigraph_formats::cluster::lock::{
+    FORMAT, HELD as LOCK_VERSION, LEASED as LEASED_LOCK_VERSION, RELEASED as RELEASED_LOCK_VERSION,
+};
+use omnigraph_formats::{Purpose, Refusal};
 use omnigraph_storage::{StorageAdapter, StorageError, StorageKind, normalize_root_uri};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,12 +18,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use ulid::Ulid;
 
-const LOCK_VERSION: u32 = 1;
-const RELEASED_LOCK_VERSION: u32 = 2;
-/// A held lock with a lease (`lease`): a successor may take it over after
-/// its heartbeats stop. Older binaries refuse this version, so they neither
-/// take it over nor release it.
-const LEASED_LOCK_VERSION: u32 = 3;
 const CLUSTER_LOCK_FILE: &str = "__cluster/lock.json";
 /// The bound on every read of `lock.json`. An owner that reads with a
 /// smaller one gets a limit error and stops at its deadline.
@@ -33,8 +31,10 @@ pub(crate) enum StateLockError {
     LockEncode(serde_json::Error),
     #[error("could not parse cluster state lock: {0}")]
     LockParse(serde_json::Error),
-    #[error("unsupported cluster state lock version {0}")]
+    #[error("unsupported cluster state lock version {0} for inspection. Readable versions {versions}. Use a compatible Omnigraph build.", versions = inspect_versions())]
     LockVersion(u32),
+    #[error("{0}. Use a compatible Omnigraph build.")]
+    Format(#[from] Refusal),
     #[error("invalid cluster state lock binding: {0}")]
     InvalidBinding(String),
     #[error(
@@ -42,6 +42,19 @@ pub(crate) enum StateLockError {
          this process must not serve, and a restart takes the lock over"
     )]
     LeaseFenced(crate::lease::LeaseFenced),
+}
+
+fn inspect_versions() -> String {
+    FORMAT
+        .reads(Purpose("inspect"))
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[derive(Deserialize)]
+struct LockHeader {
+    version: u32,
 }
 
 /// Exact persisted `__cluster/lock.json` wire shape.
@@ -94,20 +107,40 @@ impl StateLockFile {
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self, StateLockError> {
+        Self::parse_for(text, Purpose("inspect")).map_err(|e| match e {
+            StateLockError::Format(refusal) => StateLockError::LockVersion(refusal.found),
+            other => other,
+        })
+    }
+
+    pub(crate) fn parse_for(text: &str, purpose: Purpose) -> Result<Self, StateLockError> {
+        // Deserializing a struct directly rejects duplicate locators in either
+        // order. A future body may have fields the strict reader cannot name.
+        if !text.trim_start().starts_with('{') {
+            return Err(StateLockError::LockParse(serde::de::Error::custom(
+                "expected a lock object",
+            )));
+        }
+        let header: LockHeader = serde_json::from_str(text).map_err(StateLockError::LockParse)?;
+        FORMAT.admit(purpose, header.version)?;
         let lock: Self = serde_json::from_str(text).map_err(StateLockError::LockParse)?;
         match (lock.version, lock.release_id.as_deref(), lock.lease_seconds) {
             (LOCK_VERSION, None, None) => {}
             (RELEASED_LOCK_VERSION, Some(id), None) if Ulid::from_string(id).is_ok() => {}
             (LEASED_LOCK_VERSION, None, Some(seconds))
                 if crate::lease::valid_lease_seconds(seconds) => {}
-            (LOCK_VERSION | RELEASED_LOCK_VERSION | LEASED_LOCK_VERSION, _, _) => {
+            _ => {
                 return Err(StateLockError::InvalidBinding(
                     "held, leased and released lock shapes must match their wire version".into(),
                 ));
             }
-            (version, _, _) => return Err(StateLockError::LockVersion(version)),
         }
         Ok(lock)
+    }
+
+    fn encode(&self, purpose: Purpose) -> Result<String, StateLockError> {
+        FORMAT.select(purpose, self.version)?;
+        serde_json::to_string_pretty(self).map_err(StateLockError::LockEncode)
     }
 
     pub(crate) fn is_released(&self) -> bool {
@@ -248,7 +281,7 @@ impl Drop for StateLockGuard {
                 let path = local.as_path();
                 let still_owned = std::fs::read_to_string(path)
                     .ok()
-                    .and_then(|text| StateLockFile::parse(&text).ok())
+                    .and_then(|text| StateLockFile::parse_for(&text, Purpose("release")).ok())
                     .is_some_and(|lock| lock.lock_id() == self.lock_id());
                 if still_owned {
                     let _ = std::fs::remove_file(path);
@@ -282,7 +315,7 @@ async fn release_remote_lock_if_owned(adapter: &Arc<dyn StorageAdapter>, uri: &s
         .await
         .ok()
         .flatten()
-        .and_then(|text| StateLockFile::parse(&text).ok())
+        .and_then(|text| StateLockFile::parse_for(&text, Purpose("release")).ok())
         .is_some_and(|lock| lock.lock_id() == lock_id);
     if still_owned {
         let _ = adapter.delete(uri).await;
@@ -326,7 +359,7 @@ async fn acquire_state_lock_leased(
 ) -> Result<StateLockAcquire, StateLockError> {
     let root = cluster_root_from_lock_uri(lock_uri)?;
     let lock = StateLockFile::held(operation, kind, lease_seconds);
-    let payload = serde_json::to_string_pretty(&lock).map_err(StateLockError::LockEncode)?;
+    let payload = lock.encode(Purpose("acquire"))?;
     // When the request that makes this record visible was sent: a lease
     // counts its owner's first deadline from here (`lease`).
     let mut lock_sent = tokio::time::Instant::now();
@@ -346,7 +379,7 @@ async fn acquire_state_lock_leased(
         else {
             return Ok(StateLockAcquire::Held);
         };
-        let previous = StateLockFile::parse(&text)?;
+        let previous = StateLockFile::parse_for(&text, Purpose("acquire"))?;
         if previous.is_released() {
             lock_sent = tokio::time::Instant::now();
             kind == StorageKind::S3
@@ -421,6 +454,8 @@ async fn take_over(
     lock: &StateLockFile,
     payload: &str,
 ) -> Result<Option<tokio::time::Instant>, StateLockError> {
+    FORMAT.admit(Purpose("takeover"), previous.version)?;
+    FORMAT.select(Purpose("takeover"), lock.version)?;
     tracing::warn!(
         lock_id = previous.lock_id(),
         lease_seconds = seconds,
@@ -464,7 +499,7 @@ pub(crate) async fn release_settled_lock(
         .read_text_versioned_if_exists_bounded(uri, LOCK_RECORD_MAX_BYTES)
         .await?
         .ok_or_else(|| StateLockError::InvalidBinding("held lock is absent".into()))?;
-    let lock = StateLockFile::parse(&text)?;
+    let lock = StateLockFile::parse_for(&text, Purpose("release"))?;
     if lock.is_released() || lock.lock_id() != lock_id {
         return Err(StateLockError::InvalidBinding(
             "settled release no longer owns the exact held lock".into(),
@@ -482,8 +517,7 @@ pub(crate) async fn release_settled_lock(
             ));
         }
         StorageKind::S3 => {
-            let payload = serde_json::to_string_pretty(&lock.mark_released())
-                .map_err(StateLockError::LockEncode)?;
+            let payload = lock.mark_released().encode(Purpose("release"))?;
             if adapter
                 .write_text_if_match(uri, &payload, &version)
                 .await?
@@ -509,7 +543,7 @@ pub(crate) async fn acquire_bootstrap_lock(
 ) -> Result<(StateLockGuard, String), StateLockError> {
     require_conditional_bootstrap(kind, uri)?;
     let lock = StateLockFile::new(BOOTSTRAP_OPERATION);
-    let payload = serde_json::to_string_pretty(&lock).map_err(StateLockError::LockEncode)?;
+    let payload = lock.encode(Purpose("bootstrap"))?;
     if !adapter.write_text_if_absent(uri, &payload).await? {
         return Err(StateLockError::InvalidBinding(
             "bootstrap lock is already held".into(),
@@ -550,7 +584,7 @@ async fn read_bootstrap_lock(
         .read_text_versioned_if_exists_bounded(uri, LOCK_RECORD_MAX_BYTES)
         .await?
         .ok_or_else(|| StateLockError::InvalidBinding("bootstrap lock is absent".into()))?;
-    let lock = StateLockFile::parse(&text)?;
+    let lock = StateLockFile::parse_for(&text, Purpose("bootstrap handoff"))?;
     if lock.is_released()
         || lock.operation != BOOTSTRAP_OPERATION
         || version.is_empty()
@@ -594,7 +628,7 @@ pub(crate) async fn claim_bootstrap_lock(
         kind,
         crate::lease::configured_lease_seconds(),
     );
-    let payload = serde_json::to_string_pretty(&lock).map_err(StateLockError::LockEncode)?;
+    let payload = lock.encode(Purpose("bootstrap handoff"))?;
     let lock_sent = tokio::time::Instant::now();
     // Never refresh the token or adopt a winner after an uncertain response.
     if adapter
@@ -652,6 +686,35 @@ mod tests {
             StateLockFile::parse(&future),
             Err(StateLockError::LockVersion(4))
         ));
+        for body in [
+            r#"{"extra":true,"version":4}"#,
+            r#"{"version":4,"extra":true}"#,
+        ] {
+            assert!(
+                matches!(
+                    StateLockFile::parse(body),
+                    Err(StateLockError::LockVersion(4))
+                ),
+                "{body}"
+            );
+        }
+        for body in [
+            r#"{"version":4,"version":1}"#,
+            r#"{"version":1,"version":4}"#,
+            r#"{"version":"4"}"#,
+            r#"{"version":-1}"#,
+            r#"{}"#,
+            r#"{"version":4,}"#,
+            r#"[4]"#,
+        ] {
+            assert!(
+                matches!(
+                    StateLockFile::parse(body),
+                    Err(StateLockError::LockParse(_))
+                ),
+                "{body}"
+            );
+        }
         // A leased lock is version 3 and records a lease within the bounds.
         let leased = valid
             .replace("\"version\": 1", "\"version\": 3")

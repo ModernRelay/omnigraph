@@ -151,7 +151,6 @@ pub(crate) async fn registration_save_error(
 
 pub(crate) fn run_config(
     input: &InvocationConfig,
-    selected: Option<&ResolvedTarget>,
     command: ConfigCommand,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -184,30 +183,6 @@ pub(crate) fn run_config(
             Ok(())
         }
         ConfigCommand::RecoverRename => unreachable!(),
-        ConfigCommand::RecoverOperations { source, json } => {
-            let TargetBinding::Managed(binding) = &selected
-                .ok_or_else(|| eyre!("select --profile NAME"))?
-                .binding
-            else {
-                bail!("operation recovery requires a profile");
-            };
-            let home = input
-                .directory()
-                .ok_or_else(|| eyre!("operation recovery requires an operator home"))?;
-            crate::managed::import_custody(&source, home, binding)?;
-            if json {
-                crate::output::write_json(
-                    &serde_json::json!({"operation_evidence_preserved":true}),
-                    stdout,
-                )
-            } else {
-                writeln!(
-                    stdout,
-                    "operation evidence preserved; resume with the original verified principal and explicit original idempotency key"
-                )?;
-                Ok(())
-            }
-        }
         ConfigCommand::Validate { json } => {
             // Validation is strict where reading is not: a field this CLI
             // does not know refuses here, though commands ignore it.

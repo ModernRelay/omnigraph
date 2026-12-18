@@ -24,7 +24,7 @@ use datafusion::prelude::{ident, lit};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::DeleteBuilder;
-use lance::dataset::transaction::{Operation, UpdateMode};
+use lance::dataset::transaction::{Operation, Transaction, UpdateMode};
 use lance::dataset::write::merge_insert::inserted_rows::KeyExistenceFilterBuilder;
 use lance::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 use lance_table::format::Fragment;
@@ -697,6 +697,44 @@ async fn known_present_update_is_update_only_and_fails_closed_on_missing_ids() {
     }
 }
 
+/// Capture only the Omnigraph property after Lance has persisted and reopened it.
+/// Replay the saved key and value on the same transaction through the real reader.
+fn check_marker_specimen(
+    mut transaction: Transaction,
+    format: &'static omnigraph_formats::Format,
+    version: u32,
+    input: &str,
+    expected: &str,
+    recognizes: fn(&Transaction) -> bool,
+) {
+    let omnigraph_formats::Location::Nested(key) = format.location else {
+        panic!("{} must name a transaction property", format.id);
+    };
+    let value = Arc::make_mut(transaction.transaction_properties.as_mut().unwrap())
+        .remove(key)
+        .unwrap();
+    assert!(!recognizes(&transaction));
+    let emitted = serde_json::to_vec(&(key, value)).unwrap();
+    let original = crate::specimen::specimen(
+        format.id,
+        version,
+        "property.json",
+        &emitted,
+        crate::specimen::Description {
+            input,
+            expected,
+            varying: "none",
+        },
+    );
+    assert_eq!(original, emitted);
+    let (key, value): (String, String) = serde_json::from_slice(&original).unwrap();
+    Arc::make_mut(transaction.transaction_properties.as_mut().unwrap())
+        .insert(key.clone(), "v999".to_owned());
+    assert!(!recognizes(&transaction));
+    Arc::make_mut(transaction.transaction_properties.as_mut().unwrap()).insert(key, value);
+    assert!(recognizes(&transaction));
+}
+
 #[tokio::test]
 async fn all_new_upsert_certifies_insert_absence_and_persists_it_in_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -731,6 +769,7 @@ async fn all_new_upsert_certifies_insert_absence_and_persists_it_in_history() {
     properties.remove(super::INSERT_ABSENCE_PROPERTY);
     properties.insert("lance.test_property".to_string(), "preserve-me".to_string());
     super::certify_insert_absence(
+        omnigraph_formats::Purpose("upsert"),
         &mut staged.transaction,
         base_version,
         ds.schema().field("id").unwrap().id,
@@ -776,6 +815,14 @@ async fn all_new_upsert_certifies_insert_absence_and_persists_it_in_history() {
             .and_then(|properties| properties.get("lance.test_property"))
             .map(String::as_str),
         Some("preserve-me")
+    );
+    check_marker_specimen(
+        persisted,
+        &omnigraph_formats::catalog::insert_absence::FORMAT,
+        omnigraph_formats::catalog::insert_absence::V1,
+        "Insert bob, age 25, by keyed upsert into a table containing only alice, age 30.",
+        "The persisted property key and value certify that the inserted id was absent in the parent.",
+        super::has_insert_absence_certificate,
     );
 
     let history = reopened
@@ -838,6 +885,14 @@ async fn keyed_upsert_stamps_no_by_source_delete_marker_and_persists_it() {
     assert!(
         super::has_no_by_source_delete_marker(&persisted),
         "the marker must survive commit and reopen"
+    );
+    check_marker_specimen(
+        persisted,
+        &omnigraph_formats::catalog::no_by_source_delete::FORMAT,
+        omnigraph_formats::catalog::no_by_source_delete::V1,
+        "Update alice from age 30 to 31 by keyed upsert.",
+        "The persisted property key and value identify a merge without a delete-by-source arm.",
+        super::has_no_by_source_delete_marker,
     );
 
     let history = reopened

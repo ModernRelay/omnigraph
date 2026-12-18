@@ -235,14 +235,6 @@ jobs:
       - name: Enforce release vocabulary gates
         run: python3 scripts/check-release-vocabulary-gates.py
 
-      - name: Check required storage upgrade coverage
-        run: python3 scripts/check-storage-upgrade-ci.py --self-test
-
-      # Includes the registry's own check: every row well formed and asked
-      # for by a test, every row a test or workflow names a registry row.
-      - name: Check the predecessor registry
-        run: python3 scripts/predecessors.py --self-test
-
       - name: Check required contexts report on the merge queue and the gate is wired
         run: python3 scripts/check-merge-group-triggers.py --self-test
 
@@ -638,9 +630,8 @@ jobs:
     runs-on: ubuntu-latest
     # The 2026-07-28 cold diagnostic spent 25m29s on the featureless workspace
     # graph, then another 23m21s compiling the failpoints graph. Build the
-    # current tree once with the feature superset instead. The predecessor
-    # binary/fence and RustFS shards are independent parallel jobs below, so
-    # this job has one current-tree compile and a bounded 60-minute ceiling.
+    # current tree once with the feature superset instead. The RustFS shards
+    # run independently below.
     timeout-minutes: 60
     permissions:
       contents: read
@@ -724,14 +715,6 @@ jobs:
       - name: Verify catalogue inventories against the built CLI
         run: python3 scripts/check-catalogue-docs.py --binary target/debug/omnigraph
 
-      # The two journeys the owner check below requires run against these
-      # registry rows (.github/predecessors.toml); every other predecessor
-      # case of the workspace graph skips here and runs in its own job.
-      - name: Provision predecessors
-        uses: ./.github/actions/predecessors
-        with:
-          rows: release-0.9.0 release-0.10.0
-
       - name: Run workspace and failpoint tests once
         run: |
           set -euo pipefail
@@ -758,10 +741,9 @@ jobs:
           cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked --doc \
             ${no_fail_fast[@]+"${no_fail_fast[@]}"} \
             --features "$FAILPOINT_FEATURES"
-          # The two upgrade journeys and these real CLI/server/proxy journeys
-          # must execute in the ordinary workspace gate. A removed, filtered or
-          # re-ignored owner is not green, and a journey that skipped its
-          # predecessor is not green either. The live-apply journey
+          # These CLI/server/proxy journeys must execute in the workspace
+          # gate. A removed, filtered or re-ignored owner fails the check.
+          # The live-apply journey
           # (`cluster_e2e_live_apply_changes_schema_queries_and_adds_graph_without_restart`)
           # waits on the CLI's real 500 ms poll interval for about 30 s, so it
           # is a `nightly:` owner of `tests-slow-nightly.yml` instead. The
@@ -769,8 +751,6 @@ jobs:
           # reports each as `<module>::<name>`.
           owners=()
           for test_name in \
-            crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v09_graph_end_to_end \
-            crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v6_and_v6_refuses_v10 \
             system_remote::remote_server_and_cli_end_to_end_flow \
             system_remote::remote_schema_apply_refuses_additive_change_for_cluster_backed_graph \
             system_remote::remote_schema_apply_refuses_incompatible_change_for_cluster_backed_graph \
@@ -792,11 +772,7 @@ jobs:
           do
             owners+=(--passed "$test_name")
           done
-          python3 scripts/check-workspace-test-owners.py target/nextest/ci/junit.xml \
-            "${owners[@]}" \
-            --output-lacks "crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v09_graph_end_to_end=skipping: predecessor" \
-            --output-has "crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v09_graph_end_to_end=v0.9 refusal and export/import rebuild completed" \
-            --output-lacks "crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v6_and_v6_refuses_v10=skipping: predecessor"
+          python3 scripts/check-workspace-test-owners.py target/nextest/ci/junit.xml "${owners[@]}"
 
       # Reuse the workspace test binaries for the HTTP comparison. The Lean
       # toolchain stays out of Cargo builds and the Rust cache.
@@ -847,7 +823,7 @@ jobs:
     # A reporting context, like the S3 and Azure owners: the `cfg(windows)`
     # code of `LocalRoot` (the verbatim `\\?\` prefix, drive letters, shares,
     # reserved names) and the cluster's local-root handling run nowhere else.
-    # Not on the merge queue's branch, same reason as the format fence.
+    # The merge queue waits only for required contexts.
     if: github.event_name != 'merge_group' && needs.classify_changes.outputs.run_full_ci == 'true'
     runs-on: windows-latest
     # A cold debug build of the engine on a Windows runner took most of an
@@ -882,173 +858,6 @@ jobs:
 
       - name: Storage and cluster lib tests
         run: cargo test --locked --no-fail-fast -p omnigraph-storage -p omnigraph-cluster --lib
-
-  storage_upgrade_compatibility:
-    name: Storage Upgrade Compatibility
-    runs-on: ubuntu-latest
-    # Two source predecessors (stamp-13, lance-11) build in their own target
-    # directories when the predecessor cache misses; the v5 fence measured a
-    # cold predecessor CLI at 25m40s. Then the current tree's test targets.
-    timeout-minutes: 120
-    permissions:
-      contents: read
-    env:
-      CARGO_TERM_COLOR: always
-      RUST_MIN_STACK: 16777216
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-
-      - name: Install system dependencies
-        uses: ./.github/actions/build-deps
-
-      - name: Install pinned toolchain
-        run: rustup toolchain install
-
-      - name: Cache Rust build data
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          workspaces: |
-            . -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      # sccache fetches unchanged dependency compiles when rust-cache misses
-      # (docs/dev/ci.md, Full correctness graphs).
-      - name: Run sccache
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
-        with:
-          version: "v0.16.0"
-
-      - name: Check storage compatibility gate configuration
-        run: python3 scripts/check-storage-upgrade-ci.py --self-test
-
-      # The genuine predecessors of the in-place route (`omnigraph upgrade`):
-      # release-0.11.0 writes stamp 9 and converts a release-0.10.0 graph to
-      # stamp 8; stamp-13 is the last main commit that wrote stamp 13;
-      # lance-11 is the same graph format on a genuinely older substrate;
-      # gq-2 is the pinned merge base before the GQ 3 break, the
-      # binary the one-way journeys read back with.
-      # `require` fails a journey whose row is missing instead of skipping
-      # it: this context is required on every change.
-      - name: Provision predecessors
-        uses: ./.github/actions/predecessors
-        with:
-          rows: stamp-13 lance-11 release-0.10.0 release-0.11.0 gq-2
-          require: true
-
-      # The owner is the `crossversion_upgrade` module of the CLI's
-      # `integration` binary. The exact case names come from the compiled
-      # inventory (`-- --list` on the same feature graph, so a valid test the
-      # checker's source regex cannot see is still selected), filtered to the
-      # module's `storage_upgrade` cases and written to a file first, so a
-      # failed generator fails the step instead of becoming an empty filter
-      # list; the checker requires every source-derived name in that listing
-      # and the log to equal the file. `crossversion_upgrade::` alone would
-      # add the module's other journeys.
-      - name: Run required storage upgrade crossversion tests
-        run: |
-          set -euo pipefail
-          test_log="$RUNNER_TEMP/storage-upgrade-crossversion.log"
-          list_log="$RUNNER_TEMP/storage-upgrade-crossversion-list.log"
-          cases_file="$RUNNER_TEMP/storage-upgrade-crossversion-cases.txt"
-          cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked --test integration --features "$FAILPOINT_FEATURES" crossversion_upgrade:: -- --list 2>&1 | tee "$list_log"
-          python3 scripts/check-storage-upgrade-ci.py --list-cases crossversion --compiled "$list_log" > "$cases_file"
-          mapfile -t cases < "$cases_file"
-          [ "${#cases[@]}" -gt 0 ] || { echo "::error::the crossversion storage upgrade inventory is empty"; exit 1; }
-          cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked --test integration --features "$FAILPOINT_FEATURES" -- --exact --test-threads=1 "${cases[@]}" 2>&1 | tee "$test_log"
-          python3 scripts/check-storage-upgrade-ci.py --check-log crossversion "$test_log" --cases "$cases_file"
-
-      - name: Run required storage upgrade engine tests
-        run: |
-          set -euo pipefail
-          test_log="$RUNNER_TEMP/storage-upgrade-engine.log"
-          cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked --lib --features "$FAILPOINT_FEATURES" db::upgrade::tests -- --test-threads=1 2>&1 | tee "$test_log"
-          python3 scripts/check-storage-upgrade-ci.py --check-log engine "$test_log"
-
-      - name: Run required storage upgrade lance tests
-        run: |
-          set -euo pipefail
-          test_log="$RUNNER_TEMP/storage-upgrade-lance.log"
-          cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked --test integration --features "$FAILPOINT_FEATURES" lance_version_columns:: -- --test-threads=1 2>&1 | tee "$test_log"
-          python3 scripts/check-storage-upgrade-ci.py --check-log lance "$test_log"
-
-      - name: Run required storage upgrade protocol tests
-        run: |
-          set -euo pipefail
-          test_log="$RUNNER_TEMP/storage-upgrade-protocol.log"
-          cargo test --workspace --exclude omnigraph-gqt --exclude omnigraph-gqt-served --exclude omnigraph-dst --locked --test forbidden_apis --features "$FAILPOINT_FEATURES" -- --test-threads=1 2>&1 | tee "$test_log"
-          python3 scripts/check-storage-upgrade-ci.py --check-log protocol "$test_log"
-
-  v5_v10_format_fence:
-    name: V5 ↔ V10 Format Fence
-    needs: classify_changes
-    # Pull requests too, as a reporting context: a fence red reports on the
-    # pull request instead of first appearing on `main`.
-    # Not on the merge queue's branch: the queue merges on the required
-    # contexts alone, so a reporting run there would finish after the merge.
-    if: github.event_name != 'merge_group' && needs.classify_changes.outputs.run_full_ci == 'true'
-    runs-on: ubuntu-latest
-    # This job owns the stamp-5 predecessor in parallel with the current-tree
-    # workspace job. The 2026-07-28 cold measurement was 25m40s for the
-    # predecessor CLI, built only when the predecessor cache misses.
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    env:
-      CARGO_TERM_COLOR: always
-      RUST_MIN_STACK: 16777216
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-
-      - name: Install system dependencies
-        uses: ./.github/actions/build-deps
-
-      - name: Install pinned toolchain
-        run: rustup toolchain install
-
-      - name: Cache cross-version build data
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          workspaces: |
-            . -> target
-          key: crossversion-v5-v10
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-
-      # sccache fetches unchanged dependency compiles when rust-cache misses
-      # (docs/dev/ci.md, Full correctness graphs).
-      - name: Run sccache
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
-        with:
-          version: "v0.16.0"
-
-      # The final v5-writing main commit, immediately before RFC 0023
-      # activated the exact non-null `id` primary-key contract in v6.
-      - name: Provision predecessors
-        uses: ./.github/actions/predecessors
-        with:
-          rows: stamp-5
-          require: true
-
-      - name: Run exact v5↔v10 refusal and rebuild fence
-        run: |
-          set -euo pipefail
-          test_log="$RUNNER_TEMP/v5-v10-format-fence.log"
-          cargo test --locked -p omnigraph-cli --test integration \
-            crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v5_and_v5_refuses_v10 \
-            -- --exact --nocapture 2>&1 | tee "$test_log"
-          grep -Eq "test crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v5_and_v5_refuses_v10 \.\.\. ok" "$test_log" \
-            || { echo "::error::exact v5↔v10 format fence did not execute normally"; exit 1; }
-          grep -Eq "test result: ok\. 1 passed; 0 failed" "$test_log" \
-            || { echo "::error::v5↔v10 format fence matched the wrong test set"; exit 1; }
 
   cross_version:
     name: Cross-Version Comparison
@@ -1107,7 +916,7 @@ jobs:
       - name: Build the GQ 2 GQT runner and CLI
         run: |
           set -euo pipefail
-          GQ_2_SOURCE_COMMIT="$(python3 scripts/predecessors.py commit gq-2)"
+          GQ_2_SOURCE_COMMIT="$(cat .github/gq-2-commit)"
           gq2_source="$RUNNER_TEMP/omnigraph-gq-2"
           gq2_bin="$RUNNER_TEMP/omnigraph-gqt-gq-2"
           gq2_cli="$RUNNER_TEMP/omnigraph-gq-2-cli"
@@ -1165,6 +974,16 @@ jobs:
             --work "$RUNNER_TEMP/cross-version-measure" \
             --jobs "$(nproc)" \
             --measure
+
+      - name: Check schema changes and full-text rollback against GQ 2
+        env:
+          OMNIGRAPH_REQUIRE_GQ_2: '1'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p omnigraph-cli --test integration \
+            gq_compat:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/gq-compat.log"
+          grep -F "test gq_compat::gq_2_names_every_one_way_schema_construct ... ok" "$RUNNER_TEMP/gq-compat.log"
+          grep -F "test gq_compat::gq_2_full_text_rebuild_is_undone_by_the_predecessor ... ok" "$RUNNER_TEMP/gq-compat.log"
 
       # The generated reads both versions express, run through the GQ 2
       # CLI and this tree's engine (docs/dev/test-ownership.md, Generated laws).
@@ -1323,14 +1142,13 @@ jobs:
 
   rustfs_integration:
     name: RustFS S3 Integration (${{ matrix.shard }})
-    # Pull requests too, as a reporting context, same reason as the format
-    # fence: the configured S3 owners run nowhere else. Independent of the
-    # workspace job on purpose so their cold builds can start together.
+    # Also report on pull requests. The configured S3 owners run nowhere
+    # else. Run alongside the workspace job so cold builds start together.
     #
     # Keep one package selection per shard so a cold Lance build finishes inside
     # the job's time budget. GQT enables DST and has its own dependency graph.
     # The engine-only failpoint tests keep their independent feature selection.
-    # Not on the merge queue's branch, same reason as the format fence.
+    # The merge queue waits only for required contexts.
     needs: classify_changes
     if: github.event_name != 'merge_group' && needs.classify_changes.outputs.run_full_ci == 'true'
     runs-on: ubuntu-latest
@@ -1845,7 +1663,7 @@ jobs:
   # only where the job's own `if:` was false (docs/dev/branch-protection.md).
   ci_gate:
     name: CI Gate
-    needs: [classify_changes, check_agents_md, workflow_action_pins, cargo_deny, graph_vocabulary_guard, fmt, lint, test, storage_upgrade_compatibility, cross_version, test_aws_feature]
+    needs: [classify_changes, check_agents_md, workflow_action_pins, cargo_deny, graph_vocabulary_guard, fmt, lint, test, cross_version, test_aws_feature]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

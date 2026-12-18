@@ -218,7 +218,7 @@ Operation names are those of the shared inventory in
 | `merge` | `branch merge` |
 | `schema` | `schema apply` |
 | `branch` | `branch create`, `branch delete`, `commit drop`; the serving claim on `main` and an explicit direct `--claim` |
-| `maintain` | `optimize`, `index build`, `index rebuild`, `upgrade`, `schema upgrade-system-columns` |
+| `maintain` | `optimize`, `index build`, `index rebuild` |
 | `reclaim` | `cleanup`; removing a graph from a cluster deployment |
 
 Two operations are two steps:
@@ -305,7 +305,7 @@ operations, unless the operator lets static tokens read it. An operator can
 also start a server with no authentication. Both choices are logged at startup. A policy
 change binds the requests admitted after it; a request already admitted
 finishes under the policy it was admitted with. A write that selects with
-`match` needs permission to read as well as to change `G16`. A plan compares applied
+`match` needs permission to read as well as to change `G17`. A plan compares applied
 and proposed permissions using the branch names each operation requires.
 It reports live fork observations under current
 access and flags incomplete observations. A branch name alone cannot
@@ -346,7 +346,7 @@ this page promises.
 
 | | sees | changes | refuses when | cost grows with |
 |---|---|---|---|---|
-| **read** | head at start, or a named commit | nothing | commit reclaimed; a property that did not exist at the named commit `G16` | rows touched |
+| **read** | head at start, or a named commit | nothing | commit reclaimed; a property that did not exist at the named commit `G17` | rows touched |
 | **write** | head at publish; a `.gq` mutation may require a named head `D3` `D4` | one commit on one branch; none when no value would change `G6` | constraint broken; named head moved; a staged file the store dates more than seven days before the write's detached commit, or no longer holds, because the write stalled past `cleanup`'s orphan age (`StagedObjectExpired`, `staged_object_expired`: nothing published, sending it again can succeed) | what changed |
 | **merge** | two heads and their ancestor | one commit on the target, or none | sides disagree on an entity `D5`; constraint broken | what both sides changed |
 | **schema** | head of `main` at publish | one commit on `main` that changes the schema, or none | stored data breaks a new rule; another branch is live `D6` | types changed |
@@ -414,7 +414,7 @@ the guide has the full rules and this page keeps the promise.
    once, however many paths join them, for every end whose shortest
    distance from the start lies in the range, so a range above one hop
    never returns the start, through a self-loop or a cycle. A single hop
-   is the edge relation, so a self-loop returns its start `G16`.
+   is the edge relation, so a self-loop returns its start `G17`.
 2. `read:2` On one branch, a read sees every commit acknowledged before the
    read began, whichever process answers and however the caller learned of
    the commit. So a client's requests see its own writes and never go back
@@ -430,7 +430,7 @@ the guide has the full rules and this page keeps the promise.
    identity, a whole node with the properties it had then. A read that names
    a property that did not exist at that commit, added later or dropped and
    created again as a new identity, is refused before it runs, naming the
-   commit `G16`. A fingerprint checks historical access through today's
+   commit `G17`. A fingerprint checks historical access through today's
    catalog and describes the complete schema accepted at the selected
    commit. It refuses the read if that schema is unavailable.
 4. `read:4` `nearest` takes the number of targets `k` and a declared
@@ -440,7 +440,7 @@ the guide has the full rules and this page keeps the promise.
    everything. Its distance is exact under the field's declared distance,
    so it compares across commits. A full-text search and a `bm25` score are
    answered whatever the index state: with no index or a partial one, an
-   exact scan gives the rows and scores a complete index gives `G3` `G16`.
+   exact scan gives the rows and scores a complete index gives `G3` `G17`.
 5. `read:5` The change feed follows a branch's first-parent history in order
    from a cursor the caller holds and never skips a commit. This includes
    history inherited at a fork. A merge commit carries what it merged,
@@ -487,7 +487,7 @@ the guide has the full rules and this page keeps the promise.
     typed errors, never a wrapped value, a null or NaN, and whether a read
     raises one is decided by its text, never by its plan: a term that can
     fail is evaluated on exactly the rows the tests written before it keep
-    `G16`.
+    `G17`.
 11. `read:11` A read at a named commit returns the same rows every time,
     whatever maintenance ran in between `G14`, except the order of ties
     `read:1` leaves unpromised across a change of identity scheme. Two values come
@@ -517,14 +517,14 @@ Full rules: [queries](../user/queries/index.md),
    inserts, upserts, replaces and updates, or deletes, never both; a delete
    removes everything its selection matches. So a writer that records a
    position (a sync's place in its source) can commit it with its inserts
-   and updates, and needs a second commit for deletes `G16`.
+   and updates, and needs a second commit for deletes `G17`.
 2. `write:2` Each keyed write states its intent. `insert` creates, and is
    refused with `key_conflict` when the key exists; it never becomes
    another mode. `upsert` creates, or sets the properties it names and
    keeps the rest. `replace` creates, or writes the whole row, a nullable
    property it omits becoming null. Both statements are refused on a type with no
    `@key`. A key or an endpoint cannot be updated (a type error): changing
-   one deletes one entity and inserts another `G16`.
+   one deletes one entity and inserts another `G17`.
 3. `write:3` A write with a named head applies only if that commit is still
    the head; the comparison is made at publication with the current head,
    never with the view the write was prepared on. Without one, a write
@@ -547,7 +547,7 @@ Full rules: [queries](../user/queries/index.md),
    The old names `append` and `merge` are refused, with `insert` and
    `replace` as the fix. Repeating a load targets the same entities only
    with a declared key or stable supplied ids. A generated id is fresh on
-   each submission. Repeating an `insert` with the same id fails `G16`.
+   each submission. Repeating an `insert` with the same id fails `G17`.
 6. `write:6` An edge whose `src` or `dst` does not exist is refused before
    publication, at every door. Deleting a node in a mutation deletes its
    edges in both directions in the same commit. A `load` that would leave a
@@ -654,7 +654,7 @@ Full rules: [schema](../user/schema/index.md).
 2. `maintain:2` On a served cluster, `optimize` runs only through the
    server, as a recorded operation the operator enables. `index build`,
    `index rebuild` and `cleanup` are refused while the server holds the
-   cluster, and `upgrade` refuses any graph inside a cluster.
+   cluster.
 3. `maintain:3` Between maintenance runs the cost of a read can grow with the
    writes since the last `optimize`, and storage grows with retained commits
    until `cleanup`. Neither is bounded by the engine `D17`.
@@ -760,7 +760,8 @@ statement. "See" names the invariant or the design that bears on it.
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | `G14` | `read:1`, `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
-| `G16` | `read:1`, `read:3`, `read:4`, `read:10`, `read.refuses`, `write:1`, `write:2`, `write:5`, `E6` | In the last release before the keyed write changes, a keyed `insert` replaces the whole row, and there is no `upsert` or `replace`; load modes are `append`, `merge` (whole-row) and `overwrite`. An assigned value is a constant (a literal, a parameter or `now()`), so an increment is a read followed by a write with a named head, and a write is a list of statements with no groups. Null sorts first ascending and last descending. Sorted rows tie by binding ids only, and groups that tie come back in no stated order. A hop range returns its start through its own self-loop. A float `sum` or `avg` adds in `F64` in the order rows arrive, and a grouped `min` or `max` over both zeros returns the one it met first. A past read is refused when a property it asks for was added or renamed since. A full-text search on a property that is not yet searchable is refused. There are no `nulls first` or `nulls last` options, and `= null` is a parse error. A write with a `match` needs only `change` | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
+| `G16` | Boundary, Versions | A format number identifies an encoding. Two different releases that write stamp 20 cannot distinguish their releases by the stamp. | [Storage upgrade support matrix](versioning.md#storage-upgrade-support-matrix) |
+| `G17` | `read:1`, `read:3`, `read:4`, `read:10`, `read.refuses`, `write:1`, `write:2`, `write:5`, `E6` | In the last release before the keyed write changes, a keyed `insert` replaces the whole row, and there is no `upsert` or `replace`; load modes are `append`, `merge` (whole-row) and `overwrite`. An assigned value is a constant (a literal, a parameter or `now()`), so an increment is a read followed by a write with a named head, and a write is a list of statements with no groups. Null sorts first ascending and last descending. Sorted rows tie by binding ids only, and groups that tie come back in no stated order. A hop range returns its start through its own self-loop. A float `sum` or `avg` adds in `F64` in the order rows arrive, and a grouped `min` or `max` over both zeros returns the one it met first. A past read is refused when a property it asks for was added or renamed since. A full-text search on a property that is not yet searchable is refused. There are no `nulls first` or `nulls last` options, and `= null` is a parse error. A write with a `match` needs only `change` | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 
 ## Decisions
 
@@ -780,7 +781,7 @@ says so in its contract line.
 | `D4` † | `write.sees` | A named head is refused by any commit in between, related or not | A condition as narrow as what the caller read, so that an unrelated commit does not refuse a decision. How narrow: an entity, a property, a search? |
 | `D5` † | `merge.refuses` | Two agents that changed different properties of one entity conflict | Merge by property? It can build an entity neither branch wrote, so the merge would have to check per-entity constraints too |
 | `D6` † | `schema.refuses`, `schema+branch` | Schema apply runs on `main` only, with no other branch live | A schema change made on a branch and merged, under the same review as data? The test would be that each side's schema reads the other's data: additions optional or defaulted, no identity reused |
-| `D7` | `read+schema`, `read+branch`, `read+maintain` | On one server a read can wait behind schema apply, branch create or `schema upgrade-system-columns`. The refusals between an export, `fingerprint` or `changes baseline` and other kinds hold in one process only; nothing excludes them across servers | Reads never wait or refuse? |
+| `D7` | `read+schema`, `read+branch`, `read+maintain` | On one server a read can wait behind schema apply, or branch create. The refusals between an export, `fingerprint` or `changes baseline` and other kinds hold in one process only; nothing excludes them across servers | Reads never wait or refuse? |
 | `D8` † | `write+schema`, `write+maintain`, `write+reclaim` | Writers wait while schema apply or `cleanup` runs, and writers on `main` wait while `optimize` runs, for a time a run started without the server does not bound | Reads and writes served without pause through maintenance? |
 | `D9` | `E6` | Reads are checked at the server only. Policy scope stops at the branch class. A write with no `match` needs no permission to read, so a refusal such as `key_conflict` can name an entity on a branch its caller cannot read. A denial is recorded in server logs only | Check reads at every door? Scope by type and property? Require read for a write with no `match` that can still reveal? Record denials where an operator can read them? |
 | `D11` | `reclaim:4` | `optimize` does not rewrite every file that holds a deleted value | An erasure path? |
@@ -840,10 +841,9 @@ says so in its contract line.
   `G2` `G13`. A reader added for capacity still reads the head at start: it
   never answers from a head it has not checked (`read:2`).
 - **Versions.** An older release refuses a graph that a newer release has
-  written to, before it reads anything, and never misreads it. So every
-  process on a graph is upgraded together `D23`. A newer release opens the
-  storage versions its support matrix lists and refuses the others, naming
-  `upgrade` or a rebuild. A client and a server speak one HTTP contract
+  written to, before it reads anything, and never misreads it `G16`. So every
+  process on a graph is upgraded together `D23`. A release accepts only its current
+  storage formats and refuses others before recovery. A client and a server speak one HTTP contract
   version, and a mismatch is refused before anything runs. Nothing is
   promised across releases for error codes, query syntax or the export
   encoding `D26` ([versioning](versioning.md)).

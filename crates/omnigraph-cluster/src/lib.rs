@@ -14,6 +14,7 @@ use omnigraph_compiler::query::check::check_query_decl as typecheck_query_decl;
 use omnigraph_compiler::query::file::QueryFile;
 use omnigraph_compiler::query::parser::parse_query;
 use omnigraph_compiler::schema::parser::parse_schema;
+use omnigraph_formats::cluster::ledger;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -30,6 +31,7 @@ mod authorization;
 mod config;
 mod deployment;
 mod diff;
+mod gate;
 mod graph_id;
 mod graph_read;
 mod lease;
@@ -388,7 +390,7 @@ async fn plan_config_dir_impl(
     let mut prior_state: Option<ClusterState> = None;
     let mut prior_cas = None;
     if !has_errors(&diagnostics) {
-        match backend.read_state(&mut observations).await {
+        match backend.read_state_for(&mut observations, gate::PLAN).await {
             Ok(snapshot) => {
                 prior_cas = snapshot.state_cas;
                 if let Some(state) = snapshot.state {
@@ -420,12 +422,8 @@ async fn plan_config_dir_impl(
     // The same deployment scope rules govern previews and execution. A refused scope
     // is wholly pre-effect; no approval artifact can authorize a removed path.
     let scope_error = prior_state.as_ref().and_then(|state| {
-        if state.version < 2 {
-            return Some(Diagnostic::error(
-                "ledger_upgrade_required",
-                CLUSTER_STATE_FILE,
-                "convert the stopped v1 ledger to v2 for read-only deployment planning",
-            ));
+        if let Err(error) = gate::ledger(gate::PREFLIGHT, state.version) {
+            return Some(error);
         }
         match &bundle {
             Ok(bundle) => preview_deployment_scope(state, bundle).err(),
@@ -690,17 +688,18 @@ async fn observe_desired(
     }
     let mut state = match backend.as_ref().filter(|_| !has_errors(&diagnostics)) {
         None => None,
-        Some(backend) => match backend.read_state(&mut observations).await {
+        Some(backend) => match backend
+            .read_state_for(&mut observations, gate::OBSERVE)
+            .await
+        {
             Ok(snapshot) => match snapshot.state {
-                Some(state) if state.version >= 2 => Some(state),
-                Some(_) => {
-                    diagnostics.push(Diagnostic::error(
-                        "ledger_upgrade_required",
-                        CLUSTER_STATE_FILE,
-                        "convert the stopped v1 ledger to v2 for read-only graph observation",
-                    ));
-                    None
-                }
+                Some(state) => match gate::ledger(gate::LIVE, state.version) {
+                    Ok(_) => Some(state),
+                    Err(error) => {
+                        diagnostics.push(error);
+                        None
+                    }
+                },
                 None => {
                     diagnostics.push(Diagnostic::error(
                         "state_missing",
@@ -768,8 +767,22 @@ async fn observe_desired(
 }
 
 async fn warn_pending_recovery_sidecars(backend: &ClusterStore, diagnostics: &mut Vec<Diagnostic>) {
-    for location in backend.list_recovery_sidecar_locations(diagnostics).await {
-        diagnostics.push(Diagnostic::warning("legacy_recovery_pending", location, "legacy recovery evidence must be resolved before explicit ledger conversion; this build never sweeps or adopts it"));
+    let locations = match backend.list_recovery_sidecar_locations().await {
+        Ok(locations) => locations,
+        Err(error) => {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                ..error
+            });
+            return;
+        }
+    };
+    for location in locations {
+        diagnostics.push(Diagnostic::warning(
+            "legacy_recovery_pending",
+            location,
+            "resolve the recovery evidence with the build that wrote it before applying changes",
+        ));
     }
 }
 

@@ -1,0 +1,79 @@
+{
+  "ir_version": 5,
+  "features": [
+    "edge-keys",
+    "system-columns"
+  ],
+  "schema_identity_domain": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "next_identity_id": 6,
+  "interfaces": [],
+  "nodes": [
+    {
+      "name": "P",
+      "type_id": 1,
+      "table_incarnation_id": 4,
+      "annotations": [],
+      "implements": [],
+      "properties": [
+        {
+          "name": "n",
+          "property_id": 3,
+          "prop_type": {
+            "scalar": "String",
+            "nullable": false,
+            "list": false,
+            "enum_values": null
+          },
+          "annotations": [],
+          "property_constraints": [],
+          "embed_source": null,
+          "declared_directly": true,
+          "satisfies_interface_properties": []
+        }
+      ],
+      "constraints": []
+    }
+  ],
+  "edges": [
+    {
+      "name": "E",
+      "type_id": 2,
+      "table_incarnation_id": 5,
+      "from_type": {
+        "type_id": 1,
+        "type_name": "P"
+      },
+      "to_type": {
+        "type_id": 1,
+        "type_name": "P"
+      },
+      "cardinality": {
+        "min": 0,
+        "max": null
+      },
+      "annotations": [],
+      "properties": [],
+      "constraints": [
+        {
+          "kind": "key",
+          "fields": [
+            {
+              "kind": "system",
+              "stable_table_id": 2,
+              "table_type_name": "E",
+              "table_incarnation_id": 5,
+              "role": "dst"
+            },
+            {
+              "kind": "system",
+              "stable_table_id": 2,
+              "table_type_name": "E",
+              "table_incarnation_id": 5,
+              "role": "src"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

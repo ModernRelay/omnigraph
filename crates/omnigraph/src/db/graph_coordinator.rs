@@ -433,12 +433,6 @@ impl GraphCoordinator {
         self.manifest.refresh().await
     }
 
-    /// Whether the main this coordinator holds keeps the branch set in its
-    /// rows (at or above the branch-row stamp).
-    pub(crate) fn has_branch_rows(&self) -> bool {
-        omnigraph_catalog::has_branch_rows(self.manifest.main_manifest())
-    }
-
     pub(crate) async fn probe_latest_incarnation(&self) -> Result<ManifestIncarnation> {
         crate::instrumentation::record_probe();
         self.manifest.probe_latest_incarnation().await
@@ -645,28 +639,7 @@ impl GraphCoordinator {
             .await
     }
 
-    /// Delete the branch represented by an operation-local post-gate capture.
-    ///
-    /// The disposable coordinator may be bound to `name`. Its captured BranchIdentifier fences
-    /// delete/recreate ABA; the caller discards this coordinator after the
-    /// native authority change.
-    pub(crate) async fn branch_delete_captured(
-        &mut self,
-        name: &str,
-        expected_identifier: &lance::dataset::refs::BranchIdentifier,
-        expected_head: Option<&str>,
-    ) -> Result<()> {
-        let branch = normalize_branch_name(name)?
-            .ok_or_else(|| OmniError::manifest("cannot delete branch 'main'".to_string()))?;
-        self.manifest
-            .delete_branch_with_expected(&branch, expected_identifier, expected_head)
-            .await
-    }
-
-    /// [`Self::branch_delete_captured`] on main's coordinator at or above the
-    /// branch-row stamp, `held` a coordinator this process holds on the
-    /// branch, whose publisher's acknowledged image the tombstone loads from
-    /// (RFC "Branch existence in the catalog" §Delete).
+    /// Delete through main's registration and the captured target publisher.
     pub(crate) async fn branch_delete_through_rows(
         &mut self,
         name: &str,
@@ -686,11 +659,10 @@ impl GraphCoordinator {
         &self,
         graph_manifest_version: u64,
     ) -> Result<Snapshot> {
-        ManifestCoordinator::snapshot_at_in_with_session(
+        ManifestCoordinator::snapshot_at_with_session(
             self.root_uri(),
             self.current_branch(),
             graph_manifest_version,
-            self.history(),
             &self.manifest.control_session(),
         )
         .await
@@ -1301,6 +1273,7 @@ impl GraphCoordinator {
     /// publication carries the actual addressed graph commit ID.
     /// The parent is NOT chosen here — the publisher resolves it per attempt
     /// against the manifest it commits against.
+    #[cfg(any(test, feature = "failpoints"))]
     pub(crate) fn new_lineage_intent(
         &self,
         actor_id: Option<&str>,
@@ -1751,8 +1724,7 @@ mod tests {
         );
         assert!(
             error.message.contains(&format!(
-                "reads only v{} to v{}",
-                crate::db::manifest::MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
+                "reads only v{}",
                 crate::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION,
             )),
             "{}",

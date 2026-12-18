@@ -42,7 +42,6 @@ JOBS = {
     "fmt": PR_QUEUE_FULL_CI,
     "lint": PR_QUEUE_MAIN_PUSH_FULL_CI,
     "test": FULL_CI,
-    "storage_upgrade_compatibility": ALWAYS,
     "cross_version": GQT,
     "test_aws_feature": ALWAYS,
 }

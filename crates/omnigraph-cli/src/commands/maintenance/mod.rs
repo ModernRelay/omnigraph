@@ -14,7 +14,7 @@ pub(crate) mod args;
 mod served;
 pub(crate) use args::{
     CleanupArgs, IndexBuildArgs, IndexCommand, IndexRebuildArgs, IndexRebuildKind, IndexStatusArgs,
-    OptimizeArgs, RebuildFullTextIndexesArgs, UpgradeArgs,
+    OptimizeArgs, RebuildFullTextIndexesArgs,
 };
 
 /// Only the existing global arguments consumed by this command family.
@@ -25,15 +25,6 @@ pub(crate) struct MaintenanceScope<'a> {
     pub graph: Option<&'a str>,
     pub actor: Option<&'a str>,
     pub yes: bool,
-}
-
-pub(crate) async fn run_upgrade(
-    args: UpgradeArgs,
-    scope: MaintenanceScope<'_>,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> Result<Completion> {
-    crate::upgrade::run(scope.target, args, stdout, stderr).await
 }
 
 pub(crate) async fn run_optimize(

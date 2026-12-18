@@ -14,6 +14,7 @@ dst = ["omnigraph-core/dst", "omnigraph-storage/dst", "omnigraph-seams/install"]
 test-util = ["omnigraph-core/test-util"]
 
 [dependencies]
+omnigraph-formats = { path = "../omnigraph-formats", version = "0.18.2" }
 omnigraph-core = { path = "../omnigraph-core", version = "0.18.2" }
 omnigraph-storage = { path = "../omnigraph-storage", version = "0.18.2" }
 omnigraph-seams = { path = "../omnigraph-seams", version = "0.18.2" }

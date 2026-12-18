@@ -132,11 +132,8 @@ JSONL format:
   string such as `["alice","bob"]`; omit `id` or supply exactly that value. An
   unkeyed edge gets a generated id unless top-level `id` supplies one.
 
-`data` holds user properties. On new graphs, `data.id` is a declared user
-property and `data.__id` is refused. A legacy graph (physical `id`/`src`/`dst`)
-also accepts `data.id` as identity when top-level `id` is absent; supplying
-both identity placements is refused.
-Exports put entity `id` at the top level on both vintages.
+`data` holds user properties. Use `data.id` only for a declared property.
+`data.__id` is refused. Load and export use top-level `id` for identity.
 
 `Date` accepts integer day counts or calendar-date strings; a datetime string is
 refused. `DateTime` accepts integer millisecond counts or datetime strings; a
