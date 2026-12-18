@@ -11,6 +11,7 @@ to expect and how to run it:
     \\* ci: skip <why>               left out unless --full is given
     \\* ci: manual <why>             left out unless --manual is given (no CI runner holds it)
     \\* unplanted: TypeOK <why>      this property needs no failing configuration
+    \\* only-fails: Name <why>       this property is planted to fail and passes nowhere
     \\* tlc: skip <why>             TLC does not check this configuration (--checker tlc, both)
 
 Rules checked besides the expected results:
@@ -19,10 +20,15 @@ Rules checked besides the expected results:
    checks is the named failure of at least one failing configuration of that
    model that ran, or is listed `unplanted` with the reason. A pass that
    cannot fail proves nothing; neither does a model with no configuration,
-   or a pass whose output cannot be read.
+   a tier in which no passing configuration of a model ran, or a pass whose
+   output cannot be read. The reverse holds too: a property a failing
+   configuration names passes in some configuration of the model, or is
+   listed `only-fails` with the reason, so dropping the one positive check of
+   a property is refused.
 2. Mirrors. Every path in `<Model>/MIRRORS` exists and is an entry of the
    `paths:` list of both triggers in .github/workflows/tla.yml (a line that
-   is commented out is not one), so a change to mirrored code runs the models.
+   is commented out is not one, and a `!` exclusion is refused), so a change
+   to mirrored code runs the models.
 3. One fault model. A model that EXTENDS ObjectStore links to the one copy.
 4. Promises. The comment above every property a configuration checks cites
    the contract statement it holds (`\\* contract: E4, write:3 (G2).` and
@@ -81,13 +87,22 @@ TLC_JAVA_OPTS = "-XX:+UseParallelGC -Xmx10g"
 
 def strip_comments(text):
     """A module or a configuration without its `(* *)` and `\\*` comments."""
-    return re.sub(r"\\\*.*", "", re.sub(r"\(\*.*?\*\)", " ", text, flags=re.S))
+    return re.sub(r"\\\*.*", "", blank_blocks(text))
+
+
+def blank_blocks(text):
+    """The text with every `(* *)` comment blanked, innermost first (they nest), lines kept."""
+    inner = re.compile(r"\(\*(?:(?!\(\*|\*\)).)*\*\)", re.S)
+    while True:
+        text, count = inner.subn(lambda found: re.sub(r"[^\n]", " ", found.group(0)), text)
+        if not count:
+            return text
 
 
 def sections(text):
     """A configuration as its sections, [(keyword, [token, ...]), ...], with comments left out."""
     found = []
-    for token in strip_comments(text).split():
+    for token in re.findall(r'(?:"[^"]*"|\S)+', strip_comments(text)):  # a quoted string is one token
         if token in KEYWORDS:
             found.append((token, []))
         elif found:
@@ -101,9 +116,9 @@ class Config:
     def __init__(self, model, path):
         self.model, self.path, self.name = model, path, os.path.basename(path)[: -len(".cfg")]
         text = open(path).read()
-        notes = re.findall(r"^\\\*\s*(expect|run|ci|unplanted|tlc):\s*(.*)$", text, re.M)
+        notes = re.findall(r"^\\\*\s*(expect|run|ci|unplanted|only-fails|tlc):\s*(.*)$", text, re.M)
         self.expect, self.failure, self.simulate, self.skip, self.unplanted = None, None, None, False, set()
-        self.tlc_skip, self.unreasoned = None, []
+        self.tlc_skip, self.unreasoned, self.only_fails = None, [], set()
         for key, value in notes:
             words = value.split()
             if key == "expect":
@@ -113,6 +128,12 @@ class Config:
                 self.simulate = dict(word.split("=") for word in words[1:])
             elif key == "ci" and words and words[0] in ("skip", "manual"):
                 self.skip = words[0]
+                if len(words) < 2:
+                    self.unreasoned.append(f"`\\* ci: {words[0]}` states why (and, for manual, the measured size)")
+            elif key == "only-fails" and words:
+                self.only_fails.add(words[0])
+                if len(words) < 2:
+                    self.unreasoned.append(f"`\\* only-fails: {words[0]}` states why it passes nowhere")
             elif key == "unplanted" and words:
                 self.unplanted.add(words[0])
                 if len(words) < 2:
@@ -202,6 +223,8 @@ class Config:
             result["kind"] = "liveness"  # TLC does not say which: the caller asks property by property
         else:
             result["kind"] = "unreadable"
+        if code not in (0, 12, 13):
+            result["kind"] = "unreadable"  # killed or crashed: what it printed so far is not a result
         return code, result
 
     def tlc_liveness_failures(self, jar):
@@ -233,9 +256,9 @@ def run_measured(command, cwd):
 def tlc_jar():
     """The pinned tla2tools.jar: `$TLC_JAR`, else a cached download. Its SHA256 must match the pin."""
     # Absolute: TLC runs in the model's directory, and must run the jar that was verified here.
-    path = os.path.abspath(os.environ["TLC_JAR"]) if os.environ.get("TLC_JAR") else os.path.join(
+    path = os.path.abspath(os.environ.get("TLC_JAR") or os.path.join(
         os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
-        "omnigraph-tla", f"tla2tools-{TLC_VERSION}.jar")
+        "omnigraph-tla", f"tla2tools-{TLC_VERSION}.jar"))
     if not os.path.exists(path):
         if os.environ.get("TLC_JAR"):
             sys.exit(f"TLC_JAR={path} does not exist")
@@ -273,8 +296,9 @@ def settle(config, checker, jar):
     for checker_name, (code, result) in results.items():
         name = result.get("name")
         # A pass is a result that says so: an exit of 0 with output nobody can read is not one.
-        good = code == config.expect and (
-            result["kind"] == "ok" if config.expect == 0 else name == config.failure)
+        kinds = {0: ("ok",), 12: ("invariant",), 13: ("action-property", "liveness")}
+        good = code == config.expect and result["kind"] in kinds.get(config.expect, ()) and (
+            config.expect == 0 or name == config.failure)
         if not good:
             want = f"{config.expect} {config.failure or ''}".strip()
             problems.append(f"{checker_name} exit={code} {result['kind']} {name or ''} expected={want}\n"
@@ -309,8 +333,10 @@ def mirror_problems(model, directory):
     for trigger, body in re.findall(r"^  (pull_request|push):\n((?:    .*\n)+)", workflow, re.M):
         listed = re.search(r"^    paths:\n((?:      .*\n)+)", body, re.M)
         # A line that is the entry and nothing else: a commented-out path is not one.
-        triggers.append((trigger, set(re.findall(r'^      - "([^"\n]+)"[ \t]*$', listed.group(1), re.M))
-                         if listed else set()))
+        entries = re.findall(r'^      - "([^"\n]+)"[ \t]*(?:#.*)?$', listed.group(1), re.M) if listed else []
+        if any(entry.startswith("!") for entry in entries):
+            return [f"tla.yml: `{trigger}` has a `!` exclusion in its paths; a later one can cancel a mirrored path"]
+        triggers.append((trigger, set(entries)))
     found = []
     for line in open(listing):
         path = line.split("#")[0].strip()
@@ -389,7 +415,8 @@ def promises(model, directory, configs):
     """Rule 4, first half: every checked property cites a contract statement, or `none`.
     Returns the problems and, for each property, what its comment cites."""
     _, pattern = contract_addresses()
-    lines = open(os.path.join(directory, model + ".tla")).read().split("\n")
+    # Block comments are blanked: a definition that is commented out cites nothing.
+    lines = blank_blocks(open(os.path.join(directory, model + ".tla")).read()).split("\n")
     found, cites = [], {}
     for name in sorted({name for config in configs for name in config.properties}):
         at = next((i for i, line in enumerate(lines) if re.match(rf"{re.escape(name)}\s*==", line)), None)
@@ -457,12 +484,12 @@ def main(argv):
         sys.exit(f"no model named {' '.join(unknown)} (the models: {' '.join(models) or 'none'})")
     if not models:
         sys.exit("no model under " + HERE)
-    if "--coverage" in options:
-        return coverage([model for model in models if not chosen or model in chosen])
-    jar = tlc_jar() if checker != "everystate" and not listing else None
     for problem in citation_problems():
         print("FAIL", problem)
         failed = True
+    if "--coverage" in options:
+        return coverage([model for model in models if not chosen or model in chosen]) or int(failed)
+    jar = tlc_jar() if checker != "everystate" and not listing else None
     for model in models:
         if chosen and model not in chosen:
             continue
@@ -485,7 +512,7 @@ def main(argv):
         for problem in promises(model, directory, configs)[0]:
             print("FAIL", problem)
             failed = True
-        planted = set()
+        planted, passed = set(), 0
         for config in configs:
             for problem in config.problems():
                 print(f"FAIL {config.name}: {problem}")
@@ -516,6 +543,7 @@ def main(argv):
                 print(f"ok   {config.name} exit={code} " + " ".join(summaries))
                 if config.expect != 0:
                     planted.add(config.failure)
+                passed += config.expect == 0
             else:
                 print(f"FAIL {config.name} " + " ".join(summaries))
                 for problem in problems:
@@ -523,6 +551,16 @@ def main(argv):
                 failed = True
         if listing:
             continue
+        if not passed:
+            print(f"FAIL {model}: no passing configuration ran in this tier, so nothing was checked to hold")
+            failed = True
+        # Rule 1, reversed: a planted property passes somewhere, or is listed `only-fails`.
+        holds = {name for config in configs if config.expect == 0 for name in config.properties}
+        exempt = set().union(*(config.only_fails for config in configs)) if configs else set()
+        for name in sorted({config.failure for config in configs if config.expect} - holds - exempt):
+            print(f"FAIL {model}: {name} is planted to fail and no passing configuration checks it "
+                  f"(add it to one, or `\\* only-fails: {name} <why>`)")
+            failed = True
         # Rule 1: every property a passing configuration checks has a planted failure.
         allowed = set().union(*(config.unplanted for config in configs)) if configs else set()
         for config in configs:

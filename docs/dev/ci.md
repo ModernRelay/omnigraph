@@ -618,7 +618,7 @@ configurations; the nightly run (cron 04:45
 UTC + manual dispatch) runs them and the `ci: skip` ones with everystate and
 TLC and compares the two (`check.sh --full --checker both`), then runs every
 configuration, the `ci: manual` ones included, with TLC alone
-(`check.sh --manual --checker tlc`). It is not a required context.
+(`check.sh --full --manual --checker tlc`). It is not a required context.
 
 ## Local pre-push checks
 
