@@ -35,35 +35,51 @@ out.
    expects. A failing one names the property that fails. Every property a
    passing configuration checks must be the named failure of another
    configuration of the same model, or be listed `unplanted` with a reason.
-   `check.sh` refuses a model that breaks this. A pass that cannot fail proves
-   nothing.
+   `check.sh` refuses a model that breaks this, a model with no
+   configuration, a run in which no passing configuration of a model ran,
+   and a pass whose result it cannot read. A pass that cannot fail proves
+   nothing. The reverse is checked too: a property that a failing
+   configuration names must pass in some configuration, or be listed
+   `only-fails` with a reason, so the one positive check of a property cannot
+   be dropped unseen.
 3. **A property names its promise.** The comment above each invariant or
    temporal property a configuration checks gives the contract statement it
-   holds, as `\* contract: E4`, or `\* contract: none` and why (a type
-   invariant, a property planted to fail). One comment may stand above a run
-   of one-line definitions. `check.sh` refuses a property
-   without one, and an address the contract does not define: a statement
-   that was removed, or a gap that was closed, sends the reader back to the
-   model. A model earns a statement no `✓`; that mark comes from a test
-   ([Citing](../../docs/dev/contract.md#citing)).
+   holds: `\* contract: E4, write:3 (G2).` and then the prose, or
+   `\* contract: none.` and why (a type invariant, a property planted to
+   fail). The list holds contract addresses and nothing else. One comment
+   may stand above a run of one-line definitions. `check.sh`
+   refuses a property without one, a list with anything else in it, and an
+   address the contract does not define: a statement that was removed, or a
+   gap that was closed, sends the reader back to the model. A model earns a
+   statement no `✓`; that mark comes from a test
+   ([Citing](../../docs/dev/contract.md#citing)). `check.sh --coverage`
+   prints the statements the models cite, with the properties that cite each
+   and the configurations that plant their failure. It is derived from the
+   models, so no document keeps a copy.
 4. **A model names the code it describes.** `MIRRORS` lists the source files,
-   one path per line. Each is a `paths:` entry of
+   one path per line. Each is a `paths:` entry of both triggers of
    [`tla.yml`](../../.github/workflows/tla.yml), so a change to that code
-   runs the models. `check.sh` refuses a path that is missing there or no
-   longer exists. A red run after such a change means the model and the code
+   runs the models. `check.sh` refuses a path that is missing there, is
+   commented out there, or no longer exists, and refuses a `!` exclusion in
+   those lists. A red run after such a change means the model and the code
    must be compared again; change the model in the same pull request when
    the protocol changes.
 5. **Two tiers, sized to the runner.** A pull request runs every
-   configuration except those marked `ci: skip`. The nightly run of `tla.yml`
-   adds those (`check.sh --full`). Every planted failure is in the first
-   tier. `check.sh` prints each run's peak memory: a CI runner has 16 GB, so
-   a configuration that needs more is marked `ci: manual`, states its
-   measured size, and runs only with `check.sh --manual`.
+   configuration except those marked `ci: skip` or `ci: manual`. The nightly
+   run of `tla.yml` adds the `ci: skip` ones (`check.sh --full`). A planted
+   failure that a tier leaves out does not count there: a property it alone
+   plants is refused. `check.sh` prints each run's peak memory: a CI runner
+   has 16 GB, so a configuration that needs more with everystate is marked
+   `ci: manual`, states its measured size, and runs only with
+   `check.sh --manual`. In CI only TLC checks it, so `ci: manual` together
+   with `tlc: skip` is refused.
 
 6. **Two checkers.** A pass from one checker is only as good as that
-   checker. The nightly run checks every configuration a second time with
+   checker. The nightly run has two steps. `check.sh --full --checker both`
+   runs every configuration but the manual ones with everystate and with
    TLC, the reference checker, and fails on any difference ([Two
-   checkers](#two-checkers)).
+   checkers](#two-checkers)). `check.sh --full --manual --checker tlc` then
+   runs every configuration with TLC alone, which adds the manual ones.
 
 ## Run
 
@@ -71,9 +87,11 @@ out.
 npm install -g everystate@0.4.6
 verification/tla/check.sh                # the pull-request tier
 verification/tla/check.sh --full         # adds the nightly configurations
-verification/tla/check.sh --full --manual   # every configuration (needs up to 21 GB)
+verification/tla/check.sh --full --manual   # every configuration
 verification/tla/check.sh --checker both    # each result checked again with TLC (needs java)
 verification/tla/check.sh WriterFence    # one model
+verification/tla/check.sh --list         # the rules that need no checker, and what would run
+verification/tla/check.sh --coverage     # contract statement -> properties -> planted failures
 cd verification/tla/WriterFence && everystate -workers auto -config WriterFence_main.cfg WriterFence.tla
 ```
 
@@ -86,8 +104,9 @@ A configuration is `<Model>/<Model>_<name>.cfg`. Its comment lines:
 | `\* expect: 13 Name` | The action or temporal property `Name` fails |
 | `\* run: simulate num=N seed=S depth=D` | Random simulation with that seed, not enumeration |
 | `\* ci: skip <why>` | Left out of the pull-request tier |
-| `\* ci: manual <why>` | Left out of both tiers: it needs more memory than a CI runner has. `check.sh --manual` runs it |
-| `\* unplanted: Name <why>` | `Name` needs no failing configuration |
+| `\* ci: manual <why>` | Left out of both everystate tiers: it needs more memory than a CI runner has. `check.sh --manual` runs it, and the nightly job does so with TLC |
+| `\* unplanted: Name <why>` | `Name` needs no failing configuration, for the stated reason |
+| `\* only-fails: Name <why>` | `Name` is planted to fail and passes in no configuration, for the stated reason |
 | `\* tlc: skip <why>` | TLC does not check it, for the stated reason |
 
 ## Two checkers
@@ -107,7 +126,7 @@ What `both` compares:
 |---|---|---|
 | Passes, enumerates every state | Both pass. The number of distinct states is equal, and so is the number of generated states unless the configuration has a `VIEW` (below) | Depth, time, memory |
 | Fails an invariant, an action property or a temporal property | Both fail, and name the same property. TLC does not name a violated temporal property, so `check.py` runs TLC again once for each `PROPERTY` alone and compares the set of those that fail | The counts and the trace: a run stops at its first violation, and which state that is depends on the order of the search |
-| Random simulation | Both pass, or both name the same invariant or action property | Everything else: the two checkers share no random generator, so they walk different behaviours, and a simulation has no state count. A pass only says that neither found a violation in its walks. TLC checks no temporal property in simulation |
+| Random simulation | Both pass, or both name the same invariant or action property | Everything else: the two checkers share no random generator, so they walk different behaviours, and a simulation has no state count. A pass only says that neither found a violation in its walks |
 
 TLC 1.7.4 does not read the `ALIAS` line of a configuration (GraphLog's compact
 trace view), so `check.py` gives TLC a copy without it. That changes how a
@@ -145,19 +164,23 @@ Measured on the models of this directory, with the nightly job's four cores
 (`taskset -c 0-3`), TLA+ tools 1.7.4, everystate 0.4.6:
 
 - Every configuration that both checkers enumerate and that passes has the same
-  number of distinct states and of generated states: `RecordGate_post`,
-  `RecordGate_post_live`, `RecordGate_unfair` (221), `WriterFence_live`
-  (52,094), `WriterFence_unfair` (52,094) and `WriterFence_main` (1,781,062).
-  Every failing configuration fails in both checkers with the same property.
-  `WriterFence_sim` passes and `WriterFence_sim_noClaim` fails
-  `NoInterleave` in both. The counts of a failing run differ, as stated above;
-  on `unheard`, `noClaim`, `noEpoch` and `leaseOnly` TLC with one worker prints a
-  counterexample of the same length as everystate (4, 24, 26 and 18 states),
-  so both find a shortest one. **No difference between the checkers was found.**
-- `WriterFence_live_late` (`ci: manual`) needs 21 GB with everystate. TLC checks it
-  in 6.1 GB and 408 s on four cores, with 3,242,297 distinct states and
-  9,849,016 generated: the number of distinct states everystate reports. So the
-  nightly job runs it with `--manual --checker tlc`.
+  number of distinct states and of generated states: `RecordGate_post` and
+  `RecordGate_post_live` (273), `WriterFence_live` (1,549,640),
+  `WriterFence_live_late` (1,639,808) and `WriterFence_main` (1,847,350).
+  Every failing configuration fails in both checkers with the same property,
+  the two `unfair` ones included. `WriterFence_sim` passes in both.
+  `WriterFence_sim_noClaim` fails `NoInterleave` with everystate; TLC's
+  20,000 walks with the same seed do not reach the failure, so it is marked
+  `tlc: skip`, and `noClaim` plants the same failure by enumeration in both. The counts of a
+  failing run differ, as stated above. **No difference between the checkers
+  was found.**
+- The whole `check.sh --full --checker both` takes 13 minutes on four cores.
+  TLC takes up to 4.8 GB (`WriterFence_live`, 193 s); everystate up to
+  9.7 GB (`WriterFence_live`, 77 s). The pull-request tier (everystate alone)
+  takes about 5 minutes.
+- One configuration is marked `ci: manual`,
+  `GraphLog_tomb_lossy_digest_3commits`: the nightly job checks it with TLC
+  (`--full --manual --checker tlc`).
 - Every `GraphLog` configuration (39) gives the same result in both checkers, and
   each of the nine that pass and enumerate has the same number of distinct
   states: `tomb` 782,070, `tomb_stale` 3,707,574, `tomb_epoch2` 1,937,884,
@@ -168,10 +191,11 @@ Measured on the models of this directory, with the nightly job's four cores
   the same property in both. WriterFence and RecordGate give the same counts
   with the `ObjectStore.tla` of the log model as without it. **The one
   difference between the checkers found is `SYMMETRY` with a `VIEW`.**
-- `check.sh --full --checker both` takes 3 minutes on `RecordGate` and
-  `WriterFence` and 44 minutes on `GraphLog` (everystate 17 minutes, TLC 27), on
-  four cores, and `--manual --checker tlc` adds 21 minutes for
-  `GraphLog_tomb_lossy_digest_3commits`; the nightly job stops at 120. TLC
+- On `GraphLog`, `check.sh --full --checker both` takes 44 minutes on four
+  cores (everystate 17 minutes, TLC 27), and the nightly job's second step,
+  `--full --manual --checker tlc`, takes 48 more (TLC again, and 21 minutes
+  for `GraphLog_tomb_lossy_digest_3commits`). With the other two models the
+  nightly job takes about 115 minutes; it stops at 180. TLC
   takes up to 6.9 GB (`GraphLog_tomb_stale`, 289 s) and its slowest run of the
   full tier is `tomb_lossy_digest_takeover` (341 s, 4.6 GB).
 
@@ -256,29 +280,32 @@ removes up to five sixths.
 
 | Configuration | Expect | What it shows |
 |---|---|---|
-| `post` / `post_live` | pass | main: `CancelKept`, the cancel is on the record before the 202 (`AnsweredIsRecorded`), and the operation ends under fairness (`EventuallyEnds`) |
-| `pre_nocrash` | `CancelKept` fails | the behaviour before #1605: the #1554 interleaving, in six steps |
+| `post` / `post_live` | pass | main: `CancelKept`, the cancel is on the record before the 202 (`AnsweredIsRecorded`), and under fairness the record does not stay held by a run: it ends or is left unresolved (`RunEnds`) |
+| `pre_nocrash` | `CancelKept` fails | the behaviour before #1605, with no restart: the #1554 interleaving in four steps (a run with nothing to publish decides `succeeded`, a cancel is answered 202, the run writes its record) |
 | `pre` | `CancelKept` fails | the same variant with a restart: a 202 answered, then lost to `interrupted` |
 | `pre_answered` | `AnsweredIsRecorded` fails | before #1605 the route answered without writing the record |
 | `postNoCopy` | `CancelKept` fails | mutation: the terminal write keeps the run's own copy of the record, not the stored `cancellation_request` (`OperationRecord::finish`) |
-| `unfair` | `EventuallyEnds` fails | with no fairness nothing is promised to happen; shows the checker reports the property |
+| `unfair` | `RunEnds` fails | with no fairness nothing is promised to happen; shows the checker reports the property |
 
-`WriterFence`: two processes, one crash, one restart, and one sender that
-stops waiting, unless stated.
+`WriterFence`: each configuration's `CONSTANTS` line is the authority for
+its bounds. Most have two processes, one crash, one restart and one sender
+that stops waiting; `live`, `live_late`, `unfair` and the two `sim` ones
+differ, as their rows say.
 
 | Configuration | Expect | What it shows |
 |---|---|---|
 | `main` | pass | safety with every write landing at any later time |
-| `live` | pass | three processes, four restarts: some process serves again (`Progress`) |
-| `live_late` | pass, manual | `live` with one sender that stops waiting: 3,242,297 states and 21 GB with everystate, more than a CI runner holds. The nightly job checks it with TLC (6.1 GB) |
-| `sim` | pass | three processes, 20,000 random behaviours. Three processes with a late sender were not enumerated: the run passed 45 GB and was stopped |
+| `live` | pass | three processes, four restarts, no sender that stops waiting: some process is the epoch holder again, unless every process has stopped and no restart is left (`Progress`). Not a contract promise, and it does not show that a publish ends |
+| `live_late` | pass | two processes, four restarts and one sender that stops waiting: `Progress` again |
+| `sim` | pass | three processes, two restarts, 20,000 random behaviours. Three processes with a sender that stops waiting are not enumerated, for safety or for `Progress`: the safety run passed 45 GB and was stopped, and the `Progress` run did not fit in 64 GB. Before the refusals of a retried claim and of a lost stamp were modelled, the `Progress` run had 3,242,297 states and passed |
 | `noClaim` / `sim_noClaim` | `NoInterleave` fails | the world before #1528: no epoch claim, so a deposed writer keeps publishing (A, B, A) |
-| `noEpoch` | `EpochMonotone` fails | publish without `assert_writer_epoch` |
+| `noEpoch` | `StalePublishRefused` fails | publish without `assert_writer_epoch`: a deposed writer's publish lands after its successor's claim, before the successor has published |
+| `noEpoch_monotone` | `EpochMonotone` fails | the same variant, seen in the history alone: it needs the successor to publish first, so its trace is longer |
 | `noStamp` | `RowsMonotone` fails | a claim that ignores the admission stamp lets a deposed owner lower the row's admission |
-| `leaseOnly` | `UniqueVersions` fails | fencing by the lease alone (blind puts): heartbeat is not a fence |
+| `leaseOnly` | `UniqueVersions` fails | fencing by the lease alone (blind puts): heartbeat is not a fence. No sender stops waiting here, so the two publishes on one version come from two processes |
 | `leaseOnly_holder` | `SingleEpochHolder` fails | the same variant: two processes claim one epoch |
 | `unheard` | `NothingLandsUnheard` fails | not a promise: shows the model reaches a write that takes effect after its sender crashed or stopped waiting |
-| `unfair` | `Progress` fails | with no fairness nothing is promised to happen |
+| `unfair` | `Progress` fails | the bounds of `live` with no fairness: nothing is promised to happen |
 
 `GraphLog`: one collector and one branch. Three writers, except in the lost-reply
 configurations and the reader configurations, which have two. The names say
@@ -333,7 +360,11 @@ its first violation).
 `WriterFence` leaves out: beats and `superseded.json` (they only move the
 time of a takeover; the model lets a takeover happen at any time), clean
 release, branches other than `main`, table-data writes, and every delete:
-`cleanup` and branch-tombstone deletes are documented unfenced windows. With
+`cleanup` and branch-tombstone deletes are documented unfenced windows. It
+gives a store error no step of its own: a refused or failed request is one
+that never lands and whose sender stops waiting or stops
+([`ObjectStore.tla`](ObjectStore.tla)), so the code's path for a definite
+error is covered only as far as it does no more than its in-doubt path. With
 no delete, a `__manifest` version name is never free again, which is why a
 late create cannot land there. A model that adds `cleanup` of `__manifest`
 versions must check that again.
@@ -390,10 +421,17 @@ configuration.
 
 `RecordGate` does not use `ObjectStore.tla`. Every step of it is one hold of
 the in-process gate that reads the record and writes it by compare-and-swap,
-so the model has no write that is sent in one step and lands in another. It
+and the model treats that write as one step. That is an abstraction, not a
+fact about the store: a record write whose answer is unclear can land after
+the gate is released, and the model does not show what happens then. It
 leaves out: the actor string and its bound, eviction of old terminal
 records, shutdown and deployment cancels (reason only, no request), the
-settlement-branch walk.
+settlement-branch walk, the `unsettled` ending a deleted graph gives an
+unresolved record, a terminal write the store refuses and the pending ending
+saved for it. `RunEnds` assumes that write is not refused and that something
+reads the record after a displaced run. It promises no settlement: an unresolved publication
+may stay in doubt, so `RunEnds` stops at `unresolved`.
 
 `WriterFence` was last compared with the code at `c77b3876`. `RecordGate`
-was last compared at `288c52e0` (#1605) and its parent `cd0eef46`.
+was last compared at `c77b3876` and, for the `pre` gate, at `cd0eef46`, the
+parent of #1605.
