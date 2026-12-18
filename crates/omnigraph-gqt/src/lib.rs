@@ -508,16 +508,19 @@ async fn run_concurrent_step(
             run.draining_flag(),
         );
         let run = Arc::clone(&run);
-        measure::SESSION.scope(ctx, async move {
+        let scoped = measure::SESSION.scope(ctx, async move {
             let outcome = match run.start_session(index).await {
                 Ok(()) => run_session(observer, session, op, 0).await,
                 Err(aborted) => Err(aborted),
             };
             let script = run.finish_session(index).await;
             (outcome, script)
-        })
+        });
+        #[cfg(tokio_unstable)]
+        let scoped = dst_runner::atomic_lance_cpu(scoped);
+        scoped
     });
-    let results = futures::future::join_all(sessions).await;
+    let results = concurrent::join_in_order(sessions.collect()).await;
     let block = run.end();
     let sessions_evidence: Vec<Value> = step
         .sessions
