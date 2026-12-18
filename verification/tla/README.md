@@ -70,7 +70,8 @@ out.
    failure that a tier leaves out does not count there: a property it alone
    plants is refused. `check.sh` prints each run's peak memory: a CI runner
    has 16 GB for everything, so a configuration that needs more than 12 GB with
-   everystate is marked `ci: manual`, states its measured size, and runs only with
+   everystate, or whose two runs would take the nightly job past its limit, is
+   marked `ci: manual`, states its measured size, and runs only with
    `check.sh --manual`. In CI only TLC checks it, so `ci: manual` together
    with `tlc: skip` is refused.
 
@@ -104,7 +105,7 @@ A configuration is `<Model>/<Model>_<name>.cfg`. Its comment lines:
 | `\* expect: 13 Name` | The action or temporal property `Name` fails |
 | `\* run: simulate num=N seed=S depth=D` | Random simulation with that seed, not enumeration |
 | `\* ci: skip <why>` | Left out of the pull-request tier |
-| `\* ci: manual <why>` | Left out of both everystate tiers: it needs more than 12 GB of a CI runner's 16 GB. `check.sh --manual` runs it, and the nightly job does so with TLC |
+| `\* ci: manual <why>` | Left out of both everystate tiers: it needs more than 12 GB of a CI runner's 16 GB, or is too slow to run twice a night. `check.sh --manual` runs it, and the nightly job does so with TLC |
 | `\* unplanted: Name <why>` | `Name` needs no failing configuration, for the stated reason |
 | `\* only-fails: Name <why>` | `Name` is planted to fail and passes in no configuration, for the stated reason |
 | `\* tlc: skip <why>` | TLC does not check it, for the stated reason |
@@ -179,23 +180,25 @@ Measured on the models of this directory, with the nightly job's four cores
   TLC takes up to 4.8 GB (`WriterFence_live`, 193 s); everystate up to
   9.7 GB (`WriterFence_live`, 77 s). The pull-request tier (everystate alone)
   takes about 5 minutes.
-- One configuration is marked `ci: manual`,
-  `GraphLog_tomb_lossy_digest_3commits`: the nightly job checks it with TLC
-  (`--full --manual --checker tlc`).
-- Every `GraphLog` configuration (40) gives the same result in both checkers, and
-  each of the nine that pass and enumerate has the same number of distinct
+- Two configurations are marked `ci: manual`,
+  `GraphLog_tomb_lossy_digest_3commits` and `GraphLog_tomb_4writers`: the
+  nightly job checks them with TLC (`--full --manual --checker tlc`).
+- Every `GraphLog` configuration (41) gives the same result in both checkers, and
+  each of the ten that pass and enumerate has the same number of distinct
   states: `tomb` 782,070, `tomb_stale` 3,707,574, `tomb_epoch2` 1,937,884,
   `tomb_cold` 2,307,226, `tomb_refresh` 5,350,739, `tomb_resend` 4,135,481,
-  `tomb_lossy_digest` 4,463,809, `tomb_lossy_digest_takeover` 6,977,073 and
+  `tomb_4writers` 16,967,202, `tomb_lossy_digest` 4,463,809,
+  `tomb_lossy_digest_takeover` 6,977,073 and
   `tomb_lossy_digest_3commits` 24,142,823 (the last four have a `VIEW`, so
   their generated counts differ, as above). Every failing configuration fails
   the same property in both. **The one difference between the checkers found
   is `SYMMETRY` with a `VIEW`.**
 - On `GraphLog`, `check.sh --full --checker both` takes 50 minutes on four
   cores (everystate 20 minutes, TLC 30), and the nightly job's second step,
-  `--full --manual --checker tlc`, takes 54 more (TLC again, and 24 minutes
-  for `GraphLog_tomb_lossy_digest_3commits`). With the other two models the
-  nightly job takes about 125 minutes; it stops at 180. TLC takes up to
+  `--full --manual --checker tlc`, takes 79 more (TLC again, 24 minutes for
+  `GraphLog_tomb_lossy_digest_3commits` and 25 for `GraphLog_tomb_4writers`).
+  With the other two models the nightly job takes about 150 minutes; it stops
+  at 180. TLC takes up to
   7.1 GB (the manual configuration, 1,427 s),
   and its slowest run of the full tier is `tomb_lossy_digest_takeover`
   (380 s, 4.6 GB).
@@ -347,6 +350,7 @@ its first violation).
 | `names` | `NoLostAck` fails | epoch in the name alone does not close the lost acknowledgement | 11,161, under 1 s, 0.2 GB |
 | `tomb` | pass | never-vacated positions: the writer properties hold (`NoLostAck`, `FencedNoAck`, `UniqueEpochOwner`, `AckedClaimFences`, `ClaimFromFirstRead`), with replies never lost | 782,070, 41 s, 0.8 GB |
 | `tomb_stale` | pass, nightly | `tomb` with a collector that acts on a bound it read earlier | 3,707,574, 183 s, 2.1 GB |
+| `tomb_4writers` | pass, manual | `tomb` with four writers and three operations for each instead of four: the writer properties hold with a collector and one takeover. Four writers because a published bug in another log on object storage appeared only at four; no property failed here. The nightly job checks it with TLC (10.6 GB, 1,518 s) | 16,967,202, 1,644 s, 8.4 GB |
 | `tomb_epoch2` | pass, nightly | `tomb` with two takeovers: a writer displaces a writer that holds an epoch | 1,937,884, 101 s, 2.0 GB |
 | `tomb_epoch2_reread` | `ClaimFromFirstRead` fails | a claim that lost its race reads the epoch again on its retry and takes the winner's place. The writer-epoch-fence RFC refuses that retry; the code keeps the epoch its first attempt read | 1,260, under 1 s, 0.1 GB |
 | `tomb_cold` | pass | the cold reader under tombstones: `ColdFoldExact` and `ColdMonotone` hold over the whole space of the reader bounds. A reader that meets a tombstone gives that attempt up; no configuration checks that a later attempt succeeds | 2,307,226, 62 s, 1.1 GB |
@@ -429,7 +433,11 @@ What each property does not show:
 It leaves out: the tables and the flush to them (a checkpoint only moves a
 bound), group commit (one record for each entry), the carried limit, more than
 one branch, forks, schema changes, and the name-probe search (a reader lists
-names). Its bounds are small. The writer configurations have three writers, at
+names). Its bounds are small. Four writers are checked once (`tomb_4writers`),
+without lost replies and without readers: with four operations for each
+writer everystate ran a 64 GB box out of memory, and four writers with lost
+replies (the bounds of `tomb_lossy_digest_takeover`, two operations each)
+passed 48 GB and was stopped, so neither is checked in. The other writer configurations have three writers, at
 most three commits and five positions (six in `floor_noClaimCheck` and
 `probe_refusedAck`), and one takeover (two in `tomb_epoch2`,
 `tomb_epoch2_reread` and `probe_secondEpoch`); `probe_holeAfterGc` and
