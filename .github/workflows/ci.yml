@@ -100,8 +100,12 @@ jobs:
           for path in "${changed[@]}"; do
             case "$path" in
               docs/user/queries/catalogue.md) run_full_ci=true ;;
-              docs/*.md|docs/*.mdx|docs/*.rst|docs/*.adoc|changelog.d/*.md|changelog.d/release.json) ;;
-              README.md|AGENTS.md|CLAUDE.md|CHANGELOG.md|CONTRIBUTING.md|CODE_OF_CONDUCT.md) ;;
+              # The documented query texts (a guide's `gq` blocks, the README's) are
+              # parsed by GQT's query corpus test, which `run_gqt` runs.
+              docs/rfcs/*|docs/releases/*) ;;
+              docs/*.md|README.md) run_gqt=true ;;
+              docs/*.mdx|docs/*.rst|docs/*.adoc|changelog.d/*.md|changelog.d/release.json) ;;
+              AGENTS.md|CLAUDE.md|CHANGELOG.md|CONTRIBUTING.md|CODE_OF_CONDUCT.md) ;;
               LICENSE|LICENSE.md) ;;
               crates/omnigraph-gqt/cases/*.gqt) run_gqt=true ;;
               Dockerfile|.dockerignore|docker/*|deploy/*) run_deployment=true ;;
@@ -860,6 +864,149 @@ jobs:
       - name: Storage and cluster lib tests
         run: cargo test --locked --no-fail-fast -p omnigraph-storage -p omnigraph-cluster --lib
 
+  cross_version:
+    name: Cross-Version Comparison
+    needs: classify_changes
+    # Runs wherever GQT runs (engine input or the `.gqt` corpus), since its
+    # input is the corpus and the engine both.
+    if: needs.classify_changes.outputs.run_gqt == 'true'
+    runs-on: ubuntu-latest
+    # Select the CLI and GQT together on both sides so Cargo can reuse
+    # dependencies across versions. Run both integration suites in one
+    # invocation too: separate selections rebuild DataFusion and Lance.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_MIN_STACK: 16777216
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libprotobuf-dev mold
+
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - name: Cache Rust build data
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: |
+            . -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
+        with:
+          version: "v0.16.0"
+
+      - name: Check the cross-version comparator
+        run: python3 scripts/cross-version.py --self-test
+
+      # The GQ 2 side: the GQT runner of the merge base with main that
+      # the GQ 3 break was measured against. Keep it immutable: the GQ 2
+      # engine is what every case is compared with, and a moving reference
+      # would compare GQ 3 with itself (docs/dev/test-ownership.md, Cross-version
+      # comparison).
+      - name: Build the GQ 2 GQT runner and CLI
+        run: |
+          set -euo pipefail
+          GQ_2_SOURCE_COMMIT="$(cat .github/gq-2-commit)"
+          gq2_source="$RUNNER_TEMP/omnigraph-gq-2"
+          gq2_bin="$RUNNER_TEMP/omnigraph-gqt-gq-2"
+          gq2_cli="$RUNNER_TEMP/omnigraph-gq-2-cli"
+          git fetch --no-tags --depth=1 origin "$GQ_2_SOURCE_COMMIT"
+          git worktree add --detach "$gq2_source" "$GQ_2_SOURCE_COMMIT"
+          test "$(git -C "$gq2_source" rev-parse HEAD)" = "$GQ_2_SOURCE_COMMIT"
+          # Run inside the predecessor checkout so its workspace configuration
+          # (the `tokio_unstable` cfg the simulation needs) applies.
+          (cd "$gq2_source" && cargo build --locked \
+            --package omnigraph-gqt \
+            --package omnigraph-cli \
+            --bin omnigraph-gqt \
+            --bin omnigraph \
+            --target-dir "$GITHUB_WORKSPACE/target")
+          cp "$GITHUB_WORKSPACE/target/debug/omnigraph-gqt" "$gq2_bin"
+          cp "$GITHUB_WORKSPACE/target/debug/omnigraph" "$gq2_cli"
+          test -x "$gq2_bin"
+          test -x "$gq2_cli"
+          # The two commits' path packages share names and versions; remove
+          # both identities before the current runner links.
+          cargo clean --workspace --locked \
+            --manifest-path "$gq2_source/Cargo.toml" \
+            --target-dir "$GITHUB_WORKSPACE/target"
+          cargo clean --workspace --locked \
+            --target-dir "$GITHUB_WORKSPACE/target"
+          {
+            echo "GQ_2_SOURCE_COMMIT=$GQ_2_SOURCE_COMMIT"
+            echo "OMNIGRAPH_GQ_2_GQT_BIN=$gq2_bin"
+            echo "OMNIGRAPH_GQ_2_BIN=$gq2_cli"
+            echo "OMNIGRAPH_GQ_2_TREE=$gq2_source"
+          } >> "$GITHUB_ENV"
+
+      - name: Build the current GQT runner and CLI
+        run: |
+          cargo build --locked -p omnigraph-cli -p omnigraph-gqt \
+            --bin omnigraph-gqt --bin omnigraph
+
+      - name: Compare every case both versions hold
+        run: |
+          set -euo pipefail
+          python3 scripts/cross-version.py run \
+            --gq-2-runner "$OMNIGRAPH_GQ_2_GQT_BIN" \
+            --current-runner target/debug/omnigraph-gqt \
+            --base-ref "$GQ_2_SOURCE_COMMIT" \
+            --work "$RUNNER_TEMP/cross-version" \
+            --jobs "$(nproc)"
+
+      # A second pass under `--measure`: store requests are deterministic
+      # under the simulation, so a step whose requests rose is a difference
+      # the table must name. Its own pass, since the measure ledger moves a
+      # concurrent block's park points.
+      - name: Compare every paired step's store requests
+        run: |
+          set -euo pipefail
+          python3 scripts/cross-version.py run \
+            --gq-2-runner "$OMNIGRAPH_GQ_2_GQT_BIN" \
+            --current-runner target/debug/omnigraph-gqt \
+            --base-ref "$GQ_2_SOURCE_COMMIT" \
+            --work "$RUNNER_TEMP/cross-version-measure" \
+            --jobs "$(nproc)" \
+            --measure
+
+      - name: Check GQ 2 rollback, generated reads and migration suggestions
+        env:
+          OMNIGRAPH_REQUIRE_GQ_2: '1'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/two-versions.log"
+          cargo test --locked -p omnigraph-cli -p omnigraph-gqt --test integration -- \
+            gq_compat:: law_two_versions:: fix_gq_2:: --nocapture 2>&1 | tee "$log"
+          grep -F "test gq_compat::gq_2_names_every_one_way_schema_construct ... ok" "$log"
+          grep -F "test gq_compat::gq_2_full_text_rebuild_is_undone_by_the_predecessor ... ok" "$log"
+          grep -F "test law_two_versions::gq_2_and_gq_3_answer_generated_reads_alike ... ok" "$log"
+          grep -F "test fix_gq_2::printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite ... ok" "$log"
+
+      - name: Retain the cross-version report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cross-version-report
+          path: |
+            ${{ runner.temp }}/cross-version/report.json
+            ${{ runner.temp }}/cross-version-measure/report.json
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+
   test_aws_feature:
     name: Test omnigraph-server --features aws
     needs: classify_changes
@@ -1501,7 +1648,7 @@ jobs:
   # only where the job's own `if:` was false (docs/dev/branch-protection.md).
   ci_gate:
     name: CI Gate
-    needs: [classify_changes, check_agents_md, workflow_action_pins, cargo_deny, graph_vocabulary_guard, fmt, lint, test, test_aws_feature]
+    needs: [classify_changes, check_agents_md, workflow_action_pins, cargo_deny, graph_vocabulary_guard, fmt, lint, test, cross_version, test_aws_feature]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1518,4 +1665,5 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_REF: ${{ github.ref }}
           RUN_FULL_CI: ${{ needs.classify_changes.outputs.run_full_ci }}
+          RUN_GQT: ${{ needs.classify_changes.outputs.run_gqt }}
         run: python3 scripts/ci_gate.py

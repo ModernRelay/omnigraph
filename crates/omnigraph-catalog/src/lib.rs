@@ -53,8 +53,6 @@ pub mod migrations;
 pub mod namespace;
 pub mod publisher;
 pub mod publisher_seam;
-#[cfg(feature = "test-util")]
-pub mod read_executor;
 pub mod retention;
 pub mod state;
 pub mod unattached;
@@ -416,7 +414,7 @@ impl SnapshotScanner {
     }
 
     pub async fn try_into_stream(&self) -> Result<DatasetRecordBatchStream> {
-        crate::dataset_index::validate_full_text_scan(&self.dataset, &self.scanner, None).await?;
+        crate::dataset_index::validate_full_text_scan(&self.dataset, &self.scanner).await?;
         self.scanner
             .try_into_stream()
             .await
@@ -440,7 +438,7 @@ impl SnapshotDataset {
         if let Some(filter) = &filter {
             let mut scanner = self.dataset.scan();
             scanner.filter(filter).map_err(OmniError::storage)?;
-            crate::dataset_index::validate_full_text_scan(&self.dataset, &scanner, None).await?;
+            crate::dataset_index::validate_full_text_scan(&self.dataset, &scanner).await?;
         }
         self.dataset
             .count_rows(filter)
@@ -603,6 +601,17 @@ impl Snapshot {
         self.schema_contract.as_ref()
     }
 
+    /// Whether the schema accepted at this snapshot can be read: it carries
+    /// a contract head, and a commit record names the content behind it.
+    pub fn records_schema(&self) -> bool {
+        self.schema_contract.is_some()
+            && !matches!(self.contract_source, ContractSource::Archive(None))
+    }
+
+    /// The branch rows of this snapshot's own pinned manifest version: every
+    /// live branch on a main-bound snapshot, the surface the tests and the DST
+    /// assert over; empty on a branch-bound snapshot, whose coordinator's main
+    /// is a copy as of its last refresh (RFC "Branch existence in the catalog").
     pub fn branch_rows(&self) -> &BranchRows {
         &self.branch_rows
     }

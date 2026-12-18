@@ -29,7 +29,7 @@ Each listed version has [captured writer output](specimens) and a test in the ow
 | `graph.branch_entry` | `omnigraph-catalog` | Nested `__manifest config omnigraph.branch.* and omnigraph.tombstone` | first pipe-delimited field, except retired marker - | Immutable | 1 |
 | `graph.candidate_property` | `omnigraph-catalog` | Nested `omnigraph.unpublished_graph_commit` | JSON `version` | Immutable | 1, 2 |
 | `graph.catalog` | `omnigraph-catalog` | Graph `__manifest/` | Metadata `omnigraph:internal_schema_version` | Immutable | 20 |
-| `graph.fts_compat` | `omnigraph-core` | Graph `_indices/<uuid>/omnigraph_fts_compat.json` | JSON `format_version` | Derived | 1 |
+| `graph.fts_compat` | `omnigraph-core` | Graph `_indices/<uuid>/omnigraph_fts_compat.json` | JSON `format_version` | Derived | 2 |
 | `graph.init_claim` | `omnigraph-engine` | Graph `__init_claim.json` | JSON `version` | Rewritten | 1, 3 |
 | `graph.insert_absence` | `omnigraph-engine` | Nested `omnigraph.insert_absence` | transaction property vN | Immutable | 1 |
 | `graph.merge_input_tag` | `omnigraph-core` | Graph `__manifest/_refs/tags/<name>.json` | Prefix `__omnigraph_merge_input_v1_` | Rewritten | 1 |
@@ -41,10 +41,10 @@ Each listed version has [captured writer output](specimens) and a test in the ow
 | `graph.schema_identity` | `omnigraph-engine` | Nested `schema contract identity` | schema_identity_version | Immutable | 2 |
 | `graph.schema_ir` | `omnigraph-compiler` | Nested `schema contract IR` | JSON `ir_version` | Immutable | 5 |
 | `graph.traversal_index` | `omnigraph-engine` | Graph `__graph_index/csr-current.bin` | `OGCSRIDX` then u32 | Derived | 3 |
-| `plan.bound` | `omnigraph-planner` | Artifact `saved bound plan` | JSON `bound_plan_version` | Immutable | 11 |
+| `plan.bound` | `omnigraph-planner` | Artifact `saved bound plan` | JSON `bound_plan_version` | Immutable | 19 |
 | `plan.replay` | `omnigraph-planner` | Artifact `replay envelope` | JSON `replay_version` | Immutable | 1 |
-| `plan.rules` | `omnigraph-planner` | Nested `plan.replay` | JSON `rules_version` | Immutable | 2 |
-| `plan.semantics` | `omnigraph-planner` | Nested `plan.replay` | JSON `semantics_version` | Immutable | 4 |
+| `plan.rules` | `omnigraph-planner` | Nested `plan.replay` | JSON `rules_version` | Immutable | 3 |
+| `plan.semantics` | `omnigraph-planner` | Nested `plan.replay` | JSON `semantics_version` | Immutable | 5 |
 
 ## Operations
 
@@ -116,8 +116,8 @@ A dash means the operation does no such I/O.
 | `graph.catalog` | create | — | 20 |
 | `graph.catalog` | open | 20 | — |
 | `graph.catalog` | publish | 20 | 20 |
-| `graph.fts_compat` | build | — | 1 |
-| `graph.fts_compat` | verify | 1 | — |
+| `graph.fts_compat` | build | — | 2 |
+| `graph.fts_compat` | verify | 2 | — |
 | `graph.init_claim` | match claim | 3 | — |
 | `graph.init_claim` | prepared creation | — | 3 |
 | `graph.init_claim` | standalone init | — | 1 |
@@ -148,11 +148,11 @@ A dash means the operation does no such I/O.
 | `graph.schema_ir` | validate | 5 | — |
 | `graph.traversal_index` | load | 3 | — |
 | `graph.traversal_index` | optimize | — | 3 |
-| `plan.bound` | load | 11 | — |
-| `plan.bound` | save | — | 11 |
+| `plan.bound` | load | 19 | — |
+| `plan.bound` | save | — | 19 |
 | `plan.replay` | replay | 1 | — |
 | `plan.replay` | save | — | 1 |
-| `plan.rules` | replay | 2 | — |
-| `plan.rules` | save | — | 2 |
-| `plan.semantics` | replay | 4 | — |
-| `plan.semantics` | save | — | 4 |
+| `plan.rules` | replay | 3 | — |
+| `plan.rules` | save | — | 3 |
+| `plan.semantics` | replay | 5 | — |
+| `plan.semantics` | save | — | 5 |

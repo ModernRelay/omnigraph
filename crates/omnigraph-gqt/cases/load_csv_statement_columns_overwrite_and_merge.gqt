@@ -1,6 +1,6 @@
 # issue: none
 # notes: Without a header, `columns (…)` names the properties by position and the delimiter
-# notes: defaults to a comma; `mode replace` writes a whole row by `@key`, an empty field stores null,
+# notes: defaults to a comma; `mode replace` writes the whole row by the `@key`, an empty field stores null,
 # notes: a key repeated inside one file is refused by the `@unique` check, and `mode overwrite`
 # notes: replaces the whole type.
 
@@ -29,7 +29,7 @@ edge Link: Person -> Person {
 3,carol,52
 
 --- mutate
-load csv "people.csv" into node:Person mode append columns (id, name, age)
+load csv "people.csv" into node:Person mode insert columns (id, name, age)
 
 --- expect ok
 
@@ -16563,8 +16563,8 @@ load csv "cross_batch_edge_duplicate.csv" into edge:Link mode overwrite header
 
 --- query
 query unchanged_after_cross_batch_edge_duplicate() {
-    match { $a: Person $a $e:link $b }
-    return { count($e.key) as n }
+    match { $a: Person, $a $e:link $b }
+    return { count($e.key) as $n }
 }
 
 --- expect unordered

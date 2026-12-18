@@ -38,6 +38,12 @@ pub(crate) async fn execute_query_lint(
     query_path: &PathBuf,
 ) -> Result<QueryLintOutput> {
     let resolved_query_path = resolve_query_path(Some(query_path), None)?;
+    if resolved_query_path.is_dir() {
+        color_eyre::eyre::bail!(
+            "`{}` is a directory. Lint checks one `.gq` file.",
+            resolved_query_path.display()
+        );
+    }
     let query_source = fs::read_to_string(&resolved_query_path)?;
     let query_path = resolved_query_path.to_string_lossy().into_owned();
 

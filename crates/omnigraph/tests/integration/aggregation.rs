@@ -171,12 +171,9 @@ async fn inline_count_with_no_friends() {
     // But Alice(2) and Bob(1) do. Verify the count matches.
     let queries = r#"
 query fc() {
-    match {
-        $p: Person
-        $p knows $f
-    }
-    return { $p.name, count($f) as friends }
-    order { friends desc }
+    match { $p: Person, $p knows $f }
+    return { $p.name, count($f) as $friends }
+    order { $friends desc }
 }
 "#;
     let result = query_main(&db, queries, "fc", &ParamMap::new())
@@ -202,7 +199,7 @@ async fn inline_global_count_empty() {
     let queries = r#"
 query tc() {
     match { $p: Person }
-    return { count($p) as total }
+    return { count($p) as $total }
 }
 "#;
     let result = query_main(&db, queries, "tc", &ParamMap::new())
@@ -228,8 +225,8 @@ async fn inline_min_max_string() {
 query name_range() {
     match { $p: Person }
     return {
-        min($p.name) as first_name
-        max($p.name) as last_name
+        min($p.name) as $first_name,
+        max($p.name) as $last_name
     }
 }
 "#;
@@ -263,12 +260,8 @@ async fn inline_multi_hop_aggregate() {
     // Friends of friends count per person
     let queries = r#"
 query fof_counts($name: String) {
-    match {
-        $p: Person { name: $name }
-        $p knows $mid
-        $mid knows $fof
-    }
-    return { $p.name, count($fof) as fof_count }
+    match { $p: Person, $p knows $mid, $mid knows $fof, $p.name = $name }
+    return { $p.name, count($fof) as $fof_count }
 }
 "#;
     // Alice → Bob, Charlie. Bob → Diana. Charlie → nobody.

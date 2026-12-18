@@ -69,7 +69,7 @@ branch merge w2 into main
 --- expect ok
 
 --- query
-query after_merge() { match { $c: Chunk } return { count($c) as n } }
+query after_merge() { match { $c: Chunk } return { count($c) as $n } }
 --- expect unordered
 {"n": 4}
 --- expect shape

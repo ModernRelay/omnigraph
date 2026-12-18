@@ -106,7 +106,7 @@ struct EmbedSpec {
 #[derive(Debug, Clone)]
 struct EmbedTypeSpec {
     target: String,
-    /// The property the target's `@embed("…")` names. Its value is the text
+    /// The property the target's `@embed(…)` names. Its value is the text
     /// embedded.
     source: String,
 }
@@ -141,7 +141,7 @@ impl TryFrom<RawEmbedSpec> for EmbedSpec {
                 )),
                 fields => Err(format!(
                     "embedding spec for type '{type_name}' must name exactly one field, the \
-                     source property its `@embed(\"…\")` declares, found {fields:?}"
+                     source property its `@embed(…)` declares, found {fields:?}"
                 )),
             })
             .collect::<Result<_, _>>()?;
@@ -552,7 +552,7 @@ fn render_value(value: &Value) -> String {
     }
 }
 
-/// The text an `@embed("source")` vector embeds: the source value exactly as
+/// The text an `@embed(source)` vector embeds: the source value exactly as
 /// stored, with no type name, field label or trimming. A text
 /// `nearest($v, $q)` embeds `$q` the same way, so a record whose source equals
 /// the query text embeds the same input. `None` when the source is absent,

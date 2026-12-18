@@ -7,7 +7,7 @@ environments:
   - target: omnigraph-engine
     storage: local-filesystem
 
---- load generate: v1 seed: 0 mode: append
+--- load generate: v1 seed: 0 mode: insert
 tables:
   - kind: node
     name: Item
@@ -22,7 +22,7 @@ tables:
 --- query branch: main
 query items() {
     match { $i: Item }
-    return { $i.key as key, $i.val as val }
+    return { $i.key as $key, $i.val as $val }
 }
 --- expect unordered
 {"key":"a","val":1}

@@ -1,5 +1,5 @@
 # issue: none
-# notes: Generated append and keyed replace loads preserve values and branch isolation across restart.
+# notes: Generated insert and replace loads preserve branch isolation. A sparse upsert survives restart.
 # notes: A sparse write keeps the branch value across a second restart (issue 1278).
 
 --- runner
@@ -44,7 +44,7 @@ tables:
       embedding: {kind: vector, dimensions: 3}
 --- expect ok
 
---- load generate: v1 seed: 42 mode: append branch: work
+--- load generate: v1 seed: 42 mode: insert branch: work
 tables:
   - kind: node
     name: Person
@@ -97,7 +97,7 @@ query patched() { match { $p: Person { name: "person-001" } } return { $p.val, $
 p.val: I64
 p.bucket: I64
 
---- load generate: v1 seed: 42 mode: append branch: absent
+--- load generate: v1 seed: 42 mode: insert branch: absent
 tables:
   - kind: node
     name: Person

@@ -149,7 +149,7 @@ load csv "items.csv" into node:Item mode overwrite header
 load executed: partitions 2 rows 100
 
 --- query
-query replaced() { match { $i: Item } return { count($i) as n } }
+query replaced() { match { $i: Item } return { count($i) as $n } }
 --- expect unordered
 {"n": 100}
 --- expect shape

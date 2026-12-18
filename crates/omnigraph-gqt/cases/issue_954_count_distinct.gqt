@@ -50,12 +50,8 @@ edge LikesComment: Person -> Comment
 
 --- query
 query likes_counted() {
-    match {
-        $p: Person { slug: "raf" }
-        $c commentHasCreator $p
-        $p2 likesComment $c
-    }
-    return { count($p2) as likes }
+    match { $p: Person, $c commentHasCreator $p, $p2 likesComment $c, $p.slug = "raf" }
+    return { count($p2) as $likes }
 }
 
 --- expect unordered
@@ -66,12 +62,8 @@ likes: I64
 
 --- query
 query likers_counted() {
-    match {
-        $p: Person { slug: "raf" }
-        $c commentHasCreator $p
-        $p2 likesComment $c
-    }
-    return { count(distinct $p2) as likers }
+    match { $p: Person, $c commentHasCreator $p, $p2 likesComment $c, $p.slug = "raf" }
+    return { count(distinct $p2) as $likers }
 }
 
 --- expect unordered
@@ -82,12 +74,8 @@ likers: I64
 
 --- query
 query names_counted() {
-    match {
-        $p: Person { slug: "raf" }
-        $c commentHasCreator $p
-        $p2 likesComment $c
-    }
-    return { count($p2.name) as names, count(distinct $p2.name) as distinct_names }
+    match { $p: Person, $c commentHasCreator $p, $p2 likesComment $c, $p.slug = "raf" }
+    return { count($p2.name) as $names, count(distinct $p2.name) as $distinct_names }
 }
 
 --- expect unordered
@@ -99,12 +87,8 @@ distinct_names: I64
 
 --- query
 query nulls_not_counted() {
-    match {
-        $p: Person { slug: "raf" }
-        $c commentHasCreator $p
-        $p2 likesComment $c
-    }
-    return { count($p2.city) as cities, count(distinct $p2.city) as distinct_cities }
+    match { $p: Person, $c commentHasCreator $p, $p2 likesComment $c, $p.slug = "raf" }
+    return { count($p2.city) as $cities, count(distinct $p2.city) as $distinct_cities }
 }
 
 --- expect unordered
@@ -116,12 +100,8 @@ distinct_cities: I64
 
 --- query
 query comments_liked_per_city() {
-    match {
-        $p: Person { slug: "raf" }
-        $c commentHasCreator $p
-        $p2 likesComment $c
-    }
-    return { $p2.city as city, count(distinct $c) as comments, count($c) as likes }
+    match { $p: Person, $c commentHasCreator $p, $p2 likesComment $c, $p.slug = "raf" }
+    return { $p2.city as $city, count(distinct $c) as $comments, count($c) as $likes }
     order { count(distinct $c) desc }
 }
 
@@ -136,15 +116,11 @@ likes: I64
 
 --- query
 query distinct_names_ordered() {
-    match {
-        $p: Person { slug: "raf" }
-        $c commentHasCreator $p
-        $p2 likesComment $c
-    }
+    match { $p: Person, $c commentHasCreator $p, $p2 likesComment $c, $p.slug = "raf" }
     return {
-        $c.length as length,
-        count(distinct $p2.name) as names,
-        count($p2.name) as likes
+        $c.length as $length,
+        count(distinct $p2.name) as $names,
+        count($p2.name) as $likes
     }
     order { count(distinct $p2.name) desc }
     limit 1
@@ -160,15 +136,11 @@ likes: I64
 
 --- query
 query ordinary_names_ordered() {
-    match {
-        $p: Person { slug: "raf" }
-        $c commentHasCreator $p
-        $p2 likesComment $c
-    }
+    match { $p: Person, $c commentHasCreator $p, $p2 likesComment $c, $p.slug = "raf" }
     return {
-        $c.length as length,
-        count(distinct $p2.name) as names,
-        count($p2.name) as likes
+        $c.length as $length,
+        count(distinct $p2.name) as $names,
+        count($p2.name) as $likes
     }
     order { count($p2.name) desc }
     limit 1
@@ -185,7 +157,7 @@ likes: I64
 --- query
 query every_person_once() {
     match { $p: Person }
-    return { count(distinct $p) as people }
+    return { count(distinct $p) as $people }
 }
 
 --- expect unordered
@@ -196,11 +168,8 @@ people: I64
 
 --- query
 query nothing_matched() {
-    match {
-        $p: Person { slug: "nobody" }
-        $c commentHasCreator $p
-    }
-    return { count(distinct $c) as comments }
+    match { $p: Person, $c commentHasCreator $p, $p.slug = "nobody" }
+    return { count(distinct $c) as $comments }
 }
 
 --- expect unordered
@@ -212,15 +181,15 @@ comments: I64
 --- query
 query distinct_under_sum() {
     match { $p: Person }
-    return { sum(distinct $p.age) as total }
+    return { sum(distinct $p.age) as $total }
 }
 
---- expect error: `distinct` applies only to `count`
+--- expect error: T57: distinct applies only to count and collect
 
 --- query
 query distinct_return_over_distinct_count() {
     match { $p: Person }
-    return distinct { count(distinct $p) as people }
+    return distinct { count(distinct $p) as $people }
 }
 
---- expect error: `distinct` on an aggregated return
+--- expect error: T56: `return distinct` does not apply to an aggregated return

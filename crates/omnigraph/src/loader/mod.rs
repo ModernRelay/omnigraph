@@ -24,7 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value as JsonValue;
 
 use omnigraph_compiler::ir::{DeltaClass, LoadCheck, WriteKind, lower_load};
-use omnigraph_compiler::query::ast::{LoadStmt, LoadTarget};
+use omnigraph_compiler::query::file::{LoadStmt, LoadTarget};
 use omnigraph_planner::{
     BoundPlan, CommittedSide, Decision, MemorySource, Operation, RouteOverride, Side, SideId,
     TableRef, ValueTable, route,
@@ -250,7 +250,7 @@ pub struct LoadExecuted {
     pub source_bytes: u64,
     /// One entry per node of the executed plan in post-order, the source
     /// first, read from the node's operator after the plan ran; empty for a
-    /// load the engine did not run (append, replace and upsert).
+    /// load the engine did not run (insert, replace and upsert).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<LoadOperatorExecuted>,
 }
@@ -326,7 +326,7 @@ pub struct IngestResult {
 }
 
 /// The same write intent for JSON loads and GQ CSV statements.
-pub use omnigraph_compiler::query::ast::LoadStmtMode as LoadMode;
+pub use omnigraph_compiler::query::file::{LoadStmtMode as LoadMode, removed_mode_message};
 
 pub mod csv;
 mod input;
@@ -361,7 +361,7 @@ enum LoadAttemptInput<'a> {
 struct CsvInput {
     bytes: Arc<csv::CsvBytes>,
     source_max_bytes: u64,
-    source_charge: Arc<crate::engine::LoadCharge>,
+    source_charge: Arc<crate::engine::PoolCharge>,
     capture: tokio::sync::OnceCell<CapturedSource>,
 }
 
@@ -1195,7 +1195,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
         ..KeyedInputBudget::default()
     };
     // Strict syntax is independent of the keyed-write transaction ceiling.
-    // Append, replace and upsert route through the bounded keyed adapter; Overwrite stages a
+    // Insert, replace and upsert route through the bounded keyed adapter; Overwrite stages a
     // Lance replacement transaction and must retain the bulk-replacement
     // contract. Strict normalization still preflights its Arrow allocation.
     let bounded_keyed_input = mode != LoadMode::Overwrite;
@@ -1423,10 +1423,10 @@ async fn load_jsonl_reader_once<R: BufRead>(
     let mut staging = MutationStaging::new(write_budget);
     let pending_mode = match mode {
         LoadMode::Replace | LoadMode::Upsert => PendingMode::Upsert,
-        // Append mode is a strict exact-id insert. Every physical graph table
+        // Insert mode is a strict exact-id insert. Every physical graph table
         // has `id` as its Lance PK in format v6, including edges and node types
         // without a user-declared @key; no keyed table has an Append side door.
-        LoadMode::Append => PendingMode::StrictInsert,
+        LoadMode::Insert => PendingMode::StrictInsert,
         LoadMode::Overwrite => PendingMode::Overwrite,
     };
     // Map LoadMode to the early table-version policy. Keyed modes may stage
@@ -1435,7 +1435,7 @@ async fn load_jsonl_reader_once<R: BufRead>(
     // Overwrite keeps the strict early check because it replaces the image; its
     // later branch-wide mismatch surfaces `ReadSetChanged` without replay.
     let load_op_kind = match mode {
-        LoadMode::Append => crate::db::MutationOpKind::Insert,
+        LoadMode::Insert => crate::db::MutationOpKind::Insert,
         LoadMode::Replace | LoadMode::Upsert => crate::db::MutationOpKind::Merge,
         LoadMode::Overwrite => crate::db::MutationOpKind::SchemaRewrite,
     };
@@ -4391,52 +4391,18 @@ fn generate_id() -> String {
 }
 
 pub(crate) fn parse_date32_literal(value: &str) -> Result<i32> {
-    omnigraph_compiler::check_date_literal(value).map_err(OmniError::manifest)?;
-    cast_date32_literal(value)
+    omnigraph_compiler::date_literal_days(value).map_err(OmniError::manifest)
 }
 
 /// The bare arrow `Utf8 -> Date32` cast, time-bearing strings read as their UTC day.
 /// `parse_date32_literal` fronts it with the check; the legacy explicit-id compare
 /// calls it bare, since old writers derived those ids through this very cast.
 fn cast_date32_literal(value: &str) -> Result<i32> {
-    let raw: Arc<dyn Array> = Arc::new(StringArray::from(vec![Some(value)]));
-    let casted = arrow_cast::cast::cast(raw.as_ref(), &DataType::Date32)
-        .map_err(|e| OmniError::manifest(format!("invalid Date literal '{}': {}", value, e)))?;
-    let out = casted
-        .as_any()
-        .downcast_ref::<Date32Array>()
-        .ok_or_else(|| OmniError::manifest("Date32 cast produced unexpected array"))?;
-    if out.is_null(0) {
-        return Err(OmniError::manifest(format!(
-            "invalid Date literal '{}'",
-            value
-        )));
-    }
-    Ok(out.value(0))
+    omnigraph_compiler::cast_date_literal_days(value).map_err(OmniError::manifest)
 }
 
 pub(crate) fn parse_date64_literal(value: &str) -> Result<i64> {
-    if value.starts_with(['+', '-']) {
-        return ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S"]
-            .iter()
-            .find_map(|format| chrono::NaiveDateTime::parse_from_str(value, format).ok())
-            .map(|datetime| datetime.and_utc().timestamp_millis())
-            .ok_or_else(|| OmniError::manifest(format!("invalid DateTime literal '{value}'")));
-    }
-    let raw: Arc<dyn Array> = Arc::new(StringArray::from(vec![Some(value)]));
-    let casted = arrow_cast::cast::cast(raw.as_ref(), &DataType::Date64)
-        .map_err(|e| OmniError::manifest(format!("invalid DateTime literal '{}': {}", value, e)))?;
-    let out = casted
-        .as_any()
-        .downcast_ref::<Date64Array>()
-        .ok_or_else(|| OmniError::manifest("Date64 cast produced unexpected array"))?;
-    if out.is_null(0) {
-        return Err(OmniError::manifest(format!(
-            "invalid DateTime literal '{}'",
-            value
-        )));
-    }
-    Ok(out.value(0))
+    omnigraph_compiler::datetime_literal_millis(value).map_err(OmniError::manifest)
 }
 
 // ─── Value constraint validation ─────────────────────────────────────────────
@@ -4649,6 +4615,56 @@ pub(crate) fn enum_constraint_failures(
                     .map(|row| (row, invalid(str_col.value(row))))
             };
             found.map(|(row, error)| (index, row, error))
+        })
+        .collect()
+}
+
+/// Every vector property of `distances` whose declared distance leaves a
+/// zero vector undefined (`cosine`) with a zero vector in `batch`: one entry
+/// per property, the properties ordered by name, the property's index in that
+/// order, its first offending row and the refusal. A null is not a vector and
+/// passes.
+pub(crate) fn zero_vector_failures(
+    batch: &RecordBatch,
+    distances: &HashMap<String, omnigraph_compiler::schema::vector::VectorDistance>,
+    type_name: &str,
+) -> Vec<(usize, usize, OmniError)> {
+    use arrow_array::{Array, FixedSizeListArray, Float32Array};
+
+    let mut refusing: Vec<_> = distances
+        .iter()
+        .filter(|(_, distance)| distance.refuses_zero_vector())
+        .collect();
+    refusing.sort_by(|a, b| a.0.cmp(b.0));
+    refusing
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, (property, distance))| {
+            let vectors = batch
+                .column_by_name(property)?
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()?;
+            let values = vectors.values().as_any().downcast_ref::<Float32Array>()?;
+            let width = usize::try_from(vectors.value_length()).ok()?;
+            (0..vectors.len())
+                .filter(|&row| !vectors.is_null(row))
+                .find(|&row| {
+                    let start = vectors.value_offset(row) as usize;
+                    omnigraph_compiler::schema::vector::is_zero_vector(
+                        &values.values()[start..start + width],
+                    )
+                })
+                .map(|row| {
+                    (
+                        index,
+                        row,
+                        OmniError::manifest(format!(
+                            "{type_name}.{property} declares the {distance} distance, which \
+                             a zero vector leaves undefined; store a vector with a component \
+                             that is not zero, or null"
+                        )),
+                    )
+                })
         })
         .collect()
 }
@@ -5588,7 +5604,7 @@ edge WorksAt: Person -> Company
         );
 
         let result = db
-            .load_graph_batch("main", input, LoadMode::Append)
+            .load_graph_batch("main", input, LoadMode::Insert)
             .await
             .unwrap();
         assert_eq!(result.nodes_loaded["Person"], 2);
@@ -5637,7 +5653,7 @@ node Doc {
             .load_graph_batch(
                 "main",
                 r#"{"type":"Doc","data":{"slug":"doc-1","body":"hello"}}"#,
-                LoadMode::Append,
+                LoadMode::Insert,
             )
             .await
             .expect("a nullable @embed target may remain null");
@@ -5742,7 +5758,7 @@ node Doc {
         let before = db.snapshot().await;
         for (case, input, expected) in cases {
             let error = db
-                .load_graph_batch("main", input, LoadMode::Append)
+                .load_graph_batch("main", input, LoadMode::Insert)
                 .await
                 .expect_err(case);
             assert!(error.to_string().contains(expected), "{case}: {error}");
@@ -5962,7 +5978,7 @@ node Doc {
         let batch2 = r#"{"type": "Person", "data": {"name": "Bob", "age": 25}}"#;
 
         db.load_jsonl(batch1, LoadMode::Overwrite).await.unwrap();
-        db.load_jsonl(batch2, LoadMode::Append).await.unwrap();
+        db.load_jsonl(batch2, LoadMode::Insert).await.unwrap();
 
         let snap = db.snapshot().await;
         let person_ds = snap.open_dataset("node:Person").await.unwrap();
@@ -6069,7 +6085,7 @@ node Doc {
 
     #[tokio::test]
     #[allow(deprecated)]
-    async fn test_ingest_existing_branch_ignores_from_and_replaces_data() {
+    async fn test_ingest_existing_branch_ignores_from_and_merges_data() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let db = Session::from_defaults(
@@ -6274,6 +6290,7 @@ node Doc {
             key: None,
             unique_constraints: vec![],
             indices: vec![],
+            index_declarations: Default::default(),
             range_constraints: vec![RangeConstraint {
                 property: "score".to_string(),
                 min: Some(LiteralValue::Float(0.0)),
@@ -6281,6 +6298,9 @@ node Doc {
             }],
             check_constraints: vec![],
             embed_sources: Default::default(),
+            full_text_analysis: Default::default(),
+            full_text_fingerprints: Default::default(),
+            vector_distances: Default::default(),
             blob_properties: Default::default(),
             arrow_schema: schema,
         };

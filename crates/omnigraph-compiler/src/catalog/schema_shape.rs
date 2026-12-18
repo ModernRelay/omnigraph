@@ -12,10 +12,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{CompilerError, Result};
+use crate::schema::analysis::FullTextAnalysis;
 use crate::schema::ast::{
     Annotation, Cardinality, Constraint, InterfacePropertyOrigin, PropDecl, SchemaDecl, SchemaFile,
     rename_from_annotation,
 };
+use crate::schema::vector::VectorDistance;
 use crate::types::PropType;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,6 +68,16 @@ pub struct PropertyShape {
     pub annotations: Vec<Annotation>,
     pub property_constraints: Vec<PropertyConstraintShape>,
     pub embed_source: Option<EmbedSourceShape>,
+    /// The analysis its `@index(fulltext, ...)` declares beyond the one
+    /// releases before Omnigraph 0.19.0 used. Absent from the serialized
+    /// shape when it is that one, so an earlier schema keeps its shape hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_text: Option<FullTextAnalysis>,
+    /// The distance a vector declares beyond `l2`. Absent from the
+    /// serialized shape for `l2`, written or omitted, so an earlier schema
+    /// keeps its shape hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<VectorDistance>,
     /// True only when this effective property was written in the node body.
     /// Interface and edge properties are declarations and therefore true.
     pub declared_directly: bool,
@@ -334,7 +346,9 @@ fn property_shape(property: &PropDecl, declared_directly: bool) -> Result<Proper
         .filter_map(|annotation| match annotation.name.as_str() {
             "key" if annotation.value.is_none() => Some(PropertyConstraintShape::Key),
             "unique" if annotation.value.is_none() => Some(PropertyConstraintShape::Unique),
-            "index" if annotation.value.is_none() => Some(PropertyConstraintShape::Index),
+            "index" if crate::schema::analysis::is_property_index_annotation(annotation) => {
+                Some(PropertyConstraintShape::Index)
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -361,6 +375,8 @@ fn property_shape(property: &PropDecl, declared_directly: bool) -> Result<Proper
         annotations: canonical_annotations(&property.annotations),
         property_constraints,
         embed_source,
+        full_text: crate::schema::analysis::declared_analysis(&property.annotations),
+        distance: property.distance.and_then(VectorDistance::declared),
         declared_directly,
         satisfies_interface_properties: Vec::new(),
     })
@@ -522,7 +538,7 @@ mod tests {
     fn shape_hash_ignores_source_order_comments_and_rename_hints() {
         let left = parse_schema("node Person {\n name: String @key\n age: I32?\n}\n").unwrap();
         let right = parse_schema(
-            "// noise\nnode Person @rename_from(\"OldPerson\") {\n age: I32?\n name: String @key @rename_from(\"old_name\")\n}\n",
+            "// noise\nnode Person @rename_from(OldPerson) {\n age: I32?\n name: String @key @rename_from(old_name)\n}\n",
         )
         .unwrap();
         let left = compile_schema_shape(&left).unwrap();
@@ -535,7 +551,7 @@ mod tests {
 
     #[test]
     fn shape_compilation_revalidates_rename_hint_structure() {
-        let mut schema = parse_schema("node Person @rename_from(\"OldPerson\") {}").unwrap();
+        let mut schema = parse_schema("node Person @rename_from(OldPerson) {}").unwrap();
         let SchemaDecl::Node(node) = &mut schema.declarations[0] else {
             unreachable!()
         };

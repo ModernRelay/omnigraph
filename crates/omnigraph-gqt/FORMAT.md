@@ -202,7 +202,7 @@ one of its parts. The refusal names every such part.
 | `--- concurrent scripted` | no | yes | no |
 | `--- seam` | no | yes | no |
 | `--- expect plan` on a query or `load csv` step | yes | yes | no |
-| `--- expect same as v1` | yes | accepted, not compared | no |
+| [Reference comparison](#reference-comparison) | yes | no | no |
 | `--- expect requests` | no | yes | no |
 | Queries that use a search function | yes | yes | no |
 | `--- csv` sections, and a `load csv` source that is not a URI | yes | yes | no |
@@ -229,8 +229,8 @@ A seed line is an ordinary load record:
 {"edge":"Knows","from":"alice","to":"bob","data":{"since":2020}}
 ```
 
-- A schema that uses `@embed` is refused, because an embedding provider comes
-  from the process environment.
+- A schema may use `@embed`. A load or write supplies the vector itself.
+  A string query to `nearest` would need an embedding provider and is refused.
 - A file without schema and seed needs a graph that exists already. It runs only
   with `--store` or `--server`, so it cannot live under `cases/`.
 - Seed and branches are part of the fixture. They have no step number, and an
@@ -255,7 +255,7 @@ that number. The case stops at its first failing step.
 | `--- mutate [branch: <name>]` | One mutation declaration, or one `load csv` statement |
 | `--- mutate` | One write statement: `branch create`, `branch delete`, `branch merge`, `commit publish` or `commit drop` |
 | `--- mutate` | Only `set` and `reset` lines: a [settings step](#settings) |
-| `--- load generate: v1 seed: <u64> mode: <append\|upsert\|replace> [branch: <name>]` | YAML recipe of rows to load |
+| `--- load generate: v1 seed: <u64> mode: <insert\|upsert\|replace> [branch: <name>]` | YAML recipe of rows to load |
 | `--- concurrent`, `--- concurrent scripted`, `--- concurrent measured` | Two or more sessions that run at the same time |
 | `--- restart` | Empty. Closes the engine and opens the same storage again |
 | `--- optimize` | Empty. Runs the engine's optimize on `main` |
@@ -375,14 +375,14 @@ Four more sections add to a step's expectation. They follow it in this order:
 |---|---|
 | `--- expect shape` | a rows expectation, directly |
 | `--- expect plan` | the shape of a query declaration, or the successful expectation of a mutation, a `load csv` or a `branch merge`, directly |
-| `--- expect same as v1` | the shape or the plan of a query declaration, directly |
+| `--- reference skipped: <reason>` | the last expectation of a query declaration, directly |
 | `--- expect requests` | any step outside a loop, except a concurrent block |
 
 A `--- bind commit` section comes after the plan.
 
 | Step | Modes it accepts | Added sections |
 |---|---|---|
-| Query declaration | `unordered`, `ordered`, `error:` | `shape` required with rows; `plan`; `same as v1` |
+| Query declaration | `unordered`, `ordered`, `error:` | `shape` required with rows; `plan`, optional [reference skip](#reference-comparison) |
 | `branch list` | `unordered`, `ordered`, `error:` | `shape` required with rows; its one line is `name: String` |
 | `branch diff`, `branch merge-base`, `branch merge … dry run` | `unordered`, `ordered`, `error:` | `shape` refused |
 | `show` | `unordered`, `ordered` | `shape` not needed |
@@ -405,11 +405,11 @@ Blank lines are ignored. An empty body means that the result has no rows.
 
 | Expression in `return` | Column name |
 |---|---|
-| `expr as alias` | `alias` |
+| `expr as $alias` | `alias` |
 | `$p.name` | `p.name` |
 | `$p` | `p` |
 | `count($p)`, `sum($p.age)` | the name of the argument: `p`, `p.age` |
-| `nearest(…)`, `bm25(…)` over `$p` | `p._distance`, `p._score` |
+| `$score` from a ranking bound with `as $score` | `score` |
 | a literal | `literal` |
 
 Give any other expression an alias.
@@ -429,7 +429,8 @@ total: I64
 - The type is a `.pg` property type: `String`, `Bool`, `I32`, `I64`, `U32`,
   `U64`, `F32`, `F64`, `Date`, `DateTime`, `Vector(<n>)`, or a list such as
   `[I32]`.
-- A bare node column takes the node type's name, without `?`.
+- A bare node column takes the node type's name. Use `Company?` for a
+  node that can be absent after an `optional` match.
 - `?` allows null cells in the column. It does not require one. Without `?`, a
   null cell fails the step.
 - An empty body is accepted by the parser as a target for
@@ -454,8 +455,8 @@ scan <Type>[ as $var]: not columns [a, b]
 scan <Type>[ as $var]: filter reads [v.a]
 scan <Type>[ as $var]: no filter
 scan <Type>[ as $var]: access <id_lookup|sequential>
-scan <Type>[ as $var]: access index_probe <column>
-scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ eligibility <before_scoring|after_scoring>][ diagnostics present]
+scan <Type>[ as $var]: access index_probe <column>[ <btree|bitmap|label_list|ngram>]
+scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]
 scan <Type>[ as $var]: runtime filter <column>
 scan <Type>[ as $var]: no runtime filter
 scan <Type>[ as $var]: sent <= <n>
@@ -469,8 +470,9 @@ cross join $h.x contains $n.y
 hydrate $var: columns [a, b]
 sort tiebreak [$a.@id, $e.@type]
 sort no tiebreak
-rank fuse row tiebreak [$e.@type, $e.@id]
-rank fuse no row tiebreak
+no scan <Type> as $var
+score $var: <bm25|distance>[ fallback <two_pass|none>][ ran <one_pass|two_pass>]
+fuse $var: arms [nearest, bm25, distance, ordered, rrf][ per outer row]
 aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>
 block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>
 result columns [<name>: <Type>, …]
@@ -506,7 +508,7 @@ load validate cardinality <edge> <from|to> <Node>
 load validate retained_edges <node> <edge> <from|to>: access <delta|probe|scan>
 load validate source_cardinality <node> <edge>: access <delta|probe|scan>
 load validate removal <table>: <scan|none>
-load write: <overwrite fragments|append strict_insert|replace upsert|upsert upsert>
+load write: <overwrite fragments|insert strict_insert|replace upsert|upsert upsert>
 load pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ partitions <n>][ after <n>[, <m>]]
 load executed: partitions <n> rows <m>
 load executed <Node>: rows <m>
@@ -523,13 +525,13 @@ A `<table>`, `<node>` or `<edge>` is written `node:Person` or `edge:Knows`. A
 or the start of a class followed by `*`. Each pattern appears once. See
 [Request expectations](README.md#request-expectations).
 
-### Comparison with engine v1
+### Reference comparison
 
-`--- expect same as v1` has no body. It runs the query again on the frozen
-engine v1 and compares the rows with the same mode word. The step also fails if
-v1 cannot run the query. That includes `return distinct`, `count(distinct …)`
-and `$e.@type`. See
-[Reference comparison](README.md#reference-comparison).
+The direct engine compares read results and refusals with the core reference
+interpreter. To opt out, put `--- reference skipped: <reason>` immediately
+after the query's shape, plan or expected error. Give a nonempty reason and
+leave the body empty. The runner rejects a skip on a query that fails before
+comparison. See [Reference comparison](README.md#reference-comparison).
 
 ## Commit bindings
 
@@ -614,7 +616,7 @@ failure ends the case.
 4. `--- expect shape`: the number of columns, then the name, type and null cells
    of each.
 5. The rows.
-6. `--- expect same as v1`.
+6. The [reference comparison](#reference-comparison) on the direct engine, unless skipped.
 7. `--- expect requests`.
 
 Before the rows, the runner also checks that the compiler, the plan and the
@@ -646,14 +648,13 @@ two equal rows returned.
 `ordered` compares row by row. For a query declaration it is refused when:
 
 - the query has no `order` clause;
-- the query uses `return distinct` and a search function is its only sort key;
-- the `return` list has an aggregate, unless a search function comes first in
-  `order` and another key follows it.
+- a ranked `return distinct` orders only by the score or distance;
+- the `return` list has an aggregate, unless the query reads a ranking and
+  orders the groups by a key besides the score or distance.
 
-The runner cannot check that the sort order is complete. Sort on keys that are
-unique over the returned rows. If rows tie, the engine orders them by id, and a
-generated id differs between runs. Use a type with `@key`, or give ids in the
-seed. Groups of an aggregate that tie have no stated order.
+Use explicit keys that order the output rows uniquely. If a tie depends on
+a generated identity, it can differ between runs. Give the type a key or
+supply IDs in the seed. See [ordering](../../docs/user/queries/index.md).
 
 ## How a case runs
 
@@ -663,7 +664,7 @@ sequence for each environment and each DST seed.
 1. Create a graph with the schema.
 2. Load the seed.
 3. Build the indexes on `main`, if the header has `# traversal:` or a query uses
-   `search`, `fuzzy`, `match_text`, `nearest`, `bm25` or `rrf`. Otherwise the
+   `match_terms`, `nearest`, `bm25` or `rrf`. Otherwise the
    case runs without indexes.
 4. Create the `--- branches`.
 5. Claim `main`, if the header has `# writer: held`.
@@ -773,14 +774,16 @@ query insert_carol() {
 
 --- mutate
 query age_alice() {
-    update Person set { age: 31 } where name = "alice"
+    match { $p: Person, $p.name = "alice" }
+    update $p set { age: 31 }
 }
 
 --- expect affected: nodes=1 edges=0
 
 --- mutate
 query remove_bob() {
-    delete Person where name = "bob"
+    match { $p: Person, $p.name = "bob" }
+    delete $p
 }
 
 --- expect affected: nodes=1 edges=0

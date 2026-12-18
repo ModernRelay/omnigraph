@@ -26,6 +26,7 @@ use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::ir::{IRExpr, ParamMap};
 use omnigraph_planner::AccessPath;
 
+use super::expand_stream::SourceWindows;
 use super::key_groups::KeyGroups;
 use super::memory::WorkMemory;
 use super::scan::Lookup;
@@ -261,7 +262,7 @@ struct Probe {
 enum Side {
     Pending,
     Hashed(Box<Built>),
-    Lookup(Lookup),
+    Lookup(Box<Lookup>),
     /// The build held no row: nothing joins, the probe stops.
     Empty,
 }
@@ -285,10 +286,12 @@ impl Probe {
             Err(error) if self.fallback.is_some() && OmniError::is_query_memory_failure(&error) => {
                 self.fallbacks.add(1);
                 Switch::IdLookup.record(&self.switch);
-                Side::Lookup(Lookup {
-                    spec: Arc::clone(&self.lookup),
-                    declared: Arc::clone(&self.declared),
-                })
+                Side::Lookup(Box::new(Lookup::new(
+                    first.schema(),
+                    memory,
+                    Arc::clone(&self.lookup),
+                    Arc::clone(&self.declared),
+                )?))
             }
             Err(error) => return Err(error),
         };
@@ -341,6 +344,7 @@ impl Probe {
         if probe_rows.is_empty() {
             return Ok(());
         }
+        work.charge_produced(probe_rows.len() as u64)?;
         let probe_columns: Vec<usize> = (0..batch.num_columns())
             .filter(|index| *index != id_index)
             .collect();
@@ -362,27 +366,41 @@ impl Streamed for Probe {
         sender: &'a BatchSender,
     ) -> BoxFuture<'a, DfResult<Flow>> {
         Box::pin(async move {
-            memory.metric("input_rows", batch.num_rows());
+            // Once the build fell back, the shape hands the lookup's windows
+            // here, their rows counted as they were cut.
+            if let Side::Lookup(lookup) = &mut self.side {
+                lookup.read(batch, memory, sender).await?;
+                return Ok(Flow::Continue);
+            }
             if batch.num_rows() == 0 {
                 return Ok(Flow::Continue);
             }
             if let Side::Pending = self.side {
                 self.drain_build(&batch, memory).await?;
             }
+            if let Side::Lookup(lookup) = &mut self.side {
+                lookup.take(batch, memory, sender).await?;
+                return Ok(Flow::Continue);
+            }
+            memory.metric("input_rows", batch.num_rows());
             match &self.side {
                 Side::Hashed(built) => {
                     self.hashed(built, batch, memory, sender).await?;
                     Ok(Flow::Continue)
                 }
-                Side::Lookup(lookup) => {
-                    lookup.resolve(batch, memory, sender).await?;
-                    Ok(Flow::Continue)
-                }
+                Side::Lookup(_) => unreachable!("handled above"),
                 Side::Empty => Ok(Flow::Stop),
                 Side::Pending => Err(DataFusionError::Internal(
                     "hash join probed before its build was tried".into(),
                 )),
             }
         })
+    }
+
+    fn windows(&mut self) -> Option<&mut SourceWindows> {
+        match &mut self.side {
+            Side::Lookup(lookup) => Some(lookup.windows()),
+            _ => None,
+        }
     }
 }

@@ -62,6 +62,6 @@ formats! {
     }
 
     fts_compat("graph.fts_compat", "omnigraph-core", Graph("_indices/<uuid>/omnigraph_fts_compat.json"), Json("format_version"), Derived) {
-        V1 = 1 => ["verify"], ["build"], [Synthetic("certificate_requires_exact_uuid_generation_artifact_and_known_format"), Specimen];
+        V2 = 2 => ["verify"], ["build"], [Synthetic("certificate_requires_exact_uuid_artifact_and_known_format"), Specimen];
     }
 }

@@ -46,7 +46,7 @@ tables:
 --- endloop
 
 --- query branch: main
-query current_rows() { match { $r: HistoryRow } return { $r.key as key, $r.value as value, $r.payload as payload } }
+query current_rows() { match { $r: HistoryRow } return { $r.key as $key, $r.value as $value, $r.payload as $payload } }
 --- expect unordered
 {"key":"row-0","value":0,"payload":"final"}
 {"key":"row-1","value":0,"payload":"final"}

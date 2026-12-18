@@ -1,0 +1,70 @@
+# The binding table over the binding law's argument shapes: for each declaration,
+# the shapes of written value it accepts, and `missing` where it accepts no
+# argument. Derived from formal/GQ/Spec/Bind.lean by law_binding.rs with a Lean
+# oracle; OMNIGRAPH_GQ_BLESS=1 rewrites it. Change the rule there, never here.
+String	date_text digits text
+String?	date_text digits missing null text
+Bool	bool
+Bool?	bool missing null
+I32	negative_int negative_whole_float negative_zero small_int whole_float zero
+I32?	missing negative_int negative_whole_float negative_zero null small_int whole_float zero
+I64	above_i32 above_u32 below_i32 double_rounding_integer negative_int negative_whole_float negative_zero small_int whole_float zero
+I64?	above_i32 above_u32 below_i32 double_rounding_integer missing negative_int negative_whole_float negative_zero null small_int whole_float zero
+U32	above_i32 negative_zero small_int whole_float zero
+U32?	above_i32 missing negative_zero null small_int whole_float zero
+U64	above_i32 above_i64 above_u32 double_rounding_integer negative_zero small_int whole_float zero
+U64?	above_i32 above_i64 above_u32 double_rounding_integer missing negative_zero null small_int whole_float zero
+F32	above_i32 above_i64 above_u32 below_i32 double_rounding_integer fractional_float huge_whole_float negative_int negative_whole_float negative_zero small_int whole_float zero
+F32?	above_i32 above_i64 above_u32 below_i32 double_rounding_integer fractional_float huge_whole_float missing negative_int negative_whole_float negative_zero null small_int whole_float zero
+F64	above_i32 above_i64 above_u32 below_i32 double_rounding_integer float_above_f32 fractional_float huge_whole_float negative_int negative_whole_float negative_zero small_int whole_float zero
+F64?	above_i32 above_i64 above_u32 below_i32 double_rounding_integer float_above_f32 fractional_float huge_whole_float missing negative_int negative_whole_float negative_zero null small_int whole_float zero
+Date	date
+Date?	date missing null
+DateTime	datetime datetime_millis day_datetime
+DateTime?	datetime datetime_millis day_datetime missing null
+Blob	date_text digits text
+Blob?	date_text digits missing null text
+[String]	empty_list list_of_null strings
+[String]?	empty_list list_of_null missing null strings
+[Bool]	bools empty_list list_of_null
+[Bool]?	bools empty_list list_of_null missing null
+[I32]	empty_list integers integers_with_null list_of_null negative_integers whole_floats
+[I32]?	empty_list integers integers_with_null list_of_null missing negative_integers null whole_floats
+[I64]	empty_list integers integers_above_i32 integers_with_null list_of_null negative_integers whole_floats
+[I64]?	empty_list integers integers_above_i32 integers_with_null list_of_null missing negative_integers null whole_floats
+[U32]	empty_list integers integers_above_i32 integers_with_null list_of_null whole_floats
+[U32]?	empty_list integers integers_above_i32 integers_with_null list_of_null missing null whole_floats
+[U64]	empty_list integers integers_above_i32 integers_with_null list_of_null whole_floats
+[U64]?	empty_list integers integers_above_i32 integers_with_null list_of_null missing null whole_floats
+[F32]	empty_list floats floats_with_null integers integers_above_i32 integers_with_null list_of_null negative_integers two_floats whole_floats
+[F32]?	empty_list floats floats_with_null integers integers_above_i32 integers_with_null list_of_null missing negative_integers null two_floats whole_floats
+[F64]	empty_list floats floats_with_null integers integers_above_i32 integers_with_null list_of_null negative_integers two_floats whole_floats
+[F64]?	empty_list floats floats_with_null integers integers_above_i32 integers_with_null list_of_null missing negative_integers null two_floats whole_floats
+[Date]	dates empty_list
+[Date]?	dates dates_with_null empty_list list_of_null missing null
+[DateTime]	datetimes empty_list
+[DateTime]?	datetimes empty_list missing null
+Vector(3)	floats integers whole_floats
+Vector(3)?	floats integers missing null whole_floats
+String = "omni"	date_text digits missing text
+String? = "omni"	date_text digits missing null text
+Bool = true	bool missing
+Bool? = true	bool missing null
+I32 = 2	missing negative_int negative_whole_float negative_zero small_int whole_float zero
+I32? = 2	missing negative_int negative_whole_float negative_zero null small_int whole_float zero
+I64 = 2	above_i32 above_u32 below_i32 double_rounding_integer missing negative_int negative_whole_float negative_zero small_int whole_float zero
+I64? = 2	above_i32 above_u32 below_i32 double_rounding_integer missing negative_int negative_whole_float negative_zero null small_int whole_float zero
+U32 = 2	above_i32 missing negative_zero small_int whole_float zero
+U32? = 2	above_i32 missing negative_zero null small_int whole_float zero
+U64 = 2	above_i32 above_i64 above_u32 double_rounding_integer missing negative_zero small_int whole_float zero
+U64? = 2	above_i32 above_i64 above_u32 double_rounding_integer missing negative_zero null small_int whole_float zero
+F32 = 0.5	above_i32 above_i64 above_u32 below_i32 double_rounding_integer fractional_float huge_whole_float missing negative_int negative_whole_float negative_zero small_int whole_float zero
+F32? = 0.5	above_i32 above_i64 above_u32 below_i32 double_rounding_integer fractional_float huge_whole_float missing negative_int negative_whole_float negative_zero null small_int whole_float zero
+F64 = 0.5	above_i32 above_i64 above_u32 below_i32 double_rounding_integer float_above_f32 fractional_float huge_whole_float missing negative_int negative_whole_float negative_zero small_int whole_float zero
+F64? = 0.5	above_i32 above_i64 above_u32 below_i32 double_rounding_integer float_above_f32 fractional_float huge_whole_float missing negative_int negative_whole_float negative_zero null small_int whole_float zero
+Date = date("2024-02-29")	date missing
+Date? = date("2024-02-29")	date missing null
+DateTime = datetime("2024-02-29T12:30:00Z")	datetime datetime_millis day_datetime missing
+DateTime? = datetime("2024-02-29T12:30:00Z")	datetime datetime_millis day_datetime missing null
+(an undeclared argument)	above_i32 above_i64 above_u32 below_i32 bool bools date date_text dates dates_with_misspelling dates_with_null datetime datetime_millis datetimes datetimes_with_null day_datetime digits double_rounding_integer empty_list float_above_f32 floats floats_with_infinity floats_with_null floats_with_text fractional_float huge_whole_float impossible_date infinity integers integers_above_i32 integers_with_null list_of_null misspelled_date misspelled_datetime nan negative_int negative_integers negative_whole_float negative_zero nested_list null small_int strings sub_millisecond_datetime text timed_date two_floats whole_float whole_floats zero
+(the clock's reserved name)	

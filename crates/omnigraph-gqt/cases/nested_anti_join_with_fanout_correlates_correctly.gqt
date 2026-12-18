@@ -37,15 +37,9 @@ edge WorksAt: Person -> Company
 
 --- query
 query no_nonacme_employer() {
-    match {
-        $p: Person
-        not {
-            $p worksAt $c
-            not {
-                $c.name = "Acme"
-            }
-        }
-    }
+    match { $p: Person, not exists {
+        $c: Company, $p worksAt $c, not ($c.name = "Acme")
+    } }
     return { $p.name }
 }
 

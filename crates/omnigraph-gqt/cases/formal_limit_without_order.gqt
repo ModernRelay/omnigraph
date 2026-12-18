@@ -1,0 +1,50 @@
+# issue: none
+# notes: A witness of the Lean theorems GQ.opCut_perm, GQ.tieSort_eq_of_perm, GQ.tie_eq_iff (formal/GQ/Proof).
+# notes: A `limit` with no `order` takes the first rows of the tie rule's order, the identity of
+# notes: each reference column, so it returns the same rows whatever order a scan yields them in:
+# notes: the same two documents as the read that orders by the key.
+# notes: Written by the formal_witnesses test from formal/GQ/Witness.lean, with the rows
+# notes: the Lean specification returns: change the witness there, never this file.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc { slug: String @key year: I32 published: Bool }
+
+--- seed
+{"type":"Doc","data":{"slug":"C","year":2023,"published":true}}
+{"type":"Doc","data":{"slug":"B","year":2024,"published":true}}
+{"type":"Doc","data":{"slug":"A","year":2025,"published":false}}
+
+--- query
+query first_two() {
+    match { $d: Doc }
+    return { $d.slug as $document }
+    limit 2
+}
+
+--- expect unordered
+{"document":"A"}
+{"document":"B"}
+
+--- expect shape
+document: String
+
+--- query
+query first_two_by_slug() {
+    match { $d: Doc }
+    return { $d.slug as $document }
+    order { $d.slug }
+    limit 2
+}
+
+--- expect ordered
+{"document":"A"}
+{"document":"B"}
+
+--- expect shape
+document: String

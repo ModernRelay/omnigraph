@@ -889,6 +889,21 @@ crates/omnigraph-cluster/src/types.rs#StateResource [cluster.deployment_bundle, 
   #[serde(default, skip_serializing_if = "Option::is_none")] external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
 }
 
+crates/omnigraph-compiler/src/budget.rs#WorkRecord [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct WorkRecord {
+  limit: u64,
+  spent: WorkSpent,
+}
+
+crates/omnigraph-compiler/src/budget.rs#WorkSpent [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct WorkSpent {
+  term_nodes: u64,
+  expr_nodes: u64,
+  typing: u64,
+  shaping: u64,
+  planning: u64,
+}
+
 crates/omnigraph-compiler/src/catalog/schema_ir.rs#ConstraintIR [graph.catalog, graph.schema_archive, graph.schema_ir]
 #[serde(tag = "kind", rename_all = "snake_case")] enum ConstraintIR {
   Key {
@@ -966,6 +981,8 @@ struct PropertyIR {
   annotations: Vec<Annotation>,
   property_constraints: Vec<PropertyConstraintShape>,
   embed_source: Option<EmbedSourceIR>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] full_text: Option<FullTextAnalysis>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] distance: Option<VectorDistance>,
   declared_directly: bool,
   satisfies_interface_properties: Vec<PropertyRefIR>,
 }
@@ -1081,12 +1098,31 @@ crates/omnigraph-compiler/src/ir/write.rs#DeltaClass [plan.bound, plan.replay, p
   Removal,
 }
 
-crates/omnigraph-compiler/src/query/ast.rs#LoadStmtMode [plan.bound, plan.replay, plan.rules, plan.semantics]
-#[serde(rename_all = "snake_case", try_from = "String")] enum LoadStmtMode {
+crates/omnigraph-compiler/src/query/file.rs#LoadStmtMode [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum LoadStmtMode {
   Overwrite,
-  Append,
-  Replace,
+  Insert,
   Upsert,
+  Replace,
+}
+
+crates/omnigraph-compiler/src/schema/analysis.rs#AnalyzerProfile [graph.catalog, graph.schema_archive, graph.schema_ir]
+enum AnalyzerProfile {
+  #[serde(rename = "standard_v1")] StandardV1,
+  #[serde(rename = "standard_folded_v1")] StandardFoldedV1,
+  #[serde(rename = "english_v1")] EnglishV1,
+}
+
+crates/omnigraph-compiler/src/schema/analysis.rs#FullTextAnalysis [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct FullTextAnalysis {
+  #[serde(default, skip_serializing_if = "Option::is_none")] analyzer: Option<AnalyzerProfile>,
+  #[serde(default)] scorer: FullTextScorer,
+}
+
+crates/omnigraph-compiler/src/schema/analysis.rs#FullTextScorer [graph.catalog, graph.schema_archive, graph.schema_ir]
+enum FullTextScorer {
+  #[serde(rename = "bm25_v1")] Bm25V1,
+  #[serde(rename = "none")] None,
 }
 
 crates/omnigraph-compiler/src/schema/ast.rs#Annotation [graph.catalog, graph.schema_archive, graph.schema_ir]
@@ -1112,6 +1148,22 @@ enum ConstraintBound {
   ),
 }
 
+crates/omnigraph-compiler/src/schema/vector.rs#VectorDistance [graph.catalog, graph.schema_archive, graph.schema_ir]
+enum VectorDistance {
+  #[serde(rename = "l2")] L2,
+  #[serde(rename = "cosine")] Cosine,
+  #[serde(rename = "dot")] Dot,
+}
+
+crates/omnigraph-compiler/src/shape/read.rs#ArmRank [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum ArmRank {
+  Nearest,
+  Distance,
+  Bm25,
+  Ordered,
+  Fused,
+}
+
 crates/omnigraph-compiler/src/types.rs#AggSignature [plan.bound, plan.replay, plan.rules, plan.semantics]
 struct AggSignature {
   arg: ExprType,
@@ -1127,6 +1179,11 @@ crates/omnigraph-compiler/src/types.rs#ExprType [plan.bound, plan.replay, plan.r
   },
   Node {
     type_name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] nullable: bool,
+  },
+  Edge {
+    type_name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] nullable: bool,
   },
   ExactInteger {
     list: bool,
@@ -1164,13 +1221,28 @@ crates/omnigraph-core/src/fts_compat.rs#Certificate [graph.fts_compat]
 #[serde(deny_unknown_fields)] struct Certificate {
   format_version: u32,
   index_uuid: String,
-  analyzer_generation: String,
   artifact_digest: String,
+  analyzer_fingerprint: String,
+  native_fingerprint: String,
+  native: NativeBuild,
 }
 
 crates/omnigraph-core/src/fts_compat.rs#CertificateVersion [graph.fts_compat]
 struct CertificateVersion {
   format_version: u32,
+}
+
+crates/omnigraph-core/src/fts_compat.rs#NativeBuild [graph.fts_compat]
+#[serde(deny_unknown_fields)] struct NativeBuild {
+  normalization: NativeNormalization,
+  block_size: u32,
+  posting_format: u32,
+  positions: bool,
+}
+
+crates/omnigraph-core/src/fts_compat.rs#NativeNormalization [graph.fts_compat]
+#[serde(rename_all = "snake_case")] enum NativeNormalization {
+  None,
 }
 
 crates/omnigraph-core/src/metadata.rs#TableVersionMetadata [graph.catalog]
@@ -1191,6 +1263,7 @@ crates/omnigraph-planner/src/aggregate.rs#Accumulator [plan.bound, plan.replay, 
   ExactInteger,
   Float64,
   Extremum,
+  List,
 }
 
 crates/omnigraph-planner/src/aggregate.rs#AggregateSpec [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1226,6 +1299,12 @@ crates/omnigraph-planner/src/cost.rs#AntiJoinStrategy [plan.bound, plan.replay, 
 #[serde(rename_all = "snake_case")] enum AntiJoinStrategy {
   Correlated,
   KeySet,
+}
+
+crates/omnigraph-planner/src/cost.rs#Bm25Pass [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum Bm25Pass {
+  OnePass,
+  TwoPass,
 }
 
 crates/omnigraph-planner/src/cost.rs#CoverageProvenance [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1332,6 +1411,7 @@ crates/omnigraph-planner/src/logical.rs#IndexQuery [plan.bound, plan.replay, pla
 #[serde(tag = "kind", rename_all = "snake_case")] enum IndexQuery {
   Search {
     index: String,
+    family: String,
     column: String,
     search: String,
   },
@@ -1369,9 +1449,7 @@ struct RuntimeFilterSpec {
 crates/omnigraph-planner/src/logical.rs#RuntimeInput [plan.bound, plan.replay, plan.rules, plan.semantics]
 #[serde(rename_all = "snake_case")] enum RuntimeInput {
   Nearest,
-  FullText,
   EligibleIds,
-  SearchFilter,
   JoinFilter,
   DynamicExpression,
 }
@@ -1406,6 +1484,18 @@ crates/omnigraph-planner/src/mirror.rs#AggFuncMirror [plan.bound, plan.replay, p
   Avg,
   Min,
   Max,
+  Collect,
+  Stddev,
+  Percentile,
+}
+
+crates/omnigraph-planner/src/mirror.rs#ArithOpMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum ArithOpMirror {
+  Add,
+  Sub,
+  Mul,
+  Div,
+  Rem,
 }
 
 crates/omnigraph-planner/src/mirror.rs#BinaryOpMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1415,6 +1505,9 @@ crates/omnigraph-planner/src/mirror.rs#BinaryOpMirror [plan.bound, plan.replay, 
   ),
   And,
   Or,
+  Arith(
+    ArithOpMirror,
+  ),
 }
 
 crates/omnigraph-planner/src/mirror.rs#BlockAggregateExprMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1529,33 +1622,6 @@ crates/omnigraph-planner/src/mirror.rs#ExprMirror [plan.bound, plan.replay, plan
     query: Box<ExprMirror>,
     ty: ExprType,
   },
-  Search {
-    field: Box<ExprMirror>,
-    query: Box<ExprMirror>,
-    ty: ExprType,
-  },
-  Fuzzy {
-    field: Box<ExprMirror>,
-    query: Box<ExprMirror>,
-    max_edits: Option<Box<ExprMirror>>,
-    ty: ExprType,
-  },
-  MatchText {
-    field: Box<ExprMirror>,
-    query: Box<ExprMirror>,
-    ty: ExprType,
-  },
-  Bm25 {
-    field: Box<ExprMirror>,
-    query: Box<ExprMirror>,
-    ty: ExprType,
-  },
-  Rrf {
-    primary: Box<ExprMirror>,
-    secondary: Box<ExprMirror>,
-    k: Option<Box<ExprMirror>>,
-    ty: ExprType,
-  },
   Variable {
     name: String,
     ty: ExprType,
@@ -1572,6 +1638,7 @@ crates/omnigraph-planner/src/mirror.rs#ExprMirror [plan.bound, plan.replay, plan
     func: AggFuncMirror,
     distinct: bool,
     arg: Box<ExprMirror>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] fraction: Option<Box<ExprMirror>>,
     signature: AggSignature,
   },
   AliasRef {
@@ -1597,6 +1664,15 @@ crates/omnigraph-planner/src/mirror.rs#ExprMirror [plan.bound, plan.replay, plan
     operand: Box<ExprMirror>,
     ty: ExprType,
   },
+  Neg {
+    operand: Box<ExprMirror>,
+    ty: ExprType,
+  },
+  Call {
+    func: ScalarFuncMirror,
+    args: Vec<ExprMirror>,
+    ty: ExprType,
+  },
 }
 
 crates/omnigraph-planner/src/mirror.rs#FieldMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1612,6 +1688,18 @@ struct HopMirror {
   edge_type: String,
   direction: DirectionMirror,
   #[serde(default, skip_serializing_if = "Option::is_none")] far: Option<NodeId>,
+}
+
+crates/omnigraph-planner/src/mirror.rs#InnerReadMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct InnerReadMirror {
+  values: String,
+  group: Option<Vec<ProjectionMirror>>,
+  columns: Vec<ProjectionMirror>,
+  order_by: Vec<OrderingMirror>,
+  limit: Option<u64>,
+  limit_param: Option<String>,
+  window: Option<TargetWindowMirror>,
+  limit_expr: Option<ExprMirror>,
 }
 
 crates/omnigraph-planner/src/mirror.rs#LiteralMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1688,6 +1776,25 @@ crates/omnigraph-planner/src/mirror.rs#NodeMirror [plan.bound, plan.replay, plan
     input: NodeId,
     rows: usize,
   },
+  TargetCut {
+    input: NodeId,
+    binding: String,
+    targets: usize,
+  },
+  Score {
+    input: NodeId,
+    binding: String,
+    type_name: String,
+    property: String,
+    kind: ScoreKindMirror,
+    query: ExprMirror,
+    fallback: Option<crate::Bm25Pass>,
+  },
+  Let {
+    input: NodeId,
+    name: String,
+    value: ExprMirror,
+  },
   Page {
     input: NodeId,
     rows: usize,
@@ -1739,15 +1846,32 @@ crates/omnigraph-planner/src/mirror.rs#NodeMirror [plan.bound, plan.replay, plan
     strategy: AntiJoinStrategy,
     #[serde(default)] fallback: Option<AccessPath>,
   },
+  OptionalJoin {
+    input: NodeId,
+    inner: NodeId,
+    outer_var: String,
+  },
+  Union {
+    left: NodeId,
+    right: NodeId,
+    bindings: Vec<String>,
+  },
   OuterReference {
     outer_var: String,
   },
-  #[serde(rename = "RankFuseWithTiebreak")] RankFuse {
-    arms: [RankArm ; 2],
+  Correlate {
+    input: Option<NodeId>,
+    inner: NodeId,
+    outer_var: Option<String>,
+    read: InnerReadMirror,
+    tiebreak: Vec<ColumnRef>,
+  },
+  Fuse {
+    arms: Vec<FuseArm>,
+    target: String,
     k: Option<ExprMirror>,
-    limit: Option<usize>,
-    prefilter: PrefilterMirror,
-    row_tiebreak: Vec<ColumnRef>,
+    weights: Option<ExprMirror>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] partition: Option<String>,
   },
   Projection {
     input: NodeId,
@@ -1808,15 +1932,13 @@ crates/omnigraph-planner/src/mirror.rs#OrderKeyMirror [plan.bound, plan.replay, 
   Identity {
     column: ColumnRef,
   },
-  Fused {
-    bindings: Vec<String>,
-  },
 }
 
 crates/omnigraph-planner/src/mirror.rs#OrderingMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
 struct OrderingMirror {
   expr: ExprMirror,
   descending: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")] nulls_first: Option<bool>,
 }
 
 crates/omnigraph-planner/src/mirror.rs#PlanMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1852,8 +1974,6 @@ struct PrefilterMirror {
   ranked_type: String,
   hops: Vec<HopMirror>,
   feeds: Vec<NodeId>,
-  on_empty: EmptyEligible,
-  coverage_admits: bool,
 }
 
 crates/omnigraph-planner/src/mirror.rs#ProjectionMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1877,7 +1997,6 @@ struct PropertiesMirror {
 
 crates/omnigraph-planner/src/mirror.rs#RankedMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
 struct RankedMirror {
-  kind: RankKind,
   property: String,
   query: ExprMirror,
   score: ExprMirror,
@@ -1886,8 +2005,38 @@ struct RankedMirror {
   scope: RankScope,
   overfetch: Vec<OverfetchRung>,
   prefilter: Option<PrefilterMirror>,
-  eligibility: Eligibility,
   policy: Option<NearestPolicy>,
+}
+
+crates/omnigraph-planner/src/mirror.rs#ScalarFuncMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "func", rename_all = "snake_case")] enum ScalarFuncMirror {
+  If,
+  Coalesce,
+  Concat,
+  MatchTerms {
+    all: bool,
+  },
+  List,
+  Lower,
+  Upper,
+  Trim,
+  LTrim,
+  RTrim,
+  Length,
+  Left,
+  Right,
+  Substring,
+  Abs,
+  Floor,
+  Ceil,
+  Round,
+  Sqrt,
+  Exp,
+  Ln,
+  Log10,
+  Power,
+  Size,
+  Cast,
 }
 
 crates/omnigraph-planner/src/mirror.rs#ScanInputMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1912,6 +2061,12 @@ struct ScanSpecMirror {
   #[serde(default)] runtime_filter: Option<RuntimeFilterSpec>,
 }
 
+crates/omnigraph-planner/src/mirror.rs#ScoreKindMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum ScoreKindMirror {
+  Distance,
+  Bm25,
+}
+
 crates/omnigraph-planner/src/mirror.rs#StatisticSourceMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
 struct StatisticSourceMirror {
   statistic: String,
@@ -1931,6 +2086,13 @@ struct SystemColumnsMirror {
   id: String,
   src: String,
   dst: String,
+}
+
+crates/omnigraph-planner/src/mirror.rs#TargetWindowMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct TargetWindowMirror {
+  binding: String,
+  targets: Option<u64>,
+  targets_param: Option<String>,
 }
 
 crates/omnigraph-planner/src/mirror.rs#ValueTableMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1963,8 +2125,9 @@ struct Assumptions {
   gate_policy: GatePolicy,
   memory_limit: u64,
   #[serde(default, skip_serializing_if = "Option::is_none")] traversal_work_limit: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] read_work_limit: Option<u64>,
   #[serde(default, skip_serializing_if = "is_false")] has_wildcard_traversal: bool,
-  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] full_text: BTreeMap<String, FullTextCoverage>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] plan_work: Option<omnigraph_compiler::budget::WorkRecord>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] catalogue: BTreeMap<String, String>,
 }
 
@@ -1975,24 +2138,18 @@ struct DatasetPin {
   version: u64,
 }
 
-crates/omnigraph-planner/src/physical.rs#Eligibility [plan.bound, plan.replay, plan.rules, plan.semantics]
-#[serde(rename_all = "snake_case")] enum Eligibility {
-  BeforeScoring,
-  AfterScoring,
-}
-
-crates/omnigraph-planner/src/physical.rs#EmptyEligible [plan.bound, plan.replay, plan.rules, plan.semantics]
-#[serde(rename_all = "snake_case")] enum EmptyEligible {
-  ProvenEmpty,
-  Postfilter,
-}
-
 crates/omnigraph-planner/src/physical.rs#Estimate [plan.bound, plan.replay, plan.rules, plan.semantics]
 #[serde(rename_all = "snake_case")] enum Estimate {
   Known(
     u64,
   ),
   Unknown,
+}
+
+crates/omnigraph-planner/src/physical.rs#FuseArm [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct FuseArm {
+  input: NodeId,
+  rank: crate::read_shape::ArmRank,
 }
 
 crates/omnigraph-planner/src/physical.rs#GatePolicy [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -2043,31 +2200,10 @@ crates/omnigraph-planner/src/physical.rs#PrefilterMode [plan.bound, plan.replay,
   ForcePostfilter,
 }
 
-crates/omnigraph-planner/src/physical.rs#RankArm [plan.bound, plan.replay, plan.rules, plan.semantics]
-struct RankArm {
-  input: NodeId,
-  binding: String,
-  kind: RankKind,
-}
-
-crates/omnigraph-planner/src/physical.rs#RankKind [plan.bound, plan.replay, plan.rules, plan.semantics]
-#[serde(rename_all = "snake_case")] enum RankKind {
-  Nearest,
-  Bm25,
-}
-
 crates/omnigraph-planner/src/physical.rs#RankScope [plan.bound, plan.replay, plan.rules, plan.semantics]
 #[serde(rename_all = "snake_case")] enum RankScope {
   Order,
-  Primary,
-  Secondary,
-}
-
-crates/omnigraph-planner/src/source.rs#FullTextCoverage [plan.bound, plan.replay, plan.rules, plan.semantics]
-#[serde(rename_all = "snake_case")] enum FullTextCoverage {
-  Full,
-  Partial,
-  Absent,
+  Window,
 }
 
 crates/omnigraph-planner/src/source.rs#SideId [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -2129,9 +2265,6 @@ crates/omnigraph-planner/src/validate/subset.rs#Rule [plan.replay, plan.rules, p
     columns: Vec<String>,
   },
   Lower,
-  RankBm25Scan {
-    eligibility: Eligibility,
-  },
   HydrateReturnColumns {
     columns: Vec<HydratedColumn>,
   },

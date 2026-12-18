@@ -1,12 +1,12 @@
 use omnigraph_compiler::ir::IRExpr;
-use omnigraph_compiler::query::ast::{CompOp, Literal};
+use omnigraph_compiler::query::value::{CompOp, Literal};
 use omnigraph_compiler::{ExprType, ScalarType};
 
 use crate::error::PlanError;
 use crate::logical::{RuntimeInput, ScanAccess, ScanSpec};
 use crate::optimizer::{Optimized, gq_conjunct};
 use crate::passes::{PassId, PassStage};
-use crate::physical::{PhysicalNode, RankKind, ScanInput};
+use crate::physical::{PhysicalNode, ScanInput};
 use crate::source::{IndexFact, IndexKind, PlanSource};
 
 pub const PASS_SCAN_ACCESS: &str = PassId::ScanAccess.name();
@@ -53,12 +53,9 @@ pub async fn finalize_scan_access(
             ScanAccess::Runtime {
                 input: RuntimeInput::JoinFilter,
             }
-        } else if let Some(ranked) = ranked {
+        } else if ranked.is_some() {
             ScanAccess::Runtime {
-                input: match ranked.kind {
-                    RankKind::Nearest => RuntimeInput::Nearest,
-                    RankKind::Bm25 => RuntimeInput::FullText,
-                },
+                input: RuntimeInput::Nearest,
             }
         } else if let Some(input) = source.scan_runtime_input(spec) {
             ScanAccess::Runtime { input }
@@ -112,6 +109,11 @@ fn narrow_key(spec: &mut ScanSpec, source: &dyn PlanSource) -> Result<Option<IRE
     let Some(original) = spec.filter.as_ref() else {
         return Ok(None);
     };
+    // Every key equality selects at most the one row its canonical id
+    // names, and the filter keeps all of them, so any one narrows the scan
+    // to the same rows. The least id is taken, so the choice is a function
+    // of the set of conjuncts, not of the order they were written in.
+    let mut least: Option<String> = None;
     for conjunct in original
         .gq_filters()
         .into_iter()
@@ -140,25 +142,30 @@ fn narrow_key(spec: &mut ScanSpec, source: &dyn PlanSource) -> Result<Option<IRE
             let Some(id) = source.canonical_key_id(&spec.table.type_key, value)? else {
                 continue;
             };
-            let ty = ExprType::Value {
-                scalar: ScalarType::String,
-                list: false,
-                nullable: false,
-            };
-            let derived = IRExpr::comparison(
-                IRExpr::PropAccess {
-                    variable: binding.clone(),
-                    property: spec.columns.id.into(),
-                    ty: ty.clone(),
-                },
-                CompOp::Eq,
-                IRExpr::Literal(Literal::String(id), ty),
-            );
-            spec.filter = Some(original.clone().and(gq_conjunct(&derived)));
-            return Ok(Some(derived));
+            if least.as_ref().is_none_or(|least| id < *least) {
+                least = Some(id);
+            }
         }
     }
-    Ok(None)
+    let Some(id) = least else {
+        return Ok(None);
+    };
+    let ty = ExprType::Value {
+        scalar: ScalarType::String,
+        list: false,
+        nullable: false,
+    };
+    let derived = IRExpr::comparison(
+        IRExpr::PropAccess {
+            variable: binding.clone(),
+            property: spec.columns.id.into(),
+            ty: ty.clone(),
+        },
+        CompOp::Eq,
+        IRExpr::Literal(Literal::String(id), ty),
+    );
+    spec.filter = Some(original.clone().and(gq_conjunct(&derived)));
+    Ok(Some(derived))
 }
 
 fn string_type(ty: &ExprType) -> bool {

@@ -29,14 +29,16 @@ use crate::bound::BoundPlan;
 pub const REPLAY_VERSION: u32 = omnigraph_formats::engine::replay::V1;
 
 /// The catalogue of checks and rewrite rules acceptance applies. A rule id
-/// keeps its meaning within one version.
-pub const RULES_VERSION: u32 = omnigraph_formats::engine::rules::V2;
+/// keeps its meaning within one version. Version 3: Omnigraph 0.19.0's node kinds
+/// (`TargetCut`, `Score`, `Let`, `Union`, `OptionalJoin`, `Correlate`,
+/// `Fuse`) and their checks, each conjunct held to its region among them;
+/// the `rank_bm25_scan` rule left with the native ranked `bm25` scan.
+pub const RULES_VERSION: u32 = omnigraph_formats::engine::rules::V3;
 
-/// The compiler and operator semantics a plan was built under. A plan
-/// records its expressions, not their meaning: a change to what a recorded
-/// plan evaluates to on the same snapshot bumps it, so an old plan is refused
-/// as replan-required instead of replaying to other rows.
-pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V4;
+/// The compiler and operator semantics a plan was built under. Version 5:
+/// the language of `match` and its element list, its core operators and A3's
+/// evaluation order.
+pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V5;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.
@@ -209,6 +211,26 @@ pub fn accept_replay(
             ),
         });
     }
+    // The plan budget's work is a function of the read and the schema: the
+    // replay's compile must have charged exactly what the run's did.
+    let recorded = envelope.plan.plan.assumptions().plan_work;
+    let compiled = input.ir.work;
+    let agrees = recorded.is_some_and(|recorded| {
+        recorded.limit == compiled.limit
+            && omnigraph_compiler::budget::WorkSpent {
+                planning: 0,
+                ..recorded.spent
+            } == compiled.spent
+    });
+    if !agrees {
+        return Err(ReplayRefusal::InvalidEvidence {
+            reason: format!(
+                "the plan records plan-budget work {}; the replay's compile charges {:?} before planning",
+                recorded.map_or_else(|| "none".to_string(), |r| format!("{r:?}")),
+                compiled
+            ),
+        });
+    }
     let mut budget = Budget::new(input.limits);
     let (scope, derivation) = check(
         &envelope.plan.plan,
@@ -298,6 +320,27 @@ mod tests {
     /// A version is read before the rest: an unsupported one asks for the
     /// query again even when the body would not decode, and a missing header
     /// is no envelope.
+    /// An envelope saved by a build before GQ 3 (rules and semantics
+    /// version 2) holds a plan of another language and another catalogue of
+    /// node kinds and checks: it asks for the query again, never decodes as
+    /// invalid evidence.
+    #[test]
+    fn a_gq_2_envelope_asks_for_the_query_again() {
+        let mut value = serde_json::to_value(envelope()).unwrap();
+        value["rules_version"] = serde_json::json!(2);
+        value["semantics_version"] = serde_json::json!(2);
+        value["plan"] = serde_json::json!({ "node": "RankFuse" });
+        let refusal = decode_replay(
+            &serde_json::to_vec(&value).unwrap(),
+            ValidationLimits::DEFAULT,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(refusal, ReplayRefusal::ReplanRequired { .. }),
+            "{refusal:?}"
+        );
+    }
+
     #[test]
     fn versions_are_checked_before_the_body() {
         for (field, unsupported) in [
@@ -308,6 +351,8 @@ mod tests {
             ("semantics_version", 2),
             // A v3 filter could match both signs of zero.
             ("semantics_version", 3),
+            // v4 distinguished signed zeros in predicates.
+            ("semantics_version", 4),
         ] {
             let mut value = serde_json::to_value(envelope()).unwrap();
             value[field] = serde_json::json!(unsupported);

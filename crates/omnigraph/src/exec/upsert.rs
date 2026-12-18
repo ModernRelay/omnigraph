@@ -45,6 +45,7 @@ pub(crate) async fn fill_rows(
     batch: RecordBatch,
     supplied: &[BooleanArray],
     budget: PendingScanBudget,
+    pending: &[RecordBatch],
 ) -> Result<RecordBatch> {
     if supplied.len() != batch.num_columns()
         || supplied
@@ -58,6 +59,7 @@ pub(crate) async fn fill_rows(
     let keys = ids(&batch, id)?;
     let mut rows = HashMap::new();
     let mut wanted = Vec::new();
+    let mut stored = Vec::new();
     let incomplete = supplied
         .iter()
         .filter(|m| m.true_count() != batch.num_rows())
@@ -71,11 +73,15 @@ pub(crate) async fn fill_rows(
             )));
         }
         if incomplete.iter().any(|mask| !mask.value(row)) {
-            wanted.push(key.to_owned());
+            if let Some(current) = pending_row(pending, id, key)? {
+                stored.push(current);
+            } else {
+                wanted.push(key.to_owned());
+            }
         }
     }
     if wanted.is_empty() {
-        return Ok(batch);
+        return overlay(batch, supplied, id, &stored);
     }
     let entry = txn.base.dataset(table_key).ok_or_else(|| {
         OmniError::manifest_internal(format!("missing pinned table '{table_key}'"))
@@ -91,18 +97,19 @@ pub(crate) async fn fill_rows(
             .map(|(field, mask)| (field.name().as_str(), mask))
             .collect(),
     };
-    let stored = db
-        .storage()
-        .scan_with_pending_materialized_blobs(
-            &handle,
-            &[],
-            None,
-            Some(id_in_list_expr(&wanted, id)),
-            Some(id),
-            projection,
-            budget,
-        )
-        .await?;
+    stored.extend(
+        db.storage()
+            .scan_with_pending_materialized_blobs(
+                &handle,
+                &[],
+                None,
+                Some(id_in_list_expr(&wanted, id)),
+                Some(id),
+                projection,
+                budget,
+            )
+            .await?,
+    );
     overlay(batch, supplied, id, &stored)
 }
 

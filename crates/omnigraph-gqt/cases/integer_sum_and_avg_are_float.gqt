@@ -26,11 +26,11 @@ node Person {
 query totals() {
     match { $p: Person }
     return {
-        sum($p.age) as total,
-        avg($p.age) as mean,
-        count($p) as n,
-        count(distinct $p) as distinct_n,
-        count(distinct $p.team) as teams
+        sum($p.age) as $total,
+        avg($p.age) as $mean,
+        count($p) as $n,
+        count(distinct $p) as $distinct_n,
+        count(distinct $p.team) as $teams
     }
 }
 
@@ -46,7 +46,7 @@ teams: I64
 
 --- expect plan
 aggregate total: sum(I64?) exact_integer round_to_nearest -> F64?
-aggregate mean: avg(I64?) float64 round_to_nearest -> F64?
+aggregate mean: avg(I64?) exact_integer round_to_nearest -> F64?
 aggregate n: count(Person) count error -> I64?
 aggregate distinct_n: count(distinct Person) count error -> I64?
 aggregate teams: count(distinct String) count error -> I64?
@@ -54,7 +54,7 @@ aggregate teams: count(distinct String) count error -> I64?
 --- query
 query totals_by_team() {
     match { $p: Person }
-    return { $p.team, sum($p.age) as total, avg($p.age) as mean, count($p) as n }
+    return { $p.team, sum($p.age) as $total, avg($p.age) as $mean, count($p) as $n }
 }
 
 --- expect unordered
@@ -69,16 +69,13 @@ n: I64
 
 --- expect plan
 aggregate total: sum(I64?) exact_integer round_to_nearest -> F64?
-aggregate mean: avg(I64?) float64 round_to_nearest -> F64?
+aggregate mean: avg(I64?) exact_integer round_to_nearest -> F64?
 aggregate n: count(Person) count error -> I64?
 
 --- query
 query totals_of_nobody() {
-    match {
-        $p: Person
-        $p.name = "nobody"
-    }
-    return { count($p) as n, sum($p.age) as total, avg($p.age) as mean }
+    match { $p: Person, $p.name = "nobody" }
+    return { count($p) as $n, sum($p.age) as $total, avg($p.age) as $mean }
 }
 
 --- expect unordered
@@ -91,13 +88,13 @@ mean: F64?
 
 --- expect plan
 aggregate total: sum(I64?) exact_integer round_to_nearest -> F64?
-aggregate mean: avg(I64?) float64 round_to_nearest -> F64?
+aggregate mean: avg(I64?) exact_integer round_to_nearest -> F64?
 aggregate n: count(Person) count error -> I64?
 
 --- query
 query birthdates_by_team() {
     match { $p: Person }
-    return { $p.team, min($p.birthdate) as first, max($p.birthdate) as last }
+    return { $p.team, min($p.birthdate) as $first, max($p.birthdate) as $last }
 }
 
 --- expect unordered

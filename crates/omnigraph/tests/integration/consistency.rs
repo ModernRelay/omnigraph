@@ -13,7 +13,7 @@ use omnigraph::error::OmniError;
 use omnigraph::loader::LoadMode;
 use omnigraph::{ExternalBlobBase, ExternalBlobExecutionScope, ExternalBlobPolicy};
 use omnigraph_compiler::ir::ParamMap;
-use omnigraph_compiler::query::ast::Literal;
+use omnigraph_compiler::query::value::Literal;
 
 use crate::helpers::*;
 
@@ -97,7 +97,7 @@ async fn load_append_rejects_existing_id_without_update() {
     let err = db
         .load_jsonl(
             r#"{"type":"Person","data":{"name":"Alice","age":99}}"#,
-            LoadMode::Append,
+            LoadMode::Insert,
         )
         .await
         .unwrap_err();
@@ -175,7 +175,7 @@ async fn load_keyed_write_row_cap_excludes_strict_overwrite() {
             .unwrap(),
     );
     exact
-        .load_jsonl(&jsonl(LIMIT), LoadMode::Append)
+        .load_jsonl(&jsonl(LIMIT), LoadMode::Insert)
         .await
         .expect("the exact keyed row limit is inclusive");
     assert_eq!(count_rows(&exact, "node:Thing").await, LIMIT);
@@ -197,7 +197,7 @@ async fn load_keyed_write_row_cap_excludes_strict_overwrite() {
     );
     let before_head = Dataset::open(&table_uri).await.unwrap().version().version;
     let error = over
-        .load_jsonl(&jsonl(LIMIT + 1), LoadMode::Append)
+        .load_jsonl(&jsonl(LIMIT + 1), LoadMode::Insert)
         .await
         .unwrap_err();
     assert!(
@@ -243,7 +243,7 @@ async fn write_max_bytes_load_boundaries_are_independent_and_atomic() {
     use base64::Engine as _;
     use omnigraph::settings::{SettingId, SettingValue, Source};
     for strict in [false, true] {
-        for mode in [LoadMode::Append, LoadMode::Replace] {
+        for mode in [LoadMode::Insert, LoadMode::Replace] {
             let dir = tempfile::tempdir().unwrap();
             let mut db = helpers::session(
                 Omnigraph::init(
@@ -335,7 +335,7 @@ async fn wide_vector_loads_fit_write_max_bytes_by_their_arrow_size_issue_484() {
     };
     for present in [true, false] {
         for strict in [false, true] {
-            for mode in [LoadMode::Append, LoadMode::Replace] {
+            for mode in [LoadMode::Insert, LoadMode::Replace] {
                 let dir = tempfile::tempdir().unwrap();
                 let mut db = helpers::session(
                     Omnigraph::init(
@@ -420,7 +420,7 @@ node Thing {
     let wide = "x".repeat(LIMIT as usize + 1024);
     let input =
         format!("{{\"type\":\"Thing\",\"data\":{{\"key\":\"wide\",\"payload\":\"{wide}\"}}}}");
-    let error = db.load_jsonl(&input, LoadMode::Append).await.unwrap_err();
+    let error = db.load_jsonl(&input, LoadMode::Insert).await.unwrap_err();
     assert!(
         matches!(
             error,
@@ -604,7 +604,7 @@ node Attachment {
     .to_string();
 
     let error = db
-        .load("feature", &input, LoadMode::Append)
+        .load("feature", &input, LoadMode::Insert)
         .await
         .unwrap_err();
     assert!(
@@ -654,7 +654,7 @@ node Attachment {
     })
     .to_string();
     let error = db
-        .load("feature", &missing_input, LoadMode::Append)
+        .load("feature", &missing_input, LoadMode::Insert)
         .await
         .unwrap_err();
     assert!(
@@ -679,7 +679,7 @@ node Attachment {
     let oversized_probes = omnigraph::instrumentation::MergeWriteProbes::default();
     let result = omnigraph::instrumentation::with_merge_write_probes(
         oversized_probes.clone(),
-        db.load("feature", &input, LoadMode::Append),
+        db.load("feature", &input, LoadMode::Insert),
     )
     .await;
     let error = result.unwrap_err();
@@ -776,7 +776,7 @@ node Attachment {
     let probes = omnigraph::instrumentation::MergeWriteProbes::default();
     let error = omnigraph::instrumentation::with_merge_write_probes(
         probes.clone(),
-        db.load("feature", &cumulative_input, LoadMode::Append),
+        db.load("feature", &cumulative_input, LoadMode::Insert),
     )
     .await
     .unwrap_err();
@@ -1002,7 +1002,7 @@ node Thing {
             start.wait().await;
             let row =
                 format!(r#"{{"type":"Thing","data":{{"key":"SAME","value":"writer-{writer}"}}}}"#);
-            (writer, db.load_jsonl(&row, LoadMode::Append).await)
+            (writer, db.load_jsonl(&row, LoadMode::Insert).await)
         }
     }))
     .await;
@@ -1055,11 +1055,11 @@ node Thing {
     let (left, right) = tokio::join!(
         left.load_jsonl(
             r#"{"type":"Thing","data":{"key":"LEFT","value":"l"}}"#,
-            LoadMode::Append,
+            LoadMode::Insert,
         ),
         right.load_jsonl(
             r#"{"type":"Thing","data":{"key":"RIGHT","value":"r"}}"#,
-            LoadMode::Append,
+            LoadMode::Insert,
         ),
     );
     left.expect("disjoint strict insert LEFT must succeed");
@@ -1193,7 +1193,7 @@ node Thing {
 {"type":"Thing","data":{"key":"DUP","value":"second"}}
 "#;
 
-    for mode in [LoadMode::Overwrite, LoadMode::Append, LoadMode::Replace] {
+    for mode in [LoadMode::Overwrite, LoadMode::Insert, LoadMode::Replace] {
         let err = db.load_jsonl(dupes, mode).await.unwrap_err();
         let msg = err.to_string();
         assert!(
@@ -1224,7 +1224,7 @@ node Thing {
 {"type":"Thing","id":"DUP","data":{"value":"second"}}
 "#;
 
-    for mode in [LoadMode::Append, LoadMode::Overwrite] {
+    for mode in [LoadMode::Insert, LoadMode::Overwrite] {
         let dir = tempfile::tempdir().unwrap();
         let db = helpers::session(
             Omnigraph::init(dir.path().to_str().unwrap(), SCHEMA)
@@ -1382,7 +1382,7 @@ node Item {
 "#;
     let insert_item = r#"
 query insert_item($slug: String, $a: String, $b: String) {
-    insert Item { slug: $slug, a: $a, b: $b }
+    replace Item { slug: $slug, a: $a, b: $b }
 }
 "#;
     let main = Omnigraph::init(uri, schema).await.unwrap();
@@ -1487,10 +1487,7 @@ edge WorksAt: Person -> Company
 {"edge":"WorksAt","from":"Alice","to":"Acme"}"#;
     let query = r#"
 query company($name: String) {
-    match {
-        $p: Person { name: $name }
-        $p worksAt $c
-    }
+    match { $p: Person, $p worksAt $c, $p.name = $name }
     return { $c.name }
 }
 "#;
@@ -1606,10 +1603,7 @@ async fn null_values_in_filter_and_projection() {
     // Filter: age > 30 should exclude Bob (null) and Alice (30), keep Charlie (35)
     let queries = r#"
 query older_than_30() {
-    match {
-        $p: Person
-        $p.age > 30
-    }
+    match { $p: Person, $p.age > 30 }
     return { $p.name, $p.age }
     order { $p.age desc }
 }
@@ -1718,7 +1712,7 @@ async fn insert_edge_with_property() {
     // Knows has `since: Date?` property
     let queries = r#"
 query add_friend_since($from: String, $to: String, $since: Date) {
-    insert Knows { from: $from, to: $to, since: $since }
+    insert Knows { @src: $from, @dst: $to, since: $since }
 }
 "#;
     let mut p = params(&[("$from", "Diana"), ("$to", "Bob")]);
@@ -1829,10 +1823,7 @@ node Item {
 
     let queries = r#"
 query high_value() {
-    match {
-        $i: Item
-        $i.value > 490
-    }
+    match { $i: Item, $i.value > 490 }
     return { $i.name, $i.value }
     order { $i.value asc }
 }

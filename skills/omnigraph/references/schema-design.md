@@ -16,9 +16,9 @@ precisely, because changing a commitment later is a rebuild (adding
 `@key`/`@range`/`@check`, an edge `@unique` or a required edge to an existing
 type, raising an edge's `@card` minimum or lowering its maximum, removing a
 constraint from a property that stays, and `T` → `T?` are refused; `@index`
-additions, nullable additions, enum widening, widening a `@card` range,
-renames, drops, `T?` → `T` and a node `@unique` apply in place, the last two
-only when the stored rows already satisfy them).
+additions, full-text analyzer changes, nullable additions, enum widening,
+widening a `@card` range, renames, drops, `T?` → `T` and a node `@unique` apply
+in place, the last two only when the stored rows already satisfy them).
 
 In short: Gruber's five criteria (clarity · coherence · extendibility · minimal
 encoding bias · minimal commitment) · neither too loose (one meaning, many
@@ -194,8 +194,9 @@ things.
   harder: the same proposition arrives in different words.
 
 **In Omnigraph:** use `@key` on a semantic slug or a composite `@key(a, b)`;
-give edges `@key(@src, @dst[, prop])` to make repeated edits address the same pair,
-and load partial records with `--mode upsert`. Put an `@embed` vector on text that
+give edges `@key(@src, @dst[, prop])` so repeated writes target the same
+edge. A duplicate `insert` fails. Use `upsert` for partial edits or `replace`
+for whole rows. Put an `@embed` vector on text that
 agents must deduplicate, populate it with `omnigraph embed`, and have writers
 run a `nearest(...)` lookup before inserting. Use `@rename_from` so a rename
 keeps identity and history.
@@ -206,9 +207,9 @@ keeps identity and history.
 node Customer {
     slug: String @key            // derived from the legal entity: "acme-gmbh", never a writer's UUID
     name: String
-    name_embedding: Vector(3072)? @embed("name")   // writers run nearest() on it before inserting
+    name_embedding: Vector(3072)? @embed(name)   // writers run nearest() on it before inserting
 }
-edge Attended: Person -> Meeting { @key(@src, @dst) }   // use upsert for repeated attendance records
+edge Attended: Person -> Meeting { @key(@src, @dst) }   // a `replace` of the same attendance twice writes one edge
 ```
 
 ### 2. Kinds are types; roles are edges
@@ -382,7 +383,7 @@ node Assertion {                            // extracted
     slug: String @key                       // span + extractor + statement digest: one key per fact
     statement: String
     extracted_by: String                    // model and prompt version
-    embedding: Vector(3072)? @embed("statement")
+    embedding: Vector(3072)? @embed(statement)
 }
 edge ExtractedFrom: Assertion -> TranscriptSegment @card(1..)   // plus the orphan check below
 node Conclusion {                           // synthesized
@@ -401,10 +402,7 @@ needs the same query for conclusions:
 ```gq
 // GraphPolicy pol-assertion-has-span, check_query: assertions_without_span
 query assertions_without_span() {
-    match {
-        $a: Assertion
-        not { $a extractedFrom $s }
-    }
+    match { $a: Assertion, not exists { $s: TranscriptSegment, $a extractedFrom $s } }
     return { $a.slug }
 }
 ```
@@ -426,11 +424,8 @@ well supported an assertion is instead of storing a `support_count`.
 
 ```gq
 query support_count($slug: String) {
-    match {
-        $a: Assertion { slug: $slug }
-        $s supports $a
-    }
-    return { count($s) as supporting }
+    match { $a: Assertion, $s supports $a, $a.slug = $slug }
+    return { count($s) as $supporting }
 }
 ```
 
@@ -463,7 +458,7 @@ node Deal {
 ```gq
 query stage_mix() {
     match { $d: Deal }
-    return { $d.stage, count($d) as deals }   // a growing `other` means a stage is missing
+    return { $d.stage, count($d) as $deals }   // a growing `other` means a stage is missing
 }
 ```
 
@@ -502,7 +497,7 @@ Agents use it in three ways:
 - **Before writing**, read the active policies, so writes conform from the
   start.
 - **To lint**, run each policy's `check_query` for mechanical rules (usually a
-  `not { ... }` negation that returns the rows that break it), and apply the
+  `not exists { ... }` negation that returns the rows that break it), and apply the
   `statement` with judgment for rules a query cannot express.
 - **To fix**, correct small breaks directly and propose larger ones on a branch
   for review.
@@ -521,7 +516,7 @@ node or adds, moves or removes one of its edges, so a non-zero minimum such as
 load, and schema apply refuses a new required link from an existing node type.
 It does not count a node until a write touches it, so nodes older versions
 wrote without the link can sit below the minimum, and a traversal along that
-link silently misses them. Give every required link an orphan check, the same `not { ... }`
+link silently misses them. Give every required link an orphan check, the same `not exists { ... }`
 shape as the example below ([principle 6](#6-layer-derived-knowledge-over-raw-sources)
 shows one for extraction lineage).
 
@@ -532,10 +527,7 @@ query:
 ```gq
 // GraphPolicy pol-strategic-has-owner, check_query: strategic_without_owner
 query strategic_without_owner() {
-    match {
-        $c: Customer { tier: "strategic" }
-        not { $c accountOwner $p }
-    }
+    match { $c: Customer, $c.tier = "strategic" and not exists { $p: Person, $c accountOwner $p } }
     return { $c.slug }
 }
 ```
@@ -602,7 +594,7 @@ Design for both halves of retrieval.
   omission.
 - **Precision**: specific edge types and filterable properties (time, status,
   source kind, confidence) let an agent take exactly the part of a
-  neighbourhood it needs; a generic `RelatedTo` edge or a hub node returns
+  neighborhood it needs; a generic `RelatedTo` edge or a hub node returns
   everything and therefore nothing. Make retrievable units the size of an
   answer (a claim, a segment), not a whole document.
 - **Together**: traverse to scope the candidate set completely, then rank
@@ -627,12 +619,11 @@ unit you want back, not on a whole document.
 ```gq
 query customer_evidence($slug: String, $q: String) {
     match {
-        $c: Customer { slug: $slug }
-        $a: Assertion
-        $a about $c
+      let $pop = { match { $c: Customer, $a: Assertion, $a about $c, $c.slug = $slug } return { $c, $a } },
+      from nearest($pop, $a.embedding, $q, k: 10) as $distance,
     }
     return { $a.statement }
-    order { nearest($a.embedding, $q) }
+    order { $distance }
     limit 10
 }
 ```
@@ -695,7 +686,7 @@ the meaning instead of repurposing the field.
 ```pg
 node Deal {
     slug: String @key
-    forecast_value: F64? @rename_from("value")
+    forecast_value: F64? @rename_from(value)
     booked_value: F64?
 }
 ```

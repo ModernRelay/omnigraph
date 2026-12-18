@@ -18,13 +18,13 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
   omnigraph-server --cluster ./company-brain --bind 0.0.0.0:8080
 ```
 
-For object storage, replace `./company-brain` with the cluster root, for example
-`s3://company-data/omnigraph/company-brain`.
+For object storage, replace `./company-brain` with the cluster root, for example `s3://company-data/omnigraph/company-brain`.
 `--base URI` serves an empty root over another cluster root: [serve a graph shallow clone](shallow-clone-server.md).
 
 The default bind address is `127.0.0.1:8080`. `--require-all-graphs` makes any
 graph startup failure fatal. Otherwise failed graphs remain in the authorized
-inventory as blocked while healthy graphs serve; see [readiness](../deployment.md).
+inventory as blocked while healthy graphs serve; see [readiness](../deployment.md). A stored query that
+fails to compile makes only itself unavailable unless `OMNIGRAPH_STRICT_STORED_QUERIES=1` ([upgrade](../queries/upgrading-queries.md#stored-queries-at-upgrade)).
 
 An applied empty cluster creates no default graph and serves an empty inventory.
 `/readyz` reports its applied digest, ledger revision/CAS and zero graph counts.
@@ -49,7 +49,7 @@ See [server logs and traces](observability.md) for JSON logs, OTLP export and W3
 
 ## HTTP contract
 
-Upgrade the CLI, server and integrations together for contract `0.15`. Review [keyed writes](../mutations/index.md#insert-and-update-identity).
+Upgrade the CLI, server and integrations together for contract `0.15`. Review [keyed writes](../mutations/index.md#keys-and-identity).
 Every protected graph, registry and deployment request, including `/graphs/discovery`, streams and Blob GET/HEAD,
 requires exactly one `Omnigraph-Http-Api: 0.15`. Missing, duplicate, combined or unsupported values return
 `400 api_contract_mismatch` after authentication and before graph lookup, decoding or execution.
@@ -111,7 +111,7 @@ every action to every token, reads included: bearer tokens are not scoped to
 graphs, so a permit there would reach every graph that lacks a policy. Apply a
 [graph policy](policy.md) to each graph a token should reach. Setting
 `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY=1` in the server's environment restores
-the earlier behaviour, in which every static token may `read` every graph
+the earlier behavior, in which every static token may `read` every graph
 without a policy; the server logs a warning at startup when it is set.
 
 ### Assert the actor
@@ -254,7 +254,7 @@ curl -sS http://localhost:8080/graphs/knowledge/query \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{
-    "query":"query find($name: String) { match { $p: Person { name: $name } } return { $p.name } }",
+    "query":"query find($name: String) { match { $p: Person, $p.name = $name } return { $p.name } }",
     "name":"find",
     "params":{"name":"Ada"}
   }'
@@ -275,6 +275,7 @@ curl -sS http://localhost:8080/graphs/knowledge/queries/find_person \
   -d '{"params":{"name":"Ada"}}'
 ```
 
+The body takes `params`, `branch`, `snapshot` and `expect_mutation`; any other field returns `400`.
 Only declared names are valid inside `params`, including on conditional calls. Omitting a nullable parameter
 binds null. Misspelling one returns `400`. Invocation denials return `404` to prevent registry probing.
 The normal `read` or `change` authorization check still applies to the body.
@@ -290,13 +291,12 @@ curl -sS http://localhost:8080/graphs/knowledge/mutate/if-graph-commit \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -H 'Omnigraph-If-Graph-Commit: <graph_commit_id>' \
-  -d '{"query":"query rename($name: String) { update Person set { name: $name } where email = \"ada@example.com\" }","name":"rename","params":{"name":"Ada"}}'
+  -d '{"query":"query rename($name: String) { match { $x: Person, $x.email = \"ada@example.com\" } update $x set { name: $name } }","name":"rename","params":{"name":"Ada"}}'
 ```
 
 Stored mutations use `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit` with
-that header. Ordinary `/mutate` and `/queries/{query_name}`
-reject it rather than ignore the condition. Never fall back to an unconditional
-route after a conditional request fails.
+that header. Ordinary `/mutate` and `/queries/{query_name}` reject it rather than
+ignore the condition. Never fall back to an unconditional route after a conditional request fails.
 
 The header must contain one raw commit id; wildcard, quoted, weak-ETag, and
 comma-list forms are invalid. The condition covers the whole target branch.
@@ -311,10 +311,10 @@ no matches, a checked load or a load that rejects every record returns `"commit"
 
 `POST /graphs/{graph_id}/load/ndjson` takes one bounded atomic batch of
 [node and edge records](../mutations/index.md) with `Content-Type: application/x-ndjson`.
-Split larger feeds and read each [report](../mutations/load-check-and-report.md) before acknowledging upstream.
-The branch defaults to `main`. A missing target requires `from`.
-JSON and NDJSON loads and checks require `mode`. Choose `append`, `upsert`, `replace` or `overwrite`.
-Omitted and retired modes fail before branch creation. Send [CSV statements](../mutations/index.md#csv-loading) to `/mutate`.
+Split larger feeds and read each [load report](../mutations/load-check-and-report.md)
+before acknowledging the batch upstream. HTTP defaults to `mode=replace` and branch
+`main`. A missing target requires `from`. The CLI requires `--mode`.
+For [CSV statements](../mutations/index.md#csv-loading), use `/mutate`.
 
 For validation, append `/check` to the NDJSON or JSON load path. Proxies must
 preserve that suffix. Removing it can publish the batch. **Upgrade the CLI and
@@ -340,9 +340,9 @@ resume cursor ([Changes, Diffs and Change Feeds](../branching/changes.md)).
 ## Errors and retries
 
 Every error body, an unknown route's and a malformed request's included, carries
-a `code`, its details and a `disposition` (`effects`, `action`; see
-[failed writes](troubleshooting.md#failed-data-write-commands)); a write the
-server could not settle is `outcome_unknown`, with `500`. Admission limits use `429`, size limits `413`, blocked graphs or closed admission `503`, each refusal
+a `code`, its details and a `disposition` (`effects`, `action`; see [failed writes](troubleshooting.md#failed-data-write-commands)).
+A JSON body key a route does not define is `400 bad_request`, naming it and the
+accepted keys; a write the server could not settle is `outcome_unknown`, with `500`. Admission limits use `429`, size limits `413`, blocked graphs or closed admission `503`, each refusal
 that asks for a retry with `Retry-After`. Admitted writes continue after disconnect.
 
 For TLS, secrets, storage credentials, container examples and Azure admission,

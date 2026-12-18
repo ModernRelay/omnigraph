@@ -89,7 +89,7 @@ from,to,w
 p3,p1,9
 
 --- mutate
-load csv "knows_more.csv" into edge:Knows mode append header
+load csv "knows_more.csv" into edge:Knows mode insert header
 
 --- expect ok
 
@@ -98,7 +98,7 @@ load route: pipeline
 load validate edge_ri edge:Knows from Person: access scan
 load validate edge_ri edge:Knows from Person: probe judged
 load validate removal edge:Knows: none
-load write: append strict_insert
+load write: insert strict_insert
 load executed: partitions 1 rows 1
 
 --- csv people_more.csv
@@ -119,11 +119,7 @@ load executed: partitions 1 rows 1
 
 --- query
 query loaded() {
-    match {
-        $a: Person
-        $b: Person
-        $a knows $b
-    }
+    match { $a: Person, $b: Person, $a knows $b }
     return { $a.id, $b.id }
 }
 
@@ -139,7 +135,7 @@ b.id: String
 --- query
 query people() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered

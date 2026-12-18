@@ -1,0 +1,13 @@
+name = "gq"
+defaultTargets = ["GQ", "gq-oracle"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[lean_lib]]
+name = "GQ"
+
+[[lean_exe]]
+name = "gq-oracle"
+root = "Oracle"

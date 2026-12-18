@@ -107,8 +107,9 @@ pub const DET_REPLAY: Detector = Detector {
 };
 
 const NAMES: [&str; 8] = ["w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7"];
-/// The names the replacement loads write. They differ from the mutation names so an op
-/// log shows which of the two wrote a row.
+/// The load alphabet — names the merge-load ops upsert. Distinct from
+/// the mutation alphabets so load/mutation interference stays diagnosable in
+/// op logs.
 const LOAD_NAMES: [&str; 4] = ["l0", "l1", "l2", "l3"];
 /// Valid keys that are easy to mishandle.
 const HOSTILE: [&str; 8] = [
@@ -572,9 +573,10 @@ pub struct Scenario {
     pub recovery_crash: Option<&'static str>,
     /// Draw person names from `HOSTILE` instead of `NAMES`.
     pub hostile: bool,
-    /// Also sample mid-life loads, refresh and sync, which adds four faces to the
-    /// sampler's die. It is off by default because a longer die changes the op stream
-    /// of every pinned seed; the same holds for `schema_ops` and `writer_claims`.
+    /// widened workload: adds schema-evolution, mid-life bulk
+    /// load (merge/append/fork-from-base), and refresh/sync ops to the
+    /// sampler (die 12 → 16). Gated so every pre-existing pinned seed keeps
+    /// its exact op stream.
     pub wide: bool,
     /// Add one die face that applies `SchemaAddProperty` on main, at most
     /// `MAX_SCHEMA_EXTRAS` times.
@@ -1337,10 +1339,13 @@ enum Op {
     SchemaAddProperty {
         count: usize,
     },
-    LoadReplace {
+    /// Mid-life bulk load, `LoadMode::Replace` (upsert by @key) over the load
+    /// alphabet. Model: upsert each payload row.
+    LoadMerge {
         people: Vec<(String, i64, i64)>,
     },
-    /// Append is a strict insert, so the names are always new (`ld<n>`).
+    /// Mid-life bulk load, `LoadMode::Insert` (StrictInsert) — names are
+    /// fresh-by-construction (`ld{n}` counter) so the insert can't collide.
     LoadAppend {
         people: Vec<(String, i64, i64)>,
     },
@@ -1487,10 +1492,12 @@ async fn exec_op(db: &Session, branch: &str, op: &Op) -> OmniResult<()> {
         Op::SchemaAddProperty { count } => Box::pin(db.apply_schema(&schema_with_extras(*count)))
             .await
             .map(|_| ()),
-        Op::LoadReplace { people } => {
-            // The Company row makes the load stage two tables, without which nothing
-            // crosses `load.between_table_stages`. The oracles read only persons and
-            // Knows edges, and Replace writes the same row again.
+        Op::LoadMerge { people } => {
+            // A constant Company row rides along so the load stages TWO
+            // tables (node:Person + node:Company) — otherwise
+            // `load.between_table_stages` can never be crossed. Invisible to
+            // the model by design (oracles observe persons + Knows edges);
+            // Merge upserts it idempotently by @key.
             let payload = format!(
                 "{}\n{{\"type\": \"Company\", \"data\": {{\"name\": \"lc0\"}}}}",
                 person_jsonl(people)
@@ -1500,14 +1507,15 @@ async fn exec_op(db: &Session, branch: &str, op: &Op) -> OmniResult<()> {
                 .map(|_| ())
         }
         Op::LoadAppend { people } => {
-            // Append cannot insert one Company twice, so its name comes from the new
-            // person's.
+            // Two-table payload like LoadMerge, but Append (StrictInsert)
+            // can't reuse a constant Company — derive a fresh one from the
+            // op's own fresh person name (unique by construction).
             let payload = format!(
                 "{}\n{{\"type\": \"Company\", \"data\": {{\"name\": \"c-{}\"}}}}",
                 person_jsonl(people),
                 people[0].0
             );
-            Box::pin(db.load_jsonl(&payload, LoadMode::Append))
+            Box::pin(db.load_jsonl(&payload, LoadMode::Insert))
                 .await
                 .map(|_| ())
         }
@@ -1549,7 +1557,7 @@ fn apply_to_model(model: &mut Model, op: &Op, rows: &mut EdgeRowId) {
         Op::InsertLegacy { name, age } => {
             model.persons.insert(name.clone(), (*age, -1));
         }
-        Op::LoadReplace { people } | Op::LoadAppend { people } => {
+        Op::LoadMerge { people } | Op::LoadAppend { people } => {
             for (name, age, ver) in people {
                 model.persons.insert(name.clone(), (*age, *ver));
             }
@@ -1657,8 +1665,10 @@ fn sample_world_op(
                     op: Op::LoadAppend { people },
                 };
             }
-            // Two different names: every load mode refuses a payload that holds one
-            // `@key` twice.
+            // Distinct names by construction: the engine REJECTS a payload
+            // carrying the same @key twice even in Merge mode (BadRequest
+            // "@unique violation on Person.name: value 'l1' held by 'l1' and
+            // 'l1'", observed 2026-08-11).
             let first = rng.below(LOAD_NAMES.len() as u64) as usize;
             let second =
                 (first + 1 + rng.below((LOAD_NAMES.len() - 1) as u64) as usize) % LOAD_NAMES.len();
@@ -1682,7 +1692,7 @@ fn sample_world_op(
             }
             return WorldOp::Data {
                 branch: "main".to_string(),
-                op: Op::LoadReplace { people },
+                op: Op::LoadMerge { people },
             };
         }
         14 => {
@@ -1755,7 +1765,7 @@ fn is_mutation_op(op: &Op) -> bool {
 }
 
 fn is_load_op(op: &Op) -> bool {
-    matches!(op, Op::LoadReplace { .. } | Op::LoadAppend { .. })
+    matches!(op, Op::LoadMerge { .. } | Op::LoadAppend { .. })
 }
 
 /// Whether `wop` can cross `window`. The family is the window's name up to the dot. A
@@ -1790,7 +1800,7 @@ fn window_matches(window: &str, wop: &WorldOp) -> bool {
             wop,
             WorldOp::LoadFork { .. }
                 | WorldOp::Data {
-                    op: Op::LoadReplace { .. } | Op::LoadAppend { .. },
+                    op: Op::LoadMerge { .. } | Op::LoadAppend { .. },
                     ..
                 }
         ),
@@ -1880,6 +1890,7 @@ async fn exec_world_op(db: &Session, wop: &WorldOp) -> OmniResult<()> {
         }
         WorldOp::BranchDelete { name } => Box::pin(db.branch_delete(name)).await,
         WorldOp::LoadFork { branch, people } => {
+            // Same two-table payload trick as LoadMerge (see there).
             let payload = format!(
                 "{}\n{{\"type\": \"Company\", \"data\": {{\"name\": \"lc0\"}}}}",
                 person_jsonl(people)

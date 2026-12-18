@@ -1,0 +1,9 @@
+# The binding law's open disagreements: a reader and what it does, the row of the
+# binding table (accepted.tsv), and the names in that row it does it at, one line
+# per reader, kind and row, tab-separated. The law fails on a disagreement this
+# file does not name and on a named one that no longer occurs, so each line goes
+# with its fix. A line is added by hand only, with its defect described here.
+#
+# None is open: the engine and the reference interpreter bind every argument
+# through the compiler's one binder (omnigraph_compiler::query::bind), and the
+# Lean specification's binder is the table.

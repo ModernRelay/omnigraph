@@ -400,6 +400,18 @@ impl Index {
                     "crates/omnigraph-cli/src/managed/lifecycle.rs#Identity".into(),
                 ));
             }
+            "Annotation"
+                if parent.starts_with("crates/omnigraph-compiler/src/catalog/schema_ir.rs#") =>
+            {
+                return Ok(Some(
+                    "crates/omnigraph-compiler/src/schema/ast.rs#Annotation".into(),
+                ));
+            }
+            "FuseArm" if parent == "crates/omnigraph-planner/src/mirror.rs#NodeMirror" => {
+                return Ok(Some(
+                    "crates/omnigraph-planner/src/physical.rs#FuseArm".into(),
+                ));
+            }
             "AccessPath" if parent == "crates/omnigraph-planner/src/mirror.rs#NodeMirror" => {
                 return Ok(Some(
                     "crates/omnigraph-planner/src/cost.rs#AccessPath".into(),
