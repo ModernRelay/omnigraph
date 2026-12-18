@@ -853,7 +853,7 @@ RefreshNoRegress == \A f \in Refreshers : ~fReg[f]
 \* complete, and what the reader does then is not modelled.
 RefreshFresh == \A f \in Refreshers : ~fStale[f]
 
-\* contract: E4; Boundary, Processes (G2).  No acknowledged commit landed after a claim to a
+\* contract: E4, Boundary, Processes (G2).  No acknowledged commit landed after a claim to a
 \* higher epoch had landed (the writer was fenced when its create landed).
 FencedNoAck == \A a \in acked : ~a.late
 
@@ -870,7 +870,7 @@ AckedClaimFences == \A x \in ackedClaims : gEpoch[x.br] >= x.new
 \* read: a retry never turns a lost race into a takeover of the winner.
 ClaimFromFirstRead == \A x \in ackedClaims : x.new = x.base + 1
 
-\* contract: E2, E4.  A request identity is in the landed history at most once.  Without
+\* contract: E2, E4 (G7).  A request identity is in the landed history at most once.  Without
 \* MaxResends the only repeats are a writer's own: it prepares one operation again after a
 \* conflict.  With MaxResends a client sends its request again, to any writer, after its
 \* writer crashed or gave up; the configurations that set it are the evidence for the
@@ -901,8 +901,12 @@ SanityNoAckAfterTakeoverAndGc == \A a \in acked : ~(a.post /\ a.valid)
 \* configuration under FixTombstone relies on.  Without them a pass could mean only that the
 \* reader never got anywhere.  A cold reader returned two folds, the later one longer; a cold
 \* reader is about to read a tombstone; a refreshing reader holds two commits; a refreshing
-\* reader is about to apply a tombstone.
+\* reader is about to apply a tombstone; with lost replies, a writer that got no answer is about
+\* to read its position back and a tombstone is there, after a takeover.
 AtTomb(p) == \E k \in DOMAIN log : k[2] = p /\ IsTomb(log[k])
+SanityNoReadBackAtTombAfterTakeover ==
+  ~(gEpoch[RB] >= 1 /\ \E w \in Writers : wSt[w] = "Unknown" /\ wReq[w].name \in DOMAIN log
+                                            /\ IsTomb(log[wReq[w].name]))
 SanityNoColdReturn == ~\E x, y \in returned : x[2] # <<>> /\ Len(x[2]) < Len(y[2])
 SanityNoColdAtTomb == \A r \in ColdReaders : ~(crSt[r] = "chase" /\ AtTomb(crCur[r]))
 SanityNoRefreshApplied == \A f \in Refreshers : Len(fHist[f]) < 2
