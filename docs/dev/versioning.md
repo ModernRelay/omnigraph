@@ -162,6 +162,61 @@ npm and PyPI respectively. Do not document
 
 ## Changing an axis
 
+### Internal encodings
+
+Use a separate [registry row](../../crates/omnigraph-formats/src/lib.rs)
+for each independently versioned encoding, including nested records
+and issued artifacts. Name the owner, the lifetime and the exact purposes
+that read or write each version. Record writer evidence and test the real
+reader with incompatible inputs before it interprets the body or acts on it.
+
+A version bump keeps the existing path, key, version field, magic and
+integer width. Preserve wire names across source renames. In particular,
+every lock owner must use `__cluster/lock.json` and its `version` field,
+including after release, restart and takeover. Moving a locator needs a
+separately specified format and cutover.
+
+For a **new** format, add its location, readers and retirement condition to
+[new.toml](../../crates/omnigraph-formats/tests/integration/carriers/new.toml).
+The [carrier checks](../../crates/omnigraph-formats/tests/integration/carriers.rs)
+pin the [existing encodings](../../crates/omnigraph-formats/tests/integration/carriers/existing.toml)
+and check new formats against these defaults.
+
+- **JSON** carries the registry id in `format` and a number in
+  `format_version`. Keep state separate. Read fields in any order.
+- **Binary files** start with eight magic bytes, a little-endian `u32`
+  version and a little-endian `u64` header length in bytes. The JSON
+  header comes next, followed by the payload.
+- **Lance metadata** names the exact map and key. The graph catalog uses
+  the schema metadata map and `omnigraph:internal_schema_version`.
+
+Verify digest-addressed objects against the original bytes before decoding.
+Check the [stored declarations](../../crates/omnigraph-formats/tests/integration/declarations/inventory.txt)
+for every affected format. Bind opaque encodings explicitly. For instance,
+deployment recovery decodes `CapturedDeployment.config_semantics` as
+`RawClusterConfig`. If a previous reader drops a new field on rewrite,
+bump the enclosing version it checks. Show that the previous reader either
+preserves the field or refuses the new version before rewriting.
+
+A version records a current use. When replacing an encoding, remove its
+reader and update the pin in the same breaking change. State which retained
+objects will stop working, how to finish pending work before switching
+binaries and how to rebuild. Never interpret obsolete bytes as a current
+state. Review the lifetime when deciding which objects are affected.
+
+| Lifetime | When retiring a reader leaves supported data accessible |
+|---|---|
+| `Process` | No supported process can still supply the bytes. |
+| `Rewritten` | No supported operation can encounter the record, including after restart. |
+| `Immutable` | No supported retained object depends on it. A branch can refer to an older commit. |
+| `Derived` | The owner can safely fall back or require a rebuild without blocking graph open. |
+
+In new code distinguish a stored encoding's `FormatVersion` from a graph
+`CommitId`, a cluster `Revision`, a physical `DatasetVersion` and a software
+release. Use *storage stamp* for the graph catalog version and *IR format
+version* for the compiled schema. Reserve *schema* for the user's graph
+definition.
+
 ### Graph storage
 
 1. Write an RFC for the irreversible format decision.
