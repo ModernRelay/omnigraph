@@ -4,6 +4,8 @@
 (* callers and a successor process.  Mirrors                               *)
 (*   crates/omnigraph-server/src/recorded_operations.rs   (S)              *)
 (*   crates/omnigraph-cluster/src/operations.rs           (C)              *)
+(*   crates/omnigraph/src/db/omnigraph/optimize.rs   the run's cancel      *)
+(*       checks and what its report says of a cancel                       *)
 (* at main 9742fbdb (post #1605, merge commit 288c52e0; pre-merge parent   *)
 (* cd0eef46).  Line numbers below are for that commit; see README.md for   *)
 (* how to refresh them.                                                    *)
@@ -23,7 +25,9 @@
 (* anonymous (the actor string is not modelled, nor its 256-byte bound).   *)
 (* The reason text is reduced to one bit, `note`.  Table outcomes, nonce,  *)
 (* digests, admission, the unresolved cap and the settlement-branch walk   *)
-(* are left out: settlement is one step that picks succeeded or failed.    *)
+(* are left out: settlement is one step that picks succeeded or failed,    *)
+(* and nothing promises that it happens (a lookup that finds the head      *)
+(* unchanged leaves the publication in doubt, resolution.rs).              *)
 (* Eviction of old terminal records (C push_terminal) is left out on       *)
 (* purpose; the docs state a cancel on an evicted record answers unknown.  *)
 (* Shutdown and deployment cancels (reason only, no request) are left out. *)
@@ -43,7 +47,8 @@ VARIABLES
   flag,       \* the live run's OptimizeCancellation flag and cancel_reason (S:215, S:289-314)
   runPc,      \* where the run task is
   runSaw,     \* what the engine's last cancel check saw (optimize.rs:1179-1183)
-  ending,     \* the ending the run decided (S:1134-1169)
+  ending,     \* the ending the run decided (S:1134-1169); "late" is succeeded with a cancel
+              \* that arrived after the engine's last check (RunCancellation::ArrivedLate)
   cPc,        \* each canceler: "idle" | "done"
   answered,   \* cancelers answered 202
   crashes     \* successor takeovers so far
@@ -73,20 +78,22 @@ RunHook ==
        ELSE /\ rec' = rec /\ runPc' = "gone"
   /\ UNCHANGED <<recCancel, note, flag, runSaw, ending, cPc, answered, crashes>>
 
-\* The engine's last cancel check reads the flag (optimize.rs:1179-1183).
-\* It may also run before the hook when the flag is already set (cancel at once).
+\* The engine's last cancel check reads the flag (optimize.rs:1179-1183).  It runs after the
+\* hook, or with no hook at all: a run with nothing to publish never starts a publication, and
+\* a run cancelled at once stops before it.
 RunEngine ==
   /\ runPc \in {"pre", "hooked"}
-  /\ (runPc = "hooked" \/ flag)
   /\ runSaw' = flag
   /\ runPc' = "engineDone"
   /\ UNCHANGED <<rec, recCancel, note, flag, ending, cPc, answered, crashes>>
 
 \* The run decides its ending, with no gate held (S:1122-1169, :1301-1309):
-\* a seen cancel gives cancelled; any other report succeeded; an error failed.
+\* a seen cancel gives cancelled; any other report succeeded; an error failed.  The report is
+\* built here: a flag set after the last check and before this step is in it as ArrivedLate, a
+\* flag set after this step is in no report.
 RunDecide ==
   /\ runPc = "engineDone"
-  /\ ending' = IF runSaw THEN "cancelled" ELSE "succeeded"
+  /\ ending' = IF runSaw THEN "cancelled" ELSE IF flag THEN "late" ELSE "succeeded"
   /\ runPc' = "decided"
   /\ UNCHANGED <<rec, recCancel, note, flag, runSaw, cPc, answered, crashes>>
 
@@ -102,9 +109,9 @@ RunDecideFail ==
 RunWrite ==
   /\ runPc = "decided"
   /\ IF rec \in {"running", "publishing"}
-       THEN /\ rec' = ending
+       THEN /\ rec' = IF ending = "late" THEN "succeeded" ELSE ending
             /\ recCancel' = IF Gate = "postNoCopy" THEN FALSE ELSE recCancel   \* C:746-748
-            /\ note' = (Gate = "pre" /\ runSaw /\ ending # "cancelled")      \* ArrivedLate prose, pre only
+            /\ note' = (Gate = "pre" /\ ending = "late")                      \* ArrivedLate prose, pre only
        ELSE /\ UNCHANGED <<rec, recCancel, note>>
   /\ runPc' = "done"
   /\ UNCHANGED <<flag, runSaw, ending, cPc, answered, crashes>>
@@ -161,10 +168,10 @@ Next ==
 \* A run that ended with the gate: no more steps except late cancels.  Deadlock
 \* is allowed when nothing is left to do.
 Spec == Init /\ [][Next]_vars /\ WF_vars(RunHook) /\ WF_vars(RunEngine)
-        /\ WF_vars(RunDecide) /\ WF_vars(RunWrite) /\ WF_vars(Interrupt) /\ WF_vars(Settle)
+        /\ WF_vars(RunDecide) /\ WF_vars(RunWrite) /\ WF_vars(Interrupt)
 
 \* The same steps with no fairness: nothing is promised to happen.  Used only to show that the
-\* checker reports EventuallyEnds when it does not hold.
+\* checker reports RunEnds when it does not hold.
 SpecUnfair == Init /\ [][Next]_vars
 
 \* --- properties ----------------------------------------------------------
@@ -174,6 +181,7 @@ TypeOK ==
   /\ rec \in Terminal \cup Active
   /\ recCancel \in BOOLEAN /\ note \in BOOLEAN /\ flag \in BOOLEAN
   /\ runPc \in {"pre", "hooked", "engineDone", "decided", "done", "gone"}
+  /\ ending \in {"none", "cancelled", "succeeded", "late", "failed"}
   /\ answered \subseteq Cancelers
   /\ crashes \in 0..MaxCrash
 
@@ -186,7 +194,8 @@ CancelKept == (answered # {} /\ rec \in Terminal) => TraceOnRecord
 \* answer.
 AnsweredIsRecorded == answered # {} => recCancel
 
-\* contract: E5 (liveness).  The operation always ends.  Fairness: run steps, interrupt and
-\* settle are weakly fair; Displace is not.
-EventuallyEnds == <> (rec \in Terminal)
+\* contract: E5.  Liveness: no record stays held by a run for ever.  It ends, or a successor
+\* leaves it unresolved for settlement, which nothing here promises to finish.  Fairness: the
+\* run's steps and Interrupt are weakly fair; Displace and Settle are not.
+RunEnds == <> (rec \in Terminal \cup {"unresolved"})
 =============================================================================

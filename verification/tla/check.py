@@ -17,17 +17,23 @@ Rules checked besides the expected results:
 
 1. Planted failures. Every property a passing configuration of a model
    checks is the named failure of at least one failing configuration of that
-   model that ran, or is listed `unplanted`. A pass that cannot fail proves
-   nothing.
-2. Mirrors. Every path in `<Model>/MIRRORS` exists and is a `paths:` entry
-   of both triggers in .github/workflows/tla.yml, so a change to mirrored
-   code runs the models.
+   model that ran, or is listed `unplanted` with the reason. A pass that
+   cannot fail proves nothing; neither does a model with no configuration,
+   or a pass whose output cannot be read.
+2. Mirrors. Every path in `<Model>/MIRRORS` exists and is an entry of the
+   `paths:` list of both triggers in .github/workflows/tla.yml (a line that
+   is commented out is not one), so a change to mirrored code runs the models.
 3. One fault model. A model that EXTENDS ObjectStore links to the one copy.
 4. Promises. The comment above every property a configuration checks cites
-   the contract statement it holds (`\\* contract: E4, write:3`), or
-   `\\* contract: none` with the reason. Every address a module cites is one
+   the contract statement it holds (`\\* contract: E4, write:3 (G2).` and
+   then the prose), or `\\* contract: none.` and the reason. The list holds
+   contract addresses and nothing else. Every address a module cites is one
    docs/dev/contract.md still defines, so a statement that is renumbered or
    removed, or a gap that is closed, fails here until the model is read again.
+
+A selection that would check less than it says is refused: an unknown option
+or model name, a directory whose module is not named after it, and a
+configuration that is both `ci: manual` and `tlc: skip`.
 
 A second checker guards against a bug in the first. `--checker both` runs
 each configuration with everystate and with TLC (the reference checker,
@@ -35,7 +41,11 @@ tla2tools.jar, pinned below and verified by SHA256) and fails on any
 difference in the result or, for a passing exhaustive run, in the number of
 distinct states. README.md says what is compared and what is left out.
 
-Usage: check.py [--full] [--manual] [--list] [--checker everystate|tlc|both] [Model ...]
+`--coverage` runs no checker. It prints, for each contract statement a model
+cites, the properties that cite it and the configurations that plant their
+failure. The table is derived, so nothing keeps a copy of it.
+
+Usage: check.py [--full] [--manual] [--list] [--coverage] [--checker everystate|tlc|both] [Model ...]
 """
 
 import hashlib
@@ -53,6 +63,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 WORKFLOW = os.path.join(ROOT, ".github", "workflows", "tla.yml")
 CONTRACT = os.path.join("docs", "dev", "contract.md")
+CHECKED = ("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES")
 KEYWORDS = {
     "SPECIFICATION", "INIT", "NEXT", "CONSTANT", "CONSTANTS", "INVARIANT", "INVARIANTS",
     "PROPERTY", "PROPERTIES", "SYMMETRY", "VIEW", "ALIAS", "CHECK_DEADLOCK",
@@ -68,13 +79,31 @@ TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TLC_JAVA_OPTS = "-XX:+UseParallelGC -Xmx10g"
 
 
+def strip_comments(text):
+    """A module or a configuration without its `(* *)` and `\\*` comments."""
+    return re.sub(r"\\\*.*", "", re.sub(r"\(\*.*?\*\)", " ", text, flags=re.S))
+
+
+def sections(text):
+    """A configuration as its sections, [(keyword, [token, ...]), ...], with comments left out."""
+    found = []
+    for token in strip_comments(text).split():
+        if token in KEYWORDS:
+            found.append((token, []))
+        elif found:
+            found[-1][1].append(token)
+        else:
+            found.append(("", [token]))  # a token before any keyword: the checkers refuse it too
+    return found
+
+
 class Config:
     def __init__(self, model, path):
         self.model, self.path, self.name = model, path, os.path.basename(path)[: -len(".cfg")]
         text = open(path).read()
         notes = re.findall(r"^\\\*\s*(expect|run|ci|unplanted|tlc):\s*(.*)$", text, re.M)
         self.expect, self.failure, self.simulate, self.skip, self.unplanted = None, None, None, False, set()
-        self.tlc_skip = None
+        self.tlc_skip, self.unreasoned = None, []
         for key, value in notes:
             words = value.split()
             if key == "expect":
@@ -84,19 +113,21 @@ class Config:
                 self.simulate = dict(word.split("=") for word in words[1:])
             elif key == "ci" and words and words[0] in ("skip", "manual"):
                 self.skip = words[0]
-            elif key == "unplanted":
+            elif key == "unplanted" and words:
                 self.unplanted.add(words[0])
+                if len(words) < 2:
+                    self.unreasoned.append(
+                        f"`\\* unplanted: {words[0]}` states why it needs no failing configuration")
             elif key == "tlc" and words and words[0] == "skip":
                 self.tlc_skip = " ".join(words[1:]) or "no reason given"
         # The properties this configuration checks.
-        self.properties, self.temporal, section = [], [], None
-        for token in re.sub(r"\\\*.*", "", text).split():
-            if token in KEYWORDS:
-                section = token
-            elif section in ("INVARIANT", "INVARIANTS", "PROPERTY", "PROPERTIES"):
-                self.properties.append(token)
-                if section in ("PROPERTY", "PROPERTIES"):
-                    self.temporal.append(token)
+        self.properties, self.temporal = [], []
+        self.sections = sections(text)
+        for keyword, tokens in self.sections:
+            if keyword in CHECKED:
+                self.properties += tokens
+                if keyword in ("PROPERTY", "PROPERTIES"):
+                    self.temporal += tokens
 
     def problems(self):
         if self.expect is None:
@@ -107,7 +138,10 @@ class Config:
             return [f"expects {self.failure} to fail but does not check it"]
         if self.tlc_skip is not None and self.tlc_skip == "no reason given":
             return ["`\\* tlc: skip` states why TLC does not check it"]
-        return []
+        if self.tlc_skip is not None and self.skip == "manual":
+            return ["`ci: manual` and `tlc: skip` together: no run would check it "
+                    "(TLC is the one checker of a manual configuration in CI)"]
+        return self.unreasoned
 
     def run(self):
         command = ["everystate", "-json", "-config", self.name + ".cfg"]
@@ -133,9 +167,10 @@ class Config:
         with tempfile.TemporaryDirectory() as scratch:
             path = self.path
             if properties is not None:
+                # Written from the sections, not the lines: a section may span lines or share one.
                 path = os.path.join(scratch, "one.cfg")
-                keep = [line for line in open(self.path).read().splitlines()
-                        if not re.match(r"\s*(INVARIANT|INVARIANTS|PROPERTY|PROPERTIES)\b", line)]
+                keep = [" ".join([keyword, *tokens]) for keyword, tokens in self.sections
+                        if keyword not in CHECKED]
                 open(path, "w").write("\n".join(keep + [f"PROPERTY {p}" for p in properties]) + "\n")
             command = ["java", *os.environ.get("TLC_JAVA_OPTS", TLC_JAVA_OPTS).split(),
                        "-cp", jar, "tlc2.TLC", "-metadir", os.path.join(scratch, "states"),
@@ -171,8 +206,14 @@ class Config:
 
     def tlc_liveness_failures(self, jar):
         """The temporal properties TLC finds violated, each checked alone (TLC does not name them)."""
-        return sorted(p for p in self.temporal
-                      if self.run_tlc(jar, properties=[p])[1]["kind"] == "liveness")
+        found = []
+        for name in self.temporal:
+            kind = self.run_tlc(jar, properties=[name])[1]["kind"]
+            if kind == "liveness":
+                found.append(name)
+            elif kind != "ok":
+                found.append(f"{name}:{kind}")  # a run nobody can read is not a pass
+        return sorted(found)
 
 
 def run_measured(command, cwd):
@@ -191,7 +232,8 @@ def run_measured(command, cwd):
 
 def tlc_jar():
     """The pinned tla2tools.jar: `$TLC_JAR`, else a cached download. Its SHA256 must match the pin."""
-    path = os.environ.get("TLC_JAR") or os.path.join(
+    # Absolute: TLC runs in the model's directory, and must run the jar that was verified here.
+    path = os.path.abspath(os.environ["TLC_JAR"]) if os.environ.get("TLC_JAR") else os.path.join(
         os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
         "omnigraph-tla", f"tla2tools-{TLC_VERSION}.jar")
     if not os.path.exists(path):
@@ -230,7 +272,9 @@ def settle(config, checker, jar):
         results["tlc"] = (code, result)
     for checker_name, (code, result) in results.items():
         name = result.get("name")
-        good = code == config.expect and (config.expect == 0 or name == config.failure)
+        # A pass is a result that says so: an exit of 0 with output nobody can read is not one.
+        good = code == config.expect and (
+            result["kind"] == "ok" if config.expect == 0 else name == config.failure)
         if not good:
             want = f"{config.expect} {config.failure or ''}".strip()
             problems.append(f"{checker_name} exit={code} {result['kind']} {name or ''} expected={want}\n"
@@ -251,7 +295,7 @@ def compare(config, es, tlc):
         # Exhaustive and passing: both visited every reachable state. (A failing run stops at its
         # first violation, so its counts depend on the search order and are not compared.)
         for field in ("distinct", "generated"):
-            if es.get(field) != tlc.get(field):
+            if es.get(field) is None or es.get(field) != tlc.get(field):
                 found.append(f"{field} states: everystate {es.get(field)}, TLC {tlc.get(field)}")
     return found
 
@@ -261,7 +305,12 @@ def mirror_problems(model, directory):
     if not os.path.exists(listing):
         return [f"{model}: no MIRRORS file (the files this model describes, one path per line)"]
     workflow = open(WORKFLOW).read()
-    triggers = re.findall(r"^  (pull_request|push):\n((?:    .*\n)+)", workflow, re.M)
+    triggers = []
+    for trigger, body in re.findall(r"^  (pull_request|push):\n((?:    .*\n)+)", workflow, re.M):
+        listed = re.search(r"^    paths:\n((?:      .*\n)+)", body, re.M)
+        # A line that is the entry and nothing else: a commented-out path is not one.
+        triggers.append((trigger, set(re.findall(r'^      - "([^"\n]+)"[ \t]*$', listed.group(1), re.M))
+                         if listed else set()))
     found = []
     for line in open(listing):
         path = line.split("#")[0].strip()
@@ -269,8 +318,8 @@ def mirror_problems(model, directory):
             continue
         if not os.path.exists(os.path.join(ROOT, path)):
             found.append(f"{model}/MIRRORS: {path} does not exist")
-        for trigger, body in triggers:
-            if f'- "{path}"' not in body:
+        for trigger, entries in triggers:
+            if path not in entries:
                 found.append(f"{model}/MIRRORS: {path} is not a `paths:` entry of `{trigger}` in tla.yml")
     if len(triggers) != 2:
         found.append("tla.yml: expected a pull_request and a push trigger with paths")
@@ -283,20 +332,40 @@ def contract_addresses():
     text = open(os.path.join(ROOT, CONTRACT)).read()
     kinds = re.findall(r"^\| \*\*(\w+)\*\* \|", text, re.M)  # the rows of the rules per kind
     columns = [cell.split()[0] for cell in re.search(r"^\| \| (sees .*) \|$", text, re.M).group(1).split("|")]
-    boundary = text.split("\n## Boundary\n")[1].split("\n## ")[0]
+    section = lambda title: text.split(f"\n## {title}\n")[1].split("\n## ")[0]
+    boundary = section("Boundary")
     defined = set(re.findall(r"^\*\*(E\d+)\.", text, re.M))  # a rule for every operation
-    defined |= set(re.findall(r"^\| `([GD]\d+)`[ †]*\|", text, re.M))  # a gap or a decision
+    defined |= set(re.findall(r"^\| `(G\d+)` \|", section("Gaps"), re.M))
+    defined |= set(re.findall(r"^\| `(D\d+)`[ †]*\|", section("Decisions"), re.M))
     defined |= set(re.findall(r"^\d+\. `(\w+:\d+)`", text, re.M))  # a detail of one kind
     defined |= {f"{kind}.{column}" for kind in kinds for column in columns}
     defined |= {f"{a}+{b}" for at, a in enumerate(kinds) for b in kinds[at:]}
     defined |= {"Boundary, " + name for name in re.findall(r"^- \*\*([^*]+)\.\*\*", boundary, re.M)}
     kind = "|".join(kinds)
-    pattern = re.compile(rf"\b[EGD]\d+\b|\b(?:{kind})(?::\d+|\.\w+|\+\w+)|Boundary, [A-Z][a-z]+(?: [a-z]+)*")
+    pattern = re.compile(rf"\b[EGD]\d+(?![\w:])|\b(?:{kind})(?::\d+|\.\w+|\+\w+)(?![\w:])"
+                         rf"|Boundary, [A-Z][a-z]+(?: [a-z]+)*")
     return defined, pattern
 
 
+def citation(text, pattern):
+    """What follows `contract:` in a comment, up to the end of its first sentence: the addresses
+    it lists, or "none", and what is wrong with it."""
+    listed, _, rest = text.partition(". ")
+    listed = listed.strip().rstrip(".")
+    if re.match(r"none\b", listed):
+        wrong = None if listed == "none" and rest.strip() else "`contract: none.` is followed by the reason"
+        return "none", wrong
+    addresses = pattern.findall(listed)
+    left = re.sub(r"[\s,()]", "", pattern.sub("", listed))
+    if left or not addresses:
+        return addresses, (f"`contract: {listed}` is a list of contract addresses and nothing else "
+                           f"(`E4, write:3 (G2).` then the prose); `{left or listed}` is not one")
+    return addresses, None
+
+
 def citation_problems():
-    """Rule 4, second half: every address a module cites after the word `contract` exists."""
+    """Rule 4, second half: every address a module cites after the word `contract` exists, and a
+    `contract:` comment is a list of addresses, or `none` and the reason."""
     defined, pattern = contract_addresses()
     found = []
     for directory, _, names in sorted(os.walk(HERE)):
@@ -305,19 +374,23 @@ def citation_problems():
             if not name.endswith(".tla") or os.path.islink(path):
                 continue
             for number, line in enumerate(open(path), 1):
+                where = f"{os.path.relpath(path, HERE)}:{number}"
+                listed = re.search(r"\\\*\s*contract:\s*(.*)", line)
+                if listed and (wrong := citation(listed.group(1), pattern)[1]):
+                    found.append(f"{where}: {wrong}")
                 cited = re.search(r"\bcontract\b(.*)", line)
                 for address in pattern.findall(cited.group(1)) if cited else []:
                     if address not in defined:
-                        found.append(f"{os.path.relpath(path, HERE)}:{number}: cites `{address}`, "
-                                     f"which {CONTRACT} does not define")
+                        found.append(f"{where}: cites `{address}`, which {CONTRACT} does not define")
     return found
 
 
-def promise_problems(model, directory, configs):
-    """Rule 4, first half: every checked property cites a contract statement, or `none`."""
+def promises(model, directory, configs):
+    """Rule 4, first half: every checked property cites a contract statement, or `none`.
+    Returns the problems and, for each property, what its comment cites."""
     _, pattern = contract_addresses()
     lines = open(os.path.join(directory, model + ".tla")).read().split("\n")
-    found = []
+    found, cites = [], {}
     for name in sorted({name for config in configs for name in config.properties}):
         at = next((i for i, line in enumerate(lines) if re.match(rf"{re.escape(name)}\s*==", line)), None)
         if at is None:
@@ -327,19 +400,37 @@ def promise_problems(model, directory, configs):
         while at > 0 and lines[at - 1].startswith("\\*"):
             at -= 1
             comment.insert(0, lines[at])
-        cited = [re.search(r"\bcontract:\s*(.*)", line) for line in comment]
-        cited = [match.group(1) for match in cited if match]
-        if not any(pattern.search(text) or re.match(r"none\b", text) for text in cited):
+        cited = [re.search(r"\\\*\s*contract:\s*(.*)", line) for line in comment]
+        cited = [citation(match.group(1), pattern)[0] for match in cited if match]
+        if not any(cited):
             found.append(f"{model}: the comment above {name} names no contract statement "
-                         f"(`\\* contract: E4`, or `\\* contract: none` and why)")
-    return found
+                         f"(`\\* contract: E4.`, or `\\* contract: none.` and why)")
+        cites[name] = sorted({a for listed in cited if listed != "none" for a in listed})
+    return found, cites
+
+
+def coverage(models):
+    """The contract statements the models cite: statement, the properties that cite it, and the
+    configurations whose named failure is that property."""
+    rows = {}
+    for model in models:
+        directory = os.path.join(HERE, model)
+        configs = [Config(model, os.path.join(directory, name))
+                   for name in sorted(os.listdir(directory)) if name.endswith(".cfg")]
+        for name, addresses in promises(model, directory, configs)[1].items():
+            planted = sorted(config.name[len(model) + 1:] for config in configs
+                             if config.expect and config.failure == name)
+            for address in addresses:
+                rows.setdefault(address, []).append(f"{model}.{name} (fails in: {', '.join(planted) or 'none'})")
+    order = lambda address: (re.sub(r"\d+", "", address), [int(n) for n in re.findall(r"\d+", address)])
+    for address in sorted(rows, key=order):
+        for at, row in enumerate(rows[address]):
+            print(f"{address if at == 0 else '':<22} {row}")
+    return 0
 
 
 def main(argv):
     sys.stdout.reconfigure(line_buffering=True)  # a run that is killed still shows how far it got
-    full = "--full" in argv
-    manual = "--manual" in argv
-    listing = "--list" in argv
     checker = "everystate"
     if "--checker" in argv:
         at = argv.index("--checker")
@@ -347,11 +438,28 @@ def main(argv):
         argv = argv[:at] + argv[at + 2:]
         if checker not in ("everystate", "tlc", "both"):
             sys.exit("--checker takes everystate, tlc or both")
-    chosen = [arg for arg in argv if not arg.startswith("--")]
+    options = {arg for arg in argv if arg.startswith("-")}
+    if unknown := options - {"--full", "--manual", "--list", "--coverage"}:
+        sys.exit(f"unknown option {' '.join(sorted(unknown))} (the usage is at the top of check.py)")
+    full, manual, listing = "--full" in options, "--manual" in options, "--list" in options
+    chosen = [arg for arg in argv if not arg.startswith("-")]
+    # A model is a directory `<Model>` that holds `<Model>.tla`. A directory with a module or a
+    # configuration and no module of its own name would be left out without a word.
+    models, failed = [], False
+    for name in sorted(os.listdir(HERE)):
+        inside = os.listdir(os.path.join(HERE, name)) if os.path.isdir(os.path.join(HERE, name)) else []
+        if name + ".tla" in inside:
+            models.append(name)
+        elif any(entry.endswith((".tla", ".cfg")) for entry in inside):
+            print(f"FAIL {name}/ holds a module or a configuration and no {name}.tla")
+            failed = True
+    if unknown := [name for name in chosen if name not in models]:
+        sys.exit(f"no model named {' '.join(unknown)} (the models: {' '.join(models) or 'none'})")
+    if not models:
+        sys.exit("no model under " + HERE)
+    if "--coverage" in options:
+        return coverage([model for model in models if not chosen or model in chosen])
     jar = tlc_jar() if checker != "everystate" and not listing else None
-    models = sorted(name for name in os.listdir(HERE)
-                    if os.path.exists(os.path.join(HERE, name, name + ".tla")))
-    failed = False
     for problem in citation_problems():
         print("FAIL", problem)
         failed = True
@@ -362,17 +470,22 @@ def main(argv):
         for problem in mirror_problems(model, directory):
             print("FAIL", problem)
             failed = True
-        if "ObjectStore" in re.findall(r"^EXTENDS(.*)$", open(os.path.join(directory, model + ".tla")).read(), re.M)[0]:
+        module = strip_comments(open(os.path.join(directory, model + ".tla")).read())
+        extends = re.search(r"\bEXTENDS\s+(\w+(?:\s*,\s*\w+)*)", module)  # the list may span lines
+        if extends and "ObjectStore" in re.split(r"\s*,\s*", extends.group(1)):
             link = os.path.join(directory, "ObjectStore.tla")
             if not os.path.islink(link) or os.path.realpath(link) != os.path.join(os.path.realpath(HERE), "ObjectStore.tla"):
                 print(f"FAIL {model}/ObjectStore.tla is not a link to ../ObjectStore.tla")
                 failed = True
         configs = [Config(model, os.path.join(directory, name))
                    for name in sorted(os.listdir(directory)) if name.endswith(".cfg")]
-        for problem in promise_problems(model, directory, configs):
+        if not configs:
+            print(f"FAIL {model} has no configuration: nothing checks it")
+            failed = True
+        for problem in promises(model, directory, configs)[0]:
             print("FAIL", problem)
             failed = True
-        planted, ran_all = set(), True
+        planted = set()
         for config in configs:
             for problem in config.problems():
                 print(f"FAIL {config.name}: {problem}")
@@ -381,7 +494,6 @@ def main(argv):
                 continue
             if (config.skip == "skip" and not full) or (config.skip == "manual" and not manual):
                 print(f"SKIP {config.name} (ci: {config.skip}; runs with --{'full' if config.skip == 'skip' else 'manual'})")
-                ran_all = ran_all and config.expect == 0
                 continue
             if listing:
                 print(f"     {config.name} expect={config.expect} {config.failure or ''}"

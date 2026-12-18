@@ -3,9 +3,10 @@ name: TLA+ models
 # Model-checks the protocol models under verification/tla and compares each
 # result with what its .cfg expects (verification/tla/README.md). The planted
 # failures must keep failing: they show the checker still finds the bugs the
-# models were written for. A pull request runs the quick configurations; the
-# nightly run adds the ones marked `ci: skip` (`check.sh --full`) and checks
-# every result a second time with TLC (`--checker both`). Trace validation
+# models were written for. A pull request runs the quick configurations with
+# everystate. The nightly run adds the ones marked `ci: skip` and checks each
+# with everystate and TLC (`check.sh --full --checker both`), then runs every
+# configuration, the `ci: manual` ones included, with TLC alone. Trace validation
 # (`trace.sh`, same README) checks the code against a model: it records seeded
 # runs of the real code under omnigraph-dst and asks the checker whether the
 # model allows each.
@@ -30,9 +31,12 @@ on:
       - "crates/omnigraph-catalog/src/writer_epoch.rs"
       - "crates/omnigraph-cluster/src/admission.rs"
       - "crates/omnigraph-cluster/src/admission/stamps.rs"
+      - "crates/omnigraph-cluster/src/lease.rs"
       - "crates/omnigraph-cluster/src/operations.rs"
       - "crates/omnigraph-cluster/src/state_lock.rs"
+      - "crates/omnigraph-server/src/lib.rs"
       - "crates/omnigraph-server/src/recorded_operations.rs"
+      - "crates/omnigraph/src/db/omnigraph/optimize.rs"
   push:
     branches: [main]
     paths:
@@ -54,9 +58,12 @@ on:
       - "crates/omnigraph-catalog/src/writer_epoch.rs"
       - "crates/omnigraph-cluster/src/admission.rs"
       - "crates/omnigraph-cluster/src/admission/stamps.rs"
+      - "crates/omnigraph-cluster/src/lease.rs"
       - "crates/omnigraph-cluster/src/operations.rs"
       - "crates/omnigraph-cluster/src/state_lock.rs"
+      - "crates/omnigraph-server/src/lib.rs"
       - "crates/omnigraph-server/src/recorded_operations.rs"
+      - "crates/omnigraph/src/db/omnigraph/optimize.rs"
   schedule:
     - cron: "45 4 * * *"
   workflow_dispatch:
@@ -136,6 +143,8 @@ jobs:
       # The second checker (verification/tla/README.md, "Two checkers"): a bug in
       # everystate must not give a false pass, so every configuration also runs
       # with TLC, and the two results are compared.
+      # The checker is the pinned jar (check.py verifies its SHA256). The JVM
+      # that runs it is pinned to a major version only.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
