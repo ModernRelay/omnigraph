@@ -17349,6 +17349,54 @@ async fn v17_a_claim_that_lost_its_version_to_an_ordinary_publish_is_not_fenced(
     );
 }
 
+/// A managed owner in its own process still holds its epoch when a later
+/// admission claims the branch from another process. Its next publish is
+/// refused as superseded and names the epoch it held, and the refusal gives
+/// that epoch up: the refusal after it reports nothing held.
+#[tokio::test]
+async fn a_superseded_managed_owner_in_its_own_process_gives_up_its_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let main = live_identifier(uri, None).await;
+    let mut displaced = publisher_in(uri, None, &Arc::default());
+    displaced.admission = Some(40);
+    let mut successor = publisher_in(uri, None, &Arc::default());
+    successor.admission = Some(41);
+
+    assert_eq!(displaced.claim_writer_epoch(&main).await.unwrap().epoch, 1);
+    let claimed = successor.claim_writer_epoch(&main).await.unwrap();
+    assert_eq!(claimed.epoch, 2);
+    let version = claimed.published.dataset.version().version;
+
+    for held in [Some(1), None] {
+        let refusal = publish_a_commit(&displaced, None)
+            .await
+            .expect_err("a superseded owner published");
+        assert!(refusal.is_writer_admission_superseded());
+        let OmniError::Manifest(error) = refusal else {
+            panic!("unexpected refusal: {refusal:?}")
+        };
+        assert!(
+            matches!(
+                error.details,
+                Some(ManifestConflictDetails::WriterAdmissionSuperseded {
+                    held: reported,
+                    admission: Some(40),
+                    current_admission: 41,
+                    current: 2,
+                    ..
+                }) if reported == held
+            ),
+            "held {held:?}: {error:?}"
+        );
+    }
+    let latest = open_manifest_dataset(uri, None).await.unwrap();
+    assert_eq!(latest.version().version, version);
+}
+
 /// A new admission in the same process must take a version. A delayed claim
 /// or publication from the old handle can neither use nor clear the new one.
 #[tokio::test]

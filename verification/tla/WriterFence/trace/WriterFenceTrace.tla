@@ -10,11 +10,14 @@
 (* record, the ledger record and the head of __manifest.  Three are what   *)
 (* the store's log shows: how the last request that took effect was        *)
 (* conditioned (create, replace or put), how many requests took effect,    *)
-(* and how many publishes of each process landed.  A recorded observation  *)
+(* and how many publishes of each process landed.  One is what the code    *)
+(* knows of its own requests: how many of each process are sent and not    *)
+(* landed.  A recorded observation                                         *)
 (* names the values of some variables after one step; the checker searches *)
 (* for the unrecorded steps between observations (everystate conform       *)
-(* -hidden).  Every observation names all six, so an unrecorded step       *)
-(* cannot be a write the store did not answer.  The store of WriterFence   *)
+(* -hidden).  Every observation names all seven, so an unrecorded step     *)
+(* cannot be a write the store did not answer, nor a request the code did  *)
+(* not send.  The store of WriterFence                                     *)
 (* is a function on tuples, which a recording cannot name, so the ghost    *)
 (* variables carry its records.                                            *)
 (*                                                                         *)
@@ -24,9 +27,9 @@
 (***************************************************************************)
 EXTENDS WriterFence
 
-VARIABLES oLock, oLedger, oHead, oOp, oWrites, oPubs
+VARIABLES oLock, oLedger, oHead, oOp, oWrites, oPubs, oFlight
 
-tvars == <<vars, oLock, oLedger, oHead, oOp, oWrites, oPubs>>
+tvars == <<vars, oLock, oLedger, oHead, oOp, oWrites, oPubs, oFlight>>
 
 HeadOf(s) == CHOOSE v \in 1..MaxVer : M(v) \in DOMAIN s /\ \A u \in 1..MaxVer : M(u) \in DOMAIN s => u <= v
 
@@ -42,6 +45,7 @@ Project ==
      IN /\ oOp' = IF effect THEN (CHOOSE r \in gone : TRUE).op ELSE oOp
         /\ oWrites' = IF effect THEN oWrites + 1 ELSE oWrites
   /\ oPubs' = [p \in Procs |-> Cardinality({i \in 1..Len(log') : log'[i].w[1] = p})]
+  /\ oFlight' = [p \in Procs |-> Cardinality({r \in net' : r.from[1] = p})]
 
 TInit ==
   /\ Init
@@ -51,6 +55,7 @@ TInit ==
   /\ oOp = "none"
   /\ oWrites = 0
   /\ oPubs = [p \in Procs |-> 0]
+  /\ oFlight = [p \in Procs |-> 0]
 
 TNext == Next /\ Project
 

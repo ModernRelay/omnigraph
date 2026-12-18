@@ -7,7 +7,8 @@ A recording line is one of (crates/omnigraph-dst/tests/integration/writer_fence_
 
   {"write": {"method", "key", "applied", "body"}}   a write the bucket answered
   {"note": {"event", "who", ...}}                   a step of a process
-  {"rows": {"version", "epoch", "admission"}}       the writer rows of a `__manifest` version
+  {"rows": {"version", "epoch", "admission", "native"}}
+                                                    the writer row of a `__manifest` version, as stored
 
 This file is the one place that says what an event of the code is in the model:
 
@@ -19,14 +20,23 @@ This file is the one place that says what an event of the code is in the model:
   each of those writes        oOp     how the request was conditioned (METHODS), and
                               oWrites how many requests took effect so far
   a publish that landed       oPubs   how many publishes of each process landed
+  a request held in flight    oFlight how many requests of each process are sent and not landed
   lease_held, bound, claim_end, sender_stopped_waiting, crash
                               adm and pc, pc, held and pc, late, alive and crashes
 
-Every observation names the whole store (oLock, oLedger, oHead, oOp, oWrites, oPubs), also one
-whose event wrote nothing. So the unrecorded steps between two observations cannot hold a write
-the bucket did not answer: a call that reports success is explained by the write the bucket
-logged, or it is rejected. A publish call that reports success names one more landed publish of
-its process than before the call.
+Every observation names the whole store (oLock, oLedger, oHead, oOp, oWrites, oPubs, oFlight),
+also one whose event wrote nothing. So the unrecorded steps between two observations cannot hold
+a write the bucket did not answer, nor a request the code did not send: a call that reports
+success is explained by the write the bucket logged, or it is rejected. A publish call names the
+landed publishes of its process when it ends: one more than before it when it reports success,
+as many as before it when it reports a failure (the model has no publish that lands and tells
+its waiting sender otherwise). A request in flight is the model's own sender's: the process
+that stopped waiting has one, and no other process has any.
+
+Every applied write of a modelled object is an observation, also one the model has no step for:
+a write of a `__manifest` version that exists, or a ledger write that keeps the generation and
+changes the stamp's lock id. Those count as an effect with the store as it was, which no run of
+the model has, so they are rejected.
 
 A write the store answered and did not apply changes no state, so it is not an observation: it is
 one of the unrecorded steps. The model has no ledger write but the stamp, no lock write but the
@@ -77,11 +87,6 @@ def _proc(who):
     return "p" + str("ABCDEFGH".index(who) + 1)
 
 
-def _modelled(key):
-    return (key.endswith("/__cluster/lock.json") or key.endswith("/__cluster/state.json")
-            or _version(key) is not None)
-
-
 def observations(lines):
     """-> (observations, constants of the configuration)."""
     events = [line.get("note", {}).get("event") for line in lines]
@@ -91,12 +96,21 @@ def observations(lines):
     if any("rows" not in line for line in lines[end + 1:]):
         raise Contradiction("a step is recorded after `serving_ends`")
     before, window = lines[:cut], lines[cut + 1:end]
-    rows = {line["rows"]["version"]: line["rows"] for line in lines if "rows" in line}
+    if not any(line.get("note", {}).get("event") == "start" for line in window):
+        raise Contradiction("no process starts between `serving_begins` and `serving_ends`: nothing was recorded")
+    # The writer row main reads at a version: a row written on another native ref than main's
+    # (`native` not null) gives main epoch 0 and no admission (WriterEpochRow::resolved).
+    rows = {line["rows"]["version"]: line["rows"] if line["rows"].get("native") is None
+            else dict(line["rows"], epoch=0, admission=None)
+            for line in lines if "rows" in line}
     writes = [line["write"] for line in before if "write" in line and line["write"]["applied"]]
 
     # What serving begins from.
-    ledger0 = max((json.loads(w["body"])["admission_stamp"]["generation"]
-                   for w in writes if w["key"].endswith("/__cluster/state.json")), default=0)
+    stamps = [json.loads(w["body"])["admission_stamp"] for w in writes if w["key"].endswith("/__cluster/state.json")]
+    ledger0 = max((stamp["generation"] for stamp in stamps), default=0)
+    # The lock id of the stamp serving begins from: a write that changes it and keeps the
+    # generation is a change of the stamp.
+    stamp0 = next((stamp["lock_id"] for stamp in reversed(stamps) if stamp["generation"] == ledger0), None)
     head0 = max((v for v in (_version(w["key"]) for w in writes) if v), default=1)
     if (rows[head0]["epoch"], rows[head0]["admission"]) != (0, None):
         raise Unmodelled(f"serving begins at a head with writer rows {rows[head0]}: "
@@ -115,6 +129,7 @@ def observations(lines):
         "oOp": "none",
         "oWrites": 0,
         "oPubs": {name: 0 for name in ["p0"] + sorted(set(names))},
+        "oFlight": {name: 0 for name in ["p0"] + sorted(set(names))},
     }
 
     def emit(state):
@@ -155,8 +170,9 @@ def observations(lines):
     call = None       # the call running: "claim", "publish" or "held" (a held request arriving)
     before_call = 0   # the landed publishes of the caller when its publish call began
     waiting = None    # (who, key) of the request whose sender stopped waiting
-    arrived = False   # whether the held request that is arriving took effect
-    lock_version, generation, stamped_by = 1, ledger0, None
+    arrived = None    # the held request that is arriving: None until the bucket logs it, then whether it applied
+    landed = set()    # the `__manifest` versions (relative) written since serving began
+    lock_version, generation, stamped_by = 1, ledger0, stamp0
     late, crashes, top = 0, 1, 1  # p0 is gone
 
     for line in window:
@@ -204,22 +220,40 @@ def observations(lines):
                     # The observation names the store as the bucket left it, so a call that wrote
                     # nothing (or twice) has no run of the model.
                     emit({"oPubs": dict(store["oPubs"], **{_proc(who): before_call + 1})})
-                elif event == "publish_end" and note["error"].startswith("writer fenced"):
-                    # PubCheck fences the publish and releases the holder.
-                    known[_proc(who)]["held"] = 0
-                    emit({"held": of(_proc(who), 0)})
+                elif event == "publish_end":
+                    # The call says nothing was published. The model has no publish that lands and
+                    # tells its waiting sender otherwise, so the landed publishes of this process are
+                    # as many as before the call: one that landed all the same has no run.
+                    state = {"oPubs": dict(store["oPubs"], **{_proc(who): before_call})}
+                    if note["error"].startswith("writer fenced"):
+                        # PubCheck fences the publish and releases the holder.
+                        known[_proc(who)]["held"] = 0
+                        state["held"] = of(_proc(who), 0)
+                    emit(state)
                 else:
-                    emit({})  # a refused call: the process is between calls again, the store as it was
+                    emit({})  # a refused claim: the process is between calls again, the store as it was
             elif event == "held_request_arrives":
                 if waiting != (who, note["key"]):
                     raise Contradiction(f"the held request of {who} on {note['key']} arrives; "
                                         f"the request a sender stopped waiting for is {waiting}")
-                busy, call, arrived = who, "held", False  # the write that follows is the held request landing
+                busy, call, arrived = who, "held", None  # the write that follows is the held request landing
             elif event == "held_request_answered":
+                # The answer is the bucket's: the bucket logged this request, on this key, with
+                # this outcome. A refusal that never reached the bucket is not one.
+                if arrived is None:
+                    raise Contradiction(f"the held request of {who} on {note['key']} is answered; "
+                                        "the bucket logged no request on that key")
                 if note["applied"] != arrived or waiting != (who, note["key"]):
                     raise Contradiction(f"the held request of {who} is answered applied={note['applied']}; "
                                         f"the bucket logged applied={arrived}")
+                if not arrived and note.get("refusal") != "already_exists":
+                    raise Contradiction(f"the held request of {who} is refused with `{note.get('refusal')}`; "
+                                        "the bucket refuses a create of a version that exists as already existing")
                 busy, call, waiting = None, None, None
+                if not arrived:
+                    # The request landed without effect: it is no longer in flight.
+                    store["oFlight"][_proc(who)] = 0
+                    emit({})
             elif event == "sender_stopped_waiting":
                 # The model's publish request names the version after the head its call read, and
                 # no other process ran since the call began.
@@ -230,6 +264,8 @@ def observations(lines):
                 waiting = (who, note["key"])
                 late, busy, call = late + 1, None, None
                 calling.discard(_proc(who))
+                # The request in flight is this process's: the model's sender is the recorded one.
+                store["oFlight"][_proc(who)] = 1
                 emit({"late": late})
             elif event == "crash":
                 crashes += 1
@@ -244,6 +280,12 @@ def observations(lines):
             continue
         write = line["write"]
         key = write["key"]
+        if call == "held" and _version(key) is not None:
+            # The held request reaching the bucket: this key, a create, once.
+            if key != waiting[1] or write["method"] != "create" or arrived is not None:
+                raise Contradiction(f"a `{write['method']}` of {key} is logged while the held request "
+                                    f"(a create of {waiting[1]}) arrives")
+            arrived = write["applied"]
         if not write["applied"]:
             continue  # a request the store answered and did not apply changes no state
         if key.endswith("/__cluster/lock.json"):
@@ -265,17 +307,25 @@ def observations(lines):
                 took_effect(write["method"], key)
                 store["oLedger"] = {"gen": generation - ledger0, "by": [process[stamped_by], 0]}
                 emit({})
-            elif stamped_by is not None and stamp["lock_id"] != stamped_by:
-                raise Unmodelled("a ledger write kept the stamp's generation and changed its lock id")
-        elif (version := _version(key)) is not None and version > head0:
+            elif stamp["lock_id"] != stamped_by:
+                # The stamp changed and its generation did not: an effect the model has no step
+                # for, observed with the ledger as the model has it.
+                stamped_by = stamp["lock_id"]
+                took_effect(write["method"], key)
+                emit({})
+        elif (version := _version(key)) is not None and (version <= head0 or version in landed):
+            # A write of a version that exists (the head serving began from, or one written
+            # since): an effect the model has no step for, observed with the head as it was.
+            took_effect(write["method"], key)
+            emit({})
+        elif version is not None:
+            landed.add(version)
             row = rows[version]
             writer = busy
             if writer is None:
                 raise Unmodelled(f"__manifest version {version} landed with no call running")
             if call == "held":
-                if key != waiting[1]:
-                    raise Contradiction(f"a write of {key} lands while the held request on {waiting[1]} arrives")
-                arrived = True
+                store["oFlight"][_proc(writer)] = 0
             admission = row["admission"]
             if admission is not None and admission <= ledger0:
                 raise Unmodelled(f"version {version} carries admission {admission}, not above {ledger0} at the start")
@@ -286,8 +336,6 @@ def observations(lines):
             store["oHead"] = {"ver": top, "ep": row["epoch"],
                               "ad": 0 if admission is None else admission - ledger0, "w": [_proc(writer), 0]}
             emit({})
-        elif _modelled(key) and _version(key) is None:
-            raise Unmodelled(f"a write of {key} the mapping has no case for")
     constants = {
         "Procs": "{" + ", ".join(["p0"] + sorted(set(names))) + "}",
         "Variant": '"main"', "SilenceOnly": "FALSE",
@@ -442,6 +490,103 @@ def _held_request_elsewhere(lines):
     return lines
 
 
+def _serving(lines):
+    return next(i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "serving_begins")
+
+
+def _refusal_unlogged(lines):
+    """A held request is answered as refused and the bucket logged no request for it."""
+    at = next((i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "held_request_answered"
+               and not line["note"]["applied"]), None)
+    if at is None or "write" not in lines[at - 1]:
+        return None
+    return lines[: at - 1] + lines[at:]
+
+
+def _refusal_not_a_conflict(lines):
+    """A held request is refused for another reason than the version existing."""
+    at = next((i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "held_request_answered"
+               and not line["note"]["applied"]), None)
+    if at is None:
+        return None
+    lines = json.loads(json.dumps(lines))
+    lines[at]["note"]["refusal"] = "other"
+    return lines
+
+
+def _stale_sender_stops_waiting(lines):
+    """A fenced publish is said to have sent its request and stopped waiting for it. The model's
+    fenced process sends nothing; before requests in flight were observed, another process's
+    unrecorded send explained it."""
+    at = next((i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "publish_end"
+               and not line["note"]["ok"] and line["note"]["error"].startswith("writer fenced")), None)
+    head = _manifest_write(lines[: at or 0]) if at else None
+    if head is None:
+        return None
+    lines = json.loads(json.dumps(lines))
+    folder, _, file = lines[head]["write"]["key"].rpartition("/")
+    key = f"{folder}/{int(file[: -len('.manifest')]) - 1}.manifest"  # the version after the head
+    lines[at]["note"] = {"event": "sender_stopped_waiting", "who": lines[at]["note"]["who"], "key": key}
+    return lines
+
+
+def _publish_fails_and_lands(lines):
+    """A publish lands and its call reports that nothing was published."""
+    for i, line in enumerate(lines):
+        note = line.get("note", {})
+        if note.get("event") == "publish_end" and note["ok"]:
+            lines = json.loads(json.dumps(lines))
+            lines[i]["note"] = {"event": "publish_end", "who": note["who"], "ok": False, "error": "storage error"}
+            return lines
+    return None
+
+
+def _head_overwritten(lines):
+    """The `__manifest` version serving begins from is written again, blind."""
+    cut = _serving(lines)
+    heads = [line for line in lines[:cut] if "write" in line and line["write"]["applied"]
+             and _version(line["write"]["key"]) is not None]
+    if not heads:
+        return None
+    again = json.loads(json.dumps(max(heads, key=lambda line: _version(line["write"]["key"]))))
+    again["write"]["method"] = "put"
+    return lines[: cut + 1] + [again] + lines[cut + 1:]
+
+
+def _stamp_changes_hands(lines):
+    """A ledger write keeps the stamp's generation and changes its lock id."""
+    cut = _serving(lines)
+    ledgers = [line for line in lines[:cut] if "write" in line and line["write"]["applied"]
+               and line["write"]["key"].endswith("/__cluster/state.json")]
+    if not ledgers:
+        return None
+    again = json.loads(json.dumps(ledgers[-1]))
+    body = json.loads(again["write"]["body"])
+    body["admission_stamp"]["lock_id"] += "-other"
+    again["write"]["body"] = json.dumps(body)
+    return lines[: cut + 1] + [again] + lines[cut + 1:]
+
+
+def _nothing_served(lines):
+    """A recording with a serving interval and nothing in it."""
+    cut = _serving(lines)
+    end = next(i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "serving_ends")
+    head = max(_version(line["write"]["key"]) or 0 for line in lines[:cut] if "write" in line)
+    return (lines[: cut + 1] + [lines[end]]
+            + [line for line in lines if "rows" in line and line["rows"]["version"] <= head])
+
+
+def _row_of_another_ref(lines):
+    """A version's writer row is written on another native ref than main's: main reads it as
+    epoch 0 with no admission, so the fence is gone."""
+    at = _row(lines, lambda rows: rows["epoch"] >= 1)
+    if at is None:
+        return None
+    lines = json.loads(json.dumps(lines))
+    lines[at]["rows"]["native"] = "other"
+    return lines
+
+
 MUTATIONS = [
     ("stale-publish-lands", _stale_publish_lands, "noEpoch"),
     ("epoch-regresses", _epoch_regresses, None),
@@ -452,5 +597,13 @@ MUTATIONS = [
     ("lands-twice", _lands_twice, None),
     ("other-lock-id", _other_lock_id, None),
     ("held-request-elsewhere", _held_request_elsewhere, None),
+    ("refusal-unlogged", _refusal_unlogged, None),
+    ("refusal-not-a-conflict", _refusal_not_a_conflict, None),
+    ("stale-sender-stops-waiting", _stale_sender_stops_waiting, None),
+    ("publish-fails-and-lands", _publish_fails_and_lands, None),
+    ("head-overwritten", _head_overwritten, None),
+    ("stamp-changes-hands", _stamp_changes_hands, None),
+    ("nothing-served", _nothing_served, None),
+    ("row-of-another-ref", _row_of_another_ref, None),
 ]
 

@@ -536,14 +536,23 @@ pub async fn hold_manifest_create<T>(call: impl Future<Output = T>) -> Result<He
         PublicationFaultMode::Hold(sender),
         1,
     );
+    // The fault is process-wide: it is taken out again however this future ends, also when
+    // it is dropped or unwinds while `call` is pending, so it cannot hit a later test.
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            set_publication_fault(None);
+        }
+    }
     set_publication_fault(Some(Arc::clone(&fault)));
+    let disarm = Disarm;
     let outcome = tokio::select! {
         result = call => Err(result),
         received = receiver.recv() => {
             Ok(received.expect("the fault's sender lives as long as the fault"))
         }
     };
-    set_publication_fault(None);
+    drop(disarm);
     match &outcome {
         Ok((key, _)) => {
             assert_eq!(fault.hits(), 1, "one request is held");

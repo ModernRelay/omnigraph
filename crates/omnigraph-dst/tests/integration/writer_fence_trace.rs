@@ -37,12 +37,22 @@
 //! exercise is therefore the one a publish gets when the manifest's rows are
 //! not its own; the refusal of a stale held epoch that is still in the
 //! registry, and its withdrawal, are exercised by the catalog's own tests
-//! (`crates/omnigraph-catalog/src/tests.rs`, which build a second registry),
-//! not here. The engine has no seam that gives one handle its own registry.
+//! (`crates/omnigraph-catalog/src/tests.rs`, which build a second registry:
+//! `v17_a_process_holding_nothing_is_refused_and_a_refusal_clears_the_holder`
+//! for an unmanaged owner and
+//! `a_superseded_managed_owner_in_its_own_process_gives_up_its_epoch` for one
+//! under a cluster admission), not here. The engine has no seam that gives one handle its own registry.
 //!
-//! A seed fixes the schedule, not every byte: lock ids, timestamps and graph
-//! root names differ between two runs of one seed, and the lease runs on real
-//! time between the calls (only a takeover's silence is skipped).
+//! What a seed fixes: the random draws, so which process is chosen at each
+//! step. It does not fix every byte (lock ids, timestamps and graph root names
+//! differ between two runs of one seed), and it does not fix every outcome:
+//! the lease runs on real time between the calls (only a takeover's silence
+//! is skipped), so a handle opened with its admission's storage scope whose
+//! lease was dropped is refused by storage once its deadline (20 s) passes.
+//! On a host that pauses that long, such a claim is refused where it would
+//! succeed, and the next step of that process is then another claim, not a
+//! publish. A replay of a seed is the same schedule only on a host that does
+//! not pause that long; the recording, not the seed, is what is checked.
 //!
 //! Set `OMNIGRAPH_TRACE_DIR` to keep the recordings (`writer-fence-<seed>.jsonl`, and
 //! `writer-fence-<name>.jsonl` for each directed universe in [`directed`]) and
@@ -361,16 +371,24 @@ impl Universe {
         }
     }
 
-    /// The held request reaches the bucket: whether the bucket applied it, or `None` when
-    /// no request is held.
-    async fn land_held(&mut self) -> Option<bool> {
+    /// The held request reaches the bucket: `Ok` when the bucket applied it, else how it
+    /// refused (`already_exists` when the version on its key exists); `None` when no request
+    /// is held.
+    async fn land_held(&mut self) -> Option<Result<(), String>> {
         let Held { who, key, put } = self.held.take()?;
         self.note(json!({"event": "held_request_arrives", "who": who, "key": key}));
-        let applied = put.await.is_ok();
-        self.note(
-            json!({"event": "held_request_answered", "who": who, "key": key, "applied": applied}),
-        );
-        Some(applied)
+        let answer = match put.await {
+            Ok(_) => Ok(()),
+            Err(object_store::Error::AlreadyExists { path, .. }) if path == key => {
+                Err("already_exists".to_string())
+            }
+            Err(other) => Err(first_line(&other.to_string())),
+        };
+        self.note(json!({
+            "event": "held_request_answered", "who": who, "key": key,
+            "applied": answer.is_ok(), "refusal": answer.as_ref().err(),
+        }));
+        Some(answer)
     }
 
     /// The process dies. Its lease stops beating and stays held; its requests in
@@ -396,11 +414,15 @@ impl Universe {
         }
     }
 
-    fn owner(&self, who: &str) -> usize {
-        self.owners
-            .iter()
-            .position(|owner| owner.name == who)
-            .expect("the owner is up")
+    /// The owner a directed move names. One that is not up (its start was refused) is
+    /// refused here and its move skipped, so the universe still ends and is recorded.
+    fn owner(&mut self, who: &str) -> Option<usize> {
+        let at = self.owners.iter().position(|owner| owner.name == who);
+        if at.is_none() {
+            self.refused
+                .push(format!("a move names {who}, which is not up"));
+        }
+        at
     }
 
     async fn directed_step(&mut self, step: Move) {
@@ -412,11 +434,13 @@ impl Universe {
                 self.expect(up, "a process starts and binds", up);
             }
             Move::Claim(who) => {
-                let outcome = self.claim(self.owner(who)).await;
+                let Some(at) = self.owner(who) else { return };
+                let outcome = self.claim(at).await;
                 self.expect(outcome.is_ok(), &format!("{who} claims"), &outcome);
             }
             Move::ClaimFenced(who) => {
-                let outcome = self.claim(self.owner(who)).await;
+                let Some(at) = self.owner(who) else { return };
+                let outcome = self.claim(at).await;
                 self.expect(
                     fenced(&outcome),
                     &format!("{who}'s claim is fenced"),
@@ -424,11 +448,13 @@ impl Universe {
                 );
             }
             Move::Publish(who) => {
-                let outcome = self.publish(self.owner(who)).await;
+                let Some(at) = self.owner(who) else { return };
+                let outcome = self.publish(at).await;
                 self.expect(outcome.is_ok(), &format!("{who} publishes"), &outcome);
             }
             Move::PublishFenced(who) => {
-                let outcome = self.publish(self.owner(who)).await;
+                let Some(at) = self.owner(who) else { return };
+                let outcome = self.publish(at).await;
                 self.expect(
                     fenced(&outcome),
                     &format!("{who}'s publish is fenced"),
@@ -436,25 +462,33 @@ impl Universe {
                 );
             }
             Move::PublishAndStopWaiting(who) => {
-                let held = self.publish_and_stop_waiting(self.owner(who)).await;
+                let Some(at) = self.owner(who) else { return };
+                let held = self.publish_and_stop_waiting(at).await;
                 self.expect(
                     held.is_ok(),
                     &format!("{who}'s manifest create is held in flight"),
                     &held,
                 );
             }
-            Move::LoseLease(who) => self.lose_lease(self.owner(who)),
-            Move::Crash(who) => self.crash(self.owner(who)),
+            Move::LoseLease(who) => {
+                let Some(at) = self.owner(who) else { return };
+                self.lose_lease(at);
+            }
+            Move::Crash(who) => {
+                let Some(at) = self.owner(who) else { return };
+                self.crash(at);
+            }
             Move::Land => {
-                let applied = self.land_held().await;
-                self.expect(applied == Some(true), "the held request lands", applied);
+                let answer = self.land_held().await;
+                self.expect(answer == Some(Ok(())), "the held request lands", &answer);
             }
             Move::LandRefused => {
-                let applied = self.land_held().await;
+                // The bucket's own refusal of a create on a version that exists, not any error.
+                let answer = self.land_held().await;
                 self.expect(
-                    applied == Some(false),
-                    "the held request is refused",
-                    applied,
+                    answer == Some(Err("already_exists".to_string())),
+                    "the bucket refuses the held request: its version exists",
+                    &answer,
                 );
             }
         }
@@ -507,8 +541,9 @@ fn main_manifest_version(key: &str) -> Option<u64> {
     (number > u64::MAX / 2).then(|| u64::MAX - number)
 }
 
-/// The writer epoch and the admission of `main` at one version of its `__manifest`.
-async fn writer_rows_at(graph_uri: &str, version: u64) -> (u64, Option<u64>) {
+/// The writer row stored at one version of main's `__manifest`: its epoch, its admission and
+/// the native ref it was written on (`None` on main). `(0, None, None)` when there is none.
+async fn writer_rows_at(graph_uri: &str, version: u64) -> (u64, Option<u64>, Option<String>) {
     let session = Arc::new(lance::session::Session::new(
         0,
         0,
@@ -559,10 +594,14 @@ async fn writer_rows_at(graph_uri: &str, version: u64) -> (u64, Option<u64>) {
         );
     }
     match rows.as_slice() {
-        [] => (0, None),
+        [] => (0, None, None),
         [row] => {
             let row: Value = serde_json::from_str(row).expect("the row is JSON");
-            (row["epoch"].as_u64().unwrap(), row["admission"].as_u64())
+            (
+                row["epoch"].as_u64().unwrap(),
+                row["admission"].as_u64(),
+                row["native"].as_str().map(str::to_owned),
+            )
         }
         more => panic!("a version has at most one writer epoch row, found {more:?}"),
     }
@@ -640,7 +679,15 @@ async fn universe(name: &str, seed: u64, script: Vec<Move>) -> (Vec<String>, Vec
     let mut refused = std::mem::take(&mut universe.refused);
     let (mut last_epoch, mut last_admission) = (0, 0);
     for version in versions {
-        let (epoch, admission) = writer_rows_at(&universe.graph_uri, version).await;
+        let (stored_epoch, stored_admission, native) =
+            writer_rows_at(&universe.graph_uri, version).await;
+        // What main reads: a row written on another native ref gives main epoch 0 and no
+        // admission (`WriterEpochRow::resolved`, `assert_writer_epoch`), so a row that kept
+        // its numbers and changed its ref has dropped the fence.
+        let (epoch, admission) = match native {
+            None => (stored_epoch, stored_admission),
+            Some(_) => (0, None),
+        };
         // The promise the model's `RowsMonotone` states, read off the code's own rows: the
         // epoch never decreases and the admission never decreases, each on its own.
         if epoch < last_epoch || admission.unwrap_or(0) < last_admission {
@@ -651,7 +698,9 @@ async fn universe(name: &str, seed: u64, script: Vec<Move>) -> (Vec<String>, Vec
             ));
         }
         (last_epoch, last_admission) = (epoch, admission.unwrap_or(0));
-        lines.push(json!({"rows": {"version": version, "epoch": epoch, "admission": admission}}));
+        lines.push(json!({"rows": {
+            "version": version, "epoch": stored_epoch, "admission": stored_admission, "native": native,
+        }}));
     }
     (
         lines.into_iter().map(|line| line.to_string()).collect(),

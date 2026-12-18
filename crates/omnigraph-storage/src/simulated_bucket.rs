@@ -89,7 +89,8 @@ pub struct SimulatedBucket {
 pub struct LoggedWrite {
     /// `create` (put if absent), `cas` (replace if the version matches), `put`
     /// (write whatever is there), `multipart` (a completed multipart upload,
-    /// which writes whatever is there), `copy` or `delete`.
+    /// which writes whatever is there), `copy` (a copy over whatever is
+    /// there), `copy-create` (a copy to a key that must be absent) or `delete`.
     pub method: &'static str,
     pub key: String,
     /// Whether the bucket took the write: a create of an existing key and a
@@ -114,7 +115,9 @@ pub enum Logged {
 /// mode, a completed multipart upload, a copy, a delete and
 /// [`SimulatedBucket::put_empty`]; a request the bucket refuses before it
 /// reaches the objects (a GCS replace naming no generation) is logged as not
-/// applied. A multipart upload that is never completed changes nothing and is
+/// applied. Each entry says how the request was conditioned, and holds the
+/// bytes the request carried when the filter chose its key; a copy carries
+/// none (they are the source's). A multipart upload that is never completed changes nothing and is
 /// not logged.
 ///
 /// The order is the order the bucket answered in. An entry is added after
@@ -261,7 +264,7 @@ impl SimulatedBucket {
             Ok(path) if path.as_ref() == key => {
                 let result = self.objects.put(&path, PutPayload::default()).await;
                 if let Some(log) = &self.log {
-                    log.write("put", key, result.is_ok(), None);
+                    log.write("put", key, result.is_ok(), log.keeps(key).then(Bytes::new));
                 }
                 result?;
             }
@@ -271,7 +274,7 @@ impl SimulatedBucket {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(key.to_owned());
                 if let Some(log) = &self.log {
-                    log.write("put", key, true, None);
+                    log.write("put", key, true, log.keeps(key).then(Bytes::new));
                 }
             }
         }
@@ -377,18 +380,28 @@ struct ReportedUpload {
     upload: Box<dyn MultipartUpload>,
     /// Where a completion is logged, and under which key.
     log: Option<(Arc<WriteLog>, String)>,
+    /// The parts so far, when the log keeps the bytes of this key.
+    body: Option<Vec<u8>>,
 }
 
 #[async_trait]
 impl MultipartUpload for ReportedUpload {
     fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
+        if let Some(body) = &mut self.body {
+            body.extend_from_slice(&Bytes::from(data.clone()));
+        }
         self.upload.put_part(data)
     }
 
     async fn complete(&mut self) -> Result<PutResult> {
         let result = self.upload.complete().await;
         if let Some((log, key)) = &self.log {
-            log.write("multipart", key, result.is_ok(), None);
+            log.write(
+                "multipart",
+                key,
+                result.is_ok(),
+                self.body.take().map(Bytes::from),
+            );
         }
         Ok(reported_write(self.provider, result?))
     }
@@ -469,6 +482,11 @@ impl ObjectStore for SimulatedBucket {
         Ok(Box::new(ReportedUpload {
             provider: self.provider,
             upload,
+            body: self
+                .log
+                .as_ref()
+                .filter(|log| log.keeps(location.as_ref()))
+                .map(|_| Vec::new()),
             log: self
                 .log
                 .clone()
@@ -570,9 +588,14 @@ impl ObjectStore for SimulatedBucket {
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.request("copy", Some(to));
+        let method = match options.mode {
+            object_store::CopyMode::Overwrite => "copy",
+            object_store::CopyMode::Create => "copy-create",
+        };
         let result = self.objects.copy_opts(from, to, options).await;
         if let Some(log) = &self.log {
-            log.write("copy", to.as_ref(), result.is_ok(), None);
+            // The bytes are the source's, which the log holds under the source's key.
+            log.write(method, to.as_ref(), result.is_ok(), None);
         }
         result
     }
@@ -685,11 +708,21 @@ mod tests {
         let copied = Path::from("graph/copy.lance");
         bucket.put(&data, PutPayload::from("bytes")).await.unwrap();
         bucket.copy(&data, &copied).await.unwrap();
+        let refused = bucket.copy_if_not_exists(&data, &copied).await;
+        assert!(matches!(
+            refused,
+            Err(object_store::Error::AlreadyExists { .. })
+        ));
         let mut upload = bucket.put_multipart(&data).await.unwrap();
         upload.put_part(PutPayload::from("part")).await.unwrap();
         upload.complete().await.unwrap();
+        let mut upload = bucket.put_multipart(&state).await.unwrap();
+        upload.put_part(PutPayload::from("ab")).await.unwrap();
+        upload.put_part(PutPayload::from("cd")).await.unwrap();
+        upload.complete().await.unwrap();
         bucket.put_empty("graph/marker/").await.unwrap();
         bucket.put_empty("graph/empty").await.unwrap();
+        bucket.put_empty("graph/empty.json").await.unwrap();
 
         let seen: Vec<String> = log
             .entries()
@@ -718,9 +751,12 @@ mod tests {
                 "delete graph/data.lance true None",
                 "put graph/data.lance true None",
                 "copy graph/copy.lance true None",
+                "copy-create graph/copy.lance false None",
                 "multipart graph/data.lance true None",
+                r#"multipart graph/state.json true Some("abcd")"#,
                 "put graph/marker/ true None",
                 "put graph/empty true None",
+                r#"put graph/empty.json true Some("")"#,
             ]
         );
     }
