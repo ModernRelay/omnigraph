@@ -239,9 +239,12 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
   ([Blobs](../blobs.md#copying-a-blob-from-a-row)). Everywhere else a Blob
   property is no value: a `let` binding one, `is null` on one, and one under a
   function outside an assignment are `T24`.
-- A bound plan saved by an earlier release is refused with "unsupported bound
-  plan version …; regenerate the saved plan": regenerate it from the query
-  ([Explain](explain.md)).
+- Regenerate [saved bound plans](explain.md) from the migrated queries.
+  GQ 3 also changes the rules and semantics used to validate replay evidence.
+  Even when the replay envelope version matches, the planner refuses evidence
+  with an older rules or semantics version. Resubmit the query to plan it
+  again. [`omnigraph formats`](../cli/reference.md#internal-formats) lists the
+  versions the installed binary accepts for each operation.
 - Every group of a write selects on the snapshot the write started from, where
   the older release ran its statements in order. A write whose `update … where`
   or `delete … where` reads a type an earlier statement of the same write
