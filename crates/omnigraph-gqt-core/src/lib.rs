@@ -76,7 +76,7 @@ pub use runner_config::{
 
 /// The case format's version: one number, bumped whenever `grammar_text()`
 /// changes, pinned by the grammar golden under `tests/grammar/`.
-pub const GQT_FORMAT_VERSION: u32 = 1;
+pub const GQT_FORMAT_VERSION: u32 = 2;
 pub use served::{
     SeededTable, ServedSession, ServerTarget, admit_served, admit_served_workload,
     execute_measured_served, execute_steps_served, provision_served, server_ready,
@@ -502,9 +502,6 @@ pub struct QueryStep {
     /// The `--- expect plan` section, checked against the engine's explain
     /// document before the rows.
     plan: Option<PlanExpect>,
-    /// `--- expect same as v1`: the rows must also equal the reference
-    /// engine's rows for the same query, compared as `expect` compares.
-    same_as_v1: bool,
 }
 
 #[derive(Debug)]
@@ -1394,7 +1391,7 @@ fn record_binding(
 }
 
 /// The words an `--- expect` header may start with, for a near miss.
-const EXPECT_MODE_WORDS: [&str; 10] = [
+const EXPECT_MODE_WORDS: [&str; 9] = [
     "ok",
     "unordered",
     "ordered",
@@ -1403,7 +1400,6 @@ const EXPECT_MODE_WORDS: [&str; 10] = [
     "outcome:",
     "shape",
     "plan",
-    "same as v1",
     "requests",
 ];
 
@@ -1671,56 +1667,33 @@ fn validate_subst_tokens(
 /// Walks one expression for the index decision and the string-`nearest`
 /// refusal. Exhaustive over `Expr` so a newly added construct is a compile
 /// error, never a silent skip.
-fn walk_expr(
-    expr: &Expr,
-    params: &[Param],
-    needs_indices: &mut bool,
-    reject_edge_type: bool,
-) -> Result<(), String> {
+fn walk_expr(expr: &Expr, params: &[Param], needs_indices: &mut bool) -> Result<(), String> {
     match expr {
-        Expr::PropAccess { property, .. }
-            if reject_edge_type && property == omnigraph_compiler::traversal::EDGE_TYPE_META =>
-        {
-            return Err(
-                "expect same as v1: the reference engine does not support edge @type access".into(),
-            );
-        }
         Expr::Now
         | Expr::PropAccess { .. }
         | Expr::Variable(_)
         | Expr::Literal(_)
         | Expr::AliasRef(_) => {}
-        Expr::Aggregate {
-            func,
-            distinct,
-            arg,
-        } => {
-            if reject_edge_type && *distinct {
-                return Err(format!(
-                    "expect same as v1: the reference engine does not support `{func}(distinct …)`"
-                ));
-            }
-            walk_expr(arg, params, needs_indices, reject_edge_type)?
-        }
+        Expr::Aggregate { arg, .. } => walk_expr(arg, params, needs_indices)?,
         Expr::Binary { left, op: _, right }
         | Expr::In {
             needle: left,
             list: right,
         } => {
-            walk_expr(left, params, needs_indices, reject_edge_type)?;
-            walk_expr(right, params, needs_indices, reject_edge_type)?;
+            walk_expr(left, params, needs_indices)?;
+            walk_expr(right, params, needs_indices)?;
         }
         Expr::Not(inner)
         | Expr::IsNull {
             expr: inner,
             negated: _,
-        } => walk_expr(inner, params, needs_indices, reject_edge_type)?,
+        } => walk_expr(inner, params, needs_indices)?,
         Expr::Search { field, query }
         | Expr::MatchText { field, query }
         | Expr::Bm25 { field, query } => {
             *needs_indices = true;
-            walk_expr(field, params, needs_indices, reject_edge_type)?;
-            walk_expr(query, params, needs_indices, reject_edge_type)?;
+            walk_expr(field, params, needs_indices)?;
+            walk_expr(query, params, needs_indices)?;
         }
         Expr::Fuzzy {
             field,
@@ -1728,10 +1701,10 @@ fn walk_expr(
             max_edits,
         } => {
             *needs_indices = true;
-            walk_expr(field, params, needs_indices, reject_edge_type)?;
-            walk_expr(query, params, needs_indices, reject_edge_type)?;
+            walk_expr(field, params, needs_indices)?;
+            walk_expr(query, params, needs_indices)?;
             if let Some(max_edits) = max_edits {
-                walk_expr(max_edits, params, needs_indices, reject_edge_type)?;
+                walk_expr(max_edits, params, needs_indices)?;
             }
         }
         Expr::Nearest {
@@ -1741,7 +1714,7 @@ fn walk_expr(
         } => {
             *needs_indices = true;
             refuse_string_nearest(query, params)?;
-            walk_expr(query, params, needs_indices, reject_edge_type)?;
+            walk_expr(query, params, needs_indices)?;
         }
         Expr::Rrf {
             primary,
@@ -1749,10 +1722,10 @@ fn walk_expr(
             k,
         } => {
             *needs_indices = true;
-            walk_expr(primary, params, needs_indices, reject_edge_type)?;
-            walk_expr(secondary, params, needs_indices, reject_edge_type)?;
+            walk_expr(primary, params, needs_indices)?;
+            walk_expr(secondary, params, needs_indices)?;
             if let Some(k) = k {
-                walk_expr(k, params, needs_indices, reject_edge_type)?;
+                walk_expr(k, params, needs_indices)?;
             }
         }
     }
@@ -1784,23 +1757,22 @@ fn walk_clauses(
     clauses: &[Clause],
     params: &[Param],
     needs_indices: &mut bool,
-    reject_edge_type: bool,
 ) -> Result<(), String> {
     for clause in clauses {
         match clause {
             Clause::Binding(binding) => {
                 for property in &binding.prop_matches {
-                    walk_expr(&property.value, params, needs_indices, reject_edge_type)?;
+                    walk_expr(&property.value, params, needs_indices)?;
                 }
             }
             Clause::Traversal(_) => {}
-            Clause::Filter(f) => walk_expr(f, params, needs_indices, reject_edge_type)?,
+            Clause::Filter(f) => walk_expr(f, params, needs_indices)?,
             Clause::Subquery(subquery) => {
-                walk_clauses(&subquery.clauses, params, needs_indices, reject_edge_type)?;
+                walk_clauses(&subquery.clauses, params, needs_indices)?;
                 if let Some(arg) = &subquery.arg {
-                    walk_expr(arg, params, needs_indices, reject_edge_type)?;
+                    walk_expr(arg, params, needs_indices)?;
                 }
-                walk_expr(&subquery.right, params, needs_indices, reject_edge_type)?;
+                walk_expr(&subquery.right, params, needs_indices)?;
             }
         }
     }
@@ -1856,40 +1828,12 @@ fn ordered_refusal(decl: &QueryDecl) -> Option<String> {
 }
 
 fn inspect_decl(decl: &QueryDecl, needs_indices: &mut bool) -> Result<(), String> {
-    inspect_decl_with_policy(decl, needs_indices, false)
-}
-
-fn inspect_decl_with_policy(
-    decl: &QueryDecl,
-    needs_indices: &mut bool,
-    reject_edge_type: bool,
-) -> Result<(), String> {
-    if reject_edge_type && decl.distinct {
-        return Err(
-            "expect same as v1: the reference engine does not support `return distinct`".into(),
-        );
-    }
-    walk_clauses(
-        &decl.match_clause,
-        &decl.params,
-        needs_indices,
-        reject_edge_type,
-    )?;
+    walk_clauses(&decl.match_clause, &decl.params, needs_indices)?;
     for projection in &decl.return_clause {
-        walk_expr(
-            &projection.expr,
-            &decl.params,
-            needs_indices,
-            reject_edge_type,
-        )?;
+        walk_expr(&projection.expr, &decl.params, needs_indices)?;
     }
     for ordering in &decl.order_clause {
-        walk_expr(
-            &ordering.expr,
-            &decl.params,
-            needs_indices,
-            reject_edge_type,
-        )?;
+        walk_expr(&ordering.expr, &decl.params, needs_indices)?;
     }
     Ok(())
 }
@@ -2280,38 +2224,6 @@ fn complete_control_step(
     })
 }
 
-/// The expect word that adds the reference-engine comparison to a query
-/// step's rows expect.
-const SAME_AS_V1: &str = "same as v1";
-
-/// Why a `--- expect same as v1` section has no step to attach to; a mutate
-/// step, pending or just completed, gets its own refusal.
-fn same_as_v1_misplaced(
-    pending: Option<&Pending>,
-    items: &[Item],
-    open_loop: Option<&(String, Vec<String>, Vec<Step>)>,
-) -> CaseError {
-    let last = match open_loop {
-        Some((_, _, steps)) => steps.last(),
-        None => match items.last() {
-            Some(Item::Step(step)) => Some(step),
-            Some(Item::Loop { .. }) | None => None,
-        },
-    };
-    let on_mutate = matches!(pending, Some(Pending::Decl(step)) if step.is_mutation)
-        || (pending.is_none() && matches!(last, Some(Step::Mutate(_))));
-    if on_mutate {
-        return mode_for_step(
-            "`--- expect same as v1` is refused on a mutate step; the reference engine only reads, and a mutation returns no rows to compare",
-        );
-    }
-    CaseError::new(
-        CaseErrorCode::ExpectWithoutStep,
-        "`--- expect same as v1` must directly follow a query step's `--- expect shape` or `--- expect plan`; it adds the reference-engine comparison to the step's own rows expect",
-    )
-    .fix("move `--- expect same as v1` directly under the query step's `--- expect shape` or `--- expect plan`")
-}
-
 /// The step a declaration section becomes under `mode`, or why the mode is
 /// refused for it.
 fn complete_decl_step(
@@ -2348,7 +2260,6 @@ fn complete_decl_step(
                 expects_expand: step.expects_expand,
                 expect: rows_expect(ordered, section, loop_var)?,
                 plan: None,
-                same_as_v1: false,
             }))
         }
         (ExpectHeader::Error(needle), is_mutation) => {
@@ -2381,7 +2292,6 @@ fn complete_decl_step(
                     expects_expand: step.expects_expand,
                     expect: QueryExpect::Error { needle },
                     plan: None,
-                    same_as_v1: false,
                 })
             })
         }
@@ -2629,7 +2539,6 @@ struct StepCursor {
     pending: Option<Pending>,
     awaiting_shape: Option<Step>,
     awaiting_plan: Option<Step>,
-    awaiting_same_as_v1: Option<Step>,
     awaiting_load_plan: bool,
     awaiting_seam_step: bool,
     skip_continuations: bool,
@@ -2977,18 +2886,9 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
             }
             if expect_word != "plan" {
                 cursor.awaiting_load_plan = false;
-            }
-            if let Some(step) = cursor
-                .awaiting_plan
-                .take_if(|_| !matches!(expect_word, "plan" | SAME_AS_V1))
-            {
-                push_step(&mut items, &mut loops, step);
-            }
-            if let Some(step) = cursor
-                .awaiting_same_as_v1
-                .take_if(|_| expect_word != SAME_AS_V1)
-            {
-                push_step(&mut items, &mut loops, step);
+                if let Some(step) = cursor.awaiting_plan.take() {
+                    push_step(&mut items, &mut loops, step);
+                }
             }
             if cursor.awaiting_seam_step && !matches!(kind, "mutate" | "load" | "seam") {
                 cursor.awaiting_seam_step = false;
@@ -3689,28 +3589,6 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                             ));
                         };
                         query.plan = Some(PlanExpect { lines });
-                        cursor.awaiting_same_as_v1 = Some(step);
-                        return Ok(());
-                    }
-                    if rest.trim() == SAME_AS_V1 {
-                        refuse_nonempty_body(&section.body, "an `expect same as v1` section")?;
-                        let Some(mut step) = cursor
-                            .awaiting_plan
-                            .take()
-                            .or_else(|| cursor.awaiting_same_as_v1.take())
-                        else {
-                            return Err(same_as_v1_misplaced(
-                                cursor.pending.as_ref(),
-                                &items,
-                                loops.open.as_ref(),
-                            ));
-                        };
-                        let Step::Query(query) = &mut step else {
-                            return Err(mode_for_step(
-                                "`--- expect same as v1` is supported only on a query declaration step",
-                            ));
-                        };
-                        query.same_as_v1 = true;
                         push_step(&mut items, &mut loops, step);
                         return Ok(());
                     }
@@ -3973,11 +3851,7 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
     if let Err(error) = settle_shape(&mut items, &mut loops, cursor.awaiting_shape.take()) {
         errors.push(error.located(last_line, &lines));
     }
-    if let Some(step) = cursor
-        .awaiting_plan
-        .take()
-        .or_else(|| cursor.awaiting_same_as_v1.take())
-    {
+    if let Some(step) = cursor.awaiting_plan.take() {
         push_step(&mut items, &mut loops, step);
     }
     if loops.open.is_some() {
@@ -4685,7 +4559,6 @@ struct Inspection {
 }
 
 async fn run_query_step(
-    host: &impl ExecutionHost,
     observer: &impl Observer,
     session: &Session,
     mode: Option<&'static str>,
@@ -4728,7 +4601,7 @@ async fn run_query_step(
         }
     };
     let (outcome, counts, inspection) = if inspected {
-        let door = session.query_inspected(target.clone(), &step.source, &step.name, &params);
+        let door = session.query_inspected(target, &step.source, &step.name, &params);
         let (outcome, counts) =
             under_traversal(mode, operation(observer, step.ordinal, door)).await;
         let outcome = outcome.map_err(&fail)?;
@@ -4770,7 +4643,7 @@ async fn run_query_step(
             Err(error) => (Err(error), counts, None),
         }
     } else {
-        let query = session.query(target.clone(), &step.source, &step.name, &params);
+        let query = session.query(target, &step.source, &step.name, &params);
         let (outcome, counts) =
             under_traversal(mode, operation(observer, step.ordinal, query)).await;
         let outcome = outcome.map_err(&fail)?;
@@ -4857,13 +4730,7 @@ async fn run_query_step(
             }
             check_rows(
                 observer, &label, &result, *ordered, body_raw, *span, binding,
-            )?;
-            if step.same_as_v1 && !host.active() {
-                check_same_as_v1(host, session, step, target, &params, &result, *ordered)
-                    .await
-                    .map_err(&fail)?;
-            }
-            Ok(())
+            )
         }
         QueryExpect::Error { needle } => {
             check_error_expect(observer, needle, outcome, "the query succeeded").map_err(fail)
@@ -4872,37 +4739,6 @@ async fn run_query_step(
             .map(drop)
             .map_err(|e| fail(format!("query failed: {e}"))),
     }
-}
-
-/// `--- expect same as v1`: the step's query again on a copy of the case
-/// session whose reads run on the reference engine; any v1 error, a gate
-/// refusal included, or a row difference fails the step.
-async fn check_same_as_v1(
-    host: &impl ExecutionHost,
-    session: &Session,
-    step: &QueryStep,
-    target: ReadTarget,
-    params: &omnigraph_compiler::ParamMap,
-    v2: &QueryResult,
-    ordered: bool,
-) -> Result<(), String> {
-    inspect_decl_with_policy(&step.decl, &mut false, true)?;
-    let v1 = host
-        .reference_query(session, step, target, params)
-        .await
-        .map_err(|e| format!("expect same as v1: v2 returned rows, v1 failed: {e}"))?;
-    let rows = |result: &QueryResult, engine: &str| match result.to_rust_json() {
-        Ok(Value::Array(rows)) => Ok(rows),
-        Ok(_) => Err(format!(
-            "expect same as v1: {engine} returned a non-array row set"
-        )),
-        Err(e) => Err(format!(
-            "expect same as v1: {engine} rows failed to render as JSON: {e}"
-        )),
-    };
-    compare_rows(&rows(&v1, "v1")?, &rows(v2, "v2")?, ordered).map_err(|(message, _)| {
-        format!("expect same as v1: the engines disagree (expected = v1, actual = v2): {message}")
-    })
 }
 
 /// Compares the executed rows with the expect body; a mismatch carries the
@@ -6170,7 +6006,6 @@ async fn execute_steps_inner<H: ExecutionHost, O: Observer>(
                 let outcome = match step {
                     Step::Query(q) => {
                         run_query_step(
-                            host,
                             observer,
                             &session,
                             pinned_mode(&session),
@@ -6473,7 +6308,7 @@ fn bless_rewrite(
 impl Case {
     /// Keep only what holds on any data: a read expect of rows becomes "the
     /// read succeeds", an `affected:` count and a merge `outcome:` become
-    /// `ok`, and the plan, shape, expand and reference-engine checks are
+    /// `ok`, and the plan, shape and expand checks are
     /// dropped; an `error:` expect stays. For a run that proves a workload
     /// parses, compiles, plans and executes on an empty graph.
     pub fn relax_data_expectations(&mut self) {
@@ -6487,7 +6322,6 @@ impl Case {
                     relax_read_expect(&mut query.expect);
                     query.plan = None;
                     query.expects_expand = false;
-                    query.same_as_v1 = false;
                 }
                 Step::Mutate(mutate) => {
                     if matches!(mutate.expect, MutateExpect::Affected { .. }) {

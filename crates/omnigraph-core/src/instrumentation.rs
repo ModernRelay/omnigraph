@@ -119,8 +119,6 @@ pub struct QueryIoProbes {
     /// it.
     pub expand_indexed_runs: Arc<AtomicU64>,
     pub expand_csr_runs: Arc<AtomicU64>,
-    /// Expands stopped early by a pushed-down `limit`. Only engine v1 records it.
-    pub expand_cap_stops: Arc<AtomicU64>,
     /// Edge tables included in topology builds, summed over builds. A query that names
     /// one edge must build only that edge.
     pub graph_edges_built: Arc<AtomicU64>,
@@ -176,9 +174,6 @@ pub struct QueryIoProbes {
     pub manifest_stores: ProbedStores,
     pub history_stores: ProbedStores,
     pub table_stores: ProbedStores,
-    /// Uncapped retries after a capped BM25 scan came back short. Only engine v1
-    /// records them: engine v2's BM25 scans carry no cap.
-    pub bm25_uncapped_retries: Arc<AtomicU64>,
     /// Rows returned by BM25-ranked scans, summed over scans. A wrong cap changes this
     /// count while every result still looks right.
     pub bm25_scan_rows: Arc<AtomicU64>,
@@ -1073,10 +1068,6 @@ pub fn record_expand_path(indexed: bool) {
     });
 }
 
-pub fn record_expand_cap_stop() {
-    let _ = current(|p| p.expand_cap_stops.fetch_add(1, Ordering::Relaxed));
-}
-
 pub fn record_pushed_filter_exprs(n: u64) {
     if n > 0 {
         let _ = current(|p| p.pushed_filter_exprs.fetch_add(n, Ordering::Relaxed));
@@ -1085,10 +1076,6 @@ pub fn record_pushed_filter_exprs(n: u64) {
 
 pub fn record_in_memory_filter() {
     let _ = current(|p| p.in_memory_filters.fetch_add(1, Ordering::Relaxed));
-}
-
-pub fn record_bm25_uncapped_retry() {
-    let _ = current(|p| p.bm25_uncapped_retries.fetch_add(1, Ordering::Relaxed));
 }
 
 pub fn record_bm25_scan_rows(rows: u64) {

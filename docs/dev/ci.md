@@ -117,22 +117,17 @@ required context aggregating five qualification jobs. `GQT (ordinary)` checks
 unavailable-DST refusal and the unit tests of `omnigraph-gqt`,
 `omnigraph-gqt-core` and `omnigraph-bench` under an empty `RUSTFLAGS`, then
 runs the seam guard (`crates/omnigraph-seams/tests/failpoint_names_guard.rs`)
-in the same flagless shape. Both of its engine invocations select those same
-three packages, so they resolve one feature graph and the engine builds once:
-each crate alone resolves a different graph (`omnigraph-gqt` enables the
-engine's `test-util` and depends on `omnigraph-dst`), and three selections
-cost three engine builds, about 20 minutes each warm. The guard is a source
-walk whose crate declares no workspace crate (its dev-dependencies are
-`yaml_serde`, `syn`, `tempfile` and `toml`), so it adds no second engine
-build. The benchmark units include the fixture parity test against the
-generated branch-merge corpus case.
+in the same flagless shape. Both engine invocations select the same three
+packages so Cargo resolves one feature graph and builds the engine once.
+The seam guard scans source files. Its crate has no workspace dependencies,
+so the guard needs no extra engine build. The benchmark units include the
+fixture parity test against the generated branch-merge corpus case.
 The dispatch owner also checks external-store admission and persistence.
 Automatic corpus runs supply no `--store`, so schema-less query files are
 refused there; schema-and-seed datasets with zero steps are admitted.
 `--measure` refuses a selection with no DST environment.
-`GQT (dst)` runs the whole package, on engine v2, the one engine; a step's
-`--- expect same as v1` comparison runs inside it, so no job selects an
-engine. `GQT (dst-clippy)` checks all package targets with Clippy.
+`GQT (dst)` runs the whole package on engine v2.
+`GQT (dst-clippy)` checks all package targets with Clippy.
 `GQT (second)` runs the case corpus alone (`--test gq_logic_tests`) a second
 time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=forwarder`, so every direct and DST
 worker installs a second publisher on the publisher seam before it opens a

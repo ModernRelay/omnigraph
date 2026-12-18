@@ -53,8 +53,6 @@ pub mod migrations;
 pub mod namespace;
 pub mod publisher;
 pub mod publisher_seam;
-#[cfg(feature = "test-util")]
-pub mod read_executor;
 pub mod retention;
 pub mod state;
 pub mod unattached;

@@ -4,12 +4,9 @@ GQ describes operations; GQT describes the scenario and expectations; DST
 controls execution. This private test package is not shipped in release builds.
 Every `.gqt` file under `cases/`, including subdirectories, is one test
 in the complete corpus. Test names retain the path relative to `cases/`.
-Shared cases live directly under `cases/`; v2-specific cases live under
-`cases/v2/`, with plan assertions under `cases/v2/planner/`.
-These directories organize the corpus. Every case runs on engine v2, the one
-engine; a case's `set engine = v2;` line changes nothing, and discovery never
-selects an engine.
-The reference for the file format is [FORMAT.md](FORMAT.md).
+All cases run on engine v2. For examples of plan assertions, see
+[`cases/v2/planner/`](cases/v2/planner/). The syntax is in
+[FORMAT.md](FORMAT.md).
 
 ## Slow cases
 
@@ -128,7 +125,7 @@ capability tables `omnigraph-gqt --grammar` prints (each route offers a set of
 capabilities, each section, pin and flag needs one; the server offers none
 beyond the statements it serves): `--- restart`,
 `--- concurrent`, seam directives, settings steps and settings prefixes on a
-control or `show` step, `--- expect plan`, `--- expect requests`, `--- expect same as v1`, the
+control or `show` step, `--- expect plan`, `--- expect requests`, the
 `# traversal:` pin, the `# writer:` pin, and queries that need indices (`search`, `fuzzy`,
 `nearest`, `rrf`). The `--- expect shape` section is not judged under a
 server target: it holds the executor's Arrow schema against the compiler's,
@@ -1051,30 +1048,14 @@ table_data.put = 1
 manifest_* <= 8
 ```
 
-## Reference comparison
+## Updating cases to format 2
 
-A query step may end with `--- expect same as v1`, directly after its
-`--- expect shape` or `--- expect plan`; the section has no body. The runner
-runs the step's query again on a copy of the case session carrying the frozen
-engine v1 (`omnigraph_reference_engine::ReferenceEngine`, the crate
-`omnigraph-reference-engine`, installed through `Session::with_read_executor`)
-and compares its rows with v2's, ordered or unordered as the step's
-`--- expect` says. The step's own rows expect still applies; the comparison is
-added to it.
-
-```text
---- expect unordered
---- expect shape
-p.name: String
---- expect same as v1
-```
-
-A v1 error, a v1 gate refusal included, or a row difference fails the step.
-The section is refused on a mutate step, an error expect, `show` and
-`branch list`. The DST runner skips the comparison. The reference answers
-`not { ... }` blocks only among the correlated blocks, and refuses count
-predicates and a string `nearest` argument, so a step using those carries no
-`expect same as v1`.
+Format 2 removes the comparison with the retired engine. Delete the
+`--- expect same as v1` line from each affected query step. Keep the expected rows,
+their ordering mode, `--- expect shape` and any `--- expect plan` or
+`--- expect requests` sections. Run `omnigraph-gqt --check <path>` to
+validate the file, then run the case to check the results. Generated
+fixtures still use `generate: v1`.
 
 ## Run and reproduce
 
@@ -1430,18 +1411,15 @@ unset, empty, or `0` leaves it disabled. Other values, including non-UTF-8
 values, produce an `invalid_case` report before execution or rewriting.
 Replay ignores this variable and refuses saved blessing invocations.
 
-`OMNIGRAPH_GQ_ENGINE` names the initial `engine` setting for direct and
-DST case sessions, the baseline `reset engine` restores. It accepts only `v2`,
-empty or unset, all three meaning engine v2, the setting's one value; engine
-v1 is reached only through `--- expect same as v1`, never through this
-variable.
+`OMNIGRAPH_GQ_ENGINE` sets the initial `engine` for direct and DST case
+sessions. Leave it unset or empty, or set it to `v2`. All three select
+the same plan runner, including after `reset engine`.
 
-Invocation reports freeze the engine in the worker input before clearing the
-worker environment, and replay uses the recorded value. An input without the
-field means `v2`. Engine input is covered by the report's input digest, and
-the executable and source identity checks still apply. Any other value, `v1`
-and non-UTF-8 values included, produces an `invalid_case` report before
-workers start, including on replay.
+Invocation reports capture the engine in the worker input and its digest.
+Replay uses the recorded value. A missing field means `v2`. Any other
+value, including non-UTF-8 input, produces an `invalid_case` report before
+workers start, including on replay. Executable and source identity checks
+still apply.
 
 `OMNIGRAPH_GQ_SECOND_PUBLISHER` names the second publisher a direct or DST
 worker installs on the engine's publisher seam before it opens a graph: `off`,
@@ -1483,8 +1461,7 @@ retired name from lingering. A case that must run one value writes it in a
 `omnigraph-gqt-core` owns the format, ordinary execution and expectation checks.
 It runs over a supplied `Session` and uses an explicit host for observations
 and operation boundaries. The GQT runner owns process isolation, discovery,
-DST scheduling, reference comparisons and measurement reports. Core has no
-build script or engine `test-util` dependency.
+DST scheduling and measurement reports.
 
 Run both packages to include the shared format and executor tests:
 

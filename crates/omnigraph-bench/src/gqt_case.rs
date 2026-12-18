@@ -275,8 +275,7 @@ fn block_run(case: &Case, selected: usize) -> Option<BlockRun> {
     })
 }
 
-/// The admission of a host with neither the DST runner's gate nor the
-/// reference engine, at the bench host's worker bounds.
+/// The bench host runs without the DST gate and enforces its own worker limits.
 pub(crate) fn admit_case(case: &Case) -> Result<(), String> {
     omnigraph_gqt_core::admit_ungated_case(case, "the bench host", |block| {
         if block.measured {

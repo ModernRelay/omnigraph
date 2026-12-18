@@ -225,7 +225,7 @@ pub mod query_file_refusals {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct SettingsRequest {
-    /// `engine`: `v1` or `v2`.
+    /// The only accepted engine is `v2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = engine_schema)]
     pub engine: Option<Engine>,
