@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::api::{ErrorCode, InvokeStoredQueryRequest};
+use crate::api::{ErrorCode, IngestRequest, InvokeStoredQueryRequest};
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::handlers::{self, QueryNamePath};
 use crate::ingress::McpGraphRequest;
@@ -829,13 +829,13 @@ impl ServerHost {
                 boxed(move || async move {
                     let (handle, actor) = self.graph(&args.graph, actor, &graph)?;
                     let ingress = write_ingress()?;
-                    let request = request_body(json!({
-                        "branch": args.branch,
-                        "from": args.from,
-                        "mode": args.mode,
-                        "data": args.data,
-                        "check": args.check,
-                    }))?;
+                    let request = IngestRequest {
+                        branch: args.branch,
+                        from: args.from,
+                        mode: args.mode.parse().map_err(ApiError::bad_request)?,
+                        data: args.data,
+                        check: args.check,
+                    };
                     let output = handlers::server_load(
                         state(),
                         Extension(handle),

@@ -2,7 +2,7 @@
 
 A cluster whose server is stopped has no served route for deployment, recovery
 or maintenance. For that case `cluster plan`, `cluster apply`, `cluster status`,
-`cluster force-unlock`, `cluster upgrade-ledger` and the four
+`cluster force-unlock` and the four
 [maintenance commands](maintenance.md) (`optimize`, `index build`, `index rebuild`
 and `cleanup`, and the deprecated `rebuild-full-text-indexes`) accept an
 inline `s3://` cluster root. Maintenance selects its graph with `--graph`. The
@@ -53,7 +53,7 @@ that create and fill a graph (`init`, `schema apply`, `load`) accept an inline
 
 ```bash
 omnigraph init s3://bucket/bench/main/graph --schema schema.pg
-omnigraph load --target s3://bucket/bench/main/graph --mode merge --data rows.jsonl
+omnigraph load --target s3://bucket/bench/main/graph --mode replace --data rows.jsonl
 omnigraph query --target s3://bucket/bench/main/graph -e 'query q() { match { $r: BenchmarkRun } return { $r.p50_us } limit 5 }'
 omnigraph query --target s3://bucket/cluster --graph results -e '…'
 ```
@@ -68,6 +68,10 @@ described above. A reader
 takes no lock and writes nothing. `load --mode overwrite` against an S3 graph
 needs `--yes`, as for any non-local target. Every other write on cloud storage
 (`mutate`, `branch create`, `branch delete`, `branch merge`, `commit publish`,
-`commit drop`, `blob put`, `blob clear`, `changes`) reaches it through a
+`commit drop`, `blob put`, `blob clear`) reaches it through a
 server, whose lock and policy guard a served graph; for a graph a server
-serves, write through that server.
+serves, write through that server. `changes poll` and `changes baseline` are
+reads, but an inline `s3://` graph refuses them too: follow its change feed
+through a server. A graph shallow clone is the exception: under
+`--base s3://BASE` its inline `s3://` clone root takes these writes and both
+change-feed commands (see `--base` in the [CLI reference](../cli/reference.md)).

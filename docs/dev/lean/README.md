@@ -8,7 +8,8 @@ agents that work on short-lived branches of a shared graph.
 The [verification project](../../../verification/lean/) checks the policy
 model and compares it with the Rust engine and the HTTP server. The
 [validation warning](../../user/operations/policy.md#validate-and-test) is
-advisory. It does not change permissions, policy file format or deployment behavior.
+advisory by default. A cluster can [require invariants](#deployment-invariants)
+when installing policies.
 
 ## The smallest example
 
@@ -19,7 +20,7 @@ Consider two groups on a graph where only `main` is protected.
 | Creators | Create an unprotected branch |
 | Readers | Read an unprotected branch |
 
-An actor in both groups cannot query `main`. Today, the actor can start a new
+An actor in both groups cannot query `main`. The actor can start a new
 unprotected branch at `main` and query that branch. Both observations refer
 to the **same snapshot**. A later write on `main` leaves the fork at its old
 head. No rule grants the actor continuing access to `main`.
@@ -35,7 +36,7 @@ groups together**. The proof is `safe_groups_can_conflict` in
 
 | Promise | Result in the model |
 |---|---|
-| A caller who can transfer data and read the destination can read the source | **False** today for branch creation, merge and a load that forks. A successful named fork gives a concrete snapshot counterexample (`fork_observation`). |
+| A caller who can transfer data and read the destination can read the source | **False** for some valid policies on creation, merge and a load that forks. A successful named fork gives a concrete snapshot counterexample (`fork_observation`). |
 | Every caller transferring data must be able to read its source | The proposed [#1586](https://github.com/ModernRelay/omnigraph/pull/1586) rule implies the first promise. It also refuses a writer that cannot read either branch (`blind_creation`). |
 | Every reader of the destination could read the source | **False** even with the proposed check. An authorized publisher can share a snapshot with another reader (`guard_allows_sharing`). |
 
@@ -52,11 +53,28 @@ equivalent to the first promise for every actor and a supplied set of possible
 transfers. `checkCaller_paths` extends the result to chains of any length
 when the same actor initiates every step.
 
-Today's creation and merge rules can constrain the destination
-alone. Holding a readable destination fixed, a static check therefore requires
-read on *every possible source* (`requires_every_source`). Rejecting the entire
-policy can rule out useful work between two unprotected branches.
-A source check at request time preserves those operations (`same_class_fork`).
+### Composing transfer scopes
+
+If every transfer rule leaves the source unrestricted, changing the source
+class cannot affect admission (`source_irrelevant`). In that case the first
+promise requires read access to every possible source of an allowed transfer
+with a readable target (`requires_every_source`).
+
+An operator can [set both scopes in one rule](../../user/operations/policy.md#restrict-branch-creation-and-merge).
+For `branch_create` and `branch_merge`, `branch_scope` tests the source and
+`target_branch_scope` tests the destination. Both predicates must hold for
+the **same grant** (`compile_correct`). Every action in a rule that uses both
+fields must support both (`combined_actions`). A target-only rule keeps its
+previous meaning. A fork from a commit uses the branch that wrote it as the
+source. A load that forks needs the same pair and `change` on the destination.
+
+In `scoped_transfers`, both scopes select unprotected branches. A reader
+can fork, merge and load between two such branches without gaining access to
+protected `main`. A writer with neither read grant can still transfer between
+those branches. The proposed read requirement would refuse that writer.
+The [HTTP comparison](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs)
+also checks that a reader of both branches can preview a merge that the
+source scope prevents them from publishing.
 
 Use `reads` for the literal query permission. Use `seesRows` to include
 snapshot export and change-feed baselines, which have a separate `export`
@@ -66,15 +84,22 @@ transfer changes. It makes no claim that all source rows survive the merge.
 
 ### What the warning means
 
-For an applied graph policy, `PolicyEngine::indirect_read` checks the caller's
-combined grants with `seesRows`. It returns the first witness in actor ID
-order, preferring creation to merge. It considers possible future branch
-names too. A protected source or merge target needs at least one protected
-name. A new protected target needs a protected name other than `main`.
-The branchless catalogue is outside the check.
+`policy validate` checks applied graph policies. `cluster validate` and
+`cluster plan` check proposed policies before deployment. The
+[policy engine](../../../crates/omnigraph-policy/src/analysis.rs)
+reports every possible indirect read in actor ID order, with creation
+before merge. Each finding names the granting rules and groups for the
+transfer and for reading or exporting the destination. The check considers
+possible future branch names. A protected source or merge target needs at
+least one protected name. A new protected target needs a protected name
+other than `main`. The branchless catalogue is outside the check.
 
-`witness_sound` proves that every returned pair of actor and transfer violates
-the implication. `no_witness_iff` connects the absence of a witness to
+`violation_iff` proves that the report contains exactly the failures of
+the caller implication on the supplied domain. `supportingGrants_iff` and
+`grantingIds_iff` characterize all contributing actions and original rule
+IDs. Group membership is resolved before the model runs. Rust tests own
+the attribution to group names. The single-result `indirect_read` returns
+the first finding's path. `no_witness_iff` connects an empty report to
 `checkCaller`. `advisory_exact` proves that considering only cross-class
 creation and merge covers all feasible class pairs in this model. Within a
 class the caller has the same visibility at both ends. A load that creates
@@ -129,8 +154,101 @@ the static check and each policy replacement must preserve or narrow the
 set of actors who can query or export each live branch. Then a caller who
 can see the carried snapshot at the end could see it at its source at the
 start. The second condition would also restrict intentional grants. The
-current validator checks one applied policy and leaves that choice to the
-operator.
+deployment plan reports changes. A cluster can forbid new graph permissions
+to keep access from expanding.
+
+### Comparing two policies
+
+The plan compares the same branch name under the applied and proposed
+policies. A name may stay protected, lose protection, gain protection or
+stay unprotected. An omitted name is a separate case.
+`exhaustive` proves these classes cover every slot. `covers` proves the
+comparison includes every resolved request. Graph-wide read may omit the
+branch. Transfers need both names. The comparison excludes creation and
+deletion of `main` and merges of a branch into itself. `permission_iff` proves
+the conditions for gaining or losing a permission when source and target
+change independently. The plan reports a retained permission when an old
+grant disappears but access survives, for example through a second group.
+
+For a known live fork, `fork_iff` distinguishes two cases. An actor can
+gain read or export access to the fork while the recorded source name is
+inaccessible under the new policy. An actor can also keep access to the
+fork while losing access to its source or permission to create it. For
+example, protecting the source can leave a reader who never had creation
+rights able to read an existing copy. `fork_triggers_review` proves either
+outcome has a permission change that triggers the live fork check, even
+if source visibility is the only loss. `stale_fork` excludes a deleted
+lifetime even if another branch now uses the name. `visible_snapshot`
+connects either report to the inherited snapshot when the fork still points
+at its start commit. Once its head moves, the report makes no claim about
+which inherited rows remain.
+
+## Deployment invariants
+
+Cluster policy can require any combination of three checks on a proposed
+deployment. `violations_iff` proves that both applied and proposed requirements
+bind the change. Adding a requirement takes effect immediately. Removing it
+cannot bypass it in that same deployment (`removal`). Once the removal
+succeeds, a later deployment can add the previously blocked permission.
+
+| Invariant | What it rejects |
+|---|---|
+| `no_indirect_reads` | A candidate graph policy with an indirect read, even at bootstrap or when the graph policy is unchanged. |
+| `no_new_graph_permissions` | Any new graph permission, including access gained through a change in branch protection. |
+| `no_new_cluster_permissions` | Any new cluster permission, including server inventory through `graph_list`. |
+
+`bootstrap_iff` treats the initial permissions as the baseline.
+`noCatalogueGains_iff` covers the catalogue's only request, a read
+with no branch. No transfer is possible there.
+`noGains_iff` checks every actor, action and supported pair of branch
+classes. Unchanged decisions, losses and changes in the rules supporting
+an existing grant pass the permission checks. The static check still
+applies when enabled. In `split_rejected`, Alice's separate reader and
+creator groups together violate it. The proof compares one resolved
+resource at a time. Rust supplies the resource bindings and deployment
+stage.
+
+For a graph missing after a failed first installation, `retry_iff` proves
+that under a graph freeze a gain over the achieved state requires current
+authority, a complete history of attempts at the same input that never
+created the graph and any required static check. Rust verifies the receipt
+sequence and revision chain and binds the input digest to the captured
+sources. The proof takes that validated history as an input.
+
+## Who can grant themselves access?
+
+An actor with `config_manage` can replace both cluster and graph policies.
+An actor with `deploy` and `policy_manage` can replace graph policies,
+including the catalogue policy. Either actor can grant themselves a graph
+read in a later deployment if the invariants permit it. The escalation report lists the broadest
+authority and all grants supporting it, even across groups. Validation
+lists every such actor. Plans flag increases in authority.
+
+Before optional constraints, `escalation_read_iff` proves that an actor
+denied a graph read can install that read through an otherwise valid policy
+edit exactly when the full report names them. `cluster_unchanged` proves that
+repeated edits by a delegate cannot change cluster grants. `no_self_install`
+proves that repeated edits by a caller without either form of policy
+authority leave both policies unchanged. Each decision uses the **applied**
+policy.
+
+`authorized_iff` checks how deployment requirements combine. Delegates
+need `deploy` and every extra permission for the change, including
+`infrastructure_manage` for infrastructure changes. Even a cluster owner
+must pass the graph checks. `infrastructure_trust_iff` proves the independent
+trust report covers precisely the actors allowed to deploy infrastructure
+changes when the graph checks pass.
+
+`poll_no_payload_iff` gives a current deployer access to a poll without a
+receipt. `poll_recorded_iff` restricts retained receipts to the authenticated
+initiator or a current cluster owner. Rust determines whether a retained
+ID matches and whether the initiator was authenticated.
+
+The proof takes the classification of changes
+and the graph checks as inputs. Rust owns those checks, initial bootstrap,
+recovery and validation of the candidate. The model concerns policy edits
+on an initialized cluster. It makes no claim about access through storage,
+provider credentials or the host environment.
 
 ## Change feed replay
 
@@ -161,7 +279,7 @@ decoding, byte limits, retention and snapshot I/O are outside this proof.
 
 [Model.lean](../../../verification/lean/Model.lean) defines the permit fragment,
 transfer checks and static search. Read the statements of the theorems as
-well as their proofs. `source_irrelevant`, `guard_suffices` and
+well as their proofs. `guard_suffices` and
 `invoke_requires_both` follow directly from definitions. Equivalences such
 as `compile_correct`, `checkCaller_iff` and `audience_iff_paths` relate
 independently stated properties. The Rust comparisons test the assumptions
@@ -170,11 +288,13 @@ behind those definitions on concrete cases.
 | Model | What Lean checks | Rust reference |
 |---|---|---|
 | [Policy.lean](../../../verification/lean/Policy.lean) | Rule expansion allows exactly the requests with a matching rule. Refusal means no match. Rule order is irrelevant. Adding permits preserves existing grants at fixed branch classification. Bundle kinds stay separate. | [PolicyConfig, PolicyCompiler and PolicyEngine](../../../crates/omnigraph-policy/src/lib.rs) |
-| [Policy.lean](../../../verification/lean/Policy.lean) | `mayAct_iff` proves the finite search covers exactly the possible graph grants. Separate protected and unprotected grants need not cover an omitted branch. | `may_act_on_graph`, `evaluate` and [access reporting](../../../crates/omnigraph-api-types/src/lib.rs) |
+| [Policy.lean](../../../verification/lean/Policy.lean) | `mayAct_iff` proves the finite search over independent source and target classes covers exactly the possible graph grants. Separate protected and unprotected grants need not cover an omitted branch. | `may_act_on_graph`, `evaluate` and [access reporting](../../../crates/omnigraph-api-types/src/lib.rs) |
 | [Branches.lean](../../../verification/lean/Branches.lean) | Current checks, a candidate source guard, an executable consistency check, counterexamples and path closure. | [branch_create_body, authorize_load_scope, admit_branch_merge](../../../crates/omnigraph-server/src/handlers.rs), [engine branch checks](../../../crates/omnigraph/src/db/omnigraph.rs), [merge](../../../crates/omnigraph/src/exec/merge.rs) and [load](../../../crates/omnigraph/src/loader/mod.rs) |
 | [Operations.lean](../../../verification/lean/Operations.lean) | `no_new_snapshot` connects the first promise to the creator's actual observation in the fork model. Stored invocation needs both grants. Merge preview and publication have different permissions. | [Server handlers](../../../crates/omnigraph-server/src/handlers.rs) and [branch semantics](../contract.md#branch) |
-| [Operations.lean](../../../verification/lean/Operations.lean) | A caller without `config_manage` cannot install a grant by repeatedly proposing edits. An existing manager can change a subsequent read decision. | [authorize_candidate](../../../crates/omnigraph-cluster/src/authorization.rs) and [applied policy](../../user/operations/policy.md) |
+| [Operations.lean](../../../verification/lean/Operations.lean) | Deployment requirements, receipt access, policy escalation and infrastructure trust. | [Deployment checks](../../../crates/omnigraph-cluster/src/authorization.rs) and [escalation findings](../../../crates/omnigraph-policy/src/analysis.rs) |
 | [Temporal.lean](../../../verification/lean/Temporal.lean) | Retained snapshots, revocation, reclassification, name reuse and caller visibility along chains of forks. | [Live policy deployments](../../../crates/omnigraph-server/tests/boot_settings.rs) and [branch semantics](../contract.md#branch) |
+| [Transitions.lean](../../../verification/lean/Transitions.lean) | Permission changes across two policies and visibility of a known live fork. | [PolicyComparison](../../../crates/omnigraph-policy/src/comparison.rs) and [deployment plan](../../../crates/omnigraph-cluster/src/policy_analysis/transitions.rs) |
+| [Invariants.lean](../../../verification/lean/Invariants.lean) | Static and comparative deployment requirements, bootstrap and constraint removal. | [PolicyComparison::violations](../../../crates/omnigraph-policy/src/comparison.rs) |
 | [Feed.lean](../../../verification/lean/Feed.lean) | Authorization and progress during historical replay and continuation. | [Feed walk](../../../crates/omnigraph/src/changes/feed.rs) and [server admission](../../../crates/omnigraph-server/src/handlers.rs) |
 
 The input is a successfully parsed bundle with canonical names, unique rule
@@ -239,14 +359,25 @@ directory. It fails at the first unsuccessful stage.
    against the standard axioms.
 2. Compare the [fixed table](../../../verification/lean/DecisionTable.lean)
    byte for byte with the [Rust example](../../../crates/omnigraph-policy/examples/decision_table.rs).
-   The matrix covers three loaders, 16 actions and eight selected scope forms
-   for single-action rules. Named cases add overlaps, duplicate actions, mixed
-   resources, reversed rule IDs and different protected lists.
+   The matrix covers three loaders and all 16 pairs of omitted, `any`,
+   `protected` and `unprotected` scopes for each action. Named cases add
+   overlaps, duplicate actions, mixed resources, reversed rule IDs, different
+   protected lists and a pair of rules that each allow only one class to
+   transfer within itself. Another case checks both transfer directions,
+   overlapping grants and a rule granting both read and export. The
+   cluster cases cover all 16 subsets of the four deployment permissions.
 3. [Generate policies](../../../verification/lean/Generate.lean) in Lean and
    load the same inputs through Rust. The default seed is `20261213` with
    500 distinct accepted policies and additional invalid cases. A failure
    names the seed, case, loader and policy.
-4. Compare [expected operations](../../../verification/lean/OperationTable.lean)
+4. Compare [permission and fork changes](../../../verification/lean/TransitionTable.lean)
+   with the Rust comparison for a policy replacement covering all four
+   protection pairs, overlapping groups, graph-wide read, the decision to
+   review existing forks and both fork outcomes.
+5. Compare [deployment invariants](../../../verification/lean/InvariantTable.lean)
+   with Rust for graph and cluster policies across bootstrap, changes to
+   constraints, binding changes, reclassification, gains and losses.
+6. Compare [expected operations](../../../verification/lean/OperationTable.lean)
    with [in-process HTTP observations](../../../crates/omnigraph-server/tests/integration/auth_policy/operations.rs)
    and [requests across live deployments](../../../crates/omnigraph-server/tests/boot_settings.rs).
    Compare [feed replay](../../../crates/omnigraph-server/tests/integration/auth_policy.rs)
@@ -254,15 +385,20 @@ directory. It fails at the first unsuccessful stage.
    The server test checks statuses, rows and unchanged heads on denial. It
    labels snapshots by commit equality so a fresh run can use different IDs.
    The proposed #1586 guard is checked in Lean only.
-5. [Change one fact at a time](../../../verification/lean/Mutations.lean) in
+7. [Change one fact at a time](../../../verification/lean/Mutations.lean) in
    temporary copies of the executable model. Each variant must run and
-   produce a different fixed row. Compilation failure fails the check.
+   produce a different fixed row. Substitutions cover every other choice of
+   permitted fields (source, target, both or neither), resource kind and
+   each entry of the scope truth table. Compilation failure fails the check.
 
 For every accepted policy, [the decision format](../../../verification/lean/Decisions.lean)
 records each of three actors' `may_act_on_graph` bit followed by every action
 with all nine combinations of absent, `main` and `scratch` in the two slots.
-The granting IDs follow in request order, then the first indirect-read
-witness if one exists. A denial carries no ID.
+The minimum granting IDs follow in request order. A denial carries no ID.
+The final three fields list indirect reads, policy escalation and infrastructure trust.
+Each finding lists its grants sorted by rule ID and action name. The
+comparison checks the order and contents of all three reports and verifies
+that the original single-witness API agrees with the first indirect read.
 
 Review any change to a theorem's premises, the comparison inputs or a
 counterexample together with the [contract](../contract.md#citing) and

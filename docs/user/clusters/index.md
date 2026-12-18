@@ -46,12 +46,13 @@ server submission requires an absolute assertion or no `storage:`. Omitting
 directory (`.`). `cluster validate` reads source only and needs no target. The [configuration reference](config.md)
 covers storage roots, embedding providers, external Blob policy and limits.
 
-For server-owned deployment, the applied policy must grant the operator
-`config_manage` at cluster scope. Schema changes and graph deletions additionally
+For server-owned deployment, grant `config_manage` or
+[delegate specific changes](../operations/deployment-permissions.md).
+Schema changes and graph deletions additionally
 require `read` and `schema_apply` on the affected graphs. Direct deletion also
 enforces an installed graph policy and requires an authorized `--as` actor.
-Deployment status requires `config_manage`, not unrelated data access. New graphs
-need suitable declared policies too.
+Aggregate deployment status requires `deploy` or `config_manage`. New
+graphs need suitable declared policies too.
 The server derives the actor from its bearer token; there `--as` only asserts it.
 
 ## Bootstrap a cluster
@@ -91,9 +92,9 @@ local files alone never changes serving behavior. See
 
 ### First boot from a bootstrap receipt
 
-Administrators using the `omnigraph-cluster` library can prepare a fresh S3
-cluster with `bootstrap_serving`, containing only its initial cluster management
-policy. After that initializer has stopped, supply its exact receipt at first boot:
+For fresh S3 clusters, `omnigraph_cluster::bootstrap_serving` installs only management policy.
+It rejects `no_new_graph_permissions`. [Freeze grants](../operations/policy-changes.md#block-unwanted-changes) after deploying them.
+After the initializer stops, supply its exact receipt at first boot.
 
 ```bash
 OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
@@ -208,9 +209,9 @@ If reconciliation on a copy returns `deployment_root_mismatch`, run `cluster sta
 at the original root named in the error. Reconcile there if the ID is still outstanding. If the original
 root is missing, stop writers, settle prior I/O and restore the backup at that path before checking the ID.
 
-Bootstrap a fresh storage root with ledger v5. Existing v1 to v4 roots remain
-usable with their original build. The historical `cluster upgrade-ledger`
-command produces ledger v2.
+All ledger access requires v5, including `plan`, `status` and `observe`.
+On `unsupported_state_version`, preserve the root and use its original build.
+There is no in-place conversion. Deploy to a fresh root with this release.
 
 Serving stamps `state.json` and then `operations.json`, even with recorded operations
 disabled. A successor preserves an operation update that landed between stamps.
@@ -248,8 +249,8 @@ Status never reads source files. `cluster apply --deployment-id ID` without
 `--config` is also source-free: on a direct root it observes the recorded ID,
 and `--writers-stopped` permits reconciliation only with an explicit `--target`.
 For a new source-bearing submission with a caller-chosen ID, provide both
-`--config DIR` and `--deployment-id ID`. The writer attestation cannot accompany
-source input. On a server target, use `cluster status --deployment-id ID` for
+`--config DIR` and `--deployment-id ID`. Build the ID as `<ledger_id>:<next_sequence>:<ULID>`: the first two come from
+`cluster status --json`, and the ULID is new. Nothing is reserved, so an ID is refused once another deployment is accepted. The writer attestation cannot accompany source input. On a server target, use `cluster status --deployment-id ID` for
 observation; an ID-bearing apply requires explicit `--config`.
 
 Status is read-only. `active` is false for an older result after a newer revision

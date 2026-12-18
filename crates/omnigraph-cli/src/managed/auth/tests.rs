@@ -356,6 +356,19 @@ impl Store for PromptingStore<'_> {
     }
 }
 
+pub(in crate::managed) fn specimen_selection() -> Selection {
+    let identity: renewal::Identity = serde_json::from_value(json!({
+        "principal_id":"principal_one", "account_id":"org_test",
+        "subject":"user_one", "session_id":"session_one"
+    }))
+    .unwrap();
+    Selection {
+        account_id: identity.account_id.clone(),
+        principal_id: identity.principal_id.clone(),
+        source: Source::Human(identity),
+    }
+}
+
 pub(super) fn config() -> provider::Config {
     provider::Config {
         version: 2,
@@ -370,8 +383,11 @@ pub(super) fn config() -> provider::Config {
 }
 
 pub(super) fn jwt(seconds: i64, user: &str) -> String {
+    jwt_at(OffsetDateTime::now_utc().unix_timestamp() + seconds, user)
+}
+
+pub(super) fn jwt_at(expires: i64, user: &str) -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let expires = OffsetDateTime::now_utc().unix_timestamp() + seconds;
     let claims = json!({"iss":"https://issuer.example","sub":user,"sid":"session_one","org_id":"org_test","client_id":"client_test","iat":expires-300,"exp":expires});
     format!(
         "{}.{}.signature",

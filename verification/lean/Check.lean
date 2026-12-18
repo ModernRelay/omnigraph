@@ -1,5 +1,6 @@
 import Lean
 import Feed
+import Invariants
 import Decisions
 
 /- Keep the proof dependency check separate from the model. -/

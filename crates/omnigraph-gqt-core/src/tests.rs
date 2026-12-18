@@ -118,7 +118,7 @@ fn source_policy_cuts_segments_refuses_a_pathless_uri_and_canonicalizes_file_dir
 #[test]
 fn generated_seed_and_load_headers_are_strict_and_load_is_a_write_step() {
     let text = format!(
-        "{HDR}{SCHEMA}--- seed generate: v1 seed: 7\n{GENERATED_PERSON}--- load generate: v1 seed: 7 mode: merge branch: main\n{GENERATED_PERSON}{EXPECT_OK}"
+        "{HDR}{SCHEMA}--- seed generate: v1 seed: 7\n{GENERATED_PERSON}--- load generate: v1 seed: 7 mode: replace branch: main\n{GENERATED_PERSON}{EXPECT_OK}"
     );
     let case = parse_case("generated", &text).unwrap();
     assert!(matches!(
@@ -129,7 +129,7 @@ fn generated_seed_and_load_headers_are_strict_and_load_is_a_write_step() {
     assert!(
         case.steps()[0]
             .source
-            .starts_with("--- load generate: v1 seed: 7 mode: merge branch: main")
+            .starts_with("--- load generate: v1 seed: 7 mode: replace branch: main")
     );
     let [Item::Step(Step::Load(load))] = case.items.as_slice() else {
         panic!("expected generated load");
@@ -139,9 +139,9 @@ fn generated_seed_and_load_headers_are_strict_and_load_is_a_write_step() {
         ("generate: v1", "generate: v2"),
         ("seed: 7", "seed: -1"),
         ("seed: 7", "seed: 7 seed: 8"),
-        ("mode: merge", "mode: overwrite"),
-        ("mode: merge", "mode: unknown"),
-        ("mode: merge", ""),
+        ("mode: replace", "mode: overwrite"),
+        ("mode: replace", "mode: unknown"),
+        ("mode: replace", ""),
         ("--- expect ok", "--- expect affected: nodes=1 edges=0"),
         ("--- expect ok", "--- params\n{}\n--- expect ok"),
     ] {
@@ -239,7 +239,7 @@ async fn generated_params_supply_a_step_and_are_refused_outside_their_contract()
     for (from, to) in [
         ("generate: v1", "generate: v2"),
         (" seed: 7", ""),
-        ("seed: 7", "seed: 7 mode: merge"),
+        ("seed: 7", "seed: 7 mode: replace"),
         ("seed: 7", "seed: 7 branch: main"),
         (
             "{kind: key, prefix: gen-, width: 3}",
@@ -347,7 +347,7 @@ async fn generated_append_partitions_publish_the_declared_number_of_commits() {
 #[tokio::test]
 async fn generated_load_repeats_the_same_recipe_in_a_loop() {
     let text = format!(
-        "{HDR}{SCHEMA}--- seed\n--- loop $i 0 3\n--- load generate: v1 seed: 7 mode: merge\n{GENERATED_PERSON}{EXPECT_OK}--- endloop\n"
+        "{HDR}{SCHEMA}--- seed\n--- loop $i 0 3\n--- load generate: v1 seed: 7 mode: replace\n{GENERATED_PERSON}{EXPECT_OK}--- endloop\n"
     );
     let case = parse_case("generated", &text).unwrap();
     let (session, uri, _dir) = open_case_store(&case, Engine::V2).await.unwrap();
@@ -1281,7 +1281,6 @@ fn bind_commit_refusals() {
     }
 }
 
-/// The fence still refuses `${` outside a whole quoted commit operand.
 #[test]
 fn bind_fence_admits_only_a_whole_quoted_commit_operand() {
     let text = format!(

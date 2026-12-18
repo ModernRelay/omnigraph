@@ -61,20 +61,15 @@ rejected when a schema is admitted. The reserved namespace covers Lance's
 virtual system columns (`_rowid`, `_rowaddr`, `_rowoffset`,
 `_row_created_at_version`, `_row_last_updated_at_version`) and Omnigraph's
 own implicit stored columns, spelled `__id` on nodes and edges and
-`__src`/`__dst` on edges for newly created graphs.
-Supported existing graphs without the `system-columns` feature keep the earlier spellings `id`, `src`,
-and `dst` for their implicit columns. They reserve `id` on nodes and edges,
-and `src`/`dst` on edges. On current graphs all three names are ordinary
+`__src`/`__dst` on edges. The current schema IR (v5) requires the
+`system-columns` feature. All three names `id`, `src` and `dst` are ordinary
 property names. Query meta-fields use `@id`, `@src`, and `@dst`; projected
 node objects use `@id`, and JSONL exports use a top-level `id`. The schema
 endpoint (`GET /schema`) reports the physical spellings in `system_columns`.
-`_distance` and `_score` are also reserved for new declarations: search-ordered
-queries rank results by those columns. A graph whose schema already declared
-either name before this reservation keeps opening; only new schemas are
-refused.
+Search-ordered queries use the reserved names `_distance` and `_score`.
 
-On edge types the names `from` and `to` are also reserved: they are the
-insert parameters that name the endpoints.
+Edge types reserve `from` and `to` for the endpoint arguments of
+`insert`, `upsert` and `replace`.
 
 ## Constraints
 
@@ -95,15 +90,11 @@ only a minimum; both endpoints are inclusive. Integer bounds must fit `I64`
 (`-9223372036854775808` through `9223372036854775807`), even for a `U64`
 property. Decimal bounds use their `F64` value.
 
-Already accepted graph schemas keep their stored bounds. Older versions
-interpreted an upper-only bound as a minimum and converted oversized integer
-bounds to `F64`, possibly rounding their value. Opening or upgrading a graph
-does not rewrite those accepted meanings. Reapplying that source, or using an
-exported schema to create another graph, uses the corrected admission rules:
-to preserve the accepted constraint, spell the historical minimum as `min..`
-and a stored floating-point bound as a decimal with the recorded value.
-Complete outstanding deployments containing affected schema source before
-upgrading the binary; deployment source validation uses the admission rules.
+When rebuilding from an older export, check the accepted constraints before
+reapplying schema source. Older builds could interpret an upper-only bound
+as a minimum or round oversized integer bounds to `F64`. To preserve those
+meanings, spell a minimum as `min..` and a floating-point bound as a decimal
+with its recorded value.
 
 `Blob`, list, and vector properties cannot be keys or unique, in the
 property-level or the body form. Blob properties also cannot be indexed.
@@ -187,9 +178,7 @@ query people_without_employer() {
 
 Every node and edge has a String id. On the wire it rides at the top level of
 the load or export envelope, under the fixed key `id`, beside `type` (nodes) or
-`edge`; `data` holds user properties. Legacy-vintage graphs also accept
-`data.id` as identity when the top-level `id` is absent; providing both is
-refused. In queries the id is the meta-field
+`edge`. The `data` object holds user properties only. In queries the id is the meta-field
 `$p.@id` and an edge's endpoints are `$e.@src` and `$e.@dst`
 ([system fields](../queries/index.md#system-fields)); a bare `id` in a query
 is always a user property of that name.
@@ -284,7 +273,7 @@ Applying changed schema text, including comments or formatting, records the new
 source in one graph commit even when no table changes are needed. Applying the
 same accepted source again leaves the graph unchanged.
 
-Changes such as adding a required property to existing entities (add it nullable,
+Changes such as adding a required property to an existing type (add it nullable,
 then promote it), changing a property
 type (except enum widening and making a property required), changing edge endpoints, raising an edge's `@card` minimum or lowering its maximum, adding an
 edge type with a non-zero `@card` minimum from an existing node type, changing a
@@ -326,7 +315,7 @@ code rather than the message text.
 
 | Code | Meaning |
 |---|---|
-| `OG-MF-103` | Add a required property to a populated type. |
+| `OG-MF-103` | Add a required property to an existing type, whether or not it holds rows. |
 | `OG-MF-104` | Make a property required while a stored row holds a null (reported by `schema apply`). |
 | `OG-MF-106` | Change a property's type, including enum narrowing or renaming. |
 | `OG-MF-107` | Add an edge type with a non-zero `@card` minimum from an existing node type. |

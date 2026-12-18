@@ -1,4 +1,4 @@
-//! Schema-lint code catalog (MR-694 v0).
+//! Schema-lint code catalog.
 //!
 //! Codes have the form `OG-XXX-NNN` where `XXX` is the family prefix from
 //! [`super::diagnostic::Family`]. Each code carries a default safety
@@ -8,10 +8,8 @@
 //!
 //! ## v0 catalog
 //!
-//! This PR (chassis v0) seeds the catalog with the codes attached to
-//! existing `UnsupportedChange` emissions in
-//! `catalog::schema_plan`. Subsequent PRs add codes for new migration
-//! variants (MR-695..702), the CD/VE/LK/NM families, and so on.
+//! The catalog holds the codes that `catalog::schema_plan` emits. A new migration
+//! variant adds its code here.
 
 use super::diagnostic::{Family, SafetyTier, Severity};
 
@@ -77,14 +75,15 @@ pub const OG_DS_105: DiagnosticCode = DiagnosticCode {
 
 // ─── Maybe-fail (MF) — data-dependent; may fail on existing entities ──────────
 
-/// Add a required (non-nullable) property to a populated type without
-/// `@default`. Existing entities have no value to fill in.
+/// Add a required (non-nullable) property to an existing type, whether or not
+/// it holds rows: the planner has no backfill, so it refuses the step. A new
+/// type may declare one.
 pub const OG_MF_103: DiagnosticCode = DiagnosticCode {
     code: "OG-MF-103",
     family: Family::MF,
     tier: SafetyTier::Validated,
     default_severity: Severity::Error,
-    short: "add required property without @default to populated type",
+    short: "add required property to existing type",
 };
 
 /// Tighten nullable to non-nullable. May fail on existing entities with null.

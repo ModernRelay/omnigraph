@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use omnigraph_server::PolicyAction;
 
-/// Operations on the graph registry of a multi-graph server (MR-668).
+/// Operations on the graph registry of a multi-graph server.
 ///
 /// Registry scope (RFC-011): these address the server itself, not a graph
 /// within it — a server or managed-cluster `--target` applies, while

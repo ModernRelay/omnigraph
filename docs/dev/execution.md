@@ -247,9 +247,9 @@ frontier, the CSR this run built); the report row's
 `ran` names the mode the traversal ended on.
 
 `coverage_provenance: pinned_index_facts` means coverage was derived from the
-pinned catalog and is never probed again. Accepted saved plans without this
-field default to `legacy_assumed` and retain the runtime coverage correction.
-Explain statistics do not select this compatibility behavior. The [index-facts
+pinned catalog and is never probed again. A costed expansion that omits
+this field or claims assumed coverage fails replay. Regenerate the plan
+from the original query. The [index-facts
 contract](architecture.md#index-facts-in-read-planning) owns catalog normalization.
 
 | Setting | Default | Effect |
@@ -825,7 +825,11 @@ run-time choice the run makes is data the planner wrote:
 - Every expression stores its declared type; explicit `Cast` nodes carry the
   compiler's numeric comparison conversions. Execution and scan pushdown apply
   those conversions, including declared F32 rounding and the Decimal128 carrier
-  for mixed signed/U64 comparisons. Parameter values cannot select another
+  for mixed signed/U64 comparisons. A narrowing literal cast builds the
+  array directly from the members proved exact at the target type. For a
+  64-bit integer tested against a numeric literal list, lowering keeps exact
+  members together and puts any required floating-point comparisons in a
+  separate membership test. Parameter values cannot select another
   comparison domain. Fresh and replayed plans validate local expression rules
   before empty paths can skip evaluation. The separate final block comparator
   remains the next stage's boundary; its ordinary child expressions are typed.
@@ -1186,10 +1190,9 @@ so every door, replay included, reports the same ranking for one run, and
 engine builds is IVF_FLAT (`forbidden_apis.rs::vector_indexes_are_ivf_flat`),
 which is what makes a search of every partition exact.
 
-Lance 13 V2 row-stream payload hydration preserves input order and the valid
+Lance V2 row-stream payload hydration preserves input order and the valid
 prefixes of its ordering metadata. `WorkMemory` uses that metadata for the final
-sorted merge, so nearest keeps parallel output. Supported graph writers and
-upgrade sources use V2_2 data files.
+sorted merge, so nearest keeps parallel output. Graph writers use V2_2 data files.
 `lance_surface_guards.rs::flat_knn_v2_late_payload_preserves_order` pins native
 ordering through payload hydration, and `search.rs` owns the engine's complete
 ranked-result check.
@@ -1207,11 +1210,11 @@ across retries.
 
 Statement execution accumulates logical changes in `MutationStaging`:
 
-- insert and update append pending row batches;
-- update reads the committed snapshot plus prior pending batches;
-- delete records predicates and stages one deletion transaction at finalize;
-- the D2 rule rejects a query that mixes constructive
-  (insert/update) and destructive (delete) statements.
+- Insert, upsert, replace and update stage pending changes.
+- Upsert and update read the committed snapshot plus prior pending changes.
+- Delete records predicates and stages one deletion transaction at finalize.
+- The D2 rule rejects a query that mixes a delete with any of the
+  constructive statements above.
 
 No statement advances a production table HEAD. After every statement and
 cross-table validation succeeds, finalize stages one bounded transaction per
@@ -1226,7 +1229,8 @@ All load modes share the mutation publisher and recovery protocol:
 |---|---|
 | `Overwrite` | One staged replacement per touched table. |
 | `Append` | Strict insert by exact physical `id`; an existing ID is a typed conflict. The public mode name does not mean a bare Lance Append transaction. |
-| `Merge` | Upsert by exact physical `id`; the last input occurrence wins. |
+| `Replace` | Write the complete row by exact physical `id`. |
+| `Upsert` | Resolve omitted properties by key against the pinned base before judging and staging complete rows. |
 
 A `load csv` overwrite runs as a write plan: the planner routes
 `Operation::Load` to the engine, which lowers `CsvSource → Validate →
@@ -1252,9 +1256,9 @@ them `judged`; then the checks are judged in refusal order against the
 committed image under each check's access) and DataFusion's `DataSinkExec`
 over `LanceFragmentSink`, which stages the fragments through the mutation
 staging and never commits. The attempt then commits the staged transaction
-detached and publishes once, the epilogue every write shares. Append, merge
-and JSONL loads keep the keyed path below; the source is the one wide load
-operator, the validation and the sink run one stream each.
+detached and publishes once, the epilogue every write shares. Only the
+source runs in parallel. Validation and the sink each run one stream.
+Append, replace and upsert use the keyed path for both CSV and JSONL.
 
 Integer endpoint sets admit their input capacity, directory, retained keys,
 build offsets and parsed probe buffer to `query_memory_bytes` before allocation.
@@ -1288,7 +1292,7 @@ refusal in a run of several partitions marks the source refused so the loader
 reruns it single-partitioned. Lease metadata and registry growth under a share
 are counted on the pool and never refused.
 
-Mutation insert/update and keyed Load retain the per-table limit of 8,192 rows.
+Constructive mutations and keyed loads retain the per-table limit of 8,192 rows.
 An immutable `WriteBudget` captures the session's `write_max_bytes` (default
 32 MiB) once, including retries. Retained row data has one allowance per table
 and one across tables; logical Blob payloads have a separate allowance.
@@ -1339,7 +1343,7 @@ edge (`evaluate_replaced_cardinality`), and memory stays with the delta. A
 `load csv` plan names that scan as the `cardinality` check's `scan` access and
 the node-side count as the typed `source_cardinality` check; the overwrite
 judge (`validate/load.rs`) refuses a plan whose minimum lacks the scan, and
-append and merge reach the evaluator.
+append, upsert and replace reach the evaluator.
 
 Validation completes before recovery arm and table effects. For selected
 external Blob inputs, policy and retained-metadata accounting complete before

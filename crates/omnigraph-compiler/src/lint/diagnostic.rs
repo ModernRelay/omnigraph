@@ -1,4 +1,4 @@
-//! Diagnostic types for the schema-lint chassis (MR-694).
+//! Diagnostic types for schema lint.
 //!
 //! Every schema-migration diagnostic carries a stable code (`OG-XXX-NNN`),
 //! a family grouping (DS / MF / CD / …), and a safety tier
@@ -13,7 +13,7 @@
 /// families (DS / MF / CD / BC / NM) plus four omnigraph-native families
 /// for vector/embedding (VE), edge topology (ED), lock/cost (LK), and
 /// non-linear branch divergence (NL). Ownership (OW) is reserved for
-/// per-resource Cedar policy integration (MR-722).
+/// per-resource Cedar policy integration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Family {
     /// Destructive — data-loss class.

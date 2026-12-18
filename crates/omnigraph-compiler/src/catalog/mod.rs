@@ -21,7 +21,7 @@ pub struct Catalog {
     pub system_columns: schema_ir::SystemColumns,
     /// Maps normalized lowercase edge name -> EdgeType key (e.g. "knows" -> "Knows")
     pub edge_name_index: HashMap<String, String>,
-    /// Interface declarations (for Phase 2 polymorphic queries)
+    /// Interface declarations
     pub interfaces: HashMap<String, InterfaceType>,
     /// Source-only callers are intentionally unbound. Runtime catalogs are a
     /// direct projection of one validated accepted SchemaIR and retain that
@@ -79,9 +79,7 @@ pub struct NodeType {
     pub unique_constraints: Vec<Vec<String>>,
     /// Index declarations (each entry is a list of property names)
     pub indices: Vec<Vec<String>>,
-    /// Value range constraints
     pub range_constraints: Vec<RangeConstraint>,
-    /// Regex check constraints
     pub check_constraints: Vec<CheckConstraint>,
     /// Maps @embed target property -> its source text property + recorded model.
     pub embed_sources: HashMap<String, EmbedSource>,
@@ -527,7 +525,6 @@ pub fn build_catalog(schema: &SchemaFile) -> Result<Catalog> {
                 ));
             }
 
-            // Extract edge constraints
             let mut key: Option<Vec<String>> = None;
             let mut unique_constraints = Vec::new();
             let mut edge_indices = Vec::new();

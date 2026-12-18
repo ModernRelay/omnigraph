@@ -1,4 +1,4 @@
-//! Storage trait surface — MR-793.
+//! Storage trait surface.
 //!
 //! `TableStorage` is the engine-internal trait that exposes the
 //! staged-write primitives (`stage_keyed_write`, `stage_overwrite`,
@@ -6,12 +6,8 @@
 //! Graph-table effects commit detached before one manifest publication;
 //! staging never advances Lance HEAD.
 //!
-//! `delete_where` was the final data-write residual until MR-A: Lance 7.0's
-//! `DeleteBuilder::execute_uncommitted` (#6658) made delete a staged write
-//! (`TableStorage::stage_delete` → `commit_staged`), so delete no longer
-//! advances Lance HEAD inline. Pinned Lance's public full-table index
-//! `execute_uncommitted` shape now does the same for BTREE, FTS, and vector
-//! index builds. There is no separate inline-commit storage surface left.
+//! Deletes and full-table index builds are staged writes too, so no storage surface
+//! commits inline.
 //!
 //! The forbidden-API guard test catches direct lance::* misuse outside the
 //! storage layer.
@@ -29,15 +25,6 @@
 //! `pub(crate)` — engine code outside `table_store` cannot reach
 //! through. This aligns with the storage-boundary invariant:
 //! `lance::Dataset` does not appear in trait signatures.
-//!
-//! ## Migration status
-//!
-//! Phases 1a / 2 / 4 / 5 / 6 landed in MR-793 PR #70 (trait scaffolding,
-//! staged primitives, migration of `ensure_indices` / `branch_merge` /
-//! `schema_apply` onto the staged surface). Phase 1b (call-site
-//! conversion) and Phase 9 landed in MR-854, which made `db.storage()`
-//! staged-only. The exact EnsureIndices adapter later retired the final
-//! inline-commit residual. Phase 8 (index reconciler) is tracked as MR-848.
 
 pub(crate) use omnigraph_core::lance_clone;
 
@@ -159,7 +146,7 @@ impl DeletedIdBudget {
     }
 }
 
-/// Scheduler I/O buffer of every batched managed Blob read; Lance's default is
+/// Maximum scheduler I/O buffer for a batched managed Blob read. Lance's default is
 /// 32 MiB times the store's I/O parallelism. Lance plans the reads in
 /// request-order batches no larger than this, a larger value alone, and reads a
 /// batch when the stream reaches it, so a reader that takes values one at a
@@ -173,6 +160,16 @@ pub(crate) struct PendingUsage {
     pub(crate) rows: u64,
     pub(crate) bytes: u64,
     pub(crate) payload_bytes: u64,
+}
+
+/// Which columns of a stored row are still needed. A sparse load may
+/// replace a Blob on one row and need the very same column on another.
+pub(crate) enum PendingProjection<'a> {
+    ReplaceBlobs(&'a [&'a str]),
+    Upsert {
+        rows: std::collections::HashMap<&'a str, usize>,
+        supplied: Vec<(&'a str, &'a arrow_array::BooleanArray)>,
+    },
 }
 
 /// Resource budget for a pending-aware keyed scan that will feed one mutation
@@ -431,7 +428,6 @@ impl SnapshotHandle {
         self.inner.version().version
     }
 
-    /// Whether the underlying dataset uses stable row IDs.
     pub fn uses_stable_row_ids(&self) -> bool {
         self.inner.manifest.uses_stable_row_ids()
     }
@@ -652,8 +648,8 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
     ) -> Result<Vec<RecordBatch>>;
 
     /// Blob-aware sibling of `scan_with_pending` for mutation updates; see
-    /// `TableStore::scan_with_pending_materialized_blobs`. `omit_blob_columns`
-    /// names the Blobs the caller replaces, which are never read or returned.
+    /// `TableStore::scan_with_pending_materialized_blobs`. Never fetch or
+    /// authorize a Blob payload the caller replaces.
     async fn scan_with_pending_materialized_blobs(
         &self,
         snapshot: &SnapshotHandle,
@@ -661,7 +657,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         pending_schema: Option<SchemaRef>,
         filter: Option<Expr>,
         key_column: Option<&str>,
-        omit_blob_columns: &[&str],
+        projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>>;
 
@@ -933,7 +929,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         snapshot: &SnapshotHandle,
     ) -> Result<crate::table_store::StagedTransactionIdentity>;
 
-    /// Stage an overwrite (Operation::Overwrite). MR-793 Phase 2.
+    /// Stage an overwrite (Operation::Overwrite).
     async fn stage_overwrite(
         &self,
         snapshot: &SnapshotHandle,
@@ -1266,7 +1262,7 @@ impl TableStorage for TableStore {
         pending_schema: Option<SchemaRef>,
         filter: Option<Expr>,
         key_column: Option<&str>,
-        omit_blob_columns: &[&str],
+        projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>> {
         TableStore::scan_with_pending_materialized_blobs(
@@ -1276,7 +1272,7 @@ impl TableStorage for TableStore {
             pending_schema,
             filter,
             key_column,
-            omit_blob_columns,
+            projection,
             budget,
         )
         .await

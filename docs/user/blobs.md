@@ -37,8 +37,9 @@ Write mode determines ownership:
 
 - `load --mode overwrite` preserves an allowed external URI as an external
   reference;
-- incremental inserts, upserts, updates, append/merge loads, and branch merges
-  that write entities copy allowed source bytes into graph-managed storage;
+- mutations, incremental loads and branch merges that write rows copy
+  supplied external data into graph-managed storage. An `upsert` keeps
+  an omitted external reference or fails before publishing;
 - an existing external reference remains readable even when new external
   ingress is disabled, and exportable when it names its whole object (see
   below).
@@ -88,7 +89,7 @@ cell:
 
 ```http
 PUT /graphs/knowledge/blob?entity=node&type=Document&id=manual&property=content&branch=main
-Omnigraph-Http-Api: 0.14
+Omnigraph-Http-Api: 0.15
 Content-Type: application/octet-stream
 If-Match: "<current ETag>"
 
@@ -220,7 +221,7 @@ Servers expose the same logical selector with GET and HEAD:
 
 ```http
 GET /graphs/knowledge/blob?entity=node&type=Document&id=manual&property=content&branch=main
-Omnigraph-Http-Api: 0.14
+Omnigraph-Http-Api: 0.15
 ```
 
 Both methods follow the [HTTP contract](operations/server.md#http-contract),
@@ -257,8 +258,8 @@ and retry.
 |---|---|---|
 | `write_max_bytes` decoded bytes | Each node or edge type in one load, in every mode, including `overwrite` | `decoded blob input bytes for <table>` |
 | `write_max_bytes` decoded bytes | One `base64:` value in an insert or update mutation; a statement's values add up across its Blob properties and an update's matched rows. A load reports its decoded bytes under the `for <table>` and `per operation` names | `decoded blob input bytes per operation` |
-| `write_max_bytes` row bytes per type and across all touched types | Incremental writes: `append` and `merge` loads, inserts and updates. Counts ordinary columns, Blob descriptors and Arrow bookkeeping; excludes logical Blob payload buffers | `keyed write bytes for <table>`, `keyed entity bytes for <table>`, `retained keyed batch bytes per operation`, `keyed parsed entity bytes for <table>`, `keyed parsed entity bytes per operation` |
-| `write_max_bytes` logical Blob payload bytes | One incremental write across all types: inline payloads, copied external payloads and Blob values carried by updates or by a Blob put count together | `materialized blob payload bytes`, `decoded blob input bytes per operation` |
+| `write_max_bytes` row bytes per type and across all touched types | Incremental writes: `append`, `upsert` and `replace` loads, inserts and updates. Counts ordinary columns, Blob descriptors and Arrow bookkeeping; excludes logical Blob payload buffers | `keyed write bytes for <table>`, `keyed entity bytes for <table>`, `retained keyed batch bytes per operation`, `keyed parsed entity bytes for <table>`, `keyed parsed entity bytes per operation` |
+| `write_max_bytes` logical Blob payload bytes | One incremental write across all types: inline payloads, copied external payloads and Blob values carried by updates, upserts or a Blob put count together | `materialized blob payload bytes`, `decoded blob input bytes per operation` |
 | `write_max_bytes` bytes, inclusive | The bytes of one Blob put, embedded or the body of an HTTP `PUT`, checked before the write opens a table | `Blob write payload bytes` |
 | `write_max_bytes` Blob payload bytes | One branch merge that writes rows, across all types, managed and external bytes together | `materialized blob payload bytes` |
 | 8,192 external references | One write operation or merge | `external Blob reference cells` |
@@ -282,12 +283,11 @@ External-only admission can also report `materialized external blob payload byte
 `<table>` names the type as `node:<Type>` or `edge:<Type>`, for example
 `keyed entity bytes for node:Document`.
 
-The HTTP load request body is also capped at 32 MiB. That cap counts the
-encoded request, so one request carries about 24 MiB of decoded `base64:`
-data. A Blob `PUT` carries raw bytes, not `base64:` text, so its 32 MiB body
-holds a full 32 MiB value. Every HTTP request other than a load (`/load` and
-`/load/ndjson`) or a Blob `PUT` is bounded by the default 1 MiB request body
-limit, so a `base64:` literal in an HTTP mutation hits that limit first.
+HTTP loads and [load checks](mutations/load-check-and-report.md#check-a-load-without-writing)
+have a 32 MiB request body limit. That cap counts the encoded request, so one
+request carries about 24 MiB of decoded `base64:` data. A Blob `PUT` carries
+raw bytes, so its 32 MiB body holds a full 32 MiB value. A `base64:` literal
+in an HTTP mutation hits the default 1 MiB request body limit first.
 
 Values larger than these limits stay readable. The CLI and the HTTP server
 read managed values in 4 MiB ranges, so a large value streams without a

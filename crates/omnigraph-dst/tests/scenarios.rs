@@ -2235,7 +2235,7 @@ fn dst_predict_triage() {
             .expect("triage window in catalog");
         for base in [40_000u64, 50_000, 60_000] {
             let sc = Scenario {
-                seed: base + idx as u64,
+                seed: base + catalog::census_seed_offset(idx),
                 ops: 30,
                 probe_window: Some(window),
                 reach_target: Some(window),
@@ -2789,6 +2789,100 @@ fn merge_history_cost_rows(replay: &str) -> String {
     rows
 }
 
+/// Keep the same sparse delta and vary the extent of its one parent fragment.
+fn commit_changes_cost_rows(replay: &str) -> String {
+    use omnigraph::changes::{ChangeFeedScope, ChangeOpKind};
+
+    struct CommitChangesCost {
+        extent: usize,
+        label: &'static str,
+        continuation: &'static str,
+    }
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for CommitChangesCost {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            omnigraph_dst::cost::set_label("_changes_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    "node Person {\n    name: String @key\n    age: I32?\n}\n",
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let person = |index: usize, age: u32| {
+                format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":{age}}}}}"#)
+            };
+            let rows: Vec<_> = (0..self.extent).map(|index| person(index, 0)).collect();
+            db.load("main", &rows.join("\n"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let updates = [0, 128].map(|index| person(index, 1));
+            let updated = db
+                .load_with_receipt("main", &updates.join("\n"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let detached = db.detach();
+            let db = detached.attach(Arc::new(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            ));
+            let page = async |token: Option<String>| {
+                db.commit_changes_page(
+                    &updated.commit.graph_commit_id,
+                    &ChangeFeedScope::default(),
+                    token.as_deref(),
+                    Some(1),
+                    None,
+                )
+                .await
+                .unwrap()
+            };
+            omnigraph_dst::cost::set_label(self.label);
+            let first = page(None).await;
+            omnigraph_dst::cost::set_label(self.continuation);
+            let next = page(Some(first.next_page_token.unwrap())).await;
+            omnigraph_dst::cost::set_label("_changes_verify");
+            assert!(next.next_page_token.is_none());
+            for (block, id) in [(first.block, "p000000"), (next.block, "p000128")] {
+                assert_eq!(block.changes.len(), 1);
+                assert_eq!(block.changes[0].id, id);
+                assert_eq!(block.changes[0].op, ChangeOpKind::Update);
+            }
+        }
+    }
+
+    let mut rows = String::new();
+    for (extent, label, continuation) in [
+        (512, "CommitChangesPage512", "CommitChangesContinuation512"),
+        (
+            8_192,
+            "CommitChangesPage8192",
+            "CommitChangesContinuation8192",
+        ),
+    ] {
+        rows.push_str(&labeled_cost_rows_of(
+            format!("shared-memory://dst-changes-cost-{replay}-{label}"),
+            &CommitChangesCost {
+                extent,
+                label,
+                continuation,
+            },
+            &[label, continuation],
+        ));
+    }
+    rows
+}
+
 /// The cost of a one-row update after `commits` one-row inserts, each on a
 /// reopened handle, before and after `optimize`. Every insert lands as its
 /// own fragment; the update's key filter reads every fragment until
@@ -3039,36 +3133,36 @@ query widen($title: String) {
 /// One-row keyed writes on an indexed table, measured on a reopened handle at
 /// two table sizes: 2 and 16 fragments of 8 people, the id BTREE covering
 /// all of them (one index page at both sizes, so a lookup reads the same
-/// index bytes). A keyed `insert` (`KeyedInsert`), a whole-row `update`
-/// (`KeyedUpdate`) and a `load --mode merge` of one present and one new row
-/// (`MergeLoadPresent`, `MergeLoadNew`) reach their rows through the index:
-/// the update's `<key> = v` match adds the derived id conjunct, and an upsert
-/// whose rows are all new or all present skips Lance's full-table merge
-/// join. Their calls do not follow the fragment count. The rows of the two
-/// sizes differ only in one GET of `KeyedInsert`, the first write after the
-/// reopen, which the forced join paid as well (it read 10 and 25). At 2
-/// fragments the two writes before `MergeLoadPresent` leave as many fragments
-/// uncovered as covered, so it keeps the join; each write after the first
-/// finds the dataset the previous one committed in the handle cache, so that
-/// join reads no more objects than the probe does at 16 fragments.
+/// index bytes). Measure the strict insert, update and whole replacements
+/// of one present and one new id, then a sparse load and mutation of the
+/// same id. Both sparse writes keep `age` while changing `note` and probe
+/// the pinned image. The earlier writes leave uncovered fragments, so the
+/// two sizes can take different read paths. The call counts must stay
+/// bounded even when the fragment count grows eightfold.
 fn keyed_write_table_size_cost_rows(replay: &str) -> String {
-    const SCHEMA: &str = "node Person {\n    slug: String @key\n    age: I32\n}\n";
+    const SCHEMA: &str =
+        "node Person {\n    slug: String @key\n    age: I32\n    note: String?\n}\n";
     const WRITES: &str = r#"
 query insert_one() {
     insert Person { slug: "new-0", age: 1 }
+}
+query partial() {
+    upsert Person { slug: "p0005", note: "updated" }
 }
 query update_one() {
     update Person set { age: 2 } where slug = "p0003"
 }
 "#;
-    const SIZES: [(u32, [&str; 4]); 2] = [
+    const SIZES: [(u32, [&str; 6]); 2] = [
         (
             2,
             [
                 "KeyedInsertFragments2",
                 "KeyedUpdateFragments2",
-                "MergeLoadPresentFragments2",
-                "MergeLoadNewFragments2",
+                "ReplaceLoadPresentFragments2",
+                "ReplaceLoadNewFragments2",
+                "UpsertLoadFragments2",
+                "UpsertStatementFragments2",
             ],
         ),
         (
@@ -3076,15 +3170,17 @@ query update_one() {
             [
                 "KeyedInsertFragments16",
                 "KeyedUpdateFragments16",
-                "MergeLoadPresentFragments16",
-                "MergeLoadNewFragments16",
+                "ReplaceLoadPresentFragments16",
+                "ReplaceLoadNewFragments16",
+                "UpsertLoadFragments16",
+                "UpsertStatementFragments16",
             ],
         ),
     ];
 
     struct KeyedWriteCost {
         fragments: u32,
-        labels: [&'static str; 4],
+        labels: [&'static str; 6],
     }
 
     impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for KeyedWriteCost {
@@ -3135,17 +3231,26 @@ query update_one() {
             omnigraph_dst::cost::set_label(self.labels[2]);
             db.load_jsonl(
                 r#"{"type":"Person","data":{"slug":"p0005","age":50}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
             omnigraph_dst::cost::set_label(self.labels[3]);
             db.load_jsonl(
                 r#"{"type":"Person","data":{"slug":"new-1","age":51}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
+            omnigraph_dst::cost::set_label(self.labels[4]);
+            db.load_jsonl(
+                r#"{"type":"Person","data":{"slug":"p0005","note":"load"}}"#,
+                LoadMode::Upsert,
+            )
+            .await
+            .unwrap();
+            omnigraph_dst::cost::set_label(self.labels[5]);
+            db.mutate("main", WRITES, "partial", &params).await.unwrap();
             omnigraph_dst::cost::set_label("_keyed_write_verify");
             assert_eq!(
                 count_rows(&db, "node:Person").await,
@@ -3194,6 +3299,11 @@ fn warm_read_labels(commits: u64) -> Vec<String> {
         "ReadWarmHop",
         "ReadStaleLookup",
         "ReadStaleHop",
+        "FingerprintCold",
+        "FingerprintWarm",
+        "FingerprintDelta",
+        "FingerprintPinnedFork",
+        "FingerprintPinnedRepeat",
     ]
     .iter()
     .map(|label| format!("{label}History{commits}"))
@@ -3328,6 +3438,61 @@ impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for W
             .to_rust_json()
             .unwrap();
         assert_eq!(bob, serde_json::json!([{"p.name": "Bob", "p.age": 40}]));
+
+        // Start the fingerprint with a fresh handle, then measure both
+        // reuse paths. The writer has never fingerprinted this graph.
+        let target = || omnigraph::db::ReadTarget::branch("main");
+        let fresh = Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+            .await
+            .unwrap();
+        omnigraph_dst::cost::set_label(&labels[7]);
+        let cold = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label(&labels[8]);
+        let warm = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_external_commit");
+        writer
+            .mutate(
+                "main",
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Bob")], &[("$age", 41)]),
+            )
+            .await
+            .unwrap();
+        omnigraph_dst::cost::set_label(&labels[9]);
+        let delta = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_verify");
+        let reference = writer.fingerprint(target()).await.unwrap();
+        assert_eq!(cold.graph_digest, warm.graph_digest);
+        assert_ne!(warm.graph_digest, delta.graph_digest);
+        assert_eq!(delta.graph_digest, reference.graph_digest);
+
+        // Pin the fork by ID from a reader bound to main. On the repeat the
+        // cache holds both the initial base and the selected fork.
+        writer.branch_create("copy").await.unwrap();
+        writer
+            .mutate(
+                "copy",
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Bob")], &[("$age", 42)]),
+            )
+            .await
+            .unwrap();
+        let pinned =
+            omnigraph::db::ReadTarget::snapshot(writer.resolve_snapshot("copy").await.unwrap());
+        omnigraph_dst::cost::set_label(&labels[10]);
+        let fork = fresh.fingerprint(pinned.clone()).await.unwrap();
+        omnigraph_dst::cost::set_label(&labels[11]);
+        let repeat = fresh.fingerprint(pinned).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_verify");
+        let expected = writer
+            .fingerprint(omnigraph::db::ReadTarget::branch("copy"))
+            .await
+            .unwrap();
+        assert_ne!(delta.graph_digest, fork.graph_digest);
+        assert_eq!(fork.graph_digest, expected.graph_digest);
+        assert_eq!(fork, repeat);
     }
 }
 
@@ -3872,7 +4037,7 @@ query patch($v: Vector(4)) {
                     "\n",
                     r#"{"type":"D","data":{"slug":"k5","v":[1.0,-2.0,-2.0,-1.0]}}"#,
                 ),
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
@@ -4303,6 +4468,10 @@ fn carried_write_cost_rows(replay: &str) -> String {
 
 fn branch_write_cost_rows(replay: &str) -> String {
     struct BranchWriteCost;
+    const DETAILS: [(i64, &str); 2] = [
+        (3, "BranchListDetailedHistory3"),
+        (32, "BranchListDetailedHistory32"),
+    ];
 
     impl BranchWriteCost {
         async fn set_age(db: &Session, age: i64) {
@@ -4349,13 +4518,48 @@ fn branch_write_cost_rows(replay: &str) -> String {
                 .find(|(name, _, _)| name == "Alice")
                 .unwrap();
             assert_eq!(alice.1, 33);
+
+            // Policy planning observes an advanced fork and an unchanged
+            // child through the already open handle. Deepening the fork's
+            // history must leave the cost of reading their origins flat.
+            omnigraph_dst::cost::set_label("_branch_details_setup");
+            db.branch_create_from(omnigraph::db::ReadTarget::branch("feature"), "nested")
+                .await
+                .unwrap();
+            let mut written = 3;
+            for (depth, label) in DETAILS {
+                omnigraph_dst::cost::set_label("_branch_details_setup");
+                for revision in written..depth {
+                    Self::set_age(&db, 31 + revision).await;
+                }
+                written = depth;
+                let reader = Omnigraph::open_read_only_with_storage(
+                    &resources.root,
+                    resources.adapter.clone(),
+                )
+                .await
+                .unwrap();
+                omnigraph_dst::cost::set_label(label);
+                let listing = reader.branch_list_detailed(&mut |_| true).await.unwrap();
+                omnigraph_dst::cost::set_label("_branch_details_verify");
+                assert_eq!(listing.branches, ["main", "feature", "nested"]);
+                let [_, feature, nested] = listing.details.as_slice() else {
+                    panic!("expected details for every branch");
+                };
+                assert!(feature.lifetime_id.is_some());
+                assert_eq!(nested.from_lifetime_id, feature.lifetime_id);
+                assert_eq!(
+                    nested.from_commit_id.as_ref().unwrap(),
+                    &nested.head.as_ref().unwrap().graph_commit_id
+                );
+            }
         }
     }
 
-    labeled_cost_rows(
+    labeled_cost_rows_of(
         format!("shared-memory://dst-branch-write-cost-{replay}"),
         &BranchWriteCost,
-        "BranchWrite",
+        &["BranchWrite", DETAILS[0].1, DETAILS[1].1],
     )
 }
 
@@ -5411,6 +5615,7 @@ fn dst_bench_cost_count_golden() {
     let full = ledger.render();
     omnigraph_dst::cost::disarm();
     table.push_str(&merge_history_cost_rows("a"));
+    table.push_str(&commit_changes_cost_rows("a"));
     table.push_str(&branch_write_cost_rows("a"));
     table.push_str(&diff_cost_rows("a"));
     table.push_str(&commit_list_cost_rows("a"));
@@ -5435,6 +5640,7 @@ fn dst_bench_cost_count_golden() {
     let mut table2 = ledger2.render_calls();
     omnigraph_dst::cost::disarm();
     table2.push_str(&merge_history_cost_rows("b"));
+    table2.push_str(&commit_changes_cost_rows("b"));
     table2.push_str(&branch_write_cost_rows("b"));
     table2.push_str(&diff_cost_rows("b"));
     table2.push_str(&commit_list_cost_rows("b"));
@@ -6203,7 +6409,7 @@ fn dst_window_reach_probe() {
         let mut verdict: Result<bool, ()> = Ok(false);
         for (attempt, base) in [40_000u64, 50_000, 60_000].into_iter().enumerate() {
             let sc = Scenario {
-                seed: base + idx as u64,
+                seed: base + catalog::census_seed_offset(idx),
                 ops: 30,
                 setup_crash: omnigraph_dst::harness::setup_crash_for(window),
                 probe_window: Some(window),

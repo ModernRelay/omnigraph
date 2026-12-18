@@ -9,8 +9,7 @@ Shared cases live directly under `cases/`; v2-specific cases live under
 These directories organize the corpus. Every case runs on engine v2, the one
 engine; a case's `set engine = v2;` line changes nothing, and discovery never
 selects an engine.
-The format contract and future extensions live in
-[RFC 0045](../../docs/rfcs/0045-gq-logic-tests.md).
+The reference for the file format is [FORMAT.md](FORMAT.md).
 
 ## Slow cases
 
@@ -151,7 +150,7 @@ store argument and refuses a file without schema and seed.
 
 One engine instance survives ordinary steps and expected errors. Only
 `--- restart` drops the engine and reopens the same storage. A case owns one
-session ([Session settings](../../docs/rfcs/2026-09-16-session-settings.md)) for
+session ([Session settings](../../docs/user/queries/settings.md)) for
 its lifetime: a `--- mutate` step of only `set` and
 `reset` lines expects `ok` and changes that session for the steps that follow,
 across a restart; a `set` prefix before any other body applies to that step
@@ -283,7 +282,7 @@ edge_ri <edge> <from|to> <Node>: access <delta|probe|scan>`; `load validate
 cardinality <edge> <from|to> <Node>`; `load validate retained_edges <node>
 <edge> <from|to>: access <delta|probe|scan>`; `load validate source_cardinality
 <node> <edge>: access <delta|probe|scan>`; `load write: <overwrite fragments|append strict_insert|
-merge upsert>`; `load executed: partitions <n> rows <m>`. The validate lines
+replace upsert|upsert upsert>`; `load executed: partitions <n> rows <m>`. The validate lines
 are the one `Validate` node's checks. Tables are qualified (`node:Person`, `edge:Knows`);
 an endpoint's referenced type is bare. A served environment refuses the
 section at admission, since the wire answer carries no plan.
@@ -303,7 +302,7 @@ An ordinary `--- seed` contains JSONL and loads with overwrite semantics.
 one table batch per commit in recipe order. Later steps reuse that recipe:
 
 ```yaml
---- load generate: v1 seed: 42 mode: merge branch: work
+--- load generate: v1 seed: 42 mode: replace branch: work
 tables:
   - kind: node
     name: Person
@@ -319,8 +318,8 @@ tables:
 --- expect ok
 ```
 
-The schema declares the types and keys. A load requires `mode: append` or
-`mode: merge`; `branch:` defaults to `main` and must already exist. Its expect
+The schema declares the types and keys. A load requires `mode: append`, `mode: upsert` or
+`mode: replace`; `branch:` defaults to `main` and must already exist. Its expect
 is `ok` or `error: <substring>`, with no params, affected-count, row or shape
 section. Table batches publish independently; a later failure does not undo
 earlier batches. A node batch therefore carries no edges, and a node type that
@@ -480,7 +479,7 @@ The four fields `at`, `occurrence`, `action` and `scope` are required, and
 `subject` is optional. `at` names a decision seam in the engine's catalog
 (`omnigraph::seams::catalog`, RFC 0066) or a store place in `STORE_PLACES`
 (`omnigraph-dst`); a store place requires `subject`, a glob over the object's
-root-relative name (RFC 0066 §Design Subjects), and a block whose catalog
+root-relative name (`Subject` in `crates/omnigraph-core/src/seams/store.rs`), and a block whose catalog
 entry or row declares no subject refuses it; a decision seam that declares a
 store effect carries its own subject, which a case does not restate. Quote a
 subject that begins with
@@ -527,8 +526,8 @@ with `seam_unobserved`. Text in data or an error cannot satisfy this check.
 There is no `--- fault` section: a fault injected at the object store is a
 `--- seam` naming a store place or a decision seam that declares a store
 effect, and a `--- fault` section is refused with a pointer to `--- seam`.
-The store places, their methods and the actions each honors are RFC 0066's
-table; a place-and-action pair outside it, or listed but not implemented, is
+The store places, their methods and the actions each honors are the
+`STORE_PLACES` table in `crates/omnigraph-dst/src/store_places.rs`; a place-and-action pair outside it, or listed but not implemented, is
 refused at admission naming the table row. An old `--- fault` block
 converts by renaming the section and its `return_error` action to
 `action: fail`; `at`, `occurrence` and `scope` keep their names. The DST runner
@@ -562,7 +561,7 @@ r1: ok
 A session is `<label>[ x<n>][ on <branch>]: <statement>` at column 0,
 continued on the lines that follow: one query or mutation declaration with
 no parameters, a `branch merge <source> into <target>`, or a `load
-generate: v1 seed: <u64> mode: <append|merge>` recipe on the indented lines
+generate: v1 seed: <u64> mode: <append|replace|upsert>` recipe on the indented lines
 after it, on `main` unless `on <branch>` says otherwise. A block declares
 at most four labels. `x<n>` declares `n` workers `<label>.0` to
 `<label>.<n-1>` with the same statement (a scripted host admits at most 8
@@ -605,8 +604,7 @@ For replay, session observations and result evidence are grouped in declaration
 order. Each session's event order and values are preserved; completion timing
 does not determine report order.
 
-Nothing drives the paused clock while a session waits on the script (RFC
-0045 §Concurrent block says why): the runtime idles and tokio moves the
+Nothing drives the paused clock while a session waits on the script: the runtime idles and tokio moves the
 clock only to the earliest pending timer, never while a task of its own
 blocking pool runs, so a session's work on a foreign thread takes no
 virtual time; Lance's CPU pool is a second runtime the paused clock does
@@ -963,7 +961,7 @@ load validate source_cardinality <node-table> <edge-table>: access delta|probe|s
 load validate removal <table>: scan|none
 load write: overwrite fragments
 load write: append strict_insert
-load write: merge upsert
+load write: replace upsert
 load pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ partitions <n>][ after <n>[, <m>]]
 load executed: partitions <n> rows <m>
 load executed <Node>: rows <m>
@@ -982,7 +980,7 @@ one `I32`, `I64` or `U32` `@key`; `judged`, after the drain, otherwise.
 `load validate removal` claims the node's `removal`: `scan` when the plan
 finds the committed ids an overwrite removes, `none` when no planned check
 reads them (an empty committed table, a node target no edge type references,
-an edge target, append and merge).
+an edge target, append, upsert or replace).
 `load write` claims the `FragmentWrite` node's mode and adapter.
 `load pipeline` claims one entry of the document's `pipelines` by position:
 its source node, its streaming operators in run order, the sink it drains
@@ -1400,7 +1398,9 @@ every seed's two executions together.
 The supervisor freezes the case bytes and selection before graph setup. Workers
 consume that input rather than reopening the case. The executable digest and a
 build-time source revision/content digest bind reproduction to the tested build.
-Each worker verifies those identities. Workers start with a cleared environment
+Each worker verifies those identities. The supervisor hashes the executable once and
+names the file it read to its workers, so a worker hashes it again only when it runs
+from another file. Workers start with a cleared environment
 and explicit pool/entropy settings, preserving no inherited fault configuration.
 
 Every file invocation retains a JSON summary under workspace

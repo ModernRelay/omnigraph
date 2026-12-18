@@ -136,6 +136,9 @@ pub(crate) struct MutationStaging {
     pub(crate) paths: HashMap<String, StagedTablePath>,
     /// In-memory accumulated batches per table (insert/update path).
     pub(crate) pending: HashMap<String, PendingTable>,
+    /// Insert-only obligations survive replacing the pending row. For a
+    /// mixed table, probe these ids together before validating the final image.
+    pub(crate) strict_keys: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Retained-batch accounting over every table's pending batches, kept by
     /// `append_batch` and `upsert_statement_batch`.
     pending_bytes: u64,
@@ -302,8 +305,8 @@ impl MutationStaging {
     /// `mode` is asserted-consistent with prior pushes for the same table:
     /// `StrictInsert`+`StrictInsert` stays strict; any `Upsert` upgrades the
     /// table to upsert (e.g. an update after an insert in one mutation). The
-    /// generated ids used by mutation insert make that upgrade semantics-safe;
-    /// bulk load uses one mode for the complete operation.
+    /// mutation retains the keyed inserts' separate strict probes in
+    /// `strict_keys`. A load uses one mode for the complete operation.
     pub(crate) fn append_batch(
         &mut self,
         table_key: &str,
@@ -650,7 +653,7 @@ impl MutationStaging {
     /// End-of-query: for each pending table, concat batches and stage
     /// uncommitted fragments for every table in `pending`. No Lance commit,
     /// no manifest publish. Returns a [`StagedMutation`] carrying the
-    /// staged transactions so a future MR-686 queue acquisition step can
+    /// staged transactions so that the queue acquisition can
     /// run between staging (slow S3 PUTs, no queue) and commit (fast,
     /// under per-`(table_key, branch)` queue).
     ///
@@ -675,6 +678,7 @@ impl MutationStaging {
             expected_versions,
             paths,
             pending,
+            strict_keys: _,
             pending_bytes: _,
             pending_payload_bytes: _,
             write_budget,
@@ -1265,7 +1269,7 @@ impl StagedMutation {
 }
 
 /// Per-table state from `stage_all` for `commit_all`: the opened snapshot and
-/// its staged Lance transaction, both opaque storage handles (MR-793 §III.9).
+/// its staged Lance transaction, both opaque storage handles.
 struct StagedTableEntry {
     table_key: String,
     path: StagedTablePath,
@@ -1374,7 +1378,7 @@ impl StagedMutation {
         let table_guards = db.write_queue().acquire_many(&queue_keys).await?;
         let gates = branch_gates.with_tables(table_guards);
 
-        // Re-capture manifest pins under the queue (PR 2 / MR-686).
+        // Re-capture manifest pins under the queue.
         //
         // expected_versions was captured when the mutation first opened
         // each table for mutation (the query's read-time pin). Any writer may

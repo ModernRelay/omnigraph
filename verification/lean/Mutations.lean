@@ -16,7 +16,7 @@ private def overrideFact (model name replacement : String) : IO String := do
 private def variants (model : String) : IO (Array (String × String)) := do
   let mut cases := #[]
   for (a, name) in actions do
-    for axis in [Axis.source, .target, .neither] do
+    for axis in [Axis.source, .target, .both, .neither] do
       if axis != a.axis then
         let body := s!"(a : Action) : Axis := if a == {repr a} then {repr axis} else original a"
         cases := cases.push (s!"{name} → {repr axis}", ← overrideFact model "Action.axis" body)

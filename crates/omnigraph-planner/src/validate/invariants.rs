@@ -292,7 +292,6 @@ fn check_full_text_indexes(
     Ok(())
 }
 
-/// The ranked scans of the plan with their ids.
 fn ranked_scans(plan: &PhysicalPlan) -> Vec<(NodeId, &str, &RankedAccess)> {
     plan.live()
         .filter_map(|(id, node)| match node {

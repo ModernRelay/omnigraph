@@ -39,6 +39,7 @@ deployment.
 - [Managed organization members and invitations](cli/managed-team.md)
 - [Managed M2M applications for unattended workloads](cli/managed-m2m-applications.md)
 - [HTTP server](operations/server.md)
+- [Identity trust files](operations/identity-trust-files.md): the file formats for signed data credentials and OIDC
 - [MCP](operations/mcp.md)
 - [Connect Claude to Omnigraph Cloud](operations/claude.md)
 - [Troubleshooting](operations/troubleshooting.md)
@@ -51,6 +52,8 @@ deployment.
 - [Storage failures and restart](operations/storage-failures.md)
 - [Server logs and traces](operations/observability.md)
 - [Authorization and actors](operations/policy.md)
+- [Review permission changes](operations/policy-changes.md)
+- [Delegate deployments](operations/deployment-permissions.md)
 - [Maintenance](operations/maintenance.md)
 - [Index status](operations/index-status.md)
 - [Operate on one machine](operations/one-machine.md): memory, threads, scratch, indexes after a load, many graphs, local S3, bulk loads
@@ -58,15 +61,13 @@ deployment.
 - [Recorded operations](operations/recorded-operations.md): optimize through the serving owner, looked up by id
 - [S3 cluster roots](operations/s3-cluster-roots.md): deployment, recovery and maintenance with the server stopped
 - [Serve a graph shallow clone](operations/shallow-clone-server.md): a server on an empty root over another cluster root, with `--base`
-- [Upgrade from 0.13 to 0.14](operations/upgrade-0.14.md): checklist, YAML and CLI replacements
-- [Storage-format upgrades](operations/upgrade.md)
+- [Storage requirements, rebuild and cluster cutover](operations/upgrade.md)
 
 ## Releases and internals
 
-For safer server replacement, crash recovery and the steps to move a cluster,
-see the [0.18.0 highlights and upgrade steps](../releases/v0.18.0-overview.md).
+- [Archived 0.13 to 0.14 checklist](operations/upgrade-0.14.md)
+
 The [November 20–December 4 changelog](../releases/2026-11-20-to-2026-12-04.md)
 covers all four stable releases in that period. Browse the [release notes](../releases/)
 for other versions.
-Contributors should start with the [developer guide](../dev/index.md). Design
-decisions and proposals live in [RFCs](../rfcs/).
+Contributors should start with the [developer guide](../dev/index.md).

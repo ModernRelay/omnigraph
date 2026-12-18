@@ -194,8 +194,8 @@ things.
   harder: the same proposition arrives in different words.
 
 **In Omnigraph:** use `@key` on a semantic slug or a composite `@key(a, b)`;
-give edges `@key(@src, @dst[, prop])` so repeated inserts upsert instead of
-duplicating, and load with `--mode merge`. Put an `@embed` vector on text that
+give edges `@key(@src, @dst[, prop])` to make repeated edits address the same pair,
+and load partial records with `--mode upsert`. Put an `@embed` vector on text that
 agents must deduplicate, populate it with `omnigraph embed`, and have writers
 run a `nearest(...)` lookup before inserting. Use `@rename_from` so a rename
 keeps identity and history.
@@ -208,7 +208,7 @@ node Customer {
     name: String
     name_embedding: Vector(3072)? @embed("name")   // writers run nearest() on it before inserting
 }
-edge Attended: Person -> Meeting { @key(@src, @dst) }   // recording the same attendance twice upserts
+edge Attended: Person -> Meeting { @key(@src, @dst) }   // use upsert for repeated attendance records
 ```
 
 ### 2. Kinds are types; roles are edges

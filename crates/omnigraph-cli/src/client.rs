@@ -16,7 +16,7 @@ use omnigraph_api_types::{
     ChangeBaselineOutput, ChangeBaselineRecord, ChangeBaselineRequest, ChangeFeedOutput, ChangeOp,
     ChangeOutput, ChangeRequest, CommitChangesOutput, CommitListOutput, CommitOutput, DiffOutput,
     EntityKind, ExportRequest, GraphDiscoveryOutput, GraphListOutput, InvokeStoredQueryRequest,
-    LoadReportOutput, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
+    LoadReportOutput, LoadStatus, MergeBaseOutput, QueriesCatalogOutput, QueryRequest, ReadOutput,
     SchemaApplyOutput, SchemaOutput, SettingsRequest, SnapshotOutput, branch_list_output,
     branch_list_read_output, branch_read_output, change_baseline_output, change_feed_output,
     change_scope, commit_changes_output, commit_output, diff_output, load_executed_output,
@@ -36,7 +36,6 @@ use crate::blob_cli::{
     external_response_headers, managed_response_headers, map_embedded_blob_error,
     remote_blob_error, whole_external_uri,
 };
-use crate::cli::CliLoadMode;
 use crate::command_outcome::{EngineWrite as _, EngineWriteError};
 #[cfg(test)]
 use crate::graph_http::ApiContractError;
@@ -49,6 +48,7 @@ use crate::helpers::{
 };
 use crate::operator::InvocationConfig;
 use crate::targets::{ResolvedTarget, TargetBinding};
+use omnigraph::loader::LoadMode;
 
 /// What a load does beyond its mode: a dry run, and bounded skipping of
 /// record-level faults.
@@ -270,8 +270,8 @@ fn blob_transport_error(error: color_eyre::Report) -> color_eyre::Report {
     }
 }
 
-/// Why a served `load` refuses a `--set`: neither load route's request
-/// type carries a `settings` field, so a value could only be dropped.
+/// No served load route carries a `settings` field. Refuse a `--set`
+/// here so its value can never be silently dropped.
 const SETTINGS_AT_SERVED_LOAD: &str = "load takes --set only on an embedded store; \
                                        the served load routes carry no settings field";
 
@@ -1425,7 +1425,7 @@ impl GraphClient {
         branch: &str,
         from: Option<&str>,
         data: &str,
-        mode: CliLoadMode,
+        mode: LoadMode,
         settings: &[(SettingId, SettingValue)],
         stderr: &mut dyn Write,
     ) -> Result<LoadReportOutput> {
@@ -1449,7 +1449,7 @@ impl GraphClient {
         branch: &str,
         from: Option<&str>,
         data: &str,
-        mode: CliLoadMode,
+        mode: LoadMode,
         settings: &[(SettingId, SettingValue)],
         options: LoadRequestOptions,
         stderr: &mut dyn Write,
@@ -1471,25 +1471,44 @@ impl GraphClient {
                     query.push(("from", from));
                 }
                 let max_rejected = options.skip_max.map(|max| max.to_string());
-                if options.check {
-                    query.push(("check", "true"));
-                }
                 if let Some(max) = &max_rejected {
                     query.push(("on_error", "skip"));
                     query.push(("max_rejected", max));
                 }
+                // A server can ignore an unknown query parameter and publish.
+                // A check must never target a route that can write.
+                let path: &[&str] = if options.check {
+                    &["load", "ndjson", "check"]
+                } else {
+                    &["load", "ndjson"]
+                };
                 let request = load_request(
                     apply_bearer_token(
                         http.request_within(
                             Method::POST,
-                            remote_url(base_url, &["load", "ndjson"], &query)?,
+                            remote_url(base_url, path, &query)?,
                             RequestDeadline::Data,
                         )?,
                         token.as_deref(),
                     ),
                     data,
                 );
-                send_load(http, request, token.as_deref(), *response_limit).await
+                let report = send_load(http, request, token.as_deref(), *response_limit).await?;
+                if options.check
+                    && (report.status != LoadStatus::Checked
+                        || report.commit.is_some()
+                        || report.branch_created
+                        || report.indexes_not_current.is_some()
+                        || report.index_check_error.is_some()
+                        || report.branch != branch
+                        || report.base_branch.as_deref() != from
+                        || report.mode != mode)
+                {
+                    return Err(ContradictoryReply::report(
+                        "invalid load check response. Effects are unknown. Check branch history before retrying.",
+                    ));
+                }
+                Ok(report)
             }
             GraphClient::Embedded {
                 uri: _,
@@ -1534,7 +1553,7 @@ impl GraphClient {
                         branch,
                         from,
                         &data,
-                        mode.into(),
+                        mode,
                         actor.as_deref(),
                         engine_options,
                     )
@@ -1544,7 +1563,7 @@ impl GraphClient {
                     None,
                     &outcome,
                     &session.catalog(),
-                    mode.into(),
+                    mode,
                     actor.clone(),
                 ))
             }
@@ -2708,7 +2727,7 @@ impl GraphClient {
                 // payload, never as an error (parity_matrix pins the two
                 // composition sites against drift).
                 let (branch_deleted, branch_delete_error_details) = if delete_branch {
-                    match session.branch_delete_as(source, actor).await {
+                    match session.branch_delete_merged_as(&result, actor).await {
                         Ok(()) => (Some(true), None),
                         Err(err) => (
                             Some(false),
@@ -3594,12 +3613,13 @@ mod tests {
 
         let target = IntentApiFixture::new(vec![]);
         crate::operator_routing::test_transport_scope(&[&target.origin], async {
-            let cases: [(u16, Vec<(String, String)>); 10] = [
+            let cases: [(u16, Vec<(String, String)>); 11] = [
                 (200, vec![]),
                 (200, vec![(HEADER.into(), "0.11".into())]),
                 (200, vec![(HEADER.into(), "0.12".into())]),
                 (200, vec![(HEADER.into(), "0.13".into())]),
-                (200, vec![(HEADER.into(), "0.15".into())]),
+                (200, vec![(HEADER.into(), "0.14".into())]),
+                (200, vec![(HEADER.into(), "0.16".into())]),
                 (
                     200,
                     vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
@@ -3965,7 +3985,7 @@ mod tests {
                                 "main",
                                 None,
                                 file.path().to_str().unwrap(),
-                                CliLoadMode::Append,
+                                LoadMode::Append,
                                 &[],
                                 &mut std::io::sink(),
                             )

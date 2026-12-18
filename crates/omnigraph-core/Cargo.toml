@@ -17,6 +17,7 @@ dst = ["omnigraph-storage/dst", "omnigraph-seams/install"]
 test-util = ["lance-io/test-util"]
 
 [dependencies]
+omnigraph-formats = { path = "../omnigraph-formats", version = "0.18.2" }
 globset = { workspace = true }
 omnigraph-storage = { path = "../omnigraph-storage", version = "0.18.2" }
 omnigraph-seams = { path = "../omnigraph-seams", version = "0.18.2" }

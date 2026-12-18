@@ -45,8 +45,8 @@ carry endpoints. Filter with repeatable `--kind`, `--type`, and `--op`.
 
 Images retain null-valued property keys: `null` means a null cell, while absence
 means that property was outside the commit's schema. Dates and floats use
-current JSON spelling. A changed user schema is still a refused schema-boundary
-diff; the system-column spelling change alone preserves that user schema.
+current JSON spelling. A changed user schema causes a schema-boundary
+diff refusal.
 
 Large results use `next_page_token`. The CLI normally follows every page;
 `--page-token` fetches exactly one. A page token continues one commit result and

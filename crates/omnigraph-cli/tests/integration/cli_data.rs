@@ -399,121 +399,22 @@ fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
     assert!(human.contains("0 of"), "{human}");
 }
 
-/// `upgrade --check --json` also reads the graph's indexes through this binary and reports their
-/// states, and names any index this binary will refuse to serve; the human report stays as it was
-/// unless an index is incompatible (what an engine upgrade breaks). Neither writes anything. The
-/// graph here has a full-text index whose analyzer certificate is removed, the same stand-in a
-/// changed analyzer generation produces.
-// contract: E7
 #[test]
-fn upgrade_check_reports_index_states_issue_1607() {
+fn removed_upgrade_commands_refuse_before_opening_a_target() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
-    let schema = temp.path().join("schema.pg");
-    fs::write(
-        &schema,
-        "node Doc { slug: String @key body: String @index }\n",
-    )
-    .unwrap();
-    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
-    let data = temp.path().join("docs.jsonl");
-    write_jsonl(
-        &data,
-        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
-    );
-    output_success(
-        cli()
-            .args(["load", "--mode", "overwrite", "--data"])
-            .arg(&data)
-            .arg("--target")
-            .arg(&graph),
-    );
-    let head = resolved_snapshot_id(&graph, "main");
-    let check = |json: bool| {
-        let mut command = cli();
-        command.args(["upgrade", "--check", "--target"]).arg(&graph);
-        if json {
-            command.arg("--json");
-        }
-        command
-    };
-
-    // Missing indexes are not an upgrade concern: the JSON names them, the human report is silent.
-    let report = parse_stdout_json(&output_success(&mut check(true)));
-    assert_eq!(report["indexes"]["checked"], true, "{report}");
-    let main = &report["indexes"]["branches"][0];
-    assert_eq!(main["branch"], "main", "{report}");
-    assert!(main["states"]["missing"].as_u64().unwrap() > 0, "{report}");
-    // The same zero-filled shape `/readyz` carries.
-    assert_eq!(main["states"]["incompatible"], 0, "{report}");
-    assert_eq!(main["states"]["unsupported"], 0, "{report}");
-    assert_eq!(main["incompatible"], serde_json::json!([]), "{report}");
-    let human = stdout_string(&output_success(&mut check(false)));
-    assert!(!human.contains("indexes"), "{human}");
-    assert_eq!(
-        resolved_snapshot_id(&graph, "main"),
-        head,
-        "a check writes nothing"
-    );
-
-    // Build, then remove the full-text certificates: the check names the live indexes. Both
-    // string properties (`@key` and `@index`) carry a full-text index, and staging leaves
-    // unreferenced certificate files beside the live ones, so every certificate is removed.
-    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
-    // Another branch: the check reads every branch, not only `main`.
-    output_success(
-        cli()
-            .args(["branch", "create", "side", "--target"])
-            .arg(&graph),
-    );
-    let built = resolved_snapshot_id(&graph, "main");
-    let certificates: Vec<_> = walk_files(&graph)
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name == "omnigraph_fts_compat.json")
-        })
-        .collect();
-    assert!(certificates.len() >= 2, "{certificates:?}");
-    for certificate in &certificates {
-        fs::remove_file(certificate).unwrap();
+    for args in [
+        &["upgrade"][..],
+        &["cluster", "upgrade-ledger"],
+        &["schema", "upgrade-system-columns"],
+    ] {
+        let output = output_failure(cli().args(args).arg("--target").arg(&graph));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"),
+            "{output:?}"
+        );
+        assert!(!graph.exists());
     }
-    let report = parse_stdout_json(&output_success(&mut check(true)));
-    let branches = report["indexes"]["branches"].as_array().unwrap();
-    assert_eq!(
-        branches
-            .iter()
-            .map(|branch| branch["branch"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["main", "side"],
-        "{report}"
-    );
-    for branch in branches {
-        let mut properties: Vec<_> = branch["incompatible"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|index| index["property"].as_str().unwrap())
-            .collect();
-        properties.sort_unstable();
-        assert_eq!(properties, ["body", "slug"], "{report}");
-        assert_eq!(branch["states"]["incompatible"], 2, "{report}");
-    }
-    let human = stdout_string(&output_success(&mut check(false)));
-    assert!(
-        human.contains("2 index(es) this binary will refuse to serve on main")
-            && human.contains("2 index(es) this binary will refuse to serve on side"),
-        "{human}"
-    );
-    assert!(
-        human.contains("property body") && human.contains("property slug"),
-        "{human}"
-    );
-    assert_eq!(
-        resolved_snapshot_id(&graph, "main"),
-        built,
-        "a check writes nothing"
-    );
 }
 
 fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -548,7 +449,7 @@ fn load_refuses_a_file_over_load_source_max_bytes_before_reading_it_issue_1612()
         cli()
             .env("OMNIGRAPH_LOAD_SOURCE_MAX_BYTES", "64")
             .arg("load")
-            .args(["--mode", "merge", "--json"])
+            .args(["--mode", "replace", "--json"])
             .arg("--data")
             .arg(&data)
             .arg("--target")
@@ -599,7 +500,7 @@ fn load_check_and_on_error_skip_report_what_they_did() {
     let load = |extra: &[&str]| {
         let mut command = cli();
         command
-            .args(["load", "--mode", "merge", "--json", "--data"])
+            .args(["load", "--mode", "replace", "--json", "--data"])
             .arg(&data)
             .args(extra)
             .arg("--target")
@@ -643,7 +544,7 @@ fn load_check_and_on_error_skip_report_what_they_did() {
             .args([
                 "load",
                 "--mode",
-                "merge",
+                "replace",
                 "--check",
                 "--on-error",
                 "skip",
@@ -710,7 +611,7 @@ fn blob_get_honors_branch_and_immutable_snapshot_targets() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--branch")
             .arg("feature")
             .arg("--data")
@@ -728,7 +629,7 @@ fn blob_get_honors_branch_and_immutable_snapshot_targets() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&main_data)
             .arg("--target")
@@ -1621,7 +1522,7 @@ fn direct_writer_claim_ends_with_its_command_issue_1528() {
         let mut command = cli();
         command
             .args([
-                "load", "--mode", "merge", "--branch", "forked", "--from", "main",
+                "load", "--mode", "replace", "--branch", "forked", "--from", "main",
             ])
             .args(claim)
             .arg("--json")
@@ -1665,27 +1566,6 @@ fn direct_writer_claim_ends_with_its_command_issue_1528() {
         "cannot delete branch 'main'"
     );
     assert_eq!((epoch_of("main"), epoch_of("peer")), (Some(4), Some(2)));
-
-    // The system-column upgrade publishes on `main`: it takes the claim, and
-    // its check, which publishes nothing, refuses the flag.
-    let checked = output_failure(
-        cli()
-            .args(["schema", "upgrade-system-columns", "--check"])
-            .args(["--claim", "--target"])
-            .arg(&graph),
-    );
-    assert!(
-        String::from_utf8_lossy(&checked.stderr)
-            .contains("--claim requires a direct graph command that publishes"),
-        "{checked:?}"
-    );
-    assert_eq!(epoch_of("main"), Some(4));
-    output_success(
-        cli()
-            .args(["schema", "upgrade-system-columns", "--claim", "--target"])
-            .arg(&graph),
-    );
-    assert_eq!(epoch_of("main"), Some(5));
 }
 
 /// `index build` builds the declared indexes a branch lacks (a type whose
@@ -1741,7 +1621,7 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     .unwrap();
     output_success(
         cli()
-            .args(["load", "--mode", "merge", "--branch", "feature", "--data"])
+            .args(["load", "--mode", "replace", "--branch", "feature", "--data"])
             .arg(&rows)
             .arg("--target")
             .arg(&graph),
@@ -1832,7 +1712,6 @@ fn maintenance_refuses_server_targets_before_network() {
         &["index", "rebuild", "--kind", "full-text"],
         &["rebuild-full-text-indexes"],
         &["cleanup"],
-        &["upgrade"],
     ] {
         let output = output_failure(
             cli()
@@ -2577,7 +2456,7 @@ fn load_json_outputs_summary_for_main_branch() {
 }
 
 #[test]
-fn load_into_feature_branch_with_merge_mode_succeeds() {
+fn load_into_feature_branch_with_replace_mode_succeeds() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
     init_graph(&graph);
@@ -2608,14 +2487,14 @@ fn load_into_feature_branch_with_merge_mode_succeeds() {
             .arg("--branch")
             .arg("feature")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .arg(&graph),
     );
     let stdout = stdout_string(&output);
 
     assert!(stdout.contains("branch feature"));
-    assert!(stdout.contains("with merge"));
+    assert!(stdout.contains("with replace"));
     assert!(stdout.contains("1 entities across 1 node types and 0 edge types"));
 }
 
@@ -2728,6 +2607,55 @@ fn read_named_and_default_targets_match_the_inline_target() {
     assert_eq!(via_default["rows"], baseline["rows"]);
 }
 
+// A graph made by the released writer exercises the complete on-disk layout.
+// Only its current encoding is in scope. See tests/fixtures/catalog-v20.
+#[test]
+fn released_catalog_v20_preserves_branch_exports_and_shared_history() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/catalog-v20");
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    copy_dir(&fixture.join("root"), &graph);
+    let read = |args: &[&str]| output_success(cli().args(args).arg("--target").arg(&graph));
+    let base = "hb1.01MA30THEB8WNQCBA2SEC4FWBX.1.01MA30THEB8WNQCBA2SEC4FWBX";
+    for (branch, tip) in [
+        (
+            "main",
+            "hb1.01MA30THEB8WNQCBA2SEC4FWBX.2.01MA30THHTX1GZS46TN631AJ6N",
+        ),
+        (
+            "draft",
+            "hb1.01MA30THGZDD0NXXQD23QQG1AP.2.01MA30THGZDD0NXXQD23QQG1AP",
+        ),
+    ] {
+        let export = read(&["export", "--branch", branch]);
+        assert_eq!(
+            stdout_string(&export),
+            fs::read_to_string(fixture.join(format!("{branch}.jsonl"))).unwrap()
+        );
+        let history = parse_stdout_json(&read(&["commit", "list", "--branch", branch, "--json"]));
+        let commits = history["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(commits[0]["graph_commit_id"], tip);
+        assert_eq!(commits[0]["parent_commit_id"], base);
+        assert_eq!(commits[1]["graph_commit_id"], base);
+    }
+    let shared = parse_stdout_json(&read(&[
+        "query",
+        "--snapshot",
+        base,
+        "-e",
+        "query notes() { match { $n: Note } return { $n.text } }",
+        "--json",
+    ]));
+    assert_eq!(shared["graph_commit_id"], base);
+    assert_eq!(shared["rows"], json!([{"n.text":"shared"}]));
+    assert!(
+        tree_bytes(&graph) == tree_bytes(&fixture.join("root")),
+        "reads changed the graph"
+    );
+}
+
 #[test]
 fn export_jsonl_outputs_source_rows_for_selected_branch_and_type() {
     let temp = tempdir().unwrap();
@@ -2794,7 +2722,7 @@ fn export_jsonl_outputs_source_rows_for_selected_branch_and_type() {
 
 #[test]
 fn policy_validate_accepts_cluster_bundle() {
-    let validate = |policy| {
+    let validate = |policy: &str| {
         let cluster = converged_loaded_cluster("knowledge", Some(policy));
         output_success(
             cli()
@@ -2810,7 +2738,29 @@ fn policy_validate_accepts_cluster_bundle() {
     let stdout = stdout_string(&output);
     assert!(stdout.contains("policy valid:"));
     assert!(stdout.contains("[2 actors]"));
-    assert!(only_target_report(&output), "{output:?}");
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains("admins-promote") && warning.contains("any source"),
+        "{warning}"
+    );
+    let explicit = validate(&POLICY_YAML.replace(
+        "target_branch_scope: protected",
+        "branch_scope: any\n      target_branch_scope: protected",
+    ));
+    assert!(only_target_report(&explicit), "{explicit:?}");
+
+    // A scoped change rule also permits transfers into protected branches
+    // if those actions share the rule and omit the destination.
+    let mixed = validate(&POLICY_YAML.replace("[change]", "[change, branch_create, branch_merge]"));
+    let warning = String::from_utf8_lossy(&mixed.stderr);
+    for action in ["branch_create", "branch_merge"] {
+        assert!(
+            warning.lines().any(|s| s.contains("team-write")
+                && s.contains(action)
+                && s.contains("any destination")),
+            "{warning}"
+        );
+    }
 
     // The same actor can merge into main and read it, but can no longer
     // read the source. Validation still succeeds with the same stdout.
@@ -2822,6 +2772,20 @@ fn policy_validate_accepts_cluster_bundle() {
         warning.contains(r#"possible indirect read by "act-andrew" via branch_merge from unprotected to protected"#),
         "{warning}"
     );
+
+    assert!(warning.contains(r#"Rule "admins-promote" grants branch_merge to group "admins"."#));
+    assert!(warning.contains(r#"Rule "team-read" grants read to group "team"."#));
+    assert!(!warning.contains("team-write"));
+
+    let both = policy.replace("admins: [act-andrew]", "admins: [act-andrew, act-bruno]");
+    let output = validate(&both);
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        warning.matches("possible indirect read").count(),
+        2,
+        "{warning}"
+    );
+    assert!(warning.contains(r#"possible indirect read by "act-bruno" via branch_merge"#));
 
     // The same bundle applied only to the catalogue has no possible transfers.
     let catalogue = tempdir().unwrap();
@@ -2839,6 +2803,38 @@ fn policy_validate_accepts_cluster_bundle() {
     );
     assert!(stdout_string(&output).contains("policy valid: bundle 'catalogue'"));
     assert!(only_target_report(&output), "{output:?}");
+
+    let management = tempdir().unwrap();
+    fs::write(
+        management.path().join("policy.yaml"),
+        r#"
+version: 1
+groups:
+  submitters: [alice, bob]
+  editors: [alice, chris]
+rules:
+  - id: ship
+    allow: {actors: {group: submitters}, actions: [deploy]}
+  - id: edit
+    allow: {actors: {group: editors}, actions: [policy_manage]}
+"#,
+    )
+    .unwrap();
+    fs::write(management.path().join("cluster.yaml"),
+        "version: 1\npolicies:\n  management:\n    file: ./policy.yaml\n    applies_to: [cluster]\n").unwrap();
+    apply_cluster_fixture(management.path());
+    let output = output_success(
+        cli()
+            .args(["policy", "validate", "--target"])
+            .arg(management.path()),
+    );
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains(r#""alice" can edit graph policies"#),
+        "{warning}"
+    );
+    assert!(warning.contains("submitters") && warning.contains("editors"));
+    assert!(!warning.contains("bob") && !warning.contains("chris"));
 }
 
 #[test]
@@ -3349,7 +3345,7 @@ fn csv_query_output_round_trips_through_load_csv() {
             .arg("--data")
             .arg(&rows)
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .arg(&source),
     );
@@ -4458,7 +4454,7 @@ fn data_write_outcomes_and_retry_permission_issue_466_issue_976() {
         vec!["commit", "drop", "proposal", "--yes"],
         vec!["load", "--data", data, "--mode", "append"],
         vec![
-            "load", "--data", data, "--mode", "merge", "--branch", "review", "--from", "main",
+            "load", "--data", data, "--mode", "replace", "--branch", "review", "--from", "main",
         ],
         vec![
             "blob", "put", "node", "Document", "readme", "content", "--file", data,
@@ -6009,6 +6005,88 @@ fn overwrite_load_against_non_local_scope_refuses_without_yes() {
     bucket.assert_complete();
 }
 
+// write:8 and E4. An older server can accept the same HTTP contract and
+// ignore an unknown check flag on a publishing route, even for overwrite.
+#[test]
+fn remote_load_check_never_posts_to_a_write_route() {
+    use crate::support::managed_http::{IntentApiFixture, IntentReply};
+
+    let check = |reply| {
+        let server = IntentApiFixture::graph(vec![reply]);
+        let output = output_failure(
+            cli()
+                .args(["load", "--mode", "overwrite", "--check", "--data"])
+                .arg(fixture("test.jsonl"))
+                .arg("--target")
+                .fixture_target(&server.origin)
+                .args(["--graph", "knowledge", "--json"]),
+        );
+        let requests = server.workflow_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(
+            requests[0].path,
+            "/graphs/knowledge/load/ndjson/check?branch=main&mode=overwrite"
+        );
+        server.assert_complete();
+        parse_stdout_json(&output)
+    };
+
+    let refused = check(IntentReply::json(
+        404,
+        json!({
+            "error":"no route matches the request path", "code":"not_found",
+            "disposition":{"effects":"none","action":"fix"}
+        }),
+    ));
+    assert_eq!(refused["code"], "not_found", "{refused}");
+    assert_eq!(refused["http_status"], 404);
+    assert_eq!(refused["disposition"]["effects"], "none");
+
+    // Refuse to report a successful check when the reply indicates effects
+    // or describes a different load.
+    let checked = json!({
+        "branch":"main", "base_branch":null, "branch_created":false,
+        "mode":"overwrite", "nodes":[], "edges":[], "total_entities":0,
+        "embedding_generation":null, "status":"checked", "commit":null
+    });
+    for (field, value) in [
+        ("status", json!("published")),
+        ("status", json!("nothing_published")),
+        ("branch_created", json!(true)),
+        ("indexes_not_current", json!([])),
+        ("index_check_error", json!("load published")),
+        ("branch", json!("other")),
+        ("base_branch", json!("other")),
+        ("mode", json!("replace")),
+        (
+            "commit",
+            json!({
+                "graph_commit_id":"head-load", "graph_branch":"main",
+                "graph_manifest_version":7, "parent_commit_id":"before",
+                "merged_parent_commit_id":null, "actor_id":"principal:alice",
+                "created_at":12345, "published":true, "kind":"published", "root_commit_id":null
+            }),
+        ),
+    ] {
+        let mut report = checked.clone();
+        report[field] = value;
+        let refused = check(IntentReply::json(200, report));
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid load check response"),
+            "{field}: {refused}"
+        );
+        assert_eq!(
+            refused["disposition"],
+            json!({"effects":"unknown", "action":"reconcile"}),
+            "{field}: {refused}"
+        );
+    }
+}
+
 #[test]
 fn cleanup_against_non_local_scope_refuses_without_yes() {
     let bucket = crate::support::managed_http::IntentApiFixture::new(vec![]);
@@ -7459,8 +7537,20 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
 
     // A cluster graph through a root target: its applied policy decides for
     // the declared actor.
-    let cluster = converged_loaded_cluster("knowledge", Some(POLICY_YAML));
-    let decide = |actor: Option<&str>, branch: &str| -> Value {
+    let policy = [
+        POLICY_YAML,
+        r#"
+  - id: team-transfers
+    allow:
+      actors: {group: team}
+      actions: [branch_create, branch_merge]
+      branch_scope: protected
+      target_branch_scope: unprotected
+"#,
+    ]
+    .concat();
+    let cluster = converged_loaded_cluster("knowledge", Some(&policy));
+    let access = |actor: Option<&str>, branch: &str, target: Option<&str>| -> Value {
         let mut command = cli();
         command
             .arg("access")
@@ -7470,8 +7560,34 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
         if let Some(actor) = actor {
             command.args(["--as", actor]);
         }
+        if let Some(target) = target {
+            command.args(["--target-branch", target]);
+        }
         parse_stdout_json(&output_success(&mut command))
     };
+    // Contract E6. A rule constraining both ends grants only that pair
+    // of classes and never appears as graph-wide access.
+    for (source, target, allowed) in [
+        ("main", "review", true),
+        ("feature", "review", false),
+        ("main", "main", false),
+        ("review", "main", false),
+    ] {
+        let report = access(Some("act-bruno"), source, Some(target));
+        for action in ["branch_create", "branch_merge"] {
+            let action = action.to_string();
+            assert_eq!(
+                actions(&report, "actions").contains(&action),
+                allowed,
+                "{report}"
+            );
+            assert!(
+                !actions(&report, "graph_wide").contains(&action),
+                "{report}"
+            );
+        }
+    }
+    let decide = |actor: Option<&str>, branch: &str| access(actor, branch, None);
     let feature = decide(Some("act-bruno"), "feature");
     assert_eq!(feature["protocol"], 2, "{feature}");
     assert_eq!(feature["source"], "direct", "{feature}");
@@ -7563,48 +7679,31 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     assert_eq!(by_store(), expected);
     assert_eq!(decide(Some("act-bruno"), "main"), main);
     fs::write(&config, applied).unwrap();
-    // Legacy recovery evidence quarantines the cluster's only graph, so the
-    // loader serves nothing; the graph is unavailable, not the cluster
-    // broken, through either address.
+    // A retired recovery record cannot safely identify the affected graph.
+    // Both direct addresses must refuse the entire cluster.
     let recoveries = cluster.path().join("__cluster").join("recoveries");
     fs::create_dir_all(&recoveries).unwrap();
-    fs::write(
-        recoveries.join("op-pending.json"),
-        json!({
-            "schema_version": 1,
-            "operation_id": "op-pending",
-            "started_at": "1970-01-01T00:00:00Z",
-            "kind": "schema_apply",
-            "graph_id": "knowledge",
-            "graph_uri": store.to_string_lossy(),
-            "desired_schema_digest": "pending",
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let evidence = recoveries.join("op-pending.json");
+    fs::write(&evidence, b"opaque recovery evidence").unwrap();
     for target in [cluster.path().to_path_buf(), store.clone()] {
         let mut command = cli();
         command.arg("access").arg("--target").arg(&target);
         if target == cluster.path() {
             command.args(["--graph", "knowledge"]);
         }
-        let quarantined = output_failure(command.args(["--branch", "main", "--json"]));
-        // The code's own action and exit, as a server answers it.
-        assert_eq!(quarantined.status.code(), Some(75), "{quarantined:?}");
-        let refusal = parse_stdout_json(&quarantined);
-        assert_eq!(refusal["code"], "graph_unavailable", "{refusal}");
+        let failed = output_failure(command.args(["--branch", "main", "--json"]));
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        let refusal = parse_stdout_json(&failed);
+        assert!(refusal.get("code").is_none(), "{refusal}");
         assert_eq!(
             refusal["disposition"],
-            json!({"effects": "none", "action": "retry"}),
+            json!({"effects": "none", "action": "refresh"}),
             "{refusal}"
         );
-        assert!(
-            refusal["error"]
-                .as_str()
-                .unwrap()
-                .contains("awaits recovery"),
-            "{refusal}"
-        );
+        let message = refusal["error"].as_str().unwrap();
+        assert!(message.contains("not servable"), "{refusal}");
+        assert!(message.contains("original build"), "{refusal}");
+        assert_eq!(fs::read(&evidence).unwrap(), b"opaque recovery evidence");
     }
 
     // A store that holds no graph has no policy to report.
@@ -8035,7 +8134,7 @@ fn managed_access_uses_the_selected_identity_and_preserves_branch_scope() {
             .headers
             .get("omnigraph-http-api")
             .map(String::as_str),
-        Some("0.14")
+        Some(omnigraph_api_types::HTTP_API_CONTRACT)
     );
     assert!(!stdout_string(&output).contains(&tokens[0]));
     api.assert_complete();
@@ -8095,7 +8194,7 @@ fn changes_baseline_succeeds_and_prints_the_paired_cursor() {
             .arg("--data")
             .arg(&data)
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .arg(&graph),
     );
@@ -8468,7 +8567,7 @@ fn remote_catalogue_reads_preserve_optional_targets() {
 }
 
 /// A graph whose full-text indexes were built under the previous analyzer generation, opened by
-/// this binary: `index status` and `upgrade --check` report the indexes `incompatible` (reason and
+/// this binary: `index status` reports the indexes `incompatible` (reason and
 /// remedy token), a search is refused, and `index rebuild --kind full-text` makes them `current`.
 /// The previous generation is its certificate (`lance11…` for `lance15…`, the same length, so the
 /// certificate's recorded size still matches).
@@ -8572,14 +8671,6 @@ fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
         );
         assert_eq!(index["remedy"], "full_text_rebuild", "{report}");
     }
-    let check = parse_stdout_json(&output_success(
-        cli()
-            .args(["upgrade", "--check", "--json", "--target"])
-            .arg(&graph),
-    ));
-    let main = &check["indexes"]["branches"][0];
-    assert_eq!(main["states"]["incompatible"], 2, "{check}");
-    assert_eq!(main["incompatible"].as_array().unwrap().len(), 2, "{check}");
     let refused = output_failure(&mut search());
     let text = format!(
         "{}{}",

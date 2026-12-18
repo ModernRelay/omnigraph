@@ -10,6 +10,7 @@ inductive Action where
   | read | exportData | change | schemaApply | branchCreate | branchDelete
   | branchMerge | branchClaim | commitPublish | commitDrop | maintain
   | reclaim | admin | graphList | invokeQuery | configManage
+  | deploy | policyManage | infrastructureManage
   deriving DecidableEq, Repr
 
 def actions : List (Action × String) := [
@@ -19,7 +20,8 @@ def actions : List (Action × String) := [
   (.branchClaim, "branch_claim"), (.commitPublish, "commit_publish"),
   (.commitDrop, "commit_drop"), (.maintain, "maintain"), (.reclaim, "reclaim"),
   (.admin, "admin"), (.graphList, "graph_list"), (.invokeQuery, "invoke_query"),
-  (.configManage, "config_manage")]
+  (.configManage, "config_manage"), (.deploy, "deploy"),
+  (.policyManage, "policy_manage"), (.infrastructureManage, "infrastructure_manage")]
 
 inductive Kind where
   | graph | server | cluster
@@ -27,21 +29,23 @@ inductive Kind where
 
 def Action.resource : Action → Kind
   | .graphList => .server
-  | .configManage => .cluster
+  | .configManage | .deploy | .policyManage | .infrastructureManage => .cluster
   | _ => .graph
 
 def Kind.accepts (bundle resource : Kind) : Bool :=
   bundle == resource || (bundle == .cluster && resource == .server)
 
 inductive Axis where
-  | source | target | neither
+  | source | target | both | neither
   deriving DecidableEq, Repr
 
 def Action.axis : Action → Axis
   | .read | .exportData | .change | .maintain => .source
-  | .branchCreate | .branchDelete | .branchMerge | .branchClaim
+  | .branchCreate | .branchMerge => .both
+  | .branchDelete | .branchClaim
   | .schemaApply | .commitPublish | .commitDrop => .target
-  | .admin | .reclaim | .invokeQuery | .graphList | .configManage => .neither
+  | .admin | .reclaim | .invokeQuery | .graphList | .configManage
+  | .deploy | .policyManage | .infrastructureManage => .neither
 
 inductive Branch where
   | «protected» | unprotected
@@ -53,10 +57,9 @@ def classify (protectedNames : List String) (name : String) : Branch :=
 /-- none denotes an omitted slot. Defaulting to main happens in particular routes. -/
 abbrev Slot := Option Branch
 
-def Axis.select (source target : Slot) : Axis → Slot
-  | .source => source
-  | .target => target
-  | .neither => none
+def Axis.usesSource (axis : Axis) : Bool := axis == .source || axis == .both
+
+def Axis.usesTarget (axis : Axis) : Bool := axis == .target || axis == .both
 
 inductive Scope where
   | any
@@ -80,8 +83,8 @@ structure Rule where
 
 def Rule.validFor (r : Rule) (k : Kind) (a : Action) : Bool :=
   k.accepts a.resource &&
-  (r.source.isNone || a.axis == .source) &&
-  (r.target.isNone || a.axis == .target)
+  (r.source.isNone || a.axis.usesSource) &&
+  (r.target.isNone || a.axis.usesTarget)
 
 /-- The action, resource and scope checks of the typed loaders. -/
 def Rule.valid (r : Rule) (k : Kind) : Bool :=
@@ -97,29 +100,37 @@ def Rule.grants (r : Rule) (who : Actor) (a : Action) (s t : Slot) : Prop :=
 
 abbrev NamedRule := String × Rule
 
-/-- Select the lexicographically first original ID satisfying the declarative grant. -/
+/-- Keep the original grant key. A single request names a rule, and
+deployment comparisons also track the group behind that rule. -/
+def grantingIds {α : Type} (rules : List (α × Rule)) (who : Actor) (a : Action) (s t : Slot) :
+    List α :=
+  rules.filterMap fun (id, r) =>
+    letI : Decidable (r.grants who a s t) := by unfold Rule.grants; infer_instance
+    if r.grants who a s t then some id else none
+
+/-- The single-request diagnostic names the lexicographically first grant. -/
 def matched (rules : List NamedRule) (who : Actor) (a : Action) (s t : Slot) :
     Option String :=
-  (rules.filterMap fun (id, r) =>
-    letI : Decidable (r.grants who a s t) := by unfold Rule.grants; infer_instance
-    if r.grants who a s t then some id else none).min?
+  (grantingIds rules who a s t).min?
 
 structure Permit where
   members : List Actor
   action : Action
-  scope : Scope
-  deriving Repr
+  source : Scope
+  target : Scope
+  deriving DecidableEq, Repr
 
 abbrev Policy := List Permit
 
 def Rule.expand (r : Rule) (a : Action) : Permit :=
-  ⟨r.members, a, r.source.getD (r.target.getD .any)⟩
+  ⟨r.members, a, r.source.getD .any, r.target.getD .any⟩
 
 def compile (rules : List Rule) : Policy :=
   rules.flatMap fun r => r.actions.map r.expand
 
 def allows (p : Policy) (who : Actor) (a : Action) (s t : Slot) : Bool :=
-  p.any fun g => decide (who ∈ g.members) && a == g.action && g.scope.admits (a.axis.select s t)
+  p.any fun g => decide (who ∈ g.members) && a == g.action &&
+    g.source.admits s && g.target.admits t
 
 /-- A syntactic graph grant, including reserved and direct-only actions.
 The protected class is possible only if the policy names a protected branch. -/
@@ -128,7 +139,8 @@ def classes (hasProtected : Bool) : List Branch :=
 
 def mayAct (p : Policy) (who : Actor) (hasProtected : Bool) : Bool :=
   actions.any fun (a, _) => a.resource == .graph &&
-    (classes hasProtected).any fun b => allows p who a (some b) (some b)
+    (classes hasProtected).any fun s =>
+      (classes hasProtected).any fun t => allows p who a (some s) (some t)
 
 /-! Branch data visibility for a fixed policy. An edge is a possible
 transfer conditional on success. It abstracts away storage, branch lifetimes,
@@ -176,18 +188,62 @@ abbrev Admission := Actor → Edge → Bool
 /-- The only actors who can get a positive decision occur in a permit. -/
 def participants (p : Policy) : List Actor := (p.flatMap Permit.members).eraseDups
 
+/-- The broadest policy an actor can replace. These are combinations
+of explicit permissions, with no implication between Cedar actions. -/
+inductive Escalation where
+  | cluster | graph
+  deriving DecidableEq
+
+def Escalation.actions : Escalation → List Action
+  | .cluster => [.configManage]
+  | .graph => [.deploy, .policyManage]
+
+def escalations (p : Policy) : List (Actor × Escalation) :=
+  ((participants p).mergeSort).filterMap fun who =>
+    let scopes := [Escalation.cluster, .graph]
+    (scopes.find? fun scope => scope.actions.all fun a => allows p who a none none).map (who, ·)
+
+def escalationGrants (rules : List NamedRule) (who : Actor) (scope : Escalation) :
+    List (Action × String) :=
+  scope.actions.flatMap fun a => (grantingIds rules who a none none).map (a, ·)
+
+/-- Actors trusted to change provider credentials and Blob access. -/
+def infrastructureTrust (p : Policy) : List Actor :=
+  ((participants p).mergeSort).filter fun who =>
+    allows p who .configManage none none ||
+      (allows p who .deploy none none && allows p who .infrastructureManage none none)
+
+def infrastructureGrants (p : Policy) (rules : List NamedRule) (who : Actor) :
+    List (Action × String) :=
+  let required : List Action := if allows p who .configManage none none
+    then [.configManage] else [.deploy, .infrastructureManage]
+  required.flatMap fun a => (grantingIds rules who a none none).map (a, ·)
+
 /-- Static check of the caller implication, without changing any permissions. -/
 def checkCaller (p : Policy) (visible : Access) (domain : List Edge) : Bool :=
   (participants p).all fun actor => domain.all fun e =>
     !(transfer p actor e && visible actor e.target) || visible actor e.source
 
-/-- Search participants in lexical order and edges in the supplied order.
-Keep the witness typed until it reaches the comparison table. -/
-def findViolation (p : Policy) (visible : Access) (domain : List Edge) : Option (Actor × Edge) :=
+/-- All witnesses in actor ID order, then the supplied edge order. -/
+def violations (p : Policy) (visible : Access) (domain : List Edge) : List (Actor × Edge) :=
   let cases := ((participants p).mergeSort).flatMap fun who =>
     domain.map fun e => (who, e)
-  cases.find? fun (who, e) =>
+  cases.filter fun (who, e) =>
     transfer p who e && visible who e.target && !visible who e.source
+
+def findViolation (p : Policy) (visible : Access) (domain : List Edge) : Option (Actor × Edge) :=
+  (violations p visible domain).head?
+
+def Operation.transferAction : Operation → Action
+  | .create | .forkLoad => .branchCreate
+  | .merge => .branchMerge
+
+/-- For a creation or merge witness, collect the transfer grants on the
+pair and both kinds of observation grant on its destination. -/
+def supportingGrants (rules : List NamedRule) (who : Actor) (e : Edge) : List (Action × String) :=
+  let grants := fun a s t => (grantingIds rules who a s t).map (a, ·)
+  grants e.op.transferAction (some e.source) (some e.target) ++
+    grants .read (some e.target) none ++ grants .exportData (some e.target) none
 
 /-- Same-class edges preserve access automatically. Assume future branch
 names are possible. A fresh protected destination cannot be main. -/
@@ -210,10 +266,10 @@ def forkPolicy := compile forkRules
 
 def fromMain (op : Operation) : Edge := ⟨op, .protected, .unprotected⟩
 
-def blind : Policy := [⟨["writer"], .branchCreate, .any⟩]
+def blind : Policy := [⟨["writer"], .branchCreate, .any, .any⟩]
 
-def exportOnly : Policy := [⟨["writer"], .branchCreate, .only .unprotected⟩,
-                             ⟨["writer"], .exportData, .only .unprotected⟩]
+def exportOnly : Policy := [⟨["writer"], .branchCreate, .any, .only .unprotected⟩,
+                             ⟨["writer"], .exportData, .only .unprotected, .any⟩]
 
 /-- A static check must consider all of an actor's groups together. -/
 def overlapping : List Rule := [

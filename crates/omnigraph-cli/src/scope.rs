@@ -603,7 +603,6 @@ defaults: {target: local, profile: work}
                 "--replace-principal",
                 "user-one",
             ],
-            vec!["config", "recover-operations", "--source", "/tmp/evidence"],
         ] {
             assert!(selected(&args, &input, dir.path()).is_err(), "{args:?}");
         }
@@ -701,7 +700,6 @@ defaults: {target: local, profile: work}
             ],
             vec!["cluster", "status", "--deployment-id", id],
             vec!["cluster", "force-unlock", "lock-one"],
-            vec!["cluster", "upgrade-ledger", "--writers-stopped"],
             vec!["optimize", "--graph", "knowledge"],
             vec!["index", "build", "--graph", "knowledge"],
             vec![
@@ -919,7 +917,7 @@ defaults: {target: local, profile: work}
             vec![
                 "load",
                 "--mode",
-                "merge",
+                "replace",
                 "--data",
                 "rows.jsonl",
                 "--target",
@@ -990,7 +988,7 @@ defaults: {target: local, profile: work}
             vec![
                 "load",
                 "--mode",
-                "merge",
+                "replace",
                 "--data",
                 "rows.jsonl",
                 "--target",

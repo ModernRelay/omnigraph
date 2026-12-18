@@ -36,9 +36,8 @@ Run `omnigraph <command> --help` for available flags. The
 [operator configuration](targets.md) is the primary reference for profiles,
 targets, authentication providers and the breaking format change.
 
-Upgrading an existing installation? Start with the
-[0.13 → 0.14 checklist](../operations/upgrade-0.14.md) for before/after YAML
-and command examples.
+For an existing installation, check [storage compatibility](../operations/upgrade.md)
+and [operator configuration](targets.md#upgrade-from-the-old-format) before switching.
 
 ## Create, load, and query a graph
 
@@ -59,7 +58,8 @@ Other graph commands take their destination through `--target`.
 - `overwrite` replaces each node or edge type represented in the batch. Types
   absent from the batch are unchanged.
 - `append` inserts new entities and rejects duplicate IDs.
-- `merge` inserts new IDs and updates existing IDs.
+- `upsert` creates a keyed row or changes just the supplied properties. Explicit null clears a nullable property.
+- `replace` writes complete rows by ID. It clears omitted nullable properties, including Blobs and vectors. This is the former `merge` behavior.
 
 For a stored query, omit `--query`; the positional name selects the query from
 the selected backend's registry.
@@ -68,7 +68,7 @@ the selected backend's registry.
 
 ```bash
 omnigraph branch create review/new-data --from main --target ./graph.omni
-omnigraph load --target ./graph.omni --data batch.jsonl --mode merge \
+omnigraph load --target ./graph.omni --data batch.jsonl --mode replace \
   --branch review/new-data
 omnigraph query inspect --target ./graph.omni --query review.gq \
   --branch review/new-data

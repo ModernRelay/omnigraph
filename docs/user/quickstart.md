@@ -1,9 +1,12 @@
 # Quickstart
 
 This walks the core loop end to end: define a schema, initialize a graph, load
-data, query it, and use a branch. It uses a local file-backed graph. CLI direct
-targets support local files only; access hosted graphs through a registered
-server or managed target. See [operator configuration](cli/targets.md).
+data, query it, and use a branch. It uses a local file-backed graph. A
+registered direct target supports local files only, and an inline `s3://` graph
+serves the direct reads, `init`, `schema apply` and `load`
+([inline S3 graphs](operations/s3-cluster-roots.md#inline-s3-graphs)); access
+other hosted graphs through a registered server or managed target. See
+[operator configuration](cli/targets.md).
 
 [Install](install.md) the `omnigraph` CLI first.
 
@@ -53,7 +56,7 @@ Data is newline-delimited JSON, one node or edge per line. Save this as
 The keyed `slug` values become node IDs, so the edges can refer to
 `load-test`, `production-metrics`, and `lower-latency`. One load can contain
 several node and edge types and publishes them as one graph commit. `--mode` is
-required (`overwrite | append | merge`):
+required (`overwrite | append | upsert | replace`):
 
 ```bash
 omnigraph load --data evidence.jsonl --mode overwrite --target ./graph.omni

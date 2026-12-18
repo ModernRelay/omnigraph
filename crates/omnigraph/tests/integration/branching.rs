@@ -379,7 +379,6 @@ async fn a_branch_keeps_every_file_under_a_root_whose_name_a_url_would_escape_is
     }
 }
 
-/// The newest commit `list_commits` reports for `branch`.
 async fn newest_commit(db: &Omnigraph, branch: &str) -> GraphCommit {
     db.list_commits(Some(branch)).await.unwrap().remove(0)
 }
@@ -440,8 +439,11 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     let main = &details["main"];
     assert_eq!(main.head.as_ref(), Some(&loaded));
     assert_eq!((started(main), main.created_at), ((None, None), None));
+    assert!(main.lifetime_id.is_none() && main.from_lifetime_id.is_none());
     assert_eq!(main.updated_at, Some(loaded.created_at));
     let unwritten = &details["feature"];
+    let original_id = unwritten.lifetime_id.as_deref().unwrap();
+    assert!(unwritten.from_lifetime_id.is_none());
     assert_eq!(
         unwritten.head.as_ref(),
         Some(&loaded),
@@ -508,6 +510,7 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     let details = detailed_branches(&db).await;
     let feature = &details["feature"];
     assert_eq!(feature.head.as_ref(), Some(&written));
+    assert_eq!(feature.lifetime_id.as_deref(), Some(original_id));
     assert_eq!(feature.updated_at, Some(written.created_at));
     assert_eq!(
         started(feature),
@@ -520,6 +523,8 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
         Some(&newest_commit(&db, "child").await)
     );
     assert_eq!(started(child), receipt(&child_created));
+    assert_eq!(child.from_lifetime_id.as_deref(), Some(original_id));
+    assert_ne!(child.lifetime_id.as_deref().unwrap(), original_id);
     let at_load_detail = &details["at_load"];
     assert_eq!(
         at_load_detail.head.as_ref(),
@@ -539,6 +544,7 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     assert_eq!(base, main_head, "the merge moved the merge base");
     let details = detailed_branches(&db).await;
     assert_eq!(details["feature"].head.as_ref(), Some(&merged));
+    assert_eq!(details["feature"].lifetime_id.as_deref(), Some(original_id));
     assert_eq!(
         started(&details["feature"]),
         receipt(&created),
@@ -560,11 +566,26 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     assert_eq!(started(recreated), receipt(&recreated_receipt));
     assert_eq!(recreated.head.as_ref(), Some(&main_head));
     assert!(recreated.created_at.unwrap() >= created_at);
+    let recreated_id = recreated.lifetime_id.as_deref().unwrap();
+    assert_ne!(recreated_id, original_id);
     assert_eq!(
         started(&details["child"]),
         receipt(&child_created),
         "`from` names the source as it was named then"
     );
+    assert_eq!(
+        details["child"].from_lifetime_id.as_deref(),
+        Some(original_id)
+    );
+
+    // Even an immediate recreation at the very same commit has a fresh
+    // identity. The child still points at the first lifetime after cleanup.
+    db.branch_delete("feature").await.unwrap();
+    let repeated = db
+        .branch_create_from(ReadTarget::branch("main"), "feature")
+        .await
+        .unwrap();
+    assert_eq!(receipt(&repeated), receipt(&recreated_receipt));
 
     mutate_branch(
         &db,
@@ -586,6 +607,13 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     .unwrap();
     let details = detailed_branches(&db).await;
     assert_eq!(started(&details["feature"]), receipt(&recreated_receipt));
+    let latest_id = details["feature"].lifetime_id.as_deref().unwrap();
+    assert_ne!(latest_id, recreated_id);
+    assert_ne!(latest_id, original_id);
+    assert_eq!(
+        details["child"].from_lifetime_id.as_deref(),
+        Some(original_id)
+    );
     assert_eq!(started(&details["child"]), receipt(&child_created));
     assert_eq!(started(&details["at_load"]), receipt(&at_load));
 
@@ -970,7 +998,7 @@ async fn branch_merge_with_blob_columns_preserves_blob_data() {
     main.load(
         "main",
         r#"{"type":"Document","data":{"title":"readme","content":"base64:V29ybGQ=","note":"head advance"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1248,7 +1276,7 @@ async fn blob_named_branch_delete_recreate_never_retargets_cached_or_snapshot_re
     aba.load(
         "feature",
         r#"{"type":"Document","data":{"title":"aba","content":"base64:T2xk","note":"old"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1303,7 +1331,7 @@ async fn blob_named_branch_delete_recreate_never_retargets_cached_or_snapshot_re
     aba.load(
         "feature",
         r#"{"type":"Document","data":{"title":"aba","content":"base64:TmV3","note":"new"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1411,7 +1439,7 @@ node Marker {
         db.load(
             "feature",
             &format!(r#"{{"type":"Marker","data":{{"name":"{marker}"}}}}"#),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1448,7 +1476,7 @@ node Marker {
     db.load(
         "feature",
         r#"{"type":"Marker","data":{"name":"ordinary-advance"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1467,7 +1495,7 @@ node Marker {
     db.load(
         "main",
         r#"{"type":"Document","data":{"title":"doc","content":"base64:TmV3"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2684,7 +2712,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"BorrowedCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2709,7 +2737,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "main",
         None,
         r#"{"type":"Company","data":{"name":"MainCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2730,7 +2758,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"NewCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2764,7 +2792,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "replacement",
         None,
         r#"{"type":"Company","data":{"name":"ReplacementCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2807,7 +2835,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"AfterAdoptCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2945,7 +2973,7 @@ async fn branch_merge_records_single_latest_commit_with_two_parents() {
 // true current head. These two tests are RED before that fix, GREEN after.
 
 /// Non-strict insert: the fork is pre-existing (commit_all rebases the manifest
-/// regardless of the stale head), independent of Fix 1.
+/// regardless of the stale head).
 #[tokio::test]
 async fn same_branch_insert_after_external_commit_is_linear() {
     let dir = tempfile::tempdir().unwrap();
@@ -3329,7 +3357,7 @@ async fn branch_merge_detects_nested_list_value_change() {
         .load_with_receipt(
             "feature",
             r#"{"type":"Doc","data":{"slug":"x","tags":["a","b"]}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3339,7 +3367,7 @@ async fn branch_merge_detects_nested_list_value_change() {
     main.load_with_receipt(
         "main",
         r#"{"type":"Doc","data":{"slug":"y","tags":["z"]}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -4300,7 +4328,7 @@ async fn branch_merge_reports_unique_violation_conflict() {
     }
 }
 
-/// Regression for the MR-983 follow-up: branch merge must enforce an edge
+/// Branch merge must enforce an edge
 /// composite `@unique(@src, @dst)` as a true composite key, like intake, so two
 /// branches inserting the same `(__src, __dst)` pair conflict on merge.
 #[tokio::test]
@@ -4514,6 +4542,90 @@ async fn branch_api_rejects_reserved_main_and_same_source_target_merge() {
     db.sync_branch("feature").await.unwrap();
     let err = db.branch_delete("feature").await.unwrap_err();
     assert!(err.to_string().contains("currently active branch"));
+}
+
+/// A merge releases its source once it has captured it, so a delete bound to the merge
+/// keeps a source that took a write since, or that was deleted and created again. The HTTP
+/// half is `branch_merge_keeps_a_source_written_during_the_merge_issue_1723`.
+#[tokio::test]
+async fn branch_delete_merged_deletes_only_what_the_merge_read_issue_1723() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let insert = async |branch: &str, name: &str| {
+        mutate_branch(
+            &db,
+            branch,
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", name)], &[("$age", 22)]),
+        )
+        .await
+        .unwrap();
+    };
+
+    for (since, outcome) in [
+        ("nothing", MergeOutcome::FastForward),
+        ("a write", MergeOutcome::FastForward),
+        ("a write", MergeOutcome::AlreadyUpToDate),
+        ("a recreate", MergeOutcome::FastForward),
+    ] {
+        let case = format!("{outcome:?}, then {since}");
+        db.branch_create("feature").await.unwrap();
+        if outcome != MergeOutcome::AlreadyUpToDate {
+            insert("feature", &format!("merged {case}")).await;
+        }
+        let merge = db.branch_merge_as("feature", "main", None).await.unwrap();
+        assert_eq!(merge.outcome, outcome, "{case}");
+        match since {
+            "a write" => insert("feature", &format!("late {case}")).await,
+            "a recreate" => {
+                db.branch_delete("feature").await.unwrap();
+                db.branch_create("feature").await.unwrap();
+            }
+            _ => {}
+        }
+        let before = count_rows_branch(&db, "main", "node:Person").await;
+        let deleted = db.branch_delete_merged_as(&merge, None).await;
+        let live = db.branch_list().await.unwrap();
+        if since == "nothing" {
+            deleted.unwrap();
+            assert_eq!(live, vec!["main"], "{case}");
+            continue;
+        }
+        let refused = deleted.expect_err(&case);
+        assert_eq!(
+            refused.completion_evidence(),
+            Some(CompletionEvidence::BeforeEffect),
+            "{case}: {refused:?}"
+        );
+        let (refused, _) = refused.into_completion_evidence();
+        assert_eq!(
+            matches!(refused, OmniError::PreconditionFailed { .. }),
+            since == "a write",
+            "{case}: {refused:?}"
+        );
+        assert_eq!(live, vec!["main", "feature"], "{case}");
+        assert_eq!(
+            count_rows_branch(&db, "feature", "node:Person").await,
+            before + usize::from(since == "a write"),
+            "{case}: the branch keeps its rows"
+        );
+        db.branch_delete("feature").await.unwrap();
+    }
+
+    db.branch_create("feature").await.unwrap();
+    insert("feature", "proposed").await;
+    for unpublished in [
+        db.branch_merge_dry_run("feature", "main").await.unwrap(),
+        db.branch_merge_as_with_options("feature", "main", None, true)
+            .await
+            .unwrap(),
+    ] {
+        db.branch_delete_merged_as(&unpublished, None)
+            .await
+            .expect_err("main does not hold the source");
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
 }
 
 #[tokio::test]

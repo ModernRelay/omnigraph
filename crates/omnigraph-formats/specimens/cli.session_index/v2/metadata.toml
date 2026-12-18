@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Save a fake org_test session to an empty memory store"
+expected = "Resolve org_test to the saved session key"
+varying = "none"
+
+[files]
+"body.json" = "d40f473b5ff114627bbba91440d5cdc837bde64a8f8a3f4d311e9f5e284dabff"

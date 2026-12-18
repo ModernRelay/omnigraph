@@ -44,8 +44,7 @@ pub struct StoredQuery {
 }
 
 impl StoredQuery {
-    /// `true` if the selected declaration contains insert/update/delete
-    /// statements — drives read-vs-mutate routing at invocation time.
+    /// Whether invocation of this declaration takes the mutation route.
     pub fn is_mutation(&self) -> bool {
         !self.decl.mutations.is_empty()
     }
@@ -348,7 +347,6 @@ mod tests {
         assert!(q.expose);
         assert_eq!(q.decl.params.len(), 1);
         assert!(!q.is_mutation());
-        // No override → the effective tool name is the query name.
         assert_eq!(q.effective_tool_name(), "find_user");
 
         // An explicit override is what the catalog keys on.
@@ -641,8 +639,6 @@ embedding: Vector(4)
             report
         );
     }
-
-    // --- catalog projection (api::query_catalog_entry) ---
 
     #[test]
     fn catalog_entry_projects_every_param_kind() {

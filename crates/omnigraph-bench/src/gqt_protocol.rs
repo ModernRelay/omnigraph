@@ -57,7 +57,6 @@ pub struct WorkerBuildV1 {
     pub executable_sha256: String,
 }
 
-/// The only worker protocol understood by this build.
 pub const WORKER_PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum compact JSON payload bytes in one frame, excluding its newline.

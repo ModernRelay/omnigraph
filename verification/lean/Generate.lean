@@ -15,19 +15,24 @@ private def pick {α : Type} (xs : List α) : IO α := do
 
 private def generateRule (k : Kind) (i : Nat) : IO NamedRule := do
   let (_, members) ← pick groups
-  -- A cluster bundle can use both management actions in separate rules.
+  -- Cluster and server actions belong in separate rules.
   let a ← match k, i with
-    | .cluster, 0 => pure Action.configManage
+    | .cluster, 0 => pick ((actions.map Prod.fst).filter fun a => a.resource == .cluster)
     | .cluster, 1 => pure Action.graphList
     | _, _ => pick ((actions.map Prod.fst).filter fun a => k.accepts a.resource)
-  let scope ← if a.axis == .neither then pure none
-    else pick [none, some Scope.any, some (.only .protected), some (.only .unprotected)]
+  let pickScope := fun (used : Bool) =>
+    if used then pick [none, some Scope.any, some (.only .protected), some (.only .unprotected)]
+    else pure none
+  let source ← pickScope a.axis.usesSource
+  let target ← pickScope a.axis.usesTarget
+  let rule : Rule := { members, actions := [a], source, target }
   let mut chosen := [a]
   for (b, _) in actions do
-    if a != b && a.resource == b.resource && (scope.isNone || a.axis == b.axis) then
+    if a != b && a.resource == b.resource && rule.validFor k b then
       if (← IO.rand 0 3) == 0 then chosen := b :: chosen
-  return (s!"r{i}", ⟨members, chosen, if a.axis == .source then scope else none,
-    if a.axis == .target then scope else none⟩)
+  -- Cedar escapes quotes when displaying IDs. The raw reason must survive.
+  let id := if i == 0 then "team's-rule" else s!"r{i}"
+  return (id, { rule with actions := chosen })
 
 private def encodeScope (field : String) (scope : Option Scope) : List (String × Json) :=
   match scope with

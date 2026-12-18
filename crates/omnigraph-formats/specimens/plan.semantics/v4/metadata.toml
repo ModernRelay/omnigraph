@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Schema \nnode Doc {\n    slug: String @key\n    title: String @index\n    year: I64\n    open: Bool\n    rank: I32?\n    score: F64\n    born: Date\n    tags: [String]\n    embedding: Vector(2)\n}\nedge Cites: Doc -> Doc\n with table versions 1, min = 2001 and query q($min: I64) {\n    match { $d: Doc { open: true } $d.year >= $min }\n    return { $d.slug, $d.year as year }\n    order { $d.year desc }\n    limit 2\n}"
+expected = "Replay accepts the same filtered plan and values in the exact subset"
+varying = "none"
+
+[files]
+"body.json" = "9c9729dd47232a7277a2fdaf7c1e94c015da51c8e6bc963ba1587bb2893ca625"

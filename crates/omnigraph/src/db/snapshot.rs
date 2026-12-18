@@ -312,7 +312,7 @@ impl Snapshot {
 
     /// Open a backing dataset at its pinned version by qualified graph type key. With read caches present
     /// (live Branch reads), reuse a held handle through the cache (0 open IO on a
-    /// warm repeat) and the shared `Session`; otherwise plain-open (Fix 2).
+    /// warm repeat) and the shared `Session`; otherwise plain-open.
     pub async fn open_dataset(&self, type_key: &str) -> Result<SnapshotDataset> {
         self.inner
             .open_dataset(type_key)
@@ -341,7 +341,6 @@ impl Snapshot {
         self.inner.set_read_caches(caches);
     }
 
-    /// Graph-manifest version this snapshot was taken from.
     pub fn graph_manifest_version(&self) -> u64 {
         self.inner.graph_manifest_version()
     }

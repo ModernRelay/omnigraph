@@ -1632,7 +1632,7 @@ fn remote_ingest_creates_review_branch_and_keeps_it_readable() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .fixture_target(&server.base_url)
             .arg("--graph")
@@ -1650,7 +1650,7 @@ fn remote_ingest_creates_review_branch_and_keeps_it_readable() {
     assert_eq!(ingest_payload["branch_created"], true);
     assert!(ingest_payload["commit"]["graph_commit_id"].is_string());
     assert!(ingest_payload["commit"]["graph_manifest_version"].is_number());
-    assert_eq!(ingest_payload["mode"], "merge");
+    assert_eq!(ingest_payload["mode"], "replace");
     assert_eq!(ingest_payload["nodes"][0]["name"], "Person");
     assert_eq!(ingest_payload["nodes"][0]["entities_loaded"], 2);
     assert_eq!(ingest_payload["total_entities"], 2);
@@ -1712,7 +1712,7 @@ fn remote_load_round_trips_and_requires_from_for_new_branches() {
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&extra)
             .arg("--branch")
@@ -1723,24 +1723,37 @@ fn remote_load_round_trips_and_requires_from_for_new_branches() {
         "error should name the missing branch"
     );
 
-    // With --from, the remote load forks and lands the rows.
-    let payload = parse_stdout_json(&output_success(
-        cli()
+    let load_from_main = || {
+        let mut command = cli();
+        command
             .arg("load")
             .arg("--target")
             .fixture_target(&server.base_url)
             .arg("--graph")
             .arg(GRAPH_ID)
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&extra)
             .arg("--branch")
             .arg("feature-load")
             .arg("--from")
             .arg("main")
-            .arg("--json"),
-    ));
+            .arg("--json");
+        command
+    };
+
+    // Checking a proposed fork validates the rows against the base. Only
+    // the subsequent load can create the branch and publish the rows.
+    let check = parse_stdout_json(&output_success(load_from_main().arg("--check")));
+    assert_eq!(check["status"], "checked");
+    assert_eq!(check["branch"], "feature-load");
+    assert_eq!(check["base_branch"], "main");
+    assert_eq!(check["branch_created"], false);
+    assert_eq!(check["total_entities"], 1);
+    assert!(check["commit"].is_null());
+
+    let payload = parse_stdout_json(&output_success(&mut load_from_main()));
     assert_eq!(payload["branch"], "feature-load");
     assert_eq!(payload["base_branch"], "main");
     assert_eq!(payload["branch_created"], true);
@@ -1783,7 +1796,7 @@ fn remote_ingest_reuses_existing_branch_and_merges_updates() {
     );
 
     let temp = tempfile::tempdir().unwrap();
-    let ingest_data = temp.path().join("system-remote-ingest-merge.jsonl");
+    let ingest_data = temp.path().join("system-remote-ingest-upsert.jsonl");
     fs::write(
         &ingest_data,
         r#"{"type":"Person","data":{"name":"Bob","age":26}}
@@ -1795,7 +1808,7 @@ fn remote_ingest_reuses_existing_branch_and_merges_updates() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("upsert")
             .arg("--target")
             .fixture_target(&server.base_url)
             .arg("--graph")
@@ -1811,7 +1824,7 @@ fn remote_ingest_reuses_existing_branch_and_merges_updates() {
     assert_eq!(ingest_payload["branch"], "feature-ingest");
     assert_eq!(ingest_payload["base_branch"], "missing-base");
     assert_eq!(ingest_payload["branch_created"], false);
-    assert_eq!(ingest_payload["mode"], "merge");
+    assert_eq!(ingest_payload["mode"], "upsert");
     assert_eq!(ingest_payload["nodes"][0]["name"], "Person");
     assert_eq!(ingest_payload["nodes"][0]["entities_loaded"], 2);
     assert_eq!(ingest_payload["total_entities"], 2);
@@ -2136,7 +2149,7 @@ query insert_person($name: String, $age: I32) {
     assert_eq!(verify["rows"][0]["p.name"], "PolicyRemote");
 }
 
-// ─── MR-668 PR 8 — omnigraph graphs list end-to-end ────────────────────────
+// ─── omnigraph graphs list end-to-end ──────────────────────────────────────
 
 /// Multi-graph server + CLI `omnigraph graphs list` end-to-end (RFC-011
 /// cluster-only serving).
@@ -2405,7 +2418,7 @@ fn remote_unix_socket_serves_query_mutate_load_export_and_blob_get_issue_979() {
     let load = parse_stdout_json(&over_socket(&[
         "load",
         "--mode",
-        "merge",
+        "replace",
         "--data",
         rows.to_str().unwrap(),
         "--json",

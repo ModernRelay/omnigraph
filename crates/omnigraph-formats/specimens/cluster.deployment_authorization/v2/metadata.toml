@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "management policy for principal:owner, fresh s3://bootstrap-tests/root"
+expected = "Accept the first deployment by its storage owner"
+varying = "ledger_id, base.capture_cas"
+
+[files]
+"body.json" = "83456e51dcc52a0b27bac746c326faf9cd1f0c350b83ab1fa7403cf172036174"

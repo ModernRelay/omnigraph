@@ -435,7 +435,6 @@ async fn run_measured(
     (rows, run, probes.execution_metrics())
 }
 
-/// The value of counter `name` on every `operator` that has one.
 fn counter(metrics: &[QueryExecutionMetrics], operator: &str, name: &str) -> Vec<usize> {
     metrics
         .iter()

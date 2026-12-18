@@ -1,29 +1,25 @@
 //! What a detailed branch listing reports about each live graph branch: its
 //! head, the branch and commit its current lifetime started from, and when
-//! that lifetime was created. Every fact is read from main's branch rows, or
-//! from the branch refs below the branch-row stamp, and each branch's own
-//! `__manifest`; nothing is stored for the listing.
+//! that lifetime was created. Read main’s branch rows and each branch’s own manifest.
 
 use std::sync::Arc;
 
-use futures::StreamExt;
-use lance::Dataset;
-use lance::dataset::refs::BranchContents;
-
-use crate::branch_control::list_live_manifest_branch_contents;
 use crate::branch_rows::BranchRow;
 use crate::error::{OmniError, Result};
-use crate::history::ExtentCache;
 use crate::instrumentation::VersionResolution;
 use crate::layout::{
-    branch_open_error, checkout_manifest_branch, has_branch_rows,
-    open_manifest_dataset_with_session,
+    branch_open_error, checkout_manifest_branch, open_manifest_dataset_with_session,
 };
+use crate::retention::incarnation_digest;
+use crate::staging::StagingWitness;
 use crate::state::{GraphLineageRow, exact_head, read_manifest_rows_projected};
+use futures::StreamExt;
+use lance::Dataset;
+use lance::dataset::refs::BranchIdentifier;
 
-/// One branch lifetime as its record states it: a `branch` row of main at or
-/// above the branch-row stamp, a ref's `BranchContents` below it.
+/// One branch lifetime as recorded on main.
 pub(crate) struct BranchLifetime {
+    identifier: BranchIdentifier,
     /// The native name of the source branch; `None` for main.
     pub(crate) parent: Option<String>,
     pub(crate) parent_version: u64,
@@ -31,21 +27,36 @@ pub(crate) struct BranchLifetime {
 }
 
 impl BranchLifetime {
-    fn of_contents(contents: BranchContents) -> Self {
-        Self {
-            parent: contents.parent_branch,
-            parent_version: contents.parent_version,
-            created_at: contents.create_at,
-        }
-    }
-
     fn of_row(row: &BranchRow) -> Self {
         Self {
+            identifier: row.identifier.clone(),
             parent: (!row.parent_is_main()).then(|| row.parent.clone()),
             parent_version: row.parent_version,
             created_at: row.created_at,
         }
     }
+
+    /// Lance appends one (parent version, UUID) to the source's identifier.
+    /// Its prefix still identifies that exact source after deletion or name reuse.
+    fn lifetime_ids(mut self) -> Result<(Option<String>, Option<String>)> {
+        let lifetime_id = named_lifetime_id(&self.identifier)?;
+        let from_lifetime_id = match self.identifier.version_mapping.pop() {
+            Some((version, _)) if self.parent.is_some() && version == self.parent_version => {
+                named_lifetime_id(&self.identifier)?
+            }
+            _ => None,
+        };
+        Ok((lifetime_id, from_lifetime_id))
+    }
+}
+
+/// The branch registration supplies the persisted lifetime. Main has no pair.
+pub fn named_lifetime_id(identifier: &BranchIdentifier) -> Result<Option<String>> {
+    if identifier.version_mapping.is_empty() {
+        return Ok(None);
+    }
+    let witness = StagingWitness::new(identifier, None)?;
+    Ok(Some(incarnation_digest(witness.branch_incarnation())))
 }
 
 /// One live named graph branch: its logical name and the native name, with
@@ -60,30 +71,16 @@ pub(crate) struct LiveBranch {
 /// lifetime mapped to its one logical name, `main` excluded. A name with
 /// more than one live incarnation fails loudly. The one enumeration both
 /// branch listings use, so names and details agree on what is live. `main`
-/// is the main `__manifest`: at or above the branch-row stamp its rows are
-/// the set, read with no request.
-pub(crate) async fn live_named_branches(main: &Dataset) -> Result<Vec<LiveBranch>> {
-    let mut named: Vec<_> = if has_branch_rows(main) {
-        crate::BranchRows::decode(main.manifest())?
-            .live()
-            .map(|row| LiveBranch {
-                name: row.logical().to_string(),
-                native: row.native.clone(),
-                lifetime: BranchLifetime::of_row(row),
-            })
-            .collect()
-    } else {
-        list_live_manifest_branch_contents(main)
-            .await?
-            .into_iter()
-            .filter(|(native, _)| native != "main")
-            .map(|(native, contents)| LiveBranch {
-                name: crate::branch_names::logical_branch_name(&native).to_string(),
-                native,
-                lifetime: BranchLifetime::of_contents(contents),
-            })
-            .collect()
-    };
+/// holds the live set, read with no request.
+pub(crate) fn live_named_branches(main: &Dataset) -> Result<Vec<LiveBranch>> {
+    let mut named: Vec<_> = crate::BranchRows::decode(main.manifest())?
+        .live()
+        .map(|row| LiveBranch {
+            name: row.logical().to_string(),
+            native: row.native.clone(),
+            lifetime: BranchLifetime::of_row(row),
+        })
+        .collect();
     named.sort_by(|left, right| left.name.cmp(&right.name));
     if let Some(pair) = named.windows(2).find(|pair| pair[0].name == pair[1].name) {
         return Err(OmniError::manifest_conflict(format!(
@@ -97,7 +94,6 @@ pub(crate) async fn live_named_branches(main: &Dataset) -> Result<Vec<LiveBranch
 /// How many branches a listing reads at once.
 const BRANCH_DETAIL_READ_CONCURRENCY: usize = 8;
 
-/// One listing of the live graph branches.
 #[derive(Debug, Clone)]
 pub struct GraphBranchListing {
     /// Every branch with a live row, `main` first and the rest by name.
@@ -112,6 +108,10 @@ pub struct GraphBranchDetail {
     pub writer_epoch: u64,
     pub held: bool,
     pub name: String,
+    /// Opaque identity of this named lifetime, absent on main.
+    pub lifetime_id: Option<String>,
+    /// The source's identity at creation, when it was a known named lifetime.
+    pub from_lifetime_id: Option<String>,
     /// The head record of the branch's latest `__manifest` version: its newest
     /// commit, or the commit it was created at while it has written none.
     /// `None` while the branch has no tree to read: not ready (RFC "Branch
@@ -134,8 +134,8 @@ pub struct GraphBranchDetail {
 }
 
 /// Every live graph branch, with details of those `can_read` admits. One open
-/// of main's `__manifest` and, below the branch-row stamp, one listing of its
-/// refs; then, for each admitted branch, a checkout of its latest version and
+/// of main supplies the branch registrations. Each admitted branch needs
+/// a checkout of its latest version and
 /// one scan of its rows, and when the branch has written a commit, the
 /// checkout and scan of the version it was created from. A branch gone
 /// before its own reads keeps its name and has no details: it was deleted
@@ -158,7 +158,7 @@ pub async fn list_graph_branches_detailed_for_admission(
 ) -> Result<GraphBranchListing> {
     let root = root_uri.trim_end_matches('/');
     let main = open_manifest_dataset_with_session(root, None, control_session).await?;
-    let named = live_named_branches(&main).await?;
+    let named = live_named_branches(&main)?;
     let branches = std::iter::once("main".to_string())
         .chain(named.iter().map(|branch| branch.name.clone()))
         .collect();
@@ -170,6 +170,8 @@ pub async fn list_graph_branches_detailed_for_admission(
         let head = rows.head;
         details.push(GraphBranchDetail {
             name: "main".to_string(),
+            lifetime_id: None,
+            from_lifetime_id: None,
             writer_epoch,
             held,
             head_is_own: Some(exact_head(&head, None).is_some()),
@@ -184,12 +186,8 @@ pub async fn list_graph_branches_detailed_for_admission(
         .into_iter()
         .filter(|branch| can_read(&branch.name))
         .collect();
-    let legacy = ExtentCache::default();
     let mut reads = futures::stream::iter(admitted)
-        .map(|branch| {
-            let (main, legacy) = (&main, &legacy);
-            async move { branch_detail(root, main, legacy, branch, admission).await }
-        })
+        .map(|branch| branch_detail(root, &main, branch, admission))
         .buffered(BRANCH_DETAIL_READ_CONCURRENCY);
     while let Some(detail) = reads.next().await {
         details.extend(detail?);
@@ -200,7 +198,6 @@ pub async fn list_graph_branches_detailed_for_admission(
 async fn branch_detail(
     root: &str,
     main: &Dataset,
-    legacy: &ExtentCache,
     branch: LiveBranch,
     admission: Option<u64>,
 ) -> Result<Option<GraphBranchDetail>> {
@@ -209,9 +206,9 @@ async fn branch_detail(
         native,
         lifetime,
     } = branch;
-    match read_branch(root, main, legacy, &logical, &native, &lifetime, admission).await {
+    match read_branch(root, main, &logical, &native, &lifetime, admission).await {
         Ok(TreeRead::NotReady) if lifetime_is_gone(main, &native).await? => Ok(None),
-        Ok(tree) => Ok(Some(detail_of(logical, &lifetime, tree))),
+        Ok(tree) => detail_of(logical, lifetime, tree).map(Some),
         Err(error) => match lifetime_is_gone(main, &native).await {
             Ok(true) => Ok(None),
             _ => Err(error),
@@ -236,7 +233,7 @@ struct ReadyTree {
     started_at: String,
 }
 
-fn detail_of(name: String, lifetime: &BranchLifetime, tree: TreeRead) -> GraphBranchDetail {
+fn detail_of(name: String, lifetime: BranchLifetime, tree: TreeRead) -> Result<GraphBranchDetail> {
     let from = Some(
         lifetime
             .parent
@@ -246,6 +243,7 @@ fn detail_of(name: String, lifetime: &BranchLifetime, tree: TreeRead) -> GraphBr
             .to_string(),
     );
     let created_at_seconds = Some(lifetime.created_at);
+    let (lifetime_id, from_lifetime_id) = lifetime.lifetime_ids()?;
     let (head, head_is_own, from_commit_id, retirement_pending, writer_epoch, held) = match tree {
         TreeRead::Ready(ready) => {
             let ReadyTree {
@@ -267,8 +265,10 @@ fn detail_of(name: String, lifetime: &BranchLifetime, tree: TreeRead) -> GraphBr
         TreeRead::NotReady => (None, None, None, false, 0, false),
         TreeRead::RetirementPending => (None, None, None, true, 0, false),
     };
-    GraphBranchDetail {
+    Ok(GraphBranchDetail {
         name,
+        lifetime_id,
+        from_lifetime_id,
         writer_epoch,
         held,
         head,
@@ -277,28 +277,21 @@ fn detail_of(name: String, lifetime: &BranchLifetime, tree: TreeRead) -> GraphBr
         from_commit_id,
         created_at_seconds,
         retirement_pending,
-    }
+    })
 }
 
 /// Whether the lifetime `native` the listing saw live is gone since, which a
 /// failed read of it then reports as a branch deleted after the listing:
-/// main's latest rows at or above the branch-row stamp, the ref below it.
+/// check the latest rows of main.
 async fn lifetime_is_gone(main: &Dataset, native: &str) -> Result<bool> {
-    if has_branch_rows(main) {
-        let latest = main.latest_version_id().await.map_err(OmniError::storage)?;
-        let latest = main
-            .checkout_version(latest)
-            .await
-            .map_err(OmniError::storage)?;
-        return Ok(crate::BranchRows::decode(latest.manifest())?
-            .branch(native)
-            .is_none());
-    }
-    match crate::branch_control::get_branch_identifier(main, native).await {
-        Err(lance::Error::RefNotFound { .. }) => Ok(true),
-        Err(error) => Err(OmniError::storage(error)),
-        Ok(_) => Ok(false),
-    }
+    let latest = main.latest_version_id().await.map_err(OmniError::storage)?;
+    let latest = main
+        .checkout_version(latest)
+        .await
+        .map_err(OmniError::storage)?;
+    Ok(crate::BranchRows::decode(latest.manifest())?
+        .branch(native)
+        .is_none())
 }
 
 /// The latest head of the lifetime `native`, whether the lifetime wrote it,
@@ -307,7 +300,6 @@ async fn lifetime_is_gone(main: &Dataset, native: &str) -> Result<bool> {
 async fn read_branch(
     root: &str,
     main: &Dataset,
-    legacy: &ExtentCache,
     logical: &str,
     native: &str,
     lifetime: &BranchLifetime,
@@ -351,11 +343,7 @@ async fn read_branch(
         .checkout_version(lifetime.parent_version)
         .await
         .map_err(OmniError::storage)?;
-    let started_at =
-        match crate::legacy::at_version(root, &created.session(), legacy, &created).await? {
-            None => read_manifest_rows_projected(&created).await?.head,
-            Some(at) => at.served(Some(native), lifetime.parent_version)?.commit,
-        };
+    let started_at = read_manifest_rows_projected(&created).await?.head;
     Ok(TreeRead::Ready(Box::new(ReadyTree {
         writer_epoch,
         held,
@@ -382,4 +370,30 @@ fn current_claim(
             admission,
         ) == Some(row.epoch);
     Ok((row.epoch, held))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_fork_points_and_creation_seconds_do_not_identify_a_lifetime() {
+        let ids = |identifier| {
+            BranchLifetime {
+                identifier,
+                parent: Some("source".into()),
+                parent_version: 5,
+                created_at: 10,
+            }
+            .lifetime_ids()
+            .unwrap()
+        };
+        let parent = BranchIdentifier::new(&BranchIdentifier::main(), 3);
+        let first = ids(BranchIdentifier::new(&parent, 5));
+        let second = ids(BranchIdentifier::new(&parent, 5));
+        assert_ne!(first.0.unwrap(), second.0.unwrap());
+        let parent_id = named_lifetime_id(&parent).unwrap().unwrap();
+        assert_eq!(first.1.as_ref(), Some(&parent_id));
+        assert_eq!(second.1.as_ref(), Some(&parent_id));
+    }
 }

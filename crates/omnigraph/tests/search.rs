@@ -1465,7 +1465,6 @@ async fn issue_567_line_docs(uri: &str, rows: usize, edge_every: Option<usize>) 
     db
 }
 
-/// The `total` of a `count($d) as total` result.
 fn count_total(result: &QueryResult) -> i64 {
     let batch = result.concat_batches().unwrap();
     batch
@@ -2091,7 +2090,7 @@ async fn nearest_string_errors_when_query_model_differs_from_recorded_model() {
 async fn injected_embedding_config_is_used_instead_of_env() {
     // No mock flag and no provider keys in env, so `from_env()` would error.
     // Injecting a Mock config proves the resolver uses the injected config
-    // (RFC-012 Phase 5), and its model satisfies the recorded same-space check.
+    // (RFC-012), and its model satisfies the recorded same-space check.
     let _guard = EnvGuard::set(&[
         ("OMNIGRAPH_EMBEDDINGS_MOCK", None),
         ("OMNIGRAPH_EMBED_PROVIDER", None),
@@ -2198,7 +2197,6 @@ async fn rrf_rank_preserves_every_bound_edge_row_once() {
     );
 }
 
-/// A BM25-ordered aggregate's `count` sees every matching document.
 #[tokio::test]
 #[serial]
 async fn bm25_ordered_aggregate_counts_all_matches_not_the_capped_scan() {
@@ -2836,7 +2834,7 @@ async fn full_text_analyzer_holds_after_first_rows_and_overwrites_issue_904() {
         }
     };
 
-    db.load("main", &rows("Doc", "d"), LoadMode::Merge)
+    db.load("main", &rows("Doc", "d"), LoadMode::Replace)
         .await
         .unwrap();
     assert_eq!(hits("main", "docs").await, ["d1", "d2"], "first rows");
@@ -2848,7 +2846,7 @@ async fn full_text_analyzer_holds_after_first_rows_and_overwrites_issue_904() {
     assert_eq!(hits("main", "docs").await, ["d1", "d2"], "overwrite");
 
     db.branch_create("feature").await.unwrap();
-    db.load("feature", &rows("Note", "n"), LoadMode::Merge)
+    db.load("feature", &rows("Note", "n"), LoadMode::Replace)
         .await
         .unwrap();
     assert_eq!(

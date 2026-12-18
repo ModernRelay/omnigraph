@@ -1,6 +1,6 @@
 # issue: none
 # notes: Writes of one key in one mutation keep only its latest pending version (issue #925).
-# notes: Two keyed inserts of "same" leave one pending row, the second, so the update matches one row and its 15,999-byte assignment fits write_max_bytes = 30000.
+# notes: Two keyed upserts of "same" leave one pending row, the second, so the update matches one row and its 15,999-byte assignment fits write_max_bytes = 30000.
 # notes: The stored row has the second insert's note and the assigned Blob: carrying the Blob is refused at 15998 and admitted at 15999, so it holds exactly 15,999 bytes.
 # notes: Distinct rows still add up: the same assignment matching two new rows counts 31,998 and is refused as `decoded blob input bytes per operation`, and neither row is written.
 
@@ -25,8 +25,8 @@ node Doc {
 --- mutate
 set write_max_bytes = 30000;
 query upsert_then_assign($payload: Blob) {
-    insert Doc { slug: "same", note: "first" }
-    insert Doc { slug: "same", note: "second" }
+    upsert Doc { slug: "same", note: "first" }
+    upsert Doc { slug: "same", note: "second" }
     update Doc set { content: $payload } where slug = "same"
 }
 

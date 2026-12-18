@@ -7,11 +7,7 @@
 //! with a dead predecessor. A late-settling reclaim of the old ref can only
 //! touch a path nothing references any more, which turns the
 //! delete/recreate race into ordinary garbage for cleanup instead of silent
-//! data loss. Refs without a suffix are legacy incarnations (native ==
-//! logical) and keep resolving unchanged.
-//!
-//! Main's branch catalog registers live lifetimes. In older formats, the
-//! manifest dataset's native refs are the branch registry.
+//! data loss. Main's branch catalog registers live lifetimes.
 
 use crate::error::{OmniError, Result};
 use crate::graph_commit_id::{canonical_ulid, is_valid_graph_commit_id, parse_history_block_id};
@@ -24,7 +20,6 @@ pub fn mint_incarnation() -> String {
     crate::dst_ids::new_ulid().to_string()
 }
 
-/// The native Lance ref name for one incarnation of a logical branch.
 pub fn native_branch_name(logical: &str, incarnation: &str) -> String {
     format!("{logical}.{incarnation}")
 }
@@ -67,7 +62,7 @@ fn is_incarnation(candidate: &str) -> bool {
 /// Split a native ref name into its logical name and incarnation.
 ///
 /// Only the final path segment may carry the suffix. Names without a
-/// well-formed suffix are legacy incarnations and split to `(name, None)`.
+/// well-formed suffix have no incarnation and cannot identify a catalog row.
 pub fn split_native_branch_name(native: &str) -> (&str, Option<&str>) {
     if let Some(dot) = native.rfind('.') {
         let (logical, incarnation) = (&native[..dot], &native[dot + 1..]);
@@ -78,7 +73,6 @@ pub fn split_native_branch_name(native: &str) -> (&str, Option<&str>) {
     (native, None)
 }
 
-/// The logical branch a native ref belongs to.
 pub fn logical_branch_name(native: &str) -> &str {
     split_native_branch_name(native).0
 }
@@ -112,9 +106,7 @@ pub fn ensure_logical_branch_name(logical: &str) -> Result<()> {
 /// the branch would list under its native ref and resolve by no name. Lance's
 /// other checks cannot fire on a minted ref and so are not repeated here: it
 /// always ends in the 26-character ULID, so it never ends in `.lock` and is
-/// never `main`, and `\` is already refused as a character. Only a create
-/// applies the rule: reads keep resolving every live name, legacy refs
-/// (native == logical) included.
+/// never names main.
 pub fn ensure_new_branch_name(logical: &str) -> Result<()> {
     ensure_logical_branch_name(logical)?;
     let refuse = |rule: String| {
@@ -156,7 +148,7 @@ pub fn ensure_new_branch_name(logical: &str) -> Result<()> {
     Ok(())
 }
 
-pub const MERGE_INPUT_PREFIX: &str = "__omnigraph_merge_input_v1_";
+pub const MERGE_INPUT_PREFIX: &str = omnigraph_formats::catalog::MERGE_INPUT_PREFIX;
 
 /// Ownership encoded before the tag's single create-if-absent publication.
 /// The digest bounds name length even for deeply nested branch identifiers;
@@ -187,9 +179,7 @@ pub fn encode_head(head: Option<&str>) -> String {
     }
 }
 
-/// The inverse of [`encode_head`]. The hex form is checked on its own terms,
-/// not through the current encoder, so hex block ids persisted before the `b`
-/// form stay valid ownership witnesses.
+/// The inverse of encode_head. Block IDs require the compact spelling.
 pub fn decode_head(encoded: &str) -> Option<Option<String>> {
     if encoded == "n" {
         return Some(None);
@@ -214,7 +204,7 @@ pub fn decode_head(encoded: &str) -> Option<Option<String>> {
         .map(|index| u8::from_str_radix(&encoded[index..index + 2], 16).ok())
         .collect::<Option<Vec<_>>>()?;
     let head = String::from_utf8(bytes).ok()?;
-    if !is_valid_graph_commit_id(&head) {
+    if !is_valid_graph_commit_id(&head) || parse_history_block_id(&head).ok()?.is_some() {
         return None;
     }
     Some(Some(head))
@@ -224,6 +214,14 @@ pub fn merge_input_owner(name: &str) -> Result<Option<MergeInputOwner>> {
     let Some(encoded) = name.strip_prefix(MERGE_INPUT_PREFIX) else {
         return Ok(None);
     };
+    omnigraph_formats::catalog::merge_input_tag::FORMAT
+        .admit(
+            omnigraph_formats::Purpose("retention"),
+            omnigraph_formats::catalog::merge_input_tag::V1,
+        )
+        .map_err(|error| {
+            OmniError::manifest_conflict(format!("{error}; use a compatible build"))
+        })?;
     let invalid = || OmniError::manifest_conflict("malformed merge input retention tag");
     let mut parts = encoded.split('_');
     let digest = parts.next().ok_or_else(invalid)?;
@@ -282,7 +280,6 @@ pub fn is_unpublished_tag(name: &str) -> bool {
 /// graph branches"); the rest is `<root>_<commit id>`, two canonical ULIDs.
 pub const UNATTACHED_TAG_PREFIX: &str = "unattached_";
 
-/// The candidate tag of the unattached snapshot `graph_commit_id` under `root`.
 pub fn unattached_tag_name(root: &str, graph_commit_id: &str) -> String {
     format!("{UNATTACHED_TAG_PREFIX}{root}_{graph_commit_id}")
 }
@@ -319,39 +316,12 @@ pub fn is_unattached_tag(name: &str) -> bool {
     matches!(unattached_tag_parts(name), Ok(Some(_)))
 }
 
-/// Resolve a logical branch to its single live native ref.
-///
-/// `Ok(None)` means no incarnation exists. More than one live incarnation is a
-/// registry invariant violation and fails loudly rather than guessing.
-pub fn resolve_native_branch<'a>(
-    natives: impl IntoIterator<Item = &'a str>,
-    logical: &str,
-) -> Result<Option<String>> {
-    let mut matches: Vec<&str> = natives
-        .into_iter()
-        .filter(|native| logical_branch_name(native) == logical)
-        .collect();
-    match matches.len() {
-        0 => Ok(None),
-        1 => Ok(Some(matches[0].to_string())),
-        _ => {
-            matches.sort_unstable();
-            Err(OmniError::manifest_conflict(format!(
-                "branch '{logical}' has {} live native incarnations ({}); run cleanup before \
-                 using it",
-                matches.len(),
-                matches.join(", ")
-            )))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn compact_merge_input_heads_preserve_legacy_tags_and_fit_local_filenames() {
+    fn compact_merge_input_heads_require_canonical_tags_and_fit_local_filenames() {
         fn legacy_hex(head: &str) -> String {
             let mut encoded = String::from("s");
             for byte in head.as_bytes() {
@@ -380,12 +350,11 @@ mod tests {
             let block_head = format!("hb1.{head}.{slot}.{nonce}");
             let encoded = encode_head(Some(&block_head));
             assert_eq!(encoded, format!("b{block_head}"));
-            for encoded in [&encoded, &legacy_hex(&block_head)] {
-                assert_eq!(
-                    owner_of(encoded).graph_head.as_deref(),
-                    Some(block_head.as_str())
-                );
-            }
+            assert_eq!(
+                owner_of(&encoded).graph_head.as_deref(),
+                Some(block_head.as_str())
+            );
+            assert_eq!(decode_head(&legacy_hex(&block_head)), None);
         }
         let last_slot = crate::graph_commit_id::HISTORY_BLOCK_SLOTS - 1;
         let slot_digits = last_slot.to_string().len();
@@ -598,29 +567,5 @@ mod tests {
         ensure_new_branch_name("release.1.2").unwrap();
         let err = ensure_new_branch_name("feature.01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap_err();
         assert!(err.to_string().contains("incarnation-shaped"), "{err}");
-    }
-
-    #[test]
-    fn resolution_returns_the_single_live_incarnation_or_fails_loudly() {
-        let a = native_branch_name("feature", "01ARZ3NDEKTSV4RRFFQ69G5FAV");
-        let b = native_branch_name("feature", "01BX5ZZKBKACTAV9WEVGEMMVRZ");
-        let other = native_branch_name("other", "01ARZ3NDEKTSV4RRFFQ69G5FAV");
-        let natives = [a.as_str(), other.as_str(), "legacy"];
-        assert_eq!(
-            resolve_native_branch(natives, "feature")
-                .unwrap()
-                .as_deref(),
-            Some(a.as_str())
-        );
-        assert_eq!(
-            resolve_native_branch(natives, "legacy").unwrap().as_deref(),
-            Some("legacy")
-        );
-        assert_eq!(resolve_native_branch(natives, "missing").unwrap(), None);
-        let err = resolve_native_branch([a.as_str(), b.as_str()], "feature").unwrap_err();
-        assert!(
-            err.to_string().contains("2 live native incarnations"),
-            "{err}"
-        );
     }
 }

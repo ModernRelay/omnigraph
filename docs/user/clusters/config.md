@@ -122,8 +122,8 @@ type-check against the graph's desired schema fail validation.
 Provider `kind` may be `openai-compatible`, `openai`, `gemini`, or `mock`.
 Real providers require `api_key: ${ENVIRONMENT_VARIABLE}`; inline secrets are
 rejected. The serving process resolves the environment variable at boot and
-during live deployment preflight for affected graphs. `cluster validate`,
-`plan`, and direct apply do not resolve it. Vector dimensions remain part of
+during served plan and apply preflight for affected graphs. `cluster validate`,
+direct plan and direct apply leave the reference unresolved. Vector dimensions remain part of
 the graph schema.
 
 See [Embeddings](../search/embeddings.md) for provider behavior.
@@ -268,9 +268,8 @@ Prefer relative paths; they are what keep a bundle portable and hermetic.
 | `status` | no | Read recorded deployment and lock status; server status also observes activation |
 | `observe` | no | Report current observations without changing authority |
 | `force-unlock` | yes | Remove one proven-stale lock by exact ID |
-| `upgrade-ledger` | state only | Convert v1 to legacy v2 or normalize legacy v2 receipts while writers are stopped |
 
-All execution uses ledger v5 and requires `state.lock: true`. A server target
+All ledger access requires v5. Deployment requires `state.lock: true`. A server target
 submits apply to its existing writer and activates without restart. Direct
 apply owns exclusive admission and requires an explicit handoff before serving.
 Retained graph roots and storage formats stay fixed. Policy/provider/Blob bindings

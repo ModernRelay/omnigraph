@@ -1,0 +1,1 @@
+- When a commit updates a few rows in a large fragment, commit changes and change-feed pages scan the parent keys and fetch full parent rows only for matching update candidates.
