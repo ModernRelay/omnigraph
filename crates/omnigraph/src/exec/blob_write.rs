@@ -229,18 +229,7 @@ impl Omnigraph {
         }
 
         let mut staging = MutationStaging::new(write_budget);
-        let (handle, _full_path, _table_branch) = open_table_for_mutation(
-            self,
-            &mut staging,
-            requested,
-            &resolved.table_key,
-            crate::db::MutationOpKind::Update,
-            Some(&txn),
-        )
-        .await?;
-        let base = handle.ok_or_else(|| {
-            OmniError::manifest_internal("a strict Blob write opened no table handle")
-        })?;
+        let base = open_table_for_mutation(self, &mut staging, &resolved.table_key, &txn).await?;
         let id_column = catalog.system_columns.id;
         let (base_row_id, base_cell) = locate_blob_cell(base.dataset(), id_column, cell)
             .await?

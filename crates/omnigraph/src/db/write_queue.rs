@@ -625,6 +625,18 @@ mod tests {
         (table.to_string(), branch.map(str::to_string))
     }
 
+    // Seam observers are process-wide. These current-thread runtimes run
+    // both the holder and the spawned contender on the test's own thread.
+    #[cfg(feature = "failpoints")]
+    fn gate_observer(events: Arc<Mutex<Vec<&'static str>>>, name: &'static str) -> impl Fn() {
+        let test_thread = std::thread::current().id();
+        move || {
+            if std::thread::current().id() == test_thread {
+                events.lock().unwrap().push(name);
+            }
+        }
+    }
+
     /// A table gate crosses `acquire`, `hold`, `release` in that order, the
     /// uncontended holder and the contender alike; the contender's `hold`
     /// follows the holder's `release`.
@@ -633,10 +645,7 @@ mod tests {
     async fn a_table_gate_crosses_acquire_hold_release_in_order() {
         let _scenario = crate::seams::FailScenario::setup();
         let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-        let note = |name: &'static str| {
-            let events = Arc::clone(&events);
-            move || events.lock().unwrap().push(name)
-        };
+        let note = |name| gate_observer(Arc::clone(&events), name);
         let _acquire = GATE_TABLE_ACQUIRE.observe(note("acquire"));
         let _hold = GATE_TABLE_HOLD.observe(note("hold"));
         let _release = GATE_TABLE_RELEASE.observe(note("release"));
@@ -680,10 +689,7 @@ mod tests {
     async fn branch_schema_and_export_gates_cross_their_seams() {
         let _scenario = crate::seams::FailScenario::setup();
         let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-        let note = |name: &'static str| {
-            let events = Arc::clone(&events);
-            move || events.lock().unwrap().push(name)
-        };
+        let note = |name| gate_observer(Arc::clone(&events), name);
         let _observers = [
             GATE_BRANCH_ACQUIRE.observe(note("branch.acquire")),
             GATE_BRANCH_HOLD.observe(note("branch.hold")),

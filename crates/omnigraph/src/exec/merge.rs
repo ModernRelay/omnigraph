@@ -4071,17 +4071,17 @@ fn plan_merge_chain_length(table_key: &str, candidate: &CandidateTableState) -> 
 #[cfg(test)]
 mod chain_limit_tests {
     use super::*;
-    use omnigraph_compiler::SYSTEM_COLUMNS_LEGACY;
+    use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 
     fn delete_only_candidate(chunk_count: usize) -> CandidateTableState {
-        let filter_bytes = delete_filter_fixed_bytes(SYSTEM_COLUMNS_LEGACY.id).unwrap()
+        let filter_bytes = delete_filter_fixed_bytes(SYSTEM_COLUMNS_V3.id).unwrap()
             + escaped_delete_literal_bytes("id").unwrap();
         CandidateTableState::RewriteMerged(StagedMergeResult {
             inserts: None,
             updates: None,
             deleted_ids: DeleteIdChunks {
                 write_budget: WriteBudget::default(),
-                id_col: SYSTEM_COLUMNS_LEGACY.id,
+                id_col: SYSTEM_COLUMNS_V3.id,
                 chunks: (0..chunk_count)
                     .map(|_| IdChunk {
                         ids: vec!["id".to_string()],
@@ -4213,7 +4213,7 @@ mod chain_limit_tests {
 
     #[test]
     fn branch_merge_delete_ids_split_on_row_and_escaped_byte_bounds() {
-        let mut row_bounded = DeleteIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default());
+        let mut row_bounded = DeleteIdChunks::new(SYSTEM_COLUMNS_V3.id, WriteBudget::default());
         for row in 0..=KEYED_WRITE_MAX_ROWS {
             row_bounded
                 .push(format!("id-{row}"), 1_000 + row as u64)
@@ -4223,7 +4223,7 @@ mod chain_limit_tests {
         assert_eq!(row_bounded.chunks[0].ids.len(), KEYED_WRITE_MAX_ROWS);
         assert_eq!(row_bounded.chunks[1].ids.len(), 1);
         for chunk in &row_bounded.chunks {
-            let filter = chunk.filter(SYSTEM_COLUMNS_LEGACY.id).unwrap();
+            let filter = chunk.filter(SYSTEM_COLUMNS_V3.id).unwrap();
             assert_eq!(filter.len() as u64, chunk.filter_bytes);
             assert!(filter.len() as u64 <= KEYED_WRITE_MAX_BYTES);
         }
@@ -4241,44 +4241,39 @@ mod chain_limit_tests {
             Some((&"id-7".to_string(), &1_007))
         );
 
-        // The escaped literal `'a''b'` takes 6 bytes and `id IN (` with `)` takes 8, so
-        // one id fills the 14-byte limit.
-        let mut byte_bounded =
-            CandidateIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default());
+        // The escaped literal `'a''b'` takes 6 bytes and `__id IN (` with `)` takes 10, so
+        // one id fills the 16-byte limit.
+        let mut byte_bounded = CandidateIdChunks::new(SYSTEM_COLUMNS_V3.id, WriteBudget::default());
         byte_bounded
-            .push_bounded("a'b".to_string(), KEYED_WRITE_MAX_ROWS, 14)
+            .push_bounded("a'b".to_string(), KEYED_WRITE_MAX_ROWS, 16)
             .unwrap();
         byte_bounded
-            .push_bounded("x".to_string(), KEYED_WRITE_MAX_ROWS, 14)
+            .push_bounded("x".to_string(), KEYED_WRITE_MAX_ROWS, 16)
             .unwrap();
         assert_eq!(byte_bounded.chunk_count(), 2);
         assert_eq!(
-            byte_bounded.chunks[0]
-                .filter(SYSTEM_COLUMNS_LEGACY.id)
-                .unwrap(),
-            "id IN ('a''b')"
+            byte_bounded.chunks[0].filter(SYSTEM_COLUMNS_V3.id).unwrap(),
+            "__id IN ('a''b')"
         );
         assert_eq!(
-            byte_bounded.chunks[1]
-                .filter(SYSTEM_COLUMNS_LEGACY.id)
-                .unwrap(),
-            "id IN ('x')"
+            byte_bounded.chunks[1].filter(SYSTEM_COLUMNS_V3.id).unwrap(),
+            "__id IN ('x')"
         );
 
-        let error = CandidateIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default())
-            .push_bounded("a''b".to_string(), KEYED_WRITE_MAX_ROWS, 14)
+        let error = CandidateIdChunks::new(SYSTEM_COLUMNS_V3.id, WriteBudget::default())
+            .push_bounded("a''b".to_string(), KEYED_WRITE_MAX_ROWS, 16)
             .unwrap_err();
         assert!(matches!(
             error,
             OmniError::ResourceLimitExceeded {
                 ref resource,
-                limit: 14,
-                actual: 16,
+                limit: 16,
+                actual: 18,
             } if resource == "branch-merge delete filter bytes"
         ));
 
         let mut retained_bounded =
-            CandidateIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default());
+            CandidateIdChunks::new(SYSTEM_COLUMNS_V3.id, WriteBudget::default());
         retained_bounded
             .push_with_bounds("a".to_string(), (), KEYED_WRITE_MAX_ROWS, 1024, 256)
             .unwrap();
@@ -4306,7 +4301,7 @@ mod chain_limit_tests {
 
     #[test]
     fn branch_merge_delete_chunks_chain_one_link_each() {
-        let mut deleted_ids = DeleteIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default());
+        let mut deleted_ids = DeleteIdChunks::new(SYSTEM_COLUMNS_V3.id, WriteBudget::default());
         for row in 0..=KEYED_WRITE_MAX_ROWS {
             deleted_ids.push(format!("id-{row}"), row as u64).unwrap();
         }

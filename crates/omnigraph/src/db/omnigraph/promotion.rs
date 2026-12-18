@@ -53,59 +53,20 @@ pub(crate) async fn open_pinned_for_write(
     full_path: &str,
     entry: &DatasetEntry,
 ) -> Result<SnapshotHandle> {
-    resolve_pinned_for_write(db, full_path, entry)
-        .await
-        .map(SnapshotHandle::new)
-}
-
-async fn resolve_pinned_for_write(
-    db: &Omnigraph,
-    full_path: &str,
-    entry: &DatasetEntry,
-) -> Result<lance::Dataset> {
     let caches = db.read_caches();
-    let target = entry.published_dataset_version;
     let table_branch = entry.native_dataset_branch.as_deref();
-    let e_tag = entry.version_metadata.e_tag();
     let location = table_location(full_path, table_branch);
-    let dataset = match held_twin(db, entry).await {
-        Some(held) => held,
-        None => {
-            caches
-                .handles
-                .get_or_open(
-                    &entry.dataset_path,
-                    table_branch,
-                    target,
-                    e_tag,
-                    entry.version_metadata.staged_version(),
-                    entry.version_metadata.transaction_uuid(),
-                    entry.version_metadata.last_linear_version(),
-                    &location,
-                    Some(&caches.session),
-                    None,
-                )
-                .await?
-        }
-    };
-    Ok(dataset)
-}
-
-/// The pin's version when this process holds it in the read-handle cache;
-/// it costs no request.
-async fn held_twin(db: &Omnigraph, entry: &DatasetEntry) -> Option<lance::Dataset> {
-    let target = entry.published_dataset_version;
-    db.read_caches()
+    caches
         .handles
-        .get(
+        .get_or_open(
             &entry.dataset_path,
-            entry.native_dataset_branch.as_deref(),
-            target,
-            entry.version_metadata.staged_version(),
-            entry.version_metadata.e_tag(),
+            table_branch,
+            entry.published_dataset_version,
+            &entry.version_metadata,
+            &location,
+            Some(&caches.session),
+            None,
         )
         .await
-        .filter(|held| {
-            held.version().version == entry.version_metadata.staged_version().unwrap_or(target)
-        })
+        .map(SnapshotHandle::new)
 }

@@ -29,7 +29,7 @@ use omnigraph::Session;
 use omnigraph::db::{CleanupPolicyOptions, InitOptions, Omnigraph, ReadTarget, SnapshotId};
 use omnigraph::loader::LoadMode;
 use omnigraph::settings::SessionSettings;
-use omnigraph::storage::{ObjectStorageAdapter, StorageAdapter};
+use omnigraph::storage::{ObjectStorageAdapter, StorageAdapter, StorageError, StorageResult};
 
 use crate::fixtures::{
     MUTATION_QUERIES, TEST_DATA, TEST_SCHEMA, mixed_params, mutate_on, person_rows_target,
@@ -460,11 +460,10 @@ impl WriterKillStorage {
     pub fn killed_label(&self) -> Option<String> {
         self.killed_label.lock().unwrap().clone()
     }
-    fn gate(&self, op: &str, uri: &str, is_write: bool) -> omnigraph::error::Result<()> {
-        use omnigraph::error::OmniError;
+    fn gate(&self, op: &str, uri: &str, is_write: bool) -> StorageResult<()> {
         let marker = crate::harness::KILL_MARKER;
         if self.dead() {
-            return Err(OmniError::manifest(format!(
+            return Err(StorageError::Internal(format!(
                 "{marker}: post-mortem {op} {uri}"
             )));
         }
@@ -476,7 +475,7 @@ impl WriterKillStorage {
             if n == self.die_at {
                 self.dead.store(true, std::sync::atomic::Ordering::SeqCst);
                 *self.killed_label.lock().unwrap() = Some(format!("{op} {uri}"));
-                return Err(OmniError::manifest(format!(
+                return Err(StorageError::Internal(format!(
                     "{marker}: write #{n} {op} {uri}"
                 )));
             }
@@ -487,11 +486,11 @@ impl WriterKillStorage {
 
 #[async_trait::async_trait]
 impl StorageAdapter for WriterKillStorage {
-    async fn read_text(&self, uri: &str) -> omnigraph::error::Result<String> {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         self.gate("read_text", uri, false)?;
         self.inner.read_text(uri).await
     }
-    async fn read_text_if_exists(&self, uri: &str) -> omnigraph::error::Result<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         self.gate("read_text_if_exists", uri, false)?;
         self.inner.read_text_if_exists(uri).await
     }
@@ -499,49 +498,55 @@ impl StorageAdapter for WriterKillStorage {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.gate("read_text_if_exists_bounded", uri, false)?;
         self.inner.read_text_if_exists_bounded(uri, max_bytes).await
+    }
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        self.gate("read_text_versioned_if_exists_bounded", uri, false)?;
+        self.inner
+            .read_text_versioned_if_exists_bounded(uri, max_bytes)
+            .await
     }
     async fn read_bytes_if_exists_bounded(
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         self.gate("read_bytes_if_exists_bounded", uri, false)?;
         self.inner
             .read_bytes_if_exists_bounded(uri, max_bytes)
             .await
     }
-    async fn write_text(&self, uri: &str, contents: &str) -> omnigraph::error::Result<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         self.gate("write_text", uri, true)?;
         self.inner.write_text(uri, contents).await
     }
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> omnigraph::error::Result<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         self.gate("write_bytes", uri, true)?;
         self.inner.write_bytes(uri, contents).await
     }
-    async fn write_text_if_absent(
-        &self,
-        uri: &str,
-        contents: &str,
-    ) -> omnigraph::error::Result<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         self.gate("write_text_if_absent", uri, true)?;
         self.inner.write_text_if_absent(uri, contents).await
     }
-    async fn exists(&self, uri: &str) -> omnigraph::error::Result<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         self.gate("exists", uri, false)?;
         self.inner.exists(uri).await
     }
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> omnigraph::error::Result<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         self.gate("rename_text", from_uri, true)?;
         self.inner.rename_text(from_uri, to_uri).await
     }
-    async fn delete(&self, uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         self.gate("delete", uri, true)?;
         self.inner.delete(uri).await
     }
-    async fn list_dir(&self, dir_uri: &str) -> omnigraph::error::Result<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         self.gate("list_dir", dir_uri, false)?;
         self.inner.list_dir(dir_uri).await
     }
@@ -550,13 +555,13 @@ impl StorageAdapter for WriterKillStorage {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: omnigraph::storage::ListDirBounds,
-    ) -> omnigraph::error::Result<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         self.gate("list_dir_bounded", dir_uri, false)?;
         self.inner
             .list_dir_bounded(dir_uri, matching_suffix, bounds)
             .await
     }
-    async fn read_text_versioned(&self, uri: &str) -> omnigraph::error::Result<(String, String)> {
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
         self.gate("read_text_versioned", uri, false)?;
         self.inner.read_text_versioned(uri).await
     }
@@ -565,13 +570,13 @@ impl StorageAdapter for WriterKillStorage {
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.gate("write_text_if_match", uri, true)?;
         self.inner
             .write_text_if_match(uri, contents, expected_version)
             .await
     }
-    async fn delete_prefix(&self, prefix_uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         self.gate("delete_prefix", prefix_uri, true)?;
         self.inner.delete_prefix(prefix_uri).await
     }
@@ -607,7 +612,7 @@ impl WriterFaultStorage {
     pub fn injected(&self) -> usize {
         self.injected.load(std::sync::atomic::Ordering::SeqCst)
     }
-    fn roll(&self, op: &str, uri: &str) -> omnigraph::error::Result<()> {
+    fn roll(&self, op: &str, uri: &str) -> StorageResult<()> {
         if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
@@ -615,7 +620,7 @@ impl WriterFaultStorage {
         if draw < self.error_pct {
             self.injected
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            return Err(omnigraph::error::OmniError::manifest(format!(
+            return Err(StorageError::Internal(format!(
                 "{}: {op} {uri}",
                 crate::harness::FAULT_MARKER
             )));
@@ -626,11 +631,11 @@ impl WriterFaultStorage {
 
 #[async_trait::async_trait]
 impl StorageAdapter for WriterFaultStorage {
-    async fn read_text(&self, uri: &str) -> omnigraph::error::Result<String> {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         self.roll("read_text", uri)?;
         self.inner.read_text(uri).await
     }
-    async fn read_text_if_exists(&self, uri: &str) -> omnigraph::error::Result<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         self.roll("read_text_if_exists", uri)?;
         self.inner.read_text_if_exists(uri).await
     }
@@ -638,49 +643,55 @@ impl StorageAdapter for WriterFaultStorage {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.roll("read_text_if_exists_bounded", uri)?;
         self.inner.read_text_if_exists_bounded(uri, max_bytes).await
+    }
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        self.roll("read_text_versioned_if_exists_bounded", uri)?;
+        self.inner
+            .read_text_versioned_if_exists_bounded(uri, max_bytes)
+            .await
     }
     async fn read_bytes_if_exists_bounded(
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         self.roll("read_bytes_if_exists_bounded", uri)?;
         self.inner
             .read_bytes_if_exists_bounded(uri, max_bytes)
             .await
     }
-    async fn write_text(&self, uri: &str, contents: &str) -> omnigraph::error::Result<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         self.roll("write_text", uri)?;
         self.inner.write_text(uri, contents).await
     }
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> omnigraph::error::Result<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         self.roll("write_bytes", uri)?;
         self.inner.write_bytes(uri, contents).await
     }
-    async fn write_text_if_absent(
-        &self,
-        uri: &str,
-        contents: &str,
-    ) -> omnigraph::error::Result<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         self.roll("write_text_if_absent", uri)?;
         self.inner.write_text_if_absent(uri, contents).await
     }
-    async fn exists(&self, uri: &str) -> omnigraph::error::Result<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         self.roll("exists", uri)?;
         self.inner.exists(uri).await
     }
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> omnigraph::error::Result<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         self.roll("rename_text", from_uri)?;
         self.inner.rename_text(from_uri, to_uri).await
     }
-    async fn delete(&self, uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         self.roll("delete", uri)?;
         self.inner.delete(uri).await
     }
-    async fn list_dir(&self, dir_uri: &str) -> omnigraph::error::Result<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         self.roll("list_dir", dir_uri)?;
         self.inner.list_dir(dir_uri).await
     }
@@ -689,13 +700,13 @@ impl StorageAdapter for WriterFaultStorage {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: omnigraph::storage::ListDirBounds,
-    ) -> omnigraph::error::Result<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         self.roll("list_dir_bounded", dir_uri)?;
         self.inner
             .list_dir_bounded(dir_uri, matching_suffix, bounds)
             .await
     }
-    async fn read_text_versioned(&self, uri: &str) -> omnigraph::error::Result<(String, String)> {
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
         self.roll("read_text_versioned", uri)?;
         self.inner.read_text_versioned(uri).await
     }
@@ -704,13 +715,13 @@ impl StorageAdapter for WriterFaultStorage {
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.roll("write_text_if_match", uri)?;
         self.inner
             .write_text_if_match(uri, contents, expected_version)
             .await
     }
-    async fn delete_prefix(&self, prefix_uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         self.roll("delete_prefix", prefix_uri)?;
         self.inner.delete_prefix(prefix_uri).await
     }
@@ -1044,11 +1055,11 @@ impl ScheduledStorage {
 
 #[async_trait::async_trait]
 impl StorageAdapter for ScheduledStorage {
-    async fn read_text(&self, uri: &str) -> omnigraph::error::Result<String> {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         let _turn = self.sched.enter(self.actor);
         self.inner.read_text(uri).await
     }
-    async fn read_text_if_exists(&self, uri: &str) -> omnigraph::error::Result<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         let _turn = self.sched.enter(self.actor);
         self.inner.read_text_if_exists(uri).await
     }
@@ -1056,49 +1067,55 @@ impl StorageAdapter for ScheduledStorage {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         let _turn = self.sched.enter(self.actor);
         self.inner.read_text_if_exists_bounded(uri, max_bytes).await
+    }
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        let _turn = self.sched.enter(self.actor);
+        self.inner
+            .read_text_versioned_if_exists_bounded(uri, max_bytes)
+            .await
     }
     async fn read_bytes_if_exists_bounded(
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         let _turn = self.sched.enter(self.actor);
         self.inner
             .read_bytes_if_exists_bounded(uri, max_bytes)
             .await
     }
-    async fn write_text(&self, uri: &str, contents: &str) -> omnigraph::error::Result<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         let _turn = self.sched.enter(self.actor);
         self.inner.write_text(uri, contents).await
     }
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> omnigraph::error::Result<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         let _turn = self.sched.enter(self.actor);
         self.inner.write_bytes(uri, contents).await
     }
-    async fn write_text_if_absent(
-        &self,
-        uri: &str,
-        contents: &str,
-    ) -> omnigraph::error::Result<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         let _turn = self.sched.enter(self.actor);
         self.inner.write_text_if_absent(uri, contents).await
     }
-    async fn exists(&self, uri: &str) -> omnigraph::error::Result<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         let _turn = self.sched.enter(self.actor);
         self.inner.exists(uri).await
     }
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> omnigraph::error::Result<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         let _turn = self.sched.enter(self.actor);
         self.inner.rename_text(from_uri, to_uri).await
     }
-    async fn delete(&self, uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         let _turn = self.sched.enter(self.actor);
         self.inner.delete(uri).await
     }
-    async fn list_dir(&self, dir_uri: &str) -> omnigraph::error::Result<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         let _turn = self.sched.enter(self.actor);
         self.inner.list_dir(dir_uri).await
     }
@@ -1107,13 +1124,13 @@ impl StorageAdapter for ScheduledStorage {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: omnigraph::storage::ListDirBounds,
-    ) -> omnigraph::error::Result<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         let _turn = self.sched.enter(self.actor);
         self.inner
             .list_dir_bounded(dir_uri, matching_suffix, bounds)
             .await
     }
-    async fn read_text_versioned(&self, uri: &str) -> omnigraph::error::Result<(String, String)> {
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
         let _turn = self.sched.enter(self.actor);
         self.inner.read_text_versioned(uri).await
     }
@@ -1122,13 +1139,13 @@ impl StorageAdapter for ScheduledStorage {
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         let _turn = self.sched.enter(self.actor);
         self.inner
             .write_text_if_match(uri, contents, expected_version)
             .await
     }
-    async fn delete_prefix(&self, prefix_uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         let _turn = self.sched.enter(self.actor);
         self.inner.delete_prefix(prefix_uri).await
     }

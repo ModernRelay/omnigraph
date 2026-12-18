@@ -1106,49 +1106,6 @@ pub(crate) fn admit_point_queries(
         iterations: reads,
     })
 }
-/// Explicit CLI inputs are frozen by their supplied paths and need not live in a catalog.
-pub fn override_sources(
-    mut plan: PlannedGqt,
-    dataset: Option<&Path>,
-    queries: Option<&Path>,
-) -> Result<PlannedGqt, String> {
-    if let Some(path) = dataset {
-        plan.dataset = DatasetRecipe::Gqt {
-            source: read_source(path)?,
-        };
-        plan.definition.fixture = GqtFixture::Dataset {
-            path: path.to_path_buf(),
-        };
-    }
-    if let Some(path) = queries {
-        plan.queries = read_source(path)?;
-        plan.definition.workload.queries = path.to_path_buf();
-    }
-    let parsed = plan.queries.parse()?;
-    admit_one_point(&parsed)?;
-    plan.definition.protocol.deadline_seconds = Some(budget_seconds(parsed.runner.timeout_ms));
-    let dataset = match &plan.dataset {
-        DatasetRecipe::Gqt { source } => source.parse()?,
-        DatasetRecipe::Registered { preparation, .. } => preparation.parse()?,
-    };
-    plan.cache_condition = admit_point_queries(
-        &parsed,
-        &plan.definition.workload.measured_step,
-        plan.definition.environment.target,
-        plan.definition.protocol.reset,
-    )?;
-    plan.block = block_run(&parsed, plan.definition.workload.measured_step.ordinal);
-    plan.needs_indices = dataset.needs_indices || parsed.needs_indices;
-    plan.recipe_sha256 = recipe_hash(&plan.dataset)?;
-    plan.case_digest = typed_sha256(&plan.definition).map_err(|e| e.to_string())?;
-    plan.planned_sha256 = plan.planned_hash()?;
-    plan.revalidate()?;
-    if serde_json::to_vec(&plan).map_err(|e| e.to_string())?.len() > 256 * 1024 {
-        return Err("frozen inputs exceed 256 KiB protocol budget".into());
-    }
-    Ok(plan)
-}
-
 /// The read step kinds a served workload may contain anywhere in its program
 /// without further condition; `served_step_refusal` admits the writes.
 pub const SERVED_READ_KINDS: [StepKind; 4] = [

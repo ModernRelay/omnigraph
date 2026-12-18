@@ -164,10 +164,12 @@ the record.
 
 ## Execution and identity boundaries
 
-A scenario is one selected operation on a fixture. Groups select scenario
-IDs, while the config's explicit `run` list supplies default selections. The
-runner expands these into the existing validated-case representation before
-execution; legacy case/suite file readers remain supported. File paths and source text are resolved/frozen before workers start.
+A scenario is one selected operation on a fixture. `run NAME` resolves a
+scenario or suite in the catalog, even if a local file has the same name.
+With no name, the config's `run` list supplies the selection. Use
+[`run --config FILE`](../../benchmarks/README.md#configuration) for custom sources.
+The `case` and `suite` subcommands still read standalone files.
+The runner resolves paths and freezes source text before workers start.
 Workers receive bounded immutable text and never reread authored files.
 Selected ordinals must have matching exact echoes and cannot occur in loops.
 Generated selected loads must make one loader call. Prefix writes are refused,
@@ -355,8 +357,8 @@ run their different fixture recipes in separate invocations against matching
 provisioned graphs. The served environment is the run's: the receipt's backend
 and `--network-position` (`same-host` unless given; `same-region` or `remote`
 for another deployment). These declarations enter point identity and are never
-inferred from the client. Explicit `--dataset`/`--queries` pairs are embedded
-only and refuse `--server`.
+inferred from the client. Explicit pairs with `suite run --dataset … --queries …`
+are embedded only and refuse `--server`.
 
 The entire schema-less query program must be read-only, including loop bodies
 and verification suffixes, or write only unpublished commits: a mutation
@@ -946,8 +948,7 @@ scenario (commit, version, repetitions, min, p50, max, the measured step's
 Lance calls at p50, records put). When a run fails, the failure document
 carries the failing ref's completed runs, and the records put before it are
 printed first, per ref (the table, or one line per ref under `--json`), since
-they are already in the store. `--at` runs catalog scenarios only, never
-a legacy case file, and conflicts with `--archive` and `--product`.
+they are already in the store. `--at` conflicts with `--archive` and `--product`.
 
 `--catalog <dir | file>`, repeatable on `run`, `report`, `show`, `check`, `list`
 and `cache status`, reads several catalogs in one call (a directory means its
@@ -993,10 +994,9 @@ the planned hash, so every value is a point of its own. A workload that
 sweeps nothing serializes and hashes as it did, so no existing point id
 moved. The block's warmup and duration are `PlannedGqt.block`, a run setting
 outside both hashes. Repetitions come from `--repetitions`, else the entry,
-else the section, else the defaults. A route that plans one point (a legacy
-case file, its `--dataset` and `--queries` overrides, an explicit pair)
-refuses a workload that sweeps more than one value and names the catalog
-route.
+else the section, else the defaults. A standalone case file or explicit
+pair plans one point. A workload that sweeps more than one value requires a
+catalog scenario.
 
 The worker runs the block between the two protocol signals: `Ready` before
 the warmup's first statement and `Settled` once the last worker returned its

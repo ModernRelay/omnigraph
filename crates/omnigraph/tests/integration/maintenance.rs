@@ -3898,6 +3898,12 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
 
     db.branch_create("feature").await.unwrap();
     let feature_pin = helpers::pinned_version(&db, "feature", "node:Person").await;
+    let published = snapshot_main(&db)
+        .await
+        .unwrap()
+        .dataset("node:Person")
+        .unwrap()
+        .published_dataset_version;
     add_person_fragments(&db).await;
     assert_ne!(
         helpers::pinned_version(&db, "main", "node:Person").await,
@@ -3905,6 +3911,11 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
         "precondition: main advanced"
     );
 
+    // Put different data at exactly the lazy branch's logical counter.
+    // A matching linear version must never authorize deletion.
+    let foreign =
+        helpers::forge_linear_head_from_pin(&db, "main", "node:Person", published - 1).await;
+    assert_eq!(foreign, published);
     let person_uri = node_table_uri(&db, "Person").await;
     std::fs::remove_file(
         std::path::Path::new(&person_uri)
@@ -5487,12 +5498,6 @@ async fn collector_sweeps_the_pin_that_only_a_pruned_manifest_version_names() {
         plan.sweep.len(),
         "the cleanup row carries the would-remove count: {row:?}"
     );
-    let twin = snapshot_main(&db)
-        .await
-        .unwrap()
-        .dataset("node:Person")
-        .unwrap()
-        .published_dataset_version;
     let report = db.cleanup_plan(keep_one()).await.unwrap();
     let plan = main_plan(&report, "node:Person");
     assert!(
@@ -5501,10 +5506,9 @@ async fn collector_sweeps_the_pin_that_only_a_pruned_manifest_version_names() {
         plan.errors
     );
     assert!(
-        plan.roots.contains(&second) || plan.linear_roots.contains(&twin),
-        "the retained pin is a root by its copy or its twin: {:?} / {:?}",
-        plan.roots,
-        plan.linear_roots
+        plan.roots.contains(&second),
+        "the retained detached pin must remain a root: {:?}",
+        plan.roots
     );
     for plan in &report.tables {
         assert!(

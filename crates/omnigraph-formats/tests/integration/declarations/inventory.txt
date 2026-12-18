@@ -793,7 +793,7 @@ crates/omnigraph-cluster/src/types.rs#ClusterState [cluster.ledger]
 
 crates/omnigraph-cluster/src/types.rs#EmbeddingProviderConfig [cluster.deployment_bundle, cluster.ledger]
 #[serde(deny_unknown_fields)] struct EmbeddingProviderConfig {
-  #[serde(default, alias = "provider", skip_serializing_if = "Option::is_none")] kind: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] kind: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")] base_url: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")] model: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")] api_key: Option<String>,

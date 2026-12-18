@@ -29,8 +29,7 @@ works with a debug build; measurements require the qualified release build
 elsewhere, joins this one on the command line: `--catalog benchmarks --catalog
 /path/to/other`, repeatable on `run`, `report`, `show` and `list`; a name
 resolves in the first catalog that declares it. A catalog suite is a named
-list of scenario ids; the `suite` subcommand reads another file, a
-`*.suite-v1.yaml` of legacy cases, and is not this.
+list of scenario IDs. Use `suite run FILE` for a standalone suite YAML file.
 
 ## End-to-end workloads
 
@@ -77,10 +76,16 @@ for the command, receipt fields, cache semantics and evidence boundaries.
 ## Configuration
 
 One [version-2 YAML file](benchmarks.yaml) defines named scenarios. A scenario
-pairs a fixture with a workload and selects one measured operation. Groups
-select scenario IDs without duplicating their definitions. The `run` list is
-the explicit default selection: the repository selects only `local-fast`.
+pairs a fixture with a workload and selects one measured operation. Suites
+select scenario IDs without duplicating their definitions. With no name,
+`run` uses the catalog's `run` list. The repository selects only `local-fast`.
 Large histories and registered FinBench require explicit selection.
+
+`omnigraph-bench run NAME` always looks up a scenario or suite in the catalog,
+even when the working directory contains a file named `NAME`. To replace
+`run CASE.yaml` or its `--dataset` and `--queries` overrides, put the fixture
+and workload paths in a config and use `run --config FILE`. For a one-off
+[explicit pair](#run-locally), use `suite run` with both paths and a measured step.
 
 - `fixtures/*.gqt` contains schema, seed and preparation/history steps. A
   recipe ending in `--- optimize` is the optimized state of the store the
@@ -179,10 +184,6 @@ still ends the run nonzero, with the not-finished rows gathered so far in its
 failure document. A not-finished scenario with no completed repetition
 publishes no record; one with a verified prefix publishes it as a `censored`
 record in archive mode, as a failure would.
-
-The internal validated case remains one experiment. Legacy case/suite readers
-and explicit `suite run --dataset ... --queries ...` remain available for
-existing callers; the authored catalog needs no separate case or suite files.
 
 The echo includes the complete operation header and body, including branch
 selection. It excludes expectations and separate parameter sections; the full

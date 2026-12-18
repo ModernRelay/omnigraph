@@ -215,7 +215,17 @@ impl Graph {
             return ("401 Unauthorized", json!({"error": "unknown bearer token"}));
         };
         match (request.method.as_str(), path) {
-            ("GET", "/graphs/bench/schema") => ("200 OK", json!({"schema_source": SCHEMA})),
+            ("GET", "/graphs/bench/schema") => {
+                let names = omnigraph_compiler::SYSTEM_COLUMNS_V3;
+                (
+                    "200 OK",
+                    json!({
+                        "schema_source": SCHEMA,
+                        "system_columns": {"id": names.id, "src": names.src, "dst": names.dst},
+                        "catalogue_source": omnigraph_compiler::catalogue_declarations(),
+                    }),
+                )
+            }
             ("GET", "/graphs/bench/snapshot") => {
                 let dataset = |kind: &str, name: &String, rows: u64| {
                     json!({
@@ -253,12 +263,13 @@ impl Graph {
                     &self.rows,
                     request.body["query"].as_str().unwrap_or_default(),
                 ) {
-                    Ok(rows) => (
+                    Ok((columns, rows)) => (
                         "200 OK",
                         json!({
                             "query_name": request.body["name"],
                             "target": {"branch": request.body["branch"], "snapshot": null},
                             "row_count": rows.len(),
+                            "columns": columns,
                             "rows": rows,
                         }),
                     ),
@@ -331,7 +342,10 @@ impl Graph {
 /// The rows of `match { $v: Table [{ column: literal }] } return { ... }`,
 /// the one shape the provisioning count, the readback and these workloads
 /// ask: `count($v) as n`, or `$v.column` projections named `v.column`.
-fn select(rows: &BTreeMap<String, Vec<Value>>, source: &str) -> Result<Vec<Value>, String> {
+fn select(
+    rows: &BTreeMap<String, Vec<Value>>,
+    source: &str,
+) -> Result<(Vec<String>, Vec<Value>), String> {
     let shape = || format!("the stand-in does not answer `{source}`");
     let (_, rest) = source.split_once("match {").ok_or_else(shape)?;
     let (pattern, returned) = rest.split_once("return {").ok_or_else(shape)?;
@@ -361,23 +375,29 @@ fn select(rows: &BTreeMap<String, Vec<Value>>, source: &str) -> Result<Vec<Value
         .collect();
     let returned = returned.trim_end_matches(|c: char| c == '}' || c.is_whitespace());
     if returned.trim().starts_with("count(") {
-        return Ok(vec![json!({"n": matched.len()})]);
+        return Ok((vec!["n".to_string()], vec![json!({"n": matched.len()})]));
     }
     let reference = format!("${variable}.");
     let columns = returned
         .split(',')
         .map(|projected| projected.trim().strip_prefix(&reference).ok_or_else(shape))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(matched
+    let names: Vec<_> = columns
+        .iter()
+        .map(|column| format!("{variable}.{column}"))
+        .collect();
+    let rows = matched
         .into_iter()
         .map(|row| {
-            columns
+            names
                 .iter()
-                .map(|column| (format!("{variable}.{column}"), row[*column].clone()))
+                .cloned()
+                .zip(columns.iter().map(|column| row[*column].clone()))
                 .collect::<serde_json::Map<_, _>>()
                 .into()
         })
-        .collect())
+        .collect();
+    Ok((names, rows))
 }
 
 /// The stand-in listening on a loopback port: one thread per connection, each

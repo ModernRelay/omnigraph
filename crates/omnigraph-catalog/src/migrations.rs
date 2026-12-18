@@ -220,7 +220,14 @@ mod tests {
 
     #[test]
     fn unsupported_guard_accepts_only_the_current_stamp() {
-        assert!(stamp_for_system_columns(omnigraph_compiler::SYSTEM_COLUMNS_LEGACY).is_err());
+        assert!(
+            stamp_for_system_columns(omnigraph_compiler::SystemColumns {
+                id: "id",
+                src: "src",
+                dst: "dst",
+            })
+            .is_err()
+        );
         assert!(stamp_for_system_columns(omnigraph_compiler::SYSTEM_COLUMNS_META).is_err());
         assert_eq!(stamp_for_system_columns(SYSTEM_COLUMNS_V3).unwrap(), 20);
         for (stamp, release) in [

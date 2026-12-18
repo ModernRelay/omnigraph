@@ -119,22 +119,6 @@ fn the_budget_is_the_workloads_timeout_and_the_catalog_names_none() {
         "a fraction of a second rounds the budget up"
     );
 
-    let override_path = directory.path().join("workloads/tiny_read_quick.gqt");
-    std::fs::write(
-        &override_path,
-        std::fs::read_to_string(&workload)
-            .unwrap()
-            .replace("timeout_ms: 1500", "timeout_ms: 250"),
-    )
-    .unwrap();
-    let overridden =
-        crate::gqt_case::override_sources(plan.clone(), None, Some(&override_path)).unwrap();
-    assert_eq!(
-        overridden.definition.protocol.deadline_seconds,
-        Some(1),
-        "a queries override carries the budget of the workload the run executes"
-    );
-    overridden.revalidate().unwrap();
     let mut mismatched = plan.clone();
     mismatched.definition.protocol.deadline_seconds = Some(60);
     assert!(

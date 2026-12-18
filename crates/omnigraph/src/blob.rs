@@ -1491,21 +1491,9 @@ impl Omnigraph {
                 .open_lance_dataset(&resolved_cell.table_key)
                 .await?
         });
-        let actual_table_version = dataset.version().version;
-        // RFC 0067: a pending pin resolves to its staged version.
-        let pending_staged = entry.version_metadata.staged_version() == Some(actual_table_version);
-        if actual_table_version != expected_table_version && !pending_staged {
-            return Err(OmniError::blob_integrity(format!(
-                "selected dataset for {} type '{}' opened at Lance version {}, expected published dataset version {}",
-                entity_label(cell.entity),
-                cell.type_name,
-                actual_table_version,
-                expected_table_version
-            )));
-        }
         if entry.native_dataset_branch.is_some() {
             // A named Lance branch can be deleted and recreated at the same
-            // path and numeric version. Neither V6 graph entries nor Lance's
+            // path and numeric version. Neither the table counter nor Lance's
             // local manifest e-tag persist a branch-incarnation witness strong
             // enough to distinguish that ABA. Re-proving the effective current
             // graph head *after* the table open therefore covers both explicit
@@ -1605,11 +1593,7 @@ impl Omnigraph {
                 if live_cell.stable_table_id != resolved_cell.stable_table_id
                     || live_cell.table_incarnation_id != resolved_cell.table_incarnation_id
                     || live_cell.stable_property_id != resolved_cell.stable_property_id
-                    || live_entry.published_dataset_version != entry.published_dataset_version
-                    || live_entry.native_dataset_branch != entry.native_dataset_branch
-                    || !live_entry
-                        .version_metadata
-                        .same_read_witness(&entry.version_metadata)
+                    || !live_entry.same_physical_version(entry)
                 {
                     return Err(OmniError::manifest(format!(
                         "Blob property '{}.{}' has no persisted property-lifetime witness at the selected target",

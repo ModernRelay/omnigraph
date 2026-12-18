@@ -158,9 +158,7 @@ omnigraph index rebuild --kind full-text --target ./cluster-root \
   --graph knowledge --branch review --json
 ```
 
-`--kind` is required. The deprecated spelling `rebuild-full-text-indexes` still
-works for one release. Under a policy, the rebuild needs `maintain` on the
-selected branch.
+`--kind` is required. Under a policy, the rebuild needs `maintain` on the selected branch.
 
 The command fully replaces text-search indexes from current entities using the
 engine's default English analyzer, including already indexed entities. It builds

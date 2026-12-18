@@ -570,7 +570,10 @@ fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
                     || resource.embedding_profile.is_some()
                     || resource.external_blob_policy.is_some()
                 {
-                    return Err(refusal("invalid_state", "invalid applied policy bindings"));
+                    return Err(refusal(
+                        "invalid_state",
+                        "invalid applied policy bindings. Restore the cluster ledger from a trusted copy.",
+                    ));
                 }
             }
             ResourceKind::EmbeddingProvider(_) => {
@@ -582,7 +585,10 @@ fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
                     || resource.embedding_provider.is_some()
                     || resource.external_blob_policy.is_some()
                 {
-                    return Err(refusal("invalid_state", "invalid applied provider binding"));
+                    return Err(refusal(
+                        "invalid_state",
+                        "invalid applied provider binding. Restore the cluster ledger from a trusted copy.",
+                    ));
                 }
             }
             ResourceKind::Unknown => unreachable!("address was validated"),

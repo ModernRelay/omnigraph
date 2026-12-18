@@ -2,7 +2,6 @@
 //! Only the normalization input may contain holes. Staging, the judge and
 //! publication always see the original catalog schema and complete rows.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -11,9 +10,7 @@ use arrow_schema::{Schema, SchemaRef};
 use omnigraph_compiler::catalog::Catalog;
 use serde_json::Value;
 
-use super::{
-    LoadMode, RejectCollector, normalize_strict_json_rows, record_fault, rejected_node_id,
-};
+use super::{LoadMode, RejectCollector, normalize_json_rows, record_fault, rejected_node_id};
 use crate::db::omnigraph::schema_for_table_key;
 use crate::db::{Omnigraph, WriteTxn};
 use crate::error::{OmniError, Result};
@@ -161,11 +158,12 @@ impl Preparation<'_> {
     /// Type each skip candidate alone before admitting it to the batch. A
     /// missing required field is a record fault only if no matched row fills
     /// it. Keep original line numbers through both stages of rejection.
-    pub(super) async fn strict_batch(
+    pub(super) async fn json_batch(
         &self,
         table: &str,
         rows: Vec<Value>,
         lines: &[usize],
+        arrow_limit: Option<u64>,
         rejects: &mut RejectCollector,
         rejected_nodes: &mut RejectedNodes,
     ) -> Result<Option<RecordBatch>> {
@@ -173,13 +171,15 @@ impl Preparation<'_> {
         let schema = input_schema(catalog, table, self.mode)?;
         let skipping = rejects.skipping();
         let mut reject = |nodes: &mut RejectedNodes, row: &Value, line, reason: String| {
-            if !skipping {
-                return Err(OmniError::manifest(reason));
-            }
-            if let Some(name) = table.strip_prefix("node:")
-                && let Some(id) = rejected_node_id(catalog, name, row, self.write_budget)
-            {
-                nodes.0.entry((name.to_owned(), id)).or_insert(line);
+            if let Some(name) = table.strip_prefix("node:") {
+                nodes.record(
+                    catalog,
+                    name,
+                    row,
+                    row.get(catalog.system_columns.id).and_then(Value::as_str),
+                    line,
+                    self.write_budget,
+                );
             }
             rejects.reject(line, reason)
         };
@@ -207,21 +207,30 @@ impl Preparation<'_> {
                     original_lines.push(line);
                 }
             }
-            (accepted, Cow::Owned(original_lines))
+            (accepted, Some(original_lines))
         } else {
-            (rows, Cow::Borrowed(lines))
+            (rows, None)
         };
         if accepted.is_empty() {
             return Ok(None);
         }
-        let batch =
-            normalize_strict_json_rows(catalog, table, &accepted, &schema, self.write_budget)?;
+        let batch = normalize_json_rows(
+            catalog,
+            table,
+            &accepted,
+            &schema,
+            self.write_budget,
+            arrow_limit,
+        )?;
         let batch = self
             .resolve_omissions(
                 table,
                 batch,
                 |row, name| accepted[row].get(name).is_some(),
-                |row, reason| reject(rejected_nodes, &accepted[row], original_lines[row], reason),
+                |row, reason| match &original_lines {
+                    Some(lines) => reject(rejected_nodes, &accepted[row], lines[row], reason),
+                    None => Err(OmniError::manifest(reason)),
+                },
             )
             .await?;
         Ok((batch.num_rows() != 0).then_some(batch))
@@ -229,6 +238,21 @@ impl Preparation<'_> {
 }
 
 impl RejectedNodes {
+    pub(super) fn record(
+        &mut self,
+        catalog: &Catalog,
+        name: &str,
+        row: &Value,
+        explicit: Option<&str>,
+        line: usize,
+        budget: WriteBudget,
+    ) {
+        if let Some(id) = rejected_node_id(catalog, name, row, explicit, budget) {
+            let first = self.0.entry((name.to_string(), id)).or_insert(line);
+            *first = (*first).min(line);
+        }
+    }
+
     fn endpoint(&self, catalog: &Catalog, table: &str, row: &Value) -> Option<usize> {
         let edge = catalog.edge_types.get(table.strip_prefix("edge:")?)?;
         let columns = catalog.system_columns;

@@ -630,7 +630,7 @@ reader: ok
 
 #[test]
 fn a_route_that_plans_one_point_refuses_a_workload_swept_over_several_values() {
-    use crate::gqt_case::{explicit_pair_in_environment, load_with_root, override_sources};
+    use crate::gqt_case::{explicit_pair_in_environment, load_with_root};
     let directory = tempfile::tempdir().unwrap();
     let swept = short_catalog(directory.path())
         .plan_in("writers", &recorded_environment())
@@ -639,7 +639,6 @@ fn a_route_that_plans_one_point_refuses_a_workload_swept_over_several_values() {
     let workload = directory.path().join("workloads/writers.gqt");
     let refusals = [
         load_with_root(&config, swept.definition.clone(), directory.path()),
-        override_sources(swept.clone(), None, Some(&workload)),
         explicit_pair_in_environment(
             &directory.path().join("fixtures/chunks.gqt"),
             &workload,

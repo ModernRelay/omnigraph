@@ -32,7 +32,7 @@ edits.
 
 > **Remote checks.** Use `POST /graphs/{graph_id}/load/ndjson/check` for raw NDJSON
 > (the CLI route) or `POST /graphs/{graph_id}/load/check` for a JSON envelope.
-> Both routes only validate. Omit the `check` flag. Servers through 0.18.1 refuse
+> HTTP requests with a `check` flag are rejected. Servers through 0.18.1 refuse
 > these routes. Upgrade both ends and never fall back to a write route.
 > The 0.18.0 and 0.18.1 CLIs send `check=true` to a write route. Servers before
 > 0.18.0 can ignore it and **publish the batch**, even under HTTP contract `0.14`.
@@ -67,7 +67,8 @@ edits.
 > ids than that is refused and cannot be split. The strict NDJSON
 > input path also limits its request body and decoded Arrow memory to 32 MiB,
 > including `overwrite`; ordinary streamed overwrite can exceed the keyed
-> envelope. Check the selected transport's limits before splitting an import.
+> envelope. Every JSON load still caps each vector column at `write_max_bytes`,
+> even when all its cells are null.
 > A JSONL source over `load_source_max_bytes` (default 32 MiB) is refused from
 > its length before it is read or parsed, at every door (CLI file, HTTP load
 > and check routes, MCP `load`), as `resource_limit` `load_source_bytes`;
@@ -134,6 +135,10 @@ JSONL format:
 
 `data` holds user properties. Use `data.id` only for a declared property.
 `data.__id` is refused. Load and export use top-level `id` for identity.
+Use exact node ids in `from` and `to`. Imports never rewrite endpoints or
+accept padded numeric ids for numeric keys. All modes reject duplicate
+members, unknown fields and mistyped nullable values. Use explicit null to
+clear a nullable property.
 
 `Date` accepts integer day counts or calendar-date strings; a datetime string is
 refused. `DateTime` accepts integer millisecond counts or datetime strings; a

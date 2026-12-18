@@ -339,7 +339,7 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
             server.base_url
         ))
         .bearer_auth("live-deployment-token")
-        .json(&serde_json::json!({"params":{"name":"Alice"}}))
+        .json(&serde_json::json!({"expect_mutation": false, "params":{"name":"Alice"}}))
         .send()
         .unwrap()
         .error_for_status()
@@ -358,7 +358,7 @@ fn live_apply_changes_schema_queries_and_adds_graph_without_restart(storage_root
     let result: serde_json::Value = client
         .post(format!("{}/graphs/tools/queries/tools", server.base_url))
         .bearer_auth("live-deployment-token")
-        .json(&serde_json::json!({"params":{}}))
+        .json(&serde_json::json!({"expect_mutation": false, "params":{}}))
         .send()
         .unwrap()
         .error_for_status()
@@ -2038,7 +2038,16 @@ impl LiveBindingsFixture {
                 .arg("--json")
                 .timeout(std::time::Duration::from_secs(30)),
         );
-        assert!(stdout_string(&refused).contains(&missing), "{refused:?}");
+        // The credential reference is private to the server. The CLI
+        // reports the serving conflict and points to the server logs.
+        let body = parse_stdout_json(&refused);
+        assert_eq!(body["code"], "conflict", "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("server logs"),
+            "{body}"
+        );
+        assert!(!body.to_string().contains(&missing));
+        assert!(!String::from_utf8_lossy(&refused.stderr).contains(&missing));
         assert_eq!(
             fs::read(config_dir.join("__cluster/state.json")).unwrap(),
             ledger

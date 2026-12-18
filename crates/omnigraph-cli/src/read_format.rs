@@ -128,7 +128,7 @@ fn render_jsonl(output: &ReadOutput) -> Result<String> {
 
 fn render_csv(output: &ReadOutput) -> Result<String> {
     let rows = rows(output)?;
-    let columns = columns(output, &rows);
+    let columns = &output.columns;
     let mut lines = Vec::new();
     lines.push(
         columns
@@ -157,13 +157,13 @@ fn render_kv(output: &ReadOutput) -> Result<String> {
         return Ok(lines.join("\n"));
     }
 
-    let columns = columns(output, &rows);
+    let columns = &output.columns;
     for (idx, row) in rows.iter().enumerate() {
         if idx > 0 {
             lines.push(String::new());
         }
         lines.push(format!("row {}", idx + 1));
-        for column in &columns {
+        for column in columns {
             lines.push(format!(
                 "{}: {}",
                 column,
@@ -177,7 +177,7 @@ fn render_kv(output: &ReadOutput) -> Result<String> {
 fn render_table(output: &ReadOutput, options: &ReadRenderOptions) -> Result<String> {
     let mut lines = vec![header_line(output)];
     let rows = rows(output)?;
-    let columns = columns(output, &rows);
+    let columns = &output.columns;
 
     if columns.is_empty() {
         lines.push("(no rows)".to_string());
@@ -202,7 +202,7 @@ fn render_table(output: &ReadOutput, options: &ReadRenderOptions) -> Result<Stri
         })
         .collect::<Vec<_>>();
 
-    lines.push(render_table_line(&columns, &widths));
+    lines.push(render_table_line(columns, &widths));
     lines.push(
         widths
             .iter()
@@ -292,34 +292,11 @@ fn page_footer(output: &ReadOutput) -> String {
 }
 
 fn rows(output: &ReadOutput) -> Result<Vec<Map<String, Value>>> {
-    let parsed: Value = serde_json::from_str(output.rows.get())?;
-    Ok(parsed
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|row| match row {
-            Value::Object(map) => map.clone(),
-            other => {
-                let mut map = Map::new();
-                map.insert("value".to_string(), other.clone());
-                map
-            }
-        })
-        .collect())
-}
-
-fn columns(output: &ReadOutput, rows: &[Map<String, Value>]) -> Vec<String> {
-    if !output.columns.is_empty() {
-        return output.columns.clone();
+    let rows: Vec<Map<String, Value>> = serde_json::from_str(output.rows.get())?;
+    if rows.len() != output.row_count || (output.columns.is_empty() && !rows.is_empty()) {
+        color_eyre::eyre::bail!("read result does not match its row count or projection");
     }
-
-    let mut columns = rows
-        .iter()
-        .flat_map(|row| row.keys().cloned())
-        .collect::<Vec<_>>();
-    columns.sort();
-    columns.dedup();
-    columns
+    Ok(rows)
 }
 
 fn stringify_value(value: &Value) -> String {
@@ -570,21 +547,13 @@ rows[2]:
     }
 
     #[test]
-    fn render_falls_back_to_discovered_columns_for_legacy_payloads() {
+    fn read_rows_require_the_reported_count_and_projection() {
         let mut output = sample_output();
+        output.row_count += 1;
+        assert!(render_csv(&output).is_err());
+        output.row_count -= 1;
         output.columns.clear();
-
-        let rendered = render_read(
-            &output,
-            ReadOutputFormat::Csv,
-            &ReadRenderOptions {
-                max_column_width: 80,
-                cell_layout: TableCellLayout::Truncate,
-            },
-        )
-        .unwrap();
-
-        assert!(rendered.lines().next().unwrap().contains("age,name"));
+        assert!(render_csv(&output).is_err());
     }
 
     /// A null cell (its key omitted from the JSON row) and the stored string

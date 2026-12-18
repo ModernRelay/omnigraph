@@ -310,15 +310,10 @@ impl Omnigraph {
                 // lookup. A main-bound handle need not hold a fork's buffer.
                 let resolved = Box::pin(bound.commit_state(&id)).await?;
                 let (catalog, live) = self.load_accepted_view_with_schema_gate_held().await?;
-                let catalog = self
-                    .catalog_for_image_vintage(&resolved.snapshot, catalog)
+                // Validate a copy. Rebinding aliases in the actual image
+                // would change past fingerprints.
+                Self::bind_historical_catalog(&mut resolved.snapshot.clone(), &catalog, &live)
                     .await?;
-                // Run the normal historical admission on a copy. Rebinding
-                // aliases in the actual image would change past fingerprints.
-                resolved
-                    .snapshot
-                    .clone()
-                    .bind_catalog_aliases(&catalog, &live)?;
                 Ok(Cut {
                     coord: bound,
                     snapshot: resolved.snapshot,
@@ -430,20 +425,14 @@ impl Omnigraph {
     }
 }
 
-// An exact open suffices for a scan. Reuse also requires positive evidence
-// of this manifest or its linear twin. On stores without ETags the ordinary
-// witness check admits a pin, so check its recorded transaction explicitly.
+// Reuse requires positive evidence of the exact manifest. A linear pin
+// on a store without ETags still permits a scan.
 fn verify_pin(entry: &DatasetEntry, ds: &Dataset) -> Result<bool> {
     let metadata = &entry.version_metadata;
-    let matches = if metadata.e_tag().is_some() {
-        metadata.witnesses(ds)
-    } else if let Some(uuid) = metadata.transaction_uuid() {
-        crate::table_store::StagedTransactionIdentity::recorded_by(ds)
-            .is_some_and(|identity| identity.uuid == uuid)
-    } else {
+    if metadata.e_tag().is_none() && metadata.transaction_uuid().is_none() {
         return Ok(false);
-    };
-    if !matches {
+    }
+    if !metadata.witnesses(ds) {
         return Err(OmniError::manifest(
             "fingerprint table pin differs from its manifest",
         ));

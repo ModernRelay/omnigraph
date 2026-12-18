@@ -1313,12 +1313,9 @@ containers, simultaneous conversion copies, predicate/validation state or
 native scan buffers. Overwrite's bulk input retains its separate checks and is
 not subject to keyed aggregate row limits. See [writes.md](writes.md#keyed-writes).
 
-`load_graph_batch_as` is the strict graph-level NDJSON boundary. Each nonblank
-line is one logical node or edge envelope; duplicate members, physical fields,
-unknown properties, invalid values, and noncanonical supplied node IDs are
-rejected before effects. The older loader-compatible `load_as` parser and
-deprecated `ingest*` SDK shims share the transaction machinery but are not a
-second durability path. See [ingestion.md](ingestion.md).
+`load_graph_batch_as` reads one JSON object per nonblank line. `load_as`
+reads a stream of objects that can span lines. Both use the same record
+validator and batch builder for all modes. See [ingestion](ingestion.md).
 
 ## Validation
 

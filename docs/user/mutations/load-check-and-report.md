@@ -26,9 +26,10 @@ omnigraph load --mode replace --check --json --data people.jsonl --target standa
 For remote checks the updated CLI sends raw NDJSON to
 `POST /graphs/{graph_id}/load/ndjson/check`. For a JSON body with the NDJSON
 in its `data` field, use `POST /graphs/{graph_id}/load/check`. Both routes
-only validate. Omit `check` here. Even `false` cannot enable writes, and
-the server refuses a malformed boolean. Servers through 0.18.1 lack these
-routes and refuse the request. The CLI never falls back to a write route.
+only validate. Remove the `check` query parameter and JSON field from
+checks and writes alike. The server rejects either with `400 bad_request`,
+even when set to `false`. Servers through 0.18.1 lack the check routes and
+refuse those requests. The CLI never falls back to a write route.
 
 ```bash
 curl -fsS "$SERVER/graphs/knowledge/load/ndjson/check?mode=replace" \
@@ -38,11 +39,9 @@ curl -fsS "$SERVER/graphs/knowledge/load/ndjson/check?mode=replace" \
   --data-binary @people.jsonl
 ```
 
-For compatibility with older clients, servers since 0.18.0 still honor
-`check=true` in the query string of `POST /load/ndjson` and `"check": true`
-in the JSON body of `POST /load`. Never retry a check on either write route.
-
-In the MCP `load` tool, pass `check: true`.
+Preserve the `/check` suffix through proxies. Removing it can publish the
+batch. Never retry a check on either write route. In the MCP `load` tool,
+pass `check: true`.
 
 A check parses the source, types each record, resolves every key and edge
 endpoint against the branch, and judges the whole set against the schema

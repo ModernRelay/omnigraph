@@ -3,7 +3,7 @@ mod bench_cli;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -106,7 +106,7 @@ enum Command {
         #[command(subcommand)]
         command: DatasetCommand,
     },
-    /// Run a named scenario/suite, custom config selection, or a legacy case file.
+    /// Run a named scenario or suite, or the catalog's run list.
     Run(Box<RunArgs>),
     /// Print a store's run records of a scenario or suite as a series.
     Report {
@@ -135,18 +135,10 @@ enum Command {
 /// the size of its smallest variants.
 #[derive(Debug, clap::Args)]
 struct RunArgs {
-    /// Scenario/suite name; a legacy case YAML path is also accepted.
-    case: Option<PathBuf>,
-    /// Explicit config; paths in it resolve beside the YAML file.
-    #[arg(long, conflicts_with_all = ["dataset", "queries", "catalog"])]
-    config: Option<PathBuf>,
-    /// A catalog, repeatable: a benchmarks.yaml or the directory holding one; the name resolves in the first that declares it.
-    #[arg(long, value_name = "DIR|FILE", conflicts_with_all = ["dataset", "queries"])]
-    catalog: Vec<PathBuf>,
-    #[arg(long)]
-    dataset: Option<PathBuf>,
-    #[arg(long)]
-    queries: Option<PathBuf>,
+    /// Catalog scenario or suite name. Omit to use the catalog's run list.
+    name: Option<String>,
+    #[command(flatten)]
+    catalog: bench_cli::CatalogArgs,
     #[arg(long)]
     repetitions: Option<u32>,
     /// Warmup of a scenario's `--- concurrent measured` block, in place of its workload's `--- bench` value; the record carries the value used.
@@ -194,8 +186,6 @@ struct RunArgs {
     /// from an archive on a miss and put there); `<ref>=<path>` names it.
     #[arg(long = "at", requires = "store", conflicts_with = "archive")]
     at: Vec<String>,
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -768,11 +758,8 @@ async fn main() -> ExitCode {
         Command::Dataset { command } => run_dataset(command).await,
         Command::Run(args) => {
             let RunArgs {
-                case,
-                config,
+                name,
                 catalog,
-                dataset,
-                queries,
                 repetitions,
                 warmup_seconds,
                 duration_seconds,
@@ -787,8 +774,9 @@ async fn main() -> ExitCode {
                 backend,
                 product,
                 at,
-                json,
             } = *args;
+            let json = catalog.json;
+            let selector = name.as_deref();
             if store.is_some() && server_args.names_url() {
                 return bench_cli::failure(
                     vec![Diagnostic::error(
@@ -800,7 +788,7 @@ async fn main() -> ExitCode {
                 );
             }
             if server_args.server.as_ref().is_some_and(Option::is_none)
-                && case.as_deref().and_then(Path::to_str).is_some_and(is_url)
+                && selector.is_some_and(is_url)
             {
                 return bench_cli::failure(
                     vec![Diagnostic::error(
@@ -860,188 +848,49 @@ async fn main() -> ExitCode {
             let run_reset = store
                 .is_some()
                 .then_some(omnigraph_bench::case::ResetMode::Clone);
-            let legacy = if config.is_none() && catalog.is_empty() {
-                match case.as_deref().map(bench_cli::legacy_input).transpose() {
-                    Ok(legacy) => legacy.unwrap_or(false),
-                    Err(e) => return bench_cli::failure(e, json),
-                }
-            } else {
-                false
+            let catalog = match bench_cli::load_for(&catalog, selector) {
+                Ok(c) => c,
+                Err(e) => return bench_cli::failure(e, json),
             };
-            if legacy && (warmup_seconds.is_some() || duration_seconds.is_some()) {
-                return bench_cli::failure(
-                    vec![Diagnostic::error(
-                        "invalid_run_input",
-                        "$",
-                        "--warmup-seconds and --duration-seconds set the run of a catalog scenario's `--- concurrent measured` block; a legacy case has none",
-                    )],
-                    json,
-                );
-            }
-            if !legacy {
-                if dataset.is_some() || queries.is_some() {
-                    return bench_cli::failure(
-                        vec![Diagnostic::error(
-                            "legacy_case_required",
-                            "$",
-                            "source overrides require a legacy case YAML; use init for a custom config",
-                        )],
-                        json,
-                    );
-                }
-                let selector = match case.as_deref() {
-                    Some(path) => match path.to_str() {
-                        Some(name) => Some(name),
-                        None => {
-                            return bench_cli::failure(
-                                vec![Diagnostic::error(
-                                    "invalid_selector",
-                                    "$",
-                                    "scenario ID must be UTF-8",
-                                )],
-                                json,
-                            );
-                        }
-                    },
-                    None => None,
-                };
-                let catalog = match bench_cli::load_for(
-                    &bench_cli::CatalogArgs {
-                        config,
-                        catalog,
-                        json,
-                    },
-                    selector,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => return bench_cli::failure(e, json),
-                };
-                let environment = match (&served, store_environment) {
-                    (Some((input, position)), _) => omnigraph_bench::catalog::served_environment(
-                        input.receipt.backend.clone(),
-                        *position,
-                    ),
-                    (None, _) if server_product.is_some() => {
-                        omnigraph_bench::catalog::served_environment(
-                            backend.clone().unwrap_or_else(|| {
-                                omnigraph_bench::catalog::local_environment().backend
-                            }),
-                            omnigraph_bench::case::NetworkPosition::SameHost,
-                        )
-                    }
-                    (None, Some(environment)) => environment,
-                    (None, None) => omnigraph_bench::catalog::local_environment(),
-                };
-                let suite = match catalog
-                    .resolve_with(selector, repetitions, &environment, run_reset)
-                    .and_then(|suite| with_block_runs(suite, warmup_seconds, duration_seconds))
-                {
-                    Ok(s) => s,
-                    Err(e) => return bench_cli::failure(e, json),
-                };
-                if !at.is_empty() {
-                    let store = store.expect("--at requires --store");
-                    return run_at(
-                        suite,
-                        at,
-                        store,
-                        bases,
-                        backend,
-                        server_product,
-                        dataset_cache,
-                        no_build,
-                        fixtures,
-                        json,
+            let environment = match (&served, store_environment) {
+                (Some((input, position)), _) => omnigraph_bench::catalog::served_environment(
+                    input.receipt.backend.clone(),
+                    *position,
+                ),
+                (None, _) if server_product.is_some() => {
+                    omnigraph_bench::catalog::served_environment(
+                        backend.clone().unwrap_or_else(|| {
+                            omnigraph_bench::catalog::local_environment().backend
+                        }),
+                        omnigraph_bench::case::NetworkPosition::SameHost,
                     )
-                    .await;
                 }
-                return run_resolved_suite(
+                (None, Some(environment)) => environment,
+                (None, None) => omnigraph_bench::catalog::local_environment(),
+            };
+            let suite = match catalog
+                .resolve_with(selector, repetitions, &environment, run_reset)
+                .and_then(|suite| with_block_runs(suite, warmup_seconds, duration_seconds))
+            {
+                Ok(s) => s,
+                Err(e) => return bench_cli::failure(e, json),
+            };
+            if !at.is_empty() {
+                let store = store.expect("--at requires --store");
+                return run_at(
                     suite,
-                    None,
-                    RunOptions {
-                        dataset_cache: Some(dataset_cache),
-                        served: served.map(|(input, _)| input),
-                        no_build,
-                        fixture_bindings: fixtures,
-                        worker_executable: std::env::current_exe().ok(),
-                        local_route,
-                        store,
-                        bases,
-                        backend,
-                        product,
-                        server_product,
-                        ..Default::default()
-                    },
-                    archive,
+                    at,
+                    store,
+                    bases,
+                    backend,
+                    server_product,
+                    dataset_cache,
+                    no_build,
+                    fixtures,
                     json,
                 )
                 .await;
             }
-            if !at.is_empty() {
-                return bench_cli::failure(
-                    vec![Diagnostic::error(
-                        "invalid_run_input",
-                        "at",
-                        "--at runs a catalog scenario or suite, never a legacy case file",
-                    )],
-                    json,
-                );
-            }
-            let case = match path::absolute(case.expect("legacy route requires a path")) {
-                Ok(path) => path,
-                Err(e) => {
-                    return bench_cli::failure(
-                        vec![Diagnostic::error(
-                            "case_path_unreadable",
-                            "$",
-                            e.to_string(),
-                        )],
-                        json,
-                    );
-                }
-            };
-            let repetitions = repetitions.unwrap_or(1);
-            let mut loaded = match load_case(&case).into_result() {
-                Ok(c) => c,
-                Err(e) => return print_cli_failures(e, json),
-            };
-            if dataset.is_some() || queries.is_some() {
-                let plan = match loaded.gqt() {
-                    Ok(p) => p.clone(),
-                    Err(e) => {
-                        return print_cli_failure(
-                            Diagnostic::error("invalid_case", "case", e),
-                            json,
-                        );
-                    }
-                };
-                loaded = match omnigraph_bench::gqt_case::override_sources(
-                    plan,
-                    dataset.as_deref(),
-                    queries.as_deref(),
-                ) {
-                    Ok(p) => ValidatedCase::Gqt(p),
-                    Err(e) => {
-                        return print_cli_failure(
-                            Diagnostic::error("invalid_case", "sources", e),
-                            json,
-                        );
-                    }
-                }
-            }
-            let suite = ResolvedSuite {
-                definition: omnigraph_bench::SuiteV1 {
-                    version: 1,
-                    name: "command-line".into(),
-                    runs: Vec::new(),
-                },
-                suite_path: case.clone(),
-                runs: vec![ResolvedRun {
-                    case_path: case,
-                    repetitions,
-                    case: loaded,
-                }],
-            };
             run_resolved_suite(
                 suite,
                 None,

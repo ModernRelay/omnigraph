@@ -1140,14 +1140,20 @@ async fn empty_seed_and_unwritten_child_have_reproducible_dataset_identity() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("empty_dataset.gqt");
     std::fs::write(&source,"# issue: none\n# notes: Empty data with a lazy branch.\n--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n--- schema\nnode Item { key: String @key val: I64 }\n--- seed\n--- mutate\nbranch create \"child\" from main\n--- expect ok\n").unwrap();
-    let p = override_sources(plan("tiny-read"), Some(&source), None).unwrap();
+    let dataset = dataset_file(
+        &source,
+        None,
+        apfs_backend(),
+        crate::case::ResetMode::LocalClonefile,
+    )
+    .unwrap();
     let mut identities = Vec::new();
     for index in 0..2 {
         let active = directory.path().join(format!("active{index}"));
         let scratch = directory.path().join(format!("scratch{index}"));
         std::fs::create_dir(&scratch).unwrap();
         let (logical, _) = crate::dataset_worker::build_dataset(
-            &p.dataset_build_plan().unwrap(),
+            &dataset,
             active.to_str().unwrap(),
             &scratch,
             None,

@@ -140,6 +140,16 @@ pub(crate) async fn row_identity_plan(
     }))
 }
 
+/// A single run can decode even if its length disagrees with the fragment.
+/// Incomplete or non-inline stamps cannot prove that any row stayed unchanged.
+fn inline_stamps(meta: &Fragment) -> Option<RowDatasetVersionSequence> {
+    let RowDatasetVersionMeta::Inline(bytes) = meta.last_updated_at_version_meta.as_ref()? else {
+        return None;
+    };
+    let stamps = read_dataset_versions(bytes).ok()?;
+    (meta.physical_rows? as u64 == stamps.len()).then_some(stamps)
+}
+
 /// Append one fragment's live `(_rowid, _row_last_updated_at_version)` pairs,
 /// decoded from its inline metadata with the deletion vector applied; `false`
 /// when either sequence is unavailable or the interval exceeds its bounds.
@@ -152,19 +162,13 @@ async fn live_row_stamps(
     let Some(RowIdMeta::Inline(row_id_bytes)) = meta.row_id_meta.as_ref() else {
         return Ok(false);
     };
-    let Some(RowDatasetVersionMeta::Inline(stamp_bytes)) =
-        meta.last_updated_at_version_meta.as_ref()
-    else {
+    let Some(mut stamps) = inline_stamps(meta) else {
         return Ok(false);
     };
     let Ok(mut row_ids) = read_row_ids(&row_id_bytes[..]) else {
         return Ok(false);
     };
-    let Ok(mut stamps) = read_dataset_versions(&stamp_bytes[..]) else {
-        return Ok(false);
-    };
-    let physical_rows = meta.physical_rows.map(|rows| rows as u64);
-    if physical_rows != Some(row_ids.len()) || physical_rows != Some(stamps.len()) {
+    if row_ids.len() != stamps.len() {
         return Ok(false);
     }
     if meta.deletion_file.is_some() {
@@ -282,6 +286,25 @@ pub(crate) async fn verify_emit_agreement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_inline_stamps_can_prove_row_identity() {
+        use lance_table::rowids::version::write_dataset_versions;
+        let mut fragment = Fragment::new(7);
+        fragment.physical_rows = Some(5);
+        assert!(inline_stamps(&fragment).is_none());
+        fragment.last_updated_at_version_meta = Some(RowDatasetVersionMeta::Column);
+        assert!(inline_stamps(&fragment).is_none());
+        for count in [3, 6, 5] {
+            let sequence = RowDatasetVersionSequence::from_uniform_row_count(count, 42);
+            fragment.last_updated_at_version_meta = Some(RowDatasetVersionMeta::Inline(
+                write_dataset_versions(&sequence).into(),
+            ));
+            assert_eq!(inline_stamps(&fragment).is_some(), count == 5);
+        }
+        fragment.physical_rows = None;
+        assert!(inline_stamps(&fragment).is_none());
+    }
 
     #[test]
     fn stamp_budget_is_shared_and_duplicate_live_ids_fail_closed() {

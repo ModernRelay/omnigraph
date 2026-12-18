@@ -233,7 +233,9 @@ definition.
 1. A change to what a pin or a schema-contract row records is a manifest
    format change: it takes a stamp or contract version and the
    graph-storage checklist above.
-2. A new detached transaction kind needs its twin-replay surface guard first.
+2. Guard each new detached transaction kind with a test that reopens its
+   exact detached version and verifies the transaction UUID. A logical
+   version number cannot identify an alternative linear copy.
 3. Never infer missing lifetime identity from aliases.
 
 ### Lance

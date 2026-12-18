@@ -2,7 +2,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
-use omnigraph_bench::RUNNER_OUTPUT_VERSION;
 use omnigraph_bench::gqt_case::GqtFixture;
 use predicates::prelude::*;
 
@@ -598,56 +597,26 @@ fn missing_case_selector_fails_instead_of_running_the_full_suite() {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-fn legacy_run_accepts_case_files_without_restricting_the_filename() {
-    let cases = legacy_catalog().join("cases");
-    let original = cases.join("tiny-read.case-v1.yaml");
-    for name in ["tiny-read", "custom.case", "custom.YAML", "custom.YML"] {
-        let path = cases.join(name);
-        fs::copy(&original, &path).unwrap();
-        for input in [path.clone(), Path::new(".").join(name), PathBuf::from(name)] {
-            let output = Command::cargo_bin("omnigraph-bench")
-                .unwrap()
-                .current_dir(&cases)
-                .arg("run")
-                .arg(&input)
-                .arg("--json")
-                .output()
-                .unwrap();
-            assert!(!output.status.success());
-            let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(
-                result["runner_output_version"], RUNNER_OUTPUT_VERSION,
-                "{input:?}: {result}"
-            );
-            assert_eq!(result["error"]["code"], "release_build_required");
-            assert_eq!(result["error"]["case_id"], "tiny-read");
-            assert!(result["completed_runs"].as_array().unwrap().is_empty());
-        }
+fn run_refuses_case_paths_and_source_overrides() {
+    let path = benchmark_path("cases/tiny-read.case-v1.yaml");
+    for (args, code) in [
+        (vec![], "unknown_selection"),
+        (vec!["--dataset", "dataset.gqt"], "invalid_arguments"),
+        (vec!["--queries", "queries.gqt"], "invalid_arguments"),
+    ] {
+        let output = Command::cargo_bin("omnigraph-bench")
+            .unwrap()
+            .current_dir(repository_root())
+            .arg("run")
+            .arg(&path)
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["diagnostics"][0]["code"], code, "{result}");
     }
-    let config = repository_root().join("benchmarks/custom.example.yaml");
-    let output = Command::cargo_bin("omnigraph-bench")
-        .unwrap()
-        .current_dir(&cases)
-        .args(["run", "tiny-read", "--config"])
-        .arg(config)
-        .arg("--json")
-        .output()
-        .unwrap();
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(!output.status.success());
-    assert_eq!(result["diagnostics"][0]["code"], "unknown_selection");
-    let output = Command::cargo_bin("omnigraph-bench")
-        .unwrap()
-        .current_dir(&cases)
-        .args(["run", "./missing-case", "--json"])
-        .output()
-        .unwrap();
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(!output.status.success());
-    assert!(result.to_string().contains("missing-case"));
-    assert!(!result.to_string().contains("config_not_found"));
-    assert!(!result.to_string().contains("unknown_selection"));
 }
 
 #[test]
@@ -670,7 +639,10 @@ fn suite_run_refuses_debug_wall_clock_measurement_before_fixture_setup() {
     assert!(!output.status.success(), "{output:?}");
     let failure: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("runner failure JSON");
-    assert_eq!(failure["runner_output_version"], RUNNER_OUTPUT_VERSION);
+    assert_eq!(
+        failure["runner_output_version"],
+        omnigraph_bench::RUNNER_OUTPUT_VERSION
+    );
     assert_eq!(failure["suite"], "local-smoke");
     assert_eq!(failure["completed_runs"].as_array().unwrap().len(), 0);
     assert_eq!(failure["error"]["code"], "release_build_required");

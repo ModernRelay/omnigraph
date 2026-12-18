@@ -30,6 +30,27 @@ uncertain operations with the originating build. Quiesce writers, verify a
 backup of the entire root, and keep the source executables and operator home.
 For local credentials and journals see [operator configuration](../cli/targets.md#upgrade-from-the-old-format).
 
+## Rust compiler API
+
+If you use `omnigraph-compiler`, replace `error::NanoError` with
+`error::CompilerError`. Replace `SchemaIR::system_columns()` with
+`catalog.system_columns` after calling `build_catalog_from_ir(&ir)`.
+The compiler no longer exports `SYSTEM_COLUMNS_LEGACY`. Use
+`SYSTEM_COLUMNS_V3` for physical column names and `SYSTEM_COLUMNS_META`
+for query references such as `@id`. Bare `id`, `src` and `dst` name
+user properties. Replace `NodeType::key_property()` with
+`node.key.as_deref()` to read every property of a composite key in order.
+
+## Rust storage API
+
+The engine and control plane use the same `omnigraph_storage::StorageAdapter`.
+Custom adapters must return `StorageResult<T>` and implement
+`read_text_versioned_if_exists_bounded` with one bounded read of the value
+and its version. Forward the captured binding, I/O scope and read-through
+mount when wrapping an adapter. The engine re-exports the trait,
+`StorageResult` and `StorageError` in `omnigraph::storage`.
+Use `?` to convert a storage error to `OmniError` at the engine boundary.
+
 ## Full-text index upgrade
 
 On a graph this build can open, check each branch with [index status](index-status.md).
@@ -123,15 +144,21 @@ jq -c 'if has("id") then . elif (.data | has("id")) then .id = .data.id | del(.d
   graph.jsonl > graph-current.jsonl
 ```
 
-For an export with current identities, use the original `graph.jsonl` as the
-load input instead. Review the [batch format](../mutations/index.md) and the
-edited schema. With the new binary, initialize a **fresh** destination and
-verify the loaded graph.
+Check keyed ids against the destination schema. For example, a numeric key
+of `42` needs `"42"` as its id, and a Date key of `2024-01-01` needs `"19723"`
+(the day count). Composite keys use the full tuple. If ids change, update
+every affected edge endpoint by node type and recalculate or omit ids on
+keyed edges. Resolve any ambiguous references at the source. The loader
+never rewrites ids or endpoints.
+
+Review the [batch format](../mutations/index.md#bulk-loading) and edited
+schema. Initialize a fresh destination. Use the original `graph.jsonl` in
+both commands below if the export already has current identities.
 
 ```bash
 omnigraph init --schema schema.pg ./graph-new.omni
-omnigraph load --mode overwrite --data graph-current.jsonl \
-  --target ./graph-new.omni
+omnigraph load --check --mode overwrite --data graph-current.jsonl --target ./graph-new.omni
+omnigraph load --mode overwrite --data graph-current.jsonl --target ./graph-new.omni
 omnigraph snapshot --target ./graph-new.omni --json
 omnigraph schema show --target ./graph-new.omni
 ```
@@ -139,6 +166,14 @@ omnigraph schema show --target ./graph-new.omni
 Repeat with a separate destination for each branch. For a cluster-managed
 graph, create the destination through [cluster cutover](#cluster-cutover)
 and load through its server.
+
+## Rust loader API
+
+Replace `Session::ingest` and `ingest_as` with `load_as`. For files use
+`load_file_as`. Pass `Some("main")` as the base to fork a missing branch
+from main. With `None`, the destination must exist. Read counts from
+`LoadResult.nodes_loaded` and `edges_loaded`. In every mode, check for
+duplicate members, unknown fields and mistyped values before sending JSON.
 
 ## Verify before cutover
 

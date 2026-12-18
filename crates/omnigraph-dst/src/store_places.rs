@@ -107,7 +107,7 @@ pub static STORE_PLACES: &[StorePlaceEntry] = &[
     row!(Delete, "storage.delete", ["delete", "delete_prefix"], honors [Lose, Error, Delay], admitted []),
     row!(Rename, "storage.rename", ["rename_text"], honors [Lose, Error, Delay], admitted []),
     row!(Cas, "storage.cas", ["write_text_if_match"], honors [Error, Delay, Corrupt], admitted []),
-    row!(Get, "storage.get", ["read_text", "read_text_if_exists", "read_text_if_exists_bounded", "read_bytes_if_exists_bounded", "read_text_versioned"], honors [Error, Corrupt, Delay], admitted []),
+    row!(Get, "storage.get", ["read_text", "read_text_if_exists", "read_text_if_exists_bounded", "read_bytes_if_exists_bounded", "read_text_versioned", "read_text_versioned_if_exists_bounded"], honors [Error, Corrupt, Delay], admitted []),
     row!(List, "storage.list", ["list_dir", "list_dir_bounded"], honors [Error, Delay], admitted []),
 ];
 

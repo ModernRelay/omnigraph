@@ -19,7 +19,7 @@ use crate::graph_commit_id::is_valid_graph_commit_id;
 ///
 /// RFC 0067 reads the same pair from the transaction file name the manifest
 /// records (`{read_version}-{uuid}.txn`, pinned in `lance_surface_guards`),
-/// so identifying a pin's linear twin or following a chain of detached
+/// so checking a pin's transaction or following a chain of detached
 /// commits costs no request beyond the manifest itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedTransactionIdentity {

@@ -109,7 +109,6 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
         | Command::Index {
             command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
         }
-        | Command::RebuildFullTextIndexes(_)
         | Command::Cleanup(_) => Graph {
             direct_only: true,
             root: true,
@@ -207,7 +206,6 @@ pub(crate) fn admits_inline_s3_root(command: &Command) -> bool {
         } | Command::Optimize(_)
             | Command::Index { .. }
             | Command::Cleanup(_)
-            | Command::RebuildFullTextIndexes(_)
     )
 }
 
@@ -369,7 +367,6 @@ fn accepts_actor(command: &Command) -> bool {
         | Command::Index {
             command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
         }
-        | Command::RebuildFullTextIndexes(_)
         | Command::Mcp(_) => true,
         // A cluster graph's applied policy judges maintenance by this actor
         // (`maintain`, `reclaim`); a served optimize asserts it.
@@ -735,7 +732,6 @@ pub(crate) fn command_label(cmd: &Command) -> &'static str {
             IndexCommand::Rebuild(_) => "index rebuild",
             IndexCommand::Status(_) => "index status",
         },
-        Command::RebuildFullTextIndexes(_) => "rebuild-full-text-indexes",
         Command::Cleanup(_) => "cleanup",
         Command::Cluster { .. } => "cluster",
         Command::Organization { .. } => "organization",
@@ -805,7 +801,6 @@ mod tests {
         let cases: &[(&[&str], bool)] = &[
             (&["mutate", "-e", "q"], true),
             (&["load", "--data", "d.jsonl", "--mode", "append"], true),
-            (&["rebuild-full-text-indexes"], true),
             (&["index", "build"], true),
             (&["index", "rebuild", "--kind", "full-text"], true),
             (&["access"], true),
