@@ -29,19 +29,16 @@
 //! fails on any of them, so a recording the test refuses can still be checked.
 //!
 //! What one process stands for. Every owner of a universe lives in this one
-//! test process, and the catalog keeps the writer epochs a process holds in
-//! one process-wide registry (`WriterEpochHolders::of_process`), keyed by root
-//! and branch. So a successor's claim replaces its predecessor's entry: a
-//! deposed owner here publishes with NO held epoch, where a deposed owner in
-//! its own process would still hold its old one. The refusal the universes
-//! exercise is therefore the one a publish gets when the manifest's rows are
-//! not its own; the refusal of a stale held epoch that is still in the
-//! registry, and its withdrawal, are exercised by the catalog's own tests
-//! (`crates/omnigraph-catalog/src/tests.rs`, which build a second registry:
-//! `v17_a_process_holding_nothing_is_refused_and_a_refusal_clears_the_holder`
-//! for an unmanaged owner and
-//! `a_superseded_managed_owner_in_its_own_process_gives_up_its_epoch` for one
-//! under a cluster admission), not here. The engine has no seam that gives one handle its own registry.
+//! test process, and the engine keeps two things per process and graph root:
+//! the writer epochs the process holds (`WriterEpochHolders::of_process`) and
+//! the queue its writes wait in (`WriteQueueManager::for_root`). Both are keyed
+//! by the root's identity, which names the bucket. So the one simulated bucket
+//! answers to one name for each owner, and each owner opens the cluster under
+//! its own: its held epoch and its queue are its own, as they are for a
+//! process of its own. A deposed owner therefore still holds its old epoch
+//! when its successor claims, and one owner's claim can wait on the store
+//! while another owner's publication lands. Storage keys do not carry the
+//! bucket name, so every owner writes the same objects.
 //!
 //! What a seed fixes: the random draws, so which process is chosen at each
 //! step. It does not fix every byte (lock ids, timestamps and graph root names
@@ -73,7 +70,9 @@ use omnigraph::db::Omnigraph;
 use omnigraph::settings::SessionSettings;
 use omnigraph_cluster::{ClusterAdmission, ClusterAdmissionPurpose, acquire_cluster_admission};
 use omnigraph_dst::fixtures::{MUTATION_QUERIES, dst_seeds, mixed_params, mutate_main};
-use omnigraph_dst::lance_faults::hold_manifest_create;
+use omnigraph_dst::lance_faults::{
+    PausedManifestCreate, abandon_manifest_create, hold_manifest_create,
+};
 use omnigraph_dst::rand::SplitMix64;
 use omnigraph_storage::simulated_bucket::{Logged, Provider, SimulatedBucket, WriteLog};
 
@@ -101,6 +100,40 @@ struct Held {
     put: futures::future::BoxFuture<'static, object_store::Result<object_store::PutResult>>,
 }
 
+/// A claim whose `__manifest` create the store holds back while the claim waits: the process
+/// is out of [`Universe::owners`] until the claim ends.
+struct PausedClaim {
+    who: String,
+    release: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<(Owner, omnigraph::error::Result<u64>)>,
+    /// The fault, armed until the claim ends: only the first create is paused.
+    _armed: PausedManifestCreate,
+}
+
+/// How a claim ended: `Ok`, or the first line of its error and the refusal its type names
+/// ([`claim_refusal`]).
+type ClaimEnd = Result<(), (String, &'static str)>;
+
+/// The refusal a claim's error is, by its type and never its text: `in_doubt` (the outcome
+/// could not be confirmed), `fenced_read` (an attempt after a lost version read another
+/// epoch than the claim's first), `superseded` (the manifest records a later admission),
+/// `fenced`, or `other`.
+fn claim_refusal(error: omnigraph::error::OmniError) -> &'static str {
+    use omnigraph::error::{ManifestConflictDetails, OmniError};
+    if error.is_manifest_publish_in_doubt() {
+        return "in_doubt";
+    }
+    match error.into_completion_evidence().0 {
+        OmniError::Manifest(error) => match error.details {
+            Some(ManifestConflictDetails::WriterFenced { read: Some(_), .. }) => "fenced_read",
+            Some(ManifestConflictDetails::WriterFenced { .. }) => "fenced",
+            Some(ManifestConflictDetails::WriterAdmissionSuperseded { .. }) => "superseded",
+            _ => "other",
+        },
+        _ => "other",
+    }
+}
+
 /// One move of a directed universe: the same calls the random schedule makes, in an order
 /// the test chooses, to reach an interleaving the model's variants are about. A move names
 /// the outcome its universe is about, and an outcome that differs fails the test: a directed
@@ -126,6 +159,19 @@ enum Move {
     Land,
     /// The held request arrives and the bucket refuses it.
     LandRefused,
+    /// The claim's `__manifest` create is held back while the claim waits; the moves up to
+    /// the resume run in between.
+    ClaimPause(&'static str),
+    /// The paused create goes through, loses its version, and the claim loads again and
+    /// succeeds.
+    ClaimResume,
+    /// The paused create goes through, loses its version, and the claim's next load reads
+    /// another epoch than its first: refused, and the process stops as a serving process
+    /// does when its claim of `main` is refused.
+    ClaimResumeRefused,
+    /// The claim's create is answered with an error that says nothing, and the request stays
+    /// in flight: the claim ends in doubt, and the process stops as a serving process does.
+    ClaimInDoubt(&'static str),
 }
 
 /// The directed universes: a name and the moves. Each is one recording beside the seeded ones.
@@ -200,12 +246,59 @@ fn directed() -> Vec<(&'static str, Vec<Move>)> {
                 Publish("B"),
             ],
         ),
+        // A claim loses its version to a publish that carries the epoch the claim read: it
+        // loads again, reads the same epoch and succeeds. The publisher is the deposed owner,
+        // still the epoch holder until the claim lands.
+        (
+            "claim-retries",
+            vec![
+                Start { scoped: false },
+                Claim("A"),
+                Publish("A"),
+                LoseLease("A"),
+                Start { scoped: false },
+                ClaimPause("B"),
+                Publish("A"),
+                ClaimResume,
+                PublishFenced("A"),
+                Publish("B"),
+            ],
+        ),
+        // A claim loses its version to another claim: it loads again, reads another epoch
+        // than its first load read, and is refused. It never claims above an epoch it did
+        // not read first.
+        (
+            "claim-retry-refused",
+            vec![
+                Start { scoped: false },
+                LoseLease("A"),
+                Start { scoped: false },
+                ClaimPause("B"),
+                Claim("A"),
+                ClaimResumeRefused,
+                Publish("A"),
+            ],
+        ),
+        // A claim whose answer is lost: its process stops, its request lands later, and the
+        // successor claims above it.
+        (
+            "claim-in-doubt",
+            vec![
+                Start { scoped: false },
+                ClaimInDoubt("A"),
+                Start { scoped: false },
+                Land,
+                Claim("B"),
+                Publish("B"),
+            ],
+        ),
     ]
 }
 
 struct Universe {
     script: std::collections::VecDeque<Move>,
-    root: String,
+    /// The cluster root under each owner's name for the bucket, in the order owners start.
+    roots: Vec<String>,
     graph_uri: String,
     log: Arc<WriteLog>,
     rng: SplitMix64,
@@ -213,6 +306,7 @@ struct Universe {
     started: usize,
     held: Option<Held>,
     published: usize,
+    paused: Option<PausedClaim>,
     /// What the test refuses about this universe; judged after its recording is written.
     refused: Vec<String>,
 }
@@ -256,10 +350,12 @@ impl Universe {
     /// takeover waits out, which virtual time skips), then opens and binds the graph.
     async fn start(&mut self, scoped: Option<bool>) {
         let who = ["A", "B", "C"][self.started].to_string();
+        // This process's own name for the bucket: its own held epochs and write queue.
+        let root = self.roots[self.started].clone();
         self.started += 1;
         self.note(json!({"event": "start", "who": who}));
         tokio::time::pause();
-        let admitted = acquire_cluster_admission(&self.root, ClusterAdmissionPurpose::Serve).await;
+        let admitted = acquire_cluster_admission(&root, ClusterAdmissionPurpose::Serve).await;
         tokio::time::resume();
         let Ok(Some(admission)) = admitted else {
             self.note(json!({"event": "start_refused", "who": who}));
@@ -270,10 +366,13 @@ impl Universe {
             "lock_id": admission.lock_id(), "generation": admission.writer_generation(),
         }));
         let scoped = scoped.unwrap_or_else(|| self.rng.below(3) != 0);
+        let graph_uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "test")
+            .await
+            .unwrap();
         let opened = if scoped {
-            Omnigraph::open_with_io_scope(&self.graph_uri, admission.io_scope().unwrap()).await
+            Omnigraph::open_with_io_scope(&graph_uri, admission.io_scope().unwrap()).await
         } else {
-            Omnigraph::open(&self.graph_uri).await
+            Omnigraph::open(&graph_uri).await
         };
         let bound = match opened {
             Ok(db) => admission.bind_graph(db).await.ok(),
@@ -297,17 +396,90 @@ impl Universe {
         self.note(json!({"event": "claim_begin", "who": who}));
         let outcome = self.owners[at].session.claim_branch_writer("main").await;
         self.owners[at].claimed |= outcome.is_ok();
+        self.claim_ends(&who, outcome).map_err(|(error, _)| error)
+    }
+
+    fn claim_ends(&self, who: &str, outcome: omnigraph::error::Result<u64>) -> ClaimEnd {
         match outcome {
             Ok(epoch) => {
                 self.note(json!({"event": "claim_end", "who": who, "ok": true, "epoch": epoch}));
                 Ok(())
             }
             Err(error) => {
-                let error = first_line(&error.to_string());
-                self.note(json!({"event": "claim_end", "who": who, "ok": false, "error": error}));
-                Err(error)
+                let text = first_line(&error.to_string());
+                let refusal = claim_refusal(error);
+                self.note(json!({
+                    "event": "claim_end", "who": who, "ok": false, "error": text, "refusal": refusal,
+                }));
+                Err((text, refusal))
             }
         }
+    }
+
+    /// Start a claim and hold its `__manifest` create back while it waits. `true` when the
+    /// create is paused; a claim that ended without sending one is recorded as ended.
+    async fn claim_pause(&mut self, at: usize) -> bool {
+        let owner = self.owners.remove(at);
+        let who = owner.name.clone();
+        self.note(json!({"event": "claim_begin", "who": who}));
+        let mut armed = PausedManifestCreate::arm();
+        let mut task = tokio::task::spawn_local(async move {
+            let outcome = owner.session.claim_branch_writer("main").await;
+            (owner, outcome)
+        });
+        tokio::select! {
+            (key, release) = armed.paused() => {
+                self.note(json!({"event": "claim_paused", "who": who, "key": key.to_string()}));
+                self.paused = Some(PausedClaim { who, release, task, _armed: armed });
+                true
+            }
+            joined = &mut task => {
+                let (mut owner, outcome) = joined.expect("the claim task ends");
+                owner.claimed |= self.claim_ends(&who, outcome).is_ok();
+                self.owners.push(owner);
+                false
+            }
+        }
+    }
+
+    /// Let the paused create through and wait for the claim: how it ended, or `None` when
+    /// no claim is paused. The process is back in [`Self::owners`], last.
+    async fn claim_resume(&mut self) -> Option<ClaimEnd> {
+        let PausedClaim {
+            who,
+            release,
+            task,
+            _armed,
+        } = self.paused.take()?;
+        self.note(json!({"event": "claim_resumed", "who": who}));
+        let _ = release.send(());
+        let (mut owner, outcome) = task.await.expect("the claim task ends");
+        let ended = self.claim_ends(&who, outcome);
+        owner.claimed |= ended.is_ok();
+        self.owners.push(owner);
+        Some(ended)
+    }
+
+    /// A claim whose `__manifest` create is answered with an error that says nothing, with
+    /// the request left in flight: how the claim ended, and whether a request was left.
+    async fn claim_answer_lost(&mut self, at: usize) -> (ClaimEnd, bool) {
+        let who = self.owners[at].name.clone();
+        self.note(json!({"event": "claim_begin", "who": who}));
+        let (outcome, abandoned) =
+            abandon_manifest_create(self.owners[at].session.claim_branch_writer("main")).await;
+        let left = abandoned.is_some();
+        if let Some((key, put)) = abandoned {
+            let key = key.to_string();
+            self.note(json!({"event": "sender_stopped_waiting", "who": who, "key": key}));
+            self.held = Some(Held {
+                who: who.clone(),
+                key,
+                put,
+            });
+        }
+        let ended = self.claim_ends(&who, outcome);
+        self.owners[at].claimed |= ended.is_ok();
+        (ended, left)
     }
 
     fn publish_ends(&self, who: &str, outcome: &Outcome) {
@@ -482,6 +654,48 @@ impl Universe {
                 let answer = self.land_held().await;
                 self.expect(answer == Some(Ok(())), "the held request lands", &answer);
             }
+            Move::ClaimPause(who) => {
+                let Some(at) = self.owner(who) else { return };
+                let paused = self.claim_pause(at).await;
+                self.expect(paused, &format!("{who}'s claim create is paused"), paused);
+            }
+            Move::ClaimResume => {
+                let ended = self.claim_resume().await;
+                self.expect(
+                    ended == Some(Ok(())),
+                    "the claim loads again and succeeds",
+                    &ended,
+                );
+            }
+            Move::ClaimResumeRefused => {
+                let ended = self.claim_resume().await;
+                let refused = matches!(&ended, Some(Err((_, "fenced_read"))));
+                self.expect(
+                    refused,
+                    "the claim's next load reads another epoch and is refused",
+                    &ended,
+                );
+                if refused {
+                    // A serving process ends its startup when its claim of `main` is refused.
+                    // This API would take a new claim, which reads for itself.
+                    self.owners.pop();
+                }
+            }
+            Move::ClaimInDoubt(who) => {
+                let Some(at) = self.owner(who) else { return };
+                let (ended, left) = self.claim_answer_lost(at).await;
+                let in_doubt = left && matches!(&ended, Err((_, "in_doubt")));
+                self.expect(
+                    in_doubt,
+                    &format!("{who}'s claim ends in doubt with its request in flight"),
+                    (&ended, left),
+                );
+                if in_doubt {
+                    // A serving process ends its startup on a claim in doubt. This API would
+                    // take a new claim, which settles the one in doubt.
+                    self.owners.remove(at);
+                }
+            }
             Move::LandRefused => {
                 // The bucket's own refusal of a create on a version that exists, not any error.
                 let answer = self.land_held().await;
@@ -616,9 +830,19 @@ fn keeps_body(key: &str) -> bool {
 async fn universe(name: &str, seed: u64, script: Vec<Move>) -> (Vec<String>, Vec<String>) {
     let log = WriteLog::new(keeps_body);
     let bucket = SimulatedBucket::with_write_log(Provider::S3, log.clone());
+    // One bucket under a name for the setup and one for each owner (see the module comment).
     let bucket_name = format!("dst-writer-fence-{name}");
-    let _answering = bucket.answer_to(&[&bucket_name]).unwrap();
+    let owner_names: Vec<String> = (0..MAX_OWNERS)
+        .map(|owner| format!("{bucket_name}-{owner}"))
+        .collect();
+    let mut names = vec![bucket_name.as_str()];
+    names.extend(owner_names.iter().map(String::as_str));
+    let _answering = bucket.answer_to(&names).unwrap();
     let root = format!("s3://{bucket_name}/cluster");
+    let roots = owner_names
+        .iter()
+        .map(|name| format!("s3://{name}/cluster"))
+        .collect();
 
     // The cluster as an operator leaves it: applied, with a graph, and unlocked.
     crate::cluster_support::applied_unlocked_cluster(&root).await;
@@ -629,7 +853,7 @@ async fn universe(name: &str, seed: u64, script: Vec<Move>) -> (Vec<String>, Vec
     let directed = !script.is_empty();
     let mut universe = Universe {
         script: script.into(),
-        root,
+        roots,
         graph_uri,
         log: log.clone(),
         rng: SplitMix64(seed ^ 0x5752_4954_4552),
@@ -637,6 +861,7 @@ async fn universe(name: &str, seed: u64, script: Vec<Move>) -> (Vec<String>, Vec
         started: 0,
         held: None,
         published: 0,
+        paused: None,
         refused: Vec::new(),
     };
     universe.note(json!({"event": "serving_begins"}));

@@ -10,6 +10,9 @@ recording: writer-fence-stale-publish.jsonl
 recording: writer-fence-late-publish-refused.jsonl
 recording: writer-fence-late-publish-lands.jsonl
 recording: writer-fence-stale-claim.jsonl
+recording: writer-fence-claim-retries.jsonl
+recording: writer-fence-claim-retry-refused.jsonl
+recording: writer-fence-claim-in-doubt.jsonl
 # What makes a recording; a change to one runs the validation (tla.yml `paths:`).
 files: crates/omnigraph-dst/tests/integration/writer_fence_trace.rs
 files: crates/omnigraph-dst/tests/integration/main.rs

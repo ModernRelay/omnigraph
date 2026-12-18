@@ -90,7 +90,7 @@ code needs. Either way the two have to be compared again.
 
 | | |
 |---|---|
-| Source of runs | [`writer_fence_trace.rs`](../../crates/omnigraph-dst/tests/integration/writer_fence_trace.rs) in `omnigraph-dst`: seeded universes and a few directed ones that drive the real cluster lease, ledger stamp and writer epoch over one simulated bucket. A universe starts processes that take over a dead owner's lease, claim `main`, publish, send a publish and stop waiting for it, lose their lease and go on, and crash |
+| Source of runs | [`writer_fence_trace.rs`](../../crates/omnigraph-dst/tests/integration/writer_fence_trace.rs) in `omnigraph-dst`: seeded universes and a few directed ones that drive the real cluster lease, ledger stamp and writer epoch over one simulated bucket. A universe starts processes that take over a dead owner's lease, claim `main`, publish, send a publish and stop waiting for it, lose their lease and go on, and crash. The directed universes also hold a claim's create back while another owner publishes, and lose a claim's answer |
 | Recording | [`SimulatedBucket`'s `WriteLog`](../../crates/omnigraph-storage/src/simulated_bucket.rs): every way the bucket's objects changed, in order (a put of each mode, a completed multipart upload, a copy, a delete), each request the bucket refused, with how it was conditioned (a put: create, replace or blind; a copy: over what is there, or to an absent key) and whether it applied, and the bytes each write of `lock.json` and the ledger carried (a copy carries none: they are its source's). The order is the order of effect because one thread drives a universe; two threads writing one key could log in the other order. The universe adds a note for each step of a process, and afterwards reads the writer row of every `__manifest` version that landed: its epoch, its admission and the native ref it was written on. A row on another ref than main's gives main epoch 0 and no admission, as the code reads it, so a row that keeps its numbers and loses its authority is seen as a lowered epoch. No production code is involved |
 | Mapping | `<Model>/trace/map.py`: one function from a recording to observations of the model's trace spec, and the one place that says what an event of the code is in the model |
 | Trace spec | `<Model>/trace/<Model>Trace.tla` extends the model and adds seven ghost variables: what a reader of the store sees (the lock, the ledger, the head of `__manifest`), how the last request that took effect was conditioned, how many took effect, how many publishes of each process landed, and how many requests of each process are sent and not landed. It adds no step and no constraint |
@@ -130,8 +130,8 @@ universe still ends and is recorded. When the recorder fails after writing
 (a directed universe left its course, a writer row decreased), `check` still
 validates the recordings and then fails.
 
-Measured with a warm build on a dev box, on the default 16 seeds and 5
-directed universes: recording takes 7 s and validating takes 2 s. Each
+Measured with a warm build on a dev box, on the default 16 seeds and 8
+directed universes: recording takes about 10 s and validating takes 2 s. Each
 observation names the whole store and the requests in flight, so the checker
 keeps few states between two of them; before that the same fleet took 53 s.
 
@@ -161,7 +161,10 @@ What the validation of `WriterFence` observes, and what it does not:
 | The request a sender stopped waiting for: its key is the version after the head, and the request that arrives later is that one: the bucket logged a create on that key, once, applied or refused as the note says, and a refusal is the bucket's `AlreadyExists` on that key | notes of the universe against the bucket's log |
 | Every change of the ledger's admission stamp: generation and lock id, from the stamp serving begins with | the bucket's log |
 | Every `__manifest` version of `main` that landed: its number, its writer epoch row, its admission row, its writer | the log gives the version and order; the rows are read from each version afterwards; the writer is the call running, or the held request that arrives |
-| Process steps: a lease held, the graph bound, a claim answered with its epoch, a sender that stopped waiting, a crash, a publish refused by the fence | notes of the universe |
+| Process steps: a lease held, the graph bound, a claim answered with its epoch, a sender that stopped waiting, a crash, a publish refused by the fence. A process that begins a call is alive | notes of the universe |
+| A deposed owner that still holds its old epoch | each owner opens the cluster under its own name for the one bucket. The engine keys the epochs a process holds and the queue its writes wait in by the root's identity, which names the bucket, so each owner has its own of both, as a process of its own has. Storage keys do not carry the bucket name |
+| A claim that loses its version and loads again (`claim-retries`, `claim-retry-refused`) | a fault holds the claim's `__manifest` create back while the claim waits, and another owner's publication takes the version. When that publication carries the epoch the claim first read, the claim's second attempt succeeds. When it is another claim, the second load reads another epoch, the code refuses (`WriterFenced` with the epoch read) and the model's `ClaimRead` stops the process |
+| A claim whose answer is lost (`claim-in-doubt`) | a fault answers the claim's create, and each time the engine issues it again, with an error that says nothing, and keeps the first request in flight. The code returns the in-doubt error; the model's `GiveUp` stops the process with its request in flight. The request lands later and the successor claims above it |
 | That a claim or a publish call has not read the head when it begins | a note at the start of the call |
 
 | Not observed | Why |
@@ -169,9 +172,9 @@ What the validation of `WriterFence` observes, and what it does not:
 | Requests sent and not yet landed | the bucket answers a request when it receives it; only a held publish is sent earlier than it lands, and the validator finds the send |
 | Writes the store answered and did not apply | they change no state; they are among the unrecorded steps |
 | Beats, `superseded.json`, clean release, `force_unlock`, other ledger writes, other branches, table data | the model leaves them out (the header of `WriterFence.tla`). A ledger write that keeps the stamp (generation and lock id) is not an observation |
-| A claim that loses its version to another claim and loads again, and a stamp that loses the ledger | the model stops such a process when the retry reads another epoch (`first`), as the code refuses it (`ClaimIntent.read`). A universe runs one call of one process at a time, so no two claims race and no recording has the step; the catalog's own test of the retry covers the code. A claim refused because the manifest records a newer admission is recorded (`stale-claim`) and conforms: the model's `ClaimRead` is not enabled and the process stays bound |
-| A lock write whose answer is lost, a stamp read back, a claim in doubt | no universe has a fault on the lock or the ledger yet: the bucket delivers every request of `lock.json` and the ledger to its sender |
-| A deposed owner that still holds its old epoch in memory | every owner of a universe lives in one test process and the catalog keeps held epochs in one process-wide registry, so a successor's claim replaces its predecessor's entry. The mapping still says the predecessor holds its epoch until its publish is fenced, as a separate process would; the code under test refuses it with no held epoch. The catalog's own tests cover a second registry: `v17_a_process_holding_nothing_is_refused_and_a_refusal_clears_the_holder` for an unmanaged owner, and `a_superseded_managed_owner_in_its_own_process_gives_up_its_epoch` for an owner under a cluster admission that a later admission displaced |
+| A stamp that loses the ledger | the model stops such a process; no universe has a fault on the ledger |
+| A lock write whose answer is lost, a stamp read back | no universe has a fault on the lock or the ledger yet: the bucket delivers every request of `lock.json` and the ledger to its sender |
+| What a process does after a claim that is refused on a retry, or that ends in doubt | the model stops the process (`alive` false), as a serving process ends its startup when its claim of `main` fails (`claim_serving_main` propagates the error). The recorder drives `Session::claim_branch_writer`, which would take a new claim in the same process: a new claim reads for itself, and the in-doubt error says a new claim settles the one in doubt. The recorder stops driving the process there, so the recordings check the serving path. A process that claims again after either refusal is a behaviour of that API which the model does not have |
 | A publish by a process that never claimed | the model has no such step. The code allows it on a branch no one claimed; a serving process always claims first, and so does every universe here |
 | The lease keeper, the process's own fence timer and the storage fence of a scoped handle | the model's `Fenced` is optional. A handle opened with its admission's storage scope stops at its first write when the lease is lost, so only an unscoped handle reaches the manifest's checks, as the model's `leaseOnly` world assumes. Universes open both |
 
@@ -195,7 +198,9 @@ entry or for another reason than the version existing, a fenced process is
 said to have a request in flight, a publish lands and its call reports a
 failure, the starting `__manifest` version is written again, the ledger
 stamp changes its lock id at one generation, a serving interval holds
-nothing, a writer row is written on another native ref.
+nothing, a writer row is written on another native ref, a claim that lost
+its version and read another epoch claims above it, a process whose claim
+ended in doubt begins another call.
 `trace.py mutants` applies a change to the code, records, and requires `main`
 to reject at least one recording and the model's variant that describes the
 change (`noEpoch`, `noStamp`) to accept at least one of the rejected ones.

@@ -24,6 +24,17 @@ This file is the one place that says what an event of the code is in the model:
   lease_held, bound, claim_end, sender_stopped_waiting, crash
                               adm and pc, pc, held and pc, late, alive and crashes
 
+A process that begins a call is alive. Two refusals of a claim stop its process in the model,
+as they end the startup of a serving process, and are observed as `alive` false: a claim whose
+answer is lost (`sender_stopped_waiting` during a claim; the claim ends `in_doubt`), and a
+claim that lost its version and whose next load read another epoch than its first (`claim_end`
+with the refusal `fenced_read`). The recorder stops driving such a process. A claim refused
+because the manifest records a later admission (`superseded`) leaves its process bound.
+
+A claim whose create the store holds back while it waits (`claim_paused` to `claim_resumed`)
+has a request in flight, and other processes' calls run in between; the paused create reaches
+the bucket after the resume, applied or refused, and the claim's later writes are its retry.
+
 Every observation names the whole store (oLock, oLedger, oHead, oOp, oWrites, oPubs, oFlight),
 also one whose event wrote nothing. So the unrecorded steps between two observations cannot hold
 a write the bucket did not answer, nor a request the code did not send: a call that reports
@@ -170,6 +181,10 @@ def observations(lines):
     call = None       # the call running: "claim", "publish" or "held" (a held request arriving)
     before_call = 0   # the landed publishes of the caller when its publish call began
     waiting = None    # (who, key) of the request whose sender stopped waiting
+    waiting_claim = False  # whether that request is a claim's (it lands as no publish)
+    paused = {}       # who -> key of a claim's create the store holds back while the claim waits
+    suspended = []    # the calls a paused claim interrupts: (busy, call, before_call)
+    released = set()  # the processes whose paused create the store has let through
     arrived = None    # the held request that is arriving: None until the bucket logs it, then whether it applied
     landed = set()    # the `__manifest` versions (relative) written since serving began
     lock_version, generation, stamped_by = 1, ledger0, stamp0
@@ -204,10 +219,25 @@ def observations(lines):
                 busy, call = who, event[: -len("_begin")]
                 before_call = store["oPubs"][_proc(who)]
                 calling.add(_proc(who))
+                # A process that begins a call is alive.
                 if event == "publish_begin":
-                    emit({"pc": of(_proc(who), "claimed"), "ppc": of(_proc(who), "idle")})
+                    emit({"pc": of(_proc(who), "claimed"), "ppc": of(_proc(who), "idle"),
+                          "alive": of(_proc(who), True)})
                 elif _proc(who) not in claimed:
-                    emit({"pc": of(_proc(who), "bound")})
+                    emit({"pc": of(_proc(who), "bound"), "alive": of(_proc(who), True)})
+                else:
+                    emit({"alive": of(_proc(who), True)})
+            elif event == "claim_paused":
+                # ClaimPut: the claim's create is sent and the store holds it back. Other
+                # processes' calls run until the resume.
+                paused[who] = note["key"]
+                store["oFlight"][_proc(who)] = 1
+                emit({})
+                suspended.append((busy, call, before_call))
+                busy, call = None, None
+            elif event == "claim_resumed":
+                busy, call, before_call = suspended.pop()
+                released.add(who)  # the paused create reaches the bucket next
             elif event in ("publish_end", "claim_end"):
                 busy, call = None, None
                 calling.discard(_proc(who))
@@ -230,6 +260,11 @@ def observations(lines):
                         known[_proc(who)]["held"] = 0
                         state["held"] = of(_proc(who), 0)
                     emit(state)
+                elif event == "claim_end" and note.get("refusal") == "fenced_read":
+                    # The claim lost its version and its next load read another epoch than its
+                    # first: ClaimRead stops the process.
+                    dead.add(_proc(who))
+                    emit({"alive": of(_proc(who), False)})
                 else:
                     emit({})  # a refused claim: the process is between calls again, the store as it was
             elif event == "held_request_arrives":
@@ -261,12 +296,17 @@ def observations(lines):
                 if target != head0 + top:
                     raise Contradiction(f"{who} stopped waiting for a request on {note['key']} (version {target}); "
                                         f"the head its call read is version {head0 + top - 1}")
-                waiting = (who, note["key"])
+                waiting, waiting_claim = (who, note["key"]), call == "claim"
                 late, busy, call = late + 1, None, None
                 calling.discard(_proc(who))
                 # The request in flight is this process's: the model's sender is the recorded one.
                 store["oFlight"][_proc(who)] = 1
-                emit({"late": late})
+                if waiting_claim:
+                    # A claim in doubt ends the startup (GiveUp on a claim).
+                    dead.add(_proc(who))
+                    emit({"late": late, "alive": of(_proc(who), False)})
+                else:
+                    emit({"late": late})
             elif event == "crash":
                 crashes += 1
                 dead.add(_proc(who))
@@ -286,6 +326,15 @@ def observations(lines):
                 raise Contradiction(f"a `{write['method']}` of {key} is logged while the held request "
                                     f"(a create of {waiting[1]}) arrives")
             arrived = write["applied"]
+        if busy in released and paused.get(busy) == key and write["method"] == "create":
+            # The paused create reaches the bucket: it is no longer in flight. (Another
+            # process's publication may have taken the same key while it was held back.)
+            sender = busy
+            released.discard(sender)
+            del paused[sender]
+            store["oFlight"][_proc(sender)] = 0
+            if not write["applied"]:
+                emit({})  # it lost its version: the claim loads again
         if not write["applied"]:
             continue  # a request the store answered and did not apply changes no state
         if key.endswith("/__cluster/lock.json"):
@@ -331,7 +380,7 @@ def observations(lines):
                 raise Unmodelled(f"version {version} carries admission {admission}, not above {ledger0} at the start")
             top = version - head0 + 1
             took_effect(write["method"], key)
-            if call != "claim":
+            if call == "publish" or (call == "held" and not waiting_claim):
                 store["oPubs"][_proc(writer)] += 1
             store["oHead"] = {"ver": top, "ep": row["epoch"],
                               "ad": 0 if admission is None else admission - ledger0, "w": [_proc(writer), 0]}
@@ -587,6 +636,40 @@ def _row_of_another_ref(lines):
     return lines
 
 
+def _retried_claim_claims_above(lines):
+    """A claim that lost its version, and whose next load read another epoch than its first,
+    claims above the epoch it did not read first."""
+    at = next((i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "claim_end"
+               and line["note"].get("refusal") == "fenced_read"), None)
+    head = _manifest_write(lines[: at or 0]) if at else None
+    if head is None:
+        return None
+    lines = json.loads(json.dumps(lines))
+    who = lines[at]["note"]["who"]
+    generation = next(line["note"]["generation"] for line in lines
+                      if line.get("note", {}).get("event") == "lease_held" and line["note"]["who"] == who)
+    version = _version(lines[head]["write"]["key"])
+    epoch = next(line["rows"]["epoch"] for line in lines if "rows" in line and line["rows"]["version"] == version)
+    folder, _, file = lines[head]["write"]["key"].rpartition("/")
+    write = json.loads(json.dumps(lines[head]))
+    write["write"]["key"] = f"{folder}/{int(file[: -len('.manifest')]) - 1}.manifest"
+    lines[at]["note"] = {"event": "claim_end", "who": who, "ok": True, "epoch": epoch + 1}
+    return (lines[:at] + [write] + lines[at:]
+            + [{"rows": {"version": version + 1, "epoch": epoch + 1, "admission": generation, "native": None}}])
+
+
+def _acts_after_claim_in_doubt(lines):
+    """A process whose claim ended in doubt begins another call."""
+    at = next((i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "claim_end"
+               and line["note"].get("refusal") == "in_doubt"), None)
+    if at is None:
+        return None
+    who = lines[at]["note"]["who"]
+    again = [{"note": {"event": "claim_begin", "who": who}},
+             {"note": {"event": "claim_end", "who": who, "ok": False, "error": "refused", "refusal": "other"}}]
+    return lines[: at + 1] + again + lines[at + 1:]
+
+
 MUTATIONS = [
     ("stale-publish-lands", _stale_publish_lands, "noEpoch"),
     ("epoch-regresses", _epoch_regresses, None),
@@ -605,5 +688,7 @@ MUTATIONS = [
     ("stamp-changes-hands", _stamp_changes_hands, None),
     ("nothing-served", _nothing_served, None),
     ("row-of-another-ref", _row_of_another_ref, None),
+    ("retried-claim-claims-above", _retried_claim_claims_above, None),
+    ("acts-after-claim-in-doubt", _acts_after_claim_in_doubt, None),
 ]
 

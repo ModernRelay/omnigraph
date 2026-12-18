@@ -102,7 +102,7 @@ jobs:
     runs-on: ubuntu-latest
     # Cold budget: the uncached build of the dst test graph (see dst.yml).
     # Warm, the run is the recording (seconds) and its checks (a minute): sixteen
-    # seeds and the five directed universes.
+    # seeds and the eight directed universes.
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
