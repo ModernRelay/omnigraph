@@ -298,7 +298,13 @@ fn local_cli_end_to_end_init_load_read_change_read_flow() {
 
 #[test]
 fn local_cli_end_to_end_branch_change_merge_flow() {
-    let graph = SystemGraph::initialized();
+    // The file census exercises the full-text certificate. A key alone builds a BTREE.
+    let schema = fs::read_to_string(fixture("test.pg")).unwrap().replacen(
+        "name: String @key",
+        "name: String @key @index(fulltext)",
+        1,
+    );
+    let graph = SystemGraph::with_schema(&schema);
     graph_census::check(graph.path(), "init");
     load_fixture(graph.path());
     graph_census::check(graph.path(), "load");
