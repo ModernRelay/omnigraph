@@ -872,7 +872,9 @@ AppliedOnce ==
   \A b \in Branches : \A i, j \in 1..Len(truth[b]) : truth[b][i] = truth[b][j] => i = j
 
 \* contract: E4.  A writer never concludes "another writer won" for a commit of its own that
-\* landed.  This is the step before a duplicate.
+\* landed.  This is the step before a duplicate.  Not checked with ClientResend: there another
+\* writer may have landed the same request, the conclusion is then true, and the window settles
+\* the retry (RequestWindow).
 NoFalseConflict == ~falseLost
 
 \* contract: none.  Probes: each is expected to be violated, which shows its state is reachable.
