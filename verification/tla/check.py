@@ -88,18 +88,44 @@ TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TLC_JAVA_OPTS = "-XX:+UseParallelGC -Xmx10g"
 
 
+def blank_comments(text, line_comments):
+    """The text with every `(* *)` comment blanked (they nest), and every `\\*` comment too when
+    `line_comments`; lines are kept. Read as the checkers read it, left to right: a `(*` inside
+    a `\\*` comment or a string opens nothing, and neither does a `\\*` inside a block."""
+    out, at, depth = [], 0, 0
+    while at < len(text):
+        two = text[at:at + 2]
+        if depth:
+            depth += (two == "(*") - (two == "*)")
+            step = 2 if two in ("(*", "*)") else 1
+            out.append(re.sub(r"[^\n]", " ", text[at:at + step]))
+        elif two == "(*":
+            depth, step = 1, 2
+            out.append("  ")
+        elif two == "\\*":
+            step = (text.find("\n", at) if "\n" in text[at:] else len(text)) - at
+            out.append(" " * step if line_comments else text[at:at + step])
+        elif text[at] == '"':
+            end = text.find('"', at + 1)
+            line = text.find("\n", at)
+            # A string ends on its line; an unclosed quote is left for the checker to refuse.
+            step = end + 1 - at if end != -1 and (line == -1 or end < line) else 1
+            out.append(text[at:at + step])
+        else:
+            step = 1
+            out.append(text[at])
+        at += step
+    return "".join(out)
+
+
 def strip_comments(text):
     """A module or a configuration without its `(* *)` and `\\*` comments."""
-    return re.sub(r"\\\*.*", "", blank_blocks(text))
+    return blank_comments(text, True)
 
 
 def blank_blocks(text):
-    """The text with every `(* *)` comment blanked, innermost first (they nest), lines kept."""
-    inner = re.compile(r"\(\*(?:(?!\(\*|\*\)).)*\*\)", re.S)
-    while True:
-        text, count = inner.subn(lambda found: re.sub(r"[^\n]", " ", found.group(0)), text)
-        if not count:
-            return text
+    """The text with every `(* *)` comment blanked, lines and `\\*` comments kept."""
+    return blank_comments(text, False)
 
 
 def sections(text):
@@ -437,8 +463,13 @@ def promises(model, directory, configs):
             continue
         # One comment may stand above a run of one-line definitions (a table of probes). Only a
         # one-line definition shares it: a definition that continues on the next line has its own.
-        one_line = lambda i: (re.match(r"\w+(\(.*\))?\s*==.*\S", lines[i])
-                              and not (i + 1 < len(lines) and re.match(r"\s+\S", lines[i + 1])))
+        # One line: the next line that is neither blank nor a comment starts a definition or is a
+        # separator, so nothing continues this one.
+        def one_line(i):
+            if not re.match(r"\w+(\(.*\))?\s*==.*\S", lines[i]):
+                return False
+            rest = [line for line in lines[i + 1:] if line.strip() and not line.startswith("\\*")]
+            return not rest or bool(re.match(r"\w+(\(.*\))?\s*==|[-=]{4}", rest[0]))
         while one_line(at) and at > 0 and one_line(at - 1):
             at -= 1
         comment = []

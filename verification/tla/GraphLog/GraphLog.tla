@@ -51,7 +51,9 @@
    FixTombstone 2: GC overwrites a deleted entry with a tombstone at the same name.
    How a publisher settles a create whose answer it did not get (LossyAck).  It
    reads its position back, and two independent rules decide what it concludes
-   (both FALSE = the RFC as revised on 2026-12-15, before the digest):
+   (both FALSE = one reading of the RFC as revised on 2026-12-15, before the
+   digest: that revision says a tombstone is a conflict, and does not say how a
+   second put answered "already present" is settled):
    TombDigest         the tombstone keeps a digest of the entry it replaced, and the
                       read-back compares what is there, entry or tombstone, with
                       the digest of the object the publisher put: equal is success,
@@ -67,11 +69,18 @@
    MaxResends      how many times a client whose write got no answer (its writer
                    crashed or gave up) sends the same request again, with the same
                    identity, to any writer (0 = never).
-   RequestWindow   a writer that prepares a commit first looks for the request's
-                   identity in the branch's history and, when it is there, returns
-                   the first receipt and writes nothing.  The window here is the
-                   whole history: its bound, the request base and expiry are not
-                   modelled.
+   RequestWindow   what a writer that prepares a commit knows of the requests
+                   already applied.  When the request's identity is among them it
+                   returns a receipt and writes nothing, also when it is fenced.
+                   "history"    every commit of the branch (an idealization: the
+                                RFC does not yet say how a writer that opens the
+                                branch learns the identities below the covered
+                                position);
+                   "uncovered"  the commits above the covered position only, which
+                                is what the RFC's cold read fetches;
+                   "none"       nothing: no lookup.
+                   The bound of the window, the request base and expiry are not
+                   modelled, and the receipt is not compared with the first answer.
    EarlyExists     the store may answer a re-sent create "already present" while
                    the earlier copy is still in flight and the name still reads
                    absent (docs/dev/lance-fences.md, the conditional-request
@@ -105,6 +114,7 @@ CONSTANTS Probes
 \* (FALSE = check commit records only; used to ask whether the claim path needs the check).
 CONSTANTS FloorCheckClaims
 CONSTANTS TombDigest, SecondPutReadsBack, ClaimRereads, MaxResends, RequestWindow, EarlyExists
+ASSUME RequestWindow \in {"none", "uncovered", "history"}
 
 \* ------------------------------------------------------------ helpers
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
@@ -119,7 +129,7 @@ VARIABLES log, ctl, net, clk, landTick,
           wSt, wEp, wOp, wReq, wRep, wTry, wRetry, wSeq,
           crSt, crM, crCur, crAcc, crMin, crLen, crNum, returned,
           fSt, fList, fNum, fS, fHist, fMEp, fMHd, fReg,
-          kS, kHist, kMEp, kMHd, kReg, kFirst, kNeed, fStale,
+          kS, kHist, kMEp, kMHd, kReg, kFirst, kNeed, fEnd,
           gcSt, gcBound, gcRuns
 
 storeV  == <<log, ctl, net, clk, landTick>>
@@ -129,7 +139,7 @@ cntV    == <<nCommit, nFlush, nRaise>>
 wV      == <<wSt, wEp, wOp, wReq, wRep, wTry, wRetry, wSeq>>
 crV     == <<crSt, crM, crCur, crAcc, crMin, crLen, crNum, returned>>
 fV      == <<fSt, fList, fNum, fS, fHist, fMEp, fMHd, fReg,
-             kS, kHist, kMEp, kMHd, kReg, kFirst, kNeed, fStale>>
+             kS, kHist, kMEp, kMHd, kReg, kFirst, kNeed, fEnd>>
 gcV     == <<gcSt, gcBound, gcRuns>>
 vars    == <<storeV, ghostV, cntV, wV, crV, fV, gcV>>
 
@@ -154,11 +164,13 @@ TombOf(e) == IF TombDigest
 \*   t   what the request is: "put" (an entry), "casclaim" or "casraise" (a write of `ctl`)
 \*   bt  the clock when a create was prepared
 \*   re  which sending of the same create this is (0 the first)
+\*   cs  which sending of the request by its client this create serves (0 the first), so a
+\*       request sent again is a second request, also to the same writer at the same position
 \*   br, ep, fl  the branch, the new epoch and the new floor of a CAS
-NoWhat == [t |-> "none", br |-> RB, ep |-> 0, fl |-> 0, bt |-> 0, re |-> 0]
+NoWhat == [t |-> "none", br |-> RB, ep |-> 0, fl |-> 0, bt |-> 0, re |-> 0, cs |-> 0]
 NoReq == Req("none", NoWriter, NoWhat, <<0, 0>>, NoOld, NoOld)
 \* A writer creates the entry e at key k.
-LogCreate(w, k, e) == CreateReq(w, [NoWhat EXCEPT !.t = "put", !.bt = clk], k, e)
+LogCreate(w, cs, k, e) == CreateReq(w, [NoWhat EXCEPT !.t = "put", !.bt = clk, !.cs = cs], k, e)
 \* A writer replaces `ctl` as it read it by `new`.
 CtlName == "ctl"
 CtlObj == (CtlName :> ctl)
@@ -252,8 +264,8 @@ Init ==
   /\ kMHd = [f \in Refreshers |-> 1]
   /\ kReg = [f \in Refreshers |-> FALSE]
   /\ kFirst = [f \in Refreshers |-> 0]
-  /\ kNeed = [f \in Refreshers |-> 0]
-  /\ fStale = [f \in Refreshers |-> FALSE]
+  /\ kNeed = [f \in Refreshers |-> {}]
+  /\ fEnd = [f \in Refreshers |-> "none"]
   /\ gcSt = [g \in Gcs |-> "idle"]
   /\ gcBound = [g \in Gcs |-> 0]
   /\ gcRuns = [g \in Gcs |-> 0]
@@ -266,6 +278,13 @@ Mk(can, fenced, req) == [can |-> can, fenced |-> fenced, dup |-> FALSE, req |-> 
 NoPlan == Mk(FALSE, FALSE, NoReq)
 DupPlan == [NoPlan EXCEPT !.dup = TRUE]
 InHist(b, id) == LET f == StoreFold(b) IN f.ok /\ \E i \in 1..Len(f.f) : f.f[i] = id
+AboveCov(b, id) == \E k \in ValidNames : /\ k[2] > NewestE.bm[b].cov /\ ~IsTomb(log[k])
+                                           /\ log[k].rec.kind = "commit" /\ log[k].rec.br = b
+                                           /\ log[k].rec.id = id
+\* The request is one the writer knows to be applied already (RequestWindow).
+Applied(b, id) == CASE RequestWindow = "history"   -> InHist(b, id)
+                    [] RequestWindow = "uncovered" -> AboveCov(b, id)
+                    [] OTHER -> FALSE
 
 Plan(w, op) ==
   LET E == NewestE
@@ -277,8 +296,9 @@ Plan(w, op) ==
       room == n + 1 <= MaxPos
   IN
   IF op.kind = "commit" THEN
-    IF mine < adm THEN Mk(FALSE, TRUE, NoReq)
-    ELSE IF RequestWindow /\ InHist(b, op.id) THEN DupPlan
+    \* The lookup comes first: a fenced writer still answers a request it finds applied.
+    IF Applied(b, op.id) THEN DupPlan
+    ELSE IF mine < adm THEN Mk(FALSE, TRUE, NoReq)
     ELSE
       LET cnt == bmb.cnt + 1
           isSnap == (cnt % SnapEvery = 0)
@@ -289,7 +309,7 @@ Plan(w, op) ==
                     snap |-> IF isSnap THEN n + 1 ELSE bmb.snap,
                     cov |-> bmb.cov, ep |-> bmb.ep]]
       IN IF room /\ fold.ok
-         THEN Mk(TRUE, FALSE, LogCreate(w, <<NS(mine), n + 1>>,
+         THEN Mk(TRUE, FALSE, LogCreate(w, op.sent, <<NS(mine), n + 1>>,
                                         Entry(rec, nbm, E.fl)))
          ELSE NoPlan
   ELSE IF op.kind = "claim" THEN
@@ -301,14 +321,14 @@ Plan(w, op) ==
                                          [ctl EXCEPT !.ver = @ + 1, !.ep[b] = adm + 1], adm + 1, 0))
          ELSE LET rec == Rec("claim", b, adm, op.id, 0, FALSE, <<>>, adm + 1, 0)
                   nbm == [E.bm EXCEPT ![b] = [bmb EXCEPT !.ep = adm + 1]]
-              IN IF room THEN Mk(TRUE, FALSE, LogCreate(w, <<NS(adm), n + 1>>,
+              IN IF room THEN Mk(TRUE, FALSE, LogCreate(w, op.sent, <<NS(adm), n + 1>>,
                                                          Entry(rec, nbm, E.fl)))
                  ELSE NoPlan
   ELSE IF op.kind = "flush" THEN
     IF bmb.head > bmb.cov /\ room
     THEN LET rec == Rec("ckpt", b, 0, op.id, 0, FALSE, <<>>, 0, bmb.head)
              nbm == [E.bm EXCEPT ![b] = [bmb EXCEPT !.cov = bmb.head]]
-         IN Mk(TRUE, FALSE, LogCreate(w, <<NS(adm), n + 1>>, Entry(rec, nbm, E.fl)))
+         IN Mk(TRUE, FALSE, LogCreate(w, op.sent, <<NS(adm), n + 1>>, Entry(rec, nbm, E.fl)))
     ELSE NoPlan
   ELSE \* raise
     IF FixCas THEN
@@ -318,7 +338,7 @@ Plan(w, op) ==
       ELSE NoPlan
     ELSE IF FixFloorLog /\ BmW(E.bm) > E.fl /\ room
     THEN LET rec == Rec("floor", b, 0, op.id, 0, FALSE, <<>>, 0, BmW(E.bm))
-         IN Mk(TRUE, FALSE, LogCreate(w, <<NS(adm), n + 1>>,
+         IN Mk(TRUE, FALSE, LogCreate(w, op.sent, <<NS(adm), n + 1>>,
                                       Entry(rec, E.bm, BmW(E.bm))))
     ELSE NoPlan
 
@@ -349,7 +369,12 @@ Begin(w, op, fresh) ==
   IN \/ /\ pl.fenced
         /\ wEp' = [wEp EXCEPT ![w][b] = 0]
         /\ wSeq' = seq
-        /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wSt, wOp, wReq,
+        \* A request sent again and refused counts as one sending: its client may send it again
+        \* only while sendings are left.
+        /\ pending' = IF fresh THEN pending
+                      ELSE {x \in pending : x.id # op.id}
+                             \cup (IF op.sent < MaxResends THEN {[id |-> op.id, sent |-> op.sent]} ELSE {})
+        /\ UNCHANGED <<storeV, ghostButPending, cntV, crV, fV, gcV, wSt, wOp, wReq,
                        wRep, wTry, wRetry>>
      \/ /\ pl.dup
         /\ acked' = acked \cup {Receipt(b, op.id)}
@@ -421,7 +446,10 @@ LandPut(req) ==
       valid == free /\ p = nw + 1 /\ NameValid(k)
       late == r.kind = "commit" /\ r.ep < gEpoch[r.br]
       post == Probes /\ gEpoch[r.br] >= 1 /\ deleted
-      rep == IF free THEN [st |-> "ok", late |-> late, valid |-> (Probes /\ valid), post |-> post]
+      \* `valid` (the create landed as the next entry) is kept for a claim always, for the rest
+      \* only with Probes.
+      rep == IF free THEN [st |-> "ok", late |-> late,
+                           valid |-> ((Probes \/ r.kind = "claim") /\ valid), post |-> post]
              ELSE [NoRep EXCEPT !.st = "exists"]
       waiting == wSt[req.from] = "Waiting" /\ wReq[req.from] = req
   IN
@@ -490,8 +518,10 @@ AckOK(req) ==
              /\ (r.kind # "commit" \/ E.bm[r.br].ep <= r.ep)
              /\ (r.kind # "claim" \/ E.bm[r.br].ep <= r.new))
 
+\* "Replied": the answer of the store arrived.  "Known": the writer read its position back and
+\* decided; that decision is not an answer that can be lost again (Timeout).
 HandleReply(w) ==
-  /\ wSt[w] = "Replied"
+  /\ wSt[w] \in {"Replied", "Known"}
   /\ LET rep == wRep[w]  req == wReq[w]  r == req.val.rec  op == wOp[w] IN
      IF rep.st = "exists" /\ req.op = "create" /\ req.what.re > 0 /\ SecondPutReadsBack THEN
         \* a second put answered "already present": the first may be what is there.  Read it.
@@ -520,7 +550,7 @@ HandleReply(w) ==
         /\ ackedClaims' = IF op.kind = "claim"
                           THEN ackedClaims \cup {[br |-> op.br, new |->
                                   IF req.op = "create" THEN r.new ELSE req.what.ep, w |-> w,
-                                  base |-> op.base]}
+                                  base |-> op.base, valid |-> rep.valid]}
                           ELSE ackedClaims
         /\ wEp' = IF op.kind = "claim"
                   THEN [wEp EXCEPT ![w][op.br] = IF req.op = "create" THEN r.new ELSE req.what.ep]
@@ -530,7 +560,10 @@ HandleReply(w) ==
                        holeTry, holeAfter, zombieLanded, refused, falseLost, pending, cntV, crV, fV, gcV,
                        wTry, wRetry, wSeq>>
      ELSE
-        \* Refused: the client is told its write did not happen, so it does not send it again.
+        \* Refused: the writer does not acknowledge, and its client does not send the request again.
+        \* Only the rejected variants refuse (floor, CAS, age).  Whether their refusal is sound is
+        \* not examined: the floor variant also refuses a commit that landed in order below a floor
+        \* published later.
         /\ refused' = IF Probes THEN refused + 1 ELSE 0
         /\ Abandon(w)
         /\ UNCHANGED <<storeV, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
@@ -559,12 +592,12 @@ ReadBack(w) ==
                            \/ (TombDigest /\ IsTomb(log[k]) /\ log[k].rec.id = req.val.rec.id))
      IN
      IF mine THEN
-        /\ wSt' = [wSt EXCEPT ![w] = "Replied"]
+        /\ wSt' = [wSt EXCEPT ![w] = "Known"]
         /\ wRep' = [wRep EXCEPT ![w] = landInfo[k]]
         /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wEp, wOp, wReq, wTry,
                        wRetry, wSeq>>
      ELSE IF there THEN
-        /\ wSt' = [wSt EXCEPT ![w] = "Replied"]
+        /\ wSt' = [wSt EXCEPT ![w] = "Known"]
         /\ wRep' = [wRep EXCEPT ![w] = [NoRep EXCEPT !.st = "conflict"]]
         /\ UNCHANGED <<storeV, ghostV, cntV, crV, fV, gcV, wEp, wOp, wReq, wTry,
                        wRetry, wSeq>>
@@ -582,7 +615,7 @@ ReadBack(w) ==
 
 Crash(w) ==
   /\ LossyAck
-  /\ wSt[w] \in {"Waiting", "Replied", "Unknown", "Retry"}
+  /\ wSt[w] \in {"Waiting", "Replied", "Known", "Unknown", "Retry"}
   /\ wEp' = [wEp EXCEPT ![w] = [b \in Branches |-> 0]]
   /\ Abandon(w) /\ Lose(w)
   /\ UNCHANGED <<storeV, ghostButPending, cntV, crV, fV, gcV, wTry, wRetry, wSeq>>
@@ -717,9 +750,9 @@ FrList(f) ==
              /\ kMHd' = [kMHd EXCEPT ![f] = fMHd[f]]
              /\ kReg' = [kReg EXCEPT ![f] = fReg[f]]
              /\ kFirst' = [kFirst EXCEPT ![f] = 0]
-             \* Ghost: how many commits had landed (so every acknowledged one) when the refresh began.
-             /\ kNeed' = [kNeed EXCEPT ![f] = Len(truth[RB])]
-  /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fS, fHist, fMEp, fMHd, fReg, fStale>>
+             \* Ghost: the commits acknowledged when the refresh began.
+             /\ kNeed' = [kNeed EXCEPT ![f] = {a.id : a \in {x \in acked : x.br = RB}}]
+  /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fS, fHist, fMEp, fMHd, fReg, fEnd>>
 
 FrReset(f) ==
   /\ fSt' = [fSt EXCEPT ![f] = "idle"]
@@ -731,7 +764,7 @@ FrApply(f) ==
      IF ~PresentAt(p) THEN
         /\ FrReset(f)
         /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fNum, fS, fHist, fMEp,
-                       fMHd, fReg, kS, kHist, kMEp, kMHd, kReg, kFirst, kNeed, fStale>>
+                       fMHd, fReg, kS, kHist, kMEp, kMHd, kReg, kFirst, kNeed, fEnd>>
      ELSE LET e == EntryAt(p)  r == e.rec
               nH == IF r.kind = "commit" /\ r.br = RB
                     THEN Append(kHist[f], r.id) ELSE kHist[f]
@@ -750,7 +783,7 @@ FrApply(f) ==
                      /\ fMEp' = [fMEp EXCEPT ![f] = e.bm[RB].ep]
                      /\ fMHd' = [fMHd EXCEPT ![f] = e.bm[RB].head]
                      /\ fReg' = [fReg EXCEPT ![f] = nReg]
-             /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fSt, fNum, kNeed, fStale>>
+             /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fSt, fNum, kNeed, fEnd>>
 
 FrFinish(f) ==
   /\ fSt[f] = "apply" /\ fList[f] = {}
@@ -762,8 +795,11 @@ FrFinish(f) ==
           /\ fMHd' = [fMHd EXCEPT ![f] = kMHd[f]]
           /\ fReg' = [fReg EXCEPT ![f] = kReg[f]]
      ELSE UNCHANGED <<fS, fHist, fMEp, fMHd, fReg>>
-  \* Ghost: a refresh that completed without every commit that had landed when it began.
-  /\ fStale' = [fStale EXCEPT ![f] = @ \/ Len(fHist'[f]) < kNeed[f]]
+  \* Ghost: "stale" once a refresh completed without a commit acknowledged before it began;
+  \* "fresh" once one completed that had such commits to hold and held them all.
+  /\ LET held == \A id \in kNeed[f] : \E i \in 1..Len(fHist'[f]) : fHist'[f][i] = id IN
+     fEnd' = [fEnd EXCEPT ![f] = IF ~held THEN "stale"
+                                 ELSE IF @ = "none" /\ kNeed[f] # {} THEN "fresh" ELSE @]
   /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fList, fNum,
                  kS, kHist, kMEp, kMHd, kReg, kFirst, kNeed>>
 
@@ -811,7 +847,7 @@ TypeOK ==
   /\ \A k \in DOMAIN log : log[k].rec.kind \in
         {"genesis", "commit", "claim", "ckpt", "floor", "tomb"}
   /\ \A b \in Branches : gEpoch[b] \in Epochs /\ ctl.ep[b] \in Epochs
-  /\ \A w \in Writers : wSt[w] \in {"Idle", "Waiting", "Replied", "Unknown", "Retry"}
+  /\ \A w \in Writers : wSt[w] \in {"Idle", "Waiting", "Replied", "Known", "Unknown", "Retry"}
   /\ \A w \in Writers : \A b \in Branches : wEp[w][b] \in Epochs
   /\ \A x \in net : x.what.t \in {"put", "casclaim", "casraise"}
   /\ \A x \in pending : x.id \in (Writers \X (1..MaxSeq)) /\ x.sent < MaxResends
@@ -848,10 +884,10 @@ RefreshPrefix == \A f \in Refreshers : IsPrefix(fHist[f], truth[RB])
 \* contract: E1, read:2.  A refreshing reader never applies an entry whose map is older than the
 \* map it already holds (epoch or head going backward).
 RefreshNoRegress == \A f \in Refreshers : ~fReg[f]
-\* contract: read:2.  A refresh that completes holds every commit that had landed (so every
-\* acknowledged one) when it began.  A refresh that stops (at a tombstone, at a gap) does not
-\* complete, and what the reader does then is not modelled.
-RefreshFresh == \A f \in Refreshers : ~fStale[f]
+\* contract: read:2.  A refresh that completes holds every commit acknowledged before it began,
+\* by identity.  A refresh that stops (at a tombstone, at a gap) does not complete, and what the
+\* reader does then is not modelled.
+RefreshFresh == \A f \in Refreshers : fEnd[f] # "stale"
 
 \* contract: E4, Boundary, Processes (G2).  No acknowledged commit landed after a claim to a
 \* higher epoch had landed (the writer was fenced when its create landed).
@@ -861,10 +897,11 @@ FencedNoAck == \A a \in acked : ~a.late
 UniqueEpochOwner ==
   \A x, y \in ackedClaims : (x.br = y.br /\ x.new = y.new) => x.w = y.w
 
-\* contract: Boundary, Processes (G2).  An acknowledged claim is in force: it raised the epoch
-\* that fences every other writer.  (A claim that landed where no reader or writer looks, and
-\* was acknowledged, fences nothing.)
-AckedClaimFences == \A x \in ackedClaims : gEpoch[x.br] >= x.new
+\* contract: Boundary, Processes (G2).  An acknowledged claim is in force: its own create landed
+\* as the next entry, so it is the claim that raised the epoch.  (A claim that landed where no
+\* reader or writer looks, and was acknowledged, fences nothing, also when another writer's
+\* claim has raised the epoch to the same number.)
+AckedClaimFences == \A x \in ackedClaims : x.valid
 
 \* contract: Boundary, Processes (G2).  A claim takes the epoch after the one its first attempt
 \* read: a retry never turns a lost race into a takeover of the winner.
@@ -885,12 +922,12 @@ AppliedOnce ==
 NoFalseConflict == ~falseLost
 
 \* contract: none.  Probes: each is expected to be violated, which shows its state is reachable.
-\* A takeover; a second one; a collection; a create below the newest entry; a create that landed
+\* A takeover; a second one that displaces a writer holding the first epoch; a collection; a create below the newest entry; a create that landed
 \* where it is not the next entry; a refused acknowledgement; a create below the newest entry that
 \* arrives after a takeover and a collection; a commit that landed as the next entry after a
 \* takeover and a collection, and was acknowledged.
 SanityNoTakeover      == \A b \in Branches : gEpoch[b] < 1
-SanityNoSecondEpoch   == \A b \in Branches : gEpoch[b] < 2
+SanityNoSecondEpoch   == \A b \in Branches : ~(gEpoch[b] >= 2 /\ \E w \in Writers : wEp[w][b] = 1)
 SanityNoDelete        == ~deleted
 SanityNoHoleAttempt   == ~holeTry
 SanityNoZombieLanded  == ~zombieLanded
@@ -900,19 +937,23 @@ SanityNoAckAfterTakeoverAndGc == \A a \in acked : ~(a.post /\ a.valid)
 \* contract: none.  Probes, each expected to be violated: the reader paths that a passing
 \* configuration under FixTombstone relies on.  Without them a pass could mean only that the
 \* reader never got anywhere.  A cold reader returned two folds, the later one longer; a cold
-\* reader is about to read a tombstone; a refreshing reader holds two commits; a refreshing
+\* reader is about to read a tombstone; a refreshing reader holds two
+\* commits after a refresh that completed with acknowledged commits to hold; a refreshing
 \* reader is about to apply a tombstone.
 AtTomb(p) == \E k \in DOMAIN log : k[2] = p /\ IsTomb(log[k])
 SanityNoColdReturn == ~\E x, y \in returned : x[2] # <<>> /\ Len(x[2]) < Len(y[2])
 SanityNoColdAtTomb == \A r \in ColdReaders : ~(crSt[r] = "chase" /\ AtTomb(crCur[r]))
-SanityNoRefreshApplied == \A f \in Refreshers : Len(fHist[f]) < 2
+SanityNoRefreshApplied == \A f \in Refreshers : ~(fEnd[f] = "fresh" /\ Len(fHist[f]) >= 2)
 SanityNoRefreshAtTomb == \A f \in Refreshers : ~(fSt[f] = "apply" /\ fList[f] # {} /\ AtTomb(Min(fList[f])))
 \* contract: none.  A probe, expected to be violated: with lost replies, a writer that got no
-\* answer is about to read its position back and a tombstone is there, after a takeover.  It
+\* answer for a commit is about to read its position back and the tombstone of that commit is
+\* there, after a takeover.  It
 \* reads no probe variable, so it runs with the VIEW.
 SanityNoReadBackAtTombAfterTakeover ==
-  ~(gEpoch[RB] >= 1 /\ \E w \in Writers : wSt[w] = "Unknown" /\ wReq[w].name \in DOMAIN log
-                                            /\ IsTomb(log[wReq[w].name]))
+  ~(gEpoch[RB] >= 1 /\ \E w \in Writers : /\ wSt[w] = "Unknown" /\ wOp[w].kind = "commit"
+                                            /\ wReq[w].name \in DOMAIN log
+                                            /\ IsTomb(log[wReq[w].name])
+                                            /\ log[wReq[w].name].rec.id = wOp[w].id)
 
 \* ----- Compact view used by TLC when printing counterexamples (ALIAS in the cfg).
 EStr(e) == <<e.rec.kind, e.rec.id, e.rec.ep, e.rec.prev, e.rec.new, e.rec.upto,
