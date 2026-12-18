@@ -29,11 +29,16 @@
      conditional create as an IN-FLIGHT request (a set `net`) that may land
      arbitrarily later.  The reply goes to the writer only if it still waits.
      Optional lost acknowledgement / timeout / read-back / crash.
+   - Request identity: a commit carries the identity of its request.  A client
+     that got no answer may send the request again to any writer (MaxResends),
+     and a writer looks for the identity in the history first (RequestWindow).
    - GC: watermark W = min over branches of min(newest snapshot, covered),
      atomic read-and-delete, or a stale deleter that read the bound earlier.
    - Cold reader: newest entry map, then chases previous-commit pointers back
-     to the newest snapshot, one get per step (interleaves with GC, late create).
+     to the newest snapshot, one get per entry it has not read (interleaves with
+     GC, late create).  It never gets the newest entry twice.
    - Refreshing reader: lists names after the newest name seen, applies them.
+     A ghost records how many commits had landed when a refresh began.
    - Ghost state (never read by the protocol): `truth` = the commits that
      landed in log order (landing at newest+1), `gEpoch` = highest epoch a
      claim has landed for, `acked` = acknowledged commits with how they landed.
