@@ -16,7 +16,7 @@ here.
 |---|---|---|
 | [`RecordGate`](RecordGate/RecordGate.tla) | A cancel answered 202 is on the operation's terminal record (`E4`, #1554) | The recorded-operation gate ([`MIRRORS`](RecordGate/MIRRORS)) |
 | [`WriterFence`](WriterFence/WriterFence.tla) | Never two writers publishing to one graph root; a stale writer's publish is rejected (Boundary, Processes; `G2`; #1589, #1590, #1597, #1600) | Lease takeover, the admission stamp and the writer epoch ([`MIRRORS`](WriterFence/MIRRORS)) |
-| [`GraphLog`](GraphLog/GraphLog.tla) | An acknowledged commit is never lost; a read is a prefix of the landed history and holds every commit that landed before it began; a fenced writer is not acknowledged and an acknowledged claim is in force; a request identity lands at most once, also when its client sends it again (`E1`, `E2`, `E4`, `read:2`; `G2`, `G7`) | A design, not code: the draft RFC [Graph writes through one log](../../docs/rfcs/2026-11-26-graph-writes-through-one-log.md) as [#1714](https://github.com/ModernRelay/omnigraph/pull/1714) revises it ([`MIRRORS`](GraphLog/MIRRORS)) |
+| [`GraphLog`](GraphLog/GraphLog.tla) | An acknowledged commit is never lost; a read is a prefix of the landed history and holds every commit acknowledged before it began; a fenced writer is not acknowledged and an acknowledged claim is the one in force; a writer's own retries land a request at most once (`E1`, `E2`, `E4`, `read:2`; `G2`). For a client that sends a request again, at most once only if every writer can find the request among those applied, which the RFC does not yet establish (`G7`, not shown) | A design, not code: the draft RFC [Graph writes through one log](../../docs/rfcs/2026-11-26-graph-writes-through-one-log.md) as [#1714](https://github.com/ModernRelay/omnigraph/pull/1714) revises it ([`MIRRORS`](GraphLog/MIRRORS)) |
 
 The header comment of each module lists what it abstracts and what it leaves
 out.
@@ -69,8 +69,8 @@ out.
    run of `tla.yml` adds the `ci: skip` ones (`check.sh --full`). A planted
    failure that a tier leaves out does not count there: a property it alone
    plants is refused. `check.sh` prints each run's peak memory: a CI runner
-   has 16 GB, so a configuration that needs more with everystate is marked
-   `ci: manual`, states its measured size, and runs only with
+   has 16 GB for everything, so a configuration that needs more than 12 GB with
+   everystate is marked `ci: manual`, states its measured size, and runs only with
    `check.sh --manual`. In CI only TLC checks it, so `ci: manual` together
    with `tlc: skip` is refused.
 
@@ -104,7 +104,7 @@ A configuration is `<Model>/<Model>_<name>.cfg`. Its comment lines:
 | `\* expect: 13 Name` | The action or temporal property `Name` fails |
 | `\* run: simulate num=N seed=S depth=D` | Random simulation with that seed, not enumeration |
 | `\* ci: skip <why>` | Left out of the pull-request tier |
-| `\* ci: manual <why>` | Left out of both everystate tiers: it needs more memory than a CI runner has. `check.sh --manual` runs it, and the nightly job does so with TLC |
+| `\* ci: manual <why>` | Left out of both everystate tiers: it needs more than 12 GB of a CI runner's 16 GB. `check.sh --manual` runs it, and the nightly job does so with TLC |
 | `\* unplanted: Name <why>` | `Name` needs no failing configuration, for the stated reason |
 | `\* only-fails: Name <why>` | `Name` is planted to fail and passes in no configuration, for the stated reason |
 | `\* tlc: skip <why>` | TLC does not check it, for the stated reason |
@@ -163,7 +163,8 @@ the cause is stated here, never hidden by loosening the comparison.
 Measured on the models of this directory, with the nightly job's four cores
 (`taskset -c 0-3`), TLA+ tools 1.7.4, everystate 0.4.6:
 
-- Every configuration that both checkers enumerate and that passes has the same
+- `RecordGate` and `WriterFence`: every configuration that both checkers
+  enumerate and that passes has the same
   number of distinct states and of generated states: `RecordGate_post` and
   `RecordGate_post_live` (273), `WriterFence_live` (1,549,640),
   `WriterFence_live_late` (1,639,808) and `WriterFence_main` (1,847,350).
@@ -173,38 +174,43 @@ Measured on the models of this directory, with the nightly job's four cores
   20,000 walks with the same seed do not reach the failure, so it is marked
   `tlc: skip`, and `noClaim` plants the same failure by enumeration in both. The counts of a
   failing run differ, as stated above. **No difference between the checkers
-  was found.**
-- The whole `check.sh --full --checker both` takes 13 minutes on four cores.
+  was found on these two models.**
+- On these two models `check.sh --full --checker both` takes 13 minutes on four cores.
   TLC takes up to 4.8 GB (`WriterFence_live`, 193 s); everystate up to
   9.7 GB (`WriterFence_live`, 77 s). The pull-request tier (everystate alone)
   takes about 5 minutes.
 - One configuration is marked `ci: manual`,
   `GraphLog_tomb_lossy_digest_3commits`: the nightly job checks it with TLC
   (`--full --manual --checker tlc`).
-- Every `GraphLog` configuration (39) gives the same result in both checkers, and
+- Every `GraphLog` configuration (40) gives the same result in both checkers, and
   each of the nine that pass and enumerate has the same number of distinct
   states: `tomb` 782,070, `tomb_stale` 3,707,574, `tomb_epoch2` 1,937,884,
-  `tomb_cold` 2,307,226, `tomb_refresh` 2,893,020, `tomb_resend` 2,735,827,
-  `tomb_lossy_digest` 3,989,825, `tomb_lossy_digest_takeover` 6,042,833 and
-  `tomb_lossy_digest_3commits` 20,617,999 (the last four have a `VIEW`, so
+  `tomb_cold` 2,307,226, `tomb_refresh` 5,350,739, `tomb_resend` 4,135,481,
+  `tomb_lossy_digest` 4,463,809, `tomb_lossy_digest_takeover` 6,977,073 and
+  `tomb_lossy_digest_3commits` 24,142,823 (the last four have a `VIEW`, so
   their generated counts differ, as above). Every failing configuration fails
-  the same property in both. WriterFence and RecordGate give the same counts
-  with the `ObjectStore.tla` of the log model as without it. **The one
-  difference between the checkers found is `SYMMETRY` with a `VIEW`.**
-- On `GraphLog`, `check.sh --full --checker both` takes 44 minutes on four
-  cores (everystate 17 minutes, TLC 27), and the nightly job's second step,
-  `--full --manual --checker tlc`, takes 48 more (TLC again, and 21 minutes
+  the same property in both. **The one difference between the checkers found
+  is `SYMMETRY` with a `VIEW`.**
+- On `GraphLog`, `check.sh --full --checker both` takes 50 minutes on four
+  cores (everystate 20 minutes, TLC 30), and the nightly job's second step,
+  `--full --manual --checker tlc`, takes 54 more (TLC again, and 24 minutes
   for `GraphLog_tomb_lossy_digest_3commits`). With the other two models the
-  nightly job takes about 115 minutes; it stops at 180. TLC
-  takes up to 6.9 GB (`GraphLog_tomb_stale`, 289 s) and its slowest run of the
-  full tier is `tomb_lossy_digest_takeover` (341 s, 4.6 GB).
+  nightly job takes about 125 minutes; it stops at 180. TLC takes up to
+  7.1 GB (the manual configuration, 1,427 s),
+  and its slowest run of the full tier is `tomb_lossy_digest_takeover`
+  (380 s, 4.6 GB).
 
 
 ## What a run costs
 
+The experiments this section reports (worker counts, the size of a state, the
+effect of the probes and of the `VIEW`) are one-off measurements on earlier
+versions of the model; no configuration here reproduces them. The sizes in the
+[Configurations](#configurations) tables are of the checked-in configurations.
+
 The sizes in this file are for everystate with four workers on four cores
 (`taskset -c 0-3`), the size of a CI runner. The `GraphLog` configurations of
-the pull-request tier take 335 s together and peak at 3.8 GB
+the pull-request tier take 481 s together and peak at 5.9 GB
 (`floor_refresh`). Four things decide them.
 
 1. **The number of workers.** everystate searches level by level and holds the
@@ -328,32 +334,33 @@ its first violation).
 | Configuration | Expect | What it shows | Size |
 |---|---|---|---|
 | `drafted_lostAck` | `NoLostAck` fails | a late create lands in a collected position and is acknowledged; the fold of the store does not hold it | 11,161, under 1 s, 0.2 GB |
-| `drafted_cold` | `ColdFoldExact` fails | a cold reader that walks back while the collector deletes returns a history that never existed. The reader never gets the newest entry twice, so the failure is a race on an older entry | 678,575, 13 s, 2.8 GB |
-| `drafted_coldMonotone` | `ColdMonotone` fails | a later cold fold does not extend an earlier one | 1,161,074, 23 s, 3.3 GB |
-| `drafted_refresh` / `drafted_regress` | `RefreshPrefix` / `RefreshNoRegress` fail | a refreshing reader applies a late entry out of order | 38,685, under 1 s, 0.3 GB; 65,626, 1 s, 0.5 GB |
-| `drafted_refreshFresh` | `RefreshFresh` fails | a refresh completes on a late entry in a collected position and misses a commit acknowledged before it began (`read:2`) | 65,854, 1 s, 0.5 GB |
-| `floor_refresh` | `RefreshPrefix` fails | the floor record does not save the refreshing reader: the late create still lands, and the reader lists it | 672,223, 14 s, 3.7 GB |
+| `drafted_cold` | `ColdFoldExact` fails | a cold reader that walks back while the collector deletes returns a history that never existed. The reader never gets the newest entry twice, so the failure is a race on an older entry | 678,575, 15 s, 2.8 GB |
+| `drafted_coldMonotone` | `ColdMonotone` fails | a later cold fold does not extend an earlier one | 1,161,084, 27 s, 3.3 GB |
+| `drafted_refresh` / `drafted_regress` | `RefreshPrefix` / `RefreshNoRegress` fail | a refreshing reader applies a late entry out of order | 58,192, 1 s, 0.5 GB; 102,669, 2 s, 0.7 GB |
+| `drafted_refreshFresh` | `RefreshFresh` fails | a refresh completes without a commit that was acknowledged before it began (`read:2`): the commit landed late in a collected position, or the reader applied a late entry in its place | 103,011, 2 s, 0.7 GB |
+| `floor_refresh` | `RefreshPrefix` fails | the floor record does not save the refreshing reader: the late create still lands, and the reader lists it | 1,022,151, 23 s, 5.9 GB |
 | `drafted_epoch` | `UniqueEpochOwner` fails | a late claim lands in a collected position and is acknowledged: two writers are told they hold one epoch | 52,062, 1 s, 0.5 GB |
 | `drafted_fenced` | `FencedNoAck` fails | after a claim to a higher epoch has landed, an old writer's late commit lands in a collected position and is acknowledged | 52,979, 1 s, 0.5 GB |
-| `drafted_claimNoFence` | `AckedClaimFences` fails | a late claim lands in a collected position and is acknowledged, and it fences nobody: the newest map still has the old epoch | 9,881, under 1 s, 0.2 GB |
-| `floor_noClaimCheck` | `UniqueEpochOwner` fails | with the floor check on commits only, a late claim still gives two holders of one epoch (six positions) | 470,344, 14 s, 3.0 GB |
+| `drafted_claimNoFence` | `AckedClaimFences` fails | a late claim lands in a collected position and is acknowledged, and it fences nobody: it is not the next entry, so no writer or reader sees it | 9,881, under 1 s, 0.2 GB |
+| `floor_noClaimCheck` | `UniqueEpochOwner` fails | with the floor check on commits only, a late claim still gives two holders of one epoch (six positions) | 470,344, 15 s, 3.0 GB |
 | `names` | `NoLostAck` fails | epoch in the name alone does not close the lost acknowledgement | 11,161, under 1 s, 0.2 GB |
-| `tomb` | pass | never-vacated positions: the writer properties hold (`NoLostAck`, `FencedNoAck`, `UniqueEpochOwner`, `AckedClaimFences`, `ClaimFromFirstRead`), with replies never lost | 782,070, 39 s, 0.8 GB |
-| `tomb_stale` | pass, nightly | `tomb` with a collector that acts on a bound it read earlier | 3,707,574, 201 s, 2.0 GB |
-| `tomb_epoch2` | pass, nightly | `tomb` with two takeovers: a writer displaces a writer that holds an epoch | 1,937,884, 100 s, 2.0 GB |
+| `tomb` | pass | never-vacated positions: the writer properties hold (`NoLostAck`, `FencedNoAck`, `UniqueEpochOwner`, `AckedClaimFences`, `ClaimFromFirstRead`), with replies never lost | 782,070, 41 s, 0.8 GB |
+| `tomb_stale` | pass, nightly | `tomb` with a collector that acts on a bound it read earlier | 3,707,574, 183 s, 2.1 GB |
+| `tomb_epoch2` | pass, nightly | `tomb` with two takeovers: a writer displaces a writer that holds an epoch | 1,937,884, 101 s, 2.0 GB |
 | `tomb_epoch2_reread` | `ClaimFromFirstRead` fails | a claim that lost its race reads the epoch again on its retry and takes the winner's place. The writer-epoch-fence RFC refuses that retry; the code keeps the epoch its first attempt read | 1,260, under 1 s, 0.1 GB |
-| `tomb_cold` | pass | the cold reader under tombstones: `ColdFoldExact` and `ColdMonotone` hold over the whole space of the reader bounds. A reader that meets a tombstone gives that attempt up; no configuration checks that a later attempt succeeds | 2,307,226, 58 s, 1.1 GB |
-| `tomb_refresh` | pass | the refreshing reader under tombstones: `RefreshPrefix`, `RefreshNoRegress` and `RefreshFresh` hold over the whole space of the reader bounds | 2,893,020, 74 s, 1.6 GB |
-| `tomb_lossy_digest` | pass, nightly | replies may be lost, a writer may crash, and the store may answer a second put "already present" before the first is visible. The tombstone keeps a digest of the entry it replaced, and a writer compares what is at its position with what it put: every writer property, `AppliedOnce` and `NoFalseConflict` hold. Two writers, two commits, three operations each, four positions: room for a collection or a takeover, not both | 3,989,825, 135 s, 2.7 GB |
-| `tomb_lossy_digest_takeover` | pass, nightly | `tomb_lossy_digest` at five positions: a takeover, a collection and lost replies in one run (`probe_lossyTombAfterTakeover`). A sixth position adds no state at these bounds | 6,042,833, 215 s, 5.5 GB |
-| `tomb_lossy_digest_3commits` | pass, manual | `tomb_lossy_digest` with three commits and six positions, so a takeover and a collection fit beside them. More than a CI runner holds with everystate, so the nightly job checks it with TLC (6.7 GB, 1,285 s) | 20,617,999, 791 s, 13.7 GB |
-| `tomb_lossy_noReadBack` | `NoFalseConflict` fails | one rule off (`SecondPutReadsBack`): a writer sends its create again, the first one lands, and "already present" is read as another writer's win. No collector is needed | 1,508, under 1 s, 0.1 GB |
-| `tomb_lossy_noReadBack_twice` | `AppliedOnce` fails | the same variant one step later: the writer prepares the request again and it lands twice | 11,147, under 1 s, 0.2 GB |
-| `tomb_lossy_noDigest` | `NoFalseConflict` fails | the other rule off (`TombDigest`): the writer's commit lands and is collected before the writer reads its position back, and a tombstone with no digest is read as another writer's win | 124,750, 2 s, 0.9 GB |
-| `tomb_lossy_noDigest_twice` | `AppliedOnce` fails | the same variant at five positions: the request is prepared again after the collection and lands twice | 437,925, 8 s, 2.6 GB |
-| `tomb_resend` | pass | request identity: a client whose writer crashed or gave up sends the same request again, once, to either writer, and a writer looks for the identity in the history before it prepares a commit. `AppliedOnce` and `NoLostAck` hold with lost replies and a collector (two operations for each writer) | 2,735,827, 86 s, 1.8 GB |
-| `tomb_resend_noWindow` | `AppliedOnce` fails | the same without the lookup (`RequestWindow`): the request sent again lands a second time | 717, under 1 s, 0.1 GB |
-| `probe_*` (twelve) | a `Sanity` invariant fails | not promises: each shows that a state the model guards is reachable. Six set `Probes = TRUE`. Under the drafted protocol (`delete`, `holeAttempt`, `zombie`, `refusedAck`): a collector deleted; a create arrived below the newest entry; a create landed where it is not the next entry; an acknowledgement was refused. Under tombstones (`holeAfterGc`, `ackAfterGc`, six positions): a create arrived below the newest entry after a takeover and a collection; a commit landed as the next entry after a takeover and a collection and was acknowledged. `lossyTombAfterTakeover`: with lost replies, after a takeover, a writer that got no answer is about to read back a position that holds a tombstone. `secondEpoch`: a second takeover. Four are the reader paths a pass under tombstones relies on (`coldReturn`, `coldAtTomb`, `refreshApplied`, `refreshAtTomb`): a cold reader returned two folds, the later one longer, or is about to read a tombstone; a refreshing reader holds two commits, or is about to apply a tombstone | under 1 s each and 0.3 GB at most, except `lossyTombAfterTakeover` (243,644, 4 s, 1.6 GB) |
+| `tomb_cold` | pass | the cold reader under tombstones: `ColdFoldExact` and `ColdMonotone` hold over the whole space of the reader bounds. A reader that meets a tombstone gives that attempt up; no configuration checks that a later attempt succeeds | 2,307,226, 62 s, 1.1 GB |
+| `tomb_refresh` | pass | the refreshing reader under tombstones: `RefreshPrefix`, `RefreshNoRegress` and `RefreshFresh` hold over the whole space of the reader bounds. `RefreshFresh` compares identities: a completed refresh holds each commit acknowledged before it began | 5,350,739, 137 s, 3.9 GB |
+| `tomb_lossy_digest` | pass, nightly | replies may be lost, a writer may crash, and the store may answer a second put "already present" before the first is visible. The tombstone keeps a digest of the entry it replaced, and a writer compares what is at its position with what it put: the five writer properties of `tomb`, `AppliedOnce` and `NoFalseConflict` hold. Two writers, two commits, three operations each, four positions: room for a collection or a takeover, not both | 4,463,809, 162 s, 3.6 GB |
+| `tomb_lossy_digest_takeover` | pass, nightly | `tomb_lossy_digest` at five positions: a takeover, a collection and lost replies in one run (`probe_lossyTombAfterTakeover`). A sixth position adds no state at these bounds | 6,977,073, 276 s, 5.1 GB |
+| `tomb_lossy_digest_3commits` | pass, manual | `tomb_lossy_digest` with three commits and six positions, so a takeover and a collection fit beside them. Its everystate run is above the 12 GB limit of rule 5, so the nightly job checks it with TLC (7.1 GB, 1,427 s) | 24,142,823, 971 s, 17.8 GB |
+| `tomb_lossy_noReadBack` | `NoFalseConflict` fails | one rule off (`SecondPutReadsBack`): a writer sends its create again, the first one lands, and "already present" is read as another writer's win. No collector is needed | 1,545, under 1 s, 0.1 GB |
+| `tomb_lossy_noReadBack_twice` | `AppliedOnce` fails | the same variant two steps later: the writer prepares the request again and it lands twice | 11,533, under 1 s, 0.2 GB |
+| `tomb_lossy_noDigest` | `NoFalseConflict` fails | the other rule off (`TombDigest`): the writer's commit lands and is collected before the writer reads its position back, and a tombstone with no digest is read as another writer's win | 131,901, 2 s, 0.9 GB |
+| `tomb_lossy_noDigest_twice` | `AppliedOnce` fails | the same variant at five positions: the request is prepared again after the collection and lands twice | 468,788, 8 s, 2.8 GB |
+| `tomb_resend` | pass | a client whose writer crashed, gave up or refused sends the same request again, once, to either writer, as a request of its own. A writer first looks for the identity among every commit of the branch (`RequestWindow = "history"`), also when it is fenced. `AppliedOnce`, `NoLostAck` and the claim properties hold with lost replies and a collector, at five positions, so a request can be sent again after a collection (two operations for each writer). This is conditional: it assumes a writer can find every applied request, and the receipt is not compared with the first answer | 4,135,481, 140 s, 3.0 GB |
+| `tomb_resend_noWindow` | `AppliedOnce` fails | the same without the lookup (`"none"`): the request sent again lands a second time | 743, under 1 s, 0.1 GB |
+| `tomb_resend_uncovered` | `AppliedOnce` fails | the same with the lookup the RFC's cold read supports (`"uncovered"`: the commits above the covered position): after a checkpoint covers the first commit, the writer no longer finds it, and the request sent again lands a second time. This is the open question the RFC lists for the request window | 6,757, under 1 s, 0.1 GB |
+| `probe_*` (twelve) | a `Sanity` invariant fails | not promises: each shows that a state the model guards is reachable. Six set `Probes = TRUE`. Under the drafted protocol (`delete`, `holeAttempt`, `zombie`): a collector deleted; a create arrived below the newest entry; a create landed where it is not the next entry. Under the floor variant with the claim check off, at six positions (`refusedAck`): an acknowledgement was refused. Under tombstones, with two writers and six positions (`holeAfterGc`, `ackAfterGc`): a create arrived below the newest entry after a takeover and a collection; a commit landed as the next entry after a takeover and a collection and was acknowledged. `lossyTombAfterTakeover`: with lost replies, after a takeover, a writer that got no answer for a commit is about to read its position back and finds the tombstone of that commit. `secondEpoch`: a second takeover while a writer holds the first epoch. Four are the reader paths a pass under tombstones relies on (`coldReturn`, `coldAtTomb`, `refreshApplied`, `refreshAtTomb`): a cold reader returned two folds, the later one longer, or is about to read a tombstone; a refreshing reader holds two commits after a refresh that completed with acknowledged commits to hold, or is about to apply a tombstone | under 1 s each and 0.4 GB at most, except `lossyTombAfterTakeover` (259,197, 4 s, 1.7 GB) |
 
 ## What the models leave out
 
@@ -385,12 +392,23 @@ the first is still in flight and the name reads absent.
 
 What each property does not show:
 
-- `AppliedOnce` with a client that sends again (`tomb_resend`) uses the whole
-  history as the request window. The window's bound, the request base and the
-  refusal of an expired request are not modelled, so the model does not show
-  what happens to a request sent again after its identity left the window. In
-  the other configurations the only repeat is a writer preparing its own
-  operation again.
+- `AppliedOnce` with a client that sends again (`tomb_resend`) is conditional
+  on the lookup. It holds when a writer can find a request among every commit
+  of the branch, and it fails when the writer knows only the commits above the
+  covered position (`tomb_resend_uncovered`), which is all the RFC's cold read
+  fetches. So the model does not show the at-most-once half of `G7`: it shows
+  what the lookup must cover, and the RFC does not yet say how a writer that
+  opens the branch learns the identities below the covered position. Also not
+  modelled: the bound of the window, the request base, the refusal of an
+  expired request, two sendings of one request in flight at once from the
+  client's side beyond `MaxResends = 1`, and whether the receipt returned is
+  the first answer (the receipt is a bare acknowledgement). In the other
+  configurations the only repeat is a writer preparing its own operation
+  again.
+- The floor variant refuses an acknowledgement by position alone, so it also
+  refuses a commit that landed in order below a floor published later
+  (`probe_refusedAck` can be that case). It is a rejected variant; whether its
+  refusal is sound is not examined.
 - `RefreshFresh` and the cold reader's `ColdFoldExact` are about a read that
   completes. A refreshing reader that meets a tombstone does not start again
   as a cold reader, which is what the RFC says: the model resets it, and the
@@ -400,7 +418,7 @@ What each property does not show:
   configuration checks. The reader at a tombstone is reachable
   (`probe_coldAtTomb`, `probe_refreshAtTomb`).
 - `ClaimFromFirstRead` and `AckedClaimFences` are about the epoch in the
-  branch map. The admission generation of a managed cluster, the holder's
+  branch map. With lost replies they are checked at one takeover only. The admission generation of a managed cluster, the holder's
   incarnation and a claim by the current holder are not modelled.
 - The reader properties are checked passing under tombstones with two writers,
   not three: a refreshing reader with three writers, three operations each,
@@ -412,12 +430,15 @@ bound), group commit (one record for each entry), the carried limit, more than
 one branch, forks, schema changes, and the name-probe search (a reader lists
 names). Its bounds are small. The writer configurations have three writers, at
 most three commits and five positions (six in `floor_noClaimCheck` and
-`probe_refusedAck`), and one takeover (two in `tomb_epoch2`). The reader
+`probe_refusedAck`), and one takeover (two in `tomb_epoch2`,
+`tomb_epoch2_reread` and `probe_secondEpoch`); `probe_holeAfterGc` and
+`probe_ackAfterGc` have two writers and six positions. The reader
 configurations have two writers, three commits, five positions, one takeover
 and four operations for each writer. The lost-reply configurations have two
 writers and one takeover: two commits and three operations each at four or
 five positions, and three commits at six positions in the manual
-configuration.
+configuration. The resend configurations have two operations for each writer
+and five positions.
 
 `RecordGate` does not use `ObjectStore.tla`. Every step of it is one hold of
 the in-process gate that reads the record and writes it by compare-and-swap,

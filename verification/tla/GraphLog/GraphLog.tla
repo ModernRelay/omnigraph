@@ -910,8 +910,9 @@ ClaimFromFirstRead == \A x \in ackedClaims : x.new = x.base + 1
 \* contract: E2, E4 (G7).  A request identity is in the landed history at most once.  Without
 \* MaxResends the only repeats are a writer's own: it prepares one operation again after a
 \* conflict.  With MaxResends a client sends its request again, to any writer, after its
-\* writer crashed or gave up; the configurations that set it are the evidence for the
-\* at-most-once half of E4's request identity (G7), with the whole history as the window.
+\* writer crashed, gave up or refused.  Then it holds only if a writer finds every applied
+\* request (RequestWindow = "history"), and fails with the lookup the RFC's cold read supports
+\* ("uncovered"): the model shows what the lookup must cover, not that G7 is closed.
 AppliedOnce ==
   \A b \in Branches : \A i, j \in 1..Len(truth[b]) : truth[b][i] = truth[b][j] => i = j
 
