@@ -220,6 +220,7 @@ impl<'a> BlobCopy<'a> {
                     &dataset,
                     property,
                     cells.iter().map(|(row_id, _)| *row_id).collect(),
+                    crate::storage_layer::BLOB_READ_IO_BUFFER_BYTES,
                 )
                 .await?;
                 for (row_id, length) in cells {

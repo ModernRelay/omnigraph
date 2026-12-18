@@ -63,18 +63,6 @@ pub(crate) enum IndexRebuildKind {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct UpgradeArgs {
-    /// Report whether the conversion can run; writes nothing
-    #[arg(long)]
-    pub(crate) check: bool,
-    /// Requested storage format (defaults to the format this binary serves)
-    #[arg(long, value_name = "N")]
-    pub(crate) to_format: Option<u32>,
-    #[arg(long)]
-    pub(crate) json: bool,
-}
-
-#[derive(Debug, Args)]
 pub(crate) struct OptimizeArgs {
     /// Only these datasets, in this order: `node:<Type>` or `edge:<Type>`,
     /// comma-separated or repeated. Default: every table on main.

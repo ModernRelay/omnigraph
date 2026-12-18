@@ -1,0 +1,18 @@
+[package]
+name = "omnigraph-formats"
+version = "0.18.2"
+edition = "2024"
+description = "Omnigraph's internal format versions, uses and compatibility evidence."
+license = "MIT"
+repository = "https://github.com/ModernRelay/omnigraph"
+
+[dev-dependencies]
+quote = "1"
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+syn = { workspace = true }
+toml = "0.9"
+walkdir = { workspace = true }
+
+[lints]
+workspace = true

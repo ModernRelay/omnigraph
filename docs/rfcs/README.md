@@ -235,6 +235,7 @@ The full text of an archived RFC is in Git: `git log -- docs/rfcs/<file>`.
 | [0061](0061-managed-cluster-lifecycle.md) | Managed cluster lifecycle and config preparation | maintainer | accepted | complete | `af2fe71c171d5401` |
 | [0062](0062-manifest-version-clock.md) | Manifest version as the table registration clock | maintainer | accepted | complete | `c94107b4efd6c180` |
 | [0063](0063-self-contained-branch-lineage.md) | Self-contained branch lineage | maintainer | superseded | partial | `a53f8d3cfdcdf072` |
+| [0064](0064-explicit-storage-upgrades.md) | Explicit storage upgrades | maintainer | superseded | removed | `4213afd8552e2933` |
 | [0065](0065-isolated-branch-merge-publication.md) | Isolated branch merge publication | maintainer | superseded | not-started | `0dbb24599d91f397` |
 | [0066](0066-one-seam-type.md) | One seam type for test-time behavior substitution | maintainer | accepted | complete | `a0ecd56919971443` |
 | [0067](0067-detached-table-commits.md) | Detached table commits | maintainer | accepted | complete | `e62505c56c44a389` |
@@ -258,6 +259,7 @@ The full text of an archived RFC is in Git: `git log -- docs/rfcs/<file>`.
 | [2026-11-10](2026-11-10-writes-carried-over-row-preserving-publications.md) | Writes carried over row-preserving publications | maintainer | accepted | complete | `cb0643dfe6b41d15` |
 | [2026-11-25](2026-11-25-organization-m2m-applications.md) | Organization M2M applications in the CLI | maintainer | accepted | complete | `6e8e4b5caca1b9bd` |
 | [2026-11-29](2026-11-29-server-state-transitions-and-recovery.md) | Server state transitions and recovery | maintainer | accepted | complete | `4dffbd85715532ea` |
+| [2026-12-03](2026-12-03-internal-format-registry.md) | Internal format registry | maintainer | accepted | complete | `0447fcdf786c31d8` |
 | [2026-12-14](2026-12-14-remote-load-checks.md) | Remote load checks | maintainer | accepted | complete | `f08895ec1ca2f47a` |
 
 ## Registry
@@ -286,7 +288,6 @@ then dated RFCs by date.
 | [0049](0049-control-plane-seams.md) | Control-plane seams: observe, readiness witness, bounded shutdown | maintainer | accepted | partial |
 | [0057](0057-bounded-merge-preparation.md) | Accepted-context reuse and bounded merge preparation | maintainer | accepted | in-progress |
 | [0058](0058-retained-merged-ancestry.md) | Retained merged ancestry | maintainer | draft | not-started |
-| [0064](0064-explicit-storage-upgrades.md) | Explicit storage upgrades | maintainer | accepted | in-progress |
 | [2026-09-14](2026-09-14-compatibility-surfaces.md) | Compatibility surfaces | maintainer | draft | not-started |
 | [2026-09-21](2026-09-21-detached-only-tables.md) | Detached-only tables | maintainer | accepted | in-progress |
 | [2026-09-26](2026-09-26-self-contained-server-testing.md) | Self-contained server testing with GQT and DST | maintainer | draft | not-started |

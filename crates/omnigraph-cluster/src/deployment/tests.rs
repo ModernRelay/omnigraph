@@ -3219,7 +3219,10 @@ async fn catalogue_policy_deploys_without_a_managed_graph_and_survives_projectio
         .await
         .unwrap_err();
     assert_eq!(error.code, "unsupported_state_version");
-    assert!(error.message.contains("v4"), "{error:?}");
+    assert!(
+        error.message.contains("cluster.ledger version 4"),
+        "{error:?}"
+    );
     assert_eq!(fs::read(&state).unwrap(), earlier);
     assert!(!dir.path().join(CLUSTER_GRAPHS_DIR).exists());
     assert!(!dir.path().join(CLUSTER_LOCK_FILE).exists());

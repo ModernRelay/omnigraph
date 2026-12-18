@@ -1,3 +1,5 @@
+mod graph_census;
+
 use omnigraph_cluster::test_support::applied_graph_path;
 use std::env;
 use std::fs;
@@ -296,7 +298,10 @@ fn local_cli_end_to_end_init_load_read_change_read_flow() {
 
 #[test]
 fn local_cli_end_to_end_branch_change_merge_flow() {
-    let graph = SystemGraph::loaded();
+    let graph = SystemGraph::initialized();
+    graph_census::check(graph.path(), "init");
+    load_fixture(graph.path());
+    graph_census::check(graph.path(), "load");
     let mutation_file = insert_person_query(&graph, "system-local-change.gq");
 
     output_success(
@@ -309,6 +314,7 @@ fn local_cli_end_to_end_branch_change_merge_flow() {
             .arg("main")
             .arg("feature"),
     );
+    graph_census::check(graph.path(), "branch create");
 
     let change_payload = parse_stdout_json(&output_success(
         cli()
@@ -323,6 +329,7 @@ fn local_cli_end_to_end_branch_change_merge_flow() {
             .arg(r#"{"name":"Zoe","age":33}"#)
             .arg("--json"),
     ));
+    graph_census::check(graph.path(), "mutate");
     assert_eq!(change_payload["branch"], "feature");
     assert_eq!(change_payload["affected_nodes"], 1);
     assert!(change_payload["commit"]["graph_commit_id"].is_string());
@@ -353,6 +360,7 @@ fn local_cli_end_to_end_branch_change_merge_flow() {
             .arg("feature")
             .arg("--json"),
     ));
+    graph_census::check(graph.path(), "branch merge");
     assert_eq!(merge_payload["target"], "main");
 
     let main_read = parse_stdout_json(&output_success(

@@ -399,6 +399,24 @@ fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
     assert!(human.contains("0 of"), "{human}");
 }
 
+#[test]
+fn removed_upgrade_commands_refuse_before_opening_a_target() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    for args in [
+        &["upgrade"][..],
+        &["cluster", "upgrade-ledger"],
+        &["schema", "upgrade-system-columns"],
+    ] {
+        let output = output_failure(cli().args(args).arg("--target").arg(&graph));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"),
+            "{output:?}"
+        );
+        assert!(!graph.exists());
+    }
+}
+
 fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -1555,27 +1573,6 @@ fn direct_writer_claim_ends_with_its_command_issue_1528() {
         "cannot delete branch 'main'"
     );
     assert_eq!((epoch_of("main"), epoch_of("peer")), (Some(4), Some(2)));
-
-    // The system-column upgrade publishes on `main`: it takes the claim, and
-    // its check, which publishes nothing, refuses the flag.
-    let checked = output_failure(
-        cli()
-            .args(["schema", "upgrade-system-columns", "--check"])
-            .args(["--claim", "--target"])
-            .arg(&graph),
-    );
-    assert!(
-        String::from_utf8_lossy(&checked.stderr)
-            .contains("--claim requires a direct graph command that publishes"),
-        "{checked:?}"
-    );
-    assert_eq!(epoch_of("main"), Some(4));
-    output_success(
-        cli()
-            .args(["schema", "upgrade-system-columns", "--claim", "--target"])
-            .arg(&graph),
-    );
-    assert_eq!(epoch_of("main"), Some(5));
 }
 
 /// `index build` builds the declared indexes a branch lacks (a type whose
@@ -1730,7 +1727,6 @@ fn maintenance_refuses_server_targets_before_network() {
         &["index", "rebuild", "--kind", "full-text"],
         &["rebuild-full-text-indexes"],
         &["cleanup"],
-        &["upgrade"],
     ] {
         let output = output_failure(
             cli()
@@ -2812,6 +2808,55 @@ fn read_named_and_default_targets_match_the_inline_target() {
     assert_eq!(via_named["rows"], baseline["rows"]);
     let via_default = read_rows(cli().env("OMNIGRAPH_HOME", &home).arg("query"));
     assert_eq!(via_default["rows"], baseline["rows"]);
+}
+
+// A graph made by the released writer exercises the complete on-disk layout.
+// Only its current encoding is in scope. See tests/fixtures/catalog-v20.
+#[test]
+fn released_catalog_v20_preserves_branch_exports_and_shared_history() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/catalog-v20");
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    copy_dir(&fixture.join("root"), &graph);
+    let read = |args: &[&str]| output_success(cli().args(args).arg("--target").arg(&graph));
+    let base = "hb1.01MA30THEB8WNQCBA2SEC4FWBX.1.01MA30THEB8WNQCBA2SEC4FWBX";
+    for (branch, tip) in [
+        (
+            "main",
+            "hb1.01MA30THEB8WNQCBA2SEC4FWBX.2.01MA30THHTX1GZS46TN631AJ6N",
+        ),
+        (
+            "draft",
+            "hb1.01MA30THGZDD0NXXQD23QQG1AP.2.01MA30THGZDD0NXXQD23QQG1AP",
+        ),
+    ] {
+        let export = read(&["export", "--branch", branch]);
+        assert_eq!(
+            stdout_string(&export),
+            fs::read_to_string(fixture.join(format!("{branch}.jsonl"))).unwrap()
+        );
+        let history = parse_stdout_json(&read(&["commit", "list", "--branch", branch, "--json"]));
+        let commits = history["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(commits[0]["graph_commit_id"], tip);
+        assert_eq!(commits[0]["parent_commit_id"], base);
+        assert_eq!(commits[1]["graph_commit_id"], base);
+    }
+    let shared = parse_stdout_json(&read(&[
+        "query",
+        "--snapshot",
+        base,
+        "-e",
+        "query notes() { match { $n: Note } return { $n.text } }",
+        "--json",
+    ]));
+    assert_eq!(shared["graph_commit_id"], base);
+    assert_eq!(shared["rows"], json!([{"n.text":"shared"}]));
+    assert!(
+        tree_bytes(&graph) == tree_bytes(&fixture.join("root")),
+        "reads changed the graph"
+    );
 }
 
 #[test]
@@ -7839,48 +7884,31 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     assert_eq!(by_store(), expected);
     assert_eq!(decide(Some("act-bruno"), "main"), main);
     fs::write(&config, applied).unwrap();
-    // Legacy recovery evidence quarantines the cluster's only graph, so the
-    // loader serves nothing; the graph is unavailable, not the cluster
-    // broken, through either address.
+    // A retired recovery record cannot safely identify the affected graph.
+    // Both direct addresses must refuse the entire cluster.
     let recoveries = cluster.path().join("__cluster").join("recoveries");
     fs::create_dir_all(&recoveries).unwrap();
-    fs::write(
-        recoveries.join("op-pending.json"),
-        json!({
-            "schema_version": 1,
-            "operation_id": "op-pending",
-            "started_at": "1970-01-01T00:00:00Z",
-            "kind": "schema_apply",
-            "graph_id": "knowledge",
-            "graph_uri": store.to_string_lossy(),
-            "desired_schema_digest": "pending",
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let evidence = recoveries.join("op-pending.json");
+    fs::write(&evidence, b"opaque recovery evidence").unwrap();
     for target in [cluster.path().to_path_buf(), store.clone()] {
         let mut command = cli();
         command.arg("access").arg("--target").arg(&target);
         if target == cluster.path() {
             command.args(["--graph", "knowledge"]);
         }
-        let quarantined = output_failure(command.args(["--branch", "main", "--json"]));
-        // The code's own action and exit, as a server answers it.
-        assert_eq!(quarantined.status.code(), Some(75), "{quarantined:?}");
-        let refusal = parse_stdout_json(&quarantined);
-        assert_eq!(refusal["code"], "graph_unavailable", "{refusal}");
+        let failed = output_failure(command.args(["--branch", "main", "--json"]));
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        let refusal = parse_stdout_json(&failed);
+        assert!(refusal.get("code").is_none(), "{refusal}");
         assert_eq!(
             refusal["disposition"],
-            json!({"effects": "none", "action": "retry"}),
+            json!({"effects": "none", "action": "refresh"}),
             "{refusal}"
         );
-        assert!(
-            refusal["error"]
-                .as_str()
-                .unwrap()
-                .contains("awaits recovery"),
-            "{refusal}"
-        );
+        let message = refusal["error"].as_str().unwrap();
+        assert!(message.contains("not servable"), "{refusal}");
+        assert!(message.contains("original build"), "{refusal}");
+        assert_eq!(fs::read(&evidence).unwrap(), b"opaque recovery evidence");
     }
 
     // A store that holds no graph has no policy to report.

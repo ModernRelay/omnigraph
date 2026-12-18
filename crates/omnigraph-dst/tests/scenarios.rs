@@ -2235,7 +2235,7 @@ fn dst_predict_triage() {
             .expect("triage window in catalog");
         for base in [40_000u64, 50_000, 60_000] {
             let sc = Scenario {
-                seed: base + idx as u64,
+                seed: base + catalog::census_seed_offset(idx),
                 ops: 30,
                 probe_window: Some(window),
                 reach_target: Some(window),
@@ -6906,7 +6906,7 @@ fn dst_window_reach_probe() {
         let mut verdict: Result<bool, ()> = Ok(false);
         for (attempt, base) in [40_000u64, 50_000, 60_000].into_iter().enumerate() {
             let sc = Scenario {
-                seed: base + idx as u64,
+                seed: base + catalog::census_seed_offset(idx),
                 ops: 30,
                 setup_crash: omnigraph_dst::harness::setup_crash_for(window),
                 probe_window: Some(window),

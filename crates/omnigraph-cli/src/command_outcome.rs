@@ -74,6 +74,7 @@ pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
         // An alias invokes a stored query as a read; the server refuses a
         // mutation behind one before it runs.
         Command::Catalogue(_)
+        | Command::Formats { .. }
         | Command::Query(_)
         | Command::Alias(_)
         | Command::Snapshot(_)
@@ -102,7 +103,6 @@ pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
         Command::Schema { command, .. } => match command {
             SchemaCommand::Apply { .. } => Some(Write),
             SchemaCommand::Plan { .. } | SchemaCommand::Show { .. } => Some(Read),
-            SchemaCommand::UpgradeSystemColumns { .. } => None,
         },
         Command::Blob { command, .. } => Some(match command {
             BlobCommand::Put { .. } | BlobCommand::Clear { .. } => Write,
@@ -117,7 +117,6 @@ pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
         },
         Command::Organization { .. }
         | Command::Init(_)
-        | Command::Upgrade(_)
         | Command::Optimize(_)
         | Command::Index { .. }
         | Command::RebuildFullTextIndexes(_)

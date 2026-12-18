@@ -9,6 +9,10 @@
 
 use omnigraph_compiler::CatalogIdentity;
 use omnigraph_compiler::catalog::Catalog;
+use omnigraph_formats::{
+    Purpose,
+    engine::{replay, rules, semantics},
+};
 use serde::{Deserialize, Serialize};
 
 use super::budget::Budget;
@@ -22,19 +26,19 @@ use crate::bound::BoundPlan;
 /// The replay envelope's format. A change to its fields or their meaning
 /// bumps it; an old envelope is then refused as replan-required, never
 /// reinterpreted.
-pub const REPLAY_VERSION: u32 = 1;
+pub const REPLAY_VERSION: u32 = omnigraph_formats::engine::replay::V1;
 
 /// The catalogue of checks and rewrite rules acceptance applies. A rule id
 /// keeps its meaning within one version. Version 3: Omnigraph 0.19.0's node kinds
 /// (`TargetCut`, `Score`, `Let`, `Union`, `OptionalJoin`, `Correlate`,
 /// `Fuse`) and their checks, each conjunct held to its region among them;
 /// the `rank_bm25_scan` rule left with the native ranked `bm25` scan.
-pub const RULES_VERSION: u32 = 3;
+pub const RULES_VERSION: u32 = omnigraph_formats::engine::rules::V3;
 
 /// The compiler and operator semantics a plan was built under. Version 5:
 /// the language of `match` and its element list, its core operators and A3's
 /// evaluation order.
-pub const SEMANTICS_VERSION: u32 = 5;
+pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V5;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.
@@ -67,6 +71,10 @@ pub struct ReplayEnvelope {
 #[derive(Deserialize)]
 struct Header {
     replay_version: u32,
+}
+
+#[derive(Deserialize)]
+struct RuleHeader {
     rules_version: u32,
     semantics_version: u32,
 }
@@ -82,9 +90,18 @@ impl ReplayEnvelope {
         catalog: Option<String>,
     ) -> Self {
         Self {
-            replay_version: REPLAY_VERSION,
-            rules_version: RULES_VERSION,
-            semantics_version: SEMANTICS_VERSION,
+            replay_version: replay::FORMAT
+                .select(Purpose("save"), REPLAY_VERSION)
+                .expect("declared current replay writer")
+                .number(),
+            rules_version: rules::FORMAT
+                .select(Purpose("save"), RULES_VERSION)
+                .expect("declared current rules writer")
+                .number(),
+            semantics_version: semantics::FORMAT
+                .select(Purpose("save"), SEMANTICS_VERSION)
+                .expect("declared current semantics writer")
+                .number(),
             query: ReplayQuery {
                 source: source.to_string(),
                 name: name.to_string(),
@@ -154,23 +171,23 @@ pub fn decode_replay(
         serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::ReplanRequired {
             reason: format!("the bytes carry no replay envelope header: {error}"),
         })?;
-    for (field, found, supported) in [
-        ("replay_version", header.replay_version, REPLAY_VERSION),
-        ("rules_version", header.rules_version, RULES_VERSION),
-        (
-            "semantics_version",
-            header.semantics_version,
-            SEMANTICS_VERSION,
-        ),
-    ] {
-        if found != supported {
-            return Err(ReplayRefusal::ReplanRequired {
-                reason: format!(
-                    "{field} {found} is not the supported {supported}; resubmit the query"
-                ),
-            });
-        }
-    }
+    let refuse = |field: &str, error: omnigraph_formats::Refusal| ReplayRefusal::ReplanRequired {
+        reason: format!("{field} {error}. Please resubmit the query"),
+    };
+    let purpose = Purpose("replay");
+    replay::FORMAT
+        .admit(purpose, header.replay_version)
+        .map_err(|e| refuse("replay_version", e))?;
+    let children: RuleHeader =
+        serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::ReplanRequired {
+            reason: format!("missing or malformed replay rules header ({error})"),
+        })?;
+    rules::FORMAT
+        .admit(purpose, children.rules_version)
+        .map_err(|e| refuse("rules_version", e))?;
+    semantics::FORMAT
+        .admit(purpose, children.semantics_version)
+        .map_err(|e| refuse("semantics_version", e))?;
     serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::InvalidEvidence {
         reason: format!("the replay envelope does not decode: {error}"),
     })

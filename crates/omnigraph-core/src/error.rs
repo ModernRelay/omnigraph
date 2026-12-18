@@ -283,9 +283,6 @@ fn format_key_conflict(type_key: &str) -> String {
 pub enum BranchStartRefusal {
     /// The commit was written under another accepted schema than the graph's.
     SchemaChanged,
-    /// The commit's `__manifest` version predates the storage upgrade; this
-    /// build reads it only through the legacy history.
-    EarlierStorageFormat,
     /// The branch incarnation that wrote the commit was deleted: its name
     /// names no branch now, or a later branch created under the same name.
     BranchDeleted { branch: String },
@@ -311,9 +308,6 @@ fn format_branch_start_refusal(graph_commit_id: &str, reason: &BranchStartRefusa
     let why = match reason {
         BranchStartRefusal::SchemaChanged => "it was written under an earlier schema; start the \
              branch at a commit written under the current schema"
-            .to_string(),
-        BranchStartRefusal::EarlierStorageFormat => "it was written before the storage upgrade; \
-             start the branch at a commit written after it"
             .to_string(),
         BranchStartRefusal::BranchDeleted { branch } => format!(
             "branch '{branch}', which wrote it, was deleted; start the branch at a commit of a \

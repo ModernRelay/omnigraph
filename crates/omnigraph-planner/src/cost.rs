@@ -2,7 +2,7 @@
 //! optimizer decides here, from `PlanSource` statistics, whether an `Expand`
 //! walks the BTREE-indexed edge scan or the in-memory CSR, and records the
 //! decision on `PhysicalNode::Expand`. Execution adjusts for the observed
-//! frontier and warm CSR; only legacy plans probe index coverage again.
+//! frontier and warm CSR without probing index coverage again.
 
 use omnigraph_compiler::ir::{IRExpr, ValidateCheck};
 use omnigraph_compiler::query::value::{CompOp, Literal};
@@ -231,19 +231,17 @@ pub fn choose_anti_join_strategy(correlated_rows: u64, key_set_rows: u64) -> Ant
 }
 
 /// Whether the per-hop `key_col IN (...)` scan is served by the BTREE
-/// (`Indexed`) or falls back to a full scan (`Degraded`). New plans derive this
-/// from pinned index facts; legacy plans retain the runtime coverage probe.
+/// (`Indexed`) or falls back to a full scan (`Degraded`). The planner derives this
+/// from pinned index facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndexCoverage {
     Indexed,
     Degraded,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverageProvenance {
-    #[default]
-    LegacyAssumed,
     PinnedIndexFacts,
 }
 
@@ -274,7 +272,6 @@ pub struct ExpandCostInputs {
     /// `OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER`).
     pub max_frontier_cap: u64,
     pub coverage: IndexCoverage,
-    #[serde(default)]
     pub coverage_provenance: CoverageProvenance,
     /// Whether the query's CSR is already realized (an earlier Expand or bulk
     /// AntiJoin built it), making the CSR path ≈ free.

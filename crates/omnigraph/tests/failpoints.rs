@@ -11481,17 +11481,10 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
     // definition; blob/change-feed read seams cannot arm write state.
     let cells: &[(&str, Driver)] = &[
         ("branch_control.pre_gates", Driver::BranchCreate),
-        (
-            "branch_create.post_inventory_pre_native",
-            Driver::BranchCreate,
-        ),
-        ("branch_create.post_native", Driver::BranchCreate),
         ("branch_create.post_ref", Driver::BranchCreate),
         ("branch_create.post_row", Driver::BranchCreate),
         ("branch_create.post_tree", Driver::BranchCreate),
         ("branch_delete.post_table_gates", Driver::BranchDelete),
-        ("branch_delete.post_native", Driver::BranchDelete),
-        ("branch_delete.post_archive", Driver::BranchDelete),
         ("branch_delete.pre_tombstone", Driver::BranchDelete),
         ("branch_delete.post_tombstone", Driver::BranchDelete),
         ("branch_delete.post_retired_row", Driver::BranchDelete),
@@ -12902,18 +12895,36 @@ async fn branch_merge_in_doubt_keeps_input_tags_until_cleanup() {
         "unknown publication remains an internal outcome: {error:?}"
     );
     assert!(error.to_string().contains("outcome is in doubt"), "{error}");
+    // Census the pins while held. The normal CLI journey can see only the
+    // post-merge tree, after these transient objects have been released.
+    let format = &omnigraph_formats::catalog::merge_input_tag::FORMAT;
+    let omnigraph_formats::Location::Graph(template) = format.location else {
+        panic!("merge pins must have a graph location");
+    };
     let protected = native.tags().list().await.unwrap();
+    let pins: Vec<_> = protected
+        .keys()
+        .filter(|name| name.starts_with(omnigraph_formats::catalog::MERGE_INPUT_PREFIX))
+        .map(|name| {
+            assert!(
+                omnigraph_core::branch_names::merge_input_owner(name)
+                    .unwrap()
+                    .is_some()
+            );
+            let path = dir.path().join(template.replace("<name>", name));
+            assert!(path.is_file(), "missing {} at {path:?}", format.id);
+            path
+        })
+        .collect();
     assert_eq!(
-        protected
-            .keys()
-            .filter(|name| name.starts_with("__omnigraph_merge_input_v1_"))
-            .count(),
+        pins.len(),
         2,
         "the acknowledged source and target guards must survive an in-doubt fast-forward"
     );
 
     let rows = db.cleanup_as(keep_one(), None).await.unwrap();
     assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+    assert!(pins.iter().all(|path| !path.exists()));
     assert!(
         !native
             .tags()
@@ -12921,7 +12932,7 @@ async fn branch_merge_in_doubt_keeps_input_tags_until_cleanup() {
             .await
             .unwrap()
             .keys()
-            .any(|name| name.starts_with("__omnigraph_merge_input_v1_")),
+            .any(|name| name.starts_with(omnigraph_formats::catalog::MERGE_INPUT_PREFIX)),
         "cleanup observes the landed publication and releases its expired input guards"
     );
     let reopened = helpers::session(Omnigraph::open(uri).await.unwrap());
@@ -15315,40 +15326,6 @@ async fn a_not_ready_historical_fork_retains_its_selected_merge_base_issue_1589(
         reopened.branch_merge("source", "fork").await,
     ] {
         assert_eq!(result.unwrap().outcome, omnigraph::db::MergeOutcome::Merged);
-    }
-}
-
-/// A not-ready row has no tree to stamp: `upgrade` and `upgrade --check`
-/// answer `already_current` on a current graph that holds one.
-#[tokio::test]
-#[serial]
-async fn branch_row_not_ready_branch_leaves_upgrade_already_current() {
-    let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap().to_string();
-    let db = init_and_load(&dir).await;
-    {
-        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
-        db.branch_create("feature")
-            .await
-            .expect_err("the fault after the row leaves the branch not ready");
-    }
-    drop(db);
-    for check in [true, false] {
-        let report = omnigraph::db::upgrade_storage(
-            &uri,
-            omnigraph::db::UpgradeOptions {
-                check,
-                to_format: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            report.outcome,
-            omnigraph::db::UpgradeOutcome::AlreadyCurrent,
-            "check={check}: {report:?}"
-        );
     }
 }
 

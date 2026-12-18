@@ -26,6 +26,54 @@ fn saved(origin: &str, seconds: i64) -> Session {
     }
 }
 
+#[test]
+fn format_specimen_saved_session_and_index() {
+    // An expired session remains readable without making a provider request.
+    let origin = "https://control.example";
+    let mut session = saved(origin, 0);
+    session.expires_at = "2025-01-01T00:00:00Z".into();
+    session.refresh_expires_at = "2025-01-01T01:00:00Z".into();
+    session.access_token = crate::managed::auth::tests::jwt_at(
+        timestamp(&session.expires_at).unwrap().unix_timestamp(),
+        "user_one",
+    );
+    let written = MemoryStore::default();
+    save(&written, &session).unwrap();
+    let restored = MemoryStore::default();
+    let reference = key(&session).unwrap();
+    for (name, id, expected) in [
+        (
+            reference.as_str(),
+            "cli.session",
+            "Restore principal_one and its expired fake tokens",
+        ),
+        (
+            origin,
+            "cli.session_index",
+            "Resolve org_test to the saved session key",
+        ),
+    ] {
+        let value = written.get(name).unwrap().unwrap();
+        let bytes = crate::local_record::sample(
+            id,
+            2,
+            value.as_bytes(),
+            "Save a fake org_test session to an empty memory store",
+            expected,
+            "none",
+        );
+        restored
+            .put(name, std::str::from_utf8(&bytes).unwrap())
+            .unwrap();
+    }
+    let loaded = load_selected(&restored, origin, Some("org_test"))
+        .unwrap()
+        .unwrap();
+    assert!(loaded.identity == session.identity);
+    assert_eq!(loaded.access_token, session.access_token);
+    assert_eq!(loaded.refresh_token, session.refresh_token);
+}
+
 #[tokio::test]
 async fn refresh_rotates_one_keychain_record_after_resource_verifies_same_identity() {
     for (transient, verification_failure) in [

@@ -4,7 +4,7 @@
 //! means what the hand rewrite in this tree means.
 //!
 //! It reads the tree of the pinned GQ 2 commit
-//! (`gq-2` in `.github/predecessors.toml`) under `OMNIGRAPH_GQ_2_TREE`:
+//! (`.github/gq-2-commit`) under `OMNIGRAPH_GQ_2_TREE`:
 //! every `.gqt` case of the GQT corpus and of the benchmark catalog (a
 //! workload with the schema of the fixture `benchmarks.yaml` pairs it with)
 //! and every `.gq` file beside a `.pg` of the same stem. Each query step

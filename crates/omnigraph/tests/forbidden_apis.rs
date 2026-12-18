@@ -153,8 +153,6 @@ const ALLOW_LIST_FILES: &[&str] = &[
     "db/catalog_tests.rs", // Catalog tests that construct `Omnigraph`, so engine-side.
     "core_tests.rs", // Core tests that need `TableStore` or `seams::FailScenario`, so engine-side.
     "omnigraph-core/instrumentation.rs", // The instrumented dataset opener.
-    "db/upgrade.rs",
-    "db/upgrade/tests.rs",
     "omnigraph-catalog/migrations.rs",
     "omnigraph-catalog/history.rs",
     "omnigraph-catalog/commit.rs",
@@ -175,7 +173,6 @@ const PROTOCOL_SCAN_EXCLUDED_FILES: &[&str] = &[
     "omnigraph-catalog/namespace.rs",
     "omnigraph-catalog/tests.rs",
     "omnigraph-storage/read_through_contract.rs",
-    "db/upgrade/tests.rs",
     "db/catalog_tests.rs",
     "core_tests.rs",
     "db/system_roles_tests.rs", // Test-only raw Lance rename fixture.
@@ -226,8 +223,6 @@ const MUTATION_V9: WriteProtocol = WriteProtocol::Exact("Mutation v9");
 const LOAD_V9: WriteProtocol = WriteProtocol::Exact("Load v9");
 const SCHEMA_V9: WriteProtocol =
     WriteProtocol::Exact("schema apply: table pins and schema contract in one manifest CAS");
-const SYSTEM_COLUMNS_V9: WriteProtocol =
-    WriteProtocol::Exact("system-column upgrade: detached renames and schema contract in one CAS");
 const MERGE_V9: WriteProtocol = WriteProtocol::Exact("BranchMerge v9");
 const CLEANUP_RELEASE_CAS: WriteProtocol = WriteProtocol::Exact(
     "publish the cleanup preparation or completion under the captured main version, predecessor release and writer epoch",
@@ -264,7 +259,6 @@ write_surfaces! {
     "loader/mod.rs" => WriteProtocol::Composed("branch create when absent, then Load v9 alias") => ["ingest", "ingest_as", "ingest_file", "ingest_file_as"],
     "db/omnigraph.rs" => SCHEMA_V9 => ["apply_schema", "apply_schema_as", "apply_schema_as_with_catalog_check", "apply_prepared_schema_as"],
     "db/omnigraph.rs" => WriteProtocol::Exact("schema settlement: strict numeric neutral lineage publication") => ["settle_prepared_schema_as"],
-    "db/omnigraph.rs" => SYSTEM_COLUMNS_V9 => ["upgrade_system_columns", "upgrade_system_columns_as"],
     "exec/merge.rs" => MERGE_V9 => ["branch_merge", "branch_merge_as"],
     "exec/merge.rs" => WriteProtocol::Composed("Merge v9, published either as the target head or as an unpublished commit that keeps its merge-input tags") => ["branch_merge_as_with_options"],
     "db/omnigraph.rs" => WriteProtocol::Exact("unpublished commit publication: the proposal's recorded changes replayed through the manifest publisher under its captured authority, required to allocate the proposal's own id") => ["publish_commit_as"],
@@ -273,7 +267,7 @@ write_surfaces! {
     "db/omnigraph.rs" => INDICES_V9 => [
         "ensure_indices_as", "ensure_indices_on_as", "rebuild_full_text_indices_on_as",
     ],
-    "db/omnigraph.rs" => WriteProtocol::TestOnly => ["failpoint_publish_table_head_without_index_rebuild_for_test", "init_with_legacy_system_columns_for_tests"],
+    "db/omnigraph.rs" => WriteProtocol::TestOnly => ["failpoint_publish_table_head_without_index_rebuild_for_test"],
     "db/omnigraph.rs" => OPTIMIZE_V9 => ["optimize_as"],
     "db/omnigraph.rs" => WriteProtocol::PhysicalOnly => ["cleanup_as"],
     "db/omnigraph.rs" => WriteProtocol::NativeRefControl => ["branch_create", "branch_create_as", "branch_create_from", "branch_create_from_as", "branch_delete", "branch_delete_as", "branch_delete_merged_as"],
@@ -590,11 +584,6 @@ const LOW_LEVEL_READ_ONLY_SURFACES: &[(&str, &str, &str)] = &[
         "snapshot_at_with_session",
     ),
     (
-        "omnigraph-catalog/lib.rs",
-        "ManifestCoordinator",
-        "snapshot_at_in_with_session",
-    ),
-    (
         "omnigraph-catalog/retention.rs",
         "ManifestCoordinator",
         "pinned_graph_commit_with_session",
@@ -750,12 +739,6 @@ const LOW_LEVEL_WRITE_SURFACES: &[(&str, &str, &str, WriteProtocol)] = &[
     (
         "db/graph_coordinator.rs",
         "GraphCoordinator",
-        "branch_delete_captured",
-        WriteProtocol::NativeRefControl,
-    ),
-    (
-        "db/graph_coordinator.rs",
-        "GraphCoordinator",
         "branch_delete_through_rows",
         WriteProtocol::NativeRefControl,
     ),
@@ -799,12 +782,6 @@ const LOW_LEVEL_WRITE_SURFACES: &[(&str, &str, &str, WriteProtocol)] = &[
         "omnigraph-catalog/lib.rs",
         "ManifestCoordinator",
         "delete_branch",
-        WriteProtocol::NativeRefControl,
-    ),
-    (
-        "omnigraph-catalog/lib.rs",
-        "ManifestCoordinator",
-        "delete_branch_with_expected",
         WriteProtocol::NativeRefControl,
     ),
     (
@@ -1136,9 +1113,6 @@ durable_calls! {
     // deletion is last, so interrupted settlement can safely finish later.
     ("db/omnigraph/prepared_create.rs", ".delete_prefix(", 2, WriteProtocol::Exact("quiesced token-owned empty birth tables and unpublished manifest files; never graph root or foreign refs")),
     ("db/omnigraph/prepared_create.rs", ".delete(", 1, WriteProtocol::Exact("exact prepared init claim, removed only after all verified birth artifacts")),
-    ("db/upgrade.rs", "commit_builder(", 4, WriteProtocol::Exact("offline storage upgrade: fence, conversion and activation commits with zero retries under main-owned intent, and the per-ref stamp commit of the stamp-only route; the activation commit and main's stamp commit carry the branch rows of every ref when they raise main to the branch-row stamp")),
-    ("db/upgrade.rs", "InsertBuilder::new(", 1, WriteProtocol::Exact("manifest-only conversion rows staged under durable upgrade ownership")),
-    ("db/upgrade.rs", ".execute_uncommitted_stream(", 1, WriteProtocol::Exact("manifest-only conversion rows staged under durable upgrade ownership")),
     ("omnigraph-core/fts_compat.rs", ".put(", 1, WriteProtocol::Composed("staged index artifact")),
     ("omnigraph-core/lance_commit.rs", "CommitBuilder::new(", 1, WriteProtocol::Exact("the one commit constructor, which runs every commit on the session its `CommitDestination` carries (an opened dataset's own, or one named beside a URI), never Lance's default, and applies the commit-timeout policy (Lance's default in production, none while the simulation clock is installed); every commit the engine and the catalog make calls `commit_builder(` and is counted at its own site")),
     ("table_store.rs", ".put(", 1, WriteProtocol::Composed("deleted-ids record spilled to `_omnigraph/deleted_ids/<uuid>.json` before the detached delete commit that names it in its transaction properties; marked by the collector as one of the root's files")),
@@ -1227,9 +1201,6 @@ durable_calls! {
     ("table_store.rs", ".create_index_builder(", 7, WriteProtocol::Composed("staged index primitive (BTREE, BITMAP, LABEL_LIST, NGRAM, full text, vector), RFC 0067 whole-rebuild fold and untrained full-text declaration")),
     ("table_store.rs", ".execute_uncommitted(", 13, WriteProtocol::Composed("staged physical primitive, and the branch-merge scratch append's write")),
     ("table_store.rs", ".delete(", 1, WriteProtocol::Composed("discard of a refused overwrite's own uncommitted fragment files under the dataset's `data/`, named by the finished writers' transactions and referenced by no manifest; a file that stays is logged and left to cleanup, the refusal still wins")),
-    ("db/omnigraph/system_column_upgrade.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("RFC 0067 detached rename-only system-column effect")),
-    ("db/omnigraph/system_column_upgrade.rs", ".commit_changes_with_intent_and_expected(", 1, SYSTEM_COLUMNS_V9),
-    ("db/omnigraph/system_column_upgrade.rs", ".dataset()", 1, SYSTEM_COLUMNS_V9),
     ("exec/merge.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("RFC 0067 detached merge chain")),
     ("exec/merge.rs", ".dataset()", 2, WriteProtocol::Composed("record deleted IDs against the held table snapshot and bind merge-input tags to the captured manifest store")),
     ("db/omnigraph/schema_apply.rs", ".commit_staged_create_exact(", 1, SCHEMA_V9),
@@ -1261,20 +1232,15 @@ durable_calls! {
     ("db/omnigraph/optimize.rs", "commit_updates_on_branch_with_expected(", 1, OPTIMIZE_V9),
     ("db/omnigraph/optimize.rs", ".update_config(", 1, WriteProtocol::PhysicalOnly),
     ("db/omnigraph.rs", ".branch_create(", 2, WriteProtocol::NativeRefControl),
-    ("db/omnigraph.rs", ".branch_delete_captured(", 2, WriteProtocol::NativeRefControl),
     ("db/graph_coordinator.rs", ".create_branch(", 1, WriteProtocol::NativeRefControl),
-    ("db/graph_coordinator.rs", ".delete_branch_with_expected(", 1, WriteProtocol::NativeRefControl),
-    ("omnigraph-core/branch_control.rs", ".create_branch(", 1, WriteProtocol::Composed("graph/data native refs")),
+    ("db/graph_coordinator.rs", ".delete_branch_through(", 1, WriteProtocol::NativeRefControl),
     ("omnigraph-core/lance_clone.rs", ".create_branch(", 1, WriteProtocol::Composed("scoped native clone index-origin forwarding")),
     ("omnigraph-core/lance_clone.rs", "commit_builder(", 1, WriteProtocol::Composed("the shallow-clone commit that is a branch's tree at the fork point its row on main names, with no ref written (RFC \"Branch existence in the catalog\" §Create)")),
     ("omnigraph-core/lance_clone.rs", ".commit(", 1, WriteProtocol::Composed("Lance commit-handler publication forwarding")),
     ("omnigraph-core/lance_clone.rs", ".delete(", 1, WriteProtocol::Composed("Lance commit-handler deletion forwarding")),
-    ("omnigraph-core/branch_control.rs", ".replace_metadata(", 1, WriteProtocol::NativeRefControl),
     ("omnigraph-core/branch_control.rs", ".put_if_absent(", 1, WriteProtocol::Composed("installs immutable Lance branch identity from the accepted graph branch row and verifies the receipt on an ambiguous write")),
-    ("omnigraph-core/branch_control.rs", ".put_opts(", 1, WriteProtocol::Composed("create-only archive of the exact legacy retirement record")),
     ("omnigraph-core/branch_control.rs", ".delete(", 1, WriteProtocol::Composed("unlink an unregistered, unprotected native ref after collection of its tree")),
-    ("omnigraph-core/branch_control.rs", ".tags(", 1, WriteProtocol::ReadOnlyAccess),
-    ("omnigraph-catalog/retention.rs", ".tags(", 2, WriteProtocol::Composed("create a nonce-owned merge-input tag or list existing native tags on a pre-release graph")),
+    ("omnigraph-catalog/retention.rs", ".tags(", 1, WriteProtocol::Composed("create a nonce-owned merge-input tag")),
     ("db/graph_coordinator.rs", ".cas(", 1, CLEANUP_RELEASE_CAS),
     ("omnigraph-catalog/cleanup_release.rs", ".publish_rows(", 1, CLEANUP_RELEASE_CAS),
     ("omnigraph-catalog/lib.rs", ".publish_rows(", 3, WriteProtocol::Composed("publish a live branch row on main, a tombstone on the retiring branch, or its retired row on main through the writer-fenced row publisher")),
@@ -1283,7 +1249,6 @@ durable_calls! {
     ("omnigraph-catalog/cleanup_release.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/retention.rs", ".delete(", 1, WriteProtocol::Composed("release acknowledged nonce-owned merge tags or tags with proven dead target authority")),
     ("db/omnigraph/optimize.rs", ".tags(", 1, WriteProtocol::ReadOnlyAccess),
-    ("db/omnigraph/optimize.rs", ".delete(", 1, WriteProtocol::PhysicalOnly),
     ("db/omnigraph/collector.rs", ".tags(", 2, WriteProtocol::ReadOnlyAccess),
     ("omnigraph-core/branch_control.rs", ".force_delete_branch(", 1, WriteProtocol::Composed("graph/data native refs")),
     ("db/omnigraph/optimize.rs", ".force_delete_branch(", 1, WriteProtocol::PhysicalOnly),
@@ -1315,7 +1280,7 @@ durable_calls! {
     ("db/omnigraph/schema_apply.rs", ".dataset()", 1, SCHEMA_V9),
     // The sixth accessor reports deferred FTS coverage from an immutable
     // snapshot; it only reads index metadata and never stages or publishes.
-    ("db/omnigraph/optimize.rs", ".dataset()", 11, WriteProtocol::Composed("Optimize planning, including each plan's measure against its table ceilings, + read-only coverage and native-fork inventory + the configuration clear's read-back after a failed removal + physical cleanup, including the release of expired proposal tags and of expired unattached tags descendants first, each confirmed by a readback")),
+    ("db/omnigraph/optimize.rs", ".dataset()", 9, WriteProtocol::Composed("Optimize planning, including each plan's measure against its table ceilings, + read-only coverage and native-fork inventory + the configuration clear's read-back after a failed removal + physical cleanup, including the release of expired proposal tags and of expired unattached tags descendants first, each confirmed by a readback")),
     ("db/omnigraph/optimize.rs", ".into_dataset()", 3, WriteProtocol::PhysicalOnly),
     // The persisted CSR/CSC adjacency artifact (`__graph_index/csr-current.bin`):
     // derived, regenerable topology written ONLY from `optimize`'s tail (never
@@ -1386,10 +1351,9 @@ const DURABLE_PRIMITIVES: &[&str] = &[
     "discard_exact_schema_staging(",
     ".branch_create(",
     ".branch_delete(",
-    ".branch_delete_captured(",
     ".create_branch(",
     ".delete_branch(",
-    ".delete_branch_with_expected(",
+    ".delete_branch_through(",
     ".replace_metadata(",
     ".force_delete_branch(",
     "TableStore::create_empty_dataset(",
@@ -2752,12 +2716,6 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         "removal of a refused overwrite's own uncommitted fragment files, each under a fresh Lance data-file name the same call's writer minted and no manifest references; a late delete can only remove that file, and a file that stays is cleanup's",
     ),
     (
-        "db/omnigraph/optimize.rs",
-        ".delete(",
-        1,
-        "removal of the retirement archive of a `__manifest` tree the collector reclaims at or above the branch-row stamp: the file was written once by a legacy delete under a ULID-suffixed native name no later lifetime reuses, and nothing reads it at that stamp; a late delete removes a file of a tree already gone, and a file that stays is the next cleanup's",
-    ),
-    (
         "db/omnigraph/collector.rs",
         ".delete(",
         1,
@@ -2864,12 +2822,6 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         ".force_delete_branch(",
         1,
         "reclaims the tree of a retired branch lifetime, whose ULID name is never reused",
-    ),
-    (
-        "omnigraph-core/branch_control.rs",
-        ".replace_metadata(",
-        1,
-        "writes the retirement record of one branch lifetime; a late copy can only restore that same retired record, which every reader filters",
     ),
     (
         "omnigraph-core/instrumentation.rs",
@@ -3496,7 +3448,6 @@ fn graph_manifest_writer_methods_are_not_public_escape_hatches() {
         "init_commit_with_session",
         "branch_create",
         "branch_create_at",
-        "branch_delete_captured",
         "commit_updates_with_actor",
         "commit_updates_with_actor_with_expected",
         "commit_changes_with_intent_and_expected",
@@ -3542,7 +3493,7 @@ fn graph_manifest_writer_methods_are_not_public_escape_hatches() {
         "create_branch",
         "create_branch_at",
         "delete_branch",
-        "delete_branch_with_expected",
+        "delete_branch_through",
         "claim_writer_epoch",
     ] {
         let hidden = catalog_ast
@@ -3579,7 +3530,7 @@ fn graph_manifest_writer_methods_are_not_public_escape_hatches() {
         "create_branch",
         "create_branch_at",
         "delete_branch",
-        "delete_branch_with_expected",
+        "delete_branch_through",
         "claim_writer_epoch",
     ];
     let shim = "db/manifest.rs";
@@ -4147,7 +4098,6 @@ fn native_branch_controls_use_post_gate_captures_not_handle_refreshes() {
         "branch_create_as",
         "branch_create_from_impl",
         "branch_delete_impl",
-        "delete_captured_branch_storage",
     ] {
         let function = functions
             .get(function_name)
@@ -4162,7 +4112,7 @@ fn native_branch_controls_use_post_gate_captures_not_handle_refreshes() {
     for (function_name, capture_method) in [
         ("branch_create_as", "capture_branch_control_source"),
         ("branch_create_from_impl", "capture_branch_control_source"),
-        ("branch_delete_impl", "open_coordinator_for_branch"),
+        ("branch_delete_impl", "main_control_for_delete"),
     ] {
         let function = functions
             .get(function_name)
@@ -4219,7 +4169,6 @@ fn native_branch_controls_use_post_gate_captures_not_handle_refreshes() {
         "branch_create_as",
         "branch_create_from_impl",
         "branch_delete_impl",
-        "delete_captured_branch_storage",
     ] {
         let function = functions
             .get(function_name)
@@ -4479,9 +4428,8 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     }
 }
 
-/// A branch delete retires the ref in one catalog function, between the
+/// A branch delete retires the registration in one catalog function, between the
 /// withdrawal of the version the process holds there and the holder's drop.
-/// The upgrade retires its own lock ref, which no process claims.
 #[test]
 fn branch_claim_is_dropped_where_its_process_retires_the_branch() {
     let src = engine_src_root();
@@ -4493,7 +4441,7 @@ fn branch_claim_is_dropped_where_its_process_retires_the_branch() {
         let ast = parse_rust_source(&contents, &relative);
         let retires = call_inventory(&ast)
             .counts
-            .get("retire_branch_recoverably")
+            .get("retired_row")
             .copied()
             .unwrap_or(0);
         if retires > 0 {
@@ -4503,8 +4451,8 @@ fn branch_claim_is_dropped_where_its_process_retires_the_branch() {
     sites.sort();
     assert_eq!(
         sites,
-        vec![("db/upgrade.rs".to_string(), 1), (catalog.to_string(), 1)],
-        "a branch ref is retired by the catalog's one function and the upgrade's lock release; \
+        vec![(catalog.to_string(), 1)],
+        "one catalog function retires a branch registration, \
          another site deletes a branch its process still holds, which a bound handle then \
          reads with no probe"
     );
@@ -4512,11 +4460,11 @@ fn branch_claim_is_dropped_where_its_process_retires_the_branch() {
     let contents = std::fs::read_to_string(guarded_path(&src, catalog))
         .expect("read omnigraph-catalog/lib.rs for the branch retire's owner function");
     let ast = parse_rust_source(&contents, catalog);
-    let owners = function_blocks(&ast, "retire_held_branch");
+    let owners = function_blocks(&ast, "delete_branch_by_row");
     assert_eq!(
         owners.len(),
         1,
-        "{catalog} defines one `retire_held_branch`"
+        "{catalog} defines one `delete_branch_by_row`"
     );
     let mut retire = CallInventory::default();
     retire.visit_block(&owners[0]);
@@ -4524,7 +4472,7 @@ fn branch_claim_is_dropped_where_its_process_retires_the_branch() {
     assert_eq!(
         (
             count("withdraw_held_version"),
-            count("retire_branch_recoverably"),
+            count("retired_row"),
             count("release_writer_epoch"),
         ),
         (1, 1, 1),

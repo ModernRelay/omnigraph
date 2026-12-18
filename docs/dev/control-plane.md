@@ -53,13 +53,11 @@ runtime capability checks. Registration consumes authenticated endpoint attestat
 refresh verifies unchanged incarnation and never synthesizes a route. This does
 not qualify BYOC private routing. See the [operator reference](../user/cli/targets.md).
 
-Pending/accepted lifecycle evidence remains separate from configuration and
-credential custody. Preserve it across removal, logout and upgrade. Retiring the
-old grammar does not authorize discarding unresolved work or replaying it under
-a new identity. `config recover-operations --source DIR --profile NAME`
-preserves matching legacy folder evidence without accepting old configuration
-or submitting remote operations; `managed::lifecycle::pending` (in `omnigraph-cli`) owns that copy/retire
-protocol.
+Pending and accepted lifecycle records remain separate from configuration
+and credentials. Preserve them across removal and logout. Finish outstanding
+work with the CLI that wrote the records before switching releases. The CLI
+refuses older bindings and journals. It cannot import prior project records
+or replay unresolved work under a new identity.
 
 The CLI's managed HTTP adapter obtains current access before each new request,
 including status polls. A rotating credential pair lives only in the OS
@@ -94,7 +92,7 @@ scope, response validation and refusal tests.
 |---|---|
 | `__cluster/state.json` | Applied resources, outstanding deployment authority, bounded results and the admission stamp |
 | `__cluster/resources/` | Content-addressed queries, policies and immutable deployment bundles |
-| `__cluster/recoveries/` | Legacy evidence, never executed or swept: serving quarantines a graph a sidecar names, plan/status/observe warn, an identity-authorized plan refuses, and ledger conversion requires it resolved |
+| `__cluster/recoveries/` | Retired evidence. Operation IDs cannot identify a graph. Serving and writer admission refuse pending records without reading their bodies. Plan, status and observe report their locations. |
 | `__cluster/approvals/` | Preserved legacy audit artifacts; no operational approval writer |
 | `__cluster/lock.json` | Persisted control lock for lifetime cluster admission |
 | `__cluster/lease/<lock_id>/` | Heartbeats and the takeover claim of a leased S3 serving lock |
@@ -105,8 +103,8 @@ All stored control objects use the shared storage adapter. Filesystem replacemen
 
 The engine has no ordinary graph recovery sidecar: schema, table pins and
 lineage publish together in `__manifest`. The deployment ledger stores prepared schema and
-graph-birth and graph-deletion authority in one outstanding record. Legacy control evidence is
-preserved for explicit conversion checks, never executed by a fallback sweep.
+graph-birth and graph-deletion authority in one outstanding record. Only the
+build that wrote older recovery evidence can resolve it.
 
 ## Operation record
 
@@ -159,10 +157,10 @@ stamp attempt, up to six submissions per object per admission. An unresolved
 response requires read-back or recovery. When a served deployment or operation-record
 request detects a replaced lock or stamp, it closes process admission before
 returning, including for read-only observations. Only fresh bootstrap initializes
-ledger v5. Ordinary serving and writes refuse earlier ledger versions.
-The historical stopped-writer converter handles v1 and v2 and writes v2.
-Unknown versions and `state.lock: false` refuse. There is no offline/online
-mode field or legacy apply, import, refresh or approval executor.
+ledger v5. Readers check the version before decoding the ledger body. Every
+other version fails with `unsupported_state_version`, including during plan,
+status and observe. There is no offline converter. Deployment refuses
+`state.lock: false`.
 
 Apply manages graphs, schemas, queries, policies and provider/Blob bindings.
 Runtime changes are validated before effects and activated with the achieved
@@ -170,10 +168,11 @@ revision. Retained roots, trust and storage format stay fixed. Removing a graph
 from desired configuration deletes its exact managed root, including all branches,
 retained history and managed Blob bytes. It does not follow external Blob
 references or delete peer roots. Adoption, missing-root recreation and catalog
-repair refuse. Normal engine open requires v14 to v20; server HTTP requires v0.15.
+repair refuse. Engine open requires graph stamp 20 and schema IR 5. The server
+requires HTTP contract 0.15.
 
 The applied revision and every achieved base retain each graph's exact source/IR
-digests and identity domain/version, captured coherently during conversion and
+digests and identity domain/version, captured at graph creation and
 advanced by successful schema outcomes. Serving and preparation of every affected graph compare
 this identity even after receipt eviction, rejecting a recreated graph with
 identical schema text. Unaffected graph opens are skipped. Ordinary apply never

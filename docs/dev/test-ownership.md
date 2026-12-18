@@ -65,12 +65,10 @@ The engine integration suite is grouped by behavior, not implementation module:
 | Search and physical indexes | `search.rs`, `integration/scalar_indexes.rs`, `lance_surface_guards.rs`, `cases/rrf_*.gqt` (fusion rows against the reference interpreter, every population shape included), in-source `engine/operators/fuse.rs` tests (ranks counted once per target per arm), `integration/repro_issue_563.rs` (`#[ignore]`d overflow-scale symptom tier) |
 | Writes, validation, schema, and policy | `writes.rs`, `integration/validators.rs`, `schema_apply.rs`, `policy_engine_chassis.rs` |
 | Branches, snapshots, diffs, and merges | `integration/branching.rs`, `integration/point_in_time.rs`, `integration/changes.rs`, `integration/merge_truth_table.rs`, `integration/merge_fast_forward.rs` |
-| Recovery and crash windows | `integration/recovery.rs`, `failpoints.rs` (including the `live_handle_*` liveness owners: a live handle writes again once faults stop, without reopening), `detached_commit_matrix.rs` (the RFC 0067 writer × window × fault × recovery-actor matrix over the insert, multi-table, load, cleanup, ensure-indices, full-text-rebuild, merge, schema-apply, optimize, system-column-upgrade and Blob put and clear writers; the same-handle liveness actor runs by default and `OMNIGRAPH_MATRIX=full` adds the other-process and cleanup actors), in-source manifest/recovery tests |
-| Writer epoch: the row, the check, the holder and the claim | In-source `crates/omnigraph-catalog/src/tests.rs` (`v17_…`) owns the row's round trip, the check's outcomes, the claim's one version, two claims racing, the branch-identity precondition and the refusal below stamp 17, a second process being a publisher with a holder registry of its own; `failpoints.rs` (`branch_claim_…`) owns the door across two real processes through the child-process helper, since the holder is process-wide: a parked publish fenced, a claim above a late write, the race, a recreated branch, a lost acknowledgement, an in-doubt claim, a write whose future is dropped after its commit, a replaced owner's delete that matches nothing in its view and its claim left in doubt, a branch its own process deletes, and what an owner reads of a bound branch another process deleted, until its next write; `policy_engine_chassis.rs` owns the `branch_claim` gate; `integration/write_cost.rs`, `integration/write_cost_s3.rs` and `integration/branch_control_cost.rs` own that a write on a held bound branch issues the requests of an unclaimed one less its head probes, and that a claim costs one publish; `integration/warm_read_cost.rs` (`held_bound_branch_…`) owns that a read there issues no probe, that a second handle of the owner process reaches its publish without one, and that a held branch that is not the bound one is read as before its claim; in-source `v17_the_holder_version_follows_each_landed_publication` owns the version the skip compares and its withdrawal by a failed or dropped attempt; `forbidden_apis.rs` owns that the claim alone writes the row and the holder, that a held head moves only where its version is recorded or withdrawn, and that a branch is retired only where its holder is dropped; DST `WorldOp::WriterClaim` (`Scenario::writer_claims`, fault-free universes only) runs claims among random operations of one process, and the `WriterClaim` rows of the [storage-cost golden](#dst-storage-cost-golden) pin a first claim's object-store calls; the `.gqt` case `held_branch_owner_reads_its_own_writes_across_restart.gqt` owns that the branch's owner reads back its own writes before and after a restart, through the `# writer: held` header pin ([GQT README](../../crates/omnigraph-gqt/README.md#plan-expectations)), which is how a case runs on a held branch; `held_branch_owner_reads_a_write_whose_publish_stays_in_doubt.gqt`, `held_branch_contended_writes_land_and_are_read.gqt` and `held_branch_write_that_fails_before_its_publish_changes_nothing.gqt` own a held publish left in doubt, held writes under contention, and a held write that fails before its publish followed by one that matches nothing; gqt-core's `writer_header_…` tests own the pin's one value, its refusal on `--store` and the runner's claim, and the bench's `raw_dataset_plan_…` and `writer_pin_is_refused_on_a_workload_file` tests the refusal of a dataset recipe and of a workload file |
+| Recovery and crash windows | `integration/recovery.rs`, `failpoints.rs` (including the `live_handle_*` liveness owners: a live handle writes again once faults stop, without reopening), `detached_commit_matrix.rs` (the RFC 0067 writer × window × fault × recovery-actor matrix over the insert, multi-table, load, cleanup, ensure-indices, full-text-rebuild, merge, schema-apply, optimize and Blob put and clear writers; the same-handle liveness actor runs by default and `OMNIGRAPH_MATRIX=full` adds the other-process and cleanup actors), in-source manifest/recovery tests |
+| Writer epoch: the row, the check, the holder and the claim | In-source `crates/omnigraph-catalog/src/tests.rs` (`v17_…`) owns the row's round trip, the check's outcomes, the claim's one version, two claims racing, the branch-identity precondition, a second process being a publisher with a holder registry of its own; `failpoints.rs` (`branch_claim_…`) owns the door across two real processes through the child-process helper, since the holder is process-wide: a parked publish fenced, a claim above a late write, the race, a recreated branch, a lost acknowledgement, an in-doubt claim, a write whose future is dropped after its commit, a replaced owner's delete that matches nothing in its view and its claim left in doubt, a branch its own process deletes, and what an owner reads of a bound branch another process deleted, until its next write; `policy_engine_chassis.rs` owns the `branch_claim` gate; `integration/write_cost.rs`, `integration/write_cost_s3.rs` and `integration/branch_control_cost.rs` own that a write on a held bound branch issues the requests of an unclaimed one less its head probes, and that a claim costs one publish; `integration/warm_read_cost.rs` (`held_bound_branch_…`) owns that a read there issues no probe, that a second handle of the owner process reaches its publish without one, and that a held branch that is not the bound one is read as before its claim; in-source `v17_the_holder_version_follows_each_landed_publication` owns the version the skip compares and its withdrawal by a failed or dropped attempt; `forbidden_apis.rs` owns that the claim alone writes the row and the holder, that a held head moves only where its version is recorded or withdrawn, and that a branch is retired only where its holder is dropped; DST `WorldOp::WriterClaim` (`Scenario::writer_claims`, fault-free universes only) runs claims among random operations of one process, and the `WriterClaim` rows of the [storage-cost golden](#dst-storage-cost-golden) pin a first claim's object-store calls; the `.gqt` case `held_branch_owner_reads_its_own_writes_across_restart.gqt` owns that the branch's owner reads back its own writes before and after a restart, through the `# writer: held` header pin ([GQT README](../../crates/omnigraph-gqt/README.md#plan-expectations)), which is how a case runs on a held branch; `held_branch_owner_reads_a_write_whose_publish_stays_in_doubt.gqt`, `held_branch_contended_writes_land_and_are_read.gqt` and `held_branch_write_that_fails_before_its_publish_changes_nothing.gqt` own a held publish left in doubt, held writes under contention, and a held write that fails before its publish followed by one that matches nothing; gqt-core's `writer_header_…` tests own the pin's one value, its refusal on `--store` and the runner's claim, and the bench's `raw_dataset_plan_…` and `writer_pin_is_refused_on_a_workload_file` tests the refusal of a dataset recipe and of a workload file |
 | Maintenance and substrate fences | `integration/maintenance.rs`, `lance_surface_guards.rs`, `integration/lance_version_columns.rs`, `forbidden_apis.rs` |
 | Export and lineage | `integration/export.rs`, `integration/lineage_projection.rs` |
-| Legacy-vintage graphs (`id`/`src`/`dst` spellings, born at the current stamp) | `integration/legacy_columns.rs` — load, query, export round trip, evolution; needs `--features failpoints` |
-| System-column upgrade (RFC 0040 step 3: respelling in place on a supported standalone graph; vintage is independent of the storage stamp) | `system_column_upgrade.rs`: check and execute, preflight refusals, every window before the manifest commit leaving no residue, a complete contract and table state after a post-commit failure, same-handle retry, the control-object cost; needs `--features failpoints` |
 | Cost and benchmark contracts | `integration/write_cost.rs`, `integration/write_cost_s3.rs`, `integration/warm_read_cost.rs`, `integration/branch_control_cost.rs`, `integration/merge_cost.rs`, `integration/changes_cost.rs`, the checkpoint/head lookup instruments, the correlated-block strategy instrument `integration/anti_join_cost.rs`, the exact float `sum` instrument `integration/float_aggregate_cost.rs` (wall time and query-pool peak, ungrouped and grouped), the GQT benchmark adapter tests in `omnigraph-bench`, and, for the exact storage calls of one operation, the [DST storage-cost golden](#dst-storage-cost-golden) |
 
 Use `tests/helpers/mod.rs` for the standard graph, snapshots, row reads, Blob selectors, and bounded Blob collection. Recovery helpers belong in `tests/helpers/recovery.rs`; object-store counters belong in `tests/helpers/cost.rs`; graphs whose rows trip the ordered-scan sorter cap belong in `tests/helpers/wide_rows.rs`.
@@ -154,14 +152,10 @@ cleanup and proves that the original and overlay inventories remain intact;
 the planning-cost owner continues its modern and legacy cases after refusal.
 Do not enable experimental capabilities to make release qualification pass.
 
-Cross-version evidence must begin with bytes written by the genuine predecessor,
-not a current fixture with a changed writer version. Check indexed and uncovered
-search, nullable vectors, managed Blob payloads, branches and historical reads
-before and after candidate writes, compaction and cleanup. Restore a whole-root
-backup and read the candidate-written root with the predecessor before claiming
-a qualified rollback. This is independent of graph-stamp conversion; unchanged
-V2_2 files and an unchanged graph stamp do not establish reader compatibility
-on their own.
+For a Lance dependency change, exercise indexed and uncovered search, nullable
+vectors, managed Blob payloads, branches and retained snapshots before and
+after writes, compaction and cleanup. Use a graph created with the supported
+storage format.
 
 The core `captured_provider` test runs isolated subprocesses because native
 provider environment snapshots are process-wide. It exercises S3 and Azure
@@ -307,8 +301,7 @@ cluster ownership and offline source-read ordering.
 Maintenance delivery tests use the existing output and application owners.
 They cover partial writes and flush failures, full-text rebuild publication and
 actor retention, and target-output failure before writable admission. Extend
-`cli_data` and `cli_cluster` for cleanup preview/consent and maintenance addressing;
-`crossversion_upgrade` retains ownership of storage-upgrade compatibility.
+`cli_data` and `cli_cluster` for cleanup preview/consent and maintenance addressing.
 
 Cluster delivery tests extend the application and output owners. Direct apply
 tests fail supplied stdout/stderr writes and flushes, then inspect the original
@@ -435,7 +428,7 @@ qualification against regional AWS S3 with real server processes and IAM
 roles. The RustFS CI job runs its offline fixture tests. See the
 [native S3 release procedure](native-s3-qualification.md#manual-release-qualification).
 
-CLI suites own their named planes: cluster lifecycle, data commands, stored queries, schema/config, cross-version rebuild, embedded/remote parity, and local/remote system journeys. Keep `OMNIGRAPH_HOME` hermetic by using `tests/support::cli()` or `cli_process()`.
+CLI suites own their named planes: cluster lifecycle, data commands, stored queries, schema/config, embedded/remote parity, and local/remote system journeys. Keep `OMNIGRAPH_HOME` hermetic by using `tests/support::cli()` or `cli_process()`.
 
 CLI `integration/cli_mcp.rs` owns the stdio MCP bridge against a real served cluster and a stand-in endpoint: refusals before any I/O, tool listing with and without the bridge's `--write`, graph binding, reads equal to the server's own `/mcp` answers, a Unix-socket endpoint refused before it connects, `--as`, credential re-reading from the target's `auth` source after a 401 without resending, the server's `WWW-Authenticate` challenge relayed with a 401, managed resource identity renewal without replay or control-token forwarding, wrong-incarnation and actor-override refusals, cancellation, and unreachable servers or lost answers that start nothing and resend nothing. In-source `commands/mcp` tests own framing, binding and narrowing rules, and that the bridge names no server or MCP implementation crate.
 
@@ -443,8 +436,8 @@ CLI `integration/cli_data.rs` owns `studio` through stand-in platform openers on
 
 `omnigraph-config` in-source tests own the operator file's grammar as read: the version gate, unknown fields ignored and reported, the strict reading, retired fields, normalization, graph ids, control-plane ids, OAuth client credentials and the checked-in JSON Schema's agreement with the types. CLI in-source `operator_schema` tests own the agreement of those rules with what the CLI executes (graph ids, control-plane ids, the catalogue scope), and `integration/cli_schema_config.rs` owns `config validate` and the edits refusing a field the CLI does not know.
 
-Deployment tests extend these owners: cluster `tests.rs` pins no-reset
-ledger conversion, captured source bytes, exact-ID lookup, bounded results and
+Cluster `tests.rs` checks that unsupported ledgers remain untouched during
+inspection and deployment. It also pins captured source bytes, exact-ID lookup, bounded results and
 exact applied schema identity after receipt eviction; `admission.rs` pins lifetime
 exclusion and exact reconciliation admission. The storage faults in
 `deployment/bootstrap_fault_tests/admission_stamps.rs` start each case with a
@@ -467,129 +460,18 @@ not qualification of live Azure lease-loss or delayed accepted writes.
 
 The system tests start workspace binaries on ephemeral localhost ports. Set `OMNIGRAPH_SKIP_SYSTEM_E2E=1` only in constrained local sandboxes; CI's configured owners must not skip.
 
-### Cross-version rebuild and storage upgrade
+## Internal formats
 
-The cross-version rebuild owner, `integration/crossversion_upgrade.rs`, runs each predecessor case against a row of the [predecessor registry](testing.md#predecessor-binaries) and skips it when the row is not provisioned, so a local `cargo test -p omnigraph-cli --test integration crossversion_upgrade::` is green even while CI's `V5 ↔ V10 Format Fence` is red. To run the fence locally, provision its row and run the exact case:
+`omnigraph-formats` checks the [registry](versioning.md) and scans workspace
+source for version declarations. The crate that owns a format tests its
+codec and refusal paths. Exercise malformed and unsupported headers before
+recovery or publication, including the check that a refusal leaves stored
+bytes untouched. Schema-apply and historical-read tests own atomic contract
+publication and retained snapshots within the supported graph format.
 
-```bash
-python3 scripts/predecessors.py provision stamp-5
-cargo test --locked -p omnigraph-cli --test integration crossversion_upgrade::current_v10_refuses_and_rebuilds_genuine_v5_and_v5_refuses_v10 -- --exact --nocapture
-```
-
-The v6↔v10 fence works the same way with the `release-0.10.0` row. The stamps between them are described in [versioning](versioning.md#current-storage-contract). The v0.9 journey (`release-0.9.0`) is a different case, a fully exercised v6 graph — branches, edges, vectors, full-text and blobs — that the current binary refuses and that is rebuilt from a 0.9 export; `Test Workspace` provisions both rows and runs both journeys on every pull request that changes engine input. The v3 (`release-0.7.2`) and v4 (`release-0.8.1`) cases run only where a row is provisioned.
-
-The separate `Storage Upgrade Compatibility` CI job requires the
-`storage_upgrade` cases of `integration/crossversion_upgrade.rs` (the report on a fresh
-graph, the cluster-path refusal and the eight genuine journeys:
-`genuine_lance11_storage_upgrade_round_trip`,
-`genuine_v13_storage_upgrade_preserves_history`,
-`genuine_v0_11_0_storage_upgrade_preserves_history`,
-`genuine_v0_11_0_storage_upgrade_after_predecessor_cleanup`,
-`genuine_v0_10_0_to_stamp_8_storage_upgrade_preserves_history`,
-`genuine_v0_10_0_to_stamp_9_by_default_storage_upgrade_preserves_history`,
-`genuine_gq_2_storage_upgrade_names_every_one_way_schema_construct` and
-`genuine_gq_2_storage_upgrade_full_text_rebuild_is_undone_by_the_predecessor`,
-the last two with the `gq-2` row, the published main build before the
-GQ 3 break), the engine
-`db::upgrade::tests`, `lance_version_columns` and `forbidden_apis`. Missing
-cases, empty runs and skipped required cases fail the job.
-
-The Lance dependency journey uses the `lance-11` row, an exact main commit
-built from source, and the test checks its actual manifest writer version is
-Lance 11.0.0. The predecessor writes graph format 16 and the candidate's
-publishes keep it; this journey calls no `upgrade`. The predecessor builds full-text and vector indexes, managed Blobs,
-nullable outer vectors, an uncovered search tail, branches and history. Cold
-candidate reads must leave its whole root unchanged, including index UUIDs and
-analyzer certificates. Candidate writes, an explicit full-text rebuild, optimize and cleanup are followed by
-predecessor reads of the new state and retained snapshots, including an old
-untrained analyzer declaration. Rollback in place after the candidate built or
-rebuilt an index is not supported
-([upgrade guide](../user/operations/upgrade.md#lance-substrate-upgrades-v010-v014)), so
-the predecessor must refuse or answer as the candidate does: its full-text query
-on main, whose postings the candidate rebuilt with fingerprint (format 2)
-certificates, must fail with its certificate refusal and return no rows, while
-its key lookup and its `contains` filters, planned through the NGRAM index the
-candidate's optimize built, must equal the candidate's answers. Finally the test
-restores its offline whole-root byte-copy backup at the original path, the
-supported rollback, and reads it with both binaries. This qualifies those
-exercised shapes, not arbitrary external Lance datasets or every possible
-downgrade.
-
-The `stamp-13` row is built from the last main commit that wrote format 13.
-Its `snapshot --json` and the current `upgrade --check` must both report 13.
-The journey converts native-addressable branches with a merge and a fork,
-and compares their rows and history through cleanup and an offline backup
-restore. The original writer then retires the restored fork's parent. Its
-archive remains without a native ref, and both checking and executing the
-upgrade must refuse without changing any source object.
-
-The 0.11.x journeys need the released CLIs, rows `release-0.11.0` (writes
-stamp 9) and `release-0.10.0`.
-`genuine_v0_11_0_storage_upgrade_preserves_history` also deletes and recreates
-a branch, reads a deleted parent's commit through its child and applies a schema
-change (a new type and a nullable property
-on the existing `Doc`, with a commit before and one after it) and an
-`optimize` with the old binary, asserts that the three root schema objects
-are byte-identical after `completed`, and compares what the two commits
-around the apply answer for the added property before and after the upgrade.
-`genuine_v0_11_0_storage_upgrade_after_predecessor_cleanup`
-runs the old binary's `cleanup --keep 1` before the upgrade. After the
-upgrade, a write and a merge, `cleanup --older-than 7d` refuses a table on a
-pre-upgrade linear pin. `cleanup --keep 1` then passes and keeps every
-`__manifest` version; `--older-than 7d` and `--keep 100` still refuse, and
-`--older-than 0s` passes, as the upgrade guide
-describes. A commit the old binary refused as reclaimed must be refused after
-the upgrade, any other failure of a read fails the journey, and at least one
-commit must still be served.
-`genuine_v0_10_0_to_stamp_8_storage_upgrade_preserves_history` builds the
-graph with 0.10.0, takes it to stamp 8 with the 0.11.0
-`upgrade --to-format 8`, and upgrades from there;
-`genuine_v0_10_0_to_stamp_9_by_default_storage_upgrade_preserves_history`
-lets the 0.11.0 `upgrade` run to its default target (stamp 9, the three
-handlers through the system-column respelling). That route needs a graph
-with only main, so 0.10.0 merges and deletes `review` before 0.11.0's default
-conversion, and 0.11.0 forks `temp` after it. The journey asserts the reads at
-every commit main lists right after the predecessor's conversion, those
-written before the respelling among them. Main builds 10 to 13 also
-print `0.11.0`, so these journeys prove their source by the stamp
-`snapshot --json` reports, not by `--version`.
-
-The job provisions its five rows with `require: true`, so a journey whose row
-is missing fails instead of skipping. To run the crossversion scope locally,
-provision the same rows and run its cases:
-
-```bash
-python3 scripts/predecessors.py provision stamp-13 lance-11 release-0.10.0 release-0.11.0 gq-2
-cargo dev-test --test integration crossversion_upgrade:: -- --test-threads=1
-```
-
-The job itself runs the exact `storage_upgrade` names
-`check-storage-upgrade-ci.py --list-cases crossversion --compiled` takes from a
-`-- --list` of the same feature graph, and checks the log against them
-([ci.md](ci.md)).
-
-`db/upgrade/tests.rs` owns the `upgrade_storage` protocol over
-`legacy::write::LegacyHistory`, the test-only writer of
-`omnigraph-catalog` that replays scripted publishes: `create` in the stamp-13
-overwrite order, `create_stamped` in the flat shape of stamps 8 and 9, for
-which the test module also writes the three root schema objects. It covers
-the reports (`already_current` with no write on a fresh graph,
-`unsupported_source`, `unsupported_target`, the pending-marker reports,
-`--check` leaving the store untouched), conversion and equivalence of main,
-named refs and fresh forks, the pre-fence refusals and bounds, every seam
-interrupted and rerun, and the post-upgrade reads: commit list and change feed
-across the upgrade, numeric snapshots below it, merges on a legacy base,
-retired refs, leftover merge-input tags and `cleanup`. The census, plan,
-locator codecs and legacy read arms are owned by the `legacy_` tests of
-`omnigraph-catalog` (`tests.rs`, `history.rs`). A fixture cannot drift from
-the predecessor unnoticed only because the genuine journey is required; change
-both together. Keep ordinary-open refusal for all pre-v14 stamps.
-`schema_apply.rs`, `system_column_upgrade.rs` and historical-read owners cover
-atomic contract publication, first-touch retry and historical reads under
-the schema accepted at their commit (`point_in_time.rs`, beside the GQT cases
-that apply a schema between commits). The catalog tests own row uniqueness, projection and validation;
-`lance_surface_guards.rs` owns the filtered packed-record scan. See the
-[support matrix](versioning.md#storage-upgrade-support-matrix).
+The CLI integration tests in `gq_compat.rs` check both directions of schema
+compatibility and full-text index rollback against the GQ 2 binary built by
+[Cross-Version Comparison](#cross-version-comparison).
 
 ## Commands
 
@@ -714,7 +596,7 @@ CI owner enrolls the complete corpus.
 GQ 3 replaced the query language in one break, and the corpus was respelled
 with it. `scripts/cross-version.py` makes "the respelled corpus answers as
 GQ 2 did" a check: for every `.gqt` case present at the pinned GQ 2
-commit (`gq-2` in `.github/predecessors.toml`, the merge base with `main`) and
+commit (`.github/gq-2-commit`, the merge base with `main`) and
 in this tree, under the same path or one git's rename detection pairs, it runs
 the commit's text of the case with that commit's `omnigraph-gqt` and this
 tree's text with this tree's runner. GQ 2 text found after that commit,
@@ -744,7 +626,7 @@ the same message under the simulation is a warning, its later steps
 uncompared; any other run failure is an error.
 
 ```bash
-GQ_2_SOURCE_COMMIT="$(python3 scripts/predecessors.py commit gq-2)"
+GQ_2_SOURCE_COMMIT="$(cat .github/gq-2-commit)"
 git worktree add --detach /tmp/gq2 "$GQ_2_SOURCE_COMMIT"
 (cd /tmp/gq2 && cargo build --locked -p omnigraph-gqt --bin omnigraph-gqt --target-dir /tmp/gq2-target)
 cargo build --locked -p omnigraph-gqt --bin omnigraph-gqt

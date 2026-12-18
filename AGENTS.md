@@ -63,6 +63,7 @@ Workspace members live under `crates/`, plus `skills/` and
 
 - **Language:** `omnigraph-compiler` (parse, type check to the core IR) and
   `omnigraph-planner` (logical/physical plans and optimizer).
+- **Internal formats:** `omnigraph-formats` owns the [encoding inventory](crates/omnigraph-formats/README.md).
 - **Engine:** `omnigraph-engine` (directory `crates/omnigraph`);
   `omnigraph-core`, the engine's shared base (`OmniError`, Lance dataset
   access, request instrumentation, Lance native ref control

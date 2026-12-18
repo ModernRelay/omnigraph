@@ -5,7 +5,7 @@ use std::fs;
 use omnigraph::db::{
     GraphCreateReconciliation, InitOptions, Omnigraph, PreparedGraphCreate, ReadTarget,
 };
-use omnigraph_compiler::schema::parser::{parse_persisted_schema_contract, parse_schema};
+use omnigraph_compiler::schema::parser::parse_schema;
 use omnigraph_compiler::{
     SchemaIR, SchemaIdentityDomain, compile_schema_shape, resolve_schema_ir, schema_ir_hash,
     schema_ir_pretty_json,
@@ -15,10 +15,6 @@ use crate::helpers::*;
 
 fn compile_shape(source: &str) -> omnigraph_compiler::SchemaShape {
     compile_schema_shape(&parse_schema(source).unwrap()).unwrap()
-}
-
-fn compile_persisted_shape(source: &str) -> omnigraph_compiler::SchemaShape {
-    compile_schema_shape(&parse_persisted_schema_contract(source).unwrap()).unwrap()
 }
 
 /// Replace the `schema_contract` row of main's `__manifest` with `source` and
@@ -511,10 +507,10 @@ async fn init_creates_graph() {
 }
 
 #[tokio::test]
-async fn open_accepts_historical_body_unique_but_init_rejects_it_issue_1305() {
+async fn init_and_open_reject_unenforceable_body_unique_issue_1305() {
     // Body-level `@unique` was admitted on Blob, list and vector members, none
     // of which the write path can enforce (issue 1305 for list and vector).
-    // New admission refuses each; a graph that already holds one still opens.
+    // Check the same rule for fresh and stored schema sources.
     const CASES: [(&str, &str, &str); 3] = [
         (
             r#"
@@ -581,117 +577,15 @@ node Document {
         let accepted = db.catalog().bound_schema_ir().unwrap().clone();
         drop(db);
 
-        let historical_ir =
-            resolve_schema_ir(&accepted, &compile_persisted_shape(historical_schema))
-                .unwrap()
-                .schema_ir;
-        publish_schema_contract_row(uri, historical_schema, &historical_ir).await;
-
-        let reopened = Omnigraph::open(uri)
-            .await
-            .unwrap_or_else(|error| panic!("historically admitted schema must open: {error}"));
-        assert_eq!(reopened.schema_source().as_str(), historical_schema);
-        assert!(
-            reopened
-                .snapshot_of(ReadTarget::branch("main"))
-                .await
-                .unwrap()
-                .dataset("node:Document")
-                .is_some()
-        );
+        publish_schema_contract_row(uri, historical_schema, &accepted).await;
+        for result in [
+            Omnigraph::open(uri).await,
+            Omnigraph::open_read_only(uri).await,
+        ] {
+            let error = result.err().expect("reject unsupported stored constraint");
+            assert!(error.to_string().contains(refusal), "{error}");
+        }
     }
-}
-
-#[tokio::test]
-async fn historical_body_unique_list_ends_by_dropping_its_property_issue_1305() {
-    // The guide's exit for a historically admitted `@unique` on a list:
-    // dropping every property it names removes it in one apply, and the
-    // property can then be added back without it and written. A constraint
-    // that also names a property that stays cannot be removed in place.
-    const BASE_SCHEMA: &str = r#"
-node Document {
-    title: String @key
-    label: String?
-    tags: [String]?
-}
-"#;
-    const UNIQUE_TAGS: &str = r#"
-node Document {
-    title: String @key
-    label: String?
-    tags: [String]?
-    @unique(tags)
-}
-"#;
-    const UNIQUE_LABEL_TAGS: &str = r#"
-node Document {
-    title: String @key
-    label: String?
-    tags: [String]?
-    @unique(label, tags)
-}
-"#;
-    const WITHOUT_TAGS: &str = r#"
-node Document {
-    title: String @key
-    label: String?
-}
-"#;
-    const TAGS_ROW: &str = r#"{"type":"Document","data":{"title":"a","tags":["x","y"]}}"#;
-
-    async fn historical_graph(dir: &tempfile::TempDir, historical_schema: &str) -> Session {
-        let uri = dir.path().to_str().unwrap();
-        let db = Omnigraph::init(uri, BASE_SCHEMA).await.unwrap();
-        let accepted = db.catalog().bound_schema_ir().unwrap().clone();
-        drop(db);
-        let historical_ir =
-            resolve_schema_ir(&accepted, &compile_persisted_shape(historical_schema))
-                .unwrap()
-                .schema_ir;
-        publish_schema_contract_row(uri, historical_schema, &historical_ir).await;
-        helpers::session(Omnigraph::open(uri).await.unwrap())
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let db = historical_graph(&dir, UNIQUE_TAGS).await;
-    let error = db
-        .load("main", TAGS_ROW, omnigraph::loader::LoadMode::Replace)
-        .await
-        .expect_err("the historical @unique(tags) refuses a write that sets tags");
-    assert!(
-        error.to_string().contains("unsupported column type List(")
-            && error.to_string().contains("for @unique/@key enforcement"),
-        "{error}"
-    );
-
-    db.db()
-        .apply_schema(WITHOUT_TAGS)
-        .await
-        .expect("dropping the only property @unique names removes the constraint");
-    db.db()
-        .apply_schema(BASE_SCHEMA)
-        .await
-        .expect("the property comes back without the constraint");
-    db.load("main", TAGS_ROW, omnigraph::loader::LoadMode::Replace)
-        .await
-        .expect("a write that sets tags succeeds once the constraint is gone");
-    assert_eq!(db.db().schema_source().as_str(), BASE_SCHEMA);
-    assert_eq!(count_rows(db.db(), "node:Document").await, 1);
-
-    let dir = tempfile::tempdir().unwrap();
-    let db = historical_graph(&dir, UNIQUE_LABEL_TAGS).await;
-    let error = db
-        .db()
-        .apply_schema(WITHOUT_TAGS)
-        .await
-        .expect_err("a constraint that also names a kept property cannot end in place");
-    assert!(
-        error
-            .to_string()
-            .contains("removing constraints from 'Document' is not supported"),
-        "{error}"
-    );
-    assert_eq!(db.db().schema_source().as_str(), UNIQUE_LABEL_TAGS);
 }
 
 #[tokio::test]

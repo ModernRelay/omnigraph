@@ -107,8 +107,9 @@ pub(crate) use omnigraph_core::{fts_analysis, fts_compat};
 /// [`certified_insert_absence_rows`]. A strict insert mints it after its preflight. An
 /// upsert mints it only when Lance's merge statistics and the transaction's shape prove
 /// that it inserted every source row and updated nothing.
-pub(crate) const INSERT_ABSENCE_PROPERTY: &str = "omnigraph.insert_absence";
-pub(crate) const INSERT_ABSENCE_V1: &str = "v1";
+pub(crate) const INSERT_ABSENCE_PROPERTY: &str =
+    omnigraph_formats::catalog::INSERT_ABSENCE_PROPERTY;
+pub(crate) const INSERT_ABSENCE_V1: &str = omnigraph_formats::catalog::INSERT_ABSENCE_VALUE;
 
 const EXTERNAL_BLOB_PROBE_CONCURRENCY: usize = 8;
 /// The IVF partition count of a new vector index. A fold keeps the index's own count,
@@ -477,7 +478,15 @@ pub(crate) fn has_insert_absence_certificate(transaction: &Transaction) -> bool 
         .transaction_properties
         .as_ref()
         .and_then(|properties| properties.get(INSERT_ABSENCE_PROPERTY))
-        .is_some_and(|value| value == INSERT_ABSENCE_V1)
+        .is_some_and(|value| {
+            value == INSERT_ABSENCE_V1
+                && omnigraph_formats::catalog::insert_absence::FORMAT
+                    .admit(
+                        omnigraph_formats::Purpose("verify insert"),
+                        omnigraph_formats::catalog::insert_absence::V1,
+                    )
+                    .is_ok()
+        })
 }
 
 /// Transaction property of a keyed write's `Operation::Update`: its `merge_insert` had
@@ -490,15 +499,25 @@ pub(crate) fn has_insert_absence_certificate(transaction: &Transaction) -> bool 
 /// strict inserts. Batch and proven strict inserts carry `insert_absence` instead,
 /// which consumers accept as the same proof. An upsert that only inserted carries both.
 /// A missing marker, as on an external Lance merge, only forces a fallback.
-pub(crate) const NO_BY_SOURCE_DELETE_PROPERTY: &str = "omnigraph.no_by_source_delete";
-pub(crate) const NO_BY_SOURCE_DELETE_V1: &str = "v1";
+pub(crate) const NO_BY_SOURCE_DELETE_PROPERTY: &str =
+    omnigraph_formats::catalog::NO_BY_SOURCE_DELETE_PROPERTY;
+pub(crate) const NO_BY_SOURCE_DELETE_V1: &str =
+    omnigraph_formats::catalog::NO_BY_SOURCE_DELETE_VALUE;
 
 pub(crate) fn has_no_by_source_delete_marker(transaction: &Transaction) -> bool {
     transaction
         .transaction_properties
         .as_ref()
         .and_then(|properties| properties.get(NO_BY_SOURCE_DELETE_PROPERTY))
-        .is_some_and(|value| value == NO_BY_SOURCE_DELETE_V1)
+        .is_some_and(|value| {
+            value == NO_BY_SOURCE_DELETE_V1
+                && omnigraph_formats::catalog::no_by_source_delete::FORMAT
+                    .admit(
+                        omnigraph_formats::Purpose("verify update"),
+                        omnigraph_formats::catalog::no_by_source_delete::V1,
+                    )
+                    .is_ok()
+        })
 }
 
 /// The ids a delete commit removed, recorded at staging for change discovery (RFC
@@ -695,7 +714,13 @@ pub(crate) async fn fragment_deletion_vector(
         .unwrap_or_default())
 }
 
-fn stamp_no_by_source_delete(transaction: &mut Transaction) {
+fn stamp_no_by_source_delete(transaction: &mut Transaction) -> Result<()> {
+    omnigraph_formats::catalog::no_by_source_delete::FORMAT
+        .select(
+            omnigraph_formats::Purpose("keyed merge"),
+            omnigraph_formats::catalog::no_by_source_delete::V1,
+        )
+        .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
     let properties = transaction
         .transaction_properties
         .get_or_insert_with(|| Arc::new(HashMap::new()));
@@ -703,6 +728,7 @@ fn stamp_no_by_source_delete(transaction: &mut Transaction) {
         NO_BY_SOURCE_DELETE_PROPERTY.to_string(),
         NO_BY_SOURCE_DELETE_V1.to_string(),
     );
+    Ok(())
 }
 
 /// Whether `transaction` only changes indexes. Lance applies a `CreateIndex` with every
@@ -1342,9 +1368,6 @@ async fn commit_detached(
 /// it added on `base` is still stored and protected from `cleanup`'s orphan rule
 /// (`collector::verify_staged_objects`). Every table effect of an online writer passes
 /// here. A refusal leaves the version as unpublished staging.
-///
-/// The offline `omnigraph upgrade` commits `__manifest` without this check: its graph
-/// refuses every other opener, so no `cleanup` can run between its two steps.
 async fn verify_committed_objects(
     base: &Dataset,
     committed: &Dataset,
@@ -4068,6 +4091,7 @@ impl TableStore {
             .await?;
         if merge_stats_prove_pure_insert(&stats, merged_rows)
             && let Err(error) = certify_insert_absence(
+                omnigraph_formats::Purpose("upsert"),
                 &mut staged.transaction,
                 expected_read_version,
                 id_field_id,
@@ -4261,6 +4285,7 @@ impl TableStore {
         };
         validate_transaction_exact_id_filter(&transaction, id_field_id, context)?;
         certify_insert_absence(
+            omnigraph_formats::Purpose("insert"),
             &mut transaction,
             expected_read_version,
             id_field_id,
@@ -8592,7 +8617,7 @@ fn staged_column_patch_result(
         .iter()
         .map(|fragment| fragment.id)
         .collect();
-    stamp_no_by_source_delete(&mut uncommitted.transaction);
+    stamp_no_by_source_delete(&mut uncommitted.transaction)?;
     Ok(StagedWrite::with_commit_metadata(
         uncommitted.transaction,
         StagedCommitMetadata::affected_rows(None),
@@ -8624,6 +8649,7 @@ fn validate_transaction_exact_id_filter(
 /// show: an insertion-only `Update` whose filter holds precisely the source keys and
 /// whose fragments hold as many rows.
 fn certify_insert_absence(
+    purpose: omnigraph_formats::Purpose,
     transaction: &mut Transaction,
     expected_read_version: u64,
     id_field_id: i32,
@@ -8725,6 +8751,9 @@ fn certify_insert_absence(
             "{context}: insertion-absence certificate property already contains an unsupported value"
         )));
     }
+    omnigraph_formats::catalog::insert_absence::FORMAT
+        .select(purpose, omnigraph_formats::catalog::insert_absence::V1)
+        .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
     let properties = transaction
         .transaction_properties
         .get_or_insert_with(|| Arc::new(HashMap::new()));
@@ -9243,7 +9272,7 @@ fn staged_keyed_merge_result(
             )));
         }
     };
-    stamp_no_by_source_delete(&mut uncommitted.transaction);
+    stamp_no_by_source_delete(&mut uncommitted.transaction)?;
     Ok(StagedWrite::with_commit_metadata(
         uncommitted.transaction,
         StagedCommitMetadata::affected_rows(uncommitted.affected_rows),

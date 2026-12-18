@@ -454,9 +454,7 @@ impl ModeOrigin {
         &self,
         probe: impl Future<Output = Result<crate::table_store::IndexCoverage>>,
     ) -> Option<Result<crate::table_store::IndexCoverage>> {
-        if matches!(self, Self::Costed(inputs)
-            if inputs.coverage_provenance == omnigraph_planner::CoverageProvenance::PinnedIndexFacts)
-        {
+        if matches!(self, Self::Costed(_)) {
             None
         } else {
             Some(probe.await)
@@ -465,7 +463,7 @@ impl ModeOrigin {
 }
 
 /// Correct the recorded mode for the observed frontier and warm CSR, probing
-/// coverage only for legacy plans. The indexed start retains its per-hop policy.
+/// coverage only when no cost inputs are available. The indexed start retains its per-hop policy.
 pub(super) async fn decide_expand_start(
     frontier_rows: Option<usize>,
     graph_index: &GraphIndexHandle,
@@ -1764,7 +1762,7 @@ mod coverage_tests {
     #[tokio::test]
     async fn pinned_facts_never_poll_the_runtime_probe() {
         for coverage in [IndexCoverage::Indexed, IndexCoverage::Degraded] {
-            let mut inputs = ExpandCostInputs {
+            let inputs = ExpandCostInputs {
                 frontier_rows: 1,
                 edge_count: 10,
                 src_node_count: 10,
@@ -1777,19 +1775,14 @@ mod coverage_tests {
                 probe_factor: 1.0,
             };
             assert!(
-                ModeOrigin::Costed(inputs.clone())
+                ModeOrigin::Costed(inputs)
                     .runtime_coverage(async {
                         panic!("pinned index facts must not trigger a runtime metadata probe")
                     })
                     .await
                     .is_none()
             );
-            inputs.coverage_provenance = CoverageProvenance::LegacyAssumed;
-            for origin in [
-                ModeOrigin::Costed(inputs),
-                ModeOrigin::Pinned,
-                ModeOrigin::Uncosted,
-            ] {
+            for origin in [ModeOrigin::Pinned, ModeOrigin::Uncosted] {
                 let probe = origin
                     .runtime_coverage(async { Ok(crate::table_store::IndexCoverage::Indexed) })
                     .await;

@@ -22,13 +22,8 @@ graph capabilities.
 
 ### Graph keys
 
-Schema-v9 node/edge tables carry the exact non-null `__id` unenforced primary
-key (edges also `__src`/`__dst`); v8 tables keep the `id`/`src`/`dst` spellings
-introduced in v6, and the explicit system-column upgrade (RFC 0040) renames them
-with one rename-only `Operation::Project` commit per table
-(`TableStore::renamed_schema`), staged detached and published as a pin (RFC
-0067, detached-only), which must keep every fragment, field id, the primary-key
-marker and index attachments. Strict insert/upsert uses the sealed
+Node and edge tables carry the exact non-null `__id` unenforced primary key.
+Edge endpoints use `__src` and `__dst`. Strict insert/upsert uses the sealed
 filter-bearing adapter; raw keyed Append is forbidden. Both of Lance 15's
 merge routes, the full-table join and the indexed probe, record the
 inserted-key Bloom filter (lance-format/lance#10606), so route choice is a
@@ -42,7 +37,7 @@ probe bounds rather than at the filter.
 **Owners:** `lance_surface_guards.rs`
 (`indexed_route_concurrent_same_key_insert_conflicts`,
 `inserted_key_filter_has_no_false_negatives_above_its_sizing_point`),
-staged-table tests, `forbidden_apis.rs`, `system_column_upgrade.rs`
+staged-table tests, `forbidden_apis.rs`
 
 ### Stable row IDs
 
@@ -89,8 +84,8 @@ restriction at the bump whose stamp is the commit's own version.
 ### KNN result order
 
 Lance 15 preserves rank through parallel V2 row-stream payload hydration.
-Its scanner merges those streams in distance order before returning them. Supported graph
-writers, including the supported upgrade sources, select V2_2. Lance's top-k
+Its scanner merges those streams in distance order before returning them. Graph writers
+select V2_2. Lance's top-k
 keeps whichever rows it meets first at the `k`-th distance, so a tie at a
 window's last place would follow fragment order: a `nearest` scan asks Lance for
 `k + 1` rows, doubles that fetch while the last row it returned ties the `k`-th,
@@ -305,7 +300,7 @@ no rows, never the rows of a different analysis. Rollback in place after this
 build has built or rebuilt an index is therefore not supported; the supported
 rollback restores the whole-root backup taken before the upgrade, or rebuilds
 the indexes with the older binary
-([upgrade guide](../user/operations/upgrade.md#lance-substrate-upgrades-v010-v014)).
+([upgrade guide](../user/operations/upgrade.md#index-rollback)).
 The CLI's `genuine_lance11_storage_upgrade_round_trip` journey pins the refusal
 and the backup restore.
 
@@ -576,9 +571,8 @@ data file with a `base_id` (`open_current_file_reader`). Its optional
 caller supplies none, so Lance opens a `SchedulerConfig::max_bandwidth`
 scheduler for each inherited file. A Lance branch reaches its parent's files
 through `base_id`; a graph branch stages detached commits in the table's own
-base and never holds such a file, but a table fork created before v11 (a Lance
-branch) does, so a fragment holding one is read one row per `take`, without I/O
-coalescing, and counted as `single_row_reads`. Drop that fallback at the bump
+base. If a fragment does contain an inherited file, the reader requests one
+row per `take`, without I/O coalescing, and counts it as `single_row_reads`. Drop that fallback at the bump
 that honors the passed scheduler for every base.
 
 **Owners:**
@@ -807,31 +801,8 @@ semantics);
 
 ### Branches/tags
 
-Each graph-branch lifetime is `{logical}.{ULID}`; bare names identify legacy
-lifetimes. Below storage format 18, unretired native
-`__manifest/_refs/branches/` entries define logical branches. Deletion writes identity-bound retirement metadata, archives the exact
-`BranchContents` inside its native tree, and keeps the marked native ref for historical reads. Needed
-native ancestry and historical merge-base providers remain readable through the
-retained ref. User `__manifest` tags block logical deletion; valid engine merge-input
-tags instead protect their exact snapshots until the target publication witness
-expires.
-
-Stock `Branches::get` and `list` include every physical ref. Below format 18,
-Omnigraph's logical manifest helpers validate and filter `omnigraph.retired_manifest_branch`, a
-version-1 JSON value binding the exact native name and identifier. An absent
-marker means live; malformed, unsupported, or mismatched metadata fails closed.
-The metadata update publishes retirement and preserves unrelated metadata.
-Retirement keeps the marked native ref and archives the exact `BranchContents`
-inside its native tree; retries validate the same identity in the ref or
-archive. Native branch controls retain Omnigraph's existing process-local
-serialization. Cold logical enumeration reads active refs; cached named-write
-admission checks the existing ref lookup without an added request. Cleanup and
-historical resolution read archives. Cleanup retains required native ancestors
-and exact merge-base providers, then reclaims unneeded trees with their
-archives. Delayed staging is judged from the complete post-list identity cut and
-final capture validation, so its retirement history need not remain forever.
-
-At or above format 18 the branch set is `main`'s catalog: one config entry of
+Each named graph-branch lifetime has a native name `{logical}.{ULID}`.
+`main`'s catalog records the branch set in one config entry of
 `main`'s `__manifest` per branch, keyed `omnigraph.branch.<native name>` and
 decoded by `BranchRows`; a retired branch keeps its key with the value `-`.
 Logical enumeration (`live_named_branches`) reads `main`'s live entries with no
@@ -869,16 +840,9 @@ retries the whole inventory up to three total attempts. A disappeared ref
 drops out of the next listing. An object still listed but unreadable at the
 bound produces an error. Lance 15's native `list_branches` silently omits an
 entry that returned `NotFound`.
-Resolving a logical branch name (`branch_control::resolve_live_native_branch`)
-lists `_refs/branches/` once and reads only that branch's own incarnations, so
-another branch's retirement rewrite, or its malformed retirement record, no
-longer fails a branch open or a held-ref re-resolve; fresh creation narrows content reads to its source and the target's equal,
-ancestor and descendant names.
-Below format 18, operations that require a complete inventory, including
-logical enumeration and cleanup, still read every active ref; maintenance and
-historical resolution also read retirement archives. At or above format 18,
-logical resolution and enumeration read the entries on `main`. Lance uses
-the corresponding immutable ref to check out the resolved native name. Recheck the native read guard when `from_path` reads a ref in one `get`.
+Logical resolution and enumeration read the branch entries on `main`. Lance uses
+the corresponding immutable ref to check out the resolved native name.
+Recheck the native read guard when `from_path` reads a ref in one `get`.
 
 **Owners:** `branch_control.rs` exact-read and inventory-retry tests,
 `lance_surface_guards.rs::branch_ref_read_survives_concurrent_metadata_rewrite`
@@ -900,9 +864,8 @@ origins. Native tree candidates are frozen before graph capture; after table
 inventories, unchanged branches, identities, heads and tag inventories must
 validate before deletion. Valid staging witnesses are judged against captured
 heads and a complete post-list live-identity cut; ambiguous ownership stays.
-Unneeded retired trees and their archives are collectible after dependency
-closure. Foreign linear versions remain untouched; orphan objects require their
-own seven-day age on the store's clock. A sweep (never a plan, which writes
+Unneeded retired trees are collectible after dependency closure. Foreign
+linear versions remain untouched. Orphan objects require their own seven-day age on the store's clock. A sweep (never a plan, which writes
 nothing and dates by the host clock it is given, `OrphanClock::Advisory`)
 reads one clock per store: it writes `_omnigraph/collector_clock` beside
 `main`'s `__manifest` before it lists any manifest, and, were a table's
@@ -914,11 +877,9 @@ age before the commit's manifest, comparing on the manifest's store, and
 refuses an added object on any other store, whose clock has no order against
 the manifest's (`collector::verify_staged_objects`). The proof assumes a
 store dates an object no earlier than it becomes listable; a gap there
-(the PUT's duration on S3) is milliseconds against seven days. The
-offline `omnigraph upgrade` conversion of `__manifest` commits attached
-and is not checked: its graph refuses every other opener, so no `cleanup`
-runs between its stage and its commit. A failed trace keeps its table, and incomplete origin tracing
-prevents physical-file deletion across the run.
+(the PUT's duration on S3) is milliseconds against seven days. A failed trace
+keeps its table, and incomplete origin tracing prevents physical-file
+deletion across the run.
 
 `--keep N` retains the newest N `__manifest` versions per live branch, which is
 N graph commits, and every table version they pin; it never counts Lance
@@ -935,7 +896,7 @@ manifest with its writer's clock, so the times are not monotonic in the version.
 Each is classified under its listed number, and a body naming another version is
 refused. A manifest the run reads must decode or the plan fails; one it prunes
 unread is not checked, since its pins are not roots either way. `--older-than`
-also gates pre-v11 fork collection using tree and native ref object timestamps
+also gates table fork collection using tree and native ref object timestamps
 before closing over dependencies. Any recent object retains such a fork,
 including a fresh retirement metadata update over an old tree. Ref metadata
 listings for this age check occur only during cleanup with an explicit age
@@ -958,18 +919,14 @@ nothing of the graph's captured binding, its storage IO scope or, in a test or
 DST build, a simulated S3 bucket, whose name it would build a real client for
 (issue 1541). Every commit the engine makes therefore starts from
 `lance_commit::commit_builder`, whose `CommitDestination` carries the session:
-an opened dataset's own, or one named beside a URI. A branch's tree at or above
-format 18 (`lance_clone::create_branch_tree`) commits on its source's session.
+an opened dataset's own, or one named beside a URI. A branch tree
+(`lance_clone::create_branch_tree`) commits on its source's session.
 
 Lance 15's `Dataset::create_branch` reserves the native ref before cloning.
 Its clone builder receives the source object store and store parameters, but
-uses the default session. The ref protocol below format 18 calls this method
-with the captured binding's provider options. Its existence probe still runs
-outside the graph's storage I/O scope, so a graph below format 18 on a
-simulated bucket cannot create a branch. At or above format 18 the accepted
-catalog registration owns the choice of source, and the engine installs the
-matching ref and clones with the source dataset’s session, store and installed
-commit handler. Revisit the bound clone when Lance’s native clone preserves
+uses the default session. The accepted catalog registration selects the source.
+The engine installs the matching ref and clones with the source dataset’s
+session, store and installed commit handler. Revisit the bound clone when Lance’s native clone preserves
 that binding.
 
 The DST shared-memory provider decodes a URI path once, as the S3 and GCS
@@ -989,11 +946,8 @@ No table fork is created for a graph branch: a branch write stages detached on
 the dataset and native ref its inherited registration names. Lance's
 `create_branch` accepts a detached id as the parent but leaves the branch
 headless (a linear commit on it is refused), which is why the engine forks
-nothing. Forks created before v11
-(`fork.{incarnation}.m{base_version}.{commit_ULID}`, `legacy` in the incarnation
-position) stay valid: a registration naming one opens there, `table_fork_owner`
-records ownership, and `cleanup` may reclaim an unreferenced one after its
-parsed owner incarnation is gone and tag, ancestry and age protections allow it.
+nothing. When evaluating a table fork for cleanup, the collector checks
+`table_fork_owner`, owner liveness, tags, ancestry and age protections.
 Canonical ULIDs and version numbers are required for that name-based liveness
 check; generated forks with malformed or `legacy` owner components stay
 retained. Names never establish table ownership.
@@ -1148,7 +1102,7 @@ absent tokens and unrecognized representations are unchanged.
 
 ### Packed catalog record
 
-Since stamp v12 the `__manifest` record fields are one `Struct` column with
+The `__manifest` record fields are one `Struct` column with
 `lance-encoding:packed = true`, which Lance 2.1+ stores row-major in one column
 (`PackedStructVariablePerValueEncoder`), so a scan reads one column's pages for
 the record. Two Lance 15 limits still shape the layout: a packed struct child
@@ -1171,8 +1125,7 @@ only when native child projection is qualified.
 
 A branch's highest-ID `__manifest` fragment holds its hot rows; other fragments
 hold cold registry rows reused by the publisher. Generic `optimize` preserves
-this layout. The stamp that introduced each row kind, and the stamps a binary
-serves, are in [versioning](versioning.md#current-storage-contract).
+this layout. See [versioning](versioning.md) for the supported catalog stamp.
 
 ## Other surfaces
 

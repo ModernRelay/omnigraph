@@ -45,11 +45,11 @@ jobs:
       - name: Run the slow cases
         run: cargo run -p omnigraph-gqt --locked --bin omnigraph-gqt -- crates/omnigraph-gqt/cases_slow
 
-      # The two-version law and CI use the same predecessor as storage upgrade tests.
+      # The nightly law and pull request checks use the same GQ 2 build.
       - name: Build the GQ 2 CLI
         run: |
           set -euo pipefail
-          GQ_2_SOURCE_COMMIT="$(python3 scripts/predecessors.py commit gq-2)"
+          GQ_2_SOURCE_COMMIT="$(cat .github/gq-2-commit)"
           gq2_source="$RUNNER_TEMP/omnigraph-gq-2"
           gq2_cli="$RUNNER_TEMP/omnigraph-gq-2-cli"
           git fetch --no-tags --depth=1 origin "$GQ_2_SOURCE_COMMIT"

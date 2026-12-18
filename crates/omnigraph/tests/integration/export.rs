@@ -1018,47 +1018,6 @@ async fn export_jsonl_preserves_explicit_ids_for_non_key_graphs() {
         .unwrap();
     assert_eq!(srcs.value(0), "note-1");
     assert_eq!(dsts.value(0), "note-2");
-
-    #[cfg(feature = "failpoints")]
-    {
-        let legacy_dir = tempfile::tempdir().unwrap();
-        let legacy = helpers::session(
-            Omnigraph::init_with_legacy_system_columns_for_tests(
-                legacy_dir.path().to_str().unwrap(),
-                NOTE_SCHEMA,
-            )
-            .await
-            .unwrap(),
-        );
-        legacy
-            .load_jsonl(&exported, LoadMode::Overwrite)
-            .await
-            .unwrap();
-        let current = checked_fingerprint(&db, "main").await;
-        let old = checked_fingerprint(&legacy, "main").await;
-        assert_eq!(current.schema_digest, old.schema_digest);
-        assert_eq!(current.types, old.types);
-        assert_eq!(current.graph_digest, old.graph_digest);
-
-        // Legacy schemas can still declare _row_ user fields. The exact
-        // Lance virtual columns are excluded from row hashes.
-        let with_label =
-            NOTE_SCHEMA.replace("text: String", "text: String\n    _row_label: String?");
-        legacy.apply_schema(&with_label).await.unwrap();
-        let before = checked_fingerprint(&legacy, "main").await;
-        let edited = NOTE_DATA.replace(r#""text":"Alpha""#, r#""text":"Alpha","_row_label":"λ""#);
-        legacy
-            .load_jsonl(&edited, LoadMode::Overwrite)
-            .await
-            .unwrap();
-        let after = checked_fingerprint(&legacy, "main").await;
-        assert_eq!(before.schema_digest, after.schema_digest);
-        assert_ne!(
-            before.types[0].content_digest,
-            after.types[0].content_digest
-        );
-        assert_ne!(before.graph_digest, after.graph_digest);
-    }
 }
 
 #[tokio::test]

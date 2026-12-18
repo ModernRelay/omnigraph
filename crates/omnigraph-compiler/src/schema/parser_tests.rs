@@ -361,62 +361,6 @@ embedding: Vector(2)
 }
 
 #[test]
-fn test_persisted_contract_parser_allows_only_historical_body_unique_issue_1305() {
-    let historical_node = r#"
-node Document {
-payload: Blob?
-@unique(payload)
-}
-"#;
-    let historical_edge = r#"
-node Document { name: String }
-edge Attaches: Document -> Document {
-payload: Blob?
-@unique(src, payload)
-}
-"#;
-    // Issue 1305: body-level `@unique` on a list or vector was admitted until
-    // admission refused it; graphs that already hold one must still open.
-    let historical_list = r#"
-node U {
-slug: String @key
-tags: [String]?
-@unique(tags)
-}
-"#;
-    let historical_vector = r#"
-node U { slug: String @key }
-edge Near: U -> U {
-embedding: Vector(2)?
-@unique(@src, embedding)
-}
-"#;
-    for historical in [
-        historical_node,
-        historical_edge,
-        historical_list,
-        historical_vector,
-    ] {
-        assert!(parse_schema(historical).is_err());
-        assert!(parse_persisted_schema_contract(historical).is_ok());
-    }
-
-    // Property-level Blob annotations were never admitted by the old parser;
-    // the compatibility path must not widen that boundary.
-    let never_admitted = r#"
-node Document {
-payload: Blob? @unique
-}
-"#;
-    let error = parse_persisted_schema_contract(never_admitted).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("@unique is not supported on blob property Document.payload")
-    );
-}
-
-#[test]
 fn test_existing_blob_key_index_and_embed_refusals_remain_pinned() {
     let cases = [
         (
@@ -638,23 +582,6 @@ fn test_parse_range_rejects_integer_bounds_outside_i64() {
             assert!(err.contains("integer range bound"), "{bounds}: {err}");
             assert!(err.contains("outside I64"), "{bounds}: {err}");
             assert!(err.contains(value), "{bounds}: {err}");
-            let persisted = parse_persisted_schema_contract(&input).unwrap();
-            let SchemaDecl::Node(node) = &persisted.declarations[0] else {
-                unreachable!();
-            };
-            assert!(
-                node.constraints.iter().any(|constraint| matches!(
-                    constraint,
-                    Constraint::Range {
-                        min: Some(ConstraintBound::Float(_)),
-                        ..
-                    } | Constraint::Range {
-                        max: Some(ConstraintBound::Float(_)),
-                        ..
-                    }
-                )),
-                "persisted overflow must remain Float: {bounds}"
-            );
         }
     }
 }
@@ -767,6 +694,7 @@ fn test_parse_edge_unique_src_dst() {
         );
     }
     for (constraint, expected) in [
+        ("@unique(src, dst)", "the system field is '@src'"),
         (
             "@unique(__src, @dst)",
             "storage column '__src'; the system field is '@src'",
@@ -784,11 +712,6 @@ fn test_parse_edge_unique_src_dst() {
         let error = parse_schema(&source).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
     }
-    parse_schema_for_vintage(
-        "node N { __src: String @unique(__src) }",
-        SYSTEM_COLUMNS_LEGACY,
-    )
-    .unwrap();
     let input = r#"
 node Person { name: String }
 edge Knows: Person -> Person {
@@ -1486,81 +1409,7 @@ fn test_admission_reserves_leading_underscore_property_names() {
 }
 
 #[test]
-fn test_legacy_vintage_admission_keeps_historical_names_and_reserves_upgrade_targets() {
-    use crate::catalog::schema_ir::{SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_V3};
-
-    parse_schema_for_vintage("node N { _row_id: String }", SYSTEM_COLUMNS_LEGACY)
-        .expect("legacy evolution restates historically legal underscore names");
-
-    let error = parse_schema_for_vintage("node N { id: String }", SYSTEM_COLUMNS_LEGACY)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("collides with this graph's physical"),
-        "unexpected error: {error}"
-    );
-
-    for source in [
-        "node N { __id: String }",
-        "node N {} edge E: N -> N { __src: String }",
-        "node N {} edge E: N -> N { __dst: String }",
-    ] {
-        let error = parse_schema_for_vintage(source, SYSTEM_COLUMNS_LEGACY)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("reserved for the system column upgrade"),
-            "unexpected error: {error}"
-        );
-    }
-
-    parse_schema_for_vintage("node N { __src: String }", SYSTEM_COLUMNS_LEGACY)
-        .expect("'__src' collides with nothing on legacy nodes");
-
-    parse_schema_for_vintage("node N { id: String @key }", SYSTEM_COLUMNS_V3)
-        .expect("current-vintage targets keep the freed names");
-}
-
-#[test]
-fn test_persisted_contract_keeps_historical_underscore_names() {
-    const LANCE_RESERVED: [&str; 5] = [
-        "_rowid",
-        "_rowaddr",
-        "_rowoffset",
-        "_row_created_at_version",
-        "_row_last_updated_at_version",
-    ];
-
-    for name in LANCE_RESERVED {
-        let source = format!("node N {{ {name}: String }}");
-        let error = parse_persisted_schema_contract(&source)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("exported"), "unexpected error: {error}");
-    }
-
-    parse_persisted_schema_contract("node N { _row_id: String _rowid2: String _ROWID: String }")
-        .expect("persisted contracts predate the underscore reservation and stay readable");
-}
-
-// The split is load-bearing for upgrades: a stored catalog that legally
-// declared `_distance`/`_score` before the reservation must keep opening, so
-// the load-side predicate (enforced in `validate_schema_ir` on every catalog
-// load) must NEVER absorb the search-output names.
-#[test]
-fn test_search_output_names_are_not_storage_system_columns() {
-    for name in ["_distance", "_score"] {
-        assert!(!crate::schema::is_reserved_storage_system_column(name));
-        assert!(crate::schema::is_reserved_search_output_column(name));
-    }
-}
-
-// New declarations of Lance's search output names are refused with the
-// ranking rationale, NOT the pre-RC export remedy; the reservation is
-// parse-time only (see the load-side twin in schema_ir tests: stored
-// catalogs carrying these names keep opening).
-#[test]
-fn test_reject_search_output_column_property_names_at_parse_only() {
+fn test_reject_search_output_column_property_names() {
     for name in ["_distance", "_score"] {
         let error = parse_schema(&format!("node N {{ {name}: String }}"))
             .unwrap_err()
@@ -1569,8 +1418,7 @@ fn test_reject_search_output_column_property_names_at_parse_only() {
         assert!(error.contains(name), "unexpected error: {error}");
         assert!(
             error.contains("search"),
-            "search-output reservation must carry the ranking rationale, not the \
-             pre-RC Lance remedy: {error}"
+            "search-output reservation must carry the ranking rationale: {error}"
         );
     }
 }

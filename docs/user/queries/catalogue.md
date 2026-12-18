@@ -93,7 +93,9 @@ descriptive text of each setting stays in [Session settings](settings.md).
 **`@Engine`**: the one row describing the binary: `version` is its release
 version, `current_internal_schema_version` the storage format of a graph it
 creates, `min_supported_internal_schema_version` the oldest stored format it still
-serves. A graph's own stored stamp is in `omnigraph snapshot`, not here.
+serves. Use [`omnigraph formats`](../cli/reference.md#internal-formats)
+for the versions each operation can read and write, and `omnigraph snapshot`
+for a graph's own stored stamp.
 
 **`@LogicalKind`**: one row per logical plan node kind with its routing
 `coverage`: `routable` or `refused_by_name`. Coverage governs change-feed

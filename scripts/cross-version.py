@@ -2,7 +2,7 @@
 """Compare every GQT case the GQ 2 merge base and this tree share.
 
 The GQ 2 side is the `omnigraph-gqt` runner built from the pinned merge
-base with main (`gq-2` in `.github/predecessors.toml`); it
+base with main (`.github/gq-2-commit`); it
 links that commit's engine, so it answers every case exactly as main did. The
 current side is this tree's runner. For each case path present at both
 commits, each side runs its own text of the case: the merge base's case with
@@ -958,10 +958,9 @@ class SelfTest(unittest.TestCase):
         read_table(TABLE)
 
     def test_workflows_build_the_registered_predecessor(self):
-        command = ["scripts/predecessors.py", "commit", "gq-2"]
-        commit = subprocess.check_output([sys.executable, *command], cwd=ROOT, text=True).strip()
+        commit = (ROOT / ".github/gq-2-commit").read_text().strip()
         self.assertRegex(commit, r"^[0-9a-f]{40}$")
-        expected = f'GQ_2_SOURCE_COMMIT="$(python3 {" ".join(command)})"'
+        expected = 'GQ_2_SOURCE_COMMIT="$(cat .github/gq-2-commit)"'
         consumers = set()
         for workflow in (ROOT / ".github/workflows").glob("*.y*ml"):
             assignments = re.findall(r"^[ \t]*(GQ_2_SOURCE_COMMIT[:=].*)$", workflow.read_text(), re.M)

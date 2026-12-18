@@ -104,10 +104,9 @@ is the public pull channel. See [container verification](#verify).
 
 Read the build's release description before pointing it at a graph that a
 stable release must still read. It lists the storage format the build writes
-and the HTTP contract it speaks next to the latest stable release's. A branch
-the build writes to is left at the build's storage format, and a stable binary
-refuses a format newer than its own, so test on a copy of the graph or back it
-up first ([upgrades](operations/upgrade.md)). A client and a server must speak
+and the HTTP contract it speaks next to the latest stable release's. Test on a
+copy and keep a verified backup. If the storage formats differ, follow the
+[rebuild procedure](operations/upgrade.md). A client and a server must speak
 the same HTTP contract.
 
 Install a specific stable tag with `VERSION=v0.18.1` on macOS/Linux or
@@ -144,8 +143,8 @@ The npm wrapper `@modernrelay/omnigraph-mcp` ended at 0.17.1. See the
 [migration guide](https://github.com/ModernRelay/omnigraph-ts/blob/main/docs/migrating-from-omnigraph-mcp.md)
 and refresh cached tool schemas after upgrading.
 
-For a deployment still on 0.13, follow the
-[0.13 → 0.14 checklist](operations/upgrade-0.14.md) first.
+For existing deployments, check [storage requirements](operations/upgrade.md)
+and [operator configuration](cli/targets.md#upgrade-from-the-old-format) first.
 
 ## Build from source
 
@@ -191,14 +190,12 @@ omnigraph-azure-admission --help
 ```
 
 `omnigraph version` reports what the binary itself speaks, without opening a
-graph or contacting a server. For example, the `v0.18.1` release archive
-prints:
+graph or contacting a server. A plain source build reports
 
 ```text
-omnigraph 0.18.1
-internal-schema 20 (serves v14 to v20)
-http-contract 0.14
-commit d0d3d7ea56faafbd8ec3edf9993180b1239fc961
+omnigraph 0.18.2
+internal-schema 20 (serves v20 to v20)
+http-contract 0.15
 ```
 
 `omnigraph-server --version` prints the same report under its own name, so a
@@ -208,14 +205,14 @@ CLI and a server can be compared before either connects to the other.
 
 ```json
 {
-  "version": "0.18.1",
-  "channel": "stable",
-  "commit": "d0d3d7ea56faafbd8ec3edf9993180b1239fc961",
-  "http_contract": "0.14",
+  "version": "0.18.2",
+  "channel": null,
+  "commit": null,
+  "http_contract": "0.15",
   "protocols": { "studio": 2, "target": 2, "credential": 2, "access": 2 },
   "internal_schema": {
     "writes": 20,
-    "serves": [14, 20]
+    "serves": [20, 20]
   }
 }
 ```
@@ -242,12 +239,12 @@ produces. A binary that reports no GQ language version is a release before
 0.19.0, so the two tell apart even where their versions and contract numbers agree
 ([Upgrading queries](queries/upgrading-queries.md)).
 
-`internal_schema.writes` is the storage-format stamp of a graph this binary
-creates, the highest it writes, and the one `omnigraph upgrade` converts a
-graph to; `serves` is the inclusive range, lowest first, that normal open
-accepts. A graph it opens keeps its own format, apart from the v14 and v15
-stamps described in [upgrading](operations/upgrade.md). `snapshot --json`
-reports a graph's own stamp as `internal_schema_version`.
+`internal_schema.writes` is the graph storage stamp this binary creates.
+`serves` gives the inclusive range it can open. This build requires v20
+and schema IR v5. A cluster also requires ledger v5. `snapshot --json`
+reports a graph's own stamp as `internal_schema_version`. Run
+[`omnigraph formats`](cli/reference.md#internal-formats) for the versions
+each operation can read and write.
 
 `http_contract` is the `Omnigraph-Http-Api` value the CLI sends. A server
 accepts only an exact match and returns its own value on every response,
