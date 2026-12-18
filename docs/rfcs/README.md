@@ -258,6 +258,7 @@ The full text of an archived RFC is in Git: `git log -- docs/rfcs/<file>`.
 | [2026-11-10](2026-11-10-writes-carried-over-row-preserving-publications.md) | Writes carried over row-preserving publications | maintainer | accepted | complete | `cb0643dfe6b41d15` |
 | [2026-11-25](2026-11-25-organization-m2m-applications.md) | Organization M2M applications in the CLI | maintainer | accepted | complete | `6e8e4b5caca1b9bd` |
 | [2026-11-29](2026-11-29-server-state-transitions-and-recovery.md) | Server state transitions and recovery | maintainer | accepted | complete | `4dffbd85715532ea` |
+| [2026-12-03](2026-12-03-internal-format-registry.md) | Internal format registry | maintainer | accepted | complete | `0447fcdf786c31d8` |
 | [2026-12-14](2026-12-14-remote-load-checks.md) | Remote load checks | maintainer | accepted | complete | `f08895ec1ca2f47a` |
 
 ## Registry
@@ -302,6 +303,5 @@ then dated RFCs by date.
 | [2026-11-19](2026-11-19-branch-row-in-the-catalog.md) | Branch existence in the catalog | maintainer | draft | in-progress |
 | [2026-11-26](2026-11-26-graph-writes-through-one-log.md) | Graph writes through one log: WAL, group commit, memtable | maintainer | draft | not-started |
 | [2026-12-02](2026-12-02-infrastructure-for-specialized-storage-formats.md) | Infrastructure for specialized storage formats: the catalog writer | maintainer | draft | in-progress |
-| [2026-12-03](2026-12-03-internal-format-registry.md) | Internal format registry | maintainer | accepted | partial |
 | [2026-12-13](2026-12-13-rust-package-publication.md) | Rust package publication | maintainer | draft | not-started |
 | [2026-12-15](2026-12-15-logical-graph-fingerprints.md) | Logical graph fingerprints | maintainer | accepted | partial |

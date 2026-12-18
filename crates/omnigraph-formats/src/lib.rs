@@ -133,3 +133,34 @@ pub fn all() -> impl Iterator<Item = &'static Format> {
         .flatten()
         .copied()
 }
+
+/// A single row of the operator listing and the generated developer guide.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Operation {
+    pub id: &'static str,
+    pub purpose: Purpose,
+    pub reads: Vec<u32>,
+    pub writes: Vec<u32>,
+}
+
+/// Sort by format and purpose. Versions follow the ascending registry order,
+/// preserving gaps and operations that only read or only write.
+pub fn operations() -> Vec<Operation> {
+    let mut rows = Vec::new();
+    for format in all() {
+        let purposes: std::collections::BTreeSet<_> = format
+            .versions
+            .iter()
+            .flat_map(|v| v.read_by.iter().chain(v.written_by))
+            .copied()
+            .collect();
+        rows.extend(purposes.into_iter().map(|purpose| Operation {
+            id: format.id,
+            purpose,
+            reads: format.reads(purpose).collect(),
+            writes: format.writes(purpose).collect(),
+        }));
+    }
+    rows.sort_unstable_by_key(|row| (row.id, row.purpose));
+    rows
+}

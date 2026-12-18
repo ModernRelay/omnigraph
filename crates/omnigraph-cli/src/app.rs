@@ -767,6 +767,7 @@ async fn dispatch(
             );
         }
         Command::Skill { command } => commands::local::run_skill(command, stdout)?,
+        Command::Formats { json } => commands::local::run_formats(json, stdout)?,
         Command::Version { json } => commands::local::run_version(json, stdout)?,
         Command::Embed(args) => commands::local::run_embed(args, stdout).await?,
         Command::Init(args) => {

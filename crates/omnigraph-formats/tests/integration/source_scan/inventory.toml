@@ -125,6 +125,7 @@ crates/omnigraph-config/src/lib.rs OperatorConfig.version VERSION
 crates/omnigraph-policy/src/lib.rs PolicyConfig.version PolicyTestConfig.version load::config.version!=1 run_tests::tests.version!=1 validate::self.version!=1
 """
 "Public reports and target protocols" = """
+crates/omnigraph-cli/src/commands/local/output.rs FormatRow.format
 crates/omnigraph-cli/src/commands/studio/mod.rs StudioLink.protocol
 crates/omnigraph-cli/src/commands/targets/access.rs AccessReport.protocol
 crates/omnigraph-cli/src/stats.rs InvocationStats.stats_version record::InvocationStats.stats_version:1
