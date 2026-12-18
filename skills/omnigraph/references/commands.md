@@ -61,6 +61,7 @@ prints the exact flags of the installed binary.
 | `mcp` | — | Relay an agent's stdio MCP to an existing server or managed target's `/mcp`, bound to one graph; read-only tools unless `--write` |
 | `studio` | — | Open Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link, and print the link |
 | `skill` | `export` `show` | Export or print this skill as built into the CLI |
+| `formats` | — | List internal formats offline. `--json` returns `formats` rows with `format`, `purpose` and exact `reads` and `writes` arrays. Use `snapshot --json` for a graph’s own stamp. |
 | `version` | — | Print the CLI version, the HTTP contract it speaks and the storage formats it writes and serves; `--json` prints them as one object |
 
 ## Version-Matched Skill

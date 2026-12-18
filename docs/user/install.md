@@ -242,7 +242,9 @@ produces. A binary that reports no GQ language version is a release before
 `internal_schema.writes` is the graph storage stamp this binary creates.
 `serves` gives the inclusive range it can open. This build requires v20
 and schema IR v5. A cluster also requires ledger v5. `snapshot --json`
-reports a graph's own stamp as `internal_schema_version`.
+reports a graph's own stamp as `internal_schema_version`. Run
+[`omnigraph formats`](cli/reference.md#internal-formats) for the versions
+each operation can read and write.
 
 `http_contract` is the `Omnigraph-Http-Api` value the CLI sends. A server
 accepts only an exact match and returns its own value on every response,

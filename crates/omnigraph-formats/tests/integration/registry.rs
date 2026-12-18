@@ -203,24 +203,16 @@ fn developer_inventory_is_current() {
         "\n## Operations\n\nA dash means the operation does no such I/O.\n\n\
         | Format | Purpose | Reads | Writes |\n|---|---|---|---|\n",
     );
-    for row in rows {
-        let purposes: BTreeSet<_> = row
-            .versions
-            .iter()
-            .flat_map(|v| v.read_by.iter().chain(v.written_by))
-            .copied()
-            .collect();
-        for purpose in purposes {
-            writeln!(
-                text,
-                "| `{}` | {} | {} | {} |",
-                row.id,
-                purpose.0,
-                versions(row.reads(purpose)),
-                versions(row.writes(purpose))
-            )
-            .unwrap();
-        }
+    for op in omnigraph_formats::operations() {
+        writeln!(
+            text,
+            "| `{}` | {} | {} | {} |",
+            op.id,
+            op.purpose.0,
+            versions(op.reads.into_iter()),
+            versions(op.writes.into_iter())
+        )
+        .unwrap();
     }
 
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");

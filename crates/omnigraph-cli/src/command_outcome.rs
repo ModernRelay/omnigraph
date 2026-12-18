@@ -74,6 +74,7 @@ pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
         // An alias invokes a stored query as a read; the server refuses a
         // mutation behind one before it runs.
         Command::Catalogue(_)
+        | Command::Formats { .. }
         | Command::Query(_)
         | Command::Alias(_)
         | Command::Snapshot(_)

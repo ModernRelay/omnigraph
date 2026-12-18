@@ -747,6 +747,7 @@ pub const CLI_ONLY_OPERATIONS: &[CliOnlyOperation] = &[
     ),
     cli_only("skill export", LOCAL),
     cli_only("skill show", LOCAL),
+    cli_only("formats", LOCAL),
     cli_only("version", LOCAL),
 ];
 

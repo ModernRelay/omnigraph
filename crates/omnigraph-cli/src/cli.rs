@@ -276,6 +276,16 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: SkillCommand,
     },
+    /// List the internal format versions this binary reads and writes by operation.
+    ///
+    /// Needs no target, operator configuration or credentials. A dash means
+    /// the operation has no versions in that column. Use snapshot --json
+    /// to inspect the storage version of a specific graph.
+    Formats {
+        /// Print one JSON object with a formats array. Empty sets are empty arrays.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the CLI version, the HTTP contract it speaks, and the storage
     /// formats it writes and serves.
     Version {

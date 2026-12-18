@@ -180,6 +180,7 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
         | Command::Config { .. }
         | Command::Embed(_)
         | Command::Skill { .. }
+        | Command::Formats { .. }
         | Command::Version { .. } => Local,
     }
 }
@@ -442,6 +443,7 @@ fn accepts_actor(command: &Command) -> bool {
         | Command::Credential { .. }
         | Command::Studio(_)
         | Command::Skill { .. }
+        | Command::Formats { .. }
         | Command::Version { .. } => false,
     }
 }
@@ -667,6 +669,7 @@ pub(crate) fn validate_target(
 
 pub(crate) fn command_label(cmd: &Command) -> &'static str {
     match cmd {
+        Command::Formats { .. } => "formats",
         Command::Version { .. } => "version",
         Command::Login { .. } => "login",
         Command::Logout { .. } => "logout",

@@ -99,7 +99,27 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `organization members/invitations` | List members, set service roles, offboard and manage invitations; see [team access](managed-team.md) | profile |
 | `organization m2m-applications list/create/secret rotate/delete` | List, create and delete M2M applications; deliver and rotate their client secrets only to a file ([M2M applications](managed-m2m-applications.md)) | profile |
 | `skill export/show` | Export the agent skill built into this binary, or print one of its files ([matching skill](index.md#give-an-agent-the-matching-skill)) | local |
+| `formats` | List the [internal formats](#internal-formats) this binary reads and writes by operation. Use `--json` for scripts. | local |
 | `version` | Print the package version, HTTP contract, GQ language version and storage formats; `--json` includes `version`, `http_contract`, `gq_language` (`major.minor`, `3.0`), `protocols` (`studio: 2`, `target: 2`, `credential: 2`, `access: 2`) and `internal_schema` (`writes`, `serves`) ([Verify](../install.md#verify)) | local |
+
+## Internal formats
+
+Run `omnigraph formats` to check this binary's capabilities. It needs no
+target, operator configuration or credentials. It opens no graph and
+contacts no server.
+
+Rows are sorted by format and purpose. Each column lists the exact versions
+the operation can read or write. A dash means the set is empty. For example,
+`graph.catalog` creation writes version 20. Lock acquisition can read versions
+`1,2,3` but writes only `1,3`. Those versions represent different lock states.
+
+`omnigraph formats --json` returns an object with a `formats` array in the
+same order. Each entry has `format` and `purpose` strings and `reads` and
+`writes` arrays of integers. An empty set is `[]`.
+
+For a graph's actual storage stamp, read `internal_schema_version` from
+`omnigraph snapshot --target <graph> --json` with the build that wrote it.
+For incompatible data, follow the [rebuild guide](../operations/upgrade.md#rebuild).
 
 ## Query inputs and output
 
