@@ -658,9 +658,9 @@ names a read-set conflict and applied nothing, up to the host's bound) and
 which is not, a failed block left unsettled, a refusal that repeats a token
 reaching the parent redacted, a seeded graph whose node or edge rows differ
 from the base at the frozen cluster root's build, the planning and run-option
-refusals (the older `rebuild` level planned for its records and run no more),
-the record's round trip and projection with and without the frozen cluster
-root, and the server process's start, with and without a base, readiness,
+refusals, rejection of `reset: rebuild` cases and records, the record's
+round trip and projection, refusal of missing frozen cluster evidence,
+and the server process's start, with and without a base, readiness,
 build identity, log tails and stop. `store.rs` owns the frozen cluster root's
 entry: built once by the closure the run hands in, found by the next run,
 keyed by the base and the declaration, refused on a stray object and built in
@@ -690,16 +690,15 @@ Linux), which CI's Linux runners do not; no workflow runs them. `dataset_identit
 and contained building; `gqt_runner`, `gqt_supervisor`, and `gqt_protocol` own
 operation boundaries and worker admission. `registered_fixture`, `reset`, and
 `environment` retain byte-copy, stable-path, and backend qualification checks.
-The retired `real_graph_run` and Rust fixture builder remain test oracles,
-with no production execution route.
+`archive` checks that a mixed archive with an unsupported record fails
+verification and leaves the current projection intact. `projection`
+checks that queries refuse earlier transform versions.
 
-The slow nightly GQT workflow also explicitly selects the 21 ordinary `benchmarks/fixtures` recipes, including the
-full 800,000-row D50 dataset and its 64-commit history variant with post-build assertions. Reduced legacy parity
-cases validate generator equivalence but do not stand in for that scale.
-Dataset/query catalog parsing is a normal correctness test; selected-operation
-wall-clock and unpinned benchmark counters remain report-only. The new D50
-warm prefix is 24 authored aggregate reads, a distinct cache program from
-the retired Rust scans.
+The slow nightly GQT workflow selects 21 ordinary `benchmarks/fixtures`
+recipes, including the full 800,000-row D50 dataset and its 64-commit history
+variant with post-build assertions. `gqt_tests` checks the D50 publication
+recipe directly. Catalog parsing is a correctness test. Wall-clock measurements
+and unpinned benchmark counters remain report-only.
 
 Registered FinBench uses the ordinary `gqt-v1` suite with a logical reference,
 schema-less GQT preparation, and `--fixture ID=BUNDLE`. Current registered sources must be main-only,

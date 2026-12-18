@@ -2,7 +2,7 @@ use crate::catalog::{Catalog, ConfigV2, FixtureInput};
 use crate::discovery::{self, SourceState};
 use std::path::Path;
 
-fn setup() -> (tempfile::TempDir, Catalog) {
+pub(crate) fn setup() -> (tempfile::TempDir, Catalog) {
     let directory = tempfile::tempdir().unwrap();
     for name in ["fixtures", "workloads"] {
         std::fs::create_dir(directory.path().join(name)).unwrap();
@@ -90,7 +90,7 @@ fn the_budget_is_the_workloads_timeout_and_the_catalog_names_none() {
     config.scenarios[0].repetitions = Some(2);
     let changed = changed(&catalog, &config).unwrap();
     let suite = changed.resolve(None, None).unwrap();
-    let plan = suite.runs[0].case.gqt().unwrap();
+    let plan = &suite.runs[0].case;
     assert_eq!(
         plan.definition.protocol.deadline_seconds,
         Some(600),
@@ -99,10 +99,7 @@ fn the_budget_is_the_workloads_timeout_and_the_catalog_names_none() {
     assert_eq!(suite.runs[0].repetitions, 2);
     let overridden = changed.resolve(None, Some(3)).unwrap();
     assert_eq!(overridden.runs[0].repetitions, 3);
-    assert_eq!(
-        overridden.runs[0].case.planned_identity(),
-        plan.planned_sha256
-    );
+    assert_eq!(overridden.runs[0].case.planned_sha256, plan.planned_sha256);
 
     let workload = directory.path().join("workloads/tiny_read.gqt");
     let source = std::fs::read_to_string(&workload).unwrap();
@@ -112,7 +109,7 @@ fn the_budget_is_the_workloads_timeout_and_the_catalog_names_none() {
     )
     .unwrap();
     let suite = catalog.resolve(None, None).unwrap();
-    let plan = suite.runs[0].case.gqt().unwrap();
+    let plan = &suite.runs[0].case;
     assert_eq!(
         plan.definition.protocol.deadline_seconds,
         Some(2),
@@ -330,7 +327,7 @@ fn the_budget_rounds_up_at_every_boundary_of_a_second() {
         )
         .unwrap();
         let suite = catalog.resolve(None, None).unwrap();
-        let plan = suite.runs[0].case.gqt().unwrap();
+        let plan = &suite.runs[0].case;
         assert_eq!(
             plan.definition.protocol.deadline_seconds,
             Some(seconds),
@@ -393,13 +390,7 @@ fn deadline_seconds_in_a_protocol_block_is_refused_too() {
     let accepted = Catalog::from_source(&catalog.path, &control).unwrap();
     let suite = accepted.resolve(None, None).unwrap();
     assert_eq!(
-        suite.runs[0]
-            .case
-            .gqt()
-            .unwrap()
-            .definition
-            .protocol
-            .deadline_seconds,
+        suite.runs[0].case.definition.protocol.deadline_seconds,
         Some(600)
     );
 }

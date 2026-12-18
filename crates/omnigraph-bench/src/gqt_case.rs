@@ -661,10 +661,7 @@ fn validate_run(
     {
         return Err("gqt-v1 requires a manual local reset and a 1..=3600 second budget".into());
     }
-    if matches!(environment.backend, Backend::S3 { .. })
-        && protocol.reset != ResetMode::Clone
-        && !started_server(environment.target, protocol.reset)
-    {
+    if matches!(environment.backend, Backend::S3 { .. }) && protocol.reset != ResetMode::Clone {
         return Err(
             "gqt-v1 reaches an S3 store under reset: clone, embedded or through a server started per repetition".into(),
         );
@@ -677,15 +674,14 @@ fn validate_run(
             }
         }
         Target::Server => {
-            if !(protocol.reset == ResetMode::None
-                || started_server(environment.target, protocol.reset))
+            if !matches!(protocol.reset, ResetMode::None | ResetMode::Clone)
                 || protocol.attribution != crate::case::Attribution::Off
             {
                 return Err(
                     "served execution requires reset: none (a provisioned graph) or reset: clone (a server started per repetition over the frozen cluster root), and attribution: off".into(),
                 );
             }
-            if started_server(environment.target, protocol.reset)
+            if protocol.reset == ResetMode::Clone
                 && environment.network_position != NetworkPosition::SameHost
             {
                 return Err(
@@ -697,12 +693,9 @@ fn validate_run(
     Ok(())
 }
 
-/// Whether a point of `target` under `reset` runs against a server the run
-/// starts per repetition: `clone`, over the frozen cluster root, and
-/// `rebuild`, the level of records written before the clone level, which no
-/// run plans anymore.
-pub fn started_server(target: Target, reset: ResetMode) -> bool {
-    target == Target::Server && matches!(reset, ResetMode::Clone | ResetMode::Rebuild)
+/// The run starts a fresh server over a frozen cluster root for each repetition.
+fn started_server(target: Target, reset: ResetMode) -> bool {
+    target == Target::Server && reset == ResetMode::Clone
 }
 
 fn validate_step(step: &MeasuredStep) -> Result<(), String> {

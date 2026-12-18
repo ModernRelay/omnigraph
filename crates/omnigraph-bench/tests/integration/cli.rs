@@ -11,18 +11,14 @@ fn repository_root() -> PathBuf {
 
 fn benchmark_path(relative: &str) -> PathBuf {
     if relative.starts_with("cases/") || relative == "cases" || relative.starts_with("suites/") {
-        return legacy_catalog().join(relative);
+        return case_catalog().join(relative);
     }
-    let relative =
-        relative
-            .replacen("datasets/", "fixtures/", 1)
-            .replacen("queries/", "workloads/", 1);
     repository_root().join("benchmarks").join(relative)
 }
 
-fn legacy_catalog() -> &'static Path {
-    static LEGACY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-    LEGACY
+fn case_catalog() -> &'static Path {
+    static CASES: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    CASES
         .get_or_init(|| {
             let directory = tempfile::tempdir().unwrap();
             fs::create_dir(directory.path().join("cases")).unwrap();
@@ -30,23 +26,15 @@ fn legacy_catalog() -> &'static Path {
                 &repository_root().join("benchmarks/benchmarks.yaml"),
             )
             .unwrap();
-            let mut swept = std::collections::BTreeSet::new();
+            let mut repetitions = std::collections::BTreeMap::new();
             for scenario in &catalog.definition.scenarios {
-                let (case, _) = scenario.expand(
-                    &catalog.definition.defaults,
-                    &omnigraph_bench::catalog::local_environment(),
-                );
-                let mut definition = match case.step.clone() {
-                    Some(step) => case.measuring(step),
-                    None => {
-                        let mut points = catalog.points(&scenario.id).unwrap().plans;
-                        if points.len() > 1 {
-                            swept.insert(scenario.id.as_str());
-                            continue;
-                        }
-                        points.swap_remove(0).definition
-                    }
-                };
+                let mut points = catalog.points(&scenario.id).unwrap();
+                // A standalone case file declares exactly one point.
+                if points.plans.len() > 1 {
+                    continue;
+                }
+                repetitions.insert(scenario.id.as_str(), catalog.repetitions(scenario, &points));
+                let mut definition = points.plans.swap_remove(0).definition;
                 for path in omnigraph_bench::catalog::fixture_paths(&definition.fixture)
                     .into_iter()
                     .chain([definition.workload.queries.as_path()])
@@ -75,7 +63,7 @@ fn legacy_catalog() -> &'static Path {
                 .unwrap();
             }
             for (name, ids) in &catalog.definition.suites {
-                if ids.iter().any(|id| swept.contains(id.as_str())) {
+                if ids.iter().any(|id| !repetitions.contains_key(id.as_str())) {
                     continue;
                 }
                 let suite = omnigraph_bench::SuiteV1 {
@@ -85,10 +73,7 @@ fn legacy_catalog() -> &'static Path {
                         .iter()
                         .map(|id| omnigraph_bench::SuiteRunV1 {
                             case: format!("../../cases/{id}.case-v1.yaml").into(),
-                            repetitions: catalog
-                                .scenario(id)
-                                .unwrap()
-                                .repetitions(&catalog.definition.defaults),
+                            repetitions: repetitions[id.as_str()],
                         })
                         .collect(),
                 };
@@ -426,7 +411,7 @@ fn fixture_preflight_copy_rejects_default_scratch_inside_bundle() {
 }
 
 #[test]
-fn legacy_case_and_suite_validate() {
+fn gqt_case_and_suite_validate() {
     Command::cargo_bin("omnigraph-bench")
         .expect("benchmark binary")
         .args([
@@ -498,11 +483,16 @@ fn case_list_is_machine_readable_and_deterministic() {
     assert!(output.status.success(), "{output:?}");
     let listed: serde_json::Value = serde_json::from_slice(&output.stdout).expect("case list JSON");
     let listed = listed.as_array().expect("case array");
-    assert!(
-        listed
-            .iter()
-            .any(|case| case["id"] == "branch-merge-d50-warm")
-    );
+    let listed_case = listed
+        .iter()
+        .find(|case| case["id"] == "branch-merge-d50-warm")
+        .expect("the GQT merge scenario");
+    let planned = omnigraph_bench::load_case(&cases.join("branch-merge-d50-warm.case-v1.yaml"))
+        .into_result()
+        .unwrap();
+    assert_eq!(listed_case["planned_sha256"], planned.planned_sha256);
+    assert_eq!(listed_case["case_digest"], planned.case_digest);
+    assert!(listed_case.get("point_id").is_none());
     let paths: Vec<_> = listed
         .iter()
         .map(|case| case["path"].as_str().expect("case path"))
@@ -528,7 +518,7 @@ fn suite_plan_resolves_relative_cases_and_supports_selection() {
 
     assert!(output.status.success(), "{output:?}");
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).expect("suite plan JSON");
-    assert_eq!(plan["plan_version"], 1);
+    assert_eq!(plan["plan_version"], 2);
     assert_eq!(plan["suite"], "local-smoke");
     assert_eq!(plan["runs"].as_array().expect("runs").len(), 1);
     assert_eq!(
@@ -546,7 +536,8 @@ fn suite_plan_resolves_relative_cases_and_supports_selection() {
             "iterations": 24
         })
     );
-    assert_eq!(plan["runs"][0]["case"]["state"], "gqt");
+    assert_eq!(plan["runs"][0]["case"]["definition"]["scenario"], "gqt-v1");
+    assert!(plan["runs"][0]["case"].get("state").is_none());
     assert!(plan["runs"][0]["case"].get("point_id").is_none());
     assert_eq!(
         plan["runs"][0]["case"]["planned_sha256"]
@@ -563,19 +554,20 @@ fn unsupported_schema_fails_closed_with_json_diagnostics() {
     let invalid = directory.path().join("future.case-v1.yaml");
     let source = fs::read_to_string(benchmark_path("cases/branch-merge-d50-warm.case-v1.yaml"))
         .expect("checked-in case");
-    fs::write(&invalid, source.replacen("version: 1", "version: 2", 1)).expect("invalid case");
-
-    Command::cargo_bin("omnigraph-bench")
-        .expect("benchmark binary")
-        .args([
-            "case",
-            "validate",
-            invalid.to_str().expect("UTF-8 path"),
-            "--json",
-        ])
-        .assert()
-        .failure()
-        .stdout(predicate::str::contains("unsupported_case_version"));
+    for (from, to, code) in [
+        ("version: 1", "version: 2", "unsupported_case_version"),
+        ("gqt-v1", "branch-merge-v1", "invalid_case_yaml"),
+    ] {
+        fs::write(&invalid, source.replacen(from, to, 1)).expect("invalid case");
+        Command::cargo_bin("omnigraph-bench")
+            .expect("benchmark binary")
+            .args(["case", "validate"])
+            .arg(&invalid)
+            .arg("--json")
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains(code));
+    }
 }
 
 #[test]
@@ -2315,19 +2307,6 @@ fn case_list_rejects_duplicate_catalog_identity() {
         .assert()
         .failure()
         .stdout(predicate::str::contains("duplicate_point_id"));
-}
-
-#[test]
-fn archived_legacy_point_keeps_its_original_identity() {
-    let case = omnigraph_bench::legacy::case::parse_case(include_str!(
-        "../fixtures/legacy/branch-merge-d50-warm.case-v1.yaml"
-    ))
-    .into_result()
-    .unwrap();
-    assert_eq!(
-        case.point_id,
-        "96b753e93dfed18c29e9f28f7181661cee413bfb4dbd6e31671b6f7418f71ffc"
-    );
 }
 
 #[test]

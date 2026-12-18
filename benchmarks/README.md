@@ -208,17 +208,14 @@ server with uncontrolled OS page-cache state.
 
 ### Preparing additional write history
 
-History is ordinary generated loads or GQ mutations in the dataset. The
-retired `fixture.preparation` Rust recipe is retained only for historical
-archive validation and parity tests. The checked-in D50 dataset reproduces
-its base load/divergence recipe, while the core parity tests cover reversible
-aging. Current-content and normalized lineage witnesses distinguish different
-histories without hashing random commit IDs or physical Lance versions.
+Use generated loads or GQ mutations in the dataset to prepare history.
+Current content and normalized lineage distinguish different histories
+without hashing random commit IDs or physical Lance versions.
 
-The D50 warm prefix is 24 authored aggregate queries. This is the new
-`gqt-read-set-v1` program, distinct from the retired Rust `warm_read_set`
-scans. Fixture parity does not make their wall-clock values or point IDs
-interchangeable.
+The [D50 fixture](fixtures/branch_merge_d50.gqt) loads the base and
+diverges the two branches. Its warm workload runs 24 aggregate queries
+before the merge. Keep that timing series separate from the retired Rust
+scans because the two programs prepare different cache contents.
 
 ## Bounded scenario pairs
 
@@ -409,8 +406,6 @@ two ids. The record names both binaries and the frozen cluster root; each
 sample's `peak_rss_bytes` is the server's over its whole life in the
 repetition, with no fixture load in it, and `client_peak_rss_bytes` is the
 worker's. A server exposes no store-call counters, so a sample carries none.
-Records of the `rebuild` level, under which the fixture was loaded through
-the server every repetition, keep their meaning; no run plans that level.
 
 Three numbers read differently from the embedded ones. A 409 that names a
 read-set conflict and applied nothing is run again and counted in
@@ -470,7 +465,7 @@ Discovery success/error JSON carries `cli_output_version: 1`, `ok`, `value`
 code, path and message. JSON goes to stdout; progress goes to stderr. Execution
 retains `runner_output_version: 2` and its complete archive/failure evidence.
 `help --json` includes command syntax, defaults, effects and examples without
-reading any catalog or cache. Legacy `dataset validate` acquires a lease and
+reading any catalog or cache. `dataset validate` acquires a lease and
 stages worker files; it is not a read-only inspection command.
 
 An operator-quiesced external snapshot tree uses a location-free two-entry
@@ -654,8 +649,7 @@ active tree or scratch directory can be removed.
 
 ### Registered FinBench merge
 
-The old `fixture run-graph` command and `.run-v1.yaml` format are retired.
-The ordinary case and suite now select a registered reference plus
+The FinBench case and suite select a registered reference plus
 [`fixtures/finbench/finbench_disjoint.gqt`](fixtures/finbench/finbench_disjoint.gqt) and
 [`workloads/finbench_disjoint_merge.gqt`](workloads/finbench_disjoint_merge.gqt):
 
@@ -673,13 +667,11 @@ require a main-only, relocation-self-contained source and deterministic node
 refused explicitly.
 
 Preparation publishes two accounts and one transfer atomically on each side.
-Post-merge GQT asserts exact reserved account/transfer properties, endpoints,
-and table counts on target, source, and main. Transfer IDs are engine-generated
-and can differ from the retired Rust recipe. The prepared graph uses logical
-equivalence, while an additional identity-aware export digest binds the fixed
-registered source's original IDs. The source reference and preparation text
-also enter recipe identity. This is a documented equivalence migration, not
-an assertion that the old physical bytes or experiment point IDs survive.
+Post-merge GQT checks account and transfer properties, endpoints and
+table counts on target, source and main. Generated transfer IDs can vary.
+The prepared graph uses logical equivalence. An additional export digest
+binds the registered source's original IDs. The source reference and
+preparation text also enter the recipe identity.
 
 ## Telemetry and delivery boundary
 
@@ -690,8 +682,10 @@ it through one immutable pointer per invocation. Check it independently with:
 target/release/omnigraph-bench archive verify .bench/archive
 ```
 
-The JSON archive is authority. Its team-facing OmniGraph database is a
-disposable, inventory-verified projection:
+For archives with `branch-merge-v1` or `reset: rebuild` records, follow
+[the benchmark upgrade steps](../crates/omnigraph-bench/README.md#upgrading-benchmark-archives).
+Keep the JSON archive as the source of truth. To build and inspect a
+disposable Omnigraph projection, run the following commands.
 
 ```bash
 target/release/omnigraph-bench projection rebuild \
@@ -752,12 +746,10 @@ contents, the selected operation, cache treatment, target, network position,
 backend and protocol.
 Planning can report only a pre-build experiment digest until the dataset is
 bound. Paths, case display IDs, repetitions, cache-hit status, and physical
-tree bytes do not enter the point ID. Historic `branch-merge-v1` records retain
-their exact canonical encoding and remain queryable beside GQT records, but
-old authored execution is refused.
+tree bytes do not enter the point ID.
 
 Catalog parsing and GQT result assertions are correctness gates. Benchmark
 wall-clock and unpinned measured counters remain report-only. The slow nightly
-GQT route explicitly selects 21 ordinary recipes from `benchmarks/fixtures`, including full-size D50 and its
-64-commit history variant; reduced parity
-tests independently check the generator against the retained legacy test oracle.
+GQT route selects 21 ordinary recipes from `benchmarks/fixtures`, including
+full-size D50 and its 64-commit history variant. A unit test checks the
+D50 generator parameters and publication sequence directly.

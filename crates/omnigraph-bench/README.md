@@ -168,7 +168,9 @@ A scenario is one selected operation on a fixture. `run NAME` resolves a
 scenario or suite in the catalog, even if a local file has the same name.
 With no name, the config's `run` list supplies the selection. Use
 [`run --config FILE`](../../benchmarks/README.md#configuration) for custom sources.
-The `case` and `suite` subcommands still read standalone files.
+The `case` and `suite` subcommands accept standalone GQT files in version 1
+of the case and suite formats. See [upgrading benchmark archives](#upgrading-benchmark-archives)
+for changes to JSON output.
 The runner resolves paths and freezes source text before workers start.
 Workers receive bounded immutable text and never reread authored files.
 Selected ordinals must have matching exact echoes and cannot occur in loops.
@@ -266,13 +268,6 @@ Generated unkeyed edge IDs, commit ULIDs/timestamps, and physical manifest
 versions are excluded. Explicit IDs authored in a recipe remain bound by its
 text digest. Historical row images are not attested. Both parent links must
 resolve within bounded traversal, and parent generations must be smaller.
-
-Historical `branch-merge-v1` records retain their original field ordering and
-canonical bytes and remain readable beside GQT records. Their old authored
-execution and Rust fixture builder are retired; the legacy builder is a test
-oracle only. D50 fixture parity covers construction equivalence. Its new warm
-prefix consists of 24 authored aggregate queries and is not comparable as the
-same cache program to the retired Rust scans.
 
 Children use a cleared environment, fixed locale, and protocol-owned scratch
 siblings for `TMPDIR`; measured workers also use that scratch for
@@ -546,7 +541,6 @@ unkeyed nodes and named source branches are explicit scope refusals. An
 identity-aware export digest binds the fixed source's original IDs before
 preparation. Prepared generated edge IDs use the documented logical-equivalence
 domain. See the [registered FinBench recipe](../../benchmarks/README.md#registered-finbench-merge).
-The former `fixture run-graph` command and run YAML are retired.
 
 The local source namespace is a trusted-input boundary: the operator must keep
 it quiescent for the command. Digest/copy verification detects ordinary drift
@@ -661,9 +655,36 @@ Every repetition worker captures this identity immediately before `Ready`;
 the parent refuses a run if any repetition differs, and record finalization
 uses that worker-attested identity rather than a long-lived CLI snapshot.
 
+## Upgrading benchmark archives
+
+The harness accepts GQT operations and concurrent blocks. Supported
+records keep their encoding and point IDs. The harness rejects Rust
+`branch-merge-v1` cases, suites and records, and server cases and records
+with `reset: rebuild`. For a server started per repetition, use
+`reset: clone` with a frozen cluster root. Keep the timing series separate.
+
+- Keep older archives intact and use the harness that wrote them for
+  verification and queries. If an archive contains a retired record,
+  `archive verify` and `projection rebuild` fail on the unsupported record.
+  A failed rebuild leaves `CURRENT` unchanged. Start new runs with a fresh
+  `--archive` directory.
+- For an archive of supported records, [rebuild the projection](#rebuildable-query-projection)
+  in a new root. Transform 6 rejects older generations. Restart
+  pagination from the first page.
+- Replace old case definitions with `gqt-v1` fixture and workload pairs.
+  See the [catalog guide](../../benchmarks/README.md#configuration).
+  For `case list`, read `planned_sha256` in place of the empty `point_id`.
+  A final point ID requires a bound dataset. In `suite plan` JSON,
+  `plan_version` is 2. Planned cases in validation and plan output no
+  longer include the `state` tag.
+- For store exports, count unsupported records in
+  `unparsed_records_skipped`. The separate `legacy_records_skipped`
+  field is gone. A store report rejects unsupported or invalid records
+  even when the file hash matches.
+
 ## Rebuildable query projection
 
-The team-facing query database is an OmniGraph read model generated from the
+The team-facing query database is an Omnigraph read model generated from the
 complete archive. It is never written in a measured window and has no
 incremental mutation API:
 
@@ -758,10 +779,10 @@ a run `ran` its `Scenario`, is `built` from a `Revision`, `measuredBy` the
 harness's, and a `Machine` `hosted` it. `Campaign` and `Produced` are a lab's to load
 beside these rows; the harness emits none. A scenario's `repetitions` are the
 ones the harness runs when the command line names none: the entry's, else its
-workload's `--- bench` section's, else the catalog's default. A legacy record
-is skipped and counted, and so is a record no format of this harness parses,
-such as one an older harness wrote; a record whose bytes do not hash to its
-name stops the export, and so do two records of one invocation
+workload's `--- bench` section's, else the catalog's default. The export
+skips and counts records it cannot parse or validate.
+A record whose bytes do not hash to its name stops the export, as do two
+records of one invocation
 (`export_invocation_conflict`, which names both objects, since the graph
 keys a run by its invocation); an export that stops writes no row. A run whose record names no product commit (a product
 binary that states none, measured without `--at`) has no `Built` edge, so
@@ -1062,10 +1083,7 @@ keeps `reset: none` and its refusals; the one flag takes its value after an
 equals sign, since the bare form is a spelling of its own. `validate_run_options` requires a store
 of the declared backend's kind (an `s3://` store declares an S3 backend, a
 local store a local one), `--bases` locations of that kind and the direct
-route, and refuses the flag on an engine point. `rebuild`, the level under
-which a server the run started loaded the fixture per repetition, is the
-level of the records written before this one: it parses and its records
-validate, and a run that plans it is refused by name.
+route, and refuses the flag on an engine point.
 
 `ProductBinary.server` is the server binary's canonical path and file digest:
 the path the flag gives, or `omnigraph-server` beside the product. The record
@@ -1167,9 +1185,8 @@ backend (probed for a local store, the run's declaration with
 frozen cluster root: its key, the declaration's digest, the commit and the
 two digests of the build that loaded it, the listing's size and the
 manifest's digest. A product record names a server binary exactly when its
-target is the server, and a server record under `clone` names its frozen
-cluster root where one under `rebuild` names none. Validation requires the
-server's peak on every sample, and the projection leaves the logical-call
+target is the server. Validation requires the frozen cluster root and the
+server's peak on every sample. The projection leaves the logical-call
 columns absent. `report` names such a row `product-server`.
 
 A worker error gets the stop's error and the last 4 KiB of each of the
