@@ -320,6 +320,14 @@ on an optional result cannot remove its outer row during expansion.
 A keyed lookup on a common slug still probes every admissible member
 unless an independent constraint justifies pruning.
 
+Use the existing pinned Lance scanners for projections, typed filters and
+index residuals. Supply the stable type ID as a constant for a concrete
+scan. A deferred column read must keep its locator with its table version
+and restore the caller's row order and multiplicity. Count from metadata
+only for a complete, unfiltered visible population with no duplicate
+members. A count of physical rows is insufficient when a predicate, a
+visibility rule or a join can change the answer.
+
 Bound planning by the shared plan budget. Charge all member scans, joins,
 products, expansions and neighbors to the relevant operation-wide resource
 limits, including GQ 3's read work limit. One limit per arm would multiply
@@ -345,6 +353,12 @@ Ordinary filters restrict candidates without redefining document frequencies.
 Resolve compatible analyzer and scorer profiles from the declarations.
 An actor restriction limits the corpus as well as the results.
 
+Lance 15 offers [global full-text statistics](https://github.com/lance-format/lance/blob/0134628aa9d3964dabfef3479178c0eb8e0a934c/rust/lance/src/dataset/scanner/fts.rs#L432-L505)
+for one indexed column. They omit unindexed fragments and ignore scanner
+filters. That payload cannot establish the exact caller-visible corpus
+across tables. Keep the [exact scoring rule](https://github.com/ragnorc/omnigraph/blob/89d340f7fc97e37b5728957bdcbd346033243f60/docs/dev/lance-fences.md#exact-corpus-statistics)
+for null, empty and token-empty values.
+
 Keep abstract ranking unavailable in the first phase. For a later exact
 implementation compute one corpus summary over the disjoint visible member
 tables. Each qualifying document contributes once. An operator accepting
@@ -365,32 +379,46 @@ binding (`$x: $t`) remain separate work from the first read phase of Poly.
 
 ### Physical layout
 
-Keep one dataset per concrete type and one per edge type. For each endpoint
-whose declaration is abstract, add a nullable discriminator carrying the
-concrete stable type ID alongside the existing endpoint address. A declared
-abstract side needs this representation even if it has no current members
-or just one. Keep concrete sides unchanged. Use the accepted schema to
-identify each field's purpose. A Lance field ID alone never conveys graph
-identity.
+Keep one dataset per concrete type and one per edge type. For each
+abstract endpoint store the concrete stable type ID in a **required**
+column beside the existing address, even for an interface with zero or
+one member. Concrete sides stay unchanged. Identify the fields from the
+accepted schema. A Lance field ID alone never conveys graph identity.
+A missing optional match in a query makes the whole reference null.
+It never permits a missing type on a stored edge.
 
-For an edge born with an abstract side every written endpoint must supply a
-tag. For a widened concrete side record the original stable type and a
-verifiable boundary for the pre-widening data in the accepted contract.
-Only a row proved to be from that legacy population may interpret a missing
-tag as the original type. New and rewritten rows must materialize the tag.
+A newly created abstract side requires the type from its first row. To
+widen a concrete side, use its original stable type from the accepted
+schema to populate the new column for every existing fragment. Preserve
+the address. An edge that once pointed to Person `alice` still points to
+that person if Company `alice` later becomes eligible. Do not infer the
+type from a name, today's membership or an address lookup.
+
+Prefer a column addition over rewriting entire rows. Through the existing
+[write path](../dev/writes.md), stage a bounded stream of the original
+type ID for each affected fragment. Lance 15's
+[fragment column API](https://github.com/lance-format/lance/blob/0134628aa9d3964dabfef3479178c0eb8e0a934c/rust/lance/src/dataset/fragment.rs#L817-L900)
+produces fragments and a schema without publishing a dataset head.
+Check agreement on field IDs, types, nullability and column order.
+Commit the staged fragments together in a detached `Operation::Merge`
+with `preserves_nullability: false` for the required addition. Validate
+the physical rows, including deleted slots, and the live typed endpoints
+before graph publication. An empty table still needs the required
+schema. Refuse widening if identity, complete coverage or safe staging
+cannot be established. Follow the [compatibility fences](../dev/lance-fences.md)
+for the file version, index coverage, Blob files and retention.
+
+A cleanup token may release staged files only after a definitive failure
+to commit. A lost response can follow a successful detached commit.
+Resolve the outcome before reclamation. Graph publication remains the
+only visibility boundary.
+
 Reject missing, unknown, out-of-domain, removed or incompatible type IDs
-and dangling endpoints. Historical images are decoded under the contract
-of the commit that supplied them. Never infer the original type from
-today's sole member, from the spelling or by probing tables for a bare key.
+and dangling endpoints. Required storage catches an omitted column on
+the tested insertion paths. Only graph validation can check that the
+integer names a permitted type and the corresponding node exists.
+Historical images use the contract of the commit that supplied them.
 
-A nullable Lance column can avoid an initial rewrite. It cannot establish
-the legacy boundary. Lance 15 accepted an append that omitted the tag.
-If provenance cannot be preserved across updates, compaction, branching
-and merge, materialize all old tags in detached data before publication
-or refuse widening. An unproven metadata-only path must stay unavailable.
-
-Use Lance schema operations on detached versions through the existing
-[write path](../dev/writes.md) and [compatibility fences](../dev/lance-fences.md).
 Preflight the schema feature before reading the representation or admitting
 a writer. A reader that lacks the feature must refuse. Check the same
 contract at publication so an older writer cannot append against a new
@@ -400,10 +428,9 @@ feature declarations and schema identity are published together.
 ### Uniqueness, cardinality and keyed edges
 
 Resolve logical endpoints before checking uniqueness, cardinality, referential
-integrity, cascades or merge conflicts. SQL-style nullable column uniqueness
-does not identify the legacy member. A surrogate test admitted two identical
-tuples with null tags. A scalar index on the bare key selects candidates
-only. Recheck typed identity and include uncovered fragments.
+integrity, cascades or merge conflicts. A nullable type column cannot
+serve as part of this identity. A surrogate uniqueness test admitted two
+identical tuples with null tags.
 
 Count degrees per typed source across all target types. Validate both ends
 of an update, including the source that lost an edge. Validate the entire
@@ -430,13 +457,19 @@ membership and all participating tables under one exact head precondition.
 A per-table key or Lance fence cannot enforce it. Refuse this new form
 until implemented, including under inheritance and merge.
 
+Lance 15's [built-in indexes](https://github.com/lance-format/lance/blob/0134628aa9d3964dabfef3479178c0eb8e0a934c/rust/lance/src/index/api.rs#L503-L520)
+key one field. Reuse the existing address index and check the type on
+every candidate, including uncovered fragments. Measure residual work
+under skew before adding an index on the type. The design needs no
+synthetic composite address or custom index plugin.
+
 ### Schema migration
 
 | Change | Admission rule |
 |---|---|
 | Add a compatible implementor | Recompute membership and validate every new obligation, including existing rows without a write delta. |
 | Remove a member or narrow a side | Prove every retained endpoint resolves to the same typed identity and all stored dependencies remain valid. Otherwise refuse. |
-| Widen a concrete endpoint | Require the storage feature, complete typed validation, safe writer admission and a proven legacy boundary or a full detached rewrite. Keep the key refusal above. |
+| Widen a concrete endpoint | Require the storage feature, complete typed validation, safe writer admission and a fully populated required type column on the detached version. Keep the key refusal above. |
 | Remove a discriminator | Prove every retained row has the single destination identity permitted by the new declaration and preserves every address. Projection alone is insufficient. |
 | Rename a type or property | Preserve its stable ID. A drop followed by an add creates a new identity. |
 | Combine separate edge families | Require an explicit migration with identity and conflict rules. No automatic folding or copy is implied. |
@@ -570,7 +603,8 @@ backup. Losing post-backup writes is a real cost of that rollback.
 | Check fit against today's members | Detects currently empty intersections | A new member can invalidate a stored traversal. Prefer declared compatibility with runtime membership checks. |
 | Add one table per interface | A read can open one table | Membership changes would create another durable copy to publish, migrate and recover. Derive members from the accepted schema. |
 | Introduce packed integer identity first | One scalar can carry both parts of an endpoint under that design | Requires an unrelated allocator and identity migration for every graph. Keep [Integer node identity](2026-10-12-integer-node-identity.md) and [Distributed sequence](2026-10-12-distributed-sequence.md) independent. |
-| Rewrite all rows when widening | Every row has an explicit type and new writes can reject null unconditionally | More I/O and a longer migration. Prefer this over implicit provenance if the nullable path cannot prove the legacy boundary. |
+| Add a nullable tag without data files | Cheapest widening initially | New writes can also omit the tag. Every read and rewrite would need a durable proof of which nulls are old. Pay once to populate the required column. |
+| Rewrite all rows when widening | Every row has an explicit type | Rewrites unrelated columns and can copy large properties. Prefer adding the required column alone. Refuse unsupported layouts until a fallback is qualified. |
 | Reserve a new typed key encoding now | More keyed edges could widen | Every writer and external address would inherit a permanent encoding. Defer this until preservation through narrowing and mixed-version operation is demonstrated. |
 
 ## Evidence and tests
@@ -614,6 +648,29 @@ existing compiler test that requires refusal of the forms it enabled.
 Leave that test intact on the baseline. These results do not establish
 language acceptance.
 
+### Populating a required endpoint column
+
+A separate [reproducible Lance 15 probe](https://github.com/ragnorc/omnigraph/tree/6b1757b3bdc840c6a33553da5164936db5f8eff9/lance15)
+tested the case the earlier metadata-only experiment did not cover.
+The synthetic dataset had 8,192 addresses across four fragments, one
+deleted row, stable row IDs and a BTREE on the address. It staged a
+`UInt64` column with `NewColumnTransform::Reader` and
+`FileFragment::add_columns_with_cleanup`. The two detached variants
+differed in whether the column allowed null.
+
+| Check | Observation |
+|---|---|
+| Reopen and scan | Each fragment gained a file containing only the new field. Original files, row IDs, fragment IDs, format and deletion metadata survived. All 8,191 live rows and the deleted slot held the expected type. The original head and schema stayed unchanged. |
+| Indexed lookup | The indexed and index-disabled results agreed. After an append outside coverage, the bare address found two rows and the typed filter found one. |
+| Missing field on insertion | Append and merge-insert admitted null on the nullable variant. The required variant refused omission. The merge-insert test requested and disabled index use separately. |
+| Update without the type column | An update of another property kept the original type in both ordinary update and column patch modes. |
+| Unknown type supplied | Both variants accepted an integer outside the modeled domain. The storage type alone cannot enforce graph membership. |
+
+The probe ran twice with matching output and again from its standalone
+lockfile. These are local detached datasets. They establish neither the
+cost of a migration nor its correctness through graph recovery, policy,
+merge or historical reads.
+
 ### Required evidence before shipping
 
 Extend [the existing test owners](../dev/testing.md). Follow the
@@ -647,8 +704,10 @@ at implementation. Keep the baseline and the negative controls.
    publication, branch divergence, merge, rename, drop and re-add,
    widening, narrowing and rollback. Assert the exact visible head,
    historical endpoint identities, typed constraints and complete data
-   after every reopen. Reject every missing new tag, including after a
-   writer loses a publication race.
+   after every reopen. Test empty and fully deleted fragments, both sides
+   widened together, partial updates, Blob-bearing edges and a missing
+   or invalid tag after a writer loses a publication race. Measure the
+   new files and confirm that unrelated columns were not rewritten.
 6. For search and writes, separately qualify membership-sensitive
    authorization, corpus statistics, complete validation and transaction
    atomicity before lifting any refusal. A model or a successful detached
@@ -664,7 +723,7 @@ at implementation. Keep the baseline and the negative controls.
    traversal over concrete edges after the read gates pass. Keep abstract
    mutations, whole-node returns, abstract rankings and persisted abstract
    endpoints unavailable. This is a useful stopping point.
-3. **Endpoint storage.** Require a separately reviewed format, provenance,
+3. **Endpoint storage.** Require a separately reviewed format, backfill,
    support and migration plan. Admit only the certified endpoint shapes,
    corresponding typed writes and round-tripping exports. Retain the
    refusal of abstract endpoint key positions.
@@ -695,7 +754,9 @@ of new endpoint data. Widening remains refused until the storage decision.
   property contract, one visible snapshot and stable type identity. Use
   declared compatibility for traversal and narrowing, with the wider
   differential gate above. Separate read-only adoption from endpoint
-  storage. Withdraw the dependency on packed identity, inferred direction,
+  storage. Prefer a required type column populated through detached
+  fragment additions after testing omitted tags and partial updates.
+  Withdraw the dependency on packed identity, inferred direction,
   endpoint type pseudo-properties, version reservations and unconditional
   widening of keyed endpoints. Keep the two sibling RFCs independent.
   Supersede the October staging description. Validate changes before

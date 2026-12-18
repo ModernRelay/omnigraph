@@ -58,8 +58,8 @@ one. The string is unique inside one table and nowhere else: `Person "acme"`
 and `Organization "acme"` are two legal nodes. An edge column holds the bare
 string and relies on the edge declaration to say which table it means. That
 works as long as every side names one concrete type. The polymorphism
-proposal instead explores type tags for abstract endpoints, with explicit
-validation of legacy rows and a refusal of abstract endpoint key positions.
+proposal instead requires a concrete type tag for every abstract endpoint,
+including existing rows, and refuses abstract endpoint key positions.
 
 The string also sits in the hot path. Every join, dedup, cycle check,
 anti-join and traversal frontier compares and hashes strings, and the graph
@@ -511,7 +511,7 @@ lock presented as fencing (the sequence RFC's conditional put is the fence).
 
 | Alternative | Reason not selected |
 |---|---|
-| Keep the string key as identity and add a type tag column on polymorphic edge sides (the polymorphism proposal) | The minus-one-mechanism design. Two identity rules, bare id and pair, chosen per site by context; the prototype's P1, P2, P4 and P6 are four sites that chose wrong. Strings stay in the hot path. A nullable tag still needs a proof of legacy provenance or a detached rewrite, a historical-image rule and a keyed-edge refusal |
+| Keep string IDs and add a required type column on abstract edge sides ([polymorphism proposal](2026-10-07-polymorphic-types.md#physical-layout)) | The concrete type can be constant for a single table. Abstract references carry the pair. Every consumer must preserve it. The prototype’s P1, P2, P4 and P6 show where a bare ID loses information. Strings stay in the hot path. Widening requires a populated type column, a historical-image rule and a keyed-edge refusal. |
 | Globally unique user keys | Breaks two legal nodes with the same key in two types; rewrites every key users chose |
 | A type-name prefix in the id string, `"Person:acme"` | Stringly typed; a rename rewrites every row; every consumer parses |
 | Two columns per endpoint, type and id | Same information, pairing by convention; a type-only filter needs a second indexed column; nothing it does that one packed value does not |
