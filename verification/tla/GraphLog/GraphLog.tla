@@ -59,9 +59,9 @@
                    first attempt read, and a retry that reads another epoch is
                    refused (WriterFenced).  TRUE: a retry reads the epoch again, so
                    a claim that lost a race silently becomes a second takeover.
-   ClientResend    a client whose write got no answer (its writer crashed or gave
-                   up) sends the same request, with the same identity, to any
-                   writer.
+   MaxResends      how many times a client whose write got no answer (its writer
+                   crashed or gave up) sends the same request again, with the same
+                   identity, to any writer (0 = never).
    RequestWindow   a writer that prepares a commit first looks for the request's
                    identity in the branch's history and, when it is there, returns
                    the first receipt and writes nothing.  The window here is the
@@ -99,7 +99,7 @@ CONSTANTS Probes
 \* FloorCheckClaims: with FixFloorLog, also apply the post-create floor check to claim records
 \* (FALSE = check commit records only; used to ask whether the claim path needs the check).
 CONSTANTS FloorCheckClaims
-CONSTANTS TombDigest, SecondPutReadsBack, ClaimRereads, ClientResend, RequestWindow, EarlyExists
+CONSTANTS TombDigest, SecondPutReadsBack, ClaimRereads, MaxResends, RequestWindow, EarlyExists
 
 \* ------------------------------------------------------------ helpers
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
@@ -160,7 +160,8 @@ CtlObj == (CtlName :> ctl)
 CtlReplace(w, t, b, new, ep, fl) ==
   ReplaceReq(w, [NoWhat EXCEPT !.t = t, !.br = b, !.ep = ep, !.fl = fl], CtlName, ctl, new)
 \* A writer's operation.  `base` is the epoch the first attempt of a claim read.
-NoOp == [kind |-> "none", br |-> RB, id |-> GenId, base |-> 0]
+\* `sent` is how many times its client has sent it again.
+NoOp == [kind |-> "none", br |-> RB, id |-> GenId, base |-> 0, sent |-> 0]
 NoRep == [st |-> "none", late |-> FALSE, valid |-> FALSE, post |-> FALSE]
 
 
@@ -347,7 +348,7 @@ Begin(w, op, fresh) ==
                        wRep, wTry, wRetry>>
      \/ /\ pl.dup
         /\ acked' = acked \cup {Receipt(b, op.id)}
-        /\ pending' = pending \ {op.id}
+        /\ pending' = {x \in pending : x.id # op.id}
         /\ wSeq' = seq
         /\ UNCHANGED <<storeV, truth, gEpoch, closeAt, landInfo, ackedClaims, deleted, holeTry,
                        holeAfter, zombieLanded, refused, falseLost, cntV, crV, fV, gcV,
@@ -360,22 +361,23 @@ Begin(w, op, fresh) ==
         /\ wTry' = [wTry EXCEPT ![w] = 1]
         /\ wRetry' = [wRetry EXCEPT ![w] = 0]
         /\ wSeq' = seq
-        /\ pending' = pending \ {op.id}
+        /\ pending' = {x \in pending : x.id # op.id}
         /\ IF fresh THEN Bump(op.kind) ELSE UNCHANGED cntV
         /\ UNCHANGED <<log, ctl, clk, landTick, ghostButPending, crV, fV, gcV, wEp, wRep>>
 
 Start(w, kind, b) ==
   /\ wSt[w] = "Idle" /\ wSeq[w] < MaxSeq /\ KindOK(kind)
-  /\ Begin(w, [kind |-> kind, br |-> b, id |-> <<w, wSeq[w] + 1>>, base |-> AdmEp(b)], TRUE)
+  /\ Begin(w, [kind |-> kind, br |-> b, id |-> <<w, wSeq[w] + 1>>, base |-> AdmEp(b), sent |-> 0], TRUE)
 
 \* The client of a commit that got no answer sends it again, to any writer.
-Resend(w, id) ==
-  /\ ClientResend /\ wSt[w] = "Idle" /\ id \in pending
-  /\ Begin(w, [kind |-> "commit", br |-> RB, id |-> id, base |-> 0], FALSE)
+Resend(w, x) ==
+  /\ wSt[w] = "Idle" /\ x \in pending
+  /\ Begin(w, [kind |-> "commit", br |-> RB, id |-> x.id, base |-> 0, sent |-> x.sent + 1], FALSE)
 
 \* The writer drops its operation.  Lose(w): with no answer to its client, which may send a
-\* commit again (ClientResend).
-Lose(w) == pending' = IF ClientResend /\ wOp[w].kind = "commit" THEN pending \cup {wOp[w].id}
+\* commit again (MaxResends).
+Lose(w) == pending' = IF wOp[w].kind = "commit" /\ wOp[w].sent < MaxResends
+                      THEN pending \cup {[id |-> wOp[w].id, sent |-> wOp[w].sent]}
                       ELSE pending
 Abandon(w) ==
   /\ wSt' = [wSt EXCEPT ![w] = "Idle"]
@@ -766,7 +768,7 @@ Next ==
        \/ \E kind \in {"commit", "claim", "flush", "raise"}, b \in Branches :
             Start(w, kind, b)
        \/ Retry(w) \/ HandleReply(w) \/ Timeout(w) \/ ReadBack(w) \/ Crash(w)
-       \/ \E id \in pending : Resend(w, id)
+       \/ \E x \in pending : Resend(w, x)
   \/ \E req \in net : Land(req) \/ LandEarly(req)
   \/ Tick
   \/ \E r \in ColdReaders : CrStart(r) \/ CrStep(r) \/ CrValidate(r)
@@ -807,11 +809,11 @@ TypeOK ==
   /\ \A w \in Writers : wSt[w] \in {"Idle", "Waiting", "Replied", "Unknown", "Retry"}
   /\ \A w \in Writers : \A b \in Branches : wEp[w][b] \in Epochs
   /\ \A x \in net : x.what.t \in {"put", "casclaim", "casraise"}
-  /\ pending \subseteq (Writers \X (1..MaxSeq))
+  /\ \A x \in pending : x.id \in (Writers \X (1..MaxSeq)) /\ x.sent < MaxResends
   \* every operation sends at most MaxPuts creates, each at most MaxRetries + 1 times; a request
-  \* sent again by its client (ClientResend) is one create for each writer and position
+  \* sent again by its client (MaxResends) is one create for each writer and position
   /\ Cardinality(net) <= Cardinality(Writers) * MaxSeq * (MaxRetries + 1)
-                          * (IF ClientResend THEN Cardinality(Writers) * MaxPos ELSE MaxPuts)
+                          * (IF MaxResends > 0 THEN Cardinality(Writers) * MaxPos ELSE MaxPuts)
 
 \* contract: none.  Model self-check: the store always folds.
 StoreFoldWellFormed == \A b \in Branches : StoreFold(b).ok
@@ -864,15 +866,15 @@ AckedClaimFences == \A x \in ackedClaims : gEpoch[x.br] >= x.new
 ClaimFromFirstRead == \A x \in ackedClaims : x.new = x.base + 1
 
 \* contract: E2, E4.  A request identity is in the landed history at most once.  Without
-\* ClientResend the only repeats are a writer's own: it prepares one operation again after a
-\* conflict.  With ClientResend a client sends its request again, to any writer, after its
+\* MaxResends the only repeats are a writer's own: it prepares one operation again after a
+\* conflict.  With MaxResends a client sends its request again, to any writer, after its
 \* writer crashed or gave up; the configurations that set it are the evidence for the
 \* at-most-once half of E4's request identity (G7), with the whole history as the window.
 AppliedOnce ==
   \A b \in Branches : \A i, j \in 1..Len(truth[b]) : truth[b][i] = truth[b][j] => i = j
 
 \* contract: E4.  A writer never concludes "another writer won" for a commit of its own that
-\* landed.  This is the step before a duplicate.  Not checked with ClientResend: there another
+\* landed.  This is the step before a duplicate.  Not checked with MaxResends: there another
 \* writer may have landed the same request, the conclusion is then true, and the window settles
 \* the retry (RequestWindow).
 NoFalseConflict == ~falseLost
