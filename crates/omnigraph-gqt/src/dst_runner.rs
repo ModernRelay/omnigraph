@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use omnigraph::error::OmniError;
 use omnigraph::publisher_seam;
 use omnigraph_compiler::QueryResult;
+#[cfg(tokio_unstable)]
+pub(crate) use omnigraph_dst::atomic_lance_cpu;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

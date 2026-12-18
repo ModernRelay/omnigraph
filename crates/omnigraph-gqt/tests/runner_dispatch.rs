@@ -153,6 +153,29 @@ fn report(output: &std::process::Output) -> (std::path::PathBuf, serde_json::Val
     (path, value)
 }
 
+/// A free-running block replays under `--measure`, where each session's request
+/// counts are replay-compared: its work on Lance's CPU pool takes no virtual
+/// time, so one seed gives one schedule.
+#[cfg(tokio_unstable)]
+#[test]
+fn free_running_block_replays_under_measure() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("cases/concurrent_free_running_block_replays_under_measure.gqt");
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(case)
+        .args(["--measure", "--artifacts"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(tokio_unstable)]
 #[test]
 fn trace_flag_retains_each_attempt_without_changing_replay() {
