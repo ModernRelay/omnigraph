@@ -402,6 +402,17 @@ summary line, so a log of the workspace's tests opens in GitHub's viewer and
 reads as its failures. The local command in
 [test ownership](test-ownership.md#commands) stays `cargo test`; the two run the same binaries.
 
+`Test Workspace` defaults to `ubuntu-latest`. To use a larger GitHub-hosted
+Linux x64 runner, first grant this repository access to it, then set the
+repository Actions variable `WORKSPACE_RUNNER` to its label. This applies to
+every event that runs the job, including fork pull requests and the merge
+queue. A label with no available runner can leave jobs queued. Clear the
+variable before retiring the runner and let existing jobs finish.
+
+The job deletes unused toolchains only when the workspace has less free
+space than the threshold in `ci.yml` or the measurement is unavailable.
+This leaves room for a dependency rebuild alongside a restored cache.
+
 The workspace job also runs the [Lean policy audit](lean/README.md) on
 every full CI run. It checks the proofs, compares the policy engine and
 in-process HTTP server with the model, and tests the comparison against
