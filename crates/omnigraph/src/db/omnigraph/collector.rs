@@ -559,7 +559,8 @@ pub struct TableCollectionPlan {
     pub orphan_bytes: u64,
     /// Physical object-store prefixes borrowed by retained native snapshots.
     pub(crate) borrowed_origins: BTreeSet<String>,
-    pub(crate) object_base: String,
+    /// Keep Lance's normalized path. Rebuilding it from a string escapes keys again.
+    pub(crate) object_base: object_store::path::Path,
     /// The sizes the location's listing gave for the paths the run deletes,
     /// an orphan `_indices/<uuid>` directory as the sum of its files.
     listed_sizes: BTreeMap<String, u64>,
@@ -789,10 +790,7 @@ async fn delete_paths(
         if path.starts_with("base:") {
             continue;
         }
-        let full: object_store::path::Path = base
-            .parts()
-            .chain(object_store::path::Path::from(path.as_str()).parts())
-            .collect();
+        let full = probe_join(base, path);
         if path.starts_with("_indices/") {
             match store.remove_dir_all(full).await {
                 Ok(()) | Err(lance::Error::NotFound { .. }) => {}
@@ -2148,10 +2146,10 @@ async fn trace_table(
         entry.insert(TableTagInventory::capture(handle.dataset()).await?);
         cost.listings += 1;
     }
-    plan.object_base = location_base(handle.dataset()).to_string();
+    plan.object_base = location_base(handle.dataset());
     // Before this table's manifests are listed: see `UNVERIFIED_THRESHOLD_DAYS`.
     let store_now = clock
-        .reading(handle.dataset(), &location_base(handle.dataset()), cost)
+        .reading(handle.dataset(), &plan.object_base, cost)
         .await?;
     let (present, linear_present) = list_manifests(handle.dataset(), cost).await?;
     let post_inventory_live = registry
@@ -2606,9 +2604,12 @@ fn referenced_origins(
         let base = manifest.base_paths.get(&id).ok_or_else(|| {
             OmniError::manifest_conflict(format!("retained snapshot lacks borrowed base {id}"))
         })?;
-        // Like Lance's parent_base_ids, keep the inherited main root even
-        // if the clone recorded a different spelling (e.g. a symlink).
-        if base.is_dataset_root && matches!(base.name.as_deref(), None | Some("main")) {
+        // A branch can register its parent under any name or a data-only
+        // alias. Local links can also hide that parent from a path comparison.
+        let uri = lance_io::object_store::uri_to_url(&base.path).map_err(OmniError::storage)?;
+        if (base.is_dataset_root && matches!(base.name.as_deref(), None | Some("main")))
+            || matches!(uri.scheme(), "file" | "file-object-store" | "file+uring")
+        {
             origins.insert(
                 dataset
                     .branch_location()
@@ -2752,12 +2753,8 @@ fn protect_borrowed_files(report: &mut CollectorReport) {
         .chain(report.auxiliary_file_origins.iter().cloned())
         .collect();
     for plan in &mut report.tables {
-        let base = object_store::path::Path::from(plan.object_base.as_str());
         let unborrowed = |relative: &String| {
-            let path: object_store::path::Path = base
-                .parts()
-                .chain(object_store::path::Path::from(relative.as_str()).parts())
-                .collect();
+            let path = probe_join(&plan.object_base, relative);
             !origins
                 .iter()
                 .any(|origin| physical_prefixes_overlap(path.as_ref(), origin))
@@ -3456,11 +3453,27 @@ mod borrowed_origin_tests {
             referenced_origins(source, &manifest, std::iter::empty()).unwrap(),
             origins
         );
+
+        // Provider path extraction resolves encoded object keys without
+        // probing the base or requiring credentials.
+        for scheme in ["s3", "az", "gs"] {
+            let base = manifest.base_paths.values_mut().next().unwrap();
+            base.name = Some("primary".into());
+            base.path = format!("{scheme}://bucket/path/to%20table");
+            assert_eq!(
+                referenced_origins(source, &manifest, std::iter::empty()).unwrap(),
+                BTreeSet::from(["path/to table".to_owned()])
+            );
+        }
     }
 
     async fn check_native_borrower(tagged: bool, missing_ref: bool) {
         use object_store::ObjectStoreExt;
-        let dir = tempfile::tempdir().unwrap();
+        // Path::from would re-encode the already normalized '~' as '%7E'.
+        let dir = tempfile::Builder::new()
+            .prefix("native~")
+            .tempdir()
+            .unwrap();
         let uri = dir.path().to_str().unwrap();
         let db = Session::from_defaults(
             Arc::new(
@@ -3492,6 +3505,30 @@ mod borrowed_origin_tests {
         }
         let store = fork.object_store(None).await.unwrap();
         let path = fork.manifest_location().path.clone();
+        #[cfg(unix)]
+        if !tagged && !missing_ref {
+            // A named base can reach the parent through a symlink even when
+            // neither the name nor the recorded path identifies the parent.
+            let link = dir.path().join("alias");
+            let table = &snapshot.dataset("node:Person").unwrap().dataset_path;
+            std::os::unix::fs::symlink(dir.path().join(table), &link).unwrap();
+            let mut manifest = fork.manifest().clone();
+            let base = manifest.base_paths.values_mut().next().unwrap();
+            base.name = Some("primary".into());
+            base.path = link.to_str().unwrap().to_owned();
+            let indices = read_manifest_indexes(&store, fork.manifest_location(), &manifest)
+                .await
+                .unwrap();
+            lance_table::io::commit::write_manifest_file_to_path(
+                &store,
+                &mut manifest,
+                Some(indices),
+                &path,
+                None,
+            )
+            .await
+            .unwrap();
+        }
         let source_manifest = source.manifest_location().path.clone();
         let table_uri = source.uri().to_string();
         let ref_path =
