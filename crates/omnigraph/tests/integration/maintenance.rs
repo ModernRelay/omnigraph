@@ -3659,6 +3659,65 @@ async fn cleanup_keep_one_preserves_head_and_table_remains_readable() {
     );
 }
 
+// contract: E1, read+reclaim
+#[tokio::test]
+async fn cleanup_keeps_a_snapshot_until_its_last_scan_stream_drops_issue_958() {
+    // Reopen on every sweep so no graph handle spans two steps.
+    async fn sweep(uri: &str, person: &str) -> BTreeSet<u64> {
+        let db = Omnigraph::open(uri).await.unwrap();
+        let rows = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+        detached_versions(person).await
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = init_and_load(&dir).await;
+    insert_person(&db, "main", "before").await;
+    let person = node_table_uri(&db, "Person").await;
+    let pin = helpers::pinned_version(&db, "main", "node:Person").await;
+    let snapshot = snapshot_main(&db).await.unwrap();
+    db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+    drop(db);
+
+    assert!(sweep(uri, &person).await.contains(&pin), "snapshot");
+    let dataset = snapshot.open_dataset("node:Person").await.unwrap();
+    drop(snapshot);
+    assert!(sweep(uri, &person).await.contains(&pin), "dataset");
+    let scanner = dataset.scan();
+    drop(dataset);
+    assert!(sweep(uri, &person).await.contains(&pin), "scanner");
+    let stream = scanner.try_into_stream().await.unwrap();
+    drop(scanner);
+    assert!(sweep(uri, &person).await.contains(&pin), "stream");
+
+    let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert!(
+        helpers::collect_column_strings(&batches, "name")
+            .iter()
+            .any(|name| name == "before")
+    );
+    assert!(!sweep(uri, &person).await.contains(&pin), "stream dropped");
+
+    // An idle handle holds no read. A new index report must capture the live
+    // branch, even after a different handle has swept its old table version.
+    let idle = Omnigraph::open(uri).await.unwrap();
+    let stale = helpers::pinned_version(&idle, "main", "node:Person").await;
+    let writer = helpers::session(Omnigraph::open(uri).await.unwrap());
+    insert_person(&writer, "main", "after").await;
+    drop(writer);
+    assert!(!sweep(uri, &person).await.contains(&stale), "idle handle");
+    // Cleanup can itself publish a release decision. Compare with a cold open
+    // after the sweep, before the idle handle has done any other work.
+    let fresh = Omnigraph::open(uri).await.unwrap();
+    let head = snapshot_main(&fresh)
+        .await
+        .unwrap()
+        .graph_manifest_version();
+    let report = idle.index_status("main", None).await.unwrap();
+    assert_eq!(report.graph_manifest_version, head);
+}
+
 #[tokio::test]
 async fn cleanup_keep_exceeding_history_preserves_every_available_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -4459,6 +4518,8 @@ async fn cleanup_age_window_preserves_a_recent_snapshot_across_a_pointer_switch(
         saved.dataset("node:Company").unwrap().native_dataset_branch,
         None
     );
+    // Exercise the policy alone, without a running reader.
+    drop(saved);
     let saved_pin = helpers::pinned_version(&db, "feature", "node:Company").await;
     let company_uri = node_table_uri(&db, "Company").await;
     assert_eq!(
@@ -4594,7 +4655,7 @@ async fn cleanup_age_window_preserves_recent_ref_absent_descendant() {
 /// the tree no live row names, then the retired entry, and counts both on the
 /// `__manifest` row. The directory layout and the row set need the Rust owner.
 #[tokio::test]
-async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
+async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry_after_the_last_reader_issue_958() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
@@ -4628,6 +4689,8 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
         Some(native.as_str())
     );
     std::fs::write(&native_ref, bytes).unwrap();
+    insert_person(&db, "feature", "held").await;
+    let read = db.snapshot_of(ReadTarget::branch("feature")).await.unwrap();
     db.branch_delete("feature").await.unwrap();
     assert!(
         helpers::native_ref_for(&manifest, "feature")
@@ -4645,6 +4708,23 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
         tree.exists() && native_ref.exists(),
         "the retired tree stays addressable until cleanup"
     );
+    let held = db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(held.iter().all(|row| row.error.is_none()), "{held:?}");
+    assert!(
+        tree.exists() && native_ref.exists(),
+        "reader lost its branch"
+    );
+    assert_eq!(
+        read.open_dataset("node:Person")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        5
+    );
+    drop(read);
+
     let rows = db.cleanup_as(keep_one(), None).await.unwrap();
     assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
     let manifest_row = rows
@@ -5061,6 +5141,8 @@ async fn cleanup_preserves_unowned_table_trees_across_drop_and_readd() {
         companies_before
     );
 
+    // Release both graph handles' reads before testing physical reclamation.
+    drop((published, after));
     db.branch_delete("feature").await.unwrap();
     let dropped_versions = detached_versions(&company_uri).await;
     assert!(!dropped_versions.is_empty());

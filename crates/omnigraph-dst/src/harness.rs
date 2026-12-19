@@ -685,8 +685,8 @@ fn milestone_steps(window: &str) -> Vec<Milestone> {
         }
         // `setup_crash_for` stops the index build after its first table effect, which
         // leaves a detached commit whose witness records main's head. The second insert
-        // moves that head, so the next cleanup judges the staging dead and deletes its
-        // files before its manifest.
+        // moves that head, so the next cleanup judges the staging dead and
+        // reaches the seam before removing its manifest.
         "cleanup.sweep_pre_dead_manifest_delete" => {
             return vec![MutateMain, EnsureIndicesMain, MutateMain, CleanupMain];
         }
