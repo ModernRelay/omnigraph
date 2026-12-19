@@ -91,7 +91,7 @@ pub(super) fn fused_schema(
 /// Rank each entity once, sum `1 / (k + rank)` over the arms that hold it,
 /// and emit every one of its rows with that sum in `fused_score`; the
 /// `Sort` above orders by the sum and the query's `limit` cuts rows there
-/// (RFC 0047 §Total order).
+/// (ADR 0047 §Total order).
 pub(super) fn fuse_arms(
     primary_batch: &RecordBatch,
     secondary_batch: &RecordBatch,

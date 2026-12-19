@@ -44,7 +44,7 @@ pub struct ServingBlockedGraph {
     pub root: PathBuf,
 }
 
-/// Everything a server needs to boot from the cluster catalog (RFC 0005).
+/// Everything a server needs to boot from the cluster catalog (ADR 0005).
 #[derive(Debug, Clone)]
 pub struct ServingSnapshot {
     pub graphs: Vec<ServingGraph>,
@@ -52,7 +52,7 @@ pub struct ServingSnapshot {
     pub policies: Vec<ServingPolicy>,
     pub diagnostics: Vec<Diagnostic>,
     /// The applied revision's `config_digest`: what a server booted from
-    /// reports as its `booted_serving_digest` (RFC 0049).
+    /// reports as its `booted_serving_digest` (ADR 0049).
     pub config_digest: Option<String>,
     /// The ledger revision and CAS this snapshot was read from.
     pub state_revision: u64,

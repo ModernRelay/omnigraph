@@ -1,4 +1,4 @@
-//! What a checked read declaration requires of every plan for it (RFC 0047,
+//! What a checked read declaration requires of every plan for it (ADR 0047,
 //! "Requirements come from the checked query"). The declaration fixes what
 //! the query asks for: its bindings and their types, how many traversals,
 //! correlated blocks, return items and order keys it writes, its limit, and

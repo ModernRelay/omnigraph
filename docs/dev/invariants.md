@@ -54,9 +54,9 @@ five more changes like this one?**
    collector reclaims such a version only when the publication authority
    its transaction properties record is provably gone; age does not prove
    abandonment. The two explicitly requested exceptions are the publishable
-   proposal (`as commit`, [RFC](../rfcs/2026-10-10-unpublished-graph-commits.md))
+   proposal (`as commit`, [ADR](../adr/2026-10-10-unpublished-graph-commits.md))
    and the nonpublishable snapshot (`as unattached branch`,
-   [RFC](../rfcs/2026-10-11-unattached-graph-branches.md)): each writes a
+   [ADR](../adr/2026-10-11-unattached-graph-branches.md)): each writes a
    detached `__manifest` version reachable by its graph commit id through a
    reserved tag, `unpublished_<id>` for the proposal and
    `unattached_<root>_<C>` for the snapshot, which acknowledges durable

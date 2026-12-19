@@ -710,7 +710,7 @@ impl Omnigraph {
     }
 
     /// Open a shallow clone of the graph at `base_uri`, rooted at `root_uri`
-    /// (`docs/rfcs/2026-11-10-graph-shallow-clone.md`). The clone starts with every
+    /// (`docs/adr/2026-11-10-graph-shallow-clone.md`). The clone starts with every
     /// branch, version, commit and index of the base. Its writes land under `root_uri`,
     /// and the base is never written. Both are local directories, or `s3://` prefixes
     /// of one endpoint. `root_uri` is an empty root or one that an earlier call built.
@@ -2799,7 +2799,7 @@ impl Omnigraph {
         .await
     }
 
-    /// One page of a graph diff (RFC 0030 §8): the net entity changes between two read
+    /// One page of a graph diff (ADR 0030 §8): the net entity changes between two read
     /// targets, or between the merge base of two branches and the source's head.
     /// Changes have the shape and order of a commit diff, without a cause.
     ///
@@ -3014,7 +3014,7 @@ impl Omnigraph {
     }
 
     /// The commit a merge of `source` into `target` would compare against, by the rule
-    /// a merge uses, with the two heads it was computed from (RFC 0030 §8.4). Reads no
+    /// a merge uses, with the two heads it was computed from (ADR 0030 §8.4). Reads no
     /// table rows.
     pub async fn merge_base(
         &self,

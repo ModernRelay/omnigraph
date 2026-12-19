@@ -638,11 +638,11 @@ fn branch_controls_reuse_phased_isolation_and_verify_exact_branch_views() {
     assert!(!controls.contains(".optimize().await"));
 }
 
-/// The concurrent-writes throughput diagnostic (RFC 0067 "What to measure")
+/// The concurrent-writes throughput diagnostic (ADR 0067 "What to measure")
 /// keeps its measurement honest by construction. Pins, in the order the run
 /// executes them:
 ///
-/// 1. RFC 0039 self-labeling — a closed-loop driver cannot back claims, so
+/// 1. ADR 0039 self-labeling — a closed-loop driver cannot back claims, so
 ///    the record must say so and name its latencies service time.
 /// 2. Probe coverage — the counting reopen and EVERY spawned worker run
 ///    under the same task-local probes value (the task_local does not cross
@@ -663,7 +663,7 @@ fn concurrent_writes_is_closed_loop_labeled_probe_covered_and_verified() {
     // 1. Self-labeling.
     assert!(source.contains(r#""driver": "closed-loop""#));
     assert!(source.contains(r#""claim_grade": false"#));
-    assert!(source.contains("coordinated omission (RFC 0039 Rule 1)"));
+    assert!(source.contains("coordinated omission (ADR 0039 Rule 1)"));
     assert!(source.contains(r#""service_time_us""#));
     assert!(
         !source.contains(r#""latency_us""#),

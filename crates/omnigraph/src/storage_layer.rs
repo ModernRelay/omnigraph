@@ -646,7 +646,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
     /// [`Self::commit_staged_create_exact`] succeeds.
     async fn stage_create(&self, dataset_uri: &str, batch: RecordBatch) -> Result<StagedHandle>;
 
-    /// RFC 0067: stage one detached-ready compaction rewrite of the pinned
+    /// ADR 0067: stage one detached-ready compaction rewrite of the pinned
     /// base from `plan`, the plan `TableStore::plan_table_compaction` made
     /// for that base, or `None` when it has no task. Its tasks run within
     /// `limit`, the run's shared budget of heavy steps.
@@ -666,7 +666,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         fragment_ids: &[u64],
     ) -> Result<Option<StagedHandle>>;
 
-    /// RFC 0067: stage one detached-ready fold of every foldable index whose
+    /// ADR 0067: stage one detached-ready fold of every foldable index whose
     /// coverage lags the fragments, each rebuilt whole under its name; `None`
     /// when every index is current. The second value names the vector
     /// columns whose index could not be trained. The builds count against
@@ -819,7 +819,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         chain: &crate::table_store::RowPreservingChain,
     ) -> Result<std::result::Result<StagedHandle, String>>;
 
-    /// RFC 0067: commit one staged effect as a detached version, stamped
+    /// ADR 0067: commit one staged effect as a detached version, stamped
     /// with the authority it was staged against, declaring every full-text
     /// column of `declared_full_text` the version holds no segment for
     /// (`TableStore::commit_staged_detached`).
@@ -849,7 +849,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         )>,
     >;
 
-    /// RFC 0067: the identity of the transaction a version records.
+    /// ADR 0067: the identity of the transaction a version records.
     fn transaction_identity(
         &self,
         snapshot: &SnapshotHandle,

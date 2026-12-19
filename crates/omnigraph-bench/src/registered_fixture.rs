@@ -2,7 +2,7 @@
 //!
 //! Registration verifies the bytes of a local tree. The dataset worker
 //! opens a disposable copy and validates its logical contents. Physical
-//! identity provides evidence for audit and reset. RFC 0039 keeps it out
+//! identity provides evidence for audit and reset. ADR 0039 keeps it out
 //! of benchmark point identity.
 
 use std::collections::{BTreeMap, BTreeSet};

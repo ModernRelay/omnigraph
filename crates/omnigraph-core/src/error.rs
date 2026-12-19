@@ -1192,7 +1192,7 @@ impl OmniError {
     }
 
     /// The structured query compile diagnostic behind this error, when it is
-    /// one (RFC 0047's diagnostics contract).
+    /// one (ADR 0047's diagnostics contract).
     pub fn diagnostic(&self) -> Option<&omnigraph_compiler::QueryDiagnostic> {
         match self.without_evidence() {
             Self::Compiler(err) => err.diagnostic(),

@@ -172,7 +172,7 @@ pub mod build {
 pub const GRAPH_COMMIT_PRECONDITION_HEADER: &str = "omnigraph-if-graph-commit";
 
 /// The `Accept` / `Content-Type` value that selects an Arrow IPC stream on the
-/// query routes (RFC 0051); JSON is the default.
+/// query routes (ADR 0051); JSON is the default.
 pub const ARROW_STREAM_MEDIA_TYPE: &str = "application/vnd.apache.arrow.stream";
 /// Response header carrying `ReadOutput.query_name` beside an Arrow IPC body.
 pub const QUERY_NAME_HEADER: &str = "omnigraph-query-name";
@@ -2720,7 +2720,7 @@ pub struct HealthOutput {
     pub source_version: Option<String>,
 }
 
-/// The readiness witness of one replica (`GET /readyz`, RFC 0049): whether
+/// The readiness witness of one replica (`GET /readyz`, ADR 0049): whether
 /// it is serving or draining, the applied revision it booted from, and how
 /// many graphs it does and does not serve. Unauthenticated, so it carries
 /// no graph id: those stay behind `GET /graphs`.
@@ -3227,7 +3227,7 @@ pub struct SuggestionOutput {
     pub edits: Vec<TextEditOutput>,
 }
 
-/// The diagnostics contract for a refused query (RFC 0047): a stable code
+/// The diagnostics contract for a refused query (ADR 0047): a stable code
 /// (`Q…` parse, `T…` typecheck); where the failure is, as a source position
 /// or as the stage and expression when it is post-parse; what was expected or
 /// violated; and one concrete fix, absent when `expected` names the decision.
@@ -4442,7 +4442,7 @@ mod tests {
         );
     }
 
-    /// A read's ranking renders in the RFC 0047 wire shape, its order read
+    /// A read's ranking renders in the ADR 0047 wire shape, its order read
     /// off the search function; the envelope reads back unchanged (the
     /// remote CLI prints what it decoded), and an envelope without one stays
     /// without one.

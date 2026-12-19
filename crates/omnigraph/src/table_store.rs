@@ -3334,7 +3334,7 @@ impl TableStore {
         Ok(lag)
     }
 
-    /// RFC 0067: stage one `CreateIndex` that rebuilds every lagging foldable index
+    /// ADR 0067: stage one `CreateIndex` that rebuilds every lagging foldable index
     /// whole under its name.
     ///
     /// Lance's own fold (`optimize_indices`) commits linearly and merges segments in a
@@ -4609,7 +4609,7 @@ impl TableStore {
         Ok((dataset, committed_identity))
     }
 
-    /// RFC 0067: commit a staged effect as a detached version of its base, invisible
+    /// ADR 0067: commit a staged effect as a detached version of its base, invisible
     /// until a manifest pin names it.
     ///
     /// `declared_full_text` names the table's declared full-text columns. Lance applies
@@ -4875,7 +4875,7 @@ impl TableStore {
         Ok(plan)
     }
 
-    /// RFC 0067: execute `plan` ([`Self::plan_table_compaction`]'s for `ds`) and stage
+    /// ADR 0067: execute `plan` ([`Self::plan_table_compaction`]'s for `ds`) and stage
     /// the result as one `Rewrite`, the replacement files of remapped indexes included.
     /// `None` when the plan has no task.
     ///
@@ -5285,7 +5285,7 @@ impl TableStore {
     }
 
     /// Stage a rename as an `Operation::Project` over the same field ids, with no
-    /// fragment written: the RFC 0040 system-column upgrade's effect on one table.
+    /// fragment written: the ADR 0040 system-column upgrade's effect on one table.
     /// Nullability is asserted preserved, as Lance's own `alter_columns` does for a
     /// rename.
     pub async fn stage_rename_columns(

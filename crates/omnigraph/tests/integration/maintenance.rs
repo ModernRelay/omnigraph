@@ -1459,7 +1459,7 @@ async fn optimize_preserves_versions_under_stale_auto_cleanup_config_on_data_tab
 // appended after it was built (build_indices is existence-gated), so those
 // rows are scanned unindexed. `optimize` must fold them back in via Lance's
 // incremental `optimize_indices`, restoring BTREE coverage. Full-text coverage
-// is refreshed only by an explicit rebuild (RFC 0043).
+// is refreshed only by an explicit rebuild (ADR 0043).
 #[tokio::test]
 async fn optimize_reindexes_fragments_appended_after_index_build() {
     const SCHEMA: &str = r#"
@@ -5697,7 +5697,7 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
         );
         assert!(
             plan.would_remove().is_empty(),
-            "{}: today's cleanup (the RFC 0067 reaper, or the collector under the detached-only switch) left nothing to remove: {:?}",
+            "{}: today's cleanup (the ADR 0067 reaper, or the collector under the detached-only switch) left nothing to remove: {:?}",
             plan.location,
             plan.would_remove()
         );

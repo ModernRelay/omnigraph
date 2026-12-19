@@ -244,7 +244,7 @@ pub struct PlanChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_change: Option<PlanMetadataChange>,
     /// For schema updates: the engine's migration plan against the live
-    /// graph (RFC 0004). Absent when the preview is
+    /// graph (ADR 0004). Absent when the preview is
     /// unavailable (error `schema_preview_unavailable`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub migration: Option<SchemaMigrationPlan>,
@@ -303,7 +303,7 @@ pub enum StateSyncOperation {
     Observe,
 }
 
-/// Under which authority a command read the ledger (RFC 0049).
+/// Under which authority a command read the ledger (ADR 0049).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LedgerAuthority {

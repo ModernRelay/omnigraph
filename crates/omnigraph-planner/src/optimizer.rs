@@ -902,7 +902,7 @@ pub(crate) fn rank_score(binding: &str, kind: RankKind) -> IRExpr {
 }
 
 /// The fused score a `RankFuse` appends under its primary arm's binding,
-/// the key the query's `Sort` leads with (RFC 0047 §Total order).
+/// the key the query's `Sort` leads with (ADR 0047 §Total order).
 fn fused_score(binding: &str) -> IRExpr {
     IRExpr::PropAccess {
         variable: binding.to_string(),
@@ -3191,7 +3191,7 @@ impl Lowering<'_> {
             })
     }
 
-    /// The `Sort` a query's return runs under (RFC 0047 §One total order): the
+    /// The `Sort` a query's return runs under (ADR 0047 §One total order): the
     /// ranking's score keys then the user's; over an aggregate, or a `distinct`
     /// return with or without a ranking, the user's keys then every group key.
     fn sort_keys(&self, input: NodeId, order_by: &[IROrdering]) -> Option<Vec<IROrdering>> {

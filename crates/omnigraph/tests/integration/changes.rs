@@ -341,7 +341,7 @@ node Anchor { name: String @key }
     .await
     .unwrap();
 
-    // Drop/re-add is schema evolution, not entity data (RFC 0030 §4.1): the
+    // Drop/re-add is schema evolution, not entity data (ADR 0030 §4.1): the
     // old lifetime leaves with Alice still in it, so the pair is a schema
     // boundary, refused rather than reported as a delete and an insert.
     match diff_since_branch(&db, "main", after_rename, &ChangeFeedScope::default())
@@ -467,7 +467,7 @@ async fn diff_detects_node_delete_with_cascade() {
     let cs = diff_since_branch(&db, "main", v_before, &ChangeFeedScope::default())
         .await
         .unwrap();
-    // Multi-type changes follow the frozen block order (RFC 0030 §4.4): nodes
+    // Multi-type changes follow the frozen block order (ADR 0030 §4.4): nodes
     // before edges, and each type's changes contiguous, in an order its
     // opaque identity fixes rather than its name.
     let table_keys = cs
@@ -4545,7 +4545,7 @@ async fn check_recreated_branch_history(db: Session, uri: &str) {
     }
 }
 
-// ─── Graph diff (RFC 0030 §8) ──────────────────────────────────────────────
+// ─── Graph diff (ADR 0030 §8) ──────────────────────────────────────────────
 
 fn between(from: &str, to: &str) -> omnigraph::changes::GraphDiffSides {
     omnigraph::changes::GraphDiffSides::Between {

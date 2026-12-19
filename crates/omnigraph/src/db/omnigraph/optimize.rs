@@ -1842,7 +1842,7 @@ async fn source_file_bytes(
 
 decide_seam! {
     /// After one table's detached rewrite or index link committed, before the
-    /// next link or table (RFC 0067). Nothing is published yet.
+    /// next link or table (ADR 0067). Nothing is published yet.
     pub static OPTIMIZE_POST_TABLE_EFFECT = ("optimize.post_table_effect", Unreachable, [Fail]);
 }
 
@@ -1853,7 +1853,7 @@ decide_seam! {
 decide_seam! {
     /// At the start of each of one table's index links, the fold and the
     /// index build, after the links before it, if any, committed detached
-    /// (RFC 0067). A failure here is that index link's: a table with a
+    /// (ADR 0067). A failure here is that index link's: a table with a
     /// committed link still publishes it.
     pub static OPTIMIZE_BEFORE_INDEX_LINK = ("optimize.before_index_link", Unreachable, [Fail]);
 }
