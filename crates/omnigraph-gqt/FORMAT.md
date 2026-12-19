@@ -201,15 +201,14 @@ one of its parts. The refusal names every such part.
 | `--- concurrent`, `--- concurrent measured` | yes | yes | no |
 | `--- concurrent scripted` | no | yes | no |
 | `--- seam` | no | yes | no |
-| `--- expect plan` on a query or `load csv` step | yes | yes | no |
+| `--- expect plan` on a query, `load csv`, mutate or `branch merge` step | yes | yes | no |
 | `--- expect requests` | no | yes | no |
 | Queries that use a search function | yes | yes | no |
 | `--- csv` sections, and a `load csv` source that is not a URI | yes | yes | no |
 | `# traversal:`, `# csv_slice_bytes:`, `# overwrite_chunk_rows:`, `# writer:` | yes | yes | no |
 
-Against a server, two sections are read and not checked: `--- expect shape`, and
-`--- expect plan` on a mutation or `branch merge` step. `--- optimize` needs a
-server that has the operation routes.
+Against a server, one section is read and not checked: `--- expect shape`.
+`--- optimize` needs a server that has the operation routes.
 
 ## Schema, seed and other fixtures
 
@@ -341,10 +340,12 @@ session accepts, the `order:` script and how each target runs a block.
 
 - A `--- mutate` step of only `set` and `reset` lines changes the case's session
   for every later step, also across `--- restart`. Its expectation is `ok`.
-- `set` and `reset` lines above a declaration, a write statement, `load csv` or
-  `show` apply to that step only.
-- Above `branch list`, `branch diff`, `branch merge-base` or a dry run, such
-  lines are read and have no effect when the engine runs in the runner.
+- `set` and `reset` lines above a declaration, a write statement, `load csv`,
+  `show`, `branch diff`, `branch merge-base` or a dry run apply to that step
+  only. Against a server, the lines above a declaration travel in the step's
+  request. The lines above one of those three branch reads travel too, and the
+  server runs the read without them.
+- Above `branch list`, such lines are read and have no effect.
 - `show <name>;` and `show all;` return rows with the `String` columns `name`,
   `value`, `default`, `source` and `scope`.
 - A setting with `process` scope is refused in a `set` or `reset`.
