@@ -927,8 +927,12 @@ fn plan_constraints(
                     steps.push(step);
                 }
             }
-            // #721: a node's @unique is checked against the stored rows at apply.
-            ConstraintIR::Unique { .. } if matches!(type_kind, SchemaTypeKind::Node) => {
+            // Apply checks these node constraints against the stored rows.
+            ConstraintIR::Unique { .. }
+            | ConstraintIR::Check { .. }
+            | ConstraintIR::Range { .. }
+                if matches!(type_kind, SchemaTypeKind::Node) =>
+            {
                 let step = SchemaMigrationStep::AddConstraint {
                     type_kind,
                     type_name: type_name.to_string(),

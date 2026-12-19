@@ -4749,3 +4749,104 @@ async fn issue_721_edge_property_promotes_to_required() {
     .await
     .expect_err("an edge without why is refused");
 }
+
+#[tokio::test]
+#[cfg_attr(feature = "failpoints", serial_test::parallel)]
+async fn issue_1552_value_constraints_apply_after_invalid_rows_are_repaired() {
+    // contract: schema:2, schema:3
+    for (property, annotation, valid, invalid) in [
+        (
+            "action: String",
+            r#"@check(action, "^.{1,120}$")"#,
+            serde_json::json!("x".repeat(120)),
+            serde_json::json!("x".repeat(121)),
+        ),
+        (
+            "priority: I64",
+            "@range(priority, 0..10)",
+            serde_json::json!(10),
+            serde_json::json!(11),
+        ),
+    ] {
+        let base = format!("node Item {{\n    slug: String @key\n    {property}\n}}\n");
+        let desired =
+            format!("node Item {{\n    slug: String @key\n    {property}\n    {annotation}\n}}\n");
+        let (field, _) = property.split_once(':').unwrap();
+        let row = |slug: &str, value: &serde_json::Value| serde_json::json!({"type": "Item", "data": {"slug": slug, (field): value}});
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = helpers::session(Omnigraph::init(uri, &base).await.unwrap());
+        let rows = format!(
+            "{}\n{}",
+            row("already-valid", &valid),
+            row("needs-repair", &invalid)
+        );
+        db.load_jsonl(&rows, LoadMode::Merge).await.unwrap();
+
+        let plan = db.plan_schema(&desired).await.unwrap();
+        assert!(plan.supported, "{plan:?}");
+        let before = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+        let error = db
+            .apply_schema(&desired)
+            .await
+            .expect_err("a stored row violates the proposed constraint");
+        let message = error.to_string();
+        assert!(
+            message.contains("OG-MF-109") && message.contains("needs-repair"),
+            "{message}"
+        );
+        let refused = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+        assert_eq!(
+            refused.graph_manifest_version(),
+            before.graph_manifest_version()
+        );
+        assert_eq!(db.schema_source().as_str(), base.as_str());
+        assert_eq!(
+            refused
+                .dataset("node:Item")
+                .unwrap()
+                .published_dataset_version,
+            before
+                .dataset("node:Item")
+                .unwrap()
+                .published_dataset_version
+        );
+
+        db.load_jsonl(&row("needs-repair", &valid).to_string(), LoadMode::Merge)
+            .await
+            .expect("repair the offending row");
+        let repaired = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+        let result = db
+            .apply_schema(&desired)
+            .await
+            .expect("the constraint applies after the row is repaired");
+        assert!(result.supported && result.applied);
+        let applied = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+        assert_eq!(
+            applied.graph_manifest_version(),
+            repaired.graph_manifest_version() + 1
+        );
+        assert_eq!(
+            applied
+                .dataset("node:Item")
+                .unwrap()
+                .published_dataset_version,
+            repaired
+                .dataset("node:Item")
+                .unwrap()
+                .published_dataset_version,
+            "adding {annotation} publishes schema metadata only"
+        );
+
+        let error = db
+            .load_jsonl(&row("new-item", &invalid).to_string(), LoadMode::Merge)
+            .await
+            .expect_err("later writes must enforce the added constraint");
+        let (constraint, _) = annotation.split_once('(').unwrap();
+        assert!(error.to_string().contains(constraint), "{error}");
+        db.load_jsonl(&row("new-item", &valid).to_string(), LoadMode::Merge)
+            .await
+            .expect("a valid later write still succeeds");
+    }
+}
