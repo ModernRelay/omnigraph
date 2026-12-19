@@ -199,7 +199,7 @@ not inherit either. Version 1 rejects custom destination CA combined with an
 HTTPS proxy; HTTP CONNECT proxies support custom destination CAs. Workload federation, cloud-direct
 schemas, BYOC private-route attestation and additional transports are not implied
 by the config rewrite. See the
-[operator RFC](../adr/2026-10-20-operator-connections-and-credential-providers.md)
+[operator ADR](../adr/2026-10-20-operator-connections-and-credential-providers.md)
 for rationale and [user reference](../user/cli/targets.md) for the supported contract.
 
 `commands/query` owns `query`, `mutate` and alias execution. Its

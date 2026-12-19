@@ -227,7 +227,7 @@ pub struct MergeBase {
     pub merge_base: GraphCommit,
 }
 
-/// What a branch control read answers (RFC 0030 §8), before a transport
+/// What a branch control read answers (ADR 0030 §8), before a transport
 /// renders it: one page of a diff, a merge base, or a merge's outcome.
 #[derive(Debug, Clone)]
 pub enum BranchReadAnswer {

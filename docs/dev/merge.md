@@ -30,7 +30,7 @@ block without rows is walked from its records. Registry rows past
 reuses by reference. A registry push repacks smaller cold fragments; a merge
 caches them by data-file path and imports only rows absent from the target.
 `optimize` preserves this fragment layout; only the catalog publisher repacks it.
-See the [block registry RFC](../adr/2026-10-10-merge-base-block-registry.md).
+See the [block registry ADR](../adr/2026-10-10-merge-base-block-registry.md).
 
 ## Per-table decision
 
@@ -62,7 +62,7 @@ An optimization miss is not a merge failure. Missing transaction history,
 unknown certificate fields, or an unfamiliar Lance shape
 falls back to the general route.
 
-A dry run (`Session::branch_merge_dry_run`, RFC 0030 §8.4) takes the same
+A dry run (`Session::branch_merge_dry_run`, ADR 0030 §8.4) takes the same
 path through base resolution, classification and constraint validation, then
 returns before the queue guards and the first detached commit. It is a read:
 it takes neither the schema permit nor the branch gates, pins no merge-input

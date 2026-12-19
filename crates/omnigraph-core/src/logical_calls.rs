@@ -189,7 +189,7 @@ impl ObjectStore for CountingStore {
     }
 
     /// Initiation is not a logical count: the vocabulary of RFC 0031 and
-    /// RFC 0039 starts with the uploaded parts and records completion or
+    /// ADR 0039 starts with the uploaded parts and records completion or
     /// abort, so the upload is wrapped and counted part by part.
     async fn put_multipart_opts(
         &self,

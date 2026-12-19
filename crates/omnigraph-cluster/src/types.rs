@@ -303,7 +303,7 @@ pub enum StateSyncOperation {
     Observe,
 }
 
-/// Under which authority a command read the ledger (RFC 0049).
+/// Under which authority a command read the ledger (ADR 0049).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LedgerAuthority {

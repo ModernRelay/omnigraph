@@ -163,6 +163,7 @@ tripwire test (multipart bypass), a typed exclusion
 sources, full-trace replay comparison, logical turns for finish/timeout
 edges, a compile-fail guard on the `dst` feature boundary — are tracked
 by issue only; until those land, strict-replay claims are scoped to the
-report projection and the labeled deterministic arms. The full gap index
-is the "Deferred to v2" table in
-`docs/rfcs/0037-deterministic-simulation-harness.md`.
+report projection and the labeled deterministic arms. The open items are
+tracked in #1751; the full "Deferred to v2" table is in the original RFC text
+of ADR 0037, in Git history
+(`git log -- docs/rfcs/0037-deterministic-simulation-harness.md`).

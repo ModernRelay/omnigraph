@@ -729,7 +729,7 @@ fn compiler_rejects_five_surveyed_lance_virtual_system_columns() {
     }
 }
 
-/// Guard: a rename-only `Operation::Project` (the RFC 0040 system-column
+/// Guard: a rename-only `Operation::Project` (the ADR 0040 system-column
 /// upgrade's per-table effect) keeps every fragment file, field id, the
 /// unenforced primary-key marker, and the index on the renamed field.
 #[tokio::test]
@@ -6313,7 +6313,7 @@ async fn camelcase_index_equality_routes_to_scalar_index() {
 // This guard turns red if a future Lance bump regresses the upstream fix.
 // It also pins that the merge-update keeps the updated row's stable row id:
 // a Blob write reads that id back from its own detached commit to form the
-// ETag a later read at the published snapshot returns (RFC 0033 §4.3).
+// ETag a later read at the published snapshot returns (ADR 0033 §4.3).
 #[tokio::test]
 async fn filtered_scan_tolerates_merge_update_row_id_overlap() {
     use futures::TryStreamExt;
@@ -6428,8 +6428,8 @@ async fn filtered_scan_tolerates_merge_update_row_id_overlap() {
 // registered external bases before writing. Its writer permits references
 // already carried from target columns, but a source supplying an outside URI
 // still refuses. The engine reads supplied references and stores managed bytes,
-// or refuses them under a denying policy (RFC 0033 §4.3). When this goes red,
-// reconsider the supplied-reference restriction (RFC 0033, Phase 4).
+// or refuses them under a denying policy (ADR 0033 §4.3). When this goes red,
+// reconsider the supplied-reference restriction (ADR 0033, Phase 4).
 #[tokio::test]
 async fn merge_insert_refuses_an_external_blob_outside_the_dataset_bases() {
     let dir = tempfile::tempdir().unwrap();
@@ -8396,7 +8396,7 @@ async fn rfc_0067_replay_over_its_own_twin_is_refused_only_for_self_conflicting_
     );
     assert_eq!(rfc0067_ids(&head).await, vec!["o1"]);
     let head = rfc0067_head(uri).await;
-    // Rename-only Project: refused (the RFC 0040 system-column upgrade's
+    // Rename-only Project: refused (the ADR 0040 system-column upgrade's
     // per-table effect), so it may stage detached like the others.
     let mut renamed = head.schema().clone();
     renamed

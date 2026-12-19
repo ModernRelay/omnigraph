@@ -203,7 +203,7 @@ inherits its base's recorded target. A name is bound once, before every use,
 outside a loop, and survives `--- restart`; the served path binds from the
 `ChangeOutput.commit` the route answered and sends `snapshot` on the read.
 
-A `--- query` step may hold a branch control read (RFC 0030 §8.5):
+A `--- query` step may hold a branch control read (ADR 0030 §8.5):
 `branch diff <source> [into <target>]`, `branch diff <from> to <to>`,
 `branch merge-base <source> [into <target>]` or
 `branch merge <source> [into <target>] dry run`. It takes `unordered`,

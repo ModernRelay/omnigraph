@@ -18,7 +18,7 @@ blocked_on: []
 
 > A term set in ***bold italics*** is being defined at that exact spot.
 
-**Surveyed:** Omnigraph `main` at `95c83e81`; [ADR 0064](../adr/0064-explicit-storage-upgrades.md), [ADR 0066](../adr/0066-one-seam-type.md), [ADR 0068](../adr/0068-graph-commit-record.md), [Graph writes through one log: WAL, group commit, memtable](2026-11-26-graph-writes-through-one-log.md), [Session settings](../adr/2026-09-16-session-settings.md) and [Compatibility surfaces](2026-09-14-compatibility-surfaces.md); the guides `docs/dev/invariants.md`, `docs/dev/versioning.md`, `docs/dev/ci.md` and `docs/dev/test-ownership.md`. No Lance surface is added or changed (Invariants, invariant 1).
+**Surveyed:** Omnigraph `main` at `95c83e81`; [ADR 0064](../adr/0064-explicit-storage-upgrades.md), [ADR 0066](../adr/0066-one-seam-type.md), [ADR 0068](../adr/0068-graph-commit-record.md), [Graph writes through one log: WAL, group commit, memtable](2026-11-26-graph-writes-through-one-log.md), [Session settings](../adr/2026-09-16-session-settings.md) and the Compatibility surfaces draft, since withdrawn; the guides `docs/dev/invariants.md`, `docs/dev/versioning.md`, `docs/dev/ci.md` and `docs/dev/test-ownership.md`. No Lance surface is added or changed (Invariants, invariant 1).
 
 ## Summary
 
@@ -152,7 +152,7 @@ No known gap changes.
 
 ## Compatibility and reversibility
 
-This RFC has no format and no wire shape of its own. It adds no meaning to the stamp: `docs/dev/versioning.md` owns what the stamp means and says "Never derive one axis from another" (`:6-7`), and a second implementation is the writer of a stamp, nothing more. Who reads at that stamp is the instance's to say (§What an instance's RFC states). [Compatibility surfaces](2026-09-14-compatibility-surfaces.md) lists the storage format as one surface that keeps its own authority, and this RFC is not another text on it. A shadow's prefix is not a format, since nothing reads it outside a test.
+This RFC has no format and no wire shape of its own. It adds no meaning to the stamp: `docs/dev/versioning.md` owns what the stamp means and says "Never derive one axis from another" (`:6-7`), and a second implementation is the writer of a stamp, nothing more. Who reads at that stamp is the instance's to say (§What an instance's RFC states). The withdrawn Compatibility surfaces draft listed the storage format as one surface that keeps its own authority, and this RFC is not another text on it. A shadow's prefix is not a format, since nothing reads it outside a test.
 
 Reverting this RFC before any instance reaches rung 3 (on for a branch) is deleting the seam, the corpus job's second run, the structural tests, the forwarding implementation and any shadow with its checker, undoing the edits of `docs/dev/invariants.md` and `AGENTS.md`, and restoring the guides. No stored byte of a real graph depends on them, since this RFC has a shadow refuse a root supplied through `--store` (User and operational behavior). From rung 3 on, the cost of going back is the instance's, by the way back its RFC names.
 

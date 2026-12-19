@@ -5,7 +5,7 @@
 //! and local-fs vs an S3-compatible store (`--target-uri s3://…`).
 //!
 //! The driver is CLOSED-LOOP: each writer task issues its next insert only
-//! after the previous acknowledgement. Per RFC 0039 Rule 1 that shape is
+//! after the previous acknowledgement. Per ADR 0039 Rule 1 that shape is
 //! subject to coordinated omission, so nothing here is claim-grade: the
 //! record self-labels `driver: "closed-loop"`, `claim_grade: false`, and
 //! latencies are named `service_time_*` (time to serve one acknowledged
@@ -794,7 +794,7 @@ async fn judge_and_summarize(
         "production_path": true,
         "driver": "closed-loop",
         "claim_grade": false,
-        "claim_note": "closed-loop driver; subject to coordinated omission (RFC 0039 Rule 1); \
+        "claim_note": "closed-loop driver; subject to coordinated omission (ADR 0039 Rule 1); \
                        claim-grade throughput/latency requires the future open-loop declarative kind",
         "target_backend": target_backend,
         "target_root": measured.root_uri,
