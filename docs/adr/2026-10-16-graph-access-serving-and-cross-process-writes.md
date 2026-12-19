@@ -115,10 +115,9 @@ discontinued on 2026-10-20, before acceptance.
   both succeed (#1757).
 - Lifting the one-writer boundary for branch control, schema apply, proposal
   drop and cleanup (#1758).
-- `disposition.check` (#1759).
+- `disposition.check`.
 - The CLI's own codes, such as `target_kind_unsupported`, are outside
-  `ErrorCode` (#1760).
-- A test that each command's `--json` output equals the HTTP body
-  (#1760).
+  `ErrorCode`.
+- A test that each command's `--json` output equals the HTTP body.
 - Installing Studio from the CLI was not accepted with the rest. It waits for
   Studio releases a launcher can verify (ModernRelay/omnigraph-studio#3).

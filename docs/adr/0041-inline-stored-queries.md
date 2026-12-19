@@ -83,6 +83,5 @@ else". Agents also had no tool list, and SDKs no stable contract per operation.
 ### Left out
 
 - A permission for one stored query, a policy that allows stored queries while
-  denying inline ones, and per-query catalog listing
-  (#1748).
+  denying inline ones, and per-query catalog listing.
 - A safe retry for a write whose answer was lost (#513).

@@ -111,8 +111,8 @@ differently, and some gave answers that looked right and were wrong:
 ### Not built
 
 - A benchmark of Blob reads and export, waiting for a harness that can drive
-  them (#1752).
-- Production delivery telemetry (#1750).
+  them.
+- Production delivery telemetry.
 - Managed values over 32 MiB. They need a single-row write outside Lance's keyed
   write, and their own RFC.
 - Atomic writes over 32 MiB, until a workload needs them (#472).

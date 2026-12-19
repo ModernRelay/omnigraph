@@ -110,7 +110,7 @@ counts of reused types, incremental reads and scan fallbacks. Cold and warm
 speedups divide the faster full-scan median by the respective median.
 Only the 5% workload evaluates the 10× goal that
 [ADR: Logical graph fingerprints](../../docs/adr/2026-12-15-logical-graph-fingerprints.md)
-records; the release run is #1764.
+records.
 Smoke runs omit speedups. Timing never determines success.
 
 ## Architecture

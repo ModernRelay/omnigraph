@@ -99,7 +99,6 @@ each result afterwards.
   without one.
 - Enforced approval roles, and immediate reclamation after a drop.
 - A test that a proposal keeps its commit id when the target's history buffer
-  is released, or after a metadata-only publication
-  (#1756).
+  is released, or after a metadata-only publication.
 - Tests of proposal expiry across branch deletion and `cleanup`, and proposal
-  operations in the deterministic simulation (#1756).
+  operations in the deterministic simulation.
