@@ -1,0 +1,54 @@
+# issue: none
+# red_on: 6956f9e4; under `--measure` the two executions of a seed differ in a session's request counts and the run ends `replay_mismatch`, in 39 of 40 runs; without the flag the case is green.
+# notes: A free-running block replays under DST: one seed gives one schedule. Two branches each take four inserts of disjoint keys that start together, so the writers of one branch wait at its gate while the other branch's writers go on making requests. Under `--measure` the two executions of a seed agree on every session's request counts, repeat reads and waits; the reads after the block hold whoever went first.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 1, 2, 3]
+
+--- schema
+node Reading { sensor: String @key level: I64 }
+
+--- seed
+{"type":"Reading","data":{"sensor":"base","level":0}}
+
+--- branches generate: v1 seed: 0 count: 2 prefix: site from: main
+tables:
+  - kind: node
+    name: Reading
+    rows: 1
+    commits: 1
+    columns:
+      sensor: {kind: key, prefix: ${branch}-, width: 3}
+      level: {kind: ordinal, start: 10, step: 1}
+
+--- concurrent
+north x4 on site0: query north_reading() { insert Reading { sensor: "north-${worker}", level: 1 } }
+south x4 on site1: query south_reading() { insert Reading { sensor: "south-${worker}", level: 2 } }
+--- expect
+north: ok
+south: ok
+
+--- query branch: site0
+query on_site0() { match { $r: Reading } return { count($r) as readings } }
+--- expect unordered
+{"readings": 6}
+--- expect shape
+readings: I64
+
+--- query branch: site1
+query on_site1() { match { $r: Reading } return { count($r) as readings } }
+--- expect unordered
+{"readings": 6}
+--- expect shape
+readings: I64
+
+--- query
+query on_main() { match { $r: Reading } return { count($r) as readings } }
+--- expect unordered
+{"readings": 1}
+--- expect shape
+readings: I64

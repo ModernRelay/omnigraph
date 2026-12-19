@@ -5430,8 +5430,7 @@ async fn run_mutate_step(
 /// the times its write was prepared again after `ReadSetChanged`, inside the
 /// engine (the pre-effect reprepares behind an acknowledged write) or by the
 /// host once the engine's budget was spent. A measurement, never an oracle:
-/// under DST the count differs between replays of one seed (the Lance CPU
-/// pool's one-tick window), so no evidence row compares it.
+/// no evidence row compares it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SessionReport {
     pub conflicts: u32,

@@ -575,7 +575,7 @@ block's pass count, a smaller block cycling its own orders. A session's authorit
 times its write prepared again after `ReadSetChanged`, the engine's
 pre-effect reprepares plus the host's own retries (up to 32): a measurement
 in the block's detail beside the grants and wall times, not replay-compared
-(two replays of one DST seed can differ) and named by no expect line.
+and named by no expect line.
 Every session is a `Session` over the case handle, so the
 sessions share its in-process locks the way a server's requests do.
 `order:` closes a scripted block: comma-separated entries,
@@ -603,10 +603,16 @@ does not determine report order.
 
 Nothing drives the paused clock while a session waits on the script: the runtime idles and tokio moves the
 clock only to the earliest pending timer, never while a task of its own
-blocking pool runs, so a session's work on a foreign thread takes no
-virtual time; Lance's CPU pool is a second runtime the paused clock does
-not see, so a hop onto it that overlaps another session's modeled sleep
-wakes before or after that one jump, a one-tick window Lance owns. A
+blocking pool runs. Lance's CPU pool is a second runtime that rule does
+not cover, so the universe covers it itself (`omnigraph-dst`,
+`environment/lance_cpu.rs`): the runner's worker is alone in its process,
+so its universe keeps a job of its own on each thread of that pool, so a
+job of Lance's can only queue, runs the queue only while its own thread is
+stopped (before it parks and around every poll, once its own blocking pool,
+where a query operator's body is polled, is quiet), and polls a session a
+job woke again at once. A call onto the pool is therefore
+atomic under the paused clock: it takes no virtual time, and its caller
+goes on before any other session is polled. A
 timer farther than the block's work fires the moment a session parks with
 nothing nearer pending, so the engine's commits run without Lance's commit
 timeout under simulation (`lance_commit::commit_builder`) and any other
