@@ -1726,17 +1726,6 @@ pub(crate) async fn read_manifest_entries(
         .collect()
 }
 
-pub(crate) async fn read_manifest_table_registrations(
-    dataset: &Dataset,
-) -> Result<Vec<TableRegistration>> {
-    Ok(read_manifest_rows_projected(dataset)
-        .await?
-        .tables
-        .into_iter()
-        .map(|table| table.registration)
-        .collect())
-}
-
 pub(crate) fn string_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
     batch
         .column_by_name(name)

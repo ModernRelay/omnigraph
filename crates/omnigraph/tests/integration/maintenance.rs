@@ -3959,7 +3959,9 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
         company
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("another table")),
+            .is_some_and(|error| error.contains("another table")
+                && error.contains("node:Person")
+                && error.contains(&feature_pin.to_string())),
         "a failed capture cannot authorize a graph-wide release: {company:?}"
     );
     assert_eq!(company.manifests_removed, 0);
@@ -4199,19 +4201,16 @@ async fn cleanup_then_optimize_preserves_rows_and_table_remains_writable() {
 }
 
 #[tokio::test]
-async fn cleanup_reconciles_orphaned_branch_forks() {
-    // An incomplete prior `branch_delete` can leave a per-table Lance branch
-    // that the manifest no longer references (a "zombie" fork). It is
-    // unreachable through any snapshot but pins its `tree/{branch}/` storage.
-    // `cleanup` must reconcile it away: drop every Lance branch absent from the
-    // manifest authority, without touching `main`.
+async fn cleanup_preserves_unowned_native_table_branches() {
+    // Neither absence from the graph catalog nor a generated-looking name
+    // proves that Omnigraph owns a table branch. Exercise both and a child.
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
     let people_before = count_rows(&db, "node:Person").await;
     assert!(people_before > 0, "fixture should seed Person rows");
 
-    // Forge an orphaned fork the manifest never knew about.
+    let lookalike = "fork.01ARZ3NDEKTSV4RRFFQ69G5FAV.m42.01ARZ3NDEKTSV4RRFFQ69G5FAW";
     let person_uri = node_table_uri(&db, "Person").await;
     let tagged_ref =
         std::path::Path::new(&person_uri).join("_refs/branches/protected%2Fdata%2Ftopic.json");
@@ -4219,6 +4218,7 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
         let mut ds = Dataset::open(&person_uri).await.unwrap();
         let base = ds.version().version;
         ds.create_branch("ghost", base, None).await.unwrap();
+        ds.create_branch(lookalike, base, None).await.unwrap();
         let mut parent = ds
             .create_branch("long-orphan-parent", base, None)
             .await
@@ -4299,36 +4299,21 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
     .await
     .unwrap();
 
-    // Orphan reclaimed; main untouched.
-    {
-        let ds = Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            !ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "ghost")),
-            "cleanup should reconcile the orphaned 'ghost' fork away"
-        );
-    }
-    for branch in [
-        "ghost",
-        "long-orphan-parent",
-        "z",
-        "zombie",
-        "partial",
-        "team",
-    ] {
-        assert!(
-            !std::path::Path::new(&person_uri)
-                .join("tree")
-                .join(branch)
-                .exists(),
-            "cleanup must reclaim native tree {branch}"
-        );
-    }
     let ds = Dataset::open(&person_uri).await.unwrap();
-    assert!(ds.list_branches().await.unwrap().contains_key("tagged"));
+    let refs = ds.list_branches().await.unwrap();
+    for name in ["ghost", lookalike, "long-orphan-parent", "z", "tagged"] {
+        assert!(refs.contains_key(name), "lost native table ref {name}");
+        ds.checkout_branch(name).await.unwrap();
+    }
+    for name in ["zombie", "partial", "team"] {
+        assert!(
+            std::path::Path::new(&person_uri)
+                .join("tree")
+                .join(name)
+                .exists(),
+            "a missing ref does not confer ownership of {name}"
+        );
+    }
     ds.tags().delete("keep").await.unwrap();
     assert!(
         std::path::Path::new(&person_uri)
@@ -4340,37 +4325,21 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
     assert_eq!(
         count_rows(&db, "node:Person").await,
         people_before,
-        "cleanup must not disturb main while reconciling orphans"
+        "cleanup must preserve main"
     );
 
-    // Idempotent: a second cleanup with the orphan already gone is a no-op.
-    db.cleanup_as(
-        CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(
-        !std::path::Path::new(&person_uri)
-            .join("tree/tagged")
-            .exists()
-    );
-    assert!(
-        !std::path::Path::new(&person_uri)
-            .join("tree/protected")
-            .exists(),
-        "removing the last tag must let cleanup converge on the ambiguous root"
-    );
+    // Removing tags releases the tag pins, not ownership of their branches.
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    let ds = Dataset::open(&person_uri).await.unwrap();
+    for name in ["ghost", lookalike, "tagged", "protected/data/topic"] {
+        ds.checkout_branch(name).await.unwrap();
+    }
 }
 
-/// cleanup reclaims a manifest-unreferenced native ref named for a live
-/// branch, while that branch's own writes, staged on the inherited location
-/// with no fork, keep their registration and rows.
+/// The graph's own write uses the inherited table location. A native table
+/// ref with the exact same name as the live graph ref still has its own owner.
 #[tokio::test]
-async fn cleanup_reconciles_live_branch_orphan_fork_and_keeps_the_branch_write() {
+async fn cleanup_preserves_the_branch_write_and_a_same_named_native_ref() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
@@ -4387,9 +4356,7 @@ async fn cleanup_reconciles_live_branch_orphan_fork_and_keeps_the_branch_write()
     .await
     .unwrap();
 
-    // Forge a manifest-unreferenced Person fork on the SAME live branch: the
-    // manifest's `feature` snapshot still places Person on main (Person was
-    // never written on feature), so this ref is an origin-2 orphan.
+    // The feature branch has never written Person.
     let person_uri = node_table_uri(&db, "Person").await;
     {
         let mut ds = Dataset::open(&person_uri).await.unwrap();
@@ -4436,15 +4403,14 @@ async fn cleanup_reconciles_live_branch_orphan_fork_and_keeps_the_branch_write()
     .await
     .unwrap();
 
-    // Origin-2 orphan reclaimed...
     {
         let ds = Dataset::open(&person_uri).await.unwrap();
         assert!(
-            !ds.list_branches()
+            ds.list_branches()
                 .await
                 .unwrap()
                 .contains_key(&feature_native),
-            "cleanup must reclaim the manifest-unreferenced Person fork on the live branch"
+            "a graph ref cannot authorize deletion of a table ref"
         );
     }
     assert!(
@@ -4619,8 +4585,8 @@ async fn cleanup_age_window_preserves_recent_ref_absent_descendant() {
     .await
     .unwrap();
     assert!(
-        !grouped.exists(),
-        "expired ref-absent residue must still converge"
+        old_file.exists() && recent_file.exists(),
+        "age alone cannot authorize deleting unowned table files"
     );
 }
 
@@ -4908,8 +4874,8 @@ async fn cleanup_age_window_preserves_recent_native_mutation_and_aged_parent() {
         .list_branches()
         .await
         .unwrap();
-    assert!(!branches.contains_key("aged-child"));
-    assert!(!branches.contains_key("aged-parent"));
+    assert!(branches.contains_key("aged-child"));
+    assert!(branches.contains_key("aged-parent"));
 }
 
 /// A child branch created from `feature` keeps reading its Company pin after
@@ -5031,10 +4997,10 @@ async fn cleanup_preserves_the_pin_a_lazy_child_reads_after_its_parent_retires()
     }
 }
 
-/// Reclaims dead table forks across branch retirement and type drop/re-add.
+/// Preserve unowned native branches across graph retirement and type drop/re-add.
 /// Requires native ref and path inspection beyond GQT's observable results.
 #[tokio::test]
-async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
+async fn cleanup_preserves_unowned_table_trees_across_drop_and_readd() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
@@ -5077,8 +5043,8 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
         .await
         .unwrap();
     assert!(
-        !branches.contains_key(&dead_native),
-        "cleanup must reclaim a dead incarnation's fork while the logical branch is live"
+        branches.contains_key(&dead_native),
+        "an incarnation-shaped suffix is not proof of ownership"
     );
     assert_eq!(
         count_rows_branch(&db, "feature", "node:Company").await,
@@ -5142,8 +5108,8 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
     .await
     .unwrap();
     assert!(
-        !old_tree.exists(),
-        "cleanup must discover forks of a dropped table incarnation"
+        old_tree.exists(),
+        "dropping a type does not transfer ownership of its native branches"
     );
     assert!(
         detached_versions(&company_uri).await.is_empty(),
@@ -5943,8 +5909,8 @@ async fn collector_cost_is_bounded_by_retained_versions_and_garbage_examined() {
         .len() as u64;
     assert_eq!(
         report.cost.listings,
-        2 * (report.tables.len() as u64 + physical_tables),
-        "discovery lists manifests and objects per location, and captures and revalidates tags per physical table"
+        2 * report.tables.len() as u64 + 3 * physical_tables,
+        "list manifests and objects per location, then native trees and both tag inventories per physical table"
     );
     let examined: u64 = report
         .tables

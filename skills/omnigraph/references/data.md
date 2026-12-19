@@ -243,7 +243,8 @@ write during the merge (`branch_deleted: false`, code `precondition_failed`).
 
 Deleting a parent branch is supported while descendants remain. Logical deletion
 retains the native history descendants need; only explicit `cleanup` reclaims
-unretained table versions, deleted branches' refs and table forks.
+unretained table versions and retired graph branches' refs and trees.
+Native Lance branches on individual tables stay intact.
 `optimize` does not perform that collection.
 
 ### Merge conflicts

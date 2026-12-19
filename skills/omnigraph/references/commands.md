@@ -307,9 +307,8 @@ valid-empty, and non-empty Blob values remain distinct. Existing full-text
 indexes are preserved and any uncovered tail is scanned; use the explicit
 rebuild command when full-text coverage or analyzer compatibility must change.
 `optimize` also persists the derived traversal adjacency used to speed up
-traversal startup; it does not collect unused forks (that is `cleanup`). It
-works on `main`; use `index build` for another branch. Writes running beside
-it are not refused by its publication: a write it overtook commits over the
+traversal startup. It works on `main`. Use `index build` for another branch.
+A concurrent write overtaken by optimization commits over the
 compaction, or prepares again once, holding writes off, when it changes a row
 the run moved. None returns `read_set_conflict` for it. Writes to `main` wait
 while it holds main's writer gates: `--max-gate-hold 30s` starts no table after
@@ -406,9 +405,10 @@ merge bases and natively tagged snapshots are always retained. `--keep` alone
 reads only the commits it keeps and the merge bases, so an unreadable commit it
 drops does not stop it; `--older-than` reads every other commit's time and
 stops on one it cannot read. Without `--confirm`, cleanup only echoes the
-policy and exits 0; it lists no candidates. Cleanup also reclaims table forks
-and deleted branches' refs once nothing needs them. Branch
-deletion and `optimize` leave this reclamation to `cleanup`. On a cluster
+policy and exits 0 without listing candidates. Cleanup reclaims retired graph
+branches' refs and trees once nothing needs them. It preserves independent
+native table branches and the files they borrow. Branch deletion and
+`optimize` leave this reclamation to `cleanup`. On a cluster
 graph the applied policy judges the `--as` actor: `reclaim` for `cleanup`,
 `maintain` for `optimize` and `index`.
 On a graph with a claimed `main`, confirmed cleanup checks that this handle
@@ -425,16 +425,17 @@ snapshot.
 
 ```bash
 omnigraph queries validate --target .              # type-check every applied registry
+omnigraph queries list --target . --json           # identify each query by graph_id and name
 omnigraph queries list --target . --graph knowledge # list names and typed params
 omnigraph queries list --target prod --graph knowledge --json # a server's catalog
 ```
 
-`validate` operates on applied cluster state, not a graph URI, and checks every
-registry against its applied schema. `list` reads a direct cluster root, where
-`--graph` may select one graph, or one served graph, which a server or
-managed target selects with `--graph` or its `default_graph`; there `--json` prints the body of
-`GET /graphs/{graph_id}/queries`.
-Distinct from `lint`, which validates authoring source. See
+`validate` checks each registry against its applied schema. At a direct cluster
+root, `list` includes the graph ID with every query. Both commands accept
+`--graph` to select one applied graph and reject unknown IDs. On a server or
+managed target, `list` uses `--graph` or the target's `default_graph` and
+`--json` prints the body of `GET /graphs/{graph_id}/queries`.
+Use `lint` to validate authoring source. See
 [`stored-queries.md`](stored-queries.md).
 
 ## Operator Config & Credentials

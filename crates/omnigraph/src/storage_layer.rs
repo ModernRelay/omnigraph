@@ -541,21 +541,6 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         snapshot: &SnapshotHandle,
     ) -> Result<lance::dataset::refs::BranchIdentifier>;
 
-    /// Idempotent branch-tree reclaim used by the best-effort fork cleanup
-    /// under branch delete (`db/omnigraph.rs::cleanup_deleted_branch_tables`)
-    /// and by the orphan-fork reconciler in `optimize`. Beta.21 makes an
-    /// already-absent native branch/ref tree a success; OmniGraph additionally
-    /// normalizes a raced `RefNotFound` / `NotFound` from the non-atomic native
-    /// branch-contents delete. A still-referenced branch (`RefConflict`) or live
-    /// physical path-child remains an error.
-    async fn force_delete_branch(&self, dataset_uri: &str, branch: &str) -> Result<()>;
-
-    /// List the named Lance branches present on the dataset at `dataset_uri`.
-    /// The `cleanup` orphan reconciler diffs this against the manifest
-    /// branch set to find orphaned per-table forks. `main`/default is not a
-    /// named branch and never appears here.
-    async fn list_native_branches(&self, dataset_uri: &str) -> Result<Vec<String>>;
-
     // ── Reads (no HEAD advance) ────────────────────────────────────────
 
     async fn scan(
@@ -1043,14 +1028,6 @@ impl TableStorage for TableStore {
         crate::branch_control::dataset_branch_identifier(snapshot.dataset())
             .await
             .map_err(OmniError::storage)
-    }
-
-    async fn force_delete_branch(&self, dataset_uri: &str, branch: &str) -> Result<()> {
-        TableStore::force_delete_branch(self, dataset_uri, branch).await
-    }
-
-    async fn list_native_branches(&self, dataset_uri: &str) -> Result<Vec<String>> {
-        TableStore::list_native_branches(self, dataset_uri).await
     }
 
     async fn scan(

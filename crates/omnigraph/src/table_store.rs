@@ -2481,36 +2481,6 @@ impl TableStore {
         Ok(&actual == desired.as_ref())
     }
 
-    /// The table's named Lance branches; `main` is not one. `cleanup` compares them
-    /// with the manifest's branches to find orphaned forks.
-    pub async fn list_native_branches(&self, dataset_uri: &str) -> Result<Vec<String>> {
-        let ds = crate::instrumentation::open_dataset(
-            dataset_uri,
-            crate::instrumentation::VersionResolution::Latest,
-            Some(&self.session),
-            crate::instrumentation::table_wrapper(),
-        )
-        .await?;
-        let branches = crate::branch_control::list_branch_contents(&ds).await?;
-        Ok(branches.into_keys().collect())
-    }
-
-    /// Drop `branch` from the dataset. A branch that is already gone is a success.
-    ///
-    /// One with referencing descendants (`RefConflict`) or a live path-child (only a
-    /// legacy graph can have one) is an ordering error. Tolerating it would let cleanup
-    /// report a reclaim that Lance skipped.
-    pub async fn force_delete_branch(&self, dataset_uri: &str, branch: &str) -> Result<()> {
-        let mut ds = crate::instrumentation::open_dataset(
-            dataset_uri,
-            crate::instrumentation::VersionResolution::Latest,
-            Some(&self.session),
-            crate::instrumentation::table_wrapper(),
-        )
-        .await?;
-        crate::branch_control::force_delete_branch_idempotent(&mut ds, branch).await
-    }
-
     pub async fn scan_batches(&self, ds: &Dataset) -> Result<Vec<RecordBatch>> {
         self.scan(ds, None, None, None).await
     }

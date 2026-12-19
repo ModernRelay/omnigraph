@@ -640,7 +640,6 @@ pub(crate) struct ClusterState {
     pub(crate) outstanding: Option<crate::deployment::OutstandingDeployment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) deployment_results: Option<Vec<crate::deployment::DeploymentResult>>,
-    #[serde(default)]
     pub(crate) state_revision: u64,
     pub(crate) applied_revision: AppliedRevisionState,
     #[serde(default)]
