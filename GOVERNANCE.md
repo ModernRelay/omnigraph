@@ -102,7 +102,10 @@ draft means unfinished, not unreviewed.
 
 - reference its `accepted` issue or an accepted RFC — or be size S;
 - keep to one kind of content: an RFC PR touches only `docs/rfcs/` and
-  `docs/adr/`; a contributor code PR does not modify RFC documents (amend
+  `docs/adr/`, except that the PR which replaces a decided RFC with its ADR
+  also makes the mechanical link and citation updates elsewhere that the
+  move requires, with any documentation generated from them, and changes no
+  behavior; a contributor code PR does not modify RFC documents (amend
   first, then code);
 - be green on CI (build, `fmt`, `clippy`, tests, and the repo's drift
   checks);

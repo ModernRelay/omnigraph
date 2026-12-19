@@ -16,7 +16,6 @@ from markdown_links import link_targets
 
 ROOT = Path(__file__).resolve().parent.parent
 RFC_DIR = ROOT / "docs" / "rfcs"
-ADR_DIR = ROOT / "docs" / "adr"
 SKILL_DIR = ROOT / "skills" / "omnigraph"
 SKILL_PATH = SKILL_DIR / "SKILL.md"
 
@@ -55,10 +54,22 @@ ADR_ROW = re.compile(
 )
 ADR_NOTICE = "> **Decision record. Do not edit.**"
 ADR_FIELDS = ("- **Proposed:** ", "- **Outcome:** ")
-# Proposal appears only when the proposal was not adopted.
-ADR_SECTIONS = (
-    ("Context", "Decision", "Alternatives", "Consequences"),
-    ("Context", "Proposal", "Decision", "Alternatives", "Consequences"),
+# Proposal appears only when the proposal was not adopted: an accepted
+# decision has none, a rejected one has it, and a superseded one may have
+# either, since it was adopted or not before something replaced it.
+ADOPTED_SECTIONS = ("Context", "Decision", "Alternatives", "Consequences")
+UNADOPTED_SECTIONS = ("Context", "Proposal", "Decision", "Alternatives", "Consequences")
+ADR_SECTIONS = {
+    "accepted": (ADOPTED_SECTIONS,),
+    "rejected": (UNADOPTED_SECTIONS,),
+    "superseded": (ADOPTED_SECTIONS, UNADOPTED_SECTIONS),
+}
+# A link into this repository's files on a branch, which moves. An ADR may
+# link a file only at a commit (`blob/<sha>/...`), which does not.
+MOVING_REPOSITORY_FILE = re.compile(
+    r"(?:https?:)?//(?:(?:www\.)?github\.com/ModernRelay/omnigraph/(?:blob|tree|raw)"
+    r"|raw\.githubusercontent\.com/ModernRelay/omnigraph)/(?![0-9a-f]{7,40}(?:[/?#]|$))[^/?#\s)]+",
+    re.IGNORECASE,
 )
 
 # Leftover merge-conflict markers at line start. git always labels them; the
@@ -322,7 +333,7 @@ def valid_date(value: str) -> bool:
 
 
 def check_adr(path: Path, number: str, row: tuple[str, ...], errors: list[str]) -> None:
-    label, title, implementation, seal = row
+    label, title, status, implementation, seal = row
     relative = path.relative_to(ROOT)
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest()[:16] != seal:
@@ -346,41 +357,59 @@ def check_adr(path: Path, number: str, row: tuple[str, ...], errors: list[str]) 
     clean = strip_fenced_code(text)
     preamble = clean.split("\n## ", 1)[0]
     for field in ADR_FIELDS:
-        if not re.search(rf"^{re.escape(field)}", preamble, re.MULTILINE):
-            errors.append(f"{relative}: an ADR must open with a '{field.strip()}' line")
-    sections = tuple(re.findall(r"^## (.+?)\s*$", clean, re.MULTILINE))
-    if sections not in ADR_SECTIONS:
-        expected = " or ".join(" / ".join(shape) for shape in ADR_SECTIONS)
+        if not re.search(rf"^{re.escape(field)}\S", preamble, re.MULTILINE):
+            errors.append(f"{relative}: an ADR must open with a filled '{field.strip()}' line")
+    parts = re.split(r"^## (.+?)\s*$", clean, flags=re.MULTILINE)
+    sections = tuple(parts[1::2])
+    shapes = ADR_SECTIONS[status]
+    if sections not in shapes:
+        expected = " or ".join(" / ".join(shape) for shape in shapes)
         errors.append(
-            f"{relative}: ADR sections are {' / '.join(sections) or 'missing'}; expected {expected}"
+            f"{relative}: a {status} ADR has sections "
+            f"{' / '.join(sections) or 'missing'}; expected {expected}"
         )
+    for name, body in zip(parts[1::2], parts[2::2]):
+        if not any(line.strip() and not line.lstrip().startswith("#") for line in body.splitlines()):
+            errors.append(f"{relative}: ADR section '{name}' is empty")
     for line, raw in local_link_targets(clean):
         if normalize_link(raw) is not None:
             errors.append(
                 f"{relative}:{line}: an ADR must not link to a repository file, "
                 f"which can move while the page cannot: {raw}"
             )
+    for match in MOVING_REPOSITORY_FILE.finditer(clean):
+        line = clean.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"{relative}:{line}: an ADR must not link to a repository file on a branch, "
+            f"which moves; link it at a commit: {match.group(0)}"
+        )
 
 
 def check_adrs(errors: list[str]) -> dict[str, Path]:
     """Check every ADR against its index row; return the ADRs by id."""
-    readme = ADR_DIR / "README.md"
+    adr_dir = ROOT / "docs" / "adr"
+    readme = adr_dir / "README.md"
     index = readme.read_text(encoding="utf-8") if readme.exists() else ""
     rows: dict[str, tuple[str, ...]] = {}
     for match in ADR_ROW.finditer(index):
-        label, filename, title, _, implementation, seal = match.groups()
+        label, filename, title, status, implementation, seal = match.groups()
         if filename in rows:
             errors.append(f"docs/adr/README.md: duplicate index row for {filename}")
-        rows[filename] = (label, title, implementation, seal)
+        rows[filename] = (label, title, status, implementation, seal)
     seen: dict[str, Path] = {}
-    for path in sorted(ADR_DIR.glob("*.md")):
+    for path in sorted(adr_dir.glob("*.md")):
         if path.name == "README.md":
             continue
         identity = rfc_id_of(path, errors, "ADR")
         if identity is None:
             continue
         number = identity[0]
-        seen[number] = path
+        if number in seen:
+            errors.append(
+                f"{path.relative_to(ROOT)}: duplicate ADR {number}; also "
+                f"{seen[number].relative_to(ROOT)}"
+            )
+        seen.setdefault(number, path)
         row = rows.pop(path.name, None)
         if row is None:
             errors.append(f"{path.relative_to(ROOT)}: ADR is missing from docs/adr/README.md")

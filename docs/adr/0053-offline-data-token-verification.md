@@ -72,6 +72,8 @@ outside issuer, and to keep working while the issuer is unreachable.
   `principal:<id>` in the cluster's policy before that caller can run any
   protected operation.
 - While the issuer is unreachable, a caller keeps access only for what is left
-  of its credential's lifetime, at most 24 hours.
+  of its credential's lifetime. A signed lifetime is at most 24 hours, and the
+  issuer's clock may run 30 seconds ahead, so up to 86,430 seconds can remain
+  at admission. Expiry has no leeway.
 - No graph storage, ledger, manifest or policy file format changed. Online
   refresh, dynamic discovery and full cloud provisioning were left out.

@@ -20,8 +20,11 @@ stays as it is.
 - A decision too small for an RFC, but costly to forget, can get an ADR
   directly. It is reviewed in its pull request.
 
-The pull request that adds an ADR deletes the RFC it came from. The RFC's full
-text stays in Git: `git log -- docs/rfcs/<same filename>`. The pull request that
+The pull request that adds an ADR deletes the RFC it came from. It also
+updates every link and citation elsewhere that pointed at the RFC, and
+regenerates documentation built from them, such as `openapi.json`; it changes
+no behavior. A citation of a line in the RFC's text links that line at a pinned
+revision. The RFC's full text stays in Git: `git log -- docs/rfcs/<same filename>`. The pull request that
 writes the ADR for a draft is the maintainer decision on it, so a draft that
 shipped is recorded as `accepted`.
 
@@ -122,7 +125,7 @@ the decision's current status. Implementation says how much of it was built.
 | [0047](0047-search-plan-truth.md) | Search plan validation and result guarantees | accepted | complete | `65e73eeafe745fa7` |
 | [0051](0051-json-output-via-arrow.md) | JSON output via Arrow | accepted | partial | `d8ed925aa6c3cd05` |
 | [0052](0052-managed-control-plane-cli.md) | Managed control-plane CLI | accepted | complete | `429723bc1426b432` |
-| [0053](0053-offline-data-token-verification.md) | Offline data-token verification | accepted | complete | `8d6846d713f82256` |
+| [0053](0053-offline-data-token-verification.md) | Offline data-token verification | accepted | complete | `2533d52004228c2e` |
 | [0054](0054-default-actor-provenance.md) | Default graph actor provenance | rejected | removed | `e6ab84975d5eda86` |
 | [0055](0055-gq-branch-statements.md) | Branch statements in GQ | accepted | complete | `51dc57c1b6debdc4` |
 | [0059](0059-config-cli-coherency.md) | Named targets and CLI coherency | accepted | complete | `8760ecb7cc635966` |

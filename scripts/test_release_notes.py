@@ -662,6 +662,68 @@ class ReleaseNotesTests(unittest.TestCase):
         links = checker.local_link_targets("![an [alt link](../not-outgoing.md)](https://example.com/image.png)\n")
         self.assertEqual([destination for _, destination in links], ["https://example.com/image.png"])
 
+    def test_adr_records_follow_their_template_and_ids(self):
+        checker = notes.docs_checker()
+        notice = (
+            "> **Decision record. Do not edit.** This page records a decision as it was\n"
+            "> made. It does not describe current behavior. To change the decision, propose\n"
+            "> a new RFC.\n"
+        )
+
+        def page(heading, sections, extra=""):
+            body = "".join(f"## {name}\n\n{text}\n\n" for name, text in sections)
+            return (f"{heading}\n\n{notice}\n- **Proposed:** 2026-09-01, as an RFC\n"
+                    f"- **Outcome:** accepted and shipped.\n\n{body}{extra}")
+
+        adopted = [(name, "Text.") for name in ("Context", "Decision", "Alternatives", "Consequences")]
+        unadopted = adopted[:1] + [("Proposal", "Text.")] + adopted[1:]
+        cases = {
+            "a valid accepted record": ([("0066-one-seam-type.md", "One seam type", "accepted", page("# ADR 0066: One seam type", adopted))], []),
+            "two numbers alike": ([("0066-one-seam-type.md", "One seam type", "accepted", page("# ADR 0066: One seam type", adopted)),
+                                   ("0066-another-seam.md", "Another seam", "accepted", page("# ADR 0066: Another seam", adopted))],
+                                  ["duplicate ADR 0066"]),
+            "two dated records of one day": ([("2026-09-30-first-thing.md", "First thing", "accepted", page("# ADR: First thing", adopted)),
+                                              ("2026-09-30-second-thing.md", "Second thing", "accepted", page("# ADR: Second thing", adopted))], []),
+            "an accepted record with a proposal": ([("0068-graph-commit-record.md", "Graph commit record", "accepted", page("# ADR 0068: Graph commit record", unadopted))],
+                                                   ["a accepted ADR has sections"]),
+            "a rejected record without a proposal": ([("0068-graph-commit-record.md", "Graph commit record", "rejected", page("# ADR 0068: Graph commit record", adopted))],
+                                                     ["a rejected ADR has sections"]),
+            "a superseded record of either shape": ([("0066-one-seam-type.md", "One seam type", "superseded", page("# ADR 0066: One seam type", adopted)),
+                                                     ("0068-graph-commit-record.md", "Graph commit record", "superseded", page("# ADR 0068: Graph commit record", unadopted))], []),
+            "an empty section": ([("0066-one-seam-type.md", "One seam type", "accepted",
+                                   page("# ADR 0066: One seam type", adopted[:3] + [("Consequences", "### Left out")]))],
+                                 ["section 'Consequences' is empty"]),
+            "a link to a file on a branch": ([("0066-one-seam-type.md", "One seam type", "accepted",
+                                               page("# ADR 0066: One seam type", adopted,
+                                                    "See [it](https://github.com/ModernRelay/omnigraph/blob/main/docs/dev/writes.md).\n"))],
+                                             ["on a branch"]),
+            "a link to a file at a commit": ([("0066-one-seam-type.md", "One seam type", "accepted",
+                                               page("# ADR 0066: One seam type", adopted,
+                                                    "See [it](https://github.com/ModernRelay/omnigraph/blob/95c83e81c8792d665db852b23106231fea2156f4/docs/dev/writes.md) and #1757.\n"))],
+                                             []),
+        }
+        for name, (records, expected) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                adr = root / "docs/adr"
+                adr.mkdir(parents=True)
+                rows = []
+                for filename, title, status, text in records:
+                    (adr / filename).write_text(text, encoding="utf-8")
+                    dated = filename[:10].count("-") == 2 and filename[:10].replace("-", "").isdigit()
+                    label = filename[:10] if dated else filename[:4]
+                    seal = hashlib.sha256(text.encode()).hexdigest()[:16]
+                    rows.append(f"| [{label}]({filename}) | {title} | {status} | complete | `{seal}` |")
+                (adr / "README.md").write_text("\n".join(rows) + "\n", encoding="utf-8")
+                errors = []
+                with patch.object(checker, "ROOT", root):
+                    checker.check_adrs(errors)
+                if expected:
+                    for fragment in expected:
+                        self.assertTrue(any(fragment in error for error in errors), (fragment, errors))
+                else:
+                    self.assertEqual(errors, [])
+
     def test_user_pages_reject_rfc_links_but_allow_code_examples(self):
         checker = notes.docs_checker()
         with tempfile.TemporaryDirectory() as directory:
