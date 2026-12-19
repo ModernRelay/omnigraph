@@ -739,7 +739,7 @@ async fn test_commit_advances_version() {
     assert_eq!(company.entity_count, 0);
 }
 
-/// RFC 0062: a dropped identity is never re-registered. A later registration
+/// ADR 0062: a dropped identity is never re-registered. A later registration
 /// would win the clock-ordered fold and resurrect the table, so the publisher
 /// refuses it before the merge-insert.
 #[tokio::test]
@@ -1717,7 +1717,7 @@ async fn test_batch_create_table_versions_allows_identical_reregistration() {
     assert_eq!(entry.entity_count, person_entry.entity_count);
 }
 
-/// RFC 0062: a row that differs at an occupied Lance version is an ordinary
+/// ADR 0062: a row that differs at an occupied Lance version is an ordinary
 /// later registration. It replaces the table's pin under its own manifest
 /// version.
 #[tokio::test]
@@ -1789,7 +1789,7 @@ async fn test_batch_create_table_versions_later_clock_wins_at_same_lance_version
     );
 }
 
-/// RFC 0062: a registration with a LOWER Lance version number on another
+/// ADR 0062: a registration with a LOWER Lance version number on another
 /// native ref wins the fold when it was published later; the pre-v7 fold
 /// picked the greater number and never showed it.
 #[tokio::test]
@@ -1880,7 +1880,7 @@ async fn test_later_registration_with_lower_lance_version_wins_the_fold() {
     assert_eq!(folded.manifest_version, entry.manifest_version);
 }
 
-/// RFC 0062: one publish lands at one manifest version, which is the row
+/// ADR 0062: one publish lands at one manifest version, which is the row
 /// key, so a second registration of one identity in the same batch is refused
 /// before the merge-insert, whatever its Lance version number.
 #[tokio::test]
@@ -2397,7 +2397,7 @@ async fn test_commit_with_expected_rejects_stale_with_typed_details() {
     }
 }
 
-/// RFC 0062: two registrations of one identity can carry equal Lance version
+/// ADR 0062: two registrations of one identity can carry equal Lance version
 /// numbers on different native refs, so a pin naming one ref must be refused
 /// when the winner at that number sits on another.
 #[tokio::test]

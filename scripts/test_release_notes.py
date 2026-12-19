@@ -672,6 +672,9 @@ class ReleaseNotesTests(unittest.TestCase):
             rfcs.mkdir()
             (rfcs / "0045-gq-logic-tests.md").touch()
             (rfcs / "README.md").touch()
+            adr = root / "docs/adr"
+            adr.mkdir()
+            (adr / "0068-graph-commit-record.md").touch()
             link = "[design](../rfcs/0045-gq-logic-tests.md)"
             with patch.object(checker, "ROOT", root):
                 for text, refused in (
@@ -682,6 +685,10 @@ class ReleaseNotesTests(unittest.TestCase):
                     (f"[design]({notes.REPOSITORY}/blob/main/docs/rfcs/0045-gq-logic-tests.md)", True),
                     ("[design](https://raw.githubusercontent.com/ModernRelay/omnigraph/main/docs/rfcs/0045-gq-logic-tests.md)", True),
                     ("[template](../rfcs/NNNN-title.md)", True),
+                    ("[decision](../adr/0068-graph-commit-record.md)", True),
+                    ("[index](../adr/README.md)", True),
+                    (f"[decision]({notes.REPOSITORY}/blob/main/docs/adr/0068-graph-commit-record.md)", True),
+                    ("See ADR 0068.", True),
                     ("[Rust RFC](https://rust-lang.github.io/rfcs/2000-const-generics.html)", False),
                     ("[malformed](http://[bad)", False),
                     (f"`{link}`\n\n```md\n{link}\n```", False),
@@ -693,7 +700,7 @@ class ReleaseNotesTests(unittest.TestCase):
                         checker.check_user_boundary([page], errors)
                         self.assertEqual(len(errors), int(refused), errors)
                         if refused:
-                            self.assertIn("RFC", errors[0])
+                            self.assertRegex(errors[0], "RFC|ADR")
 
     def test_raw_html_attributes_are_refused_only_outside_code(self):
         for text in ('- <a href="../docs/user/queries/index.md">guide</a>.\n',

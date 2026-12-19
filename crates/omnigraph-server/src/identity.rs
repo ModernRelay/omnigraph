@@ -1,4 +1,4 @@
-//! Server-resolved identities for static credentials and RFC 0053 offline
+//! Server-resolved identities for static credentials and ADR 0053 offline
 //! signed data credentials. Both use the cluster registry (`tenant_id: None`).
 //! Signed identities carry no permission grants; current Cedar policy
 //! authorizes each operation.
@@ -154,7 +154,7 @@ pub enum Scope {
 pub enum AuthSource {
     /// Authenticated via the static bearer-token hash table.
     Static,
-    /// RFC 0053 offline signed data credential; no managed-service call.
+    /// ADR 0053 offline signed data credential; no managed-service call.
     SignedData,
 }
 

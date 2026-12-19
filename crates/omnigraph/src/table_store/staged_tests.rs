@@ -3646,7 +3646,7 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
             [0, coverage_ds.fragments().len() as u64],
             "fixture must split {column} into an empty and a complete segment"
         );
-        // Issue #1298: coverage is the union of an index's segments (RFC
+        // Issue #1298: coverage is the union of an index's segments (ADR
         // 0046), so an empty segment beside a complete one leaves no row
         // uncovered.
         assert!(

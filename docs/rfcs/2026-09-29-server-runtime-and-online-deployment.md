@@ -25,14 +25,14 @@ blocked_on:
 
 # RFC: Server runtime and online deployment
 
-> **RFC 0059 disposition:** [RFC 0059](0059-config-cli-coherency.md) replaces
+> **ADR 0059 disposition:** [ADR 0059](../adr/0059-config-cli-coherency.md) replaces
 > CLI targeting in CLI and conversion. Historical: primitive/mode selectors and
 > literal-root recovery independent of operator configuration discovery; explicit
 > root targets and the isolated-operator-home procedure replace them. Current:
 > exact deployment identities and non-replay, writer-quiescence attestations,
 > admission, ledger conversion and deployment/reconciliation authority. Server
 > startup flags are unchanged. The accepted targeting design remains subject to
-> RFC 0059's implementation cutover and qualification.
+> ADR 0059's implementation cutover and qualification.
 
 ## Summary
 
@@ -106,7 +106,7 @@ Those capabilities need separate decisions. The former E2, F and G increments
 are no longer implementation commitments here. Narrow retry of transient graph
 startup/control failures remains in scope to prevent sticky quarantine. Existing
 clusters need a qualified offline v14 conversion before this rollout; its protocol
-belongs to [Explicit storage upgrades](0064-explicit-storage-upgrades.md).
+belongs to [Explicit storage upgrades](../adr/0064-explicit-storage-upgrades.md).
 Current behavior and test ownership live in [writes](../dev/writes.md),
 [recovery](../dev/recovery.md), [serving](../dev/control-plane.md) and
 [testing](../dev/testing.md). Acceptance alone does not change shipped behavior.
@@ -160,7 +160,7 @@ not acquire another root lock or authorize a second writer.
 
 ## Operation ownership
 
-The accepted [Owned server operations](2026-09-30-owned-server-operations.md)
+The accepted [Owned server operations](../adr/2026-09-30-owned-server-operations.md)
 decision implements bounded request-independent write and read-handler ownership
 and shared shutdown as a foundation. Its server-task/body accounting does not qualify the
 native-I/O settlement and completion reserves required by full B below. Its
@@ -890,7 +890,7 @@ Provider qualification remains a separate support boundary.
 | Settled with an exact committed/no-op/compound result | Return that result and any completion obligation |
 | Settled with unknown effects | Reconcile evidence; settlement alone never authorizes replay |
 
-A2's accepted [Exact merge receipts](2026-09-30-exact-merge-receipts.md) decision
+A2's accepted [Exact merge receipts](../adr/2026-09-30-exact-merge-receipts.md) decision
 returns a merge's own `CommitOutput` on the branch merge route, GQ merge through
 `/mutate`, and CLI JSON: `graph_commit_id`, `graph_manifest_version`, optional
 `graph_branch`, `parent_commit_id`, `merged_parent_commit_id`, `actor_id` and
@@ -905,7 +905,7 @@ Remove the legacy `branch_delete_error` string alias. Exit 0 deliberately means
 the merge succeeded; its separately reported deletion failure does not authorize
 replaying the merge.
 
-The accepted [Owned server operations](2026-09-30-owned-server-operations.md#whole-command-failure-outcomes)
+The accepted [Owned server operations](../adr/2026-09-30-owned-server-operations.md#whole-command-failure-outcomes)
 decision owns A3's initial contract. For
 [issue 466](https://github.com/ModernRelay/omnigraph/issues/466), preserve
 structured errors through ordinary and streamed responses and classify the entire
@@ -979,7 +979,7 @@ Online deployment may drain/refuse affected historical requests with other reads
 It preserves supported history semantics outside the transition and makes no
 promise of independently available historical service during apply. Historical
 reconstruction, new retention protocols and historical-only readiness are outside
-this RFC. The [shared-schema gate](2026-09-18-shared-schema-gate.md) and immutable
+this RFC. The [shared-schema gate](../adr/2026-09-18-shared-schema-gate.md) and immutable
 read catalogs do not alone prove E1's request-binding or reclamation safety.
 
 ## Availability and supervision
@@ -1062,7 +1062,7 @@ engine. Tests must prove the boundary whose behavior is promised.
 together to a qualified build. Earlier/later release lines, missing required
 contract evidence and incompatible protocol shapes are refused, without warning-
 and-continue, alternate response aliases or automatic downgrade. The accepted
-[HTTP contract admission](2026-09-30-v012-http-admission.md) decision owns A1's exact
+[HTTP contract admission](../adr/2026-09-30-v012-http-admission.md) decision owns A1's exact
 header, public discovery, pre-effect refusal and CLI response validation. Package
 version alone does not establish that contract or prove another increment
 implemented. A response incompatibility after dispatch reports unknown effects,
@@ -1076,7 +1076,7 @@ have explicit offline routes under the
 Preserve graph data, identities, branches and retained history. Unsupported roots
 refuse; a qualified offline upgrade may prepare them, never reset/export-only
 replacement. Existing-cluster rollout is blocked until
-[Explicit storage upgrades](0064-explicit-storage-upgrades.md) qualifies a cluster
+[Explicit storage upgrades](../adr/0064-explicit-storage-upgrades.md) qualifies a cluster
 admission/conversion protocol; direct-path access must not bypass today's refusal.
 That gate must prove serving/writer/maintenance exclusion, preserved graph and applied
 configuration identities, interruption/resume across all graphs, and refusal to
@@ -1146,7 +1146,7 @@ with a counted OpenAI-compatible endpoint, successful embedding calls before and
 after the load matrix, and zero provider requests attributable to loads. The
 same test checks exact supplied vectors, durable Arrow nulls, required-vector
 refusal and unannotated loads; `parity_matrix` covers CLI load output.
-T11.embed remains incomplete: [RFC 0045](0045-gq-logic-tests.md)
+T11.embed remains incomplete: [ADR 0045](../adr/0045-gq-logic-tests.md)
 explicitly excludes `@embed` schemas, and GQT has no load step with outcome
 expectations. Setup-only seed loading cannot supply that evidence. Changing
 those accepted format boundaries requires its own decision; this work adds no
@@ -1348,8 +1348,8 @@ existing-cluster graph-format conversion remain separate gates.
 
 | Increment | Deliverable | Shipping gate |
 |---|---|---|
-| A | A1 v0.13 HTTP admission; A2 own-publication merge receipts; A3 CLI outcomes | A1 follows [its accepted decision](2026-09-30-v012-http-admission.md); A2 is qualified under [Exact merge receipts](2026-09-30-exact-merge-receipts.md), including T1/T2; A3's initial typed-429 and qualified-HTTP-412 contract is qualified under [Owned server operations](2026-09-30-owned-server-operations.md) |
-| B | Owned writes, read/stream accounting, drain and shared shutdown | [Owned server operations](2026-09-30-owned-server-operations.md) qualifies the task/body foundation. [Engine settlement and resource bounds](2026-10-01-engine-settlement-and-resource-bounds.md) is accepted and partially implements query-child ownership and named aggregate write limits. Native settlement, completion reserves and runtime reuse remain unqualified under its T6/T10 gates. |
+| A | A1 v0.13 HTTP admission; A2 own-publication merge receipts; A3 CLI outcomes | A1 follows [its accepted decision](../adr/2026-09-30-v012-http-admission.md); A2 is qualified under [Exact merge receipts](../adr/2026-09-30-exact-merge-receipts.md), including T1/T2; A3's initial typed-429 and qualified-HTTP-412 contract is qualified under [Owned server operations](../adr/2026-09-30-owned-server-operations.md) |
+| B | Owned writes, read/stream accounting, drain and shared shutdown | [Owned server operations](../adr/2026-09-30-owned-server-operations.md) qualifies the task/body foundation. [Engine settlement and resource bounds](2026-10-01-engine-settlement-and-resource-bounds.md) is accepted and partially implements query-child ownership and named aggregate write limits. Native settlement, completion reserves and runtime reuse remain unqualified under its T6/T10 gates. |
 | C | Remaining initialization/native-control completion, owned maintenance and bounded transient startup retry | Atomic schema publication is landed; T4/T6/T7/T11 retain same-process progress and protected reclamation |
 | D | Aggregate budgets and feed progress; embedding diagnostics implemented | T10–T11 and workload qualification, including the remaining T11.embed evidence above |
 | E0 | Durable v2 execution, graph creation/deletion and exact recovery | PR #849 established schema/query execution; the sole v2 executor now also owns bootstrap and prepared graph creation. Qualification remains limited to recorded local/backend evidence. |
@@ -1372,7 +1372,7 @@ Before enabling an affected increment, its owners must implement and qualify:
 
 1. CLI/server: any broader retry allowance needs separate whole-command proof.
    A3 and the B foundation are qualified under
-   [Owned server operations](2026-09-30-owned-server-operations.md); A1 admission
+   [Owned server operations](../adr/2026-09-30-owned-server-operations.md); A1 admission
    and A2 exact receipt contracts and evidence remain with their accepted owners.
 2. Cluster/engine/CLI: complete E0 qualification for each admitted backend and
    record its offline history-dependent lookup envelope. PR #849 supplies the
@@ -1652,7 +1652,7 @@ Before enabling an affected increment, its owners must implement and qualify:
 
 - 2026-10-07: Replaced the body's v0.12 release/wire qualification sentences,
   rollout labels and evidence cells with the single current v0.13 contract.
-  The [HTTP admission decision](2026-09-30-v012-http-admission.md) owns the
+  The [HTTP admission decision](../adr/2026-09-30-v012-http-admission.md) owns the
   discriminator change and refusal rules; historical decision-log entries retain
   their original release scope. No storage-format change follows from the wire bump.
 

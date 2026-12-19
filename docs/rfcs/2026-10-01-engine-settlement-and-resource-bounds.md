@@ -42,7 +42,7 @@ Full B still requires ownership of accepted native I/O and protected completion
 resources before runtime reuse. The pinned Lance 11.0.0 integration does not
 establish that contract. The remaining sections specify its qualification gates;
 acceptance does not enable online deployment or weaken the existing
-[owned-operation contract](2026-09-30-owned-server-operations.md).
+[owned-operation contract](../adr/2026-09-30-owned-server-operations.md).
 
 ## Implemented boundary
 

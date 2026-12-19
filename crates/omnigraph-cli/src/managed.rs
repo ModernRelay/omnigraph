@@ -1,4 +1,4 @@
-//! Managed control routing (RFC 0052) and offline data credentials (RFC 0053).
+//! Managed control routing (ADR 0052) and offline data credentials (ADR 0053).
 //! One resolved target supplies all managed authority for an invocation.
 
 use crate::cli::{Cli, ClusterCommand, ClusterMembersCommand, ClusterRunArgs, Command};

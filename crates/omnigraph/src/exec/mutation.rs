@@ -1377,7 +1377,7 @@ impl Omnigraph {
         // `pending`; deletes push predicates into `delete_predicates`. At the
         // boundary, `stage_all` prepares one exact transaction per touched table
         // and `commit_all` commits each as a detached version of its pinned
-        // base (RFC 0067). The publisher then makes the complete result
+        // base (ADR 0067). The publisher then makes the complete result
         // graph-visible in one manifest CAS. Branch is threaded explicitly — no
         // coordinator swap.
         let mut staging = MutationStaging::new(write_budget);
@@ -1554,7 +1554,7 @@ impl Omnigraph {
         // reclaimable garbage. See
         // `tests/failpoints.rs::finalize_publisher_residual_does_not_drift_untouched_tables`.
         fail(&MUTATION_POST_FINALIZE_PRE_PUBLISHER).map_err(OmniError::unpublished)?;
-        // RFC 0067: every effect is a detached commit of its pinned base, so a
+        // ADR 0067: every effect is a detached commit of its pinned base, so a
         // publish failure leaves the graph unchanged; the error is returned as
         // is (a moved head is `ReadSetChanged`). The publisher alone decides
         // between a definite loss and an outcome it could not read back.

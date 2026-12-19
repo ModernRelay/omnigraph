@@ -1,8 +1,8 @@
 # Omnigraph agent guide
 
 This file is the always-on map for coding agents. Keep it short: current detail
-belongs in `docs/`, exact behavior in code and tests, decisions in RFCs, and
-open work in issues.
+belongs in `docs/`, exact behavior in code and tests, proposals in RFCs,
+decisions in ADRs, and open work in issues.
 
 ## Required reading
 
@@ -70,7 +70,7 @@ Workspace members live under `crates/`, plus `skills/` and
   (`branch_control`), dataset addressing); `omnigraph-catalog`, the
   `__manifest` catalog (graph branch registrations and lineage, the publish);
   `omnigraph-storage` (control-object storage); `omnigraph-seams` (the one seam
-  type every test-time substitution uses; RFC 0066).
+  type every test-time substitution uses; ADR 0066).
 - **Policy and serving:** `omnigraph-policy`, `omnigraph-api-types`,
   `omnigraph-cluster`, `omnigraph-server`, `omnigraph-mcp` (MCP protocol and
   catalog), `omnigraph-azure-admission` (Azure admission wrapper).
@@ -104,7 +104,8 @@ authority model.
 | Understand atomic writes and crashes | [Write path](docs/dev/writes.md) and [recovery](docs/dev/recovery.md) |
 | Understand query execution | [Execution](docs/dev/execution.md) |
 | Understand clusters and serving | [Control plane](docs/dev/control-plane.md) |
-| Propose or inspect a decision | [RFC registry](docs/rfcs/README.md) |
+| Propose a decision | [RFC registry](docs/rfcs/README.md) |
+| Inspect a past decision | [ADR index](docs/adr/README.md) |
 | Write documentation | [Documentation guide](docs/dev/documentation.md) |
 | Review shipped history | [Release notes](docs/releases/) |
 | Cut a release | [Release checklist](docs/dev/documentation.md#release-checklist) |
@@ -295,7 +296,7 @@ Set `OMNIGRAPH_UPDATE_OPENAPI=1` only when the drift is intentional.
   adds, alters or removes. `omnigraph skill export` ships it with the binary,
   so a stale skill instruction is a user-facing bug.
 - Update current developer guides when architecture or support boundaries
-  change. Put rationale/history in one RFC, not a copied design note.
+  change. Put rationale/history in one RFC or ADR, not a copied design note.
 - Add a permanent `changelog.d/<slug>.<category>.md` note for user-visible changes;
   follow [release-note authoring](docs/dev/documentation.md#release-notes).
   Keep private tickets and planning shorthand out of public history.

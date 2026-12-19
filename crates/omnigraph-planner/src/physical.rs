@@ -515,7 +515,7 @@ pub enum OrderKey {
 
 impl OrderKey {
     /// A written or score sort key: ascending keys place nulls first,
-    /// descending keys nulls last (RFC 0047, "One total order").
+    /// descending keys nulls last (ADR 0047, "One total order").
     pub fn of(ordering: &IROrdering) -> Self {
         Self::Expr {
             expr: ordering.expr.clone(),

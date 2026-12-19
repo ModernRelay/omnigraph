@@ -1,4 +1,4 @@
-//! Replay through acceptance (RFC 0047, "Execution and replay use the same
+//! Replay through acceptance (ADR 0047, "Execution and replay use the same
 //! acceptance path"). A saved plan travels in a [`ReplayEnvelope`] with the
 //! inputs of its query and the scope it was accepted under; replay decodes
 //! it within the evidence byte limit, refuses unsupported versions before

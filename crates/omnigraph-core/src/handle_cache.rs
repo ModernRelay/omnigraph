@@ -390,7 +390,7 @@ impl TableHandleCache {
 
     /// Hold `dataset` for the pin a writer just committed, under the key the
     /// published registration will carry, so the next open of that pin on
-    /// this handle costs no request (RFC 0067: the writer holds the handle it
+    /// this handle costs no request (ADR 0067: the writer holds the handle it
     /// needs; the pin is immutable, so a lost publish leaves a harmless entry).
     pub async fn insert(
         &self,

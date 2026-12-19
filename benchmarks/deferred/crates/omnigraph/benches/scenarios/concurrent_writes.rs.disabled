@@ -1,4 +1,4 @@
-//! Concurrent-writes throughput diagnostic (RFC 0067, "What to measure
+//! Concurrent-writes throughput diagnostic (ADR 0067, "What to measure
 //! before promising numbers"): sustained commits/sec per branch under N
 //! closed-loop writers, with the manifest-shape and backend axes the RFC
 //! names — compact vs fragmented (`--history-commits`, `--manifest-layout`)

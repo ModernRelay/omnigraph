@@ -474,7 +474,7 @@ scope: next_step
 
 The four fields `at`, `occurrence`, `action` and `scope` are required, and
 `subject` is optional. `at` names a decision seam in the engine's catalog
-(`omnigraph::seams::catalog`, RFC 0066) or a store place in `STORE_PLACES`
+(`omnigraph::seams::catalog`, ADR 0066) or a store place in `STORE_PLACES`
 (`omnigraph-dst`); a store place requires `subject`, a glob over the object's
 root-relative name (`Subject` in `crates/omnigraph-core/src/seams/store.rs`), and a block whose catalog
 entry or row declares no subject refuses it; a decision seam that declares a

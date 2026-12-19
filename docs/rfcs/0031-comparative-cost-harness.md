@@ -34,7 +34,7 @@ current-format graph costs ~55 more S3 requests than against 0.8.1 — a fixed
 toll paid at graph open, introduced somewhere across fifteen format strands,
 noticed by nobody. A companion run through the cluster server showed the same
 toll amortized to zero, and isolated a separate 4× request increase confined to
-export. That measured edge build belonged to the subsequently removed RFC 0026
+export. That measured edge build belonged to the subsequently removed ADR 0026
 lineage; 0.9.0 returned to manifest schema v6. The numbers are historical
 evidence of an instrumentation gap, not a claim about current-main cost.
 

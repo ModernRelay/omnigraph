@@ -95,7 +95,7 @@ change in validation scope. The in-place alternative is compared below.
   after boundary inspection; it cannot silently select another access path.
   Executed-plan measurements record actual partitions and rows. Separate
   explain and execution calls may accept different plans if their inputs or
-  captured statistics change. This follows RFC 0047's inspectable acceptance
+  captured statistics change. This follows ADR 0047's inspectable acceptance
   principle while making the load plan's adaptive choice explicit. The
   fields below are normative; exact line spellings are settled at step 2.
 

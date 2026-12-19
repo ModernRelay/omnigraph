@@ -17,7 +17,7 @@ blocked_on:
 
 # RFC: Remote optimize through the serving owner
 
-> **RFC 2026-11-29 disposition:** [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first) defines admission stamps for the v3 ledger and operation record.
+> **RFC 2026-11-29 disposition:** [Server state transitions and recovery](../adr/2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first) defines admission stamps for the v3 ledger and operation record.
 > Historical: §2.1 and Compatibility describe how the operation record was introduced on ledger v2.
 > Current: this RFC owns operation identity, acceptance, settlement and retention. On a v3 root, the recovery RFC governs transfer of write authority over the record.
 
@@ -269,7 +269,7 @@ run took the gates while the write prepared again, published, and sent it back
 once more. One write waited 14 s through 9 runs whose longest hold was 3.9 s.
 An optimize publication changes no row, so a write prepared before it is
 carried over it under the gates, onto the current head, instead of being sent
-back ([carried writes](2026-11-10-writes-carried-over-row-preserving-publications.md)).
+back ([carried writes](../adr/2026-11-10-writes-carried-over-row-preserving-publications.md)).
 A write that is still sent back (an upsert or update of a row in a fragment
 the run rewrote, or a write the run on another handle overtook) prepares again
 with the branch's writer gates held through its publication, so no later run
@@ -989,7 +989,7 @@ them adds a file, a callback or a restart rule of its own.
 #### 3.3 Execution
 
 A submission runs as an
-[owned server operation](2026-09-30-owned-server-operations.md). The handler
+[owned server operation](../adr/2026-09-30-owned-server-operations.md). The handler
 first takes the admission scope's in-process gate, a mutex per scope taken
 with a try-lock, as `DeploymentRuntime` takes its gate before `submit`
 (`deployment.rs`); a held gate answers 429 (§3.1). Under that gate it checks
@@ -1265,7 +1265,7 @@ Each of these needs its own requirements and evidence:
   (closed prototype #1177). Rejected: main's history already answers whether
   the commit exists, so resolution needs no operator. A missing report must
   not become a serving dependency.
-- **An out-of-process worker** (RFC 0011 Decision 11's committed direction).
+- **An out-of-process worker** (ADR 0011 Decision 11's committed direction).
   Deferred, not rejected, and the path is already laid. Lance's compaction
   API is split for it: `plan_compaction` plans on one read version, each
   `CompactionTask` of the plan is serializable and pins that version,
@@ -1377,7 +1377,7 @@ dated pending entry in its decision log:
 - **[Graph access and cross-process writes](2026-10-16-graph-access-serving-and-cross-process-writes.md),
   `:284`.** `optimize` leaves the "Runs where the storage is" row for a served
   cluster root. It stays there for direct targets.
-- **[RFC 0011](0011-cli-addressing-and-config.md), Decision 11 (`:536-547`).**
+- **[ADR 0011](../adr/0011-cli-addressing-and-config.md), Decision 11 (`:536-547`).**
   For `optimize` only, "Runs out-of-band … never inline in serving" gives way
   to execution by the serving owner. The worker remains the later offload
   shape.
@@ -1569,7 +1569,7 @@ dated pending entry in its decision log:
   - **#1349 (2026-11-13).** The yield gave way to the current sentences: the
     contract's "a write that overlaps a run prepares again at most once" and
     §1.2's paragraph of that name. The mechanism belongs to the
-    [carried-writes RFC](2026-11-10-writes-carried-over-row-preserving-publications.md),
+    [carried-writes RFC](../adr/2026-11-10-writes-carried-over-row-preserving-publications.md),
     which is still a draft. This RFC states the observable rule; if that
     draft changes it, this sentence is amended with it.
 - 2026-11-15: Amended after a review of the merged slices (PRs #1275 and
@@ -1667,7 +1667,7 @@ dated pending entry in its decision log:
   known at the failure. The Evidence row that begins “An index link that
   fails after an earlier link of its table committed” gained the coverage
   read. The output token and the record are unchanged.
-- 2026-11-29. [Server state transitions and recovery](2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first)
+- 2026-11-29. [Server state transitions and recovery](../adr/2026-11-29-server-state-transitions-and-recovery.md#rule-1-the-new-owner-writes-first)
   supersedes §2.1's v2-only serving rule, §3.6's unconditional refusal of a
   late record PUT, and Compatibility's unchanged-ledger and ignored-record
   guarantees on v3 roots. The stamp in §2.1 transfers write authority

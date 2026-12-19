@@ -7456,9 +7456,9 @@ async fn branch_ref_read_survives_concurrent_metadata_rewrite() {
     );
 }
 
-// ── RFC 0067: detached table commits ──
+// ── ADR 0067: detached table commits ──
 //
-// These fences pin the four Lance behaviours RFC 0067 depends on: a stale
+// These fences pin the four Lance behaviours ADR 0067 depends on: a stale
 // linear commit rebases over a moved HEAD even at zero retries (why the
 // design stages detached); a detached commit from a pinned base ignores the
 // HEAD, never moves it, chains, and needs a retry budget; replaying a
@@ -7598,7 +7598,7 @@ fn rfc0067_linear(ds: Dataset) -> CommitBuilder<'static> {
         .with_skip_auto_cleanup(true)
 }
 
-/// RFC 0067: a linear commit staged from a pinned base is not
+/// ADR 0067: a linear commit staged from a pinned base is not
 /// private. With the table's HEAD one ahead of the pin and zero retries,
 /// Lance rebases the commit onto the moved HEAD and carries the foreign rows
 /// along. This is the behaviour the recovery sidecar exists to undo.
@@ -7622,7 +7622,7 @@ async fn rfc_0067_stale_linear_commit_rebases_over_a_moved_head_at_zero_retries(
     );
 }
 
-/// RFC 0067: a detached commit from a pinned base ignores a moved
+/// ADR 0067: a detached commit from a pinned base ignores a moved
 /// HEAD, never moves it, is absent from the linear listing, is readable by
 /// id, chains from another detached version, and refuses a zero retry
 /// budget (the commit loop never runs).
@@ -7983,7 +7983,7 @@ async fn transaction_rebase_carries_keyed_inserts_and_overwrites_over_a_rewrite_
     );
 }
 
-/// RFC 0067: replaying the transaction recorded in a detached
+/// ADR 0067: replaying the transaction recorded in a detached
 /// manifest linearly at its base lands an identical twin: same uuid, same
 /// fragment ids, same rows, and the linear row stamps the change feed and
 /// merge windows rely on. A chained detached commit promotes onto the twin
@@ -8082,7 +8082,7 @@ async fn rfc_0067_replaying_a_detached_transaction_promotes_an_identical_twin() 
     assert_eq!(d2_fragments, twin2_fragments);
 }
 
-/// RFC 0067: two promoters racing on one pin both replay the same
+/// ADR 0067: two promoters racing on one pin both replay the same
 /// transaction at the same base, and the second is refused only when Lance's
 /// conflict rules see the twin. A keyed upsert, a delete, an index creation,
 /// a rewrite and a rename-only projection conflict with their twins; a bare

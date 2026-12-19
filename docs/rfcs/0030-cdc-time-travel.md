@@ -31,8 +31,8 @@ C0–C3 and the graph diff phases D1–D3 (§8) are implemented. The §4.4
 ordering, client-pagination, and continuation-size gates are closed as
 recorded in §14. C4–C6 remain design-stage.
 
-**Depends on:** RFC 0013 Phase 7 graph lineage, RFC 0022 snapshot capture and
-publication, RFC 0023 exact-`id` table fencing, and RFC 0028 immutable table
+**Depends on:** ADR 0013 Phase 7 graph lineage, ADR 0022 snapshot capture and
+publication, ADR 0023 exact-`id` table fencing, and ADR 0028 immutable table
 identity.
 
 **Surveyed:** OmniGraph `main` at commit
@@ -787,7 +787,7 @@ answers whether the merge would succeed, without a write.
 ### 8.5 Surfaces
 
 Each surface is a GQ branch statement, a control read in the sense of
-[RFC 0055](0055-gq-branch-statements.md): it enters through `POST /query` and
+[ADR 0055](../adr/0055-gq-branch-statements.md): it enters through `POST /query` and
 `omnigraph query`, standing alone in its file, and `POST /mutate` refuses it
 as a read. The CLI verbs and HTTP routes wrap the same engine call, under the
 same authorization and errors.
@@ -1165,7 +1165,7 @@ implementation, recorded here so later phases inherit them:
   per-transaction provenance proof** — the `omnigraph.no_by_source_delete`
   marker every general keyed MergeInsert update stamps
   (`table_store::stamp_no_by_source_delete` at the one keyed merge chokepoint),
-  or the RFC 0023 `insert_absence` certificate carried by proven strict inserts.
+  or the ADR 0023 `insert_absence` certificate carried by proven strict inserts.
   The op shape plus D2 and the retained `forbidden_apis.rs` source guard
   (`no_delete_capable_merge_arm_in_engine_source`, now defense-in-depth) prove
   only that current engine code builds no by-source-delete arm; they cannot
@@ -1469,12 +1469,12 @@ Amendments before 2026-10-12 are recorded in §14 and in the dispositions above.
   ModernRelay/omnigraph#966 asked that the diff, merge base and dry run be GQ
   statements beside `branch merge … as commit` rather than GQT step kinds.
   §8.5 now defines `branch diff`, `branch merge-base` and
-  `branch merge … dry run` as RFC 0055 control reads at `POST /query`, with the
+  `branch merge … dry run` as ADR 0055 control reads at `POST /query`, with the
   CLI verbs and HTTP routes as wrappers of the same engine call. The
   `branch diff` answer carries its compared commits and continuation token in
   an optional `page` object on `ReadOutput`, the shape RFC 0056 proposes, and
   names its rows' type by name. GQT runs the statements as ordinary
-  `--- query` steps; the three step kinds RFC 0045 had gained are withdrawn.
+  `--- query` steps; the three step kinds ADR 0045 had gained are withdrawn.
   This entry supersedes these sentences:
   - §8.5: "Exposing them as GQ statements is deferred, not rejected." and the
     rest of that paragraph through "D1–D3 ship through the CLI and HTTP."

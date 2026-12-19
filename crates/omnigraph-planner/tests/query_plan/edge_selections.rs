@@ -464,7 +464,7 @@ fn literal_order_keys_keep_the_sort_and_remaining_identity_order() {
 }
 
 /// Whether the plan's `Sort` leads with `<binding>._rrf desc`, the fused
-/// score column a `RankFuse` appends (RFC 0047 §Total order).
+/// score column a `RankFuse` appends (ADR 0047 §Total order).
 fn leads_with_fused_score(plan: &omnigraph_planner::PhysicalPlan, binding: &str) -> bool {
     plan.live().any(|(_, node)| match node {
         PhysicalNode::Sort { order_by, .. } => order_by.first().is_some_and(|key| {

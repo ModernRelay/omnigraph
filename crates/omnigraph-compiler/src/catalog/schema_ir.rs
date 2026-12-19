@@ -34,7 +34,7 @@ pub const SCHEMA_IR_VERSION_FEATURES: u32 = omnigraph_formats::engine::schema_ir
 /// leaving `id`, `src` and `dst` free for user properties.
 pub const FEATURE_SYSTEM_COLUMNS: &str = "system-columns";
 
-/// Feature name: the schema declares an edge `@key` (RFC 0044). Derived from
+/// Feature name: the schema declares an edge `@key` (ADR 0044). Derived from
 /// the declarations at every accept.
 pub const FEATURE_EDGE_KEYS: &str = "edge-keys";
 

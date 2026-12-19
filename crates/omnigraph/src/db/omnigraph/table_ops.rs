@@ -78,7 +78,7 @@ pub(super) async fn ensure_indices_on_as(
 /// physical acceleration changes cost, never an answer), from the same
 /// enumeration (`declared_indexes`) and the same segment rules `index build`
 /// plans with, so report and build cannot drift.
-/// RFC 0046's `degraded` is split in two because the remedies differ: lag costs
+/// ADR 0046's `degraded` is split in two because the remedies differ: lag costs
 /// time, an incompatible full-text index refuses queries.
 ///
 /// Every state but `Current` and `Unsupported` is one an Omnigraph command
@@ -894,7 +894,7 @@ pub(super) async fn failpoint_publish_table_head_without_index_rebuild_for_test(
             .table_fork_owner()
             .map(str::to_string)
     } else {
-        // A first-touch fork carries no intent record (RFC 0067); ownership
+        // A first-touch fork carries no intent record (ADR 0067); ownership
         // of a fork the entry does not name yet is proven by ref equality.
         None
     };

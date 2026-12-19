@@ -116,7 +116,7 @@ pub struct TableVersionMetadata {
     naming_scheme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     table_fork_owner: Option<String>,
-    /// RFC 0067: the detached Lance version this pin was staged
+    /// ADR 0067: the detached Lance version this pin was staged
     /// as before publication. `None` on a linear pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staged_version: Option<u64>,
@@ -181,7 +181,7 @@ impl TableVersionMetadata {
         self.transaction_uuid.as_deref()
     }
 
-    /// RFC 0067: mark this pin as staged at a detached version committed
+    /// ADR 0067: mark this pin as staged at a detached version committed
     /// under `uuid`.
     pub fn with_staged(mut self, staged_version: u64, transaction_uuid: String) -> Self {
         self.staged_version = Some(staged_version);

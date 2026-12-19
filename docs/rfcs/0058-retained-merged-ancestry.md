@@ -37,7 +37,7 @@ selects an older readable base to conceal the gap. The proposal does not disable
 `cleanup --keep` or age limits on live histories.
 
 Complete merged ancestry and descriptor-based snapshot continuity remain
-unactivated. Native logical retirement is implemented separately by RFC 0042
+unactivated. Native logical retirement is implemented separately by ADR 0042
 in internal schema v8: identity-bound metadata marks stock native refs retired
 while preserving their physical ancestry. Cold logical branch enumeration
 filters the retained ref list; cached named-write admission uses its existing
@@ -73,7 +73,7 @@ table-head lookup, not ancestry or physical pins. Neither its draft status
 nor the no-go result of [RFC 0025](0025-checkpoint-retention.md) authorizes a
 new retention format here.
 
-[RFC 0042](0042-incarnation-suffixed-branch-refs.md) makes live native manifest
+[ADR 0042](../adr/0042-incarnation-suffixed-branch-refs.md) makes live native manifest
 refs the branch registry and now marks retired lifetimes in native metadata
 while preserving them for descendants. This proposal extends historical endpoint availability and
 ancestry metadata; it does not add a competing registry in main's manifest.
@@ -180,7 +180,7 @@ gap. Defining recursive virtual merge bases is outside this proposal.
 ### Native lifecycle authority
 
 Native logical retirement is implemented independently by
-[RFC 0042](0042-incarnation-suffixed-branch-refs.md), with strict internal
+[ADR 0042](../adr/0042-incarnation-suffixed-branch-refs.md), with strict internal
 schema v8. This does not activate the complete ancestry or immutable snapshot
 descriptor promises of this RFC.
 
@@ -346,7 +346,7 @@ is made while this proposal remains a draft.
   not an implemented or default guarantee of this proposal.
 - Introduce a main-manifest branch registry: could encode retirement, but
   duplicates native lifecycle state and reopens the liability rejected in
-  RFC 0042. It is not the selected design.
+  ADR 0042. It is not the selected design.
 - Clone every historical snapshot into hidden branches: duplicates ref and
   lifecycle work per commit, does not copy entire native version chains, and
   adds index/base-path correctness exposure. It is not required for retention.
