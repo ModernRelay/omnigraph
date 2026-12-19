@@ -1030,6 +1030,7 @@ fn alias_setup_keeps_one_operator_config_across_params_file() {
                     "query_name": "find_person",
                     "target": {"branch": "main"},
                     "row_count": 1,
+                    "columns": ["p.name"],
                     "rows": [{"p.name": "original-server"}]
                 }),
             )

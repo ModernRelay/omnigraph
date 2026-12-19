@@ -7,7 +7,7 @@ implementation: in-progress
 authors:
   - Azim Afroozeh (@azimafroozeh)
 created: 2026-08-19
-updated: 2026-12-04
+updated: 2026-12-18
 discussion: "https://github.com/ModernRelay/omnigraph/issues/539"
 supersedes: []
 superseded_by: []
@@ -82,10 +82,6 @@ end-to-end benchmark: one instrument, two profiles
 │   │   │                                fixture, on a local or object-store world;
 │   │   │                                under a server the harness starts, over the
 │   │   │                                frozen cluster root)
-│   │   │                              · rebuild (a graph loaded through a server the
-│   │   │                                harness started for the repetition; the
-│   │   │                                records before the clone level, planned
-│   │   │                                no more)
 │   │   ├── timer ················· monotonic
 │   │   └── record contents ········ the run-record contract below
 │   └── acquisition quantity ······· requested repetitions
@@ -197,7 +193,7 @@ In dependency order; each entry depends only on plain English, terms the Summary
 - **Conditions**: the Environment and Protocol classes taken together: where the run executes and how it is measured.
 - **Backend**: the storage world the engine runs against during measurement; always a storage layer (an object-store implementation, local or real), never a harness layer.
 - **Backend identity**: the naming a number's storage backend must carry: backend kind plus the filesystem and storage class for a local filesystem, image digest for a local object store, or region and storage class for real S3. Generic words ("local", "disk") are not a backend identity.
-- **Run spec**: a run's complete experiment identity: its logical fixture, workload, and conditions (one level for every factor), excluding acquisition quantities and display prose. Before identity is computed, the schema-versioned YAML case is parsed into typed fields and every default is materialized. The authoritative ***point id*** (`point_id`) is the full SHA-256 digest of the versioned canonical serialization of that typed run spec; the canonicalization version and full run spec are persisted, and readers fail closed if equal digests accompany unequal specs. The ***point name*** (`point_name`) is a readable display string only: it may include a short digest, but it is never a key and may collide. Runs sharing a `point_id` are one measurement series; changing only requested repetitions does not create a new point. Repetition reset is a Protocol factor, so the `clone` level and the `rebuild` level are each a new point beside the restore levels and their records a new series; no record of a restore level is reinterpreted. Design of experiments calls the spec a treatment or design point.
+- **Run spec**: a run's complete experiment identity: its logical fixture, workload, and conditions (one level for every factor), excluding acquisition quantities and display prose. Before identity is computed, the schema-versioned YAML case is parsed into typed fields and every default is materialized. The authoritative ***point id*** (`point_id`) is the full SHA-256 digest of the versioned canonical serialization of that typed run spec; the canonicalization version and full run spec are persisted, and readers fail closed if equal digests accompany unequal specs. The ***point name*** (`point_name`) is a readable display string only: it may include a short digest, but it is never a key and may collide. Runs sharing a `point_id` are one measurement series; changing only requested repetitions does not create a new point. Repetition reset is a Protocol factor, so cloning and restoring the same fixture yield distinct points and measurement series. Design of experiments calls the spec a treatment or design point.
 - **Scenario**: a named family of run specs sharing one workload shape; a scenario crossed with levels yields specs. (RFC 0037 separately types Scenario inside the DST harness; that narrower sense is unchanged there.)
 - **Profile**: a canonical region of the instrument's space of run specs, given a name so it can be invoked without reciting factor levels, and decidable from a spec's levels alone. Two profiles are defined, in exact level names. The **micro profile** is the region where arrival is "unscheduled single-shot", Data provenance is "synthetic", and Protocol attribution is "per-phase on": it attributes cost to mechanisms. The **realistic profile** is the region where arrival is "scheduled steady" or "scheduled bursty" and attribution is "off": it measures what users feel. Both drive the public surface. The engine's merge phase-timing seam has shipped; the first harness runner may consume it through the embedded engine surface while equivalent server exposure remains later API work, without creating a different instrument. A new profile is a definition, not a new instrument.
 - **Run**: one execution of the end-to-end benchmark, under at most one profile. A spec falling in neither profile's region is a valid run, named by its full spec; profiles are named regions, not a partition.
@@ -249,49 +245,18 @@ embedded points are never pooled, and their timings are not comparable beyond
 that difference. With zero warm-up reads the measured request also carries the
 client's connection setup (TCP, and TLS over HTTPS).
 
-The `rebuild` reset is the level of the records written before a server the
-harness starts ran at `clone`; the harness plans no new run under it, and its
-records keep their meaning. Under it the harness started the server itself,
-once per repetition, and nothing was provisioned beforehand. A repetition applies a
-cluster of one graph with the fixture's schema onto an empty root in the
-store, a directory of a local store or a prefix of an object store, with
-the product's own `omnigraph cluster apply`, starts the build's
-`omnigraph-server` on it, executes the dataset recipe through the server,
-counts every node and edge table there against the frozen base's rows, runs
-the workload, stops the server and removes the root. The process lifecycle is
-fresh per repetition and the network position is same-host. The workload may
-publish writes and run a measured concurrent block, since no repetition reads
-a graph another one wrote. The frozen base is built or found in the store as
-for a `clone` point of the same scenario and the server never opens it: it
-supplies the logical digest the point binds and the expected row counts, so
-what the server holds after the load is witnessed by row count per table,
-not by a logical digest. The record's SUT is the product binary with the
-digest of the server executable the run started; a started server that names
-another source commit than the product binary fails the repetition. The
-machine is observed on the harness's host; the backend is probed there for a
-local store and declared by the run for an object store, as for a `clone`
-point. The storage-call layers are
-stated absent as `server-counters-not-exposed`, every repetition row carries
-the server process's peak resident memory over its whole life in the
-repetition, the dataset load included, and the record is claim-ineligible. The
-cluster apply, the dataset load and the server's start and stop are outside
-every measured interval; the server OS page-cache state stays uncontrolled.
-Over an object store the server renews the lease of its admission while it
-serves, and those requests are inside the measured interval.
-
 Under the `clone` reset a server the harness starts loads nothing: it reads
 the frozen cluster root as an engine repetition reads the frozen fixture.
-The frozen cluster root is built once, by the steps a `rebuild` repetition
-takes before its workload: a cluster of one graph with the fixture's schema
-applied onto an empty root with the product's own `omnigraph cluster apply`,
-the build's `omnigraph-server` started on it, the dataset recipe executed
-through the server, and every node and edge table counted there against the
-frozen fixture's rows. The server is then stopped, so that nothing holds the
-root, and a stamped manifest freezes it as one freezes a fixture: it holds
-the root's object listing, the row counts, and the source commit and
-server-executable digest of the product that built it. It lives where a
-frozen fixture lives and is built there, never copied, for the reason a
-fixture is. Its key is derived from the frozen fixture's terms, with the
+The harness builds the frozen cluster root once. It applies a one-graph
+cluster with the fixture's schema to an empty root using the product's
+`omnigraph cluster apply`, starts the build's `omnigraph-server`, runs the
+dataset recipe through it and checks every node and edge table's row count
+against the frozen fixture. Once the server stops and releases the root, the
+harness freezes it with a manifest containing the root's object listing, the
+digest of the base manifest that supplies the row counts, the builder's
+commit when known and the digests of both product binaries. The harness
+builds the root in place beside the fixture for the same reason it builds
+the fixture in place. Its key is derived from the frozen fixture's terms, with the
 storage format the building product reports, and from the digest of the
 cluster's declaration, which names the workload's actors; the builder's
 commit is recorded and never keyed, so every commit that writes that storage
@@ -303,21 +268,25 @@ workload, stops the server and removes the root. The process lifecycle is
 fresh per repetition and the network position is same-host. The workload may
 publish writes and run a measured concurrent block, since every write lands
 in the repetition's own root and no repetition reads a graph another one
-wrote. The point binds the frozen fixture's logical digest, as a `rebuild`
-point does; what the server reads is witnessed by the row counts taken at the
-build and by the listing, which the harness compares with the manifest before
-the first repetition and after the last, failing the run on a difference. The
-record's SUT, its machine and backend observations, its absent storage-call
-layers and its claim-ineligibility are those of a `rebuild` record, and every
-repetition row carries the server process's peak resident memory, with no
-dataset load in it. The server's start and stop are outside every measured
-interval, and with the start the building of the storage, whose listings of
-the base follow the base's object count; the server OS page-cache state stays
-uncontrolled. Over an object store the lease of the server's admission is
-renewed in the clone root, inside the measured interval as under `rebuild`. A
-build whose server cannot start on the frozen cluster root, because it takes
-no base or cannot read the base's ledger, fails the run with the server's own
-refusal; the harness builds no second root for that build.
+wrote. The point binds the frozen fixture's logical digest. The row counts at
+build time and the root's listing witness what the server reads. The harness
+checks that listing against the manifest before the first repetition and
+after the last and fails the run on a difference.
+
+A server the harness starts requires `reset: clone` and frozen cluster evidence
+in `base.cluster`. The SUT and each sample carry the measured server's
+executable digest. A server that reports a different commit from the product
+binary fails the repetition. The harness observes its host machine, probes
+local storage and records the declared backend for an object store. Every
+sample carries the server process's lifetime peak resident memory. The
+storage-call layers are absent (`server-counters-not-exposed`), and the
+record is ineligible for performance claims. Startup, including storage
+setup and base listings proportional to the object count, and shutdown
+fall outside the measured interval. The server OS page cache stays
+uncontrolled. On an object store, admission lease renewals in the clone
+root during measurement count toward the interval. If the server cannot
+take a base or read its ledger, the run fails with the server's own
+refusal. The harness builds no second root for that build.
 
 ### Backends
 
@@ -325,7 +294,7 @@ refusal; the harness builds no second root for that build.
 - **MinIO**: the repeatable rig. Real S3 request semantics at local latency, cheap enough that comparisons and sweeps run in numbers. Never simulates faults; fault injection belongs to the DST harness (RFC 0032, RFC 0037). CI's rig is RustFS, the same request semantics under the same tests.
 - **Real S3**: the truth. Scheduled runs on a budget-capped scenario subset produce latency distributions and a regression trend over time, never single-run headline numbers, because a single real-network observation is weather, not climate.
 
-The embedded surface reaches MinIO and real S3 through the `clone` reset: the store is an `s3://` prefix, the frozen fixture a prefix inside it or inside a bases location, and each repetition an empty clone prefix inside the store; the store and the bases locations are of one kind, so one declared backend describes them all. The served surface reaches them through the `rebuild` reset, where each repetition's cluster root is an empty prefix under the store's `servers/`, written by the product's own apply and deleted after the repetition, and through the `clone` reset, where it is an empty clone prefix there over the frozen cluster root. The backend is then named by the store, as rule 4 asks, and no scenario definition names it: a scenario is what is measured, the run says where.
+The embedded surface reaches MinIO and real S3 through the `clone` reset: the store is an `s3://` prefix, the frozen fixture a prefix inside it or inside a bases location, and each repetition an empty clone prefix inside the store; the store and the bases locations are of one kind, so one declared backend describes them all. A server the harness starts uses an empty clone prefix under the store's `servers/` over the frozen cluster root. The backend is then named by the store, as rule 4 asks, and no scenario definition names it: a scenario is what is measured, the run says where.
 
 **Wall-clock is one measurement dimension; storage-call counts are the other.** The harness adopts both of RFC 0031's action
 vocabularies unchanged. Logical operations use `get`, `put`, `put_part`,
@@ -398,9 +367,8 @@ files and supplies the Protocol levels the case owns: attribution, deadline,
 and selected ordinal plus the exact operation header/body echo. The
 Environment levels are the run's: the store names the backend, the target
 names the execution surface and the network position, and the repetition
-reset follows them (`clone` on a store and under a server the harness starts
-on a clone root, `none` against a provisioned server; `rebuild`, under a server
-the harness started on an empty root and loaded, is planned no more); the harness
+reset follows them (`clone` on a store and under a server the harness starts,
+`none` against a provisioned server). The harness
 materializes every one before identity, so a case definition carries no
 environment and one case is one point per environment it runs under. The adapter
 refuses moved/changed selectors, ambiguous repeated selections, prefix writes,
@@ -459,7 +427,13 @@ Three alternatives were considered and rejected. **No rules:** Motivation docume
 
 ## Reversibility
 
-**Cheap now, hardening at first citation.** Cheap to revise while claims are internal: amending documentation is one PR. It hardens exactly when published claims start citing run records, since a cited record cannot change retroactively without orphaning the claims built on it; rule changes after first publication therefore version the run-record contract rather than editing it in place. A new level of an existing factor is not such a change: the `clone` reset adds one optional field (`base`, the frozen base's evidence) and one system-under-test shape (`product-binary`), both absent from every record of a restore level, it yields new point ids, and every record of a restore level keeps its meaning; no published claim cites a run record yet, so the run-record contract keeps its version. The `rebuild` reset is the same kind of change: it adds one optional field to the `product-binary` shape and to each repetition row (the digest of the server executable), absent from every other record, and it yields new point ids. The `clone` reset under a server the harness starts is that kind of change again: the `base` field then holds the frozen cluster root's evidence, with the source commit and server-executable digest of the product that built it, the `product-binary` shape carries the server executable's digest as under `rebuild`, and it yields new point ids.
+**Cheap now, hardening at first citation.** Cheap to revise while claims are internal: amending documentation is one PR. It hardens exactly when published claims start citing run records, since a cited record cannot change retroactively without orphaning the claims built on it; rule changes after first publication therefore version the run-record contract rather than editing it in place.
+
+The harness verifies only GQT records for a single operation or a measured
+concurrent block. It requires a deployment receipt for a provisioned server
+and frozen cluster evidence for a server it starts. Retiring a reader leaves
+the canonical bytes, format version and `point_id` of supported records
+unchanged. Use the build that wrote a retired record to verify it.
 
 ## Future work
 
@@ -483,3 +457,4 @@ Three alternatives were considered and rejected. **No rules:** Motivation docume
 - 2026-12-02: **Bases in places of their own, and the format in a fixture's path**, from runs that must read fixtures they may not write. Rewritten sentences, each named by the text it replaces: Definitions, Run record, replaces "that holds the frozen fixtures, the clone roots and the cluster roots of the repetitions in flight, the records and the product binaries per commit" with the clone roots, the records and the binaries first and the fixtures "unless the run names another place for them"; the paragraph "A frozen fixture lives in the store …" gains the bases location, the directory for the internal schema version, the place among the key's terms, the sentence "A run may name several bases locations …", and the store as the place of a clone root in its clone sentence; Backends replaces "the frozen fixture a prefix inside it, and each repetition an empty clone prefix beside it" with the bases location, the clone prefix inside the store and the one-kind clause. Rejected: copying a built fixture into each run's store, which the key's place term and a branch's absolute source references forbid; building in the first location that takes a write, which has the harness read a storage refusal as an answer where the order of the locations already says it; a location or an id of their own for the clone roots, which only the run that opens them reads and deletes: a run that wants them apart, or under an id, names a store of its own.
 - 2026-12-03: **The `clone` reset level under a server the harness starts**, from the cost of the `rebuild` level, whose every repetition applies a cluster and loads the fixture through the server, so that a repetition's setup follows the fixture's size. Rewritten sentences, each named by the text it replaces: the contract tree's `repetition reset` line gains the frozen cluster root in its `clone` entry; Definitions, Fixture, gains "Under a server the harness starts at that level …" at its end; the factor classes gain the paragraph "Under the `clone` reset a server the harness starts loads nothing …" after the `rebuild` paragraph; Backends replaces "through the `rebuild` reset: each repetition's cluster root is an empty prefix" with the two levels; Adding a case replaces "`rebuild` against a server the harness starts" with the two levels of a started server; Reversibility gains "The `clone` reset under a server the harness starts is that kind of change again …". The level needs a server that takes a base at its start, which the graph shallow clone RFC's amendment of the same day decides (its Rollout, phase 3); the harness selects the level once that server and its own route have landed, and a server it starts runs at `rebuild` until then. Rejected: a branch per repetition on a provisioned server, which writes the fixture's own root, so a repetition does not start from the bytes the one before it started from, and which cannot carry a scenario that names its own branches; a clone of the frozen fixture as the one graph of a new cluster, which needs a cluster that declares a graph as a clone, the product operation the graph shallow clone RFC leaves to an RFC of its own; a frozen cluster root keyed by the commit that built it, which would give every commit a root of its own and no two commits the same bytes. Left for later: removing the `rebuild` level's route, since a load can be a measured step on a clone root; a provisioned server keeps `none` and its refusals.
 - 2026-12-04: **The harness's served route at `clone`, and the `rebuild` route retired**, from the landing of the server that takes a base (the graph shallow clone RFC's Rollout, phase 3) and of the harness's route over it. Rewritten sentences, each named by the text it replaces: the contract tree's `rebuild` entry gains "the records before the clone level, planned no more"; the paragraph "Under the `rebuild` reset the harness starts the server itself …" opens with the sentence that names it the level of the records before `clone` and moves to the past tense; Adding a case replaces "`rebuild` under a server the harness starts on an empty root and loads" with the level as planned no more. The harness's one server flag is `--server`: a URL names a provisioned server, no value or a path the build's `omnigraph-server` the run starts; `--server-product` is removed. The frozen cluster root is an entry of a base's shape beside the bases, keyed by the base's key and the declaration's digest, with the row counts named by the base manifest's digest it carries; the record's `base` field carries it as `cluster`. Rejected: keeping the `rebuild` route for a load measured through the server, since the catalog's load scenarios measure the load as a step, which a clone root admits; removing the `rebuild` spelling from the run-record contract, which would orphan the records of 2026-11-20 to 2026-12-03, where "every record of a restore level keeps its meaning" holds for them as well. Not changed: the `rebuild` paragraph's definition, so those records read as written.
+- 2026-12-18: **Verify current GQT records only.** Omnigraph drops the Rust `branch-merge-v1` reader and supersedes the 2026-12-04 decision to retain `reset: rebuild`. A server loaded per repetition has no frozen root to verify. This removes the tree's `rebuild` entry and the paragraph “The `rebuild` reset is the level …”. It replaces “Repetition reset is a Protocol factor …” in Run spec, the clone sentences on building and stamping the root, binding the point, recording evidence and measuring setup and lease renewals, “The served surface reaches them …” in Backends, “The Environment levels are the run's …” in Adding a case and the last three sentences of Reversibility.

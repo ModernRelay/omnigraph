@@ -53,8 +53,6 @@ pub mod migrations;
 pub mod namespace;
 pub mod publisher;
 pub mod publisher_seam;
-#[cfg(feature = "test-util")]
-pub mod read_executor;
 pub mod retention;
 pub mod state;
 pub mod unattached;
@@ -302,18 +300,7 @@ pub fn is_edge_table_key(table_key: &str) -> bool {
     table_key.starts_with("edge:")
 }
 
-fn vintage_of_identity_spelling(id: &str, table_key: &str) -> Result<SystemColumns> {
-    if id == SYSTEM_COLUMNS_V3.id {
-        Ok(SYSTEM_COLUMNS_V3)
-    } else {
-        Err(OmniError::manifest_internal(format!(
-            "table '{table_key}': its system identity column is spelled '{id}', expected '{}'",
-            SYSTEM_COLUMNS_V3.id
-        )))
-    }
-}
-
-/// Resolve system column spellings from a pinned image's exact non-null Utf8 primary key.
+/// Require the current system columns on the exact pinned image.
 pub fn system_columns_at_image(image: &LanceSchema, table_key: &str) -> Result<SystemColumns> {
     let primary_key = image.unenforced_primary_key();
     let [id] = primary_key.as_slice() else {
@@ -328,17 +315,22 @@ pub fn system_columns_at_image(image: &LanceSchema, table_key: &str) -> Result<S
             "table '{table_key}': the system identity primary key must be non-null Utf8"
         )));
     }
-    let vintage = vintage_of_identity_spelling(&id.name, table_key)?;
-    if is_edge_table_key(table_key)
-        && (image.field(vintage.src).is_none() || image.field(vintage.dst).is_none())
-    {
+    if id.name != SYSTEM_COLUMNS_V3.id {
         return Err(OmniError::manifest_internal(format!(
-            "table '{table_key}': the pinned image lacks the '{}'/'{}' endpoints of its \
-             identity column's vintage",
-            vintage.src, vintage.dst
+            "table '{table_key}': its system identity column is spelled '{}', expected '{}'",
+            id.name, SYSTEM_COLUMNS_V3.id
         )));
     }
-    Ok(vintage)
+    if is_edge_table_key(table_key)
+        && (image.field(SYSTEM_COLUMNS_V3.src).is_none()
+            || image.field(SYSTEM_COLUMNS_V3.dst).is_none())
+    {
+        return Err(OmniError::manifest_internal(format!(
+            "table '{table_key}': the pinned image lacks the '{}'/'{}' endpoints",
+            SYSTEM_COLUMNS_V3.src, SYSTEM_COLUMNS_V3.dst
+        )));
+    }
+    Ok(SYSTEM_COLUMNS_V3)
 }
 
 /// A read-only view of one backing dataset pinned by a [`Snapshot`].
@@ -723,10 +715,7 @@ impl Snapshot {
                         &entry.dataset_path,
                         entry.native_dataset_branch.as_deref(),
                         entry.published_dataset_version,
-                        entry.version_metadata.e_tag(),
-                        entry.version_metadata.staged_version(),
-                        entry.version_metadata.transaction_uuid(),
-                        entry.version_metadata.last_linear_version(),
+                        &entry.version_metadata,
                         &location,
                         Some(&caches.session),
                         caches.table_wrapper.clone(),
@@ -768,7 +757,7 @@ impl Snapshot {
             entry.version_metadata.staged_version(),
             entry.version_metadata.e_tag(),
         );
-        if let Some(held) = caches.handles.derived::<T>(&key) {
+        if let Some(held) = caches.handles.derived::<T>(&key, &entry.version_metadata)? {
             return Ok(held);
         }
         let derived = Arc::new(derive(self.open_lance_dataset(type_key).await?).await?);
@@ -1297,9 +1286,7 @@ pub async fn open_dataset_entry(
     crate::instrumentation::open_pinned_dataset(
         &location,
         entry.published_dataset_version,
-        entry.version_metadata.staged_version(),
-        entry.version_metadata.transaction_uuid(),
-        entry.version_metadata.last_linear_version(),
+        &entry.version_metadata,
         session,
         crate::instrumentation::table_wrapper(),
     )

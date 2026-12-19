@@ -228,14 +228,31 @@ fn valid_minimal_config() {
 #[test]
 fn unknown_field_rejection() {
     let dir = fixture();
-    fs::write(
-        dir.path().join(CLUSTER_CONFIG_FILE),
-        "version: 1\ngraphs: {}\nwat: true\n",
-    )
-    .unwrap();
-    let out = validate_config_dir(dir.path());
-    assert!(!out.ok);
-    assert!(out.diagnostics[0].message.contains("unknown field"));
+    for (field, extra) in [
+        ("wat", "wat: true"),
+        (
+            "provider",
+            "providers:\n  embedding:\n    default:\n      provider: mock",
+        ),
+    ] {
+        fs::write(
+            dir.path().join(CLUSTER_CONFIG_FILE),
+            format!("version: 1\ngraphs: {{}}\n{extra}\n"),
+        )
+        .unwrap();
+        let out = validate_config_dir(dir.path());
+        assert!(!out.ok);
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "invalid_cluster_yaml"
+                    && diagnostic
+                        .message
+                        .contains(&format!("unknown field `{field}`"))),
+            "{:?}",
+            out.diagnostics
+        );
+    }
 }
 
 #[test]
@@ -4547,13 +4564,8 @@ async fn serving_snapshot_refuses_missing_embedding_provider_metadata() {
     assert!(
         err.iter()
             .any(|diagnostic| diagnostic.code == "invalid_state"
-                && diagnostic.message.contains("provider binding")),
-        "{err:?}"
-    );
-    assert!(
-        err.iter()
-            .any(|diagnostic| diagnostic.code == "invalid_state"
-                && diagnostic.message.contains("provider binding")),
+                && diagnostic.message.contains("provider binding")
+                && diagnostic.message.contains("trusted copy")),
         "{err:?}"
     );
 }
@@ -4581,7 +4593,7 @@ async fn serving_snapshot_refuses_tampered_blob_and_broken_bindings() {
     // ...and break the policy bindings: a second bundle bound to the graph,
     // one bundle bound to both kinds of scope (both refused by `cluster
     // validate` in a config, and by every reader in a ledger), and stripped
-    // bindings (pre-5A ledger).
+    // bindings.
     let original = fs::read_to_string(dir.path().join(CLUSTER_STATE_FILE)).unwrap();
     let tampered = |edit: &dyn Fn(&mut serde_json::Value)| {
         let mut state: serde_json::Value = serde_json::from_str(&original).unwrap();
@@ -4616,7 +4628,7 @@ async fn serving_snapshot_refuses_tampered_blob_and_broken_bindings() {
                     .remove("applies_to");
             },
             "invalid_state",
-            "policy bindings",
+            "policy bindings. Restore the cluster ledger from a trusted copy",
         ),
     ];
     for (edit, code, said) in edits {

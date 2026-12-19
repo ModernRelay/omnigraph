@@ -55,7 +55,6 @@ m.number: String
 --- expect plan
 scan Matter as $m: filter reads [m.number]
 
---- expect same as v1
 
 --- query
 set engine = v2;
@@ -101,7 +100,6 @@ p.pid: String
 --- expect plan
 scan Matter as $m: filter reads [m.number]
 
---- expect same as v1
 
 --- query
 set engine = v2;

@@ -159,10 +159,10 @@ impl CaseErrorCode {
                 "an expect mode is ok, unordered, ordered, error: <needle>, affected: nodes=<N> edges=<M> or outcome: <word>"
             }
             CaseErrorCode::ExpectModeForStep => {
-                "an expect mode fits its step: rows modes on a read, `ok`, `error:` and `affected:` on a write, `outcome:` on a merge, `shape`, `plan` and `same as v1` on a read's rows expect"
+                "an expect mode fits its step: rows modes on a read, `ok`, `error:` and `affected:` on a write, `outcome:` on a merge, `shape` and `plan` on a read's rows expect"
             }
             CaseErrorCode::ExpectWithoutStep => {
-                "every `--- expect` follows the step it completes, and `shape`, `plan` and `same as v1` follow the expect they extend"
+                "every `--- expect` follows the step it completes, and `shape` and `plan` follow the expect they extend"
             }
             CaseErrorCode::MissingExpect => "every step is followed by its `--- expect` section",
             CaseErrorCode::MissingShape => {

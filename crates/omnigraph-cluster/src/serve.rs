@@ -106,7 +106,7 @@ impl RootBoundServingSnapshot {
         &self.canonical_root
     }
 
-    /// Discard the root binding and return the legacy snapshot projection.
+    /// Discard the root binding and return the serving snapshot.
     pub fn into_snapshot(self) -> ServingSnapshot {
         self.snapshot
     }
@@ -808,7 +808,7 @@ async fn read_snapshot_impl(
             diagnostics.push(Diagnostic::error(
                 "embedding_provider_profile_missing",
                 address.clone(),
-                "no applied embedding provider profile recorded; re-run `cluster apply` to backfill",
+                "no applied embedding provider profile recorded. Restore the cluster ledger from a trusted copy.",
             ));
             continue;
         };
@@ -859,7 +859,7 @@ async fn read_snapshot_impl(
                                         "embedding_provider_missing",
                                         address.clone(),
                                         format!(
-                                            "graph references `{provider_address}`, but no applied embedding provider profile is available; re-run `cluster apply`"
+                                            "graph references `{provider_address}`, but no applied embedding provider profile is available. Restore the cluster ledger from a trusted copy."
                                         ),
                                     ));
                                     None

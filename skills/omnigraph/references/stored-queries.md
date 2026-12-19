@@ -60,8 +60,11 @@ omnigraph queries list --target prod --graph dev --json # a server's GET /graphs
 | `GET /graphs/{graph_id}/queries` | `read` | Typed tool catalog of the served queries. Graph-wide (branch-independent; `read` authorized against `main`). |
 | `POST /graphs/{graph_id}/queries/{query_name}` | `invoke_query` (+ `change` for a stored mutation) | Invoke a named query. The server supplies the `.gq` source. A stored mutation cannot target a `snapshot` (`400`). |
 
-The JSON body accepts `params`, `expect_mutation` and either `branch`
-(default `main`, also the write target) or `snapshot` (reads only).
+Send a JSON body with `expect_mutation` even for parameterless calls.
+Use `false` for a read or `true` for a mutation, including conditional writes.
+Missing or mismatched intent returns `400` before execution. The CLI and MCP
+set this field from the verb. Optional inputs are `params` and either
+`branch` (default `main`, also the write target) or `snapshot` (reads only).
 Unknown fields, URL parameters and undeclared names inside `params`
 return `400`. Omit a nullable parameter to bind null.
 Branch/snapshot access stays enforced by the inner `read`/`change`

@@ -580,7 +580,14 @@ async fn test_init_creates_manifest_and_sub_tables() {
 
 #[tokio::test]
 async fn exact_genesis_probe_rejects_another_initialization_attempt() {
-    assert!(GenesisManifestAttempt::mint(omnigraph_compiler::SYSTEM_COLUMNS_LEGACY).is_err());
+    assert!(
+        GenesisManifestAttempt::mint(omnigraph_compiler::SystemColumns {
+            id: "id",
+            src: "src",
+            dst: "dst",
+        })
+        .is_err()
+    );
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let catalog = build_test_catalog();
@@ -875,6 +882,11 @@ async fn metadata_only_rename_preserves_identity_path_and_table_version() {
         before.published_dataset_version
     );
     assert_eq!(renamed.entity_count, before.entity_count);
+
+    assert!(renamed.same_physical_version(&before));
+    let mut incomplete = before.clone();
+    incomplete.version_metadata = incomplete.version_metadata.with_last_linear_version(None);
+    assert!(!renamed.same_physical_version(&incomplete));
 
     let stale_binding = HashMap::from([(
         before.identity,

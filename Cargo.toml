@@ -9,7 +9,6 @@ members = [
     "crates/omnigraph-catalog",
     "crates/omnigraph-planner",
     "crates/omnigraph",
-    "crates/omnigraph-reference-engine",
     "crates/omnigraph-cli",
     "crates/omnigraph-config",
     "crates/omnigraph-api-types",

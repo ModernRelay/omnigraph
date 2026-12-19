@@ -4041,7 +4041,7 @@ mod log_filter_tests {
                         super::api::HTTP_API_CONTRACT,
                     )
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from("{}"))
+                    .body(axum::body::Body::from(r#"{"expect_mutation":false}"#))
                     .unwrap(),
             )
             .await

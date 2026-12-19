@@ -65,9 +65,7 @@ impl DatasetEntry {
             && self.dataset_path == other.dataset_path
             && self.published_dataset_version == other.published_dataset_version
             && self.native_dataset_branch == other.native_dataset_branch
-            && self
-                .version_metadata
-                .same_read_witness(&other.version_metadata)
+            && self.version_metadata == other.version_metadata
     }
 }
 

@@ -202,7 +202,6 @@ one of its parts. The refusal names every such part.
 | `--- concurrent scripted` | no | yes | no |
 | `--- seam` | no | yes | no |
 | `--- expect plan` on a query or `load csv` step | yes | yes | no |
-| `--- expect same as v1` | yes | accepted, not compared | no |
 | `--- expect requests` | no | yes | no |
 | Queries that use a search function | yes | yes | no |
 | `--- csv` sections, and a `load csv` source that is not a URI | yes | yes | no |
@@ -369,20 +368,19 @@ failed restart or optimize fails the step by itself.
 An `ok` on a `branch merge` also passes when there was nothing to merge. Use
 `outcome:` to state which merge happened.
 
-Four more sections add to a step's expectation. They follow it in this order:
+Three sections can extend a step's expectation in this order.
 
 | Section | Follows |
 |---|---|
 | `--- expect shape` | a rows expectation, directly |
 | `--- expect plan` | the shape of a query declaration, or the successful expectation of a mutation, a `load csv` or a `branch merge`, directly |
-| `--- expect same as v1` | the shape or the plan of a query declaration, directly |
 | `--- expect requests` | any step outside a loop, except a concurrent block |
 
 A `--- bind commit` section comes after the plan.
 
 | Step | Modes it accepts | Added sections |
 |---|---|---|
-| Query declaration | `unordered`, `ordered`, `error:` | `shape` required with rows; `plan`; `same as v1` |
+| Query declaration | `unordered`, `ordered`, `error:` | `shape` required with rows, optional `plan` |
 | `branch list` | `unordered`, `ordered`, `error:` | `shape` required with rows; its one line is `name: String` |
 | `branch diff`, `branch merge-base`, `branch merge … dry run` | `unordered`, `ordered`, `error:` | `shape` refused |
 | `show` | `unordered`, `ordered` | `shape` not needed |
@@ -523,14 +521,6 @@ A `<table>`, `<node>` or `<edge>` is written `node:Person` or `edge:Knows`. A
 or the start of a class followed by `*`. Each pattern appears once. See
 [Request expectations](README.md#request-expectations).
 
-### Comparison with engine v1
-
-`--- expect same as v1` has no body. It runs the query again on the frozen
-engine v1 and compares the rows with the same mode word. The step also fails if
-v1 cannot run the query. That includes `return distinct`, `count(distinct …)`
-and `$e.@type`. See
-[Reference comparison](README.md#reference-comparison).
-
 ## Commit bindings
 
 `--- bind commit $<name>` gives a name to the commit a write produced.
@@ -614,8 +604,7 @@ failure ends the case.
 4. `--- expect shape`: the number of columns, then the name, type and null cells
    of each.
 5. The rows.
-6. `--- expect same as v1`.
-7. `--- expect requests`.
+6. `--- expect requests`.
 
 Before the rows, the runner also checks that the compiler, the plan and the
 result agree on the name, type and null cells of every column. The case writes
@@ -732,8 +721,8 @@ mistake there shows when the case runs.
 | Branches in `--- branches` | 10000 |
 | Generated rows | [Generated fixtures](README.md#generated-fixtures-and-loads) |
 
-The format has a version, which `--version` prints. The file
-`crates/omnigraph-gqt-core/tests/grammar/v1.txt` pins the output of `--grammar`.
+`--version` reports [format 2](README.md#updating-cases-to-format-2).
+`crates/omnigraph-gqt-core/tests/grammar/v2.txt` pins the output of `--grammar`.
 A change that breaks existing cases gets a new version.
 
 ## A longer example

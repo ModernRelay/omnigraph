@@ -100,14 +100,6 @@ impl NodeType {
                 == Some(crate::types::PropIndexKind::FullText)
     }
 
-    /// Backward-compatible accessor: returns the first (and typically only) key property name.
-    pub fn key_property(&self) -> Option<&str> {
-        self.key
-            .as_ref()
-            .and_then(|v| v.first())
-            .map(|s| s.as_str())
-    }
-
     /// The fields `return { $p }` projects: the identity column and the declared
     /// properties except `Blob` (T24) and `Vector`. Keyed on declared types: the
     /// engine rewrites Blob columns to their storage field before executing.
@@ -130,8 +122,8 @@ impl NodeType {
     }
 
     /// [`Self::node_object_fields`] with the member name each field takes in
-    /// the projected object: the identity is the meta-field `@id` on every
-    /// vintage (RFC 0040), a declared property keeps its own name.
+    /// the projected object. The identity is `@id` and each declared property
+    /// keeps its own name.
     pub fn node_object_members(&self) -> impl Iterator<Item = (&str, &Arc<Field>)> {
         self.node_object_fields().enumerate().map(|(index, field)| {
             let member = if index == 0 && !self.properties.contains_key(field.name().as_str()) {
@@ -357,9 +349,7 @@ fn bound_to_literal(b: &ConstraintBound) -> LiteralValue {
     }
 }
 
-/// Builds a catalog from `.pg` source. Source-only catalogs bind to no stored
-/// graph, so they carry the current system column spellings; a stored graph's
-/// own spellings come from `build_catalog_from_ir`.
+/// Builds an unbound catalog from `.pg` source.
 pub fn build_catalog(schema: &SchemaFile) -> Result<Catalog> {
     let system_columns = schema_ir::SYSTEM_COLUMNS_V3;
     let mut node_types = HashMap::new();
@@ -585,7 +575,7 @@ pub fn build_catalog(schema: &SchemaFile) -> Result<Catalog> {
 /// mints or derives an identity from a name.
 pub fn build_catalog_from_ir(ir: &schema_ir::SchemaIR) -> Result<Catalog> {
     schema_ir::validate_schema_ir(ir)?;
-    let system_columns = ir.system_columns();
+    let system_columns = schema_ir::SYSTEM_COLUMNS_V3;
 
     let interfaces = ir
         .interfaces

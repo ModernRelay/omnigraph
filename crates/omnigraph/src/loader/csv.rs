@@ -17,13 +17,12 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::csv::ReaderBuilder;
 use datafusion::arrow::csv::reader::Format;
-use omnigraph_compiler::SystemColumns;
-use omnigraph_compiler::catalog::{Catalog, EdgeType, NodeType};
+use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::query::ast::{LoadStmt, LoadTarget};
 use omnigraph_compiler::types::{PropType, ScalarType};
 
 use super::{
-    LoadMode, canonical_key_id, edge_key_columns, generate_id, parse_date32_literal,
+    LoadMode, canonical_key_id, generate_id, key_columns, parse_date32_literal,
     parse_date64_literal,
 };
 use crate::db::Omnigraph;
@@ -1199,31 +1198,34 @@ impl CsvTyping<'_> {
         normalized
             .into_iter()
             .map(|normalized| {
-                let ids = match self.target {
-                    LoadTarget::Node(name) => node_ids(
-                        &self.catalog.node_types[name],
-                        self.arrow_schema,
-                        &normalized.properties,
-                        normalized.rows,
-                        normalized.first_record,
-                    ),
-                    LoadTarget::Edge(name) => edge_ids(
-                        &self.catalog.edge_types[name],
-                        self.arrow_schema,
-                        &normalized.endpoints[0],
-                        &normalized.endpoints[1],
-                        &normalized.properties,
-                        self.catalog.system_columns,
-                        normalized.rows,
-                        normalized.first_record,
-                    ),
-                }
-                .map_err(|(row, error)| failed(ids_step, normalized.first_record + row, *error))?;
+                let key = match self.target {
+                    LoadTarget::Node(name) => &self.catalog.node_types[name].key,
+                    LoadTarget::Edge(name) => &self.catalog.edge_types[name].key,
+                };
                 let mut columns: Vec<ArrayRef> =
                     Vec::with_capacity(self.arrow_schema.fields().len());
-                columns.push(Arc::new(StringArray::from(ids)));
                 columns.extend(normalized.endpoints);
                 columns.extend(normalized.properties);
+                let keys = key_columns(key.as_deref(), self.arrow_schema, &columns)
+                    .map_err(|error| failed(ids_step, normalized.first_record, error))?;
+                let ids = (0..normalized.rows)
+                    .map(|row| {
+                        let Some(keys) = &keys else {
+                            return Ok(generate_id());
+                        };
+                        let record = normalized.first_record + row;
+                        let id = canonical_key_id(keys, row)
+                            .map_err(|error| failed(ids_step, record, error))?;
+                        id.ok_or_else(|| {
+                            let error = OmniError::manifest(format!(
+                                "load csv into {}: record {record} is missing a non-null @key value",
+                                self.table_key,
+                            ));
+                            failed(ids_step, record, error)
+                        })
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                columns.insert(0, Arc::new(StringArray::from(ids)));
                 RecordBatch::try_new(Arc::clone(self.arrow_schema), columns).map_err(|error| {
                     failed(
                         ids_step,
@@ -1559,96 +1561,6 @@ fn convert_property(
             ));
         }
     })
-}
-
-/// Node ids as the strict JSONL route derives them: the canonical rendering
-/// of the `@key` columns, or a generated id for an unkeyed type.
-fn node_ids(
-    node_type: &NodeType,
-    schema: &SchemaRef,
-    property_columns: &[ArrayRef],
-    rows: usize,
-    first_record: usize,
-) -> std::result::Result<Vec<String>, (usize, Box<OmniError>)> {
-    let key_columns = node_type
-        .key
-        .as_ref()
-        .map(|properties| {
-            properties
-                .iter()
-                .map(|property| {
-                    let schema_index = schema.index_of(property).map_err(|_| {
-                        OmniError::manifest_internal(format!(
-                            "@key property '{property}' is missing from node {} strict schema",
-                            node_type.name
-                        ))
-                    })?;
-                    property_columns
-                        .get(schema_index.saturating_sub(1))
-                        .cloned()
-                        .ok_or_else(|| {
-                            OmniError::manifest_internal(format!(
-                                "@key property '{property}' has an invalid strict schema position"
-                            ))
-                        })
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()
-        .map_err(|error| (0, Box::new(error)))?;
-    let id = |row: usize| -> Result<String> {
-        match &key_columns {
-            Some(key_columns) => canonical_key_id(key_columns, row)?.ok_or_else(|| {
-                OmniError::manifest(format!(
-                    "load csv into node:{}: record {} is missing a non-null @key value",
-                    node_type.name,
-                    first_record + row
-                ))
-            }),
-            None => Ok(generate_id()),
-        }
-    };
-    (0..rows)
-        .map(|row| id(row).map_err(|error| (row, Box::new(error))))
-        .collect()
-}
-
-/// Edge ids as the strict JSONL route derives them, through the shared
-/// `@key` column resolution over the endpoints and properties.
-fn edge_ids(
-    edge_type: &EdgeType,
-    schema: &SchemaRef,
-    src_column: &ArrayRef,
-    dst_column: &ArrayRef,
-    property_columns: &[ArrayRef],
-    system_columns: SystemColumns,
-    rows: usize,
-    first_record: usize,
-) -> std::result::Result<Vec<String>, (usize, Box<OmniError>)> {
-    let key_columns = edge_key_columns(
-        edge_type,
-        schema,
-        src_column,
-        dst_column,
-        property_columns,
-        system_columns,
-    )
-    .map_err(|error| (0, Box::new(error)))?;
-    let id = |row: usize| -> Result<String> {
-        match &key_columns {
-            Some(key_columns) => canonical_key_id(key_columns, row)?.ok_or_else(|| {
-                OmniError::manifest(format!(
-                    "load csv into edge:{}: record {} is missing a non-null @key value",
-                    edge_type.name,
-                    first_record + row
-                ))
-            }),
-            None => Ok(generate_id()),
-        }
-    };
-    (0..rows)
-        .map(|row| id(row).map_err(|error| (row, Box::new(error))))
-        .collect()
 }
 
 #[cfg(test)]

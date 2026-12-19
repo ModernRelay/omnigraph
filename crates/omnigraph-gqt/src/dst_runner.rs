@@ -60,8 +60,7 @@ struct Observations {
     lifecycle: Option<[std::sync::Arc<std::sync::atomic::AtomicU64>; 2]>,
 }
 
-/// Whether this task runs under the DST runner, whose replay evidence and
-/// seam crossings a second, unrecorded query would perturb.
+/// Whether the DST runner is recording this task.
 pub(crate) fn active() -> bool {
     #[cfg(tokio_unstable)]
     {

@@ -92,7 +92,9 @@ does not require the HTTP contract header. See the
 
 Graph request bodies and branch selectors reject unknown fields. Close
 JSON request types and URL selector types with Serde's `deny_unknown_fields`.
-Stored invocations also check `params` against the selected declaration.
+Both stored invocation routes require a JSON body with `expect_mutation`.
+Check the asserted kind and `params` against the selected declaration before
+execution. CLI and MCP derive the boolean from the caller's verb.
 The server rejects misplaced URL parameters before it dispatches a JSON
 operation. See [request fields](../user/operations/server.md#request-fields).
 
@@ -104,7 +106,15 @@ Clients that sent extra keys must also remove them.
 An older server can ignore a new request field under the same HTTP contract.
 When ignoring it would turn validation into a write, use a separate route
 that the older server refuses. The [load check routes](ingestion.md#load-checks)
-enforce validation independently of the legacy `check` flag.
+always select validation. HTTP load routes reject a `check` field or parameter.
+The MCP `load` tool selects the same operation with its `check` argument.
+
+Read responses include `columns` in projection order, even when all values of
+a column are null. Schema responses include `system_columns` and
+`catalogue_source`. Commit receipts require both `kind` and `published`.
+Only `kind: published` sets `published` to true. Only `kind: unattached`
+carries a nonempty `root_commit_id`. Treat contradictory receipts after a
+write as an unknown outcome and never replay the request automatically.
 
 On fresh v20 graphs, a fork or merge that needs a released historical snapshot returns HTTP 410 with `code: snapshot_released` and `action: fix`. Other commit-specific branch-start refusals return HTTP 409 with their structured reason. A missing pin alone cannot prove a release.
 

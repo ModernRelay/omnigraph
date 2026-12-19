@@ -532,8 +532,8 @@ pub struct TableCollectionPlan {
     pub published_set: BTreeSet<u64>,
     /// Members of the published set a retained `__manifest` version pins.
     pub roots: BTreeSet<u64>,
-    /// Linear versions a retained `__manifest` version pins, and the linear
-    /// twins of staged pins whose proven copy the RFC 0067 reaper reclaimed.
+    /// Linear registrations a retained `__manifest` version pins, native
+    /// table tags, and the permanent last linear version.
     pub linear_roots: BTreeSet<u64>,
     /// Paths under the location every root references, relative to it.
     pub marked_paths: BTreeSet<String>,
@@ -562,8 +562,7 @@ pub struct TableCollectionPlan {
     /// The sizes the location's listing gave for the paths the run deletes,
     /// an orphan `_indices/<uuid>` directory as the sum of its files.
     listed_sizes: BTreeMap<String, u64>,
-    /// Linear versions above the last linear version (above the newest pin
-    /// any registration names while none is recorded).
+    /// Linear versions above the last registered linear version.
     pub foreign_versions: Vec<u64>,
     /// A root the listing does not show, or a trace that did not finish.
     pub errors: Vec<String>,
@@ -1398,21 +1397,60 @@ fn retained_by_position(
     })
 }
 
-/// Per table location, the staged pins as `(staged version, linear twin)`
-/// and the linear pins, over every retained `__manifest` version.
-type PinRoots = HashMap<String, (BTreeSet<(u64, u64)>, BTreeSet<u64>)>;
+/// Physical versions named by graph registrations at one table location.
+#[derive(Default)]
+struct TablePins {
+    detached: BTreeMap<u64, String>,
+    linear: BTreeSet<u64>,
+}
+
+impl TablePins {
+    fn record(&mut self, entry: &DatasetEntry) -> Result<()> {
+        let metadata = &entry.version_metadata;
+        let version = metadata.pinned_version(entry.published_dataset_version)?;
+        if let Some(uuid) = metadata.transaction_uuid() {
+            let recorded = self
+                .detached
+                .entry(version)
+                .or_insert_with(|| uuid.to_owned());
+            if recorded != uuid {
+                return Err(OmniError::manifest_internal(format!(
+                    "conflicting transactions for detached version {version} of {}",
+                    entry.dataset_path
+                )));
+            }
+        } else {
+            self.linear.insert(version);
+        }
+        Ok(())
+    }
+
+    fn check_transaction(&self, version: u64, uuid: &str) -> Result<()> {
+        if self
+            .detached
+            .get(&version)
+            .is_some_and(|expected| expected != uuid)
+        {
+            return Err(OmniError::manifest_internal(format!(
+                "detached version {version} does not match its registered transaction"
+            )));
+        }
+        Ok(())
+    }
+}
+
+type PinRoots = HashMap<String, TablePins>;
 
 /// Per table location, its `(type key, full path, native table branch)`.
 type TableLocations = BTreeMap<String, (String, String, Option<String>)>;
 
-/// Record the pins of one retained `__manifest` version: a staged pin as
-/// `(staged version, linear twin)`, a linear pin as its version.
+/// Record every physical pin of one retained `__manifest` version.
 fn record_roots(
     db: &Omnigraph,
     snapshot: &CatalogSnapshot,
     roots: &mut PinRoots,
     tables: &mut TableLocations,
-) {
+) -> Result<()> {
     for entry in snapshot.datasets() {
         let full_path = format!("{}/{}", db.root_uri(), entry.dataset_path);
         let location = table_location(&full_path, entry.native_dataset_branch.as_deref());
@@ -1423,16 +1461,9 @@ fn record_roots(
                 entry.native_dataset_branch.clone(),
             )
         });
-        let slot = roots.entry(location).or_default();
-        match entry.version_metadata.staged_version() {
-            Some(staged) => {
-                slot.0.insert((staged, entry.published_dataset_version));
-            }
-            None => {
-                slot.1.insert(entry.published_dataset_version);
-            }
-        }
+        roots.entry(location).or_default().record(entry)?;
     }
+    Ok(())
 }
 
 /// The ids of the recorded chain ancestors of `id`, nearest first: the walk
@@ -1718,7 +1749,7 @@ pub(crate) async fn plan_collection(
                     report
                         .protected_manifest_branches
                         .extend(fork_point.dataset.manifest().branch.iter().cloned());
-                    record_roots(db, &fork_point.snapshot, &mut roots, &mut tables);
+                    record_roots(db, &fork_point.snapshot, &mut roots, &mut tables)?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -1779,12 +1810,12 @@ pub(crate) async fn plan_collection(
         captured_lineages.push((branch.clone(), graph.clone(), effective_head));
         for version in &retained {
             if *version == head_version {
-                record_roots(db, &snapshot, &mut roots, &mut tables);
+                record_roots(db, &snapshot, &mut roots, &mut tables)?;
                 continue;
             }
             let pinned = opened.snapshot_at(*version).await?;
             report.cost.manifest_snapshots += 1;
-            record_roots(db, &pinned, &mut roots, &mut tables);
+            record_roots(db, &pinned, &mut roots, &mut tables)?;
         }
         views.push(BranchView {
             branch: branch.clone(),
@@ -1821,7 +1852,7 @@ pub(crate) async fn plan_collection(
                         .protected_manifest_branches
                         .extend(tag.branch.iter().cloned());
                     let snapshot = candidate.snapshot(db.root_uri(), &db.control_session())?;
-                    record_roots(db, &snapshot, &mut roots, &mut tables);
+                    record_roots(db, &snapshot, &mut roots, &mut tables)?;
                 }
             }
             continue;
@@ -1845,7 +1876,7 @@ pub(crate) async fn plan_collection(
                         .protected_manifest_branches
                         .extend(tag.branch.iter().cloned());
                     let snapshot = candidate.snapshot(db.root_uri(), &db.control_session())?;
-                    record_roots(db, &snapshot, &mut roots, &mut tables);
+                    record_roots(db, &snapshot, &mut roots, &mut tables)?;
                     report.retained_unattached_tags.push(record);
                 }
             }
@@ -1902,7 +1933,7 @@ pub(crate) async fn plan_collection(
             .protected_manifest_branches
             .extend(tag.branch.iter().cloned());
         report.cost.manifest_snapshots += 1;
-        record_roots(db, &pinned.snapshot, &mut roots, &mut tables);
+        record_roots(db, &pinned.snapshot, &mut roots, &mut tables)?;
         let branch = tag
             .branch
             .as_deref()
@@ -1938,7 +1969,7 @@ pub(crate) async fn plan_collection(
                 &candidate.snapshot(db.root_uri(), &db.control_session())?,
                 &mut roots,
                 &mut tables,
-            );
+            )?;
             report.retained_unattached_tags.push(record);
         }
     }
@@ -1964,7 +1995,7 @@ pub(crate) async fn plan_collection(
             .protected_manifest_branches
             .extend(pinned.dataset.manifest().branch.iter().cloned());
         report.cost.manifest_snapshots += 1;
-        record_roots(db, &pinned.snapshot, &mut roots, &mut tables);
+        record_roots(db, &pinned.snapshot, &mut roots, &mut tables)?;
     }
     fail(&CLEANUP_COLLECTOR_POST_SNAPSHOT)?;
 
@@ -1976,14 +2007,12 @@ pub(crate) async fn plan_collection(
             ..Default::default()
         };
         let table_rows = rows.remove(&location).unwrap_or_default();
-        let (detached_roots, linear_roots) = roots.remove(&location).unwrap_or_default();
         if let Err(error) = trace_table(
             db,
             &mut plan,
             table_branch.as_deref(),
             &table_rows,
-            &detached_roots,
-            &linear_roots,
+            roots.remove(&location).unwrap_or_default(),
             &mut views,
             &registry,
             &mut table_tags,
@@ -2110,8 +2139,7 @@ async fn trace_table(
     plan: &mut TableCollectionPlan,
     table_branch: Option<&str>,
     rows: &[DatasetEntry],
-    detached_roots: &BTreeSet<(u64, u64)>,
-    linear_roots: &BTreeSet<u64>,
+    mut pins: TablePins,
     views: &mut [BranchView],
     registry: &CollectorBranch,
     table_tags: &mut HashMap<String, TableTagInventory>,
@@ -2148,13 +2176,12 @@ async fn trace_table(
         .iter()
         .filter_map(|entry| entry.version_metadata.last_linear_version())
         .max();
-    resolve_roots(
-        plan,
-        &present,
-        &linear_present,
-        detached_roots,
-        linear_roots,
-    );
+    resolve_roots(plan, &pins);
+    // Historical registrations prove which manifests are ours to sweep.
+    // Only the retained registrations above are roots.
+    for row in rows {
+        pins.record(row)?;
+    }
     for tag in table_tags[&plan.full_path].tags.values() {
         if tag.branch != handle.dataset().manifest().branch {
             continue;
@@ -2181,7 +2208,7 @@ async fn trace_table(
     }
     let mut traced = Traced::default();
     let (published, chain_order) =
-        discover_published(db, plan, rows, &present, &mut traced, cost).await?;
+        discover_published(db, plan, rows, &pins, &present, &mut traced, cost).await?;
     plan.published_set = published.clone();
     let untraced_roots = plan
         .roots
@@ -2197,6 +2224,9 @@ async fn trace_table(
             continue;
         };
         cost.table_opens += 1;
+        if pins.detached.contains_key(&root) {
+            pins.check_transaction(root, &db.storage().transaction_identity(&handle)?.uuid)?;
+        }
         trace_root(plan, &handle, cost).await?;
     }
     let outside = judge_outside(
@@ -2204,14 +2234,17 @@ async fn trace_table(
         plan,
         &present,
         &published,
-        rows,
+        &pins.linear,
         views,
         &post_inventory_live,
         cost,
     )
     .await?;
     plan_sweep(db, plan, &chain_order, &outside, traced, cost).await?;
-    plan.foreign_versions = foreign_versions(rows, &linear_present, plan.last_linear_version);
+    plan.foreign_versions = linear_present
+        .into_iter()
+        .filter(|version| *version > plan.last_linear_version.unwrap_or(0))
+        .collect();
     plan_orphans(handle.dataset(), plan, store_now, cost).await?;
     Ok(())
 }
@@ -2375,6 +2408,7 @@ async fn discover_published(
     db: &Omnigraph,
     plan: &mut TableCollectionPlan,
     rows: &[DatasetEntry],
+    pins: &TablePins,
     present: &BTreeMap<u64, u64>,
     traced: &mut Traced,
     cost: &mut CollectorCost,
@@ -2393,6 +2427,8 @@ async fn discover_published(
                 published.remove(&version);
                 break;
             };
+            let link = db.storage().transaction_identity(&handle)?;
+            pins.check_transaction(version, &link.uuid)?;
             walk.push(version);
             cost.table_opens += 1;
             if plan.roots.contains(&version) {
@@ -2403,7 +2439,6 @@ async fn discover_published(
                 traced.swept_paths.extend(paths);
             }
             traced.versions.insert(version);
-            let link = db.storage().transaction_identity(&handle)?;
             if !link.base_is_detached() {
                 break;
             }
@@ -2414,30 +2449,20 @@ async fn discover_published(
     Ok((published, order))
 }
 
-/// Roots against the listing: a staged pin by its copy, or by its linear
-/// twin once the RFC 0067 reaper reclaimed the copy; a linear pin by its
-/// version. A pin the listing shows nowhere is an error of the table.
-fn resolve_roots(
-    plan: &mut TableCollectionPlan,
-    present: &BTreeMap<u64, u64>,
-    linear_present: &BTreeSet<u64>,
-    detached_roots: &BTreeSet<(u64, u64)>,
-    linear_roots: &BTreeSet<u64>,
-) {
-    for (root, twin) in detached_roots {
-        if present.contains_key(root) {
+/// A matching logical counter in the linear listing says nothing about
+/// the physical manifest of a detached pin.
+fn resolve_roots(plan: &mut TableCollectionPlan, pins: &TablePins) {
+    for root in pins.detached.keys() {
+        if plan.present_manifests.contains(root) {
             plan.roots.insert(*root);
-        } else if linear_present.contains(twin) {
-            plan.linear_roots.insert(*twin);
         } else {
             plan.errors.push(format!(
-                "detached version {root}, pinned by a retained `__manifest` version, is absent \
-                 from the listing and so is its linear twin {twin}"
+                "detached version {root}, pinned by a retained `__manifest` version, is absent from the listing"
             ));
         }
     }
-    for root in linear_roots {
-        if linear_present.contains(root) {
+    for root in &pins.linear {
+        if plan.linear_present.contains(root) {
             plan.linear_roots.insert(*root);
         } else {
             plan.errors.push(format!(
@@ -2466,16 +2491,6 @@ impl Outside {
     }
 }
 
-/// Whether a linear version the retained `__manifest` versions do not pin is
-/// swept: below the recorded last linear version and named by a registration
-/// (a v10 pin's linear twin, or a pin from before detached commits).
-fn linear_swept(plan: &TableCollectionPlan, rows: &[DatasetEntry], version: u64) -> bool {
-    plan.last_linear_version.is_some_and(|last| version < last)
-        && rows
-            .iter()
-            .any(|entry| entry.published_dataset_version == version)
-}
-
 /// The kept manifests outside the published set, the frozen linear versions
 /// and the unpublished staging, with each staging's verdict; the linear
 /// versions the run sweeps are recorded on the plan instead.
@@ -2485,7 +2500,7 @@ async fn judge_outside(
     plan: &mut TableCollectionPlan,
     present: &BTreeMap<u64, u64>,
     published: &BTreeSet<u64>,
-    rows: &[DatasetEntry],
+    registered_linear: &BTreeSet<u64>,
     views: &mut [BranchView],
     post_inventory_live: &BTreeSet<String>,
     cost: &mut CollectorCost,
@@ -2499,7 +2514,9 @@ async fn judge_outside(
         if plan.linear_roots.contains(version) {
             continue;
         }
-        if linear_swept(plan, rows, *version) {
+        if plan.last_linear_version.is_some_and(|last| *version < last)
+            && registered_linear.contains(version)
+        {
             plan.linear_sweep.push(*version);
             continue;
         }
@@ -2783,26 +2800,6 @@ async fn plan_sweep(
         })
         .collect();
     Ok(())
-}
-
-/// Linear versions above the last linear version, or above the newest pin any
-/// registration names while none is recorded.
-fn foreign_versions(
-    rows: &[DatasetEntry],
-    linear_present: &BTreeSet<u64>,
-    last_linear_version: Option<u64>,
-) -> Vec<u64> {
-    let floor = last_linear_version.unwrap_or_else(|| {
-        rows.iter()
-            .map(|entry| entry.published_dataset_version)
-            .max()
-            .unwrap_or(0)
-    });
-    linear_present
-        .iter()
-        .copied()
-        .filter(|version| *version > floor)
-        .collect()
 }
 
 /// Every path under the location a manifest references, relative to it.

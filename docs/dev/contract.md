@@ -496,7 +496,10 @@ Full rules: [queries](../user/queries/index.md),
 4. `write:4` A revert publishes the inverse of one commit or one merge as a
    new commit, and leaves every other change in place. It is refused where a
    later commit depends on what it would undo `G8`.
-5. `write:5` Every load names a mode. `append` refuses an existing id.
+5. `write:5` Every load names a mode. All JSON loads refuse duplicate members,
+   unknown fields and values of the wrong type, even on nullable properties.
+   A supplied id on a keyed type must match its complete derived id exactly.
+   Edge endpoints use those same ids. `append` refuses an existing id.
    `replace` writes complete rows by id. `upsert` requires a declared key
    and follows `write:2` independently for every record. Missing CSV
    columns are omitted properties. A present empty cell supplies null.

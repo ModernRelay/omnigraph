@@ -119,7 +119,6 @@ pub(crate) fn kind(cli: &Cli) -> Option<CommandKind> {
         | Command::Init(_)
         | Command::Optimize(_)
         | Command::Index { .. }
-        | Command::RebuildFullTextIndexes(_)
         | Command::Cleanup(_)
         | Command::Lint(_)
         | Command::Cluster { .. }

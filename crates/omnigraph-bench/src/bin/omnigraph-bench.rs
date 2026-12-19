@@ -3,7 +3,7 @@ mod bench_cli;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -28,8 +28,8 @@ use omnigraph_bench::registered_fixture::{
     stage_registered_fixture_binding, verify_registered_fixture,
 };
 use omnigraph_bench::{
-    Diagnostic, NotFinishedRun, PLAN_FORMAT_VERSION, RUNNER_OUTPUT_VERSION, ResolvedRun,
-    ResolvedSuite, RunExecution, RunOptions, RunnerError, ValidatedCase, ValidationOutcome,
+    Diagnostic, NotFinishedRun, PLAN_FORMAT_VERSION, PlannedGqt, RUNNER_OUTPUT_VERSION,
+    ResolvedRun, ResolvedSuite, RunExecution, RunOptions, RunnerError, ValidationOutcome,
     execute_run, load_case, load_suite,
 };
 use serde::Serialize;
@@ -106,7 +106,7 @@ enum Command {
         #[command(subcommand)]
         command: DatasetCommand,
     },
-    /// Run a named scenario/suite, custom config selection, or a legacy case file.
+    /// Run a named scenario or suite, or the catalog's run list.
     Run(Box<RunArgs>),
     /// Print a store's run records of a scenario or suite as a series.
     Report {
@@ -135,18 +135,10 @@ enum Command {
 /// the size of its smallest variants.
 #[derive(Debug, clap::Args)]
 struct RunArgs {
-    /// Scenario/suite name; a legacy case YAML path is also accepted.
-    case: Option<PathBuf>,
-    /// Explicit config; paths in it resolve beside the YAML file.
-    #[arg(long, conflicts_with_all = ["dataset", "queries", "catalog"])]
-    config: Option<PathBuf>,
-    /// A catalog, repeatable: a benchmarks.yaml or the directory holding one; the name resolves in the first that declares it.
-    #[arg(long, value_name = "DIR|FILE", conflicts_with_all = ["dataset", "queries"])]
-    catalog: Vec<PathBuf>,
-    #[arg(long)]
-    dataset: Option<PathBuf>,
-    #[arg(long)]
-    queries: Option<PathBuf>,
+    /// Catalog scenario or suite name. Omit to use the catalog's run list.
+    name: Option<String>,
+    #[command(flatten)]
+    catalog: bench_cli::CatalogArgs,
     #[arg(long)]
     repetitions: Option<u32>,
     /// Warmup of a scenario's `--- concurrent measured` block, in place of its workload's `--- bench` value; the record carries the value used.
@@ -194,8 +186,6 @@ struct RunArgs {
     /// from an archive on a miss and put there); `<ref>=<path>` names it.
     #[arg(long = "at", requires = "store", conflicts_with = "archive")]
     at: Vec<String>,
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -309,7 +299,7 @@ async fn run_dataset(command: DatasetCommand) -> ExitCode {
             );
         }
         match load_case(&input).into_result() {
-            Ok(c) => match c.gqt().and_then(|p| p.dataset_build_plan()) {
+            Ok(c) => match c.dataset_build_plan() {
                 Ok(p) => p,
                 Err(e) => {
                     return print_cli_failure(
@@ -697,16 +687,16 @@ fn parse_projection_cursor(value: &str) -> Result<ProjectionCursorV1, String> {
 struct CaseSummary<'a> {
     id: &'a str,
     path: &'a Path,
-    point_id: Option<&'a str>,
+    planned_sha256: &'a str,
     case_digest: &'a str,
 }
 impl<'a> CaseSummary<'a> {
-    fn new(path: &'a Path, case: &'a ValidatedCase) -> Self {
+    fn new(path: &'a Path, case: &'a PlannedGqt) -> Self {
         Self {
-            id: case.id(),
+            id: &case.definition.id,
             path,
-            point_id: case.point_id(),
-            case_digest: case.case_digest(),
+            planned_sha256: &case.planned_sha256,
+            case_digest: &case.case_digest,
         }
     }
 }
@@ -768,11 +758,8 @@ async fn main() -> ExitCode {
         Command::Dataset { command } => run_dataset(command).await,
         Command::Run(args) => {
             let RunArgs {
-                case,
-                config,
+                name,
                 catalog,
-                dataset,
-                queries,
                 repetitions,
                 warmup_seconds,
                 duration_seconds,
@@ -787,8 +774,9 @@ async fn main() -> ExitCode {
                 backend,
                 product,
                 at,
-                json,
             } = *args;
+            let json = catalog.json;
+            let selector = name.as_deref();
             if store.is_some() && server_args.names_url() {
                 return bench_cli::failure(
                     vec![Diagnostic::error(
@@ -800,7 +788,7 @@ async fn main() -> ExitCode {
                 );
             }
             if server_args.server.as_ref().is_some_and(Option::is_none)
-                && case.as_deref().and_then(Path::to_str).is_some_and(is_url)
+                && selector.is_some_and(is_url)
             {
                 return bench_cli::failure(
                     vec![Diagnostic::error(
@@ -860,188 +848,49 @@ async fn main() -> ExitCode {
             let run_reset = store
                 .is_some()
                 .then_some(omnigraph_bench::case::ResetMode::Clone);
-            let legacy = if config.is_none() && catalog.is_empty() {
-                match case.as_deref().map(bench_cli::legacy_input).transpose() {
-                    Ok(legacy) => legacy.unwrap_or(false),
-                    Err(e) => return bench_cli::failure(e, json),
-                }
-            } else {
-                false
+            let catalog = match bench_cli::load_for(&catalog, selector) {
+                Ok(c) => c,
+                Err(e) => return bench_cli::failure(e, json),
             };
-            if legacy && (warmup_seconds.is_some() || duration_seconds.is_some()) {
-                return bench_cli::failure(
-                    vec![Diagnostic::error(
-                        "invalid_run_input",
-                        "$",
-                        "--warmup-seconds and --duration-seconds set the run of a catalog scenario's `--- concurrent measured` block; a legacy case has none",
-                    )],
-                    json,
-                );
-            }
-            if !legacy {
-                if dataset.is_some() || queries.is_some() {
-                    return bench_cli::failure(
-                        vec![Diagnostic::error(
-                            "legacy_case_required",
-                            "$",
-                            "source overrides require a legacy case YAML; use init for a custom config",
-                        )],
-                        json,
-                    );
-                }
-                let selector = match case.as_deref() {
-                    Some(path) => match path.to_str() {
-                        Some(name) => Some(name),
-                        None => {
-                            return bench_cli::failure(
-                                vec![Diagnostic::error(
-                                    "invalid_selector",
-                                    "$",
-                                    "scenario ID must be UTF-8",
-                                )],
-                                json,
-                            );
-                        }
-                    },
-                    None => None,
-                };
-                let catalog = match bench_cli::load_for(
-                    &bench_cli::CatalogArgs {
-                        config,
-                        catalog,
-                        json,
-                    },
-                    selector,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => return bench_cli::failure(e, json),
-                };
-                let environment = match (&served, store_environment) {
-                    (Some((input, position)), _) => omnigraph_bench::catalog::served_environment(
-                        input.receipt.backend.clone(),
-                        *position,
-                    ),
-                    (None, _) if server_product.is_some() => {
-                        omnigraph_bench::catalog::served_environment(
-                            backend.clone().unwrap_or_else(|| {
-                                omnigraph_bench::catalog::local_environment().backend
-                            }),
-                            omnigraph_bench::case::NetworkPosition::SameHost,
-                        )
-                    }
-                    (None, Some(environment)) => environment,
-                    (None, None) => omnigraph_bench::catalog::local_environment(),
-                };
-                let suite = match catalog
-                    .resolve_with(selector, repetitions, &environment, run_reset)
-                    .and_then(|suite| with_block_runs(suite, warmup_seconds, duration_seconds))
-                {
-                    Ok(s) => s,
-                    Err(e) => return bench_cli::failure(e, json),
-                };
-                if !at.is_empty() {
-                    let store = store.expect("--at requires --store");
-                    return run_at(
-                        suite,
-                        at,
-                        store,
-                        bases,
-                        backend,
-                        server_product,
-                        dataset_cache,
-                        no_build,
-                        fixtures,
-                        json,
+            let environment = match (&served, store_environment) {
+                (Some((input, position)), _) => omnigraph_bench::catalog::served_environment(
+                    input.receipt.backend.clone(),
+                    *position,
+                ),
+                (None, _) if server_product.is_some() => {
+                    omnigraph_bench::catalog::served_environment(
+                        backend.clone().unwrap_or_else(|| {
+                            omnigraph_bench::catalog::local_environment().backend
+                        }),
+                        omnigraph_bench::case::NetworkPosition::SameHost,
                     )
-                    .await;
                 }
-                return run_resolved_suite(
+                (None, Some(environment)) => environment,
+                (None, None) => omnigraph_bench::catalog::local_environment(),
+            };
+            let suite = match catalog
+                .resolve_with(selector, repetitions, &environment, run_reset)
+                .and_then(|suite| with_block_runs(suite, warmup_seconds, duration_seconds))
+            {
+                Ok(s) => s,
+                Err(e) => return bench_cli::failure(e, json),
+            };
+            if !at.is_empty() {
+                let store = store.expect("--at requires --store");
+                return run_at(
                     suite,
-                    None,
-                    RunOptions {
-                        dataset_cache: Some(dataset_cache),
-                        served: served.map(|(input, _)| input),
-                        no_build,
-                        fixture_bindings: fixtures,
-                        worker_executable: std::env::current_exe().ok(),
-                        local_route,
-                        store,
-                        bases,
-                        backend,
-                        product,
-                        server_product,
-                        ..Default::default()
-                    },
-                    archive,
+                    at,
+                    store,
+                    bases,
+                    backend,
+                    server_product,
+                    dataset_cache,
+                    no_build,
+                    fixtures,
                     json,
                 )
                 .await;
             }
-            if !at.is_empty() {
-                return bench_cli::failure(
-                    vec![Diagnostic::error(
-                        "invalid_run_input",
-                        "at",
-                        "--at runs a catalog scenario or suite, never a legacy case file",
-                    )],
-                    json,
-                );
-            }
-            let case = match path::absolute(case.expect("legacy route requires a path")) {
-                Ok(path) => path,
-                Err(e) => {
-                    return bench_cli::failure(
-                        vec![Diagnostic::error(
-                            "case_path_unreadable",
-                            "$",
-                            e.to_string(),
-                        )],
-                        json,
-                    );
-                }
-            };
-            let repetitions = repetitions.unwrap_or(1);
-            let mut loaded = match load_case(&case).into_result() {
-                Ok(c) => c,
-                Err(e) => return print_cli_failures(e, json),
-            };
-            if dataset.is_some() || queries.is_some() {
-                let plan = match loaded.gqt() {
-                    Ok(p) => p.clone(),
-                    Err(e) => {
-                        return print_cli_failure(
-                            Diagnostic::error("invalid_case", "case", e),
-                            json,
-                        );
-                    }
-                };
-                loaded = match omnigraph_bench::gqt_case::override_sources(
-                    plan,
-                    dataset.as_deref(),
-                    queries.as_deref(),
-                ) {
-                    Ok(p) => ValidatedCase::Gqt(p),
-                    Err(e) => {
-                        return print_cli_failure(
-                            Diagnostic::error("invalid_case", "sources", e),
-                            json,
-                        );
-                    }
-                }
-            }
-            let suite = ResolvedSuite {
-                definition: omnigraph_bench::SuiteV1 {
-                    version: 1,
-                    name: "command-line".into(),
-                    runs: Vec::new(),
-                },
-                suite_path: case.clone(),
-                runs: vec![ResolvedRun {
-                    case_path: case,
-                    repetitions,
-                    case: loaded,
-                }],
-            };
             run_resolved_suite(
                 suite,
                 None,
@@ -1214,7 +1063,7 @@ async fn run_export(
                 }
             } else {
                 format!(
-                    "exported {} rows: {} catalogs, {} suites, {} scenarios, {} fixtures, {} workloads, {} records ({} legacy skipped, {} unparsed skipped), {} points, {} levels, {} runs ({} without a product commit), {} revisions, {} machines, {} edges",
+                    "exported {} rows: {} catalogs, {} suites, {} scenarios, {} fixtures, {} workloads, {} records ({} unparsed skipped), {} points, {} levels, {} runs ({} without a product commit), {} revisions, {} machines, {} edges",
                     summary.rows,
                     summary.catalogs,
                     summary.suites,
@@ -1222,7 +1071,6 @@ async fn run_export(
                     summary.fixtures,
                     summary.workloads,
                     summary.records,
-                    summary.legacy_records_skipped,
                     summary.unparsed_records_skipped,
                     summary.points,
                     summary.levels,
@@ -1866,7 +1714,7 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
                 runs: vec![ResolvedRun {
                     case_path: queries,
                     repetitions: repetitions.unwrap_or(5),
-                    case: ValidatedCase::Gqt(plan),
+                    case: plan,
                 }],
             };
             run_resolved_suite(suite, None, options, archive, json).await
@@ -1874,10 +1722,10 @@ async fn run_suite(command: SuiteCommand) -> ExitCode {
     }
 }
 
-fn print_case_validation(file: &Path, outcome: ValidationOutcome<ValidatedCase>) -> ExitCode {
+fn print_case_validation(file: &Path, outcome: ValidationOutcome<PlannedGqt>) -> ExitCode {
     match outcome.into_result() {
         Ok(case) => {
-            println!("valid case {} ({})", case.id(), file.display());
+            println!("valid case {} ({})", case.definition.id, file.display());
             ExitCode::SUCCESS
         }
         Err(e) => print_diagnostics(&e),
@@ -1936,7 +1784,12 @@ fn list_cases(directory: &Path, json: bool) -> ExitCode {
         print_json_success(&cases)
     } else {
         for case in cases {
-            println!("{} {:?} {}", case.id, case.point_id, case.path.display());
+            println!(
+                "{} {} {}",
+                case.id,
+                case.planned_sha256,
+                case.path.display()
+            );
         }
         ExitCode::SUCCESS
     }
@@ -1985,19 +1838,19 @@ fn case_files(directory: &Path) -> Result<Vec<PathBuf>, Diagnostic> {
     Ok(paths)
 }
 
-fn duplicate_catalog_diagnostics(cases: &[(&PathBuf, &ValidatedCase)]) -> Vec<Diagnostic> {
+fn duplicate_catalog_diagnostics(cases: &[(&PathBuf, &PlannedGqt)]) -> Vec<Diagnostic> {
     let mut ids = BTreeMap::new();
     let mut points = BTreeMap::new();
     let mut out = Vec::new();
     for (path, case) in cases {
-        if ids.insert(case.id(), *path).is_some() {
+        if ids.insert(&case.definition.id, *path).is_some() {
             out.push(Diagnostic::error(
                 "duplicate_case_id",
                 path.display().to_string(),
                 "duplicate case id",
             ))
         }
-        if points.insert(case.planned_identity(), *path).is_some() {
+        if points.insert(&case.planned_sha256, *path).is_some() {
             out.push(Diagnostic::error(
                 "duplicate_point_id",
                 path.display().to_string(),
@@ -2029,7 +1882,7 @@ fn plan_suite(path: &Path, selector: Option<&str>, json: bool) -> ExitCode {
         for run in plan.runs {
             println!(
                 "{} repetitions={} dataset-bound-point=pending case={}",
-                run.case.id(),
+                run.case.definition.id,
                 run.repetitions,
                 run.case_path.display()
             )
@@ -2045,7 +1898,7 @@ fn select_runs<'a>(
     let selected = suite
         .runs
         .iter()
-        .filter(|run| selector.is_none_or(|id| run.case.id() == id))
+        .filter(|run| selector.is_none_or(|id| run.case.definition.id == id))
         .collect::<Vec<_>>();
     if let Some(id) = selector
         && selected.is_empty()
@@ -2064,8 +1917,8 @@ fn select_runs<'a>(
 fn scenario_ids(suite: &ResolvedSuite) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for run in &suite.runs {
-        if !ids.iter().any(|id| id == run.case.id()) {
-            ids.push(run.case.id().to_owned());
+        if !ids.contains(&run.case.definition.id) {
+            ids.push(run.case.definition.id.clone());
         }
     }
     ids
@@ -2169,13 +2022,13 @@ fn validate_selected(
     json: bool,
 ) -> Result<(), ExitCode> {
     for run in selected {
-        let validation = run.case.gqt().map_err(|e| e.to_string()).and_then(|plan| {
-            omnigraph_bench::gqt_runner::validate_run_options(plan, options)
-                .map_err(|e| e.to_string())
-        });
-        if let Err(message) = validation {
+        if let Err(error) = omnigraph_bench::gqt_runner::validate_run_options(&run.case, options) {
             return Err(bench_cli::failure(
-                vec![Diagnostic::error("invalid_run_input", "run", message)],
+                vec![Diagnostic::error(
+                    "invalid_run_input",
+                    "run",
+                    error.to_string(),
+                )],
                 json,
             ));
         }
@@ -2259,17 +2112,19 @@ async fn execute_resolved_suite(
         .map(|execution| execution.point_id.clone())
         .collect();
     for run in selected {
-        let invocation = recording.as_ref().map(RecordingContext::begin_invocation);
+        let archive_run = recording
+            .as_ref()
+            .map(|context| (context, invocation_in_session(context.session_id)));
         let execution = match execute_run(run, &options).await {
             Ok(execution) => execution,
             Err(mut error) => {
-                let partial_run = error.context.gqt_partial_run.as_deref().cloned();
                 let past_budget = NotFinishedRun::classify(run, &error);
-                let censored = if let Some(recording) = recording.as_ref() {
-                    match classify_censored_prefix(
-                        partial_run.clone().filter(|partial| {
-                            partial.samples.len() < (partial.requested_repetitions as usize)
-                        }),
+                if let Some((recording, invocation)) = archive_run {
+                    let prefix = error.context.gqt_partial_run.as_deref().filter(|partial| {
+                        partial.samples.len() < partial.requested_repetitions as usize
+                    });
+                    let publication = classify_censored_prefix(
+                        prefix,
                         |partial| partial.samples.len(),
                         error
                             .context
@@ -2277,44 +2132,32 @@ async fn execute_resolved_suite(
                             .as_ref()
                             .map(|evidence| evidence.stage.as_str()),
                         &error.code,
-                    ) {
-                        Ok(censored) => censored,
-                        Err(recording_error) => {
-                            return Err(print_recording_failure(
-                                &suite,
-                                completed_run_count,
-                                partial_run.as_ref(),
-                                &receipts,
-                                &not_finished,
-                                Some(recording),
-                                Some(&recording.archive_root),
-                                &recording_error.with_acquisition_failure(&error),
-                                json,
-                            ));
-                        }
-                    }
-                } else {
-                    None
-                };
-                if let (Some(recording), Some(invocation), Some((partial, terminal))) =
-                    (recording.as_ref(), invocation, censored)
-                {
-                    match recording.publish_censored(run, &partial, invocation, terminal) {
-                        Ok(receipt) => {
+                    )
+                    .and_then(|censored| {
+                        censored
+                            .map(|(execution, terminal)| {
+                                recording.publish(execution, invocation, Some(terminal))
+                            })
+                            .transpose()
+                    });
+                    match publication {
+                        Ok(Some(receipt)) => {
                             receipts.push(receipt);
                             error.context.clear_completed_prefix();
-                            error.context.settled_sample = None;
                         }
+                        Ok(None) => {}
                         Err(recording_error) => {
+                            // Only the recovery envelope owns the verified prefix.
+                            let unpublished = error.context.gqt_partial_run.take();
                             return Err(print_recording_failure(
                                 &suite,
                                 completed_run_count,
-                                Some(&partial),
+                                unpublished.as_deref(),
                                 &receipts,
                                 &not_finished,
                                 Some(recording),
                                 Some(&recording.archive_root),
-                                &recording_error.with_acquisition_failure(&error),
+                                &recording_error.with_acquisition_failure(error),
                                 json,
                             ));
                         }
@@ -2352,9 +2195,8 @@ async fn execute_resolved_suite(
                 json,
             ));
         }
-        if let Some(recording) = &recording {
-            let invocation = invocation.expect("recording context minted an invocation");
-            match recording.publish(run, &execution, invocation) {
+        if let Some((recording, invocation)) = archive_run {
+            match recording.publish(&execution, invocation, None) {
                 Ok(receipt) => receipts.push(receipt),
                 Err(error) => {
                     return Err(print_recording_failure(
@@ -2436,13 +2278,17 @@ fn with_block_runs(
         return Ok(suite);
     }
     for run in &mut suite.runs {
-        let id = run.case.id().to_owned();
-        let refused = |message: String| vec![Diagnostic::error("invalid_run_input", &id, message)];
-        let plan = run.case.gqt().map_err(|e| refused(e.to_string()))?.clone();
-        run.case = ValidatedCase::Gqt(
-            plan.with_block_run(warmup_seconds, duration_seconds)
-                .map_err(refused)?,
-        );
+        run.case = run
+            .case
+            .clone()
+            .with_block_run(warmup_seconds, duration_seconds)
+            .map_err(|message| {
+                vec![Diagnostic::error(
+                    "invalid_run_input",
+                    &run.case.definition.id,
+                    message,
+                )]
+            })?;
     }
     Ok(suite)
 }
@@ -3090,7 +2936,7 @@ async fn run_report(
     };
     let mut rows = Vec::new();
     for uri in uris {
-        let bytes = match fixture_store.read_record(&uri).await {
+        let record = match fixture_store.read_record(&uri).await {
             Ok(bytes) => bytes,
             Err(error) => {
                 return print_cli_failure(
@@ -3099,21 +2945,10 @@ async fn run_report(
                 );
             }
         };
-        let record: omnigraph_bench::gqt_record::AnyRunRecordV1 =
-            match serde_json::from_slice(&bytes) {
-                Ok(record) => record,
-                Err(error) => {
-                    return print_cli_failure(
-                        Diagnostic::error("record_invalid", "store", format!("{uri}: {error}")),
-                        json,
-                    );
-                }
-            };
         use omnigraph_bench::gqt_record::AnyRunRecordV1;
         let (record, block) = match &record {
             AnyRunRecordV1::Gqt(record) => (&**record, None),
             AnyRunRecordV1::Concurrent(block) => (&block.record, Some(report_block(block))),
-            AnyRunRecordV1::Legacy(_) => continue,
         };
         if !scenarios.contains(&record.run.case_id) {
             continue;
@@ -3168,7 +3003,7 @@ async fn run_report(
     for group in &output.groups {
         let harness = match group.harness_commits.as_slice() {
             [] => "-".to_string(),
-            [one] => one[..one.len().min(12)].to_string(),
+            [one] => format!("{one:.12}"),
             several => format!("mixed({})", several.len()),
         };
         println!(
@@ -3180,16 +3015,10 @@ async fn run_report(
         );
         for row in &group.rows {
             println!(
-                "{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\t{}\t{}\t{}",
+                "{}\t{:.12}\t{:.12}\t{}\t{}\t{}/{}\t{}\t{}\t{}\t{}",
                 row.invoked_at_unix_ms,
-                row.commit
-                    .as_deref()
-                    .map(|c| &c[..c.len().min(12)])
-                    .unwrap_or("-"),
-                row.harness_commit
-                    .as_deref()
-                    .map(|c| &c[..c.len().min(12)])
-                    .unwrap_or("-"),
+                row.commit.as_deref().unwrap_or("-"),
+                row.harness_commit.as_deref().unwrap_or("-"),
                 row.sut,
                 row.version,
                 row.observed_repetitions,
@@ -3535,43 +3364,14 @@ impl RecordingContext {
         })
     }
 
-    fn begin_invocation(&self) -> InvocationIdentityV1 {
-        let candidate = Ulid::new();
-        let mut invocation = if candidate.timestamp_ms() < self.session_id.timestamp_ms() {
-            Ulid::from_parts(self.session_id.timestamp_ms(), candidate.random())
-        } else {
-            candidate
-        };
-        if invocation == self.session_id {
-            invocation = Ulid::from_parts(invocation.timestamp_ms(), invocation.random() ^ 1);
-        }
-        InvocationIdentityV1 {
-            invocation_id: invocation.to_string(),
-            session_id: self.session_id_string.clone(),
-            invoked_at_unix_ms: invocation.timestamp_ms(),
-        }
-    }
-
     fn publish(
         &self,
-        _run: &ResolvedRun,
         execution: &RunExecution,
         invocation: InvocationIdentityV1,
+        terminal: Option<AcquisitionTerminalV1>,
     ) -> Result<ArchiveReceiptV1, RecordingError> {
         self.validate_worker_source(execution)?;
-        let record = omnigraph_bench::gqt_record::build_any(execution, invocation, None)
-            .map_err(RecordingError::from_record)?;
-        publish_record(&self.archive_root, &record).map_err(RecordingError::from_archive)
-    }
-    fn publish_censored(
-        &self,
-        _run: &ResolvedRun,
-        execution: &RunExecution,
-        invocation: InvocationIdentityV1,
-        terminal: AcquisitionTerminalV1,
-    ) -> Result<ArchiveReceiptV1, RecordingError> {
-        self.validate_worker_source(execution)?;
-        let record = omnigraph_bench::gqt_record::build_any(execution, invocation, Some(terminal))
+        let record = omnigraph_bench::gqt_record::build_any(execution, invocation, terminal)
             .map_err(RecordingError::from_record)?;
         publish_record(&self.archive_root, &record).map_err(RecordingError::from_archive)
     }
@@ -3645,18 +3445,12 @@ impl RecordingError {
         }
     }
 
-    fn with_acquisition_failure(mut self, acquisition: &RunnerError) -> Self {
+    fn with_acquisition_failure(mut self, acquisition: RunnerError) -> Self {
         self.message = format!(
             "benchmark acquisition failed with {}; its verified prefix could not be archived: {}",
             acquisition.code, self.message
         );
-        let mut diagnostic = acquisition.clone();
-        // `unpublished_run` is the sole recovery copy of the verified prefix.
-        // Keep the failed repetition and containment diagnostics here, but do
-        // not duplicate raw completed samples or suite runs in the nested
-        // acquisition error.
-        diagnostic.context.clear_completed_prefix();
-        self.acquisition_failure = Some(Box::new(diagnostic));
+        self.acquisition_failure = Some(Box::new(acquisition));
         self
     }
 }
@@ -4006,12 +3800,6 @@ mod tests {
 
     #[test]
     fn double_failure_preserves_recording_and_acquisition_errors_structurally() {
-        use omnigraph_bench::counting::LogicalCallCounts;
-        use omnigraph_bench::runner::{
-            ControlCallObservation, LogicalStoreCallObservation, MergeRouteObservation,
-            RepObservation, VerificationObservation,
-        };
-
         let unknown = ArchivePublicationUnknownV1 {
             archive_format_version: 1,
             invocation_id: "01K00000000000000000000000".to_string(),
@@ -4025,48 +3813,7 @@ mod tests {
             context: Box::default(),
         };
         acquisition.context.repetition = Some(1);
-        acquisition.context.completed_samples.push(RepObservation {
-            repetition: 0,
-            input_physical_digest_sha256: "d".repeat(64),
-            elapsed_us: 1,
-            peak_rss_bytes: Some(1),
-            outcome: "merged".to_string(),
-            phases: Vec::new(),
-            route: MergeRouteObservation {
-                table_walk_intervals: 1,
-                stage_merge_insert_calls: 0,
-                stage_merge_insert_rows: 0,
-                stage_known_present_update_calls: 0,
-                stage_known_present_update_rows: 0,
-                stage_fenced_insert_calls: 0,
-                stage_fenced_insert_rows: 0,
-                strict_insert_preflight_calls: 0,
-            },
-            logical_store_calls: LogicalStoreCallObservation {
-                manifest: LogicalCallCounts::default(),
-                table: LogicalCallCounts::default(),
-                physical_attempts_observed: false,
-            },
-            control_store_calls: ControlCallObservation {
-                read_text: 0,
-                read_text_if_exists: 0,
-                read_text_versioned: 0,
-                exists: 0,
-                list_dir: 0,
-                mutation_calls: 0,
-                write_text: 0,
-                delete: 0,
-            },
-            verification: VerificationObservation {
-                branch: "main".to_string(),
-                tables: 2,
-                rows: 1,
-                exact_content: true,
-                source_exact_content: true,
-                main_exact_content: true,
-                protected_heads_unchanged: true,
-            },
-        });
+        acquisition.context.gqt_settled_elapsed_us = Some(7);
         acquisition.context.child_process = Some(omnigraph_bench::runner::ChildProcessEvidence {
             stage: "verify".to_string(),
             stderr_tail: "bounded worker detail".to_string(),
@@ -4081,7 +3828,7 @@ mod tests {
             message: "could not prove censored-prefix publication".to_string(),
             possibly_published: Some(Box::new(unknown)),
         })
-        .with_acquisition_failure(&acquisition);
+        .with_acquisition_failure(acquisition);
         let failure = RecordingFailure {
             ok: false,
             runner_output_version: RUNNER_OUTPUT_VERSION,
@@ -4118,9 +3865,13 @@ mod tests {
             encoded["error"]["acquisition_failure"]["child_process"]["stderr_tail"],
             "bounded worker detail"
         );
+        assert_eq!(
+            encoded["error"]["acquisition_failure"]["gqt_settled_elapsed_us"],
+            7
+        );
         assert!(
             encoded["error"]["acquisition_failure"]
-                .get("completed_samples")
+                .get("gqt_partial_run")
                 .is_none(),
             "the unpublished prefix must not be duplicated in the nested diagnostic"
         );

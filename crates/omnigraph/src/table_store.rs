@@ -1254,6 +1254,7 @@ struct StagedCommitMetadata {
     affected_rows: Option<RowAddrTreeMap>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StagedCommitMode {
     Generic,
@@ -2510,23 +2511,6 @@ impl TableStore {
         crate::branch_control::force_delete_branch_idempotent(&mut ds, branch).await
     }
 
-    pub fn ensure_expected_version(
-        &self,
-        ds: &Dataset,
-        type_key: &str,
-        expected_version: u64,
-    ) -> Result<()> {
-        let actual = ds.version().version;
-        if actual != expected_version {
-            return Err(OmniError::published_dataset_version_mismatch(
-                type_key,
-                expected_version,
-                actual,
-            ));
-        }
-        Ok(())
-    }
-
     pub async fn scan_batches(&self, ds: &Dataset) -> Result<Vec<RecordBatch>> {
         self.scan(ds, None, None, None).await
     }
@@ -3730,9 +3714,8 @@ impl TableStore {
     // proves its objects younger than that before it publishes
     // (`verify_committed_objects`).
     //
-    // A read in the same query can see a staged write through
-    // `Scanner::with_fragments`: Lance's filters, vector search and full-text search
-    // all respect the fragment list they are given.
+    // Mutations read pending batches before staging. Storage tests inspect staged
+    // writes directly through `Scanner::with_fragments`.
 
     /// Stage an append. `prior_stages` holds the earlier `stage_append` results of the
     /// same query against the same dataset, and nothing else: a keyed write's fragments
@@ -4623,6 +4606,7 @@ impl TableStore {
         Ok(observe_proven_insert_raw_stream(raw))
     }
 
+    #[cfg(test)]
     /// Commit a staged write on the table's linear history.
     pub async fn commit_staged(&self, ds: Arc<Dataset>, staged: StagedWrite) -> Result<Dataset> {
         self.commit_staged_with_mode(ds, staged, StagedCommitMode::Generic)
@@ -4630,6 +4614,7 @@ impl TableStore {
             .map(|(dataset, _)| dataset)
     }
 
+    #[cfg(test)]
     /// Commit a staged effect on the linear history with no conflict retry, and return
     /// the identity of the transaction that landed.
     ///
@@ -4833,6 +4818,7 @@ impl TableStore {
         Ok((dataset, committed_identity))
     }
 
+    #[cfg(test)]
     async fn commit_staged_with_mode(
         &self,
         ds: Arc<Dataset>,
@@ -6085,8 +6071,7 @@ impl TableStore {
     /// keyed writes that share a key are not reconciled, because each saw only the
     /// committed snapshot. Production reads its own pending rows through
     /// [`Self::scan_with_pending`] instead.
-    // Sealed storage surface, pinned by name in tests/forbidden_apis.rs.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn scan_with_staged(
         &self,
         ds: &Dataset,
@@ -6878,8 +6863,7 @@ impl TableStore {
         RecordBatch::try_new(full.clone(), columns).map_err(OmniError::arrow_internal)
     }
 
-    // Sealed storage surface, pinned by name in tests/forbidden_apis.rs.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn count_rows_with_staged(
         &self,
         ds: &Dataset,
@@ -6974,6 +6958,7 @@ impl TableStore {
     }
 }
 
+#[cfg(test)]
 /// Only for a commit with zero retries, where a contention error proves that nothing
 /// took effect. Elsewhere the same errors stay `Storage(Precondition)`.
 fn map_lance_exact_commit_error(error: lance::Error) -> OmniError {
@@ -7627,8 +7612,7 @@ async fn scan_pending_batches(
     df.collect().await.map_err(OmniError::datafusion_internal)
 }
 
-// Only the sealed `*_with_staged` methods call this.
-#[allow(dead_code)]
+#[cfg(test)]
 fn combine_committed_with_staged(ds: &Dataset, staged: &[StagedWrite]) -> Vec<Fragment> {
     let removed: std::collections::HashSet<u64> = staged
         .iter()
