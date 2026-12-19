@@ -595,7 +595,7 @@ async fn temporal_key_ids_must_be_canonical_and_round_trip_with_edges() {
     assert_eq!(instant["id"], "1704067200000");
     assert_eq!(
         instant["data"]["happened_at"], "2024-01-01T00:00:00",
-        "Date64 exports as the DateTime string of RFC 0051"
+        "Date64 exports as the DateTime string of ADR 0051"
     );
 
     let rebuilt_dir = tempfile::tempdir().unwrap();

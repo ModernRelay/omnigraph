@@ -22,14 +22,14 @@ blocked_on:
 
 **Gate 0 evaluated:** 2026-07-17
 
-> **RFC 0026 disposition:** RFC 0026 was later rejected and removed. References
+> **ADR 0026 disposition:** ADR 0026 was later rejected and removed. References
 > below to quiescing MemWAL streams or to v7+ stream formats are historical
 > scenario analysis, not a retention prerequisite. See
 > the current [ingestion contract](../dev/ingestion.md).
 
-**Depends on:** [RFC 0022](0022-unified-write-path.md)'s publisher and
+**Depends on:** [ADR 0022](../adr/0022-unified-write-path.md)'s publisher and
 recovery-sidecar protocol and
-[RFC 0028](0028-stable-schema-identity.md)'s stable table identity/incarnation.
+[ADR 0028](../adr/0028-stable-schema-identity.md)'s stable table identity/incarnation.
 It composes with [RFC 0024](0024-durable-table-heads.md), but durable heads are
 not required for checkpoint authority.
 **Surveyed:** omnigraph 0.8.1; Lance 9.0.0-rc.1 at git rev
@@ -100,7 +100,7 @@ local matrix shows history-sensitive compacted scan bytes and an additional
 scan operation at depth 1,000. One required physical-I/O cell failing is
 sufficient to block activation; the unrun S3/RustFS cost cell is not needed to
 turn that result into a pass or a stronger claim. At evaluation time internal
-schema v6 remained authoritative. RFC 0026 Phase A subsequently activated v7 and
+schema v6 remained authoritative. ADR 0026 Phase A subsequently activated v7 and
 private Phase B1 activated v8; neither adds checkpoint rows, tags, API, or
 cleanup integration. This
 result rejects the proposed access shape, not checkpoint
@@ -197,7 +197,7 @@ reservations.
 Because RFC 0024 heads are optional, RFC 0025 owns this token contract for both
 the pinned manifest and every pinned table. The token identifies the immutable
 physical version object and its dataset/native-ref lineage for the exact
-`(path, branch, version)`; it is independent of RFC 0028's logical incarnation.
+`(path, branch, version)`; it is independent of ADR 0028's logical incarnation.
 Use a strong object e_tag plus the Lance-native branch/dataset identifier when
 the backend exposes them, or another backend-specific token proven to change
 when a dataset/ref/version is deleted and recreated at the same coordinates.
@@ -205,14 +205,14 @@ Timestamp, path, branch name, and numeric Lance version alone are not proofs.
 A backend without a token that passes local and S3/RustFS ABA guards cannot
 activate the retention format.
 
-The name reservation, header, and every table row land in one RFC 0022 publisher
+The name reservation, header, and every table row land in one ADR 0022 publisher
 CAS on main. First creation is insert-only; reuse requires the exact tombstoned
 reservation generation in the `ReadSet`. Two concurrent attempts for the same
 V1 canonical name therefore conflict even when they captured different source
 branches. A missing or duplicate table row is an invalid checkpoint, not a
 partial checkpoint.
 
-[RFC 0028](0028-stable-schema-identity.md)'s stable table ID and incarnation are
+[ADR 0028](../adr/0028-stable-schema-identity.md)'s stable table ID and incarnation are
 a ship gate; checkpoint rows cannot key retention to mutable names. RFC 0024 may
 provide the same manifest's bounded head/index access machinery when it lands,
 but it does not own or supply checkpoint identity.
@@ -227,7 +227,7 @@ authority. Checkpoint IDs are never reused.
 
 Checkpoint create/delete are manifest metadata transactions. They do not create
 a graph-content commit or move `graph_head`: taking a checkpoint must not change
-the graph state it names. They still use RFC 0022's read-set arbitration,
+the graph state it names. They still use ADR 0022's read-set arbitration,
 manifest CAS, actor, and audit contracts. Creation uses a recovery sidecar for
 its pre-CAS tag effects; deletion is authority-first and embeds its idempotent
 operation marker in the tombstone CAS instead of writing a generic sidecar.
@@ -325,9 +325,9 @@ or substrate lease design and is out of scope.
 
 ## 3. Checkpoint create protocol
 
-Checkpoint creation is a writer on the RFC 0022 pipeline:
+Checkpoint creation is a writer on the ADR 0022 pipeline:
 
-1. Run and await RFC 0022's synchronous recovery barrier.
+1. Run and await ADR 0022's synchronous recovery barrier.
 2. Authorize, capture one immutable source-branch manifest snapshot and graph
    commit, and prepare the complete header/table/tag set plus a `ReadSet` that
    includes source branch incarnation, source manifest version, format/schema
@@ -335,7 +335,7 @@ Checkpoint creation is a writer on the RFC 0022 pipeline:
    GC boundaries, and the main-registry name reservation; a source at or behind
    a pruned-through boundary is refused even if its files happen to remain.
 3. Acquire the retention claim, checkpoint/cleanup process-local serialization,
-   source branch-control gate, and adapter-declared metadata gates in RFC 0022's
+   source branch-control gate, and adapter-declared metadata gates in ADR 0022's
    canonical order. Ordinary data queues are not held merely because immutable
    versions are being tagged.
 4. Freshly revalidate the complete `ReadSet`. A changed branch incarnation,
@@ -379,7 +379,7 @@ A failed tag deletion only retains extra data. The checkpoint is already gone
 from the user-visible namespace. The reconciler and the next `cleanup` retry
 the physical reclaim.
 
-Delete is an RFC 0022 authority-first metadata workflow: no independently durable
+Delete is an ADR 0022 authority-first metadata workflow: no independently durable
 effect precedes the atomic tombstone CAS, and later tag deletion is derived,
 over-retaining cleanup. It therefore needs no generic write sidecar. The
 `delete_operation_id` persisted by the tombstone CAS lets crash recovery
@@ -446,17 +446,17 @@ must be repaired before retention work.
 Read-only preview may run without a claim, but it is explicitly provisional.
 Confirmed execution uses this order:
 
-1. establish the operator write outage; when the graph format includes RFC 0026
+1. establish the operator write outage; when the graph format includes ADR 0026
    and any target table is stream-enrolled, persistently seal/fold those streams
-   **before** taking the retention claim; then complete the RFC 0022 recovery
+   **before** taking the retention claim; then complete the ADR 0022 recovery
    barrier;
 2. acquire the retention claim, then revalidate the fleet outage, absence of
    recovery sidecars, and—only when streaming is present—the exact `SEALED`
-   cuts; a retention-only graph has no stream gate or RFC 0026 dependency;
+   cuts; a retention-only graph has no stream gate or ADR 0026 dependency;
 3. run pin reconciliation and recompute the exact root set and per-dataset
    cutoffs under the claim, including the oldest live lazy-branch inherited-main
    floor above;
-4. prepare and revalidate a complete RFC 0022 `ReadSet` containing format/schema
+4. prepare and revalidate a complete ADR 0022 `ReadSet` containing format/schema
    identity, branch incarnations, current manifest table entries/heads, prior GC
    boundaries, and the root digest;
 5. publish mutable `gc_boundary:<dataset-lineage-hash>` rows containing cutoff,
@@ -467,15 +467,15 @@ Confirmed execution uses this order:
 7. record per-table removal statistics/failures and release the claim only when
    the operation is durably resumable or complete.
 
-Step 5 is an RFC 0022 authority-first metadata transaction: it changes which
+Step 5 is an ADR 0022 authority-first metadata transaction: it changes which
 versions recovery may select, carries no graph-content lineage, and needs no
-sidecar because no physical effect precedes its CAS. Step 6 is RFC 0022 §8
+sidecar because no physical effect precedes its CAS. Step 6 is ADR 0022 §8
 physical maintenance under the already-published boundary. The two are not one
 indistinguishable “cleanup commit.”
 
 The boundary advances before delete. Any later recovery, restore, or publisher path
 that could make an older physical version current must include the boundary in
-its RFC 0022 `ReadSet` and revalidate it before the physical effect. A position
+its ADR 0022 `ReadSet` and revalidate it before the physical effect. A position
 at or behind the boundary is retried from current state or refused. Cleanup
 never starts with an armed recovery that may still need an older version.
 
@@ -537,11 +537,11 @@ the contingent format contract for a successor that first clears the same
 physical-I/O boundary; the Gate 0 result itself authorizes no implementation or
 format bump.
 
-This RFC owns its own internal-format activation. RFC 0022 authorizes no format
+This RFC owns its own internal-format activation. ADR 0022 authorizes no format
 bump, and RFC 0024 explicitly excludes checkpoint rows from its heads format.
 Retention may therefore be the next independently accepted format capability
-after RFC 0028 even when durable heads are absent. A heads-free target writes
-RFC 0028 identity plus retention rows in its first valid state and resolves the
+after ADR 0028 even when durable heads are absent. A heads-free target writes
+ADR 0028 identity plus retention rows in its first valid state and resolves the
 bounded checkpoint registry through retention's own structured lookup; it does
 not rely on table-head rows. If heads already exist in the source format, a
 later retention target preserves that accepted capability and initializes the

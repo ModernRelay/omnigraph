@@ -50,7 +50,7 @@ struct Cli {
     bootstrap_handoff: Option<PathBuf>,
     #[arg(long)]
     bind: Option<String>,
-    /// Public JSON trust for offline signed data credentials (RFC 0053).
+    /// Public JSON trust for offline signed data credentials (ADR 0053).
     /// Its canonical root must match this serving snapshot. Read once at boot.
     #[arg(long)]
     data_token_trust: Option<PathBuf>,

@@ -745,7 +745,7 @@ phase 3.
   first under the existing contract (#1092). This draft proposes replacing
   fail-stop for unknown storage outcomes, the process-wide scope flag and
   single-attempt clients, which the accepted
-  [owned server operations](2026-09-30-owned-server-operations.md) and
+  [owned server operations](../adr/2026-09-30-owned-server-operations.md) and
   [engine settlement](2026-10-01-engine-settlement-and-resource-bounds.md)
   decisions fix today. Those RFCs get disposition notes when this one is
   accepted.
@@ -788,7 +788,7 @@ phase 3.
   owner.
 - 2026-10-21: Accepted on the maintainer's instruction after review approved
   this text, #1096 and #1097. The [owned server
-  operations](2026-09-30-owned-server-operations.md) and [engine
+  operations](../adr/2026-09-30-owned-server-operations.md) and [engine
   settlement](2026-10-01-engine-settlement-and-resource-bounds.md) decisions
   carry disposition notes for the parts this replaces. §7 now says a claim
   proves nothing about its writer, and that the owner's timer, not the claim,

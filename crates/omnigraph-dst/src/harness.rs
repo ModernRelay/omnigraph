@@ -159,7 +159,7 @@ pub struct FaultPlan {
     /// Lost acknowledgements: a write-class call that succeeded returns a marked error.
     /// The effect is durable, unlike with `error_pct`, so this tests whether a retry is
     /// idempotent. With `lance_realm` it also applies to Lance's put, copy and per-item
-    /// delete, which include the `__manifest` commit put that publishes the graph (RFC
+    /// delete, which include the `__manifest` commit put that publishes the graph (ADR
     /// 0067).
     pub ack_loss_pct: u64,
     /// After an op fails with a lost acknowledgement, run the same op once more, as a
@@ -1037,7 +1037,7 @@ struct Model {
     /// Name to (age, ver); `ver` is -1 for a row written without one.
     persons: BTreeMap<String, (i64, i64)>,
     /// A second insert of one pair is a second row: `Knows` has no `@key(@src, @dst)`
-    /// (RFC 0044).
+    /// (ADR 0044).
     edges: BTreeMap<EdgeRowId, (String, String)>,
     /// Pairs that are stored but hidden from traversal. The set is empty: self-loops
     /// were its only members, and they are visible edges since #474. It stays so that

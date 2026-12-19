@@ -1747,7 +1747,7 @@ fn queries_validate_graph_filter_selects_one_graph() {
     assert!(!dir.join("__cluster/lock.json").exists());
 }
 
-/// RFC 0047's diagnostics contract at the CLI: a refused query reports its
+/// ADR 0047's diagnostics contract at the CLI: a refused query reports its
 /// code, position, expectation and one fix in every output format, with no
 /// colour and no backtrace, on both transports.
 #[test]

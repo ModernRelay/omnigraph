@@ -199,7 +199,7 @@ not inherit either. Version 1 rejects custom destination CA combined with an
 HTTPS proxy; HTTP CONNECT proxies support custom destination CAs. Workload federation, cloud-direct
 schemas, BYOC private-route attestation and additional transports are not implied
 by the config rewrite. See the
-[operator RFC](../rfcs/2026-10-20-operator-connections-and-credential-providers.md)
+[operator RFC](../adr/2026-10-20-operator-connections-and-credential-providers.md)
 for rationale and [user reference](../user/cli/targets.md) for the supported contract.
 
 `commands/query` owns `query`, `mutate` and alias execution. Its
@@ -343,7 +343,7 @@ instead of flattening Lance, `object_store`, or filesystem failures into
 strings. `StorageFailure::is_transient()` is true only for positive transient
 evidence; it is not permission to replay an operation. The operation that owns
 the effect boundary still decides whether a retry is safe, and unknown evidence
-stays unknown. [RFC 0038](../rfcs/0038-typed-storage-failures.md) records the
+stays unknown. [ADR 0038](../adr/0038-typed-storage-failures.md) records the
 rationale and compatibility change.
 
 ## Storage backends
@@ -365,7 +365,7 @@ version, including correlated inner reads. `PlanSource` exposes one fact per
 index name and keyed column. Coverage unions same-name segments and intersects
 current fragments; missing bitmaps remain unknown. The planner prices Expand
 as fully indexed only when every required endpoint has complete usable BTREE
-coverage across its candidates. See the [index-facts decision](../rfcs/2026-10-08-index-facts-as-planner-input.md).
+coverage across its candidates. See the [index-facts decision](../adr/2026-10-08-index-facts-as-planner-input.md).
 
 Saved Expand cost inputs require pinned index facts. Missing or assumed
 coverage provenance prevents replay.

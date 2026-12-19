@@ -16,8 +16,8 @@ blocked_on: []
 
 # RFC 0033: Blob management
 
-**Depends on:** RFC 0022 unified writes, RFC 0023 exact `id` fencing,
-RFC 0028 stable schema identity, internal manifest schema v6, and Lance 10.0.0
+**Depends on:** ADR 0022 unified writes, ADR 0023 exact `id` fencing,
+ADR 0028 stable schema identity, internal manifest schema v6, and Lance 10.0.0
 blob-v2 (`lance.blob.v2`) on file format V2_2.
 Phase 3 and the served-route lifecycle additionally depend on the accepted
 [Server runtime and online deployment](2026-09-29-server-runtime-and-online-deployment.md)
@@ -1264,13 +1264,13 @@ The 32 MiB ceilings are a resource envelope, not a limit of the data model.
 They exist for three reasons:
 
 - Lance's merge-insert runs its join with an unbounded memory pool, so a
-  transaction's memory is bounded only by bounding its input (RFC 0023);
+  transaction's memory is bounded only by bounding its input (ADR 0023);
 - a mutation or load holds its batches in memory until its one publication;
 - Lance writes a Blob value from an in-memory Arrow array.
 
 A setting cannot raise the ceilings: `write_max_bytes` (§4.3) only lowers them,
 for a session or a process, and 32 MiB is its maximum. The evidence behind the figure is
-the cost gate of RFC 0023: under the old combined 32 MiB accounting, bounded
+the cost gate of ADR 0023: under the old combined 32 MiB accounting, bounded
 fenced transactions added at most 33 MB of peak memory, at 10K and at 100K rows,
 against a limit of 64 MiB. It is not a workload-independent
 process-memory bound, and it does not qualify the split envelope of §4.3, up to
@@ -1303,7 +1303,7 @@ and trigger:
    in memory. But a dedicated sidecar's path is bound to the data file it belongs
    to, and merge-insert names its own data files. Using it therefore means a
    single-row replacement that writes its own data file outside the key-fenced
-   merge-insert RFC 0023 requires for keyed writes, and that replacement must
+   merge-insert ADR 0023 requires for keyed writes, and that replacement must
    compose with conflict checks, detached staging, publication and collection.
    That design, not a Lance version, is the blocker, and it needs its own RFC.
    The PUT wire shape, a raw body, already allows a higher limit without change.
@@ -2104,7 +2104,7 @@ publisher architecture.
   matrix, including its default same-handle liveness actor; post-publication
   acknowledgment loss remains with the failpoint owners. This assigns proposed
   coverage, not implementation evidence.
-- 2026-09-29: The server runtime proposal replaces the dependency on RFCs
+- 2026-09-29: The server runtime proposal replaces the dependency on ADRs
   0034–0036 in the served lifecycle, authority, and Phase 3 prerequisites.
   The publication and failure-test paragraphs now follow detached Mutation
   effects and final pins, superseding their recovery-v9 sidecar, compensation,

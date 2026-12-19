@@ -197,7 +197,7 @@ unchanged.
 The audited analyzer dependency set has exact pins and a resolved-lockfile
 guard. Any change needs a compatibility audit before keeping or changing the
 certificate generation. See
-[RFC 0043](../rfcs/0043-full-text-index-compatibility.md) for the decision and
+[ADR 0043](../adr/0043-full-text-index-compatibility.md) for the decision and
 [the operator procedure](../user/operations/upgrade.md#full-text-index-upgrade).
 
 ### Pushed filter simplification

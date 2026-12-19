@@ -412,7 +412,7 @@ fn collect_i32_column(batches: &[RecordBatch], column: &str) -> Vec<i32> {
 }
 
 /// The one node dataset directory the live manifest does not register: the
-/// leftover of an abandoned add-type create (RFC 0067).
+/// leftover of an abandoned add-type create (ADR 0067).
 async fn unregistered_node_table_uri(db: &Omnigraph) -> String {
     let registered: std::collections::BTreeSet<String> = db
         .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
@@ -5517,7 +5517,7 @@ async fn seed_two_productive_optimize_tables(uri: &str) {
     }
 }
 
-/// RFC 0067: a failure before Optimize publishes leaves no residue. The
+/// ADR 0067: a failure before Optimize publishes leaves no residue. The
 /// compaction rewrites are detached versions behind the pins, the manifest
 /// and every linear HEAD stay where they were, and the retry re-plans.
 #[tokio::test]
@@ -5633,7 +5633,7 @@ async fn optimize_reports_a_failed_configuration_clear_after_its_publication() {
     .expect("the run released its writer gates");
 }
 
-/// RFC 0067: a lost acknowledgement of Optimize's manifest commit reports
+/// ADR 0067: a lost acknowledgement of Optimize's manifest commit reports
 /// an error, but the detached pins are published: reads serve the compacted
 /// rows through them and nothing is left to compact.
 #[tokio::test]
@@ -5738,7 +5738,7 @@ node Embedding {
         .unwrap();
     }
 
-    // RFC 0067: a table with only pending index work publishes no pin; a
+    // ADR 0067: a table with only pending index work publishes no pin; a
     // pre-publish failure leaves nothing, and the retry reports the pending
     // work again.
     let embedding_before = db
@@ -6966,7 +6966,7 @@ async fn optimize_holds_main_gate_through_disjoint_table_effects() {
 
 /// Same as the insert cell, for a strict delete. The second handle waits for
 /// optimize; Optimize's publication then moved the graph head the delete was
-/// prepared against (RFC 0067: Optimize is an ordinary publication, not a
+/// prepared against (ADR 0067: Optimize is an ordinary publication, not a
 /// recovery barrier), so the delete prepares again and lands on the compacted
 /// pins, preserving the deletion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9309,7 +9309,7 @@ async fn inline_delete_overtaken_reruns_without_publishing_its_first_staging_iss
     );
 }
 
-/// Issue #554 under RFC 0067: a write that dies after its detached effect
+/// Issue #554 under ADR 0067: a write that dies after its detached effect
 /// and before publication leaves no sidecar and no drift; the next writes
 /// proceed, the failed row never appears, and every pin stays detached.
 #[tokio::test]
@@ -9911,7 +9911,7 @@ async fn person_versions(db: &Omnigraph, branch: &str) -> (u64, u64) {
     person_head_and_published(db, branch).await
 }
 
-/// RFC 0067: a merge failure anywhere between its first detached chunk and
+/// ADR 0067: a merge failure anywhere between its first detached chunk and
 /// its publication leaves the target exactly as it was: no sidecar, no
 /// linear movement, no pin; the chain is reclaimable garbage and the retry
 /// publishes the complete delta. `scenario` selects the fast-forward adopt
@@ -10575,9 +10575,9 @@ async fn branch_merge_pointer_adoption_carries_the_source_pin() {
     );
 }
 
-// Review-only repros for the RFC 0067 stack. Reuse the failure-window fixtures.
+// Review-only repros for the ADR 0067 stack. Reuse the failure-window fixtures.
 
-/// RFC 0067: a handle whose snapshot predates another handle's write holds
+/// ADR 0067: a handle whose snapshot predates another handle's write holds
 /// a stale read set: its write reprepares from the current manifest instead
 /// of being refused as a conflict.
 #[tokio::test]
@@ -10943,7 +10943,7 @@ async fn rfc_0067_cleanup_keeps_a_live_aged_detached_write() {
     );
 }
 
-/// RFC 0067 ambiguity read-back: when the `__manifest` merge-insert commits
+/// ADR 0067 ambiguity read-back: when the `__manifest` merge-insert commits
 /// durably but its acknowledgement is lost, the write is already graph-visible,
 /// so the publisher must recognize it as success rather than returning an
 /// opaque failure (which a non-idempotent retry would double-apply). The

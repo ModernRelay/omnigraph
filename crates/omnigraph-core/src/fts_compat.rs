@@ -1,4 +1,4 @@
-//! Artifact-scoped full-text analyzer compatibility (RFC 0043).
+//! Artifact-scoped full-text analyzer compatibility (ADR 0043).
 //!
 //! Lance's immutable index UUID and file inventory are the storage identity;
 //! neither the table's writer version nor the posting format proves which
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn analyzer_generation_requires_the_audited_resolved_dependency_set() {
         // An audited, behavior-compatible dependency change may keep this
-        // generation. Updating this association requires the RFC 0043 audit;
+        // generation. Updating this association requires the ADR 0043 audit;
         // neither a manifest edit nor a lockfile refresh grants that approval.
         const AUDITED_GENERATION: &str = "lance15.0.0-frostem1.20260821.3-v1";
         const AUDITED_VERSIONS: &[(&str, &str)] = &[

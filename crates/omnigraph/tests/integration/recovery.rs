@@ -1,4 +1,4 @@
-//! What is left of open-time recovery after RFC 0067.
+//! What is left of open-time recovery after ADR 0067.
 //!
 //! No writer arms a recovery sidecar: table effects are detached commits
 //! published as pins, and a staged schema contract names the graph commit that
@@ -89,7 +89,7 @@ async fn legacy_sidecar_refuses_a_read_write_open_and_not_a_read_only_one() {
 /// `ensure_indices` must only touch tables that actually need new index
 /// work. Steady state: when nothing needs indexing, the pass is a pure
 /// no-op — it publishes no graph commit, republishes no table pin, and
-/// (RFC 0067) leaves no `__recovery/` residue. The sibling test
+/// (ADR 0067) leaves no `__recovery/` residue. The sibling test
 /// `recovery_ensure_indices_handles_empty_tables` covers the empty-table
 /// case, where the `if row_count > 0 { build_indices(...) }` guard means
 /// empty tables produce zero commits.

@@ -83,7 +83,7 @@ the operation. No current process resumes or clears it.
 
 ## Sidecars from older builds
 
-No build at or after RFC 0067 step 5 writes or reads a recovery sidecar. A
+No build at or after ADR 0067 step 5 writes or reads a recovery sidecar. A
 file under `__recovery/` can only come from an earlier build that stopped
 mid-write. This build cannot interpret it, so a read-write open
 refuses the graph, naming the operation ids, until the build
@@ -222,10 +222,10 @@ and Lance ancestry no longer require a tree before removing it.
 - Cluster recovery has a separate control-plane protocol described in
   [control-plane.md](control-plane.md); it never substitutes for graph recovery.
 
-The design rationale is [RFC 0067](../rfcs/0067-detached-table-commits.md),
+The design rationale is [ADR 0067](../adr/0067-detached-table-commits.md),
 which supersedes the sidecar protocol of
-[RFC 0022](../rfcs/0022-unified-write-path.md), and
+[ADR 0022](../adr/0022-unified-write-path.md), and
 [RFC: Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md),
-which removes RFC 0067's promotion. The
+which removes ADR 0067's promotion. The
 [schema-contract RFC](../rfcs/2026-09-30-schema-contract-in-manifest.md)
 replaces its separate contract installation.

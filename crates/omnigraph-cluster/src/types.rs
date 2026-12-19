@@ -244,7 +244,7 @@ pub struct PlanChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_change: Option<PlanMetadataChange>,
     /// For schema updates: the engine's migration plan against the live
-    /// graph (RFC 0004). Absent when the preview is
+    /// graph (ADR 0004). Absent when the preview is
     /// unavailable (error `schema_preview_unavailable`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub migration: Option<SchemaMigrationPlan>,

@@ -198,7 +198,7 @@ node Doc {
 
     assert!(
         missing.get("embedding").is_none(),
-        "entity fetch omits a null cell's key (RFC 0051): {missing}"
+        "entity fetch omits a null cell's key (ADR 0051): {missing}"
     );
     assert_eq!(present["embedding"], serde_json::json!([1.0, 2.0]));
 }

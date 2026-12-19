@@ -23,7 +23,7 @@ blocked_on: []
 This RFC decides consistent graph access for people, agents and programs:
 named targets, explicit actor assertions, one operation and failure contract,
 and engine correctness across writer processes. It uses the accepted
-[RFC 0059](https://github.com/ModernRelay/omnigraph/blob/main/docs/rfcs/0059-config-cli-coherency.md)
+[ADR 0059](https://github.com/ModernRelay/omnigraph/blob/main/docs/adr/0059-config-cli-coherency.md)
 target model without extending its grammar or configuration.
 
 **There is one serving model: the ordinary cluster-backed server, including on
@@ -35,7 +35,7 @@ and embedded access remain independent of HTTP serving.
 
 The design has six rules:
 
-1. **Name the target, never the transport.** CLI operations use RFC 0059's
+1. **Name the target, never the transport.** CLI operations use ADR 0059's
    `--target` resolution and command applicability rules.
 2. **Correctness lives in the engine, across processes and machines.** Branch
    creation and deletion, dropping a proposal and cleanup decide through the
@@ -47,12 +47,12 @@ The design has six rules:
    access and asserts the credential's actor on served access.
 5. **One failure model.** Servers and the CLI share error codes and a
    `disposition` object; exit codes follow the disposition.
-6. **Introspection is a command.** RFC 0059's `target list` describes configured
+6. **Introspection is a command.** ADR 0059's `target list` describes configured
    destinations; `access` reports the caller's actor and allowed actions.
 
 A stdio MCP bridge may connect to an existing server's `/mcp`, and a Studio
 opener may select an existing server target. Neither starts a server. Static
-tokens remain available through RFC 0059's `credential get` client contract.
+tokens remain available through ADR 0059's `credential get` client contract.
 The engine phase adds control facts under the next storage stamp; the client
 and HTTP phases change no graph storage format.
 
@@ -77,7 +77,7 @@ accepted decisions and landed work are named where they change that baseline.
 **A caller picks a mechanism instead of naming a graph.** The CLI's help lists
 about eight ways to address one: `--server`, `--profile`, `--store`, a
 positional URI, `--cluster`, `--managed`, `--direct` and implicit folder
-context. Each changes the path, the credential and sometimes the actor. RFC 0059
+context. Each changes the path, the credential and sometimes the actor. ADR 0059
 replaces them with named targets in one breaking migration; its design was
 accepted in [#675](https://github.com/ModernRelay/omnigraph/pull/675), and
 [#1090](https://github.com/ModernRelay/omnigraph/pull/1090) implemented it on
@@ -127,13 +127,13 @@ without a graph policy, and the CLI still has no command that asks.
 **Clients keep their own registries, and they drift.** Studio parses the CLI's
 `config.yaml` and `credentials` file itself, finds a token by server name where
 the CLI sends one only for a URL under a declared server (since #1030), and
-keeps a second list of servers it adds, with tokens in its own keychain. RFC
+keeps a second list of servers it adds, with tokens in its own keychain. ADR
 0059 replaces the configuration format. A GUI launched from Finder sees
 launchd's environment, not the shell's, so environment tokens are invisible to
 it.
 
 **Desktop agents need a stdio client path to an existing server.**
-[RFC 0003](0003-mcp-server-surface.md) makes the server's `/mcp` the only MCP
+[ADR 0003](../adr/0003-mcp-server-surface.md) makes the server's `/mcp` the only MCP
 implementation and defers a stdio bridge "only if local desktop clients need
 it". A bridge can satisfy that need while leaving tools and serving authority
 at the existing server.
@@ -152,9 +152,9 @@ serving boundary or the server binary.
 
 ```text
 # Where things are, and who I am there
-omnigraph target list|show|add|remove|import [NAME]   # RFC 0059
+omnigraph target list|show|add|remove|import [NAME]   # ADR 0059
 omnigraph login|logout --target NAME
-omnigraph credential get --target NAME          # RFC 0059: a static token, to a pipe only
+omnigraph credential get --target NAME          # ADR 0059: a static token, to a pipe only
 omnigraph access --target NAME [--branch B]     # my actor and allowed actions
 
 # The graph: each command is one HTTP route and one MCP tool
@@ -181,13 +181,13 @@ The tree is abridged: `snapshot`, `changes`, `graphs`, `init`, `upgrade`,
 keep their places. The data, history, schema, upkeep and cluster commands exist
 today; this RFC changes how they are addressed, how `--as` behaves on them and
 how they report failure. `access`, `studio` and `mcp` are new here,
-`target` and `credential` are RFC 0059's; `index rebuild` is today's `rebuild-full-text-indexes`; `use`
-and `profile`, which select and inspect RFC 0059's predecessors, retire with
+`target` and `credential` are ADR 0059's; `index rebuild` is today's `rebuild-full-text-indexes`; `use`
+and `profile`, which select and inspect ADR 0059's predecessors, retire with
 them. Groups are singular nouns followed by a verb, as `branch list` already is.
 
 ### Addressing
 
-RFC 0059 owns addressing, and this RFC adds nothing to it. Every command
+ADR 0059 owns addressing, and this RFC adds nothing to it. Every command
 selects its destination the same way: `--target NAME|ADDRESS`, else
 `defaults.target`, else an error. A name selects a configured target. An inline
 address, a path, a storage URI or a server endpoint, is a complete binding
@@ -197,7 +197,7 @@ the target's `default_graph`, and `--branch NAME` selects a branch where the
 operation takes one. A direct graph target already names its graph and rejects
 `--graph`.
 
-Legacy destination selectors and folder routing retire according to RFC 0059;
+Legacy destination selectors and folder routing retire according to ADR 0059;
 its explicit operands such as `init URI` remain. The operator-home migration
 and refusal rules also belong to that RFC.
 
@@ -207,7 +207,7 @@ this RFC; targeting client commands does not add a second server launcher.
 
 ### Targets
 
-RFC 0059 owns `target list`, `show`, `add`, `remove` and `import`, together with
+ADR 0059 owns `target list`, `show`, `add`, `remove` and `import`, together with
 `credential get`. The CLI remains the operator configuration's only program
 writer. Studio and terminal agents use the same configured server destinations
 and credential resolution rather than keeping a second list or token store.
@@ -233,7 +233,7 @@ Studio and the MCP bridge refuse direct targets before any graph open or server
 startup. Making a standalone graph available through HTTP requires the ordinary
 explicit cluster deployment workflow; this RFC creates no shortcut around it.
 
-| Target kind (RFC 0059) | `studio` | `mcp` | `credential get` |
+| Target kind (ADR 0059) | `studio` | `mcp` | `credential get` |
 |---|---|---|---|
 | Direct graph, root or catalogue | Refused: HTTP requires a configured server target | Refused: the bridge connects to an existing server | Refused |
 | Server with a token owner | Opens Studio on that server | Relays to its `/mcp` with the owner's token | Returns the owner's token |
@@ -307,7 +307,7 @@ An operation's actor is fixed where trust is established:
 
 - **Direct access.** The process holds storage credentials and declares its
   actor: `--as`, else `operator.actor`
-  ([CLI addressing](0011-cli-addressing-and-config.md)). The engine enforces the
+  ([CLI addressing](../adr/0011-cli-addressing-and-config.md)). The engine enforces the
   graph's policy for that actor.
 - **Served access.** The server resolves the actor from the bearer credential,
   and `--as` becomes an assertion. The CLI sends `Omnigraph-If-Actor: <actor>`,
@@ -428,7 +428,7 @@ Each exit has one meaning on every plane. Cluster commands keep reporting
 `Diagnostic` findings inside their results; a failed command still ends with
 the one envelope.
 
-The new codes, with the target and credential codes RFC 0059 defines, since the
+The new codes, with the target and credential codes ADR 0059 defines, since the
 registry holds every code:
 
 | Code | Commands | When |
@@ -441,7 +441,7 @@ registry holds every code:
 | `credential_terminal` | `credential get` | Stdout is a terminal |
 | `credential_anonymous` | `credential get` | The server target uses anonymous access |
 | `credential_missing` | `credential get` | No token is stored for the target's owner |
-| `target_invalid` | Target-resolving commands | The entry fails RFC 0059's resolver |
+| `target_invalid` | Target-resolving commands | The entry fails ADR 0059's resolver |
 | `target_exists` | `target add` | The name is taken |
 | `target_unknown` | `target show`, `target remove` | No target has the name |
 | `target_is_default` | `target remove` | The target is `defaults.target` |
@@ -651,7 +651,7 @@ stored static token, as `git credential fill` and `gh auth token` do for theirs:
 ```
 
 - It resolves the target's credential owner as the CLI does since #1030 and
-  RFC 0059: `OMNIGRAPH_TOKEN_<OWNER>`, then the owner's section of the `0600`
+  ADR 0059: `OMNIGRAPH_TOKEN_<OWNER>`, then the owner's section of the `0600`
   credentials file, checked against the owner's endpoint scope before either is
   read. `source` is `environment` or `credentials_file`. The CLI reads no
   unkeyed token.
@@ -993,7 +993,7 @@ A client that refuses unknown fields in error bodies must accept
 - **Bounded and observable (11).** Server limits and operation lifecycle keep
   their owners. One code registry and disposition object describe failures;
   clients do not silently replay an uncertain operation.
-- **One source of truth (12).** RFC 0059 owns target and credential resolution.
+- **One source of truth (12).** ADR 0059 owns target and credential resolution.
   The applied cluster revision remains the server's configuration authority;
   there is no local-server registry or second credential store.
 - **Deny-list.** No daemon, cooperative writer lock, process-local fencing,
@@ -1010,7 +1010,7 @@ A client that refuses unknown fields in error bodies must accept
 Storage changes only in the engine phase. The deliberate compatibility changes
 are:
 
-- **Addressing.** RFC 0059 owns the target migration and removal of legacy CLI
+- **Addressing.** ADR 0059 owns the target migration and removal of legacy CLI
   selectors. This RFC adds no further destination selector or target state.
 - **Exit codes.** Managed refusals move from 2 to 1, managed
   `recovery_required` from 4 to 2, managed cancellation from 6 to 1, and usage
@@ -1025,7 +1025,7 @@ are:
 
 New client contracts are `studio`, `mcp` and `access`, their machine-readable
 outputs where applicable, protocol discovery, and the Studio link format.
-RFC 0059 owns `target` and `credential get`. Studio stops reading the CLI's
+ADR 0059 owns `target` and `credential get`. Studio stops reading the CLI's
 files and maintaining its own server list. Direct targets refuse in clients
 that require HTTP; there is no automatic migration or implicit graph adoption.
 
@@ -1043,7 +1043,7 @@ export and load ([Engine](#engine-control-facts-on-the-version-cas)).
 | A separate local-serving model for standalone graphs or read-only cluster snapshots | Discontinued on 2026-10-20. Generated identities and policies, separate route availability, boot and shutdown paths, and process discovery create another contract to maintain. A local ordinary cluster already uses the accepted serving model. |
 | Fold the server binary into a new `serve` command | Not needed for target resolution or client access. This RFC preserves the existing binary and boot interface. |
 | Automatically turn a direct target into a server or adopt a graph into a cluster | A direct destination does not authorize a new deployment, policy or process lifetime. Clients requiring HTTP select an existing server target. |
-| A daemon through which every CLI command writes | Cross-machine correctness still belongs to the engine; a daemon adds lifecycle and version skew. [Unified access paths](0009-unified-access-paths.md) rejects a localhost funnel for embedded access. |
+| A daemon through which every CLI command writes | Cross-machine correctness still belongs to the engine; a daemon adds lifecycle and version skew. [Unified access paths](../adr/0009-unified-access-paths.md) rejects a localhost funnel for embedded access. |
 | A cooperative machine-local writer lock | Protects only cooperating writers on one machine. The manifest CAS must protect every supported writer. |
 | A CLI-only refusal field beside the HTTP API's `code` | Two code namespaces for one failure; one registry keeps consumers consistent. |
 | Studio bundles an engine, or starts a local server | Adds storage ownership and lifecycle to a client whose connection contract can use the existing server. |
@@ -1077,7 +1077,7 @@ Extend the existing owners in [the testing map](../dev/testing.md):
 - **Server, `boot_settings.rs`:** preserve cluster-only boot, applied-state
   authority and the existing lifecycle while changing HTTP error contracts.
 - **CLI, existing command/config owners:** target and credential behavior
-  follows RFC 0059; `access` answers for direct graph, direct root and server targets, a direct
+  follows ADR 0059; `access` answers for direct graph, direct root and server targets, a direct
   graph in a cluster layout reading the ledger at its root, refuses direct
   catalogue and managed targets, and tells an absent store (`not_found`) from
   a damaged one (`internal`), as
@@ -1156,9 +1156,9 @@ repositories' changes are listed as dependencies, made and reviewed there.
 | Engine and catalog | The control-fact design above, including per-attempt checks, branch registration and retirement, proposal drops, cleanup authority, upgrade and cross-process qualification. |
 | `omnigraph-api-types` | Code registry, disposition and operation table; reuse the shipped access output. |
 | `omnigraph-server` | Actor assertions, disposition and operation parity on the ordinary cluster-backed server. Keep the binary, boot sources, policy, admission, deployment routes and lifecycle. |
-| `omnigraph-cli` | Access reporting, actor assertions, failure/exit consistency, server-only MCP bridge and Studio opener, operation parity and protocol discovery. Reuse RFC 0059 target and credential commands. |
+| `omnigraph-cli` | Access reporting, actor assertions, failure/exit consistency, server-only MCP bridge and Studio opener, operation parity and protocol discovery. Reuse ADR 0059 target and credential commands. |
 | Packaging | Keep the server binary and existing deployment entrypoint. Any existing entrypoint defect is an independent fix, not a reason to replace the binary. |
-| Docs and skill | Document retained commands and HTTP contracts. Preserve cluster-only serving; update the engine support boundary only when its phase qualifies. Amend RFC 0003 for the stdio client bridge it deferred. Add release notes with each user-visible implementation phase. |
+| Docs and skill | Document retained commands and HTTP contracts. Preserve cluster-only serving; update the engine support boundary only when its phase qualifies. Amend ADR 0003 for the stdio client bridge it deferred. Add release notes with each user-visible implementation phase. |
 
 ### ModernRelay/omnigraph-studio
 
@@ -1170,7 +1170,7 @@ repositories' changes are listed as dependencies, made and reviewed there.
 | Configuration | Replace duplicate operator-config and credential parsing with the CLI's target and credential contracts. Migrate existing keychain server entries through the owning CLI once. |
 | Static tokens | Obtain with `credential get --json`, keep in memory, send only within the returned endpoint scope, and refresh on 401 without replaying uncertain writes. |
 | Access and failures | Show actions allowed by the access response; interpret `code` and disposition, and never replay an unknown write. |
-| Agents | Keep the gateway connected to the existing server and preserve its own branch/approval checks. Give agent CLI homes explicit targets through RFC 0059; never pass the captured credential environment to agents. |
+| Agents | Keep the gateway connected to the existing server and preserve its own branch/approval checks. Give agent CLI homes explicit targets through ADR 0059; never pass the captured credential environment to agents. |
 | Releases | Signed/notarized releases, a pinned team identifier and stable download locations gate the independent installer phase ([omnigraph-studio#3](https://github.com/ModernRelay/omnigraph-studio/issues/3)). |
 | Specs | Remove auto-hosting, local-server reuse and generated-policy assumptions from client specs. Preserve existing-server connection, access, link and agent requirements. |
 
@@ -1182,7 +1182,7 @@ versions coexist, clients select the contract per deployment and data hosts
 preserve the actor header. Control-plane problems should state their own
 disposition so the CLI need not classify every sent request as unknown.
 
-Its CLI procedures follow RFC 0059's target migration. The server executable,
+Its CLI procedures follow ADR 0059's target migration. The server executable,
 launch arguments and deployment lifecycle do not change under this RFC. The
 engine phase changes graph-internal state under its format gate, not the
 control plane's boot contract. OAuth and managed MCP remain the independent
@@ -1200,7 +1200,7 @@ their tests, user documentation and release note.
    The access route already shipped in
    [#1073](https://github.com/ModernRelay/omnigraph/pull/1073); independent
    remaining work stays in progress.
-2. **Targets and access reporting.** Build on accepted RFC 0059 and its merged
+2. **Targets and access reporting.** Build on accepted ADR 0059 and its merged
    implementation, [#1090](https://github.com/ModernRelay/omnigraph/pull/1090).
    Add the access command without a process registry or serving command.
 3. **Existing-server clients and operation parity.** An existing-server stdio MCP
@@ -1234,7 +1234,7 @@ serving phase counts toward completion.
    upgrades; the implementation must assign the actual next stamp against its
    merge base.
 
-RFC 0059 owns target grammar, migration and headless managed configuration;
+ADR 0059 owns target grammar, migration and headless managed configuration;
 its accepted decision is a dependency, not an unresolved request here.
 
 ## Appendix A: changes for separate decisions
@@ -1248,11 +1248,11 @@ scope as cross-process correctness and access reporting.
 
 | | Change | Why it is separate | Recommendation |
 |---|---|---|---|
-| A1 | `WWW-Authenticate` on every 401 | Changes every protected route's 401 for every client | Implemented for issue [#1020](https://github.com/ModernRelay/omnigraph/issues/1020) with an amendment to RFC 0003 |
+| A1 | `WWW-Authenticate` on every 401 | Changes every protected route's 401 for every client | Implemented for issue [#1020](https://github.com/ModernRelay/omnigraph/issues/1020) with an amendment to ADR 0003 |
 | A2 | OAuth for standard clients and managed access | Security-sensitive and cross-repository, gated on the managed control plane's own qualification | Control-plane and Studio spec changes; tracking issue [#1025](https://github.com/ModernRelay/omnigraph/issues/1025) |
 | A3 | MCP relay for managed targets | Lends the CLI's native managed authority to local agents | Decided after A2, in [#1025](https://github.com/ModernRelay/omnigraph/issues/1025) |
 | A4 | Retire the test-shaped constructors | Public API removal with test churn across crates | Issue [#1021](https://github.com/ModernRelay/omnigraph/issues/1021), with ordinary cluster-backed replacements |
-| A5 | RFC 0059 alignment | Accepted target contract with independent implementation | Design accepted in [#675](https://github.com/ModernRelay/omnigraph/pull/675); implementation [#1090](https://github.com/ModernRelay/omnigraph/pull/1090) |
+| A5 | ADR 0059 alignment | Accepted target contract with independent implementation | Design accepted in [#675](https://github.com/ModernRelay/omnigraph/pull/675); implementation [#1090](https://github.com/ModernRelay/omnigraph/pull/1090) |
 | A6 | Defects found | Bugs, independent of this design | One issue each, linked in A6 |
 
 ### A1. `WWW-Authenticate` on every 401
@@ -1269,7 +1269,7 @@ the host's root: a deployment may publish it only at
 
 **Disposition:** implemented for issue
 [#1020](https://github.com/ModernRelay/omnigraph/issues/1020), with an amendment
-to RFC 0003.
+to ADR 0003.
 
 ### A2. OAuth for standard clients and managed access
 
@@ -1277,7 +1277,7 @@ A client other than the CLI should reach an OIDC-enabled server, self-hosted or
 managed, as a standard OAuth public client rather than borrow the CLI's
 credentials. A managed data token is a bearer credential valid for up to 24
 hours that removing admission does not retract (the managed-data guide and
-RFC 0053 describe both), and credential families stay separate. The client
+ADR 0053 describe both), and credential families stay separate. The client
 flow:
 
 1. Discover the protected-resource metadata as A1 describes; take `resource` and
@@ -1356,9 +1356,9 @@ It does not wait for or introduce an alternate local-serving API.
 around current caller evidence and the existing cluster-backed model. The
 former dependency on `AppState::local` is withdrawn.
 
-### A5. RFC 0059 alignment
+### A5. ADR 0059 alignment
 
-[RFC 0059](https://github.com/ModernRelay/omnigraph/blob/main/docs/rfcs/0059-config-cli-coherency.md)
+[ADR 0059](https://github.com/ModernRelay/omnigraph/blob/main/docs/adr/0059-config-cli-coherency.md)
 was accepted in [#675](https://github.com/ModernRelay/omnigraph/pull/675).
 It owns the singular target group, inline addresses, one breaking migration,
 credential binding and `credential get`, and
@@ -1398,7 +1398,7 @@ proposal.
   `open?target=` and exits, Studio owns its sessions through `serve --reuse`,
   and links open read-only. The access route, the server-wide challenge, OAuth
   and managed access, the managed MCP relay, the constructor removal and the
-  RFC 0059 additions moved to Appendix A with a recommended RFC or issue each.
+  ADR 0059 additions moved to Appendix A with a recommended RFC or issue each.
 - 2026-10-16: Linked the Appendix A issues and the comment on PR #675, and
   described the managed control plane by what it must change rather than by
   its internal specs.
@@ -1407,7 +1407,7 @@ proposal.
 - 2026-10-17: Reconciled with main and open pull requests. #1030 and #1029
   fixed two A8 defects, and static tokens follow #1030's owner-keyed rule. The
   commands follow #1047's structure and #1031's version fields. The target
-  listing and writer moved here from A7 as a deliberate exception to RFC 0059,
+  listing and writer moved here from A7 as a deliberate exception to ADR 0059,
   which has not answered; panel agents keep Studio's gateway. Added the binding
   digest on links, stderr-only logs, exhaustive action classes, actor-views
   graphs (#951), the merge `dry_run` refusal, the schema note for #963, `--as`
@@ -1487,7 +1487,7 @@ proposal.
   makes the registration the branch's visibility point and gives cleanup an
   authority to read in place of the seven-day age. Until PR 963 lands, a
   registration refuses when main's contract moved past its fork; after it, PR
-  963's rule wins. Only the upgrade census raises the new stamp. RFC 0059's
+  963's rule wins. Only the upgrade census raises the new stamp. ADR 0059's
   accepted revision in PR #1090 owns addressing, inline addresses included,
   and the `target` and `credential` commands; deployments pass their root
   through `--target`. The access route is #1073's, and this RFC adds the
@@ -1509,17 +1509,17 @@ proposal.
   no auto-hosting or implicit graph adoption replaces it. Retained independent
   target consumption, access, actor assertions, dispositions/exits, operation
   parity, existing-server MCP/Studio clients and cross-process engine work.
-  RFC 0059's design is accepted by #675; #1090 remains its implementation,
+  ADR 0059's design is accepted by #675; #1090 remains its implementation,
   separate from this draft. The three serving PRs are closed unmerged and
   #980 is closed as not planned. #1084 is also closed unmerged; useful
   existing-server MCP adapter logic may be selectively reused in a future
   separate PR. No cherry-pick or implementation is part of this
   change, and the future client proposal remains draft. Constructor
   cleanup (#1021) remains independent with
-  ordinary cluster-backed fixtures. RFC 0059's former reference to this
+  ordinary cluster-backed fixtures. ADR 0059's former reference to this
   separate local-serving proposal never accepted it and creates no remaining
   serving dependency.
-- 2026-10-20: #1090 merged RFC 0059's implementation, so `blocked_on` is empty
+- 2026-10-20: #1090 merged ADR 0059's implementation, so `blocked_on` is empty
   and the target-dependent commands build on main.
 - 2026-10-20: Accepted by maintainer decision (Ragnor): the actor assertion
   (`Omnigraph-If-Actor`), the error-code registry and `disposition`, the exit
@@ -1551,7 +1551,7 @@ proposal.
   and a read of the fact is final only after the chain moves past it. The
   pending-branch `service_unavailable` row is gone. Read-back follows #1092's
   split, a not-ready branch's absent fields are named, and the access evidence
-  uses RFC 0059's target kinds.
+  uses ADR 0059's target kinds.
 - 2026-10-20: Aligned with actor views and subgraph sharing (#951): it fills
   the access output's reserved `view` field with the caller's own view facts,
   its refusals join the one registry with `effects: none` and `action: fix`,
@@ -1574,7 +1574,7 @@ proposal.
   without OIDC), "The challenge would move into the authentication middleware
   every route shares", and A1's recommendation, now its disposition.
 - 2026-10-22: MCP parity implemented as phase 3 of
-  [RFC 0003](0003-mcp-server-surface.md). The change-feed
+  [ADR 0003](../adr/0003-mcp-server-surface.md). The change-feed
   baseline joins the byte-stream exceptions: its route answers an NDJSON entity
   snapshot, an export stream, whose cursor is valid only once the snapshot is
   installed, so no bounded tool result can carry it. Stored mutations are
@@ -1595,7 +1595,7 @@ proposal.
   OIDC servers and every other client, and the launcher's refusal of a managed
   target (the target table and Opening Studio) is unchanged.
 - 2026-10-30: The server's `--mcp-allow-adhoc` and `--mcp-allow-writes` boot
-  settings are removed ([RFC 0003](0003-mcp-server-surface.md), decision log
+  settings are removed ([ADR 0003](../adr/0003-mcp-server-surface.md), decision log
   2026-10-29): `/mcp` lists every tool and the applied policy is the write
   ceiling. Superseded sentences: "The existing server is the ceiling: without
   `--mcp-allow-writes` it lists no write tools, and its applied policy still
