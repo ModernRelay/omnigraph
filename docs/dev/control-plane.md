@@ -149,9 +149,11 @@ deployment's drain of the graph.
 
 ## Deployment ledger
 
-Fresh apply creates ledger v5 under its bootstrap lock. Each new writer
-admission records its lock ID and advances the admission generation by a
-conditional ledger replacement. Stamping preserves the deployment revision,
+Fresh apply creates ledger v5 under its bootstrap lock at `state_revision` 1.
+Every persisted ledger requires a positive revision, including an empty
+cluster's. A successful status read reports zero only when no ledger exists.
+Each new writer admission records its lock ID and advances the admission
+generation by a conditional ledger replacement. Stamping preserves the deployment revision,
 inputs and results. Only a definite version conflict permits another logical
 stamp attempt, up to six submissions per object per admission. An unresolved
 response requires read-back or recovery. When a served deployment or operation-record

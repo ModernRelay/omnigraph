@@ -166,6 +166,9 @@ and restore the backup at the original path before checking the ID.
 Cluster inspection, deployment and serving require ledger v5. On
 `unsupported_state_version`, preserve the root and use its originating build.
 There is no in-place conversion. Use a fresh root for a new deployment.
+If an existing ledger has a missing or zero `state_revision`, stop writers,
+settle prior I/O and restore the ledger from a trusted copy. Never guess the
+revision or use `apply` to repair it.
 Retired `__cluster/recoveries/*.json` evidence blocks serving and writer admission
 for the whole cluster. Resolve it with the original build. Never remove evidence
 to force startup.
