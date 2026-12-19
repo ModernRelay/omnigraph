@@ -385,7 +385,7 @@ and a logical `RankFuse` becomes a physical `RankFuse` over two copies of the
 pipeline subtree, one per arm, each with its own ranked `Scan`; the fusion
 appends the fused score as `<primary binding>._rrf` (`F64`) and the physical
 `Sort` above leads with it, then the remaining keys, then the binding ids,
-so `Limit` cuts rows and never fused entities (RFC 0047 §Total order). Before planning, the engine reads destination dataset file sizes
+so `Limit` cuts rows and never fused entities (ADR 0047 §Total order). Before planning, the engine reads destination dataset file sizes
 from pinned Lance manifests for the hash-join byte estimate. If the row ratio
 allows a hash join but whole-table bytes reject it, the engine reads per-column
 compressed sizes from Lance metadata and plans with those statistics. Sparse

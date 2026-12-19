@@ -2,7 +2,7 @@
 
 Omnigraph has one durable ingestion model: a bounded batch becomes visible through the ordinary `Load` writer and one graph commit. There is no separate streaming database, WAL, token ledger, lane lifecycle, or acknowledgement tier.
 
-The rejected designs are retained in [RFC 0018](../rfcs/0018-ingest-wal.md) and [RFC 0026](../rfcs/0026-memwal-streaming-ingest.md). They are history, not implementation guidance.
+The rejected designs are retained in [ADR 0018](../adr/0018-ingest-wal.md) and [ADR 0026](../adr/0026-memwal-streaming-ingest.md). They are history, not implementation guidance.
 
 ## Current surfaces
 

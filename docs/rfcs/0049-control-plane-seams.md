@@ -259,8 +259,8 @@ wire consumers together; it does not require a storage migration.
 - **Use `state.lock: false` for observation.** It is a bundle setting that
   changes every command and warns on each, and it cannot label a result as
   observed. Rejected.
-- **Implement RFC 0034's `ReadOnlyProbe` first.** This was an alternative when
-  this RFC was drafted; RFC 0034 is now superseded. The engine's read-only open
+- **Implement ADR 0034's `ReadOnlyProbe` first.** This was an alternative when
+  this RFC was drafted; ADR 0034 is now superseded. The engine's read-only open
   already skipped recovery; what observation needed was the cluster crate not
   taking its lock and not writing. The wider completion design was not required.
 - **Restore a ledger from a file.** Drafted, then deferred: its real use is a
@@ -273,8 +273,8 @@ wire consumers together; it does not require a storage migration.
 - **Report the boot digest on `/healthz`.** Liveness and readiness have
   different consumers and different failure semantics; a draining replica is
   alive and not ready. Rejected.
-- **Wait for RFC 0035's shutdown coordinator.** This was an alternative when
-  this RFC was drafted; RFC 0035 is now superseded. The deadline boundary was
+- **Wait for ADR 0035's shutdown coordinator.** This was an alternative when
+  this RFC was drafted; ADR 0035 is now superseded. The deadline boundary was
   independently shippable without the full admission design.
 - **A Tokio task as the watchdog.** A task cannot fire while the executor is
   blocked or the runtime is tearing down, which are exactly the cases a
@@ -312,7 +312,7 @@ wire consumers together; it does not require a storage migration.
 ## Unresolved questions
 
 None that block acceptance. The default grace of 25 seconds matched the earlier
-RFC 0035 proposal; it is a default, not a contract.
+ADR 0035 proposal; it is a default, not a contract.
 
 ## Decision log
 
@@ -349,7 +349,7 @@ RFC 0035 proposal; it is a default, not a contract.
 - 2026-09-06: accepted the zero-graph readiness amendment from RFC 0005;
   implementation and process HTTP evidence follow without a wire-format change.
 - 2026-09-29: The server runtime proposal replaces the active references to
-  RFCs 0034 and 0035 in Summary, Motivation, and Shutdown. Alternatives retain
+  ADRs 0034 and 0035 in Summary, Motivation, and Shutdown. Alternatives retain
   those identifiers as historical context. Observe, readiness, and bounded
   shutdown remain this RFC's accepted decisions.
 - 2026-09-30: Clarified that the proposed v0.12 server contract may replace

@@ -638,7 +638,7 @@ fn branch_controls_reuse_phased_isolation_and_verify_exact_branch_views() {
     assert!(!controls.contains(".optimize().await"));
 }
 
-/// The concurrent-writes throughput diagnostic (RFC 0067 "What to measure")
+/// The concurrent-writes throughput diagnostic (ADR 0067 "What to measure")
 /// keeps its measurement honest by construction. Pins, in the order the run
 /// executes them:
 ///

@@ -1,8 +1,9 @@
 # Developer guide
 
 These pages describe the system that exists now: its architecture, invariants,
-change boundaries, and test ownership. Design history and proposals belong in
-[RFCs](../rfcs/); user behavior belongs in the [user guide](../user/).
+change boundaries, and test ownership. Proposals belong in [RFCs](../rfcs/),
+past decisions in [ADRs](../adr/); user behavior belongs in the
+[user guide](../user/).
 
 ## Before every change
 
@@ -56,8 +57,9 @@ and invariants rather than duplicating those details.
 ## History and decisions
 
 - [RFC process and registry](../rfcs/README.md)
+- [Architecture decision records](../adr/README.md)
 - [Release notes](../releases/)
 - Git history for superseded implementation plans and handoff notes
 
-An implemented RFC records why a decision was made; it does not replace the
-current guides above. A roadmap belongs in an issue, not in `docs/dev/`.
+An ADR records why a decision was made; it does not replace the current guides
+above. A roadmap belongs in an issue, not in `docs/dev/`.

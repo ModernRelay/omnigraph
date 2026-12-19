@@ -1,4 +1,4 @@
-//! Table pins and their detached chains (RFC 0067, detached-only tables).
+//! Table pins and their detached chains (ADR 0067, detached-only tables).
 //! Writers stage on the pin (`open_pinned_for_write`) and never promote it;
 //! `table_location` and `open_at` resolve a pin's versions.
 

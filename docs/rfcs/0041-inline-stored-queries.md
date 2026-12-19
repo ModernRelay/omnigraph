@@ -17,7 +17,7 @@ blocked_on: []
 # RFC 0041: Inline and stored queries
 **Tickets:** MR-656 (inline `-e` + URL rename), MR-668 (multi-graph, shipped),
 MR-976 (historical envelope proposal), and MR-969 (stored queries; MCP follow-up
-is now RFC 0003)
+is now ADR 0003)
 **Historical target:** v0.6.x patch series (MR-656) through the stored-query
 work later shipped in the v0.10 line.
 
@@ -25,7 +25,7 @@ work later shipped in the v0.10 line.
 > queries, `GET /queries`, `POST /queries/{name}`, and the coarse
 > `invoke_query` Cedar gate ship. The richer request/response envelope below
 > remains design history, not a current contract. MCP transport is owned by the
-> still-draft [RFC 0003](0003-mcp-server-surface.md) and is intentionally absent
+> still-draft [ADR 0003](../adr/0003-mcp-server-surface.md) and is intentionally absent
 > from this RFC.
 
 ## Summary
@@ -241,7 +241,7 @@ omnigraph queries validate --cluster ./company-brain --graph knowledge
 ```
 
 Stored invocations resolve the server, credentials, and graph through the
-operator config/profile model from [RFC 0011](0011-cli-addressing-and-config.md).
+operator config/profile model from [ADR 0011](../adr/0011-cli-addressing-and-config.md).
 Ad-hoc file and inline invocations can also run directly against a store.
 
 ### Lifecycle
@@ -296,7 +296,7 @@ expansion did not; clients must use the current typed `ReadOutput` and
 `@description`/`@instruction` metadata, and read-vs-mutate classification are
 shipped. Per-query-name authorization is not.
 
-**MCP follow-up:** extracted to [RFC 0003](0003-mcp-server-surface.md). No MCP
+**MCP follow-up:** extracted to [ADR 0003](../adr/0003-mcp-server-surface.md). No MCP
 transport route is accepted by this RFC.
 
 **Phase 4: MR-969 PR 3 (Cedar deny-on-ad-hoc sugar).** Small Cedar-language addition so operators can lock down `/read` / `/query` while keeping `/queries/*` open. Independent of PRs 1-2.

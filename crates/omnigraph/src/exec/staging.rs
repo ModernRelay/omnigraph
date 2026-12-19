@@ -4,7 +4,7 @@
 //! `mutate_as` or `load` query. At end-of-query it prepares one staged Lance
 //! transaction per touched table, on the dataset its registration names, then
 //! joins the RFC-022 protocol: acquire ordered gates, revalidate the complete
-//! read set, commit each effect as a detached version (RFC 0067), and return
+//! read set, commit each effect as a detached version (ADR 0067), and return
 //! the exact publisher inputs while retaining the guards through manifest CAS.
 //!
 //! Read-your-writes within the same query is satisfied by the in-memory
@@ -112,7 +112,7 @@ pub(crate) struct StagedTablePath {
     pub(crate) full_path: String,
     /// Final Lance ref recorded in the manifest update.
     pub(crate) table_branch: Option<String>,
-    /// The manifest registration the pin was read from (RFC 0067).
+    /// The manifest registration the pin was read from (ADR 0067).
     pub(crate) entry: crate::db::DatasetEntry,
 }
 
@@ -1224,7 +1224,7 @@ pub(crate) struct CommittedMutation {
 
 decide_seam! {
     /// After each table's detached effect is durable, before the next table's
-    /// (RFC 0067). Nothing is graph-visible yet: a failure here leaves the
+    /// (ADR 0067). Nothing is graph-visible yet: a failure here leaves the
     /// graph unchanged and the detached manifests as reclaimable garbage.
     pub static MUTATION_POST_TABLE_COMMIT = ("mutation.post_table_commit", Mutation, [Fail]);
 }
@@ -1232,7 +1232,7 @@ decide_seam! {
 impl StagedMutation {
     /// Acquire ordered schema/branch/table gates, revalidate the complete read
     /// set, commit every staged effect as a detached version of its pinned
-    /// base (RFC 0067), and return the publisher input plus guards. No Lance
+    /// base (ADR 0067), and return the publisher input plus guards. No Lance
     /// HEAD moves here, and the published pins stay detached.
     ///
     /// **Caller must hold the returned gates across the
