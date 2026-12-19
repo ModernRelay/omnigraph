@@ -1,0 +1,1 @@
+- Allow historical snapshot reads of properties later promoted to required when the pinned version contains no nulls, and refuse with a typed manifest error when nulls exist.
