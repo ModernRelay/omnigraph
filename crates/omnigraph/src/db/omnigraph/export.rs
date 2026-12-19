@@ -152,8 +152,8 @@ pub(super) async fn entity_at_target(
     type_key: &str,
     id: &str,
 ) -> Result<Option<serde_json::Value>> {
-    let resolved = db.resolved_target(target).await?;
-    entity_from_snapshot(db, &resolved.snapshot, type_key, id).await
+    let snapshot = db.snapshot_of(target).await?;
+    entity_from_snapshot(db, &snapshot, type_key, id).await
 }
 
 pub(super) async fn entity_at(
@@ -163,8 +163,6 @@ pub(super) async fn entity_at(
     graph_manifest_version: u64,
 ) -> Result<Option<serde_json::Value>> {
     let snap = db
-        .coordinator
-        .load_full()
         .snapshot_at_graph_manifest_version(graph_manifest_version)
         .await?;
     entity_from_snapshot(db, &snap, type_key, id).await

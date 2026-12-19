@@ -691,8 +691,10 @@ pub(super) async fn index_status_on_branch(
     only: Option<&std::collections::BTreeSet<String>>,
     probe: TrainabilityProbe,
 ) -> Result<IndexStatusReport> {
-    let snapshot = db.snapshot_for_branch(branch).await?;
-    index_status_on_snapshot(db, branch, snapshot, only, probe).await
+    let (resolved, catalog) = db
+        .capture_read_view(ReadTarget::branch(branch.unwrap_or("main")))
+        .await?;
+    index_status_on_snapshot(db, branch, resolved.snapshot, &catalog, only, probe).await
 }
 
 /// [`index_status_on_branch`] over a snapshot the caller already holds, so a
@@ -702,10 +704,10 @@ pub(super) async fn index_status_on_snapshot(
     db: &Omnigraph,
     branch: Option<&str>,
     snapshot: crate::db::Snapshot,
+    catalog: &Catalog,
     only: Option<&std::collections::BTreeSet<String>>,
     probe: TrainabilityProbe,
 ) -> Result<IndexStatusReport> {
-    let catalog = db.catalog();
     let mut table_keys: Vec<String> = catalog
         .node_types
         .keys()
@@ -727,7 +729,7 @@ pub(super) async fn index_status_on_snapshot(
             .load_indices()
             .await
             .map_err(OmniError::storage)?;
-        for declared in declared_indexes(&catalog, &table_key) {
+        for declared in declared_indexes(catalog, &table_key) {
             let facts = index_facts(db, &ds, &declared, total, &inventory, probe).await?;
             indexes.push(classify_index(&table_key, &declared, &facts));
         }
@@ -863,7 +865,9 @@ pub(super) async fn failpoint_publish_table_head_without_index_rebuild_for_test(
     table_branch: Option<&str>,
 ) -> Result<u64> {
     let branch = normalize_branch_name(branch)?;
-    let snapshot = db.snapshot_for_branch(branch.as_deref()).await?;
+    let snapshot = db
+        .snapshot_of(ReadTarget::branch(branch.as_deref().unwrap_or("main")))
+        .await?;
     let entry = snapshot
         .dataset(table_key)
         .ok_or_else(|| OmniError::manifest(missing_graph_type_at_snapshot(table_key)))?;
