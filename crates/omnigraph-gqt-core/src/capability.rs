@@ -291,7 +291,19 @@ impl Case {
                         Capability::Plan,
                     ));
                 }
+                if let ControlWrite::Merge { plan: Some(_), .. } = &control.write {
+                    needs.push(Need::step(
+                        ordinal,
+                        "expect plan on a branch merge",
+                        Capability::Plan,
+                    ));
+                }
             }
+            Step::Mutate(mutate) if mutate.plan.is_some() => needs.push(Need::step(
+                ordinal,
+                "expect plan on a mutation",
+                Capability::Plan,
+            )),
             Step::Show(show) if !show.prefix.is_empty() => needs.push(Need::step(
                 ordinal,
                 "show with a settings prefix",

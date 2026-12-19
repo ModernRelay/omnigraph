@@ -107,6 +107,12 @@ pub fn admit_process_workload(case: &Case, measured: usize) -> Result<(), String
                 if let ControlWrite::Load { plan: Some(_), .. } = &control.write {
                     refused.push(format!("step {ordinal} (expect plan on a load)"));
                 }
+                if let ControlWrite::Merge { plan: Some(_), .. } = &control.write {
+                    refused.push(format!("step {ordinal} (expect plan on a branch merge)"));
+                }
+            }
+            Step::Mutate(mutate) if mutate.plan.is_some() => {
+                refused.push(format!("step {ordinal} (expect plan on a mutation)"));
             }
             Step::Show(show) if !show.prefix.is_empty() => {
                 refused.push(format!("step {ordinal} (show with a settings prefix)"));
