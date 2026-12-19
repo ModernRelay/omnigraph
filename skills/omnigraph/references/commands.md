@@ -425,16 +425,17 @@ snapshot.
 
 ```bash
 omnigraph queries validate --target .              # type-check every applied registry
+omnigraph queries list --target . --json           # identify each query by graph_id and name
 omnigraph queries list --target . --graph knowledge # list names and typed params
 omnigraph queries list --target prod --graph knowledge --json # a server's catalog
 ```
 
-`validate` operates on applied cluster state, not a graph URI, and checks every
-registry against its applied schema. `list` reads a direct cluster root, where
-`--graph` may select one graph, or one served graph, which a server or
-managed target selects with `--graph` or its `default_graph`; there `--json` prints the body of
-`GET /graphs/{graph_id}/queries`.
-Distinct from `lint`, which validates authoring source. See
+`validate` checks each registry against its applied schema. At a direct cluster
+root, `list` includes the graph ID with every query. Both commands accept
+`--graph` to select one applied graph and reject unknown IDs. On a server or
+managed target, `list` uses `--graph` or the target's `default_graph` and
+`--json` prints the body of `GET /graphs/{graph_id}/queries`.
+Use `lint` to validate authoring source. See
 [`stored-queries.md`](stored-queries.md).
 
 ## Operator Config & Credentials
