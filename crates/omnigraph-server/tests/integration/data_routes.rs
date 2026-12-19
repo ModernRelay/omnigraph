@@ -1609,7 +1609,7 @@ async fn stalled_export_refuses_a_second_cut_and_disconnect_releases_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn snapshot_route_returns_graph_and_published_dataset_versions() {
+async fn snapshot_route_returns_graph_and_published_dataset_versions_issue_1167() {
     let (temp, app) = app_for_loaded_graph().await;
     let graph = graph_path(temp.path());
     let expected_graph_manifest_version = manifest_dataset_version(&graph).await;
@@ -1662,6 +1662,59 @@ async fn snapshot_route_returns_graph_and_published_dataset_versions() {
         .expect("Knows dataset");
     assert_eq!(knows["entity_kind"], "edge");
     assert_eq!(knows["entity_count"], 3);
+
+    let (status, history) = get_json(&app, g("/commits?branch=main&limit=1")).await;
+    assert_eq!(status, StatusCode::OK, "{history}");
+    let head = history["head_commit_id"].as_str().unwrap();
+    let (status, fork) = json_response(
+        &app,
+        json_post("/branches", &json!({"name": "feature", "from": "main"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fork}");
+    assert_eq!(fork["from_commit_id"], head);
+
+    let next_head = load_commit(&app, r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#).await;
+    assert_ne!(next_head, head);
+
+    // contract: read:13
+    // The response held across the publish still identifies the older data.
+    assert_eq!(snapshot_body["graph_commit_id"], head);
+    assert_eq!(person["entity_count"], 4);
+    for (branch, expected_head, count) in [("main", next_head.as_str(), 5), ("feature", head, 4)] {
+        let (status, snapshot) = get_json(&app, g(&format!("/snapshot?branch={branch}"))).await;
+        assert_eq!(status, StatusCode::OK, "{snapshot}");
+        assert_eq!(snapshot["graph_branch"], branch);
+        assert_eq!(snapshot["graph_commit_id"], expected_head);
+        let branch_person = snapshot["datasets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|dataset| dataset["type_name"] == "Person")
+            .unwrap();
+        assert_eq!(branch_person["entity_count"], count);
+        if branch == "feature" {
+            assert_eq!(
+                branch_person["published_dataset_version"],
+                person["published_dataset_version"]
+            );
+        }
+
+        let (status, query) = json_response(
+            &app,
+            json_post(
+                "/query",
+                &json!({
+                    "branch": branch,
+                    "query": "query people() { match { $p: Person } return { $p.name } }"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert_eq!(query["graph_commit_id"], snapshot["graph_commit_id"]);
+        assert_eq!(query["row_count"], branch_person["entity_count"]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

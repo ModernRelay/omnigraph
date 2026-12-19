@@ -2394,10 +2394,9 @@ impl Omnigraph {
             .await
     }
 
-    pub(crate) async fn resolved_target(
-        &self,
-        target: impl Into<ReadTarget>,
-    ) -> Result<ResolvedTarget> {
+    /// Resolve a read target to one pinned snapshot and its effective graph
+    /// commit. A fresh branch carries the commit it inherited at the fork.
+    pub async fn resolved_target(&self, target: impl Into<ReadTarget>) -> Result<ResolvedTarget> {
         let target = target.into();
         let validate_live_snapshot = matches!(&target, ReadTarget::Branch(_));
         let resolved = self.resolve_target_after_schema_validation(target).await?;

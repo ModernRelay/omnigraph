@@ -43,13 +43,7 @@ pub(crate) async fn run_snapshot(
     if json {
         write_json(&payload, stdout)?;
     } else {
-        write_snapshot_human(
-            &payload.graph_branch,
-            payload.graph_manifest_version,
-            payload.internal_schema_version,
-            &payload.datasets,
-            stdout,
-        )?;
+        write_snapshot_human(&payload, stdout)?;
     }
     Ok(())
 }
