@@ -109,10 +109,10 @@ the promotion machinery out of a second storage format.
 ### Left out
 
 - Removing `old_versions_removed`. It was promised for the next release, and
-  was not removed (#1753).
+  was not removed.
 - The planned change-feed diff kept a predicate that filters on the row stamp.
   It could not run at the time, and whether it would become a fragment window
-  or the exact path was left open (#1754).
+  or the exact path was left open.
 - Pruning each branch's own `__manifest` history (#644), and an incremental
   cursor for the collector's discovery.
 - A route for converting a cluster-managed graph to the new stamp was left

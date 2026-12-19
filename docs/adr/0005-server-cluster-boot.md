@@ -80,7 +80,7 @@ there would have made the server read the state and the configuration together.
 - A ledger written before the bindings were recorded needed one more
   `cluster apply` before a cluster server could start from it.
 - Every stored query is listed by a cluster server. A permission for one stored
-  query, which would end that, was not built (#1748).
+  query, which would end that, was not built.
   ADR 0003 left it out too.
 - Graph roots were derived from the graph ID, `<dir>/graphs/<id>.omni`.
 

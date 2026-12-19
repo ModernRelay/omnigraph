@@ -84,7 +84,6 @@ purpose, so it cannot see an id change.
 ### Left out
 
 - The release benchmark at the proposed scale, and with it the goal that a
-  warm read at 5% churn take at most a tenth of a full scan
-  (#1764).
+  warm read at 5% churn take at most a tenth of a full scan.
 - Reuse across restarts. The benchmark decides whether it is worth its storage
   and invalidation cost.

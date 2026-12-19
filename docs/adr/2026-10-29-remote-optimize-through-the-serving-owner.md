@@ -116,8 +116,7 @@ Operation ids, acceptance, settlement and retention stay with this decision.
 
 ### Left out
 
-- Measuring the defaults on a serving host and turning the routes on
-  (#1761).
+- Measuring the defaults on a serving host and turning the routes on.
 - The record does not carry pending index work, and nothing reports which
   indexes a run built.
 - An exit status for a run with failed tables, to be decided together with

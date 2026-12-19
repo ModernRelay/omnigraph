@@ -103,11 +103,11 @@ transactions or indexes. Lance still owns every dataset in a clone.
   incomplete. Clone roots are disposable, with no upgrade path and no way to
   turn one into an ordinary graph.
 - The route agreement check ran on ten of the benchmark's engine scenarios,
-  not all of them (#1762). The timing
+  not all of them. The timing
   comparison ran on macOS with APFS only, not on Linux with XFS, where a
-  restore is a full byte copy (#1762).
+  restore is a full byte copy.
 - `cleanup` and `optimize` on a clone are not refused, and what they do there
-  is not defined (#1763).
+  is not defined.
 
 ### Left for other designs
 

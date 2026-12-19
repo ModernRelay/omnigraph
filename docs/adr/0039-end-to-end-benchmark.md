@@ -112,11 +112,11 @@ practice.
 ### Left out
 
 - The realistic profile: open-loop driving (#895), answer quality and the cost
-  column (#1752). The dataset choice was left open.
-- The A/A noise floor and comparison reports (#1752).
+  column. The dataset choice was left open.
+- The A/A noise floor and comparison reports.
 - Physical storage requests, their timing, the latency calibration and the
-  concurrency witness that the cross-check needs (#1752).
+  concurrency witness that the cross-check needs.
 - A proof of the effective build options, without which no record supports a
-  claim (#1752).
+  claim.
 - Scheduled runs and a real-S3 trend series, held back by rule 5, and recall
   and precision at k, left as future work.

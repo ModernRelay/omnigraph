@@ -103,16 +103,14 @@ and timestamps. Neither gave runs that repeat exactly.
 
 ### Left out
 
-- Qualifying lane B (#1751).
-- Crash cuts inside multipart uploads, renames and prefix deletes
-  (#1751).
+- Qualifying lane B.
+- Crash cuts inside multipart uploads, renames and prefix deletes.
 - Replay of the full call trace and stored objects, with guards against new
-  unseeded sources (#1751).
+  unseeded sources.
 - Failing a run on unattributed scheduler calls, and turns for finish and
-  timeout edges (#1751).
-- A versioned manifest that declares each nightly run
-  (#1751).
+  timeout edges.
+- A versioned manifest that declares each nightly run.
 - Strict replay of racing writers, and byte totals in the cost golden, which
-  wait on Lance (#1751).
+  wait on Lance.
 - Cost columns per real backend and the order-swap check from PR #503. They
   were left to a later benchmark design.
