@@ -986,7 +986,7 @@ fn export_row_data<'a>(
 
 /// Emits one JSON line per row. The logical envelope keys the identity as `id`
 /// beside `type` on every vintage, so `data` skips the leading system column and
-/// carries user properties only (RFC 0040).
+/// carries user properties only (ADR 0040).
 async fn emit_export_rows_from_batch<Emit, EmitFuture>(
     catalog: &Catalog,
     table_key: &str,

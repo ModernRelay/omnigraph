@@ -73,7 +73,7 @@ preparing another one.
 Historical queries keep the accepted live contract and rebind its aliases by
 stable identity to the selected historical table image. Retained contract rows
 do not introduce historical schema-language semantics. See
-[Schema contract in the manifest](../rfcs/2026-09-30-schema-contract-in-manifest.md).
+[Schema contract in the manifest](../adr/2026-09-30-schema-contract-in-manifest.md).
 
 ## Pending storage conversion
 
@@ -225,7 +225,7 @@ and Lance ancestry no longer require a tree before removing it.
 The design rationale is [ADR 0067](../adr/0067-detached-table-commits.md),
 which supersedes the sidecar protocol of
 [ADR 0022](../adr/0022-unified-write-path.md), and
-[RFC: Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md),
+[ADR: Detached-only tables](../adr/2026-09-21-detached-only-tables.md),
 which removes ADR 0067's promotion. The
-[schema-contract RFC](../rfcs/2026-09-30-schema-contract-in-manifest.md)
+[schema-contract ADR](../adr/2026-09-30-schema-contract-in-manifest.md)
 replaces its separate contract installation.

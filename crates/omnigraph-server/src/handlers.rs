@@ -75,7 +75,7 @@ pub(crate) async fn server_health() -> Json<HealthOutput> {
     })
 }
 
-/// Readiness witness (RFC 0049).
+/// Readiness witness (ADR 0049).
 ///
 /// Unauthenticated, and therefore minimal: it reports whether this replica
 /// is serving or draining, the applied `config_digest` it booted from, the

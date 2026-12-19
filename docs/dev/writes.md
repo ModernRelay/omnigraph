@@ -173,7 +173,7 @@ Finalization acquires the root-shared gate order:
 
 1. the schema gate — ordinary writers take a shared permit. Contract
    changes, branch creation and writer claims take an exclusive permit
-   (see [RFC 2026-09-18-shared-schema-gate](../adr/2026-09-18-shared-schema-gate.md)).
+   (see [ADR 2026-09-18-shared-schema-gate](../adr/2026-09-18-shared-schema-gate.md)).
 2. target branch;
 3. `(table_key, branch)` queue entries in sorted order: the touched tables for
    a mutation, load or index build, the whole catalog for merge, optimize and
@@ -329,8 +329,8 @@ physical-effect proofs:
 | BranchMerge | Per table. A table the target left at the merge base: a pointer switch, the target's registration taking the source's pin. A table both sides changed: a chain of detached chunk commits on the target's pin (the bounded ordered diff), published as one pin per table (`exec/merge.rs`) | One target-branch graph commit |
 | EnsureIndices / full-text rebuild | One detached `CreateIndex` batch per productive table, published as a pin like a mutation's effect (ADR 0067); ordinary ensure leaves untrainable vector work pending, explicit FTS rebuild replaces postings from rows | One graph publication when work lands |
 | Optimize | One detached compaction `Rewrite` per productive table (Lance's plan plus every fragment still holding a dropped column), chained with a detached whole rebuild of each index whose coverage lags and a detached build of each declared-but-unbuilt index, published as pins (ADR 0067) | One main-branch graph commit with an exact CAS on the pins the batch was planned from |
-| Mutation or BranchMerge `as commit` | The writer's own physical adapter, unchanged | One unpublished commit ([RFC](../rfcs/2026-10-10-unpublished-graph-commits.md)): the complete result rows written as a detached version `D` of the target's `__manifest` with the recipe of their publication in the transaction property `omnigraph.unpublished_graph_commit`, addressed by the reserved root tag `unpublished_<id>` created put-if-absent at `D` under the same `ExactGraphHead` authority; the branch head is unchanged, a merge keeps its merge-input tags, and `commit publish "<id>"` later replays the recipe through this same door under the captured authority, required to allocate the same id |
-| Mutation `as unattached branch [on <id>]` | The writer's own physical adapter over the base's table pins: a root stages against the recorded target's live head, a child against its base snapshot's detached pins (`WriteTxn.unattached_base`, `revalidate_unattached_base`) | One unattached snapshot ([RFC](../adr/2026-10-11-unattached-graph-branches.md)): the complete result rows written as a detached version `D` of the recorded target's `__manifest` with the version 2 candidate property (`UnattachedCommitProperty`: id, root, parent, no row clock), addressed by the reserved tag `unattached_<root>_<C>` created put-if-absent at `D` and acknowledged only after the root authority is revalidated (`stage_unattached` + `confirm_unattached`); the branch head is unchanged, a child's `parent_commit_id` is its base, `commit publish` answers `unattached_cannot_publish` (409), `commit drop` cascades descendants-first, and every tag of a root expires with the captured target authority; never published |
+| Mutation or BranchMerge `as commit` | The writer's own physical adapter, unchanged | One unpublished commit ([ADR](../adr/2026-10-10-unpublished-graph-commits.md)): the complete result rows written as a detached version `D` of the target's `__manifest` with the recipe of their publication in the transaction property `omnigraph.unpublished_graph_commit`, addressed by the reserved root tag `unpublished_<id>` created put-if-absent at `D` under the same `ExactGraphHead` authority; the branch head is unchanged, a merge keeps its merge-input tags, and `commit publish "<id>"` later replays the recipe through this same door under the captured authority, required to allocate the same id |
+| Mutation `as unattached branch [on <id>]` | The writer's own physical adapter over the base's table pins: a root stages against the recorded target's live head, a child against its base snapshot's detached pins (`WriteTxn.unattached_base`, `revalidate_unattached_base`) | One unattached snapshot ([ADR](../adr/2026-10-11-unattached-graph-branches.md)): the complete result rows written as a detached version `D` of the recorded target's `__manifest` with the version 2 candidate property (`UnattachedCommitProperty`: id, root, parent, no row clock), addressed by the reserved tag `unattached_<root>_<C>` created put-if-absent at `D` and acknowledged only after the root authority is revalidated (`stage_unattached` + `confirm_unattached`); the branch head is unchanged, a child's `parent_commit_id` is its base, `commit publish` answers `unattached_cannot_publish` (409), `commit drop` cascades descendants-first, and every tag of a root expires with the captured target authority; never published |
 
 Branch creation and deletion publish control facts through the catalog
 publisher. The `branch` row on `main` determines whether a branch exists
@@ -433,7 +433,7 @@ conflict so the next run re-plans. A failure before publication leaves
 unpublished staging the collector reclaims once it is dead.
 
 A mutation, load or Blob write prepared before such a publication is carried
-over it ([RFC](../adr/2026-11-10-writes-carried-over-row-preserving-publications.md)).
+over it ([ADR](../adr/2026-11-10-writes-carried-over-row-preserving-publications.md)).
 Under its gates, when the head moved, `revalidate_write_txn_carrying` checks
 that the schema contract, the table set and every registration's identity,
 location, native ref and row count are unchanged, and that every moved pin
@@ -652,7 +652,7 @@ and replacement contract row. A competing stale attempt cannot delete an
 existing table path; the final CAS decides publication. A pre-publication
 failure leaves the previous contract and graph visible. After publication,
 both are complete and only the disposable in-memory view may need refresh.
-See [Schema contract in the manifest](../rfcs/2026-09-30-schema-contract-in-manifest.md).
+See [Schema contract in the manifest](../adr/2026-09-30-schema-contract-in-manifest.md).
 
 `prepare_schema_apply_as` binds the canonical root and schema identity domain,
 exact main-branch authority, numeric manifest base, desired contract, actor and
@@ -691,10 +691,9 @@ A verified occupied candidate or exact fence receipt proves `NotPublished`;
 missing evidence remains `Unknown`. A stale no-op certificate is `NoOpRefused`.
 Settlement never replays the original schema, authorizes adopting a foreign
 contract into the achieved projection, or proves accepted native I/O has stopped. Prior-owner quiescence, current policy,
-exclusive admission and protected evidence remain caller obligations. These
-engine boundaries do not enable online server activation; the deployment
-protocol remains in the
-[server runtime RFC](../rfcs/2026-09-29-server-runtime-and-online-deployment.md).
+exclusive admission and protected evidence remain caller obligations. The
+server's deployment protocol, which builds on these boundaries, is recorded in
+[ADR: Server runtime and online deployment](../adr/2026-09-29-server-runtime-and-online-deployment.md).
 
 Branch merge follows it too, table by table. A table unchanged on the
 target since the merge base normally takes the source's pin without a
@@ -1090,7 +1089,7 @@ A new writer must:
 - prove bounds and crash windows at the owning layer.
 
 Design rationale and rejected alternatives live in
-[RFC: Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md),
+[ADR: Detached-only tables](../adr/2026-09-21-detached-only-tables.md),
 [ADR 0067](../adr/0067-detached-table-commits.md),
 [ADR 0022](../adr/0022-unified-write-path.md),
 [ADR 0023](../adr/0023-key-conflict-fencing.md), and

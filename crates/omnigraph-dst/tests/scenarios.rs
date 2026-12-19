@@ -1311,7 +1311,7 @@ fn dst_unbounded_staleness_probe() {
 /// (the shim's documented "draw order binds" limitation) — so retry
 /// OUTCOMES, not just counters, can flip between same-seed runs. This is
 /// the exact leak the prepared upstream Lance deterministic-mode
-/// contribution closes (RFC 0037, Determinism: what remains, item 1);
+/// contribution closes (ADR 0037, Determinism: what remains, item 1);
 /// once it lands, assert two-run `replay_normalized` equality here.
 #[test]
 #[serial]

@@ -25,7 +25,7 @@ use super::schema_shape::{
     SchemaShape, ShapePropertyRef, constraint_sort_key, schema_shape_hash,
 };
 
-/// The scalar's last value (RFC 0040): an IR at this number carries
+/// The scalar's last value (ADR 0040): an IR at this number carries
 /// `features`, a set of feature names, and every later schema feature adds a
 /// name, never a number.
 pub const SCHEMA_IR_VERSION_FEATURES: u32 = omnigraph_formats::engine::schema_ir::V5;
@@ -213,7 +213,7 @@ identity_newtype!(TableIncarnationId, "table incarnation id");
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaIR {
     pub ir_version: u32,
-    /// The feature names this graph requires (RFC 0040).
+    /// The feature names this graph requires (ADR 0040).
     pub features: BTreeSet<String>,
     pub schema_identity_domain: SchemaIdentityDomain,
     /// The next value to consume.  Type, property, and incarnation IDs share

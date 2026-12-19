@@ -98,6 +98,7 @@ the decision's current status. Implementation says how much of it was built.
 | [0002](0002-config-cli-architecture.md) | Config and CLI architecture | superseded | partial | `a50dabeb9dd055f7` |
 | [0003](0003-mcp-server-surface.md) | MCP server surface | accepted | complete | `6fd3ecc0c6b96d3e` |
 | [0004](0004-cluster-graph-schema-apply.md) | Cluster graph and schema apply | accepted | complete | `d079267aecd3212f` |
+| [0005](0005-server-cluster-boot.md) | Server boot from cluster state | accepted | complete | `ddcde14928ad0878` |
 | [0006](0006-object-storage-cluster-roots.md) | Object-storage cluster roots | accepted | complete | `d9b35128f814f508` |
 | [0007](0007-operator-config.md) | Per-operator configuration | accepted | complete | `4c5156e540ed7f4a` |
 | [0008](0008-retire-omnigraph-yaml.md) | Retire `omnigraph.yaml` | accepted | complete | `a8d3470d95f3e110` |
@@ -110,24 +111,35 @@ the decision's current status. Implementation says how much of it was built.
 | [0019](0019-heads-and-fences.md) | Heads and fences | superseded | partial | `1a0bb7670c8c2f76` |
 | [0022](0022-unified-write-path.md) | Unified graph-write protocol | accepted | complete | `dadf1141af85c6dc` |
 | [0023](0023-key-conflict-fencing.md) | Substrate-native key-conflict fencing | accepted | complete | `8dd21e04f9f70d5d` |
+| [0024](0024-durable-table-heads.md) | Durable table heads | rejected | not-started | `9085427bb49a9fea` |
+| [0025](0025-checkpoint-retention.md) | Checkpoint-pinned retention | rejected | not-started | `db8b96a399cd7a84` |
 | [0026](0026-memwal-streaming-ingest.md) | MemWAL streaming ingest | rejected | removed | `59816a45a25e8a33` |
 | [0027](0027-lineage-merge-deltas.md) | Lineage-based merge deltas | accepted | complete | `d9c45d1a732aa5af` |
 | [0028](0028-stable-schema-identity.md) | Stable schema identity and table incarnation | accepted | complete | `812b46406e7faee9` |
+| [0029](0029-azure-blob-storage.md) | Native Azure Blob storage | accepted | partial | `e5804f819c76e068` |
+| [0030](0030-cdc-time-travel.md) | Graph diffs, change feeds and retained history | accepted | partial | `bd2f455f8e8fc863` |
+| [0033](0033-blob-management.md) | Blob management | accepted | partial | `a7a3f7ff1407485d` |
 | [0034](0034-durable-recovery-authority.md) | Durable recovery authority and outcomes | superseded | not-started | `305b8de27936f337` |
 | [0035](0035-served-operation-ownership.md) | Served operation ownership | superseded | not-started | `274e60cd97cd97ff` |
 | [0036](0036-atomic-runtime-activation.md) | Atomic runtime activation and graph availability supervision | superseded | not-started | `bd6ce193dfe04006` |
+| [0037](0037-deterministic-simulation-harness.md) | Deterministic simulation harness | accepted | partial | `e9797fcaecc477b6` |
 | [0038](0038-typed-storage-failures.md) | Typed storage failures | accepted | complete | `0f513af6d0639b19` |
+| [0039](0039-end-to-end-benchmark.md) | The end-to-end benchmark | accepted | partial | `026b9cdd598eb548` |
+| [0040](0040-system-column-namespace.md) | System column namespace | accepted | complete | `952a04d7e287d09f` |
+| [0041](0041-inline-stored-queries.md) | Inline and stored queries | accepted | partial | `52cfc11d7b45acf3` |
 | [0042](0042-incarnation-suffixed-branch-refs.md) | Incarnation-suffixed native branch refs | accepted | complete | `d036718e76658d9f` |
 | [0043](0043-full-text-index-compatibility.md) | Full-text index compatibility and explicit rebuild | accepted | complete | `328e855eeabb5c94` |
 | [0044](0044-edge-keys.md) | Edge keys: derived edge identity | accepted | complete | `909beabb28bd65dc` |
 | [0045](0045-gq-logic-tests.md) | GQ logic tests | accepted | partial | `593b9624307b8c3f` |
 | [0046](0046-index-status.md) | Read-only index status | accepted | partial | `ff147a01a1b21d81` |
 | [0047](0047-search-plan-truth.md) | Search plan validation and result guarantees | accepted | complete | `65e73eeafe745fa7` |
+| [0049](0049-control-plane-seams.md) | Control-plane seams: observe, readiness witness, bounded shutdown | accepted | complete | `99817fa97a86bf59` |
 | [0051](0051-json-output-via-arrow.md) | JSON output via Arrow | accepted | partial | `d8ed925aa6c3cd05` |
 | [0052](0052-managed-control-plane-cli.md) | Managed control-plane CLI | accepted | complete | `429723bc1426b432` |
 | [0053](0053-offline-data-token-verification.md) | Offline data-token verification | accepted | complete | `2533d52004228c2e` |
 | [0054](0054-default-actor-provenance.md) | Default graph actor provenance | rejected | removed | `e6ab84975d5eda86` |
 | [0055](0055-gq-branch-statements.md) | Branch statements in GQ | accepted | complete | `51dc57c1b6debdc4` |
+| [0057](0057-bounded-merge-preparation.md) | Accepted-context reuse and bounded merge preparation | accepted | partial | `6207dcb257fa14eb` |
 | [0059](0059-config-cli-coherency.md) | Named targets and CLI coherency | accepted | complete | `8760ecb7cc635966` |
 | [0061](0061-managed-cluster-lifecycle.md) | Managed cluster lifecycle and config preparation | accepted | complete | `da5e5509fb321320` |
 | [0062](0062-manifest-version-clock.md) | Manifest version as the table registration clock | accepted | complete | `cd1505f41fecde92` |
@@ -141,20 +153,31 @@ the decision's current status. Implementation says how much of it was built.
 | [2026-09-10](2026-09-10-server-lifecycle-and-online-deployment.md) | Server lifecycle and online deployment | superseded | not-started | `de9640f735cc9849` |
 | [2026-09-16](2026-09-16-session-settings.md) | Session settings | accepted | complete | `2ad2576c2faf00a4` |
 | [2026-09-18](2026-09-18-shared-schema-gate.md) | Shared schema gate and the write critical section | accepted | complete | `e4f7a2bb0061387d` |
+| [2026-09-21](2026-09-21-detached-only-tables.md) | Detached-only tables | accepted | complete | `ee8663772a966dcb` |
 | [2026-09-24](2026-09-24-shared-expression-model.md) | Shared expression model | accepted | complete | `b8d4a105bac6cc11` |
+| [2026-09-26](2026-09-26-self-contained-server-testing.md) | Self-contained server testing with GQT and DST | rejected | not-started | `c75a5dd730f7c92a` |
+| [2026-09-29](2026-09-29-server-runtime-and-online-deployment.md) | Server runtime and online deployment | accepted | partial | `a8eec7f5b5d71c10` |
 | [2026-09-30](2026-09-30-exact-merge-receipts.md) | Exact merge receipts | accepted | complete | `cc435127c8a07e7c` |
 | [2026-09-30](2026-09-30-owned-server-operations.md) | Owned server operations | accepted | complete | `4eaf6f70f8c1dbf5` |
+| [2026-09-30](2026-09-30-schema-contract-in-manifest.md) | Schema contract in the manifest | accepted | complete | `9cd4890c3b5d67b6` |
 | [2026-09-30](2026-09-30-typed-edge-alternation.md) | Typed edge alternation and bounded wildcard traversal | accepted | complete | `bd7d7cc9d389b5ae` |
 | [2026-09-30](2026-09-30-v012-http-admission.md) | HTTP contract admission | accepted | complete | `44e77dbe5e00cfa1` |
+| [2026-10-01](2026-10-01-engine-settlement-and-resource-bounds.md) | Engine settlement and resource bounds | accepted | partial | `f6d5df674d530e25` |
 | [2026-10-08](2026-10-08-index-facts-as-planner-input.md) | Index facts as planner input | accepted | complete | `5ee0131de32af402` |
 | [2026-10-10](2026-10-10-merge-base-block-registry.md) | Block registry for merge base lookup | accepted | complete | `5e959b608e51750c` |
+| [2026-10-10](2026-10-10-unpublished-graph-commits.md) | Unpublished graph commits | accepted | complete | `d3218911919d668f` |
 | [2026-10-11](2026-10-11-unattached-graph-branches.md) | Unattached graph branches | accepted | complete | `952dac04d551912b` |
 | [2026-10-16](2026-10-16-engine-catalogue.md) | Engine catalogue | accepted | complete | `7c1cde80541ab167` |
+| [2026-10-16](2026-10-16-graph-access-serving-and-cross-process-writes.md) | Graph access and cross-process writes | accepted | partial | `3eae99973a39f229` |
 | [2026-10-19](2026-10-19-http-api-conventions.md) | HTTP API conventions | accepted | complete | `aad21fd11ef2dedd` |
+| [2026-10-19](2026-10-19-storage-outcomes-and-restartable-ownership.md) | Storage outcomes per operation and restartable ownership | accepted | complete | `384aef4ca8f80423` |
 | [2026-10-20](2026-10-20-operator-connections-and-credential-providers.md) | Operator profiles and credential providers | accepted | complete | `cd2ba9fed525e176` |
 | [2026-10-26](2026-10-26-change-discovery-by-fragment-identity.md) | Change discovery by fragment and row identity | accepted | complete | `328000c34689de7e` |
+| [2026-10-29](2026-10-29-remote-optimize-through-the-serving-owner.md) | Remote optimize through the serving owner | accepted | partial | `4e104f2d632f9f9e` |
+| [2026-11-10](2026-11-10-graph-shallow-clone.md) | Graph shallow clone | accepted | complete | `5c5520f8d0b1d614` |
 | [2026-11-10](2026-11-10-writes-carried-over-row-preserving-publications.md) | Writes carried over row-preserving publications | accepted | complete | `b96df918c6b3dce3` |
 | [2026-11-25](2026-11-25-organization-m2m-applications.md) | Organization M2M applications in the CLI | accepted | complete | `ae5d8a3ec2cbe89a` |
 | [2026-11-29](2026-11-29-server-state-transitions-and-recovery.md) | Server state transitions and recovery | accepted | complete | `3fc7561cb5f306a2` |
 | [2026-12-03](2026-12-03-internal-format-registry.md) | Internal format registry | accepted | complete | `380f27c15581f456` |
 | [2026-12-14](2026-12-14-remote-load-checks.md) | Remote load checks | accepted | complete | `ab859452eb8407ed` |
+| [2026-12-15](2026-12-15-logical-graph-fingerprints.md) | Logical graph fingerprints | accepted | partial | `659083494a7ecd22` |

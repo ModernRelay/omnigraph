@@ -21,7 +21,7 @@ use crate::runner::{ControlCallObservation, EffectiveEnvironmentValue};
 
 /// Version of the durable run-record contract.
 ///
-/// RFC 0039 permits semantic corrections in place before the first published
+/// ADR 0039 permits semantic corrections in place before the first published
 /// citation. After that boundary, any validity-rule change requires a new
 /// record version.
 pub const RUN_RECORD_FORMAT_VERSION: u32 = 1;

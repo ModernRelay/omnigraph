@@ -28,7 +28,7 @@
 //! * the affected graph state on `main` after a successful merge.
 //!
 //! Before the merge, every cell runs `branch_merge_dry_run` on the same
-//! inputs (RFC 0030 §8.4): it must report the merge's own outcome or conflict
+//! inputs (ADR 0030 §8.4): it must report the merge's own outcome or conflict
 //! list while writing nothing to the object store and leaving `main` where it
 //! was.
 //!

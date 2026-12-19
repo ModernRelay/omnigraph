@@ -61,7 +61,7 @@ create_from_commit = { kw_commit ~ string_lit }
 branch_delete = { kw_delete ~ branch_name }
 branch_merge  = { kw_merge ~ branch_name ~ (kw_into ~ branch_name)? ~ (as_commit_clause | dry_run_clause)? }
 branch_list   = { kw_list }
-// Control reads (RFC 0030 §8): the merge base of a merge, a branch's net
+// Control reads (ADR 0030 §8): the merge base of a merge, a branch's net
 // change since that base (`into`), or the net change between two points,
 // each a branch or a quoted commit id (`to`). `merge-base` is tried before
 // `merge`, which would otherwise take `merge` and fail on `-base`.

@@ -1,5 +1,5 @@
 //! Controlled local HTTP comparisons. This diagnostic shares the parity
-//! fixture and process owner; it does not publish RFC 0039 archive records.
+//! fixture and process owner; it does not publish ADR 0039 archive records.
 
 #[path = "http_retention.rs"]
 mod retention;

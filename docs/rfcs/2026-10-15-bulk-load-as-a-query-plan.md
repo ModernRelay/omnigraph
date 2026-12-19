@@ -436,7 +436,7 @@ batching and refusal rules are part of the new route, not rollback behavior.
 ## Evidence and tests
 
 - Published numbers follow invariant 13 and its owners: cost claims ride
-  the checked-in instruments, the end-to-end benchmark (RFC 0039) for the
+  the checked-in instruments, the end-to-end benchmark (ADR 0039) for the
   SF30 acceptance run and the comparative cost harness (RFC 0031) for
   competitor numbers, each with a persisted run record.
 - The eleven scaling cases ship with step 1 into
@@ -503,7 +503,7 @@ batching and refusal rules are part of the new route, not rollback behavior.
    maximum policy under the same aggregate allowance and verify single-scan
    fallback, source-version enforcement, fragment composition and worker
    settlement. Verifying record: those regressions plus the SF30 acceptance
-   run through the end-to-end benchmark (RFC 0039), with settings and actual
+   run through the end-to-end benchmark (ADR 0039), with settings and actual
    worker counts recorded, meeting the threshold above.
 4. **Enable append and merge plans, attribution and served loads.** Retain
    fenced keyed adapters and their existing mode-specific bounds. Require
