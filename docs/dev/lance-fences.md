@@ -614,11 +614,11 @@ including tombstoned table lifetimes. Roots include retained graph snapshots,
 selected merge bases, exact tagged graph snapshots and exact tagged table
 versions. It marks base and overlay data files, deletion files, index
 directories, transaction files and Blob sidecars, preserving borrowed physical
-origins. Native tree candidates are frozen before graph capture; after table
+origins. Graph branch tree candidates are frozen before graph capture; after table
 inventories, unchanged branches, identities, heads and tag inventories must
 validate before deletion. Valid staging witnesses are judged against captured
 heads and a complete post-list live-identity cut; ambiguous ownership stays.
-Unneeded retired trees are collectible after dependency closure. Foreign
+Retired graph trees are collectible after dependency closure. Foreign
 linear versions remain untouched. Orphan objects require their own seven-day age on the store's clock. A sweep (never a plan, which writes
 nothing and dates by the host clock it is given, `OrphanClock::Advisory`)
 reads one clock per store: it writes `_omnigraph/collector_clock` beside
@@ -649,12 +649,7 @@ at once as the store's `io_parallelism` allows, and no other: Lance stamps a
 manifest with its writer's clock, so the times are not monotonic in the version.
 Each is classified under its listed number, and a body naming another version is
 refused. A manifest the run reads must decode or the plan fails; one it prunes
-unread is not checked, since its pins are not roots either way. `--older-than`
-also gates table fork collection using tree and native ref object timestamps
-before closing over dependencies. Any recent object retains such a fork,
-including a fresh retirement metadata update over an old tree. Ref metadata
-listings for this age check occur only during cleanup with an explicit age
-policy.
+unread is not checked, since its pins are not roots either way.
 
 **Owners:**
 `lance_surface_guards.rs::stock_cleanup_retains_detached_versions_and_their_aged_files`
@@ -700,14 +695,19 @@ No table fork is created for a graph branch: a branch write stages detached on
 the dataset and native ref its inherited registration names. Lance's
 `create_branch` accepts a detached id as the parent but leaves the branch
 headless (a linear commit on it is refused), which is why the engine forks
-nothing. When evaluating a table fork for cleanup, the collector checks
-`table_fork_owner`, owner liveness, tags, ancestry and age protections.
-Canonical ULIDs and version numbers are required for that name-based liveness
-check; generated forks with malformed or `legacy` owner components stay
-retained. Names never establish table ownership.
+nothing. Cleanup has no ownership record for independent native table
+branches. It preserves their refs and trees, even if an incarnation appears
+in the name, a ref is missing or no tag points at the tree. Before sweeping
+files it reads each native table manifest and its index section at the
+listed path, checking the version, feature flags and storage format.
+It preserves borrowed data, deletion and index origins. Managed Blob
+descriptors can reference a base even after a local rewrite, so the
+collector keeps every base of a manifest with that feature. A failed
+trace stops deletion. Retired graph
+branches on `__manifest` follow the catalog rules above.
 
-**Owners:** `lance_surface_guards.rs`, `integration/branching.rs`, metadata
-tests
+**Owners:** `lance_surface_guards.rs`, `integration/maintenance.rs`,
+`collector.rs::borrowed_origin_tests`
 
 ## Commits and the catalog
 

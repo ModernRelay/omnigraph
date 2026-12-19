@@ -817,7 +817,7 @@ async fn branch_delete_acknowledges_with_staging_awaiting_cleanup() {
 
     let former_staging = staged_since(&person_uri, &before).await;
     {
-        let _fp = catalog::CLEANUP_RECONCILE_FORK.panic_at();
+        let _fp = catalog::CLEANUP_PRE_GATES.panic_at();
         main.branch_delete("feature").await.unwrap();
         assert_eq!(main.branch_list().await.unwrap(), vec!["main".to_string()]);
     }
@@ -867,12 +867,12 @@ async fn branch_recreate_completes_while_old_staging_awaits_cleanup() {
     let racer = helpers::session(Omnigraph::open(&uri).await.unwrap());
     main.branch_delete("feature").await.unwrap();
     let racer = {
-        let _fp = catalog::CLEANUP_RECONCILE_FORK.panic_at();
+        let _fp = catalog::CLEANUP_PRE_GATES.panic_at();
         let create =
             tokio::spawn(async move { racer.branch_create("feature").await.map(|()| racer) });
         tokio::time::timeout(std::time::Duration::from_secs(30), create)
             .await
-            .expect("recreate must complete without waiting for table-fork cleanup")
+            .expect("recreate must complete without waiting for cleanup")
             .expect("recreate task must not panic")
             .unwrap()
     };
@@ -910,11 +910,11 @@ async fn branch_recreate_completes_while_old_staging_awaits_cleanup() {
     );
 }
 
-/// A branch write never forks, so it never consults the cleanup classifier:
-/// it lands beside a forged orphan ref that only `cleanup` reclaims.
+/// Writes and cleanup leave a native table ref alone even when it exactly
+/// matches the graph branch's physical name.
 #[tokio::test]
 #[serial]
-async fn branch_write_ignores_unavailable_cleanup_classifier() {
+async fn branch_write_and_cleanup_preserve_the_native_table_ref() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
@@ -940,10 +940,10 @@ async fn branch_write_ignores_unavailable_cleanup_classifier() {
         .unwrap();
     let row = r#"{"type":"Person","data":{"name":"Grace","age":37}}"#;
     {
-        let _fp = catalog::CLASSIFY_FRESH_READ.fire_always();
+        let _fp = catalog::CLEANUP_PRE_GATES.panic_at();
         db.load_as("feature", None, row, LoadMode::Replace, None)
             .await
-            .expect("fresh writes do not require cleanup classification");
+            .expect("the write is independent of cleanup");
     }
     assert!(helpers::recovery::sidecar_operation_ids(dir.path()).is_empty());
     let published = helpers::snapshot_branch(&db, "feature").await.unwrap();
@@ -989,8 +989,8 @@ async fn branch_write_ignores_unavailable_cleanup_classifier() {
         .await
         .unwrap();
     assert!(
-        !branches.contains_key(&feature_native),
-        "cleanup reclaims the forged orphan ref"
+        branches[&feature_native].identifier == orphan_identifier,
+        "cleanup must preserve the native ref identity"
     );
     drop(db);
     let reopened = helpers::session(Omnigraph::open(&uri).await.unwrap());
@@ -1000,11 +1000,8 @@ async fn branch_write_ignores_unavailable_cleanup_classifier() {
     );
 }
 
-// cleanup is the guaranteed convergence backstop, so one table's transient
-// failure must not abort the whole sweep. Inject a one-shot version-GC failure
-// for a single table and assert: cleanup still succeeds, the failure is
-// surfaced per-table in the returned stats, and the independent reconcile pass
-// still reclaimed an orphan.
+// One table's transient failure must not abort the sweep or interfere
+// with reclamation of an independently retired graph branch.
 #[tokio::test]
 #[serial]
 async fn cleanup_isolates_single_table_failure() {
@@ -1012,13 +1009,8 @@ async fn cleanup_isolates_single_table_failure() {
     let dir = tempfile::tempdir().unwrap();
     let db = helpers::init_and_load(&dir).await;
 
-    // Forge an orphaned fork on the Person table (a reconcile target).
-    let person_uri = node_table_uri(&db, "Person").await;
-    {
-        let mut ds = lance::Dataset::open(&person_uri).await.unwrap();
-        let base = ds.version().version;
-        ds.create_branch("ghost", base, None).await.unwrap();
-    }
+    db.branch_create("retired").await.unwrap();
+    db.branch_delete("retired").await.unwrap();
 
     // One table's version GC fails once; the sweep must isolate it.
     let _fp = catalog::CLEANUP_TABLE_GC.fire_once_at(1);
@@ -1043,162 +1035,12 @@ async fn cleanup_isolates_single_table_failure() {
         "every node+edge table should still appear in the stats"
     );
 
-    // The reconcile pass is independent of the GC failure, so the orphan is gone.
-    {
-        let ds = lance::Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            !ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "ghost")),
-            "reconcile should reclaim the orphan despite the GC failure"
-        );
-    }
-}
-
-// Companion to the version-GC isolation test, exercising the OTHER cleanup
-// loop: a force-delete failure while reconciling one orphaned fork must be
-// isolated (logged, not propagated) so the sweep continues, and a later
-// cleanup converges. This is the loop the Devin finding was about.
-#[tokio::test]
-#[serial]
-async fn cleanup_isolates_reconcile_failure() {
-    let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let db = helpers::init_and_load(&dir).await;
-
-    // Forge an orphaned fork the reconcile pass will try to reclaim.
-    let person_uri = node_table_uri(&db, "Person").await;
-    {
-        let mut ds = lance::Dataset::open(&person_uri).await.unwrap();
-        let base = ds.version().version;
-        ds.create_branch("ghost", base, None).await.unwrap();
-    }
-
-    // Inject a one-shot failure into the reconcile force-delete. The sweep must
-    // not abort.
-    {
-        let _fp = catalog::CLEANUP_RECONCILE_FORK.fire_once_at(1);
-        db.cleanup_as(
-            omnigraph::db::CleanupPolicyOptions {
-                keep_versions: Some(1),
-                older_than: None,
-            },
-            None,
-        )
-        .await
-        .expect("a reconcile force-delete failure must not abort cleanup");
-    }
-    // The blocked orphan is still present (the failure was isolated, not retried).
-    {
-        let ds = lance::Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "ghost")),
-            "the orphan whose reclaim was injected-to-fail should remain"
-        );
-    }
-    // A second cleanup with no injected failure converges.
-    db.cleanup_as(
-        omnigraph::db::CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    {
-        let ds = lance::Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            !ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "ghost")),
-            "the second cleanup should reconcile the orphan"
-        );
-    }
-}
-
-/// A `classify.fresh_read` failure on a live branch leaves a
-/// manifest-unreferenced fork in place, since cleanup never deletes on an
-/// unconfirmed read; the next cleanup reclaims it.
-#[tokio::test]
-#[serial]
-async fn reconcile_skips_fork_when_fresh_recheck_is_unavailable_then_converges() {
-    let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let db = helpers::init_and_load(&dir).await;
-    db.branch_create("feature").await.unwrap();
-
-    // Forge a manifest-unreferenced Person fork on the live `feature` branch —
-    // a genuine orphan the reconciler would normally reclaim.
-    let person_uri = node_table_uri(&db, "Person").await;
-    let feature_native = helpers::graph_native_ref(dir.path().to_str().unwrap(), "feature").await;
-    {
-        let mut ds = lance::Dataset::open(&person_uri).await.unwrap();
-        let base = ds.version().version;
-        ds.create_branch(&feature_native, base, None).await.unwrap();
-        assert!(
-            ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "feature")),
-            "precondition: forged orphan fork present"
-        );
-    }
-
-    // With the fresh re-check failing, the fork's status is Indeterminate (the
-    // branch is live but unreadable) → cleanup must SKIP it, not delete.
-    {
-        let _fp = catalog::CLASSIFY_FRESH_READ.fire_always();
-        db.cleanup_as(
-            omnigraph::db::CleanupPolicyOptions {
-                keep_versions: Some(1),
-                older_than: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        let ds = lance::Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "feature")),
-            "reconcile must NOT delete a fork whose fresh re-check is inconclusive"
-        );
-    }
-
-    // Read succeeds now → cleanup confirms the orphan and reclaims it (converges).
-    db.cleanup_as(
-        omnigraph::db::CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    {
-        let ds = lance::Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            !ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "feature")),
-            "next cleanup (fresh read available) must reclaim the confirmed orphan"
-        );
-    }
+    assert!(
+        stats.iter().any(|row| row.type_key == "__manifest"
+            && row.manifest_trees_removed == 1
+            && row.ref_files_unlinked == 1),
+        "independent retired graph branch should still be reclaimed: {stats:?}"
+    );
 }
 
 /// A fork collision is classified by the manifest authority, not by Lance
@@ -11410,7 +11252,6 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
         ("load.post_branch_create_pre_stage", Driver::LoadFork),
         ("load.between_table_stages", Driver::LoadTwoTables),
         ("fork.before_classify", Driver::BranchMutate),
-        ("classify.fresh_read", Driver::BranchMutate),
         (
             "mutation.delete_node_pre_primary_delete",
             Driver::DeletePerson,
@@ -11426,8 +11267,6 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
             Driver::Optimize,
         ),
         ("cleanup.pre_gates", Driver::Cleanup),
-        ("cleanup.resolve_branch_snapshot", Driver::Cleanup),
-        ("cleanup.reconcile_fork", Driver::Cleanup),
         ("cleanup.table_gc", Driver::Cleanup),
         (
             catalog::BRANCH_MERGE_POST_AUTHORITY_CAPTURE.name(),

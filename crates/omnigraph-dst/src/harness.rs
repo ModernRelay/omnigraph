@@ -661,9 +661,6 @@ fn milestone_steps(window: &str) -> Vec<Milestone> {
         "mutation.delete_node_pre_primary_delete" => {
             return vec![MutateMain, DeleteFixtureOnMain];
         }
-        "classify.fresh_read" | "cleanup.reconcile_fork" => {
-            return vec![EnsureBranch, DataOnBranch, DeleteBranch, CleanupMain];
-        }
         // The merge delta carries a delete. `MutateMain` runs before the branch is cut,
         // so the base holds a person with no edges that the branch can delete without a
         // predicted conflict.
@@ -682,9 +679,6 @@ fn milestone_steps(window: &str) -> Vec<Milestone> {
         // The window is crossed even when that phase has no update.
         "branch_merge.rewrite_after_insert_pre_update" | "branch_merge.post_table_effect" => {
             return vec![EnsureBranch, DataOnBranch, MutateMain, MergeBranch];
-        }
-        "cleanup.resolve_branch_snapshot" => {
-            return vec![EnsureBranch, DataOnBranch, CleanupMain];
         }
         "cleanup.table_gc" | "cleanup.pre_gates" => {
             return vec![MutateMain, DeleteFixtureOnMain, CleanupMain];
@@ -752,14 +746,6 @@ pub const REACH_EXPECTED_DARK: &[(&str, &str)] = &[
     (
         "branch_merge.between_delete_chunks",
         "needs a merge that deletes more than one chunk of rows",
-    ),
-    (
-        "classify.fresh_read",
-        "crossed only for a table with native fork trees, a table fork from before format v11",
-    ),
-    (
-        "cleanup.resolve_branch_snapshot",
-        "crossed only for a table with native fork trees, a table fork from before format v11",
     ),
     (
         "branch_merge.adopt_after_append_pre_upsert",

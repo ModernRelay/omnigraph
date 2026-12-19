@@ -595,11 +595,6 @@ const LOW_LEVEL_READ_ONLY_SURFACES: &[(&str, &str, &str)] = &[
         "ManifestCoordinator",
         "collector_branch_under_control_gates",
     ),
-    (
-        "omnigraph-catalog/lib.rs",
-        "ManifestCoordinator",
-        "table_registrations_under_control_gates",
-    ),
     ("omnigraph-catalog/lib.rs", "ManifestCoordinator", "refresh"),
     (
         "omnigraph-catalog/lib.rs",
@@ -937,7 +932,7 @@ gateway_surfaces! {
         "validate_initial_empty_table",
         "transaction_identity", "row_preserving_chain",
         "open_snapshot_at_entry", "open_snapshot_at_table", "open_dataset_head",
-        "branch_identifier", "list_native_branches",
+        "branch_identifier",
         "scan", "scan_with_row_id", "scan_filtered", "scan_filtered_row_addrs", "scan_batches",
         "count_rows", "scan_with_pending", "scan_with_pending_materialized_blobs",
         "scan_update_matches",
@@ -956,9 +951,6 @@ gateway_surfaces! {
         "stage_compaction", "stage_fragment_rewrite", "stage_index_fold", "stage_index_reconciliation",
         "rebase_staged_write",
     ],
-    "storage_layer.rs" => "TableStorage" => GatewayDisposition::Durable(WriteProtocol::NativeRefControl) => [
-        "force_delete_branch",
-    ],
     "storage_layer.rs" => "TableStorage" => GatewayDisposition::Durable(WriteProtocol::Exact("staged create gateway")) => [
         "commit_staged_create_exact",
     ],
@@ -972,7 +964,7 @@ gateway_surfaces! {
         "session", "validate_initial_empty_table",
         "transaction_identity",
         "new", "root_uri", "dataset_uri", "open_snapshot_table", "open_at_entry",
-        "open_at_entry_verified", "open_dataset_head", "list_native_branches",
+        "open_at_entry_verified", "open_dataset_head",
         "named_fork_is_absent",
         "scan_batches", "scan_stream_for_rewrite_bounded",
         "scan_proven_insert_delta_bounded", "include_proven_insert_blob_selection",
@@ -999,9 +991,6 @@ gateway_surfaces! {
         "stage_rename_columns", "renamed_schema", "stage_schema_evolution",
         "plan_schema_evolution", "stage_delete", "stage_delete_rows", "stage_create_indices", "stage_compaction",
         "stage_fragment_rewrite", "stage_index_fold", "stage_index_reconciliation", "stage_full_text_declarations",
-    ],
-    "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::NativeRefControl) => [
-        "force_delete_branch",
     ],
     "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::Exact("staged create gateway")) => [
         "commit_staged_create_exact",
@@ -1151,7 +1140,6 @@ durable_calls! {
     ("omnigraph-storage/simulated_bucket.rs", ".abort(", 1, WriteProtocol::Composed("simulated bucket, compiled into a test or a DST build alone: its caller's multipart abort forwarded to the bucket's own `InMemory` upload, in this process and never durable")),
     ("engine/operators/memory.rs", ".abort(", 1, WriteProtocol::ReadTaskCancellation),
     ("omnigraph-storage/lib.rs", ".rename(", 1, WriteProtocol::Composed("object storage rename primitive")),
-    ("storage_layer.rs", ".force_delete_branch(", 1, WriteProtocol::NativeRefControl),
     ("storage_layer.rs", ".commit_staged_create_exact(", 1, WriteProtocol::Exact("sealed TableStorage create forwarding")),
     ("storage_layer.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("sealed TableStorage forwarding")),
     ("db/omnigraph/promotion.rs", "SnapshotHandle::new(", 1, WriteProtocol::ReadOnlyAccess),
@@ -1211,10 +1199,7 @@ durable_calls! {
     ("db/omnigraph/collector.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/cleanup_release.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/retention.rs", ".delete(", 1, WriteProtocol::Composed("release acknowledged nonce-owned merge tags or tags with proven dead target authority")),
-    ("db/omnigraph/optimize.rs", ".tags(", 1, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".tags(", 2, WriteProtocol::ReadOnlyAccess),
-    ("omnigraph-core/branch_control.rs", ".force_delete_branch(", 1, WriteProtocol::Composed("graph/data native refs")),
-    ("db/omnigraph/optimize.rs", ".force_delete_branch(", 1, WriteProtocol::PhysicalOnly),
     ("exec/merge.rs", "TableStore::create_empty_dataset(", 1, WriteProtocol::EphemeralScratch),
     ("exec/merge.rs", "TableStore::append_or_create_batch(", 1, WriteProtocol::EphemeralScratch),
     // Index metadata reads: the full-text rebuild's inventory, node and edge
@@ -1237,13 +1222,13 @@ durable_calls! {
     // candidate scan + parent before-image probe and the full-merge fallback.
     // Read-only — it stages and publishes nothing.
     ("changes/candidate_scan.rs", ".dataset()", 5, WriteProtocol::ReadOnlyAccess),
-    ("db/omnigraph/collector.rs", ".dataset()", 26, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/collector.rs", ".dataset()", 23, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".put(", 1, WriteProtocol::Composed("a store's clock for the orphan rule, read by a sweep only (a plan takes an advisory clock and writes nothing): one fixed object per store, `_omnigraph/collector_clock` beside `main`'s `__manifest` (or beside a table location on another store), overwritten when the run first needs that store's time and read back for the time the store gives it; outside every table's own files, so nothing collects, reconciles or ages it, and no reader reads its content")),
     ("db/omnigraph/collector.rs", ".delete(", 1, WriteProtocol::Composed("detached-only sweep through the table's own Lance store: freed files, then the published manifests no retained `__manifest` version pins (links before tips) and the dead stagings; an interrupted pass is re-swept by the next")),
     ("db/omnigraph/schema_apply.rs", ".dataset()", 1, SCHEMA_V9),
     // The sixth accessor reports deferred FTS coverage from an immutable
     // snapshot; it only reads index metadata and never stages or publishes.
-    ("db/omnigraph/optimize.rs", ".dataset()", 9, WriteProtocol::Composed("Optimize planning, including each plan's measure against its table ceilings, + read-only coverage and native-fork inventory + the configuration clear's read-back after a failed removal + physical cleanup, including the release of expired proposal tags and of expired unattached tags descendants first, each confirmed by a readback")),
+    ("db/omnigraph/optimize.rs", ".dataset()", 7, WriteProtocol::Composed("Optimize planning, including each plan's measure against its table ceilings, + read-only coverage + the configuration clear's read-back after a failed removal + physical cleanup, including the release of expired proposal tags and of expired unattached tags descendants first, each confirmed by a readback")),
     ("db/omnigraph/optimize.rs", ".into_dataset()", 3, WriteProtocol::PhysicalOnly),
     // The persisted CSR/CSC adjacency artifact (`__graph_index/csr-current.bin`):
     // derived, regenerable topology written ONLY from `optimize`'s tail (never
@@ -2686,12 +2671,6 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "db/omnigraph/optimize.rs",
-        ".force_delete_branch(",
-        1,
-        "cleanup reclaims a pre-v11 table fork no registration names; fork names carry a commit ULID and are never reused",
-    ),
-    (
-        "db/omnigraph/optimize.rs",
         ".write_bytes(",
         1,
         "derived topology artifact stamped with its snapshot identity; a late older copy fails the stamp check and the reader builds in memory",
@@ -2781,12 +2760,6 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         "unlinks the physical ref of a collected lifetime; native names carry a ULID and are never reused",
     ),
     (
-        "omnigraph-core/branch_control.rs",
-        ".force_delete_branch(",
-        1,
-        "reclaims the tree of a retired branch lifetime, whose ULID name is never reused",
-    ),
-    (
         "omnigraph-core/instrumentation.rs",
         ".delete(",
         1,
@@ -2839,12 +2812,6 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         ".delete(",
         2,
         "the read-through store forwards its caller's delete to the layer and masks the frozen directory's object; it issues no delete of its own, so a late landing is the caller's, argued where that caller is registered. Under DST the layer is memory in this process and nothing lands late; in the durable form the marker that masks the directory's object is written before the forward. The second site is the delete half of the store's own rename, which runs only for a source the base does not hold, so it is the caller's rename-source delete on a clone-root key and lands late exactly as a rename on a plain store does",
-    ),
-    (
-        "storage_layer.rs",
-        ".force_delete_branch(",
-        1,
-        "trait forwarder to the branch-control reclaim, which is registered",
     ),
 ];
 

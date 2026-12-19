@@ -642,6 +642,9 @@ Full rules: [schema](../user/schema/index.md).
 1. `reclaim:1` `cleanup` removes commits outside the keep rule (`--keep`,
    `--older-than`). It keeps every live head, each still-retained merge base selected by the captured heads, and every unexpired proposal or snapshot. On a fresh v20 graph, cleanup records its decision on `main` before deleting. A fork or merge that needs a released snapshot refuses even if its files still exist. A change-feed cursor retains nothing: a
    consumer behind the keep rule is refused and installs a new baseline.
+   Cleanup leaves independent native table branches and their borrowed files
+   intact. Neither a branch name nor its absence from the catalog grants
+   permission to delete it.
 2. `reclaim:2` `cleanup` asks for consent in the CLI only.
 3. `reclaim:3` Removing a graph from a cluster deployment deletes its whole
    root.
