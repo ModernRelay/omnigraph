@@ -86,8 +86,9 @@ There is no schema-apply route: change a served graph's schema with
 `cluster plan`/`cluster apply`.
 
 Canonical `/query` JSON reports `columns` in projection order and includes the graph commit
-pinned with its rows when the read snapshot has an effective graph head. Exact
-write receipts and conditional semantics are summarized in
+pinned with its rows when the read snapshot has an effective graph head. The CLI rejects
+responses with a mismatched `row_count` or row fields outside `columns`. Null fields may
+be omitted. Exact write receipts and conditional semantics are summarized in
 [commit changes and feeds](changes.md). Blob delivery is in [Blob values](blobs.md).
 
 Canonical `/query` accepts `branch list` and the branch reads `branch diff`,

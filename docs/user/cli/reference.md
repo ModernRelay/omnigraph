@@ -149,8 +149,10 @@ quote, or line break, so [`load csv`](../mutations/index.md#csv-loading)
 reads a null back as null and the string `null` as that string. `load csv`
 also reads `""` as null, because it has no spelling for an empty string, and
 it skips empty lines, so a null row of a one-column result is not loaded back.
-`--format json` prints the
-envelope pretty and the `rows` array compact. `--format toon` encodes that same
+
+The CLI rejects a result if `row_count` differs from the number of rows or a row
+contains a field outside `columns`. Rows may omit null fields. `--format json`
+indents the envelope and keeps the `rows` array compact. `--format toon` encodes the same
 document as [TOON](https://github.com/toon-format/spec) (specification 4.4,
 comma delimiter, two-space indent). `rows` declares its fields once when every
 row has the same keys. A null cell omits its key, so one null makes the rows
