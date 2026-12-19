@@ -783,7 +783,7 @@ crates/omnigraph-cluster/src/types.rs#ClusterState [cluster.ledger]
   #[serde(default, skip_serializing_if = "Option::is_none")] next_sequence: Option<u64>,
   #[serde(default, skip_serializing_if = "Option::is_none")] outstanding: Option<crate::deployment::OutstandingDeployment>,
   #[serde(default, skip_serializing_if = "Option::is_none")] deployment_results: Option<Vec<crate::deployment::DeploymentResult>>,
-  #[serde(default)] state_revision: u64,
+  state_revision: u64,
   applied_revision: AppliedRevisionState,
   #[serde(default)] resource_statuses: BTreeMap<String, ResourceStatusRecord>,
   #[serde(default)] approval_records: BTreeMap<String, serde_json::Value>,

@@ -48,8 +48,7 @@ vector index whose coverage lags behind appended rows, and builds missing
 declared indexes that are ready to build. It works on `main`. `index build`
 does only the index part, on any branch including `main`; compaction, the
 dropped-value rewrite and the traversal artifact stay with optimize. Optimize
-does not delete old versions or collect unused table forks. Use `cleanup` for
-storage reclamation.
+keeps old versions. Use `cleanup` for storage reclamation.
 
 Dropping a property removes it from the schema without rewriting its table (see
 [schema changes](../schema/index.md#schema-changes)), so its values stay in the
@@ -263,7 +262,7 @@ Before cleanup:
    need;
 5. review the exact retention command and confirmation target.
 
-An incomplete trace reports the cause in the table’s result row. It stops the whole sweep before deletion. Fix the cause and rerun cleanup. Cleanup deletes a table version's unused
+An incomplete trace reports its cause on the affected table. Other tables name a blocking table and its error. It stops the whole sweep before deletion. Fix the cause and rerun cleanup. Cleanup deletes a table version's unused
 files before the version itself. If a run stops between the two steps, the
 next run finds that version again, counts the files already gone as removed,
 and deletes the version. The run derives each branch's history
@@ -286,8 +285,12 @@ single-writer-process control boundary.
 
 Native snapshots can borrow another location's files. Cleanup retains
 those physical origins, including overlay and index files. An incomplete origin
-trace prevents physical-file deletion across the run. Unregistered native trees
-can retain extra origin files until a later cleanup after those trees vanish.
+trace prevents physical-file deletion across the run. Cleanup leaves native Lance branches on individual
+tables intact, even after their last tag expires or a graph branch with the
+same name is deleted. These trees can retain extra files until their owner
+removes them and cleanup runs again. A local path alias can lead to any
+table through a symlink. While a native branch uses such a base, cleanup
+can remove old version manifests but keeps payload files across the graph.
 
 Ordinary writes retain unpublished staging, because the branch head its commit recorded is still the
 branch's head. A write that publishes during the run either landed before

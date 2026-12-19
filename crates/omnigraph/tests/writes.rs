@@ -5358,21 +5358,10 @@ async fn second_sequential_update_on_same_row_succeeds() {
     );
 }
 
-// An interrupted first-write fork (create_branch succeeded, the manifest
-// publish did not) leaves a fully-formed Lance branch ref on the table that
-// the manifest never references — a "manifest-unreferenced fork". The branch
-// itself stays a valid manifest branch, so `cleanup`'s reconciler (keyed on
-// the manifest branch list) never reclaims it. Today the next write to that
-// table on that branch re-enters the fork path, `create_branch` collides, and
-// the engine wedges with "incomplete prior delete; run `omnigraph cleanup`".
-//
-// We forge that exact residue (a live `feature` branch + a directly-created
-// `feature` ref on the Person table the manifest doesn't reference) and assert
-// the next write — via both `load` and `mutate` — self-heals by reclaiming the
-// orphan fork and re-forking, rather than wedging. No process death / timing
-// needed: the forge is the post-crash state.
+// A raw table ref may have the exact name of a live graph branch. Both
+// load and mutate must stage on the inherited table without replacing it.
 #[tokio::test]
-async fn first_write_self_heals_manifest_unreferenced_fork_on_live_branch() {
+async fn first_write_preserves_a_same_named_native_table_ref() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
@@ -5386,27 +5375,18 @@ async fn first_write_self_heals_manifest_unreferenced_fork_on_live_branch() {
         db.uri().trim_end_matches('/'),
         person_path.trim_start_matches('/')
     );
-    {
+    let original = {
         let mut ds = lance::Dataset::open(&person_uri).await.unwrap();
         let base = ds.version().version;
-        ds.create_branch(&feature_native, base, None).await.unwrap();
-        assert!(
-            ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "feature")),
-            "precondition: forged orphan fork present on Person"
-        );
-    }
+        let branch = ds.create_branch(&feature_native, base, None).await.unwrap();
+        branch.branch_identifier().await.unwrap()
+    };
 
-    // load → must self-heal, not wedge with "incomplete prior delete".
     let row = r#"{"type":"Person","data":{"name":"Zoe","age":30}}"#;
     db.load_as("feature", None, row, LoadMode::Replace, None)
         .await
-        .expect("load onto a manifest-unreferenced fork must self-heal, not wedge");
+        .unwrap();
 
-    // mutate → same path, must also self-heal.
     mutate_branch(
         &db,
         "feature",
@@ -5415,9 +5395,14 @@ async fn first_write_self_heals_manifest_unreferenced_fork_on_live_branch() {
         &mixed_params(&[("$name", "Yan")], &[("$age", 41)]),
     )
     .await
-    .expect("mutate onto a manifest-unreferenced fork must self-heal");
+    .unwrap();
 
-    // The healed branch holds the new rows; main is untouched (still no Zoe/Yan).
+    let table = lance::Dataset::open(&person_uri).await.unwrap();
+    assert_eq!(
+        table.list_branches().await.unwrap()[&feature_native].identifier,
+        original
+    );
+
     let feature_people = count_rows_branch(&db, "feature", "node:Person").await;
     let main_people = count_rows(&db, "node:Person").await;
     assert!(

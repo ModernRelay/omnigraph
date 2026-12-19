@@ -2099,16 +2099,6 @@ impl ManifestCoordinator {
         })
     }
 
-    /// Soft-dropped tables are included.
-    pub async fn table_registrations_under_control_gates(
-        root_uri: &str,
-        control_session: &Arc<lance::session::Session>,
-    ) -> Result<Vec<TableRegistration>> {
-        let main =
-            open_manifest_dataset_native_with_session(root_uri, None, control_session).await?;
-        state::read_manifest_table_registrations(&main).await
-    }
-
     /// The held state, with no storage I/O.
     pub fn snapshot(&self) -> Snapshot {
         let mut snapshot = Self::snapshot_from_state(

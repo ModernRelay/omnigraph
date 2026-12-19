@@ -1461,18 +1461,31 @@ async fn existing_state_plans_update_and_delete_deterministically() {
 }
 
 #[tokio::test]
-async fn noncurrent_ledgers_refuse_inspection_and_deployment_without_writes() {
+async fn invalid_ledgers_refuse_inspection_and_deployment_without_writes() {
     let dir = fixture();
     let root = dir.path().to_str().unwrap();
     let path = dir.path().join(CLUSTER_STATE_FILE);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
     let caller = DeploymentCaller::storage_owner(None);
+    let mut cases = Vec::new();
     for version in [1, 2, 3, 4, 6] {
         // Unknown body fields must not hide the version refusal.
-        let bytes = serde_json::to_vec(&json!({
-            "version": version, "state_revision": 42, "obsolete": true
-        }))
-        .unwrap();
+        cases.push((
+            json!({"version": version, "state_revision": 42, "obsolete": true}),
+            "unsupported_state_version",
+            format!("cluster.ledger version {version}"),
+        ));
+    }
+    write_applyable_state(dir.path());
+    let populated = read_state_json(dir.path());
+    write_state_resources(dir.path(), &[]);
+    for mut state in [populated, read_state_json(dir.path())] {
+        state.as_object_mut().unwrap().remove("state_revision");
+        cases.push((state.clone(), "invalid_state_json", "state_revision".into()));
+        state["state_revision"] = json!(0);
+        cases.push((state, "invalid_state", "state_revision".into()));
+    }
+    for (state, code, detail) in cases {
+        let bytes = serde_json::to_vec(&state).unwrap();
         fs::write(&path, &bytes).unwrap();
         let before = crate::test_support::file_bytes(dir.path());
         let plan = plan_config_dir(dir.path()).await;
@@ -1487,26 +1500,23 @@ async fn noncurrent_ledgers_refuse_inspection_and_deployment_without_writes() {
         ] {
             let refusal = diagnostics
                 .iter()
-                .find(|d| d.code == "unsupported_state_version")
-                .unwrap();
-            assert!(
-                refusal
-                    .message
-                    .contains(&format!("cluster.ledger version {version}")),
-                "{refusal:?}"
-            );
-            assert!(refusal.message.contains("reads 5"), "{refusal:?}");
+                .find(|d| d.code == code)
+                .unwrap_or_else(|| panic!("expected {code}, got {diagnostics:?}"));
+            assert!(refusal.message.contains(&detail), "{refusal:?}");
+            if code == "unsupported_state_version" {
+                assert!(refusal.message.contains("reads 5"), "{refusal:?}");
+            }
         }
         let inspection = deployment_status(root, None, &caller).await.unwrap_err();
-        assert_eq!(inspection.code, "unsupported_state_version");
+        assert_eq!(inspection.code, code);
         let apply = Box::pin(apply_deployment(dir.path(), None, &caller, |_, _, _| {
-            panic!("noncurrent ledger admitted a deployment")
+            panic!("invalid ledger admitted a deployment")
         }))
         .await
         .unwrap_err();
-        assert_eq!(apply.code, "unsupported_state_version");
+        assert_eq!(apply.code, code);
         let serve = acquire_serving_admission(root).await.unwrap_err();
-        assert_eq!(serve[0].code, "unsupported_state_version");
+        assert_eq!(serve[0].code, code);
         assert_eq!(crate::test_support::file_bytes(dir.path()), before);
     }
 }
@@ -1968,6 +1978,15 @@ async fn durable_store_pins_ledger_encoding_validation_and_size_boundaries() {
             "invalid_state_version"
         );
     }
+
+    let mut invalid = state.clone();
+    invalid.state_revision = 0;
+    let error = store
+        .write_state(&invalid, cas.as_deref(), &mut observations)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "invalid_state");
+    assert_eq!(fs::read_to_string(&path).unwrap(), compact);
 
     for version in [1, 2, 3, 4, 6] {
         let mut invalid = state.clone();

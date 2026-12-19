@@ -2643,12 +2643,9 @@ async fn _compile_uncommitted_merge_insert_field_shape() -> lance::Result<()> {
 
 // --- Guard 9: force_delete_branch semantics --------------------------------
 //
-// The branch-delete reconciler (`db/omnigraph/optimize.rs::reconcile_orphaned_branches`)
-// and the eager best-effort reclaim in `cleanup_deleted_branch_tables` call
-// `force_delete_branch` to drop orphaned branch refs. The single-authority
-// design relies on six facts pinned here:
-//   1. plain `delete_branch` errors on a missing ref (so the design uses the
-//      force variant instead);
+// These are substrate properties. Omnigraph does not exercise this raw
+// operation during table cleanup, even for a missing or unregistered ref.
+//   1. plain `delete_branch` errors on a missing ref;
 //   2. `force_delete_branch` removes an existing (forked) branch — the orphan
 //      case, where a `tree/{branch}/` exists;
 //   3. `force_delete_branch` on a *fully-absent* branch (no tree dir) is
@@ -2737,8 +2734,7 @@ async fn force_delete_branch_semantics() {
     // (1) Plain delete of a never-created branch errors (RefNotFound).
     assert!(
         ds.delete_branch("nope").await.is_err(),
-        "Dataset::delete_branch on a missing ref should error; if this is now \
-         Ok, the reconciler could drop the force variant."
+        "Dataset::delete_branch on a missing ref should error"
     );
 
     // (2) force_delete_branch removes an existing (forked) branch.

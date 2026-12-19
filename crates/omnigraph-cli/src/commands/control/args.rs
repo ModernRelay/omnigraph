@@ -72,8 +72,11 @@ pub(crate) enum QueriesCommand {
     /// List stored queries (name, params): a cluster root's registry, or one
     /// served graph's catalog.
     ///
-    /// A direct root reads its applied state; `--graph` narrows it to one
-    /// graph. A server target reads `GET /graphs/{id}/queries` for the graph
+    /// A direct root lists each query with its graph ID (`graph_id` in JSON).
+    /// Query names can repeat across graphs. Use `--graph` to select one
+    /// applied graph. An unknown graph is an error.
+    ///
+    /// A server target reads `GET /graphs/{id}/queries` for the graph
     /// `--graph` or the target's `default_graph` selects, and `--json` prints
     /// that response body.
     List {

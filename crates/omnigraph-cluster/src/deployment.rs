@@ -621,6 +621,12 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
             "missing or invalid ledger admission stamp",
         ));
     }
+    if state.state_revision == 0 {
+        return Err(refusal(
+            "invalid_state",
+            "state_revision must be positive. Restore the cluster ledger from a trusted copy.",
+        ));
+    }
     if state
         .observations
         .values()

@@ -17,7 +17,8 @@ graphs:
     queries: queries/            # discover every `query <name>` in queries/*.gq
 ```
 
-`queries` also accepts an explicit file list (`[a.gq, b.gq]`) or a fine-grained `name: { file: … }` map; an unparseable `.gq`, a query that does not type-check against the graph's desired schema, or a duplicate query name across files fails `cluster validate`. A relative `queries` path must stay inside the config
+`queries` also accepts an explicit file list (`[a.gq, b.gq]`) or a fine-grained `name: { file: … }` map.
+An unparseable `.gq`, a query that does not type-check against the graph's desired schema, or a duplicate query name within one graph fails `cluster validate`. A relative `queries` path must stay inside the config
 directory: a `..` segment fails with `config_path_escape`, and a symbolic link
 on the path (or a symlinked discovered `.gq` file) fails with
 `config_path_symlink`. `cluster apply` publishes them to the content-addressed catalog, and the `--target` server type-checks and serves every applied query. Every applied query is listed.
@@ -45,12 +46,16 @@ omnigraph queries list --target prod --graph dev --json # a server's GET /graphs
   edits. Registry drift or duplicate names quarantine the affected graph by
   default while healthy graphs serve; startup is fatal when no healthy graph
   remains or `--require-all-graphs` is set.
-- Both commands take a local cluster root `--target LOCAL_PATH`; `--graph` narrows the
-  operation to one declared graph. `queries list` also takes a server or managed target,
+- At a local cluster root (`--target LOCAL_PATH`), both commands accept
+  `--graph` to select one applied graph and fail on an unknown graph.
+  `queries list` returns an empty list for a graph with no queries.
+  The same query name can occur on multiple graphs. Each entry shows
+  `[graph_id]` before its signature, even with `--graph`. In JSON, identify
+  entries by the pair `graph_id` and `name`.
+- `queries list` also takes a server or managed target,
   where `--graph` or the target's `default_graph` selects the graph and `--json`
-  prints the route's body: its parameters carry `kind` (`string`, `int`, `list`
-  with `item_kind`, `vector` with `vector_dim`, ...) rather than the root
-  form's GQ `type`.
+  prints the route's body. Its parameters carry `kind` (`string`, `int`, `list`
+  with `item_kind`, `vector` with `vector_dim`, ...). The root form uses GQ `type`.
 - `queries` is distinct from `lint` — `lint` validates a single `.gq` file you point it at; `queries validate` validates the registry the server will actually serve.
 
 ## HTTP surface
