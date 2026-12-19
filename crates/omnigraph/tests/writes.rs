@@ -638,36 +638,57 @@ edge Has: Doc -> Tag
     );
     assert_eq!(head_commit_id(uri).await, head);
 
-    // A parsed but invalid envelope can still name an existing node.
-    // Its dependent edge must not be attached to the older stored row.
-    for invalid in [
-        r#"{"type":"Doc","extra":true,"data":{"slug":"ok","title":"replacement"}}"#,
-        r#"{"type":"Doc","id":"ok","data":{"slug":42,"title":"replacement"}}"#,
+    // A rejected replacement can name an existing node by id or by key.
+    // When they disagree, edges to either one must be rejected, in either order.
+    let stale = r#"{"edge":"Has","id":"stale","from":"ok","to":"t1"}"#;
+    let other = r#"{"edge":"Has","id":"second","from":"other","to":"t1"}"#;
+    let conflict = r#"{"type":"Doc","id":"ok","data":{"slug":"other","title":"replacement"}}"#;
+    let extra = r#"{"type":"Doc","extra":true,"data":{"slug":"ok","title":"replacement"}}"#;
+    let mistyped = r#"{"type":"Doc","id":"ok","data":{"slug":42,"title":"replacement"}}"#;
+    for records in [
+        &[stale, extra][..],
+        &[stale, mistyped],
+        &[stale, conflict, other],
+        &[other, conflict, stale],
     ] {
-        let source = format!(
-            r#"{{"edge":"Has","id":"stale","from":"ok","to":"t1"}}
-{invalid}"#
-        );
-        let outcome = db
-            .load_graph_batch_with_options_as(
-                "main",
-                None,
-                &source,
-                LoadMode::Replace,
-                None,
-                skip(2),
-            )
-            .await
-            .unwrap();
-        let LoadOutcome::NothingAccepted(report) = outcome else {
-            panic!("both the replacement and its dependent edge must be rejected")
-        };
-        assert_eq!(report.diagnostics.rejected_total, 2);
-        assert_eq!(
-            report.diagnostics.rejected[0].reason,
-            "endpoint rejected at line 2"
-        );
-        assert_eq!(head_commit_id(uri).await, head);
+        let source = records.join("\n");
+        let total = records.len();
+        for check in [false, true] {
+            let load = |max_rejected| {
+                db.load_graph_batch_with_options_as(
+                    "main",
+                    None,
+                    &source,
+                    LoadMode::Replace,
+                    None,
+                    LoadOptions {
+                        check,
+                        ..skip(max_rejected)
+                    },
+                )
+            };
+            let report = match load(total).await.unwrap() {
+                LoadOutcome::Checked(report) if check => report,
+                LoadOutcome::NothingAccepted(report) if !check => report,
+                _ => panic!("expected all records rejected for {source}"),
+            };
+            assert_eq!(report.diagnostics.rejected_total, total);
+            assert_eq!(report.diagnostics.rejected.len(), total);
+            for (index, record) in report.diagnostics.rejected.iter().enumerate() {
+                assert_eq!(record.line, index + 1);
+                if record.line != 2 {
+                    assert_eq!(record.reason, "endpoint rejected at line 2");
+                }
+            }
+            let error = load(total - 1).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("more than {} records were rejected", total - 1)),
+                "{error}"
+            );
+            assert_eq!(head_commit_id(uri).await, head);
+        }
     }
     assert_eq!(count_rows(&db, "edge:Has").await, 1);
 }

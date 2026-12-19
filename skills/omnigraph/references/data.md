@@ -46,7 +46,9 @@ edits.
 > (`on_error=skip` on either NDJSON route) rejects each fault one record carries by line (a bad line, an
 > unknown type or property, a missing required property or key, a value its type or `@range`,
 > `@check` or an enum refuses) and each edge to a rejected node (`endpoint rejected at line N`),
-> and loads the rest as one commit, refusing entirely past `N`. A load that rejects every record
+> and loads the rest as one commit, refusing entirely past `N`. If a rejected node's explicit
+> `id` and `@key` identify different nodes, edges to either ID are rejected, even when an
+> older node exists. Each rejected record counts once. A load that rejects every record
 > makes no commit (`status: nothing_published`): read `status`, not the exit code, to know data
 > loaded. A fault of the set (duplicate key, an edge whose endpoint exists nowhere) is never
 > skipped, and `skip` is refused with `--mode overwrite`. Every JSONL door answers one report:

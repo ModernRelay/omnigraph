@@ -80,11 +80,11 @@ whichever step of the load notices them:
   a constraint on its own values: `@range`, `@check` or an enum;
 - an edge whose endpoint node was rejected. It is rejected with the reason
   `endpoint rejected at line N` and counts against the bound, because the
-  rejected node is the cause. Only a rejected record that named its id (an `id`,
-  or its `@key` values) can be matched; an edge to a record that did not parse
-  is left to the set-wide check below. An edge to a rejected node is rejected
-  even when an older node of that id is stored: the load asked to replace that
-  node and did not.
+  rejected node is the cause. If the rejected node's explicit `id` differs
+  from the ID derived from its `@key`, the loader rejects edges to either ID,
+  even if the edge came first or an older node with that ID exists. Each
+  rejected record counts once. If the node record could not be parsed, the
+  set-wide check below still applies.
 
 Each such record is rejected and listed by its 1-based source line, in line
 order, with the reason. The accepted records load as **one atomic commit**, so

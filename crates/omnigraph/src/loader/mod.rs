@@ -17,7 +17,7 @@ use arrow_schema::{DataType, SchemaRef};
 use base64::Engine;
 use lance::blob::BlobArrayBuilder;
 use omnigraph_compiler::SystemColumns;
-use omnigraph_compiler::catalog::Catalog;
+use omnigraph_compiler::catalog::{Catalog, NodeType};
 use omnigraph_compiler::types::PropType;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -1429,22 +1429,15 @@ fn record_fault(
     }
 }
 
-/// The id a rejected node would have had, when its record names it: the
-/// `@key` values of a keyed type, else the id the record gave. `None` when it
-/// cannot be told (a key value that does not type).
-fn rejected_node_id(
-    catalog: &Catalog,
-    type_name: &str,
+/// Recover the typed key of a rejected record even when a non-key field failed.
+fn rejected_key_id(
+    node_type: &NodeType,
     row: &JsonValue,
-    explicit: Option<&str>,
     write_budget: WriteBudget,
 ) -> Option<String> {
-    let node_type = catalog.node_types.get(type_name)?;
-    let explicit = explicit.map(str::to_owned);
-    let Some(key) = &node_type.key else {
-        return explicit;
-    };
-    let columns = key
+    let columns = node_type
+        .key
+        .as_ref()?
         .iter()
         .map(|property| {
             let field = node_type.arrow_schema.field_with_name(property).ok()?;
@@ -1457,10 +1450,8 @@ fn rejected_node_id(
             )
             .ok()
         })
-        .collect::<Option<Vec<_>>>();
-    columns
-        .and_then(|columns| canonical_key_id(&columns, 0).ok().flatten())
-        .or(explicit)
+        .collect::<Option<Vec<_>>>()?;
+    canonical_key_id(&columns, 0).ok().flatten()
 }
 
 /// A CSV overwrite as a plan: the operators read, parse, judge and stage, the

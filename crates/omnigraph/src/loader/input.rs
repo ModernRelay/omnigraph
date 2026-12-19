@@ -10,7 +10,7 @@ use arrow_schema::{Schema, SchemaRef};
 use omnigraph_compiler::catalog::Catalog;
 use serde_json::Value;
 
-use super::{LoadMode, RejectCollector, normalize_json_rows, record_fault, rejected_node_id};
+use super::{LoadMode, RejectCollector, normalize_json_rows, record_fault, rejected_key_id};
 use crate::db::omnigraph::schema_for_table_key;
 use crate::db::{Omnigraph, WriteTxn};
 use crate::error::{OmniError, Result};
@@ -62,8 +62,7 @@ pub(super) struct Preparation<'a> {
     pub retained: PendingUsage,
 }
 
-/// A rejected node with a known identity also rejects its incoming edges,
-/// even if that identity already exists in the stored graph.
+/// Reject edges to a skipped node even when an older row with that id exists.
 #[derive(Default)]
 pub(super) struct RejectedNodes(HashMap<(String, String), usize>);
 
@@ -247,7 +246,13 @@ impl RejectedNodes {
         line: usize,
         budget: WriteBudget,
     ) {
-        if let Some(id) = rejected_node_id(catalog, name, row, explicit, budget) {
+        let Some(node_type) = catalog.node_types.get(name) else {
+            return;
+        };
+        // When the explicit id and key disagree, neither is safe as an endpoint.
+        let key_id = rejected_key_id(node_type, row, budget);
+        let explicit = explicit.filter(|id| Some(*id) != key_id.as_deref());
+        for id in key_id.into_iter().chain(explicit.map(str::to_owned)) {
             let first = self.0.entry((name.to_string(), id)).or_insert(line);
             *first = (*first).min(line);
         }
