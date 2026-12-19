@@ -215,8 +215,18 @@ struct OpenAiEmbeddingResponse {
 
 #[derive(Debug, Deserialize)]
 struct OpenAiEmbeddingDatum {
-    index: usize,
+    #[serde(default, deserialize_with = "deserialize_embedding_index")]
+    index: Option<usize>,
     embedding: Vec<f32>,
+}
+
+fn deserialize_embedding_index<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    usize::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -525,15 +535,19 @@ impl EmbeddingClient {
                 retryable: false,
             })?;
 
-        // The query path embeds exactly one string, so expect one datum at index 0.
-        let datum = parsed
-            .data
-            .into_iter()
-            .find(|d| d.index == 0)
-            .ok_or_else(|| EmbedCallError {
-                message: "embedding response missing data[0]".to_string(),
-                retryable: false,
-            })?;
+        // One input needs index 0. Prefer an explicit index, then use the
+        // first datum by position if its index was omitted.
+        let mut data = parsed.data.into_iter();
+        let datum = match data.next() {
+            Some(first) if first.index == Some(0) => Some(first),
+            first => data
+                .find(|datum| datum.index == Some(0))
+                .or_else(|| first.filter(|datum| datum.index.is_none())),
+        }
+        .ok_or_else(|| EmbedCallError {
+            message: "embedding response missing data[0]".to_string(),
+            retryable: false,
+        })?;
 
         validate_and_normalize_embedding(datum.embedding, expected_dim).map_err(|message| {
             EmbedCallError {
@@ -853,6 +867,97 @@ mod tests {
         assert!(request["input"].is_array());
         assert_eq!(request["dimensions"], 4);
         assert!(request.get("taskType").is_none());
+    }
+
+    async fn embed_from_openai_response(body: &'static str) -> Result<Vec<f32>> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = EmbeddingConfig::from_parts(
+            Some("openai-compatible"),
+            Some(format!("http://{}", listener.local_addr().unwrap())),
+            Some("fixture".into()),
+            "fixture-key".into(),
+        )
+        .unwrap();
+        let client = EmbeddingClient::new(config).unwrap();
+        let mut provider = tokio::task::JoinSet::new();
+        provider.spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "POST /embeddings HTTP/1.1\r\n");
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            socket.read_exact(&mut vec![0; length.unwrap()]).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            socket.get_mut().write_all(response.as_bytes()).await.unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let result = client.embed_query_text("fixture", 2).await;
+            provider.join_next().await.unwrap().unwrap();
+            result
+        })
+        .await
+        .expect("the local embedding fixture did not complete")
+    }
+
+    #[tokio::test]
+    async fn openai_response_uses_position_when_index_is_missing_issue_1611() {
+        for response in [
+            r#"{"data":[{"index":0,"embedding":[3.0,4.0]}]}"#,
+            r#"{"data":[{"embedding":[3.0,4.0]}]}"#,
+            r#"{"data":[{"index":1,"embedding":[1.0,0.0]},{"index":0,"embedding":[3.0,4.0]}]}"#,
+            r#"{"data":[{"embedding":[1.0,0.0]},{"index":0,"embedding":[3.0,4.0]}]}"#,
+        ] {
+            assert_eq!(
+                embed_from_openai_response(response).await.unwrap(),
+                vec![0.6, 0.8],
+                "response: {response}",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_response_validates_indexes_and_embedding_issue_1611() {
+        for (response, expected) in [
+            (
+                r#"{"data":[{"index":1,"embedding":[3.0,4.0]}]}"#,
+                "missing data[0]",
+            ),
+            (
+                r#"{"data":[{"index":1,"embedding":[1.0,0.0]},{"embedding":[3.0,4.0]}]}"#,
+                "missing data[0]",
+            ),
+            (
+                r#"{"data":[{"index":null,"embedding":[3.0,4.0]}]}"#,
+                "embedding response decode failed",
+            ),
+            (r#"{"data":[{"embedding":[1.0]}]}"#, "expected 2, got 1"),
+            (
+                r#"{"data":[{"embedding":[1e39,1.0]}]}"#,
+                "number out of range",
+            ),
+        ] {
+            let error = embed_from_openai_response(response).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{response}: {error}");
+        }
     }
 
     #[test]
