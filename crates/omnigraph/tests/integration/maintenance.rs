@@ -3959,7 +3959,9 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
         company
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("another table")),
+            .is_some_and(|error| error.contains("another table")
+                && error.contains("node:Person")
+                && error.contains(&feature_pin.to_string())),
         "a failed capture cannot authorize a graph-wide release: {company:?}"
     );
     assert_eq!(company.manifests_removed, 0);

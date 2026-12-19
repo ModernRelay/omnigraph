@@ -700,7 +700,10 @@ branches. It preserves their refs and trees, even if an incarnation appears
 in the name, a ref is missing or no tag points at the tree. Before sweeping
 files it reads each native table manifest and its index section at the
 listed path, checking the version, feature flags and storage format.
-It preserves borrowed data, deletion and index origins. Managed Blob
+It preserves borrowed data, deletion and index origins. Both retention and
+deletion join relative paths to the same normalized Lance base. A local
+base under a different path can reach another table through a symlink, so
+the collector protects every table's payloads while that alias is in use. Managed Blob
 descriptors can reference a base even after a local rewrite, so the
 collector keeps every base of a manifest with that feature. A failed
 trace stops deletion. Retired graph

@@ -2604,26 +2604,25 @@ fn referenced_origins(
         let base = manifest.base_paths.get(&id).ok_or_else(|| {
             OmniError::manifest_conflict(format!("retained snapshot lacks borrowed base {id}"))
         })?;
-        // A branch can register its parent under any name or a data-only
-        // alias. Local links can also hide that parent from a path comparison.
+        let path = base
+            .extract_path(dataset.session().store_registry())
+            .map_err(OmniError::storage)?;
         let uri = lance_io::object_store::uri_to_url(&base.path).map_err(OmniError::storage)?;
-        if (base.is_dataset_root && matches!(base.name.as_deref(), None | Some("main")))
-            || matches!(uri.scheme(), "file" | "file-object-store" | "file+uring")
-        {
-            origins.insert(
-                dataset
-                    .branch_location()
-                    .find_main()
-                    .map_err(OmniError::storage)?
-                    .path
-                    .to_string(),
-            );
-        }
-        origins.insert(
-            base.extract_path(dataset.session().store_registry())
+        let local = matches!(uri.scheme(), "file" | "file-object-store" | "file+uring");
+        if local || (base.is_dataset_root && matches!(base.name.as_deref(), None | Some("main"))) {
+            let parent = dataset
+                .branch_location()
+                .find_main()
                 .map_err(OmniError::storage)?
-                .to_string(),
-        );
+                .path;
+            if local && path != parent {
+                // A different local spelling can be a symlink to any table.
+                // The empty prefix protects every payload without probing it.
+                origins.insert(String::new());
+            }
+            origins.insert(parent.to_string());
+        }
+        origins.insert(path.to_string());
     }
     Ok(origins)
 }
@@ -3438,6 +3437,7 @@ mod borrowed_origin_tests {
         base.path.push_str("-alias");
         let origins = referenced_origins(source, &manifest, std::iter::empty()).unwrap();
         assert!(origins.contains(&main));
+        assert!(origins.contains(""));
         assert!(origins.iter().any(|path| path.ends_with("-alias")));
 
         // A local rewrite can leave only the Blob descriptors pointing back.
@@ -3475,15 +3475,20 @@ mod borrowed_origin_tests {
             .tempdir()
             .unwrap();
         let uri = dir.path().to_str().unwrap();
+        let schema = "node Person { name: String @key age: I32 }\nnode Author { name: String @key age: I32 }";
         let db = Session::from_defaults(
-            Arc::new(
-                Omnigraph::init(uri, "node Person { name: String @key age: I32 }")
-                    .await
-                    .unwrap(),
-            ),
+            Arc::new(Omnigraph::init(uri, schema).await.unwrap()),
             SessionSettings::default(),
         );
-        load_person(&db, "tagged", 41).await;
+        let load = async |name: &str, age: i32| {
+            let rows = ["Person", "Author"].map(|kind| {
+                format!(r#"{{"type":"{kind}","data":{{"name":"{name}","age":{age}}}}}"#)
+            });
+            db.load_jsonl(&rows.join("\n"), LoadMode::Overwrite)
+                .await
+                .unwrap();
+        };
+        load("tagged", 41).await;
         let snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
         let mut source = snapshot.open_lance_dataset("node:Person").await.unwrap();
         let version = source.version().version;
@@ -3506,13 +3511,23 @@ mod borrowed_origin_tests {
         let store = fork.object_store(None).await.unwrap();
         let path = fork.manifest_location().path.clone();
         #[cfg(unix)]
-        if !tagged && !missing_ref {
-            // A named base can reach the parent through a symlink even when
-            // neither the name nor the recorded path identifies the parent.
+        if !tagged {
+            // An alias can point to the parent or to another table entirely.
             let link = dir.path().join("alias");
-            let table = &snapshot.dataset("node:Person").unwrap().dataset_path;
+            let kind = if missing_ref {
+                "node:Author"
+            } else {
+                "node:Person"
+            };
+            let table = &snapshot.dataset(kind).unwrap().dataset_path;
             std::os::unix::fs::symlink(dir.path().join(table), &link).unwrap();
             let mut manifest = fork.manifest().clone();
+            if missing_ref {
+                let other = snapshot.open_lance_dataset(kind).await.unwrap();
+                let file = &mut Arc::make_mut(&mut manifest.fragments)[0].files[0];
+                file.path
+                    .clone_from(&other.manifest().fragments[0].files[0].path);
+            }
             let base = manifest.base_paths.values_mut().next().unwrap();
             base.name = Some("primary".into());
             base.path = link.to_str().unwrap().to_owned();
@@ -3549,7 +3564,7 @@ mod borrowed_origin_tests {
             None
         };
         drop((source, fork, snapshot));
-        load_person(&db, "current", 99).await;
+        load("current", 99).await;
         let options = super::super::optimize::CleanupPolicyOptions {
             keep_versions: Some(1),
             older_than: None,

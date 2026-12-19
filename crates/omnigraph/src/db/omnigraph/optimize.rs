@@ -2319,7 +2319,19 @@ async fn cleanup_detached_only(
     let inventory = manifest_tree_inventory(db, &manifest_path).await;
     let plan =
         super::collector::authorize_collection(db, keep_versions, cutoff, graph_branches).await?;
-    if plan.release.is_some() && plan.tables.iter().any(|table| !table.errors.is_empty()) {
+    if plan.release.is_some()
+        && let Some((blocker, cause)) = plan.tables.iter().find_map(|table| {
+            table
+                .errors
+                .first()
+                .map(|reason| (&table.table_key, reason))
+        })
+    {
+        // A failed trace prevents a graph-wide release. Preserve one cause on
+        // each deferred table even when its own trace finished successfully.
+        let deferred = format!(
+            "cleanup stopped because another table ({blocker}) could not be verified: {cause}"
+        );
         let mut errors = std::collections::BTreeMap::<String, Vec<String>>::new();
         for table in &plan.tables {
             errors
@@ -2327,15 +2339,21 @@ async fn cleanup_detached_only(
                 .or_default()
                 .extend_from_slice(&table.errors);
         }
-        return Ok(errors.into_iter().map(|(type_key, errors)| DatasetCleanupStats {
-            type_key,
-            error: Some(if errors.is_empty() {
-                "cleanup did not sweep because another table's retained roots could not be verified".to_string()
-            } else {
-                format!("the collector's trace did not finish: {}", errors.join("; "))
-            }),
-            ..DatasetCleanupStats::default()
-        }).collect());
+        return Ok(errors
+            .into_iter()
+            .map(|(type_key, errors)| DatasetCleanupStats {
+                type_key,
+                error: Some(if errors.is_empty() {
+                    deferred.clone()
+                } else {
+                    format!(
+                        "the collector's trace did not finish: {}",
+                        errors.join("; ")
+                    )
+                }),
+                ..DatasetCleanupStats::default()
+            })
+            .collect());
     }
     let mut table_tasks = table_tasks.to_vec();
     let mut scheduled_paths = table_tasks
