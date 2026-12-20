@@ -225,7 +225,10 @@ multiplied per hop by the edge type's average fanout and capped at the
 larger of its edge count and its destination count and at the input's rows
 times that destination count, a dependent scan
 keeping its input's rows scaled by its own bound; this is an estimate, not
-an upper bound),
+an upper bound; one `Estimator` per plan makes each number once and keeps it
+as an `EstimateRecord`, the rule, its inputs and the kind of the number,
+which `derive_properties` prints on the physical node as
+`properties.estimate`),
 the manifest-resident edge and endpoint node counts the engine serves through
 `PlanSource::expand_statistics`, pinned endpoint index coverage, the effective hop count and whether an
 earlier `Expand` or `AntiJoin` of the same plan realized the CSR. The

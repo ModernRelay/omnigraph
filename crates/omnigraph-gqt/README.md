@@ -873,7 +873,12 @@ not say (a consumer that stopped early leaves a floor, not a count). A line
 that fails is the step's failure, which no `expect` form pins, so the failing
 directions live in the crate's unit test. It is the one line that
 sees a scan reading a whole type for an answer that needed a few rows, which
-the rows and the plan shape both hide. A `scan <Type>[ as $var]: ranked
+the rows and the plan shape both hide. A `scan <Type>[ as $var]: rows <n>
+<exact|at_most|estimate>` or `expand $src <Edge> $dst: rows <n> <kind>` line
+claims the planner's own row estimate of the node, read from the explain
+document's `properties.estimate` (its `rows` and its `kind`, both; `<n>` is
+digits alone, no sign); it fails when the node carries none or states another
+number or kind. A `scan <Type>[ as $var]: ranked
 <nearest|bm25>[ fetch <n>][ nprobes <n>][ eligibility <placement>]` line
 claims the ranked access path of the scan, the candidates it asks the index
 for, on a `nearest` scan the probe cap the plan carries (`0` spells no cap,

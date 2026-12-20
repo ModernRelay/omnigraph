@@ -48,7 +48,7 @@ use serde_json::Value;
 use crate::load_plan::PipelineClaim;
 use crate::report::{Attempt, Report};
 
-const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>`, `hash join $var[ ran <hash_join|id_lookup>]`, `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `rank fuse row tiebreak [$e.@type, $e.@id]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `hydrate $var: columns [a, b]`, `decision <pass> $var[ $var]: <choice>[, from <n> rows <choice>]`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
+const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>`, `hash join $var[ ran <hash_join|id_lookup>]`, `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `scan <Type>[ as $var]: rows <n> <exact|at_most|estimate>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `expand $src <Edge> $dst: rows <n> <exact|at_most|estimate>`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `rank fuse row tiebreak [$e.@type, $e.@id]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `hydrate $var: columns [a, b]`, `decision <pass> $var[ $var]: <choice>[, from <n> rows <choice>]`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
 
 const ID_LOOKUP: &str = "id_lookup";
 const JOIN_SIDES: [&str; 2] = ["hash_join", "id_lookup"];
@@ -187,6 +187,24 @@ pub(crate) enum PlanLine {
         type_name: String,
         binding: Option<String>,
         at_most: u64,
+    },
+    /// Every selected physical scan's `properties.estimate` is `rows` rows of
+    /// the kind `claim` (`exact`, `at_most` or `estimate`): the planner's own
+    /// statement of what the scan produces, read from the explain document.
+    ScanEstimate {
+        type_name: String,
+        binding: Option<String>,
+        rows: u64,
+        claim: String,
+    },
+    /// The physical `Expand` from `$src` over `edge_type` to `$dst` carries
+    /// `properties.estimate` of `rows` rows of the kind `claim`.
+    ExpandEstimate {
+        src: String,
+        edge_type: Option<String>,
+        dst: String,
+        rows: u64,
+        claim: String,
     },
     /// A physical `ContainsJoin` pairs `$haystack contains $needle`, each a
     /// `binding.property`.
@@ -685,12 +703,25 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                 });
                 continue;
             }
+            if let Some(estimate) = claim.trim().strip_prefix("rows ") {
+                let (rows, kind) = rows_and_kind(estimate).ok_or_else(|| {
+                    refused("claims `rows <n> <exact|at_most|estimate>`, one unsigned integer and one kind")
+                })?;
+                lines.push(PlanLine::ExpandEstimate {
+                    src: src.to_string(),
+                    edge_type,
+                    dst: dst.to_string(),
+                    rows,
+                    claim: kind,
+                });
+                continue;
+            }
             let (mode, ran) = claim
                 .trim()
                 .strip_prefix("mode ")
                 .and_then(|rest| choice_and_ran(rest, &EXPAND_MODES))
                 .ok_or_else(|| {
-                    refused("claims `mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`")
+                    refused("claims `mode <csr|indexed_scan>[ ran <csr|indexed_scan>]` or `rows <n> <exact|at_most|estimate>`")
                 })?;
             lines.push(PlanLine::ExpandMode {
                 src: src.to_string(),
@@ -748,6 +779,19 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                 type_name,
                 binding,
                 at_most,
+            });
+            continue;
+        } else if let Some(estimate) = claim.strip_prefix("rows ") {
+            let (rows, kind) = rows_and_kind(estimate).ok_or_else(|| {
+                refused(
+                    "claims `rows <n> <exact|at_most|estimate>`, one unsigned integer and one kind",
+                )
+            })?;
+            lines.push(PlanLine::ScanEstimate {
+                type_name,
+                binding,
+                rows,
+                claim: kind,
             });
             continue;
         } else if let Some(ranked) = claim.strip_prefix("ranked ") {
@@ -836,7 +880,7 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                     Some(list) => (false, list),
                     None => {
                         return Err(refused(
-                            "claims `columns`, `not columns`, `filter reads`, `no filter`, `access`, `ranked`, `runtime filter`, `no runtime filter` or `sent <= <n>`",
+                            "claims `columns`, `not columns`, `filter reads`, `no filter`, `access`, `ranked`, `runtime filter`, `no runtime filter`, `sent <= <n>` or `rows <n> <exact|at_most|estimate>`",
                         ));
                     }
                 },
@@ -856,6 +900,35 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
         return Err("`--- expect plan` carries at least one line".to_string());
     }
     Ok(lines)
+}
+
+/// The kinds a row estimate claims, the planner's `EstimateKind` spellings.
+const ESTIMATE_KINDS: [&str; 3] = ["exact", "at_most", "estimate"];
+
+/// `<n> <kind>` of a `rows` claim: one unsigned integer and one of
+/// `ESTIMATE_KINDS`, nothing else.
+fn rows_and_kind(rest: &str) -> Option<(u64, String)> {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    match words.as_slice() {
+        [rows, kind]
+            if ESTIMATE_KINDS.contains(kind) && rows.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            rows.parse::<u64>()
+                .ok()
+                .map(|rows| (rows, (*kind).to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// The `properties.estimate` of a physical node as `(rows, kind)`, `None`
+/// when the node carries none.
+fn planned_estimate(node: &Value) -> Option<(u64, String)> {
+    let estimate = node.get("properties")?.get("estimate")?;
+    Some((
+        estimate.get("rows")?.as_u64()?,
+        estimate.get("kind")?.as_str()?.to_string(),
+    ))
 }
 
 /// `binding.property` of a `$binding.property` reference, `None` for any
@@ -1023,6 +1096,8 @@ struct PlannedExpandMode {
     edge_type: Option<String>,
     dst: String,
     mode: String,
+    /// The node's `properties.estimate` as `(rows, kind)`.
+    estimate: Option<(u64, String)>,
 }
 
 /// One `Scan` of the explain document's physical plan with the access path
@@ -1037,6 +1112,8 @@ struct PlannedAccess {
     index_query: Option<omnigraph_planner::IndexQuery>,
     ranked: Option<PlannedRanking>,
     runtime_filter: Option<String>,
+    /// The node's `properties.estimate` as `(rows, kind)`.
+    estimate: Option<(u64, String)>,
 }
 
 /// One `HashJoin` of the explain document's physical plan with its node id.
@@ -1445,6 +1522,7 @@ fn planned_physical(node: &Value, out: &mut PlannedNodes) {
                     .map(str::to_string),
                 dst: text("dst"),
                 mode: text("mode"),
+                estimate: planned_estimate(node),
             });
         }
         Some("Scan") => out.accesses.push(PlannedAccess {
@@ -1484,6 +1562,7 @@ fn planned_physical(node: &Value, out: &mut PlannedNodes) {
                 .and_then(|filter| filter.get("column"))
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            estimate: planned_estimate(node),
         }),
         Some("HashJoin") => out.joins.push(PlannedJoin {
             id,
@@ -2309,6 +2388,58 @@ pub(crate) fn plan_mismatch(
                     }
                 }
             }
+            PlanLine::ScanEstimate {
+                type_name,
+                binding,
+                rows,
+                claim,
+            } => {
+                let selected = match physical_scans(&nodes, type_name, binding.as_deref()) {
+                    Ok(selected) => selected,
+                    Err(mismatch) => return Some(mismatch),
+                };
+                for scan in selected {
+                    let what = format!("the scan of `{type_name}`");
+                    if let Some(mismatch) =
+                        estimate_mismatch(&what, scan.estimate.as_ref(), *rows, claim)
+                    {
+                        return Some(mismatch);
+                    }
+                }
+            }
+            PlanLine::ExpandEstimate {
+                src,
+                edge_type,
+                dst,
+                rows,
+                claim,
+            } => {
+                let selected: Vec<_> = nodes
+                    .modes
+                    .iter()
+                    .filter(|expand| {
+                        expand.src == *src
+                            && edge_type
+                                .as_ref()
+                                .is_none_or(|wanted| expand.edge_type.as_ref() == Some(wanted))
+                            && expand.dst == *dst
+                    })
+                    .collect();
+                let edge_type = edge_type.as_deref().unwrap_or("*");
+                if selected.is_empty() {
+                    return Some(format!(
+                        "expect plan: no expand `${src} {edge_type} ${dst}` in the physical plan"
+                    ));
+                }
+                for expand in selected {
+                    let what = format!("the expand `${src} {edge_type} ${dst}`");
+                    if let Some(mismatch) =
+                        estimate_mismatch(&what, expand.estimate.as_ref(), *rows, claim)
+                    {
+                        return Some(mismatch);
+                    }
+                }
+            }
             PlanLine::ScanAccess { type_name, binding } => {
                 let selected = match physical_scans(&nodes, type_name, binding.as_deref()) {
                     Ok(selected) => selected,
@@ -2512,6 +2643,25 @@ fn physical_scans<'n>(
         ));
     }
     Ok(selected)
+}
+
+/// A `rows <n> <kind>` claim against a node's `properties.estimate`: the
+/// node carries one, with those rows and that kind.
+fn estimate_mismatch(
+    what: &str,
+    estimate: Option<&(u64, String)>,
+    rows: u64,
+    kind: &str,
+) -> Option<String> {
+    match estimate {
+        None => Some(format!(
+            "expect plan: {what} carries no `properties.estimate`, expected `rows {rows} {kind}`"
+        )),
+        Some((have_rows, have_kind)) if *have_rows != rows || have_kind != kind => Some(format!(
+            "expect plan: {what} estimates `rows {have_rows} {have_kind}`, expected `rows {rows} {kind}`"
+        )),
+        Some(_) => None,
+    }
 }
 
 fn scan_mismatch(type_name: &str, scan: &PlannedScan, claim: &ScanClaim) -> Option<String> {
@@ -3194,6 +3344,87 @@ mod tests {
             "expand $d Knows $e: mode csr ran",
             "expand $d Knows $e: mode csr ran fast",
             "expand $d Knows $e: mode csr took csr",
+        ] {
+            assert!(parse_plan_body(&[(0, refused)]).is_err(), "{refused}");
+        }
+    }
+
+    /// A `rows <n> <kind>` claim reads the node's `properties.estimate` of the
+    /// explain document: its rows and its kind, both; a node without one is a
+    /// mismatch, and a malformed claim is refused.
+    #[test]
+    fn estimate_claims_read_the_properties_of_the_physical_plan() {
+        let explain = json!({
+            "physical_plan": {"node": "Projection", "id": 2, "inputs": [
+                {"node": "Expand", "id": 1, "src": "d", "edges": {"kind":"named", "members":[{"edge_type": "Knows", "direction": "out"}]}, "dst": "e", "mode": "indexed_scan",
+                 "properties": {"rows": {"known": 20}, "estimate": {"rows": 20, "kind": "estimate", "rule": "fanout", "inputs": {"input_rows": 20, "fanout": 1}}},
+                 "inputs": [
+                    {"node": "Scan", "id": 0, "table": "node:Doc", "binding": "d",
+                     "properties": {"rows": {"known": 20}, "estimate": {"rows": 20, "kind": "exact", "rule": "scan", "inputs": {"table_rows": 20}}}},
+                 ]},
+                {"node": "Scan", "id": 3, "table": "node:Doc", "binding": "x"},
+            ]},
+        });
+        let lines = parse_plan_body(&[
+            (0, "scan Doc as $d: rows 20 exact"),
+            (1, "expand $d Knows $e: rows 20 estimate"),
+        ])
+        .unwrap();
+        assert_eq!(
+            lines[0],
+            PlanLine::ScanEstimate {
+                type_name: "Doc".to_string(),
+                binding: Some("d".to_string()),
+                rows: 20,
+                claim: "exact".to_string(),
+            }
+        );
+        assert_eq!(
+            lines[1],
+            PlanLine::ExpandEstimate {
+                src: "d".to_string(),
+                edge_type: Some("Knows".to_string()),
+                dst: "e".to_string(),
+                rows: 20,
+                claim: "estimate".to_string(),
+            }
+        );
+        assert_eq!(check(&lines, &explain), None);
+        for (claim, message) in [
+            (
+                "scan Doc as $d: rows 19 exact",
+                "estimates `rows 20 exact`, expected `rows 19 exact`",
+            ),
+            (
+                "scan Doc as $d: rows 20 at_most",
+                "estimates `rows 20 exact`, expected `rows 20 at_most`",
+            ),
+            (
+                "scan Doc as $x: rows 1 exact",
+                "carries no `properties.estimate`",
+            ),
+            (
+                "expand $d Knows $e: rows 20 exact",
+                "estimates `rows 20 estimate`, expected `rows 20 exact`",
+            ),
+            (
+                "expand $d Likes $e: rows 20 estimate",
+                "no expand `$d Likes $e`",
+            ),
+        ] {
+            let lines = parse_plan_body(&[(0, claim)]).unwrap();
+            let mismatch = check(&lines, &explain).unwrap();
+            assert!(mismatch.contains(message), "{claim}: {mismatch}");
+        }
+        for refused in [
+            "scan Doc as $d: rows 20",
+            "scan Doc as $d: rows twenty exact",
+            "scan Doc as $d: rows 20 known",
+            "scan Doc as $d: rows 20 exact rows",
+            "scan Doc as $d: rows +20 exact",
+            "scan Doc as $d: rows -20 exact",
+            "expand $d Knows $e: rows 20",
+            "expand $d Knows $e: rows 20 guess",
         ] {
             assert!(parse_plan_body(&[(0, refused)]).is_err(), "{refused}");
         }

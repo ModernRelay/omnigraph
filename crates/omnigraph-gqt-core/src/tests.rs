@@ -1901,6 +1901,7 @@ mod result_contract {
                 work_bytes: Estimate::Unknown,
                 retained_limit: None,
                 sources: vec![],
+                estimate: None,
             },
         );
         plan.set_root(root);

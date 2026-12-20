@@ -25,8 +25,10 @@ use crate::physical::{NodeId, PhysicalPlan};
 /// (`correlated` or `key_set`). Version 10 adds to version 9 every table's
 /// `source` (`dataset` or `catalogue`) and the assumptions' catalogue
 /// fingerprints. Version 11 adds to version 10 a literal arm for an integer
-/// outside the `i64` range, carried as its decimal text.
-pub const BOUND_PLAN_VERSION: u32 = omnigraph_formats::engine::bound::V11;
+/// outside the `i64` range, carried as its decimal text. Version 12 adds to
+/// version 11 every node's row estimate record (`estimate`) under its
+/// properties.
+pub const BOUND_PLAN_VERSION: u32 = omnigraph_formats::engine::bound::V12;
 
 /// The envelope omits top-level `plan` and `values` so unversioned readers reject it.
 #[derive(Serialize, Deserialize)]
