@@ -157,7 +157,7 @@ row per surface:
 | Change feed (RFC 0030) | `id` on the change | `before`/`after` `.endpoints.from`/`.to` | `properties`, user keys verbatim | already logical |
 | Blob selectors (RFC 0033) | `id` in the selector | none | `property` | already logical |
 | Merge conflicts | `entity_id` on the conflict | none | none | already logical |
-| Key conflicts (RFC 0023) | `entity_id` on the conflict | none | none | already logical |
+| Key conflicts (ADR 0023) | `entity_id` on the conflict | none | none | already logical |
 | Schema introspection (`GET /schema`) | `system_columns: {id, src, dst}` (final spelling at implementation), an optional field carrying the graph's physical spellings for tools that read the bucket directly | none | none | this RFC |
 
 The result key is one guarantee: a projection's JSON key is its `as` alias,
@@ -226,8 +226,8 @@ stamped as exactly the capabilities the graph requires; a binary refuses
 an IR carrying any name it does not know, the same fail-closed refusal
 `ir_version` gives today, per name instead of per number. `ir_version` 5
 marks an IR as carrying the set and is the scalar's last value: 2 and 4
-keep the meanings RFC 0044's merged text assigns them (2 the base, 4 the
-edge-key number, implemented in [#593](https://github.com/ModernRelay/omnigraph/pull/593)), 3 stays burned (RFC 0054's
+keep the meanings ADR 0044's merged text assigns them (2 the base, 4 the
+edge-key number, implemented in [#593](https://github.com/ModernRelay/omnigraph/pull/593)), 3 stays burned (ADR 0054's
 Compatibility boundary: refused before effects, never reinterpreted), and
 every schema feature after this RFC adds a name, never a version.
 
@@ -235,20 +235,20 @@ From this RFC's release the stamping rule is total. An accept whose
 derived set is empty stamps `ir_version` 2, exactly today's base; an
 accept requiring any name stamps 5 with the set; 4 is never emitted
 again; 5 with an empty set is refused as malformed. Stamps therefore
-move in both directions, as under RFC 0044's re-stamp rule, which this
+move in both directions, as under ADR 0044's re-stamp rule, which this
 subsumes: an old-spelling graph whose last keyed edge type is removed
 returns to 2 and to the reach of every older binary. The set exists only
 at 5: an `ir_version` 2 or 4 IR carrying a set field is refused, an
 absent set serializes to exactly today's IR bytes, and a binary too old
 to know the set refuses on the number before ever reading it. On load, a 4
 IR is accepted exactly when it declares an edge key and carries no set
-(RFC 0044's derivation check, kept for the number it minted), and a 2 IR
+(ADR 0044's derivation check, kept for the number it minted), and a 2 IR
 exactly when it declares no edge key and carries no set; the stamping rule
 never emits 4, the load rule never refuses it.
 
 This RFC mints two names. `system-columns` marks the new spellings; it
 is recorded at graph creation or added by the upgrade, never by an
-ordinary apply. `edge-keys` is the spelling of RFC 0044's capability on
+ordinary apply. `edge-keys` is the spelling of ADR 0044's capability on
 set-carrying graphs. The set is derived, not authored: apart from
 `system-columns`, membership is recomputed from the schema's
 declarations at every accept and again by `validate_schema_ir` on load,
@@ -267,26 +267,26 @@ capability, and registered in the RFC registry's index
 (`docs/rfcs/README.md`) beside the owning RFC's row, so a duplicate
 claim is caught where number collisions are caught today.
 
-Two pieces of RFC 0044's merged text are superseded from this RFC's
+Two pieces of ADR 0044's merged text are superseded from this RFC's
 acceptance, with the same explicitness as the 0028 amendment in
 Invariants: its highest-required-version stamping rule (subsumed by the
 total rule above, direction preserved) and its deferral of the
 cross-feature scheme to a dedicated versioning RFC. The numbers 2 and 4
 and their meanings are untouched, and 3 stays refused. The amendment to
-RFC 0044's text (minting
+ADR 0044's text (minting
 `edge-keys`, retiring the deferral and its pointers to "RFC 0040's
 unresolved question 1", which in the merged text tracked the constraint
 spelling, never the joint numbering (settled in Design; Decision log
-2026-09-01)) lands with or before RFC 0044's
+2026-09-01)) lands with or before ADR 0044's
 acceptance; until
-then, RFC 0044's deferral text stands and this section is the proposed
-resolution it defers to. RFC 0044's pointers to "RFC 0040's unresolved
+then, ADR 0044's deferral text stands and this section is the proposed
+resolution it defers to. ADR 0044's pointers to "RFC 0040's unresolved
 question 1" resolve to this section until that amendment lands.
 
 ### Per-graph role resolution
 
 The compiler models system columns as roles (`SystemFieldRole::Id`/`Src`/
-`Dst`) and, per RFC 0028, treats user column names as spellings over stable
+`Dst`) and, per ADR 0028, treats user column names as spellings over stable
 identities. This RFC extends that to system columns (amending 0028 once,
 see Invariants): no code path may assume a system column's spelling. The
 vintage is concretely the `system-columns` membership in the graph's
@@ -331,7 +331,7 @@ or `dst` stay user properties. Malformed or mixed images fail closed.
 `system_columns_at_image` in `crates/omnigraph/src/db/manifest.rs` reads the
 schema of a handle already opened for the image. It does not consult a live
 table or open another dataset. The marker survives a rename, and table creation
-and overwrite retain the exact identity marker (RFC 0023). Field IDs do not
+and overwrite retain the exact identity marker (ADR 0023). Field IDs do not
 identify graph entities, table incarnations, or system roles.
 
 Change-feed and net-diff schema fingerprints map system fields to roles and
@@ -373,7 +373,7 @@ Per-name reservation lists must never come back.
 
 ### The upgrade
 
-**Current implementation.** [Detached table commits](0067-detached-table-commits.md)
+**Current implementation.** [Detached table commits](../adr/0067-detached-table-commits.md)
 and [detached-only tables](2026-09-21-detached-only-tables.md) replaced the
 recovery-intent protocol below. The upgrade now stages detached renames and
 publishes their pins with the complete schema contract in one manifest commit;
@@ -409,10 +409,10 @@ target, legal on a pre-RFC graph, where only the five Lance names were
 reserved), and any property whose name starts with `_` (illegal under the
 prefix rule the graph is about to adopt). The fix for both is an ordinary
 pre-upgrade schema apply renaming the property with `@rename_from`; a rename
-is a spelling change under RFC 0028 and legal under the old-vintage rules.
+is a spelling change under ADR 0028 and legal under the old-vintage rules.
 The operation also keeps schema apply's main-only precondition: a graph with
 any non-main branch is refused ("schema apply requires a graph with only
-main"), because each branch owns a native table fork (RFC 0042) that a rename
+main"), because each branch owns a native table fork (ADR 0042) that a rename
 on main does not reach, so branches are merged or deleted first and main's
 tables and stamp are the only ones renamed. The offender list is available
 before any downtime through `cluster plan` and a dry-run flag on the CLI
@@ -427,7 +427,7 @@ revision, since a bare `src`/`dst` reference resolves against declared
 properties on the upgraded graph (Compiler and language).
 
 **Effects and their identities.** The upgrade is a schema apply in the sense
-of the unified write protocol (RFC 0022): a `SchemaApply` intent is
+of the unified write protocol (ADR 0022): a `SchemaApply` intent is
 persisted in the `__recovery/` sidecar before the first effect, and the
 effects run in this order.
 
@@ -436,7 +436,7 @@ effects run in this order.
    the stamp, inside its Create commit), recorded in the intent with the
    dataset version after it, the floor recovery requires the live
    `__manifest` to have reached before it trusts the stamp. It publishes no graph content
-   (RFC 0022 §3.5), and internal system branch refs keep their forked stamp,
+   (ADR 0022 §3.5), and internal system branch refs keep their forked stamp,
    which
    the publisher's per-branch guard accepts within {8, 9}. Every binary
    that predates this RFC refuses the graph at its next open from here on,
@@ -485,7 +485,7 @@ the intent records no post-stamp version, completes the
 remaining renames, publishes, and promotes. No compensation path
 exists, because a half-renamed graph has no consistent old-vintage state to
 return to (some tables would spell `__id` under an old-vintage IR); in
-RFC 0034's (draft) vocabulary the operation recovers under
+ADR 0034's (draft) vocabulary the operation recovers under
 `RollForwardOnly`, and the intent is durable authority, never compensated.
 A read-only open cannot
 roll forward and refuses a graph carrying an unfinished upgrade intent, as it
@@ -504,7 +504,7 @@ snapshot` in embedded mode opens read-write
 Recovery runs under the same
 schema gate as every other schema apply. The existing schema-apply failpoints
 (`schema_apply.before_staging_write`, `after_staging_write`,
-`post_sidecar_pre_effect` (renamed `post_lock_pre_effect` when RFC 0067
+`post_sidecar_pre_effect` (renamed `post_lock_pre_effect` when ADR 0067
 moved the upgrade off its sidecar), `post_table_commit`,
 `after_manifest_commit`)
 apply unchanged, plus one new point between consecutive table renames, so
@@ -547,7 +547,7 @@ Aligned with logical contract over physical state: the logical contract
 (every table has an identity column, edges have endpoints) is unchanged;
 the spelling becomes per-graph logical state resolved from the schema
 authority for live planning and the selected image for historical decoding.
-RFC 0028's identity model is
+ADR 0028's identity model is
 preserved with one stated amendment: 0028 declares the `id`/`src`/`dst`
 fields cannot be renamed or supplied by a schema declaration; this RFC
 amends the rename half of that sentence, applying 0028's own
@@ -604,25 +604,25 @@ features beyond their knowledge:
 
 | Binary generation | Accepts | Mechanism |
 |---|---|---|
-| predating RFC 0044's implementation (0.10.x and earlier) | 2 | exact-equality check on the scalar |
-| implementing RFC 0044 before this RFC ([#593](https://github.com/ModernRelay/omnigraph/pull/593)) | {2, 4} | membership check on the scalar; 3 refused (RFC 0054) |
+| predating ADR 0044's implementation (0.10.x and earlier) | 2 | exact-equality check on the scalar |
+| implementing ADR 0044 before this RFC ([#593](https://github.com/ModernRelay/omnigraph/pull/593)) | {2, 4} | membership check on the scalar; 3 refused (ADR 0054) |
 | this RFC's | {2, 4, 5} | membership check, plus refusal within 5 of any feature name it does not know; 3 stays refused |
 
 No binary can half-read unknown
 spellings. Acceptance of 4 rides on the edge-key machinery being
-present: this RFC's implementation builds on RFC 0044's ([#593](https://github.com/ModernRelay/omnigraph/pull/593), on main),
-and a binary that removed that machinery must refuse 4 explicitly (RFC
+present: this RFC's implementation builds on ADR 0044's ([#593](https://github.com/ModernRelay/omnigraph/pull/593), on main),
+and a binary that removed that machinery must refuse 4 explicitly (ADR
 0044, Reversibility), because accepting a keyed graph without it
 re-opens the duplicate-edge bug ([#583](https://github.com/ModernRelay/omnigraph/pull/583)) on exactly the tables
 whose schema declares immunity. 3 is refused on every generation and
-never reinterpreted (RFC 0054). A 4-stamped graph stays 4 until its
+never reinterpreted (ADR 0054). A 4-stamped graph stays 4 until its
 first accept under this RFC's release, which re-stamps it 5 (or 2 when
 nothing requires a name) and moves it beyond the {2, 4} generation that
 minted it; the move is fail-closed on those binaries. The spelling
 populations are exactly two, permanently: neither is a deprecation
 window, because this RFC's promise is that old graphs never respell implicitly, and
 Future system columns (in Design) adds no third. The scalar ends at 5,
-so the numbering race between this RFC, RFC 0044, and their successors
+so the numbering race between this RFC, ADR 0044, and their successors
 is closed: the numbers 2 and 4 keep their merged meanings, 3 stays
 burned, and features after this RFC add names, never versions.
 
@@ -699,7 +699,7 @@ because old-spelling graphs are permanent and keep gaining capabilities.
 
 **Rejected: deferring the scheme to a dedicated versioning RFC.** Same
 scheme, one more document; the first capability it governs is this RFC's
-own, and RFC 0044 already carries its half (4, as merged and implemented
+own, and ADR 0044 already carries its half (4, as merged and implemented
 in [#593](https://github.com/ModernRelay/omnigraph/pull/593)), so settling it
 here keeps one owner and lets acceptance close the question.
 
@@ -868,13 +868,13 @@ None.
   the Lance rename moved to `blocked_on`, and the old Format activation
   and refusal material folded into Compatibility and reversibility plus
   Evidence and tests.
-- 2026-09-01: The joint `ir_version` numbering with RFC 0044, raised in
+- 2026-09-01: The joint `ir_version` numbering with ADR 0044, raised in
   the same review, is proposed settled in this RFC (`ir_version` ends at
   4, in Design), with acceptance closing it: an `ir_version` 4 IR
   carries a derived feature-name set with fail-closed refusal of unknown
   names, the vintage keys on `system-columns` membership, and the number
   3 keeps its merged meaning, respelled as the `edge-keys` name on
-  set-carrying graphs at RFC 0044's acceptance. A dedicated versioning
+  set-carrying graphs at ADR 0044's acceptance. A dedicated versioning
   RFC, a further counting version, and a dedicated spelling flag were
   considered and rejected (Alternatives).
 - 2026-09-05: Post-merge amendment after the second review of PR [#546](https://github.com/ModernRelay/omnigraph/pull/546)
@@ -929,16 +929,16 @@ None.
   reversibility and in Rollout step 2) over a standalone one-shot
   converter.
 - 2026-09-08: Renumbered before the amendment PR opened, against three
-  merges since 2026-09-05. [#593](https://github.com/ModernRelay/omnigraph/pull/593) implemented RFC 0044 and moved the
+  merges since 2026-09-05. [#593](https://github.com/ModernRelay/omnigraph/pull/593) implemented ADR 0044 and moved the
   edge-key number from 3 to 4, because the withdrawn actor-provenance
-  build stamped 3 and RFC 0054 refuses every version-3 graph before
+  build stamped 3 and ADR 0054 refuses every version-3 graph before
   effects; the set-carrying version is therefore 5, the Design section
   formerly titled "`ir_version` ends at 4" is "`ir_version` ends at 5",
   4 keeps its merged meaning, 3 stays burned, and the number 3 the
-  2026-09-01 entry keeps as the edge-key number is today's 4. [#686](https://github.com/ModernRelay/omnigraph/pull/686) (RFC 0062)
+  2026-09-01 entry keeps as the edge-key number is today's 4. [#686](https://github.com/ModernRelay/omnigraph/pull/686) (ADR 0062)
   advanced the `__manifest` internal-schema stamp to 7; the two-stamp
   scheme is therefore {7, 8}, with 8 the new-vintage stamp, and the
-  {6, 7} of the 2026-09-05 entry reads {7, 8}. RFC 0054's withdrawal
+  {6, 7} of the 2026-09-05 entry reads {7, 8}. ADR 0054's withdrawal
   (`5e5d8a30`, 2026-09-06) put an `ir_version` envelope check before
   recovery on main (`refuse_unsupported_schema_versions`), so the
   2026-09-05 ground "the `ir_version` fence alone let an old binary write
@@ -948,7 +948,7 @@ None.
   each (main since [#593](https://github.com/ModernRelay/omnigraph/pull/593) and [#686](https://github.com/ModernRelay/omnigraph/pull/686)), and a number once stamped is never
   reinterpreted.
 
-- 2026-09-09: RFC 0042 native retirement uses internal schema v8. This draft
+- 2026-09-09: ADR 0042 native retirement uses internal schema v8. This draft
   provisionally serves {8, 9}, with 9 reserved for its new-vintage storage
   meaning; historical stamp choices in earlier decision entries are unchanged.
 - 2026-09-09: From the implementation: historical image decoding uses the
@@ -958,7 +958,7 @@ None.
   because identity is already the row key; endpoint meta-fields remain valid.
 - 2026-09-29: The upgrade section now identifies its recovery-intent,
   stamp-advance, `RollForwardOnly`, and cluster-apply procedure as historical.
-  RFC 0067 and detached-only tables supply the current detached publication and
+  ADR 0067 and detached-only tables supply the current detached publication and
   schema completion; current operator instructions own the standalone-only
   support boundary. This supersedes that section's claims of current recovery
   behavior, not the accepted system-column namespace decision.

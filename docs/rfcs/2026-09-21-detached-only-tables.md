@@ -16,26 +16,26 @@ blocked_on:
   - "Storage: the tracing collector with its DST oracle, two predicates over a run's inputs. Safety: for every `__manifest` version the run's `--keep` and `--older-than` policy retains on every live branch, every `staged_version` it registers opens and every path its manifest lists exists. Progress: every manifest in the published set that no retained snapshot or active reader needs is absent after a run with `--older-than 0`. Fixtures: a pin published then pruned by `--keep 1`; an unpublished staging left by the mutation pre-publication failpoint window; a merge whose chain has three chunks with only the tip pinned; a fork branch created after a pin, with the pin pruned on main and retained on the branch; a publication that lands between the collector's scan of a branch and its sweep; a repeat run after a pass that already reclaimed a chain tip; a crash inside a pass followed by a retry of the same run."
   - "Change discovery: the replacement for the row-lineage stamp windows chosen from measured candidates, with the change-feed cost owner `tests/changes_cost.rs` and a merge cost owner still to be created, both flat against today's promoted path."
   - "Cost: `write_cost.rs` and `write_cost_s3` ceilings for a write without promotion, on a warm and on a cold handle, checked in with the thresholds under Evidence and tests."
-  - "Compatibility: the format stamp, provisionally v11 until its order against RFC 0068 is decided, resolution of v10 rows under it, the refusal fence for older binaries, and the `cleanup` consumer fixture over the JSON result and `--keep` on a v10 and a v11 graph."
+  - "Compatibility: the format stamp, provisionally v11 until its order against ADR 0068 is decided, resolution of v10 rows under it, the refusal fence for older binaries, and the `cleanup` consumer fixture over the JSON result and `--keep` on a v10 and a v11 graph."
 ---
 
 # RFC: Detached-only tables
 
 > A term set in ***bold italics*** is being defined at that exact spot.
 
-**Depends on:** [RFC 0067](0067-detached-table-commits.md) for detached
+**Depends on:** [ADR 0067](../adr/0067-detached-table-commits.md) for detached
 staging, the registration row's table pointer, the single `__manifest`
 publication and every content writer's staging shape. This RFC removes one
 part of it, promotion, and replaces what promotion was buying.
-**Surveyed:** OmniGraph `main` at `ed145db4` (RFC 0067 as implemented);
-RFC 0067's probe table, excluding probe 14, and its Decision log; draft
-[RFC 0068](0068-graph-commit-record.md).
+**Surveyed:** OmniGraph `main` at `ed145db4` (ADR 0067 as implemented);
+ADR 0067's probe table, excluding probe 14, and its Decision log; draft
+[ADR 0068](../adr/0068-graph-commit-record.md).
 
 The added-type retry rule is extended by [Schema contract in the manifest](2026-09-30-schema-contract-in-manifest.md#apply-and-table-creation): an empty original version may be reused or replaced by a detached candidate at logical version 2, preserving linear version 1.
 
 ## Summary
 
-Under RFC 0067 a write stages each table effect as a ***detached commit***,
+Under ADR 0067 a write stages each table effect as a ***detached commit***,
 a Lance commit written as `_versions/d{id}.manifest` that does not move the
 table's linear HEAD, publishes every ***pin***, the table pointer a
 `__manifest` registration row carries, with one `__manifest` publication,
@@ -87,7 +87,7 @@ operational behavior).
 
 ### What promotion was chosen for
 
-RFC 0067's first draft pinned detached versions permanently. Its Decision
+ADR 0067's first draft pinned detached versions permanently. Its Decision
 log records the revision of 2026-09-14: promotion by transaction replay
 replaced permanent pins because it "removes the OmniGraph-owned garbage
 collector and the change-discovery rewrite from the gates". Its Alternatives
@@ -100,18 +100,18 @@ The implementation in `main` paid most of that cost anyway.
 
 - **Garbage collection did not stay with Lance.** Stock
   `cleanup_old_versions` deletes data files that only a detached manifest
-  references (RFC 0067 probe 3). So RFC 0067 already owns a detached-manifest
+  references (ADR 0067 probe 3). So ADR 0067 already owns a detached-manifest
   reaper, proves each reclaim against the linear twin's transaction uuid,
   defers a table's stock GC while any pending or unproven detached manifest
   is retained, and accepts "indefinite retention of unproven abandoned
   staging". OmniGraph decides what is deleted today; it decides it through
   two collectors and a proof that couples them.
 - **The `Restore` bridge is closed for both designs.** Compaction ships as
-  one detached `Rewrite` (RFC 0067's Optimize row and its failure-matrix
+  one detached `Rewrite` (ADR 0067's Optimize row and its failure-matrix
   finding).
 - **Promotion added a failure state that nothing resolves.** A foreign
   linear commit at a pin's `target_version` blocks that pin and every later
-  pin on the table. RFC 0067's Unresolved questions say the block is
+  pin on the table. ADR 0067's Unresolved questions say the block is
   "reported by `repair` and resolved by nothing". Behind a blocked pin,
   branch merge, index build, schema apply, the system-column upgrade,
   Optimize and a first-touch fork are refused.
@@ -120,24 +120,24 @@ The implementation in `main` paid most of that cost anyway.
   `Append`, a `ReserveFragments` and a delete-only `UpdateConfig` do not, so
   each needed a design exception.
 - **Promotion is on the write path.** Per write it is N further commits, one
-  per touched table, each costing the three requests of a linear commit (RFC
+  per touched table, each costing the three requests of a linear commit (ADR
   0067's Promotion section), and a writer after a crashed predecessor pays
-  that predecessor's promotion. RFC 0067's own S3 measurement puts promotion
+  that predecessor's promotion. ADR 0067's own S3 measurement puts promotion
   at two further writes on a warm handle; the instrument that replaces both
   numbers is the cost gate in `blocked_on`, with its thresholds under
   Evidence and tests.
 
 The remaining gate is change discovery. This RFC's position is that one
 rewrite of change discovery costs less to own than the reconciler, the twin
-proof, the blocked state and the staging rule together, and that draft RFC
+proof, the blocked state and the staging rule together, and that draft ADR
 0068 already sketches where change discovery should live.
 
 ### Why now
 
-Draft RFC 0068 keeps promotion and makes it lazy: its write path is
+Draft ADR 0068 keeps promotion and makes it lazy: its write path is
 "staging, one detached commit per touched table in parallel, and one
 conditional create". That is this RFC's write path. Deciding promotion's
-fate before RFC 0068 is accepted avoids carrying the reconciler into a
+fate before ADR 0068 is accepted avoids carrying the reconciler into a
 second format.
 
 ## User and operational behavior
@@ -183,7 +183,7 @@ second format.
   reads stale rows silently. A table created under v11 shows `v1`, which is
   empty. `omnigraph export` is the only supported route, and it is JSONL of
   one branch's current rows, with no history and no Lance files; no
-  Lance-format export exists. This is a behavior change: under RFC 0067 a
+  Lance-format export exists. This is a behavior change: under ADR 0067 a
   promoted table is current for any Lance 4.0.0+ reader.
 - **Auto-cleanup.** A detached commit never triggers Lance auto-cleanup:
   Lance 11 runs `auto_cleanup_hook` only from `commit_transaction`, never
@@ -198,7 +198,7 @@ second format.
 The registration row is unchanged: `published_dataset_version`,
 `staged_version`, `transaction_uuid`. `published_dataset_version` is
 assigned as today, `base + 1`. It orders a table's versions inside one
-`__manifest` lineage, so the manifest fold, the RFC 0062 registration clock,
+`__manifest` lineage, so the manifest fold, the ADR 0062 registration clock,
 expected-version checks and every numeric comparison on table versions stay
 as they are. It stops naming a Lance version.
 
@@ -245,7 +245,7 @@ Legacy linear pins retain their logical version with no staged version.
 
 ### Content writers
 
-Every row of RFC 0067's Content writers table that ends in a promotion holds
+Every row of ADR 0067's Content writers table that ends in a promotion holds
 with that step removed: a writer stages detached from the pin's detached
 version and publishes. Branch merge chunks chain detached and the published
 tip is the merge's table version: the whole chain publishes one
@@ -253,7 +253,7 @@ tip is the merge's table version: the whole chain publishes one
 the version columns, and the chain length is no longer added. Optimize plans
 on the pin, stages its `Rewrite` and any chained index commits detached, and
 publishes with the exact pin CAS. New-type creation stays a linear `v1`
-create, and branch create and delete are already unchanged under RFC 0067.
+create, and branch create and delete are already unchanged under ADR 0067.
 
 The rule for what may be staged as its own detached commit is deleted with
 promotion. A writer may stage any transaction kind Lance accepts detached.
@@ -404,7 +404,7 @@ the rule bounds retention by the in-flight window. On an idle branch it does
 not: a crashed writer's staging stays until a later publication moves that
 branch's head, and if nothing publishes again, it stays. Bounded reclamation
 there needs a protocol that invalidates a stale publication authority without
-a later publication, which is later work. This narrows RFC 0067's position
+a later publication, which is later work. This narrows ADR 0067's position
 ("Durable writer fencing, rather than a larger timeout, is the prerequisite
 for reclaiming that state") to the moving case: there the dead authority is
 the proof, and no fence is needed.
@@ -434,7 +434,7 @@ retained tagged heads form the frontier for pairwise merge-base retention. Nativ
 lineage or selected bases remain available after logical retirement.
 
 These rules permit ordinary graph writers and merges to overlap cleanup.
-Graph-branch creation/deletion retains RFC 0022's single-writer-process control
+Graph-branch creation/deletion retains ADR 0022's single-writer-process control
 boundary. Native borrowed-file origins are protected across table locations;
 an incomplete trace prevents physical-file sweeping. Auxiliary native trees
 protect their files without using those file protections to retain themselves.
@@ -454,11 +454,11 @@ reference, is later work.
 Lance stamps every row with `_row_created_at_version` and
 `_row_last_updated_at_version`. On a promoted twin they equal the linear
 version, which equals `published_dataset_version`. On a detached commit they
-are not monotonic (RFC 0067's probe table), and without promotion they stay
+are not monotonic (ADR 0067's probe table), and without promotion they stay
 that way.
 
 Six window predicates in `main` compare a stamp with
-`published_dataset_version` bounds. RFC 0067 counts three; the other three
+`published_dataset_version` bounds. ADR 0067 counts three; the other three
 are the branch-merge pure-insert proof.
 
 | Stamp | Where | Used by |
@@ -505,7 +505,7 @@ acceptance:
 | Change set carried by the commit | inserts and updates from the commit's transaction file as the pruned path reads it today; deletes from the ids the delete writes into the same commit's transaction properties; admission on the pin's `staged_version` and transaction uuid; the exact path as fallback | reads bounded by the commit's own fragments and one transaction file per commit in the window; no per-row data, no schema change, no second record | a merge proof over an N-commit branch reads N transaction files, which are independent objects fetched in parallel; a window that crosses a compaction `Rewrite` takes the exact path, as it does today |
 | Version columns written by OmniGraph | two system columns per table under RFC 0040's namespace holding the `published_dataset_version` of the write that created and last wrote the row; a null reads as the Lance stamp | two integers per row on every write; the six predicates keep their shape | rejected 2026-09-22: a second copy of the graph version on every row, which every writer must keep in agreement with `__manifest` (invariant 12) |
 | Exact path only | delete the windows, keep `diff_table_cross_branch` | none to build; O(rows on both sides) per interval | unbounded; rejected as the only path, kept as the fallback |
-| Change sets recorded at commit | per-table inserted, updated and deleted ids recorded with the graph commit (the idea in draft RFC 0068, Change sets on the record) | removes candidate scans and the stamp dependency for feed and merge | larger than this RFC; a record beside the commit can drift from the rows, so invariant 12 keeps the exact path as its check |
+| Change sets recorded at commit | per-table inserted, updated and deleted ids recorded with the graph commit (the idea in draft ADR 0068, Change sets on the record) | removes candidate scans and the stamp dependency for feed and merge | larger than this RFC; a record beside the commit can drift from the rows, so invariant 12 keeps the exact path as its check |
 | Row-lineage version set by the writer | an upstream Lance transaction option replacing `current_manifest.version + 1` in `build_manifest` (`rust/lance/src/dataset/transaction.rs`) with a caller-supplied value, so a detached commit stamps its rows with `published_dataset_version` | none in OmniGraph; the six predicates stay as they are | waits on a Lance release and a pin bump; kept as a later upstream ask, not a gate |
 
 Recommended for this RFC: the change set carried by the commit. It adds no
@@ -565,7 +565,7 @@ lineages the exact path runs, as it does across branches today, and
 
 ### Branches
 
-No new table fork is created. RFC 0067 forks a table at a branch's first
+No new table fork is created. ADR 0067 forks a table at a branch's first
 write, and the fork "needs a linear source version" (`table_ops.rs`,
 `exec/merge.rs`), so the inherited pin is promoted first
 (`open_owned_dataset_for_branch_write`, `open_first_touch_merge_target`,
@@ -598,15 +598,15 @@ skip in index Ensure, and the mutation fast path.
 An existing fork stays valid: a row that names a `native_dataset_branch`
 opens there, and a later write on that graph branch stages detached on the
 fork. The native ref create for a table fork is a conditional create in
-Lance 11; its delete is a plain remove, which RFC 0067 notes is not
-compare-and-swap in its RFC 0065 alternative. Both leave the write path.
+Lance 11; its delete is a plain remove, which ADR 0067 notes is not
+compare-and-swap in its ADR 0065 alternative. Both leave the write path.
 
 ### Format and migration
 
-Storage stamp v11 (provisional until the order against RFC 0068 is decided
-by the engine maintainers at the first of the two acceptances). Draft RFC
+Storage stamp v11 (provisional until the order against ADR 0068 is decided
+by the engine maintainers at the first of the two acceptances). Draft ADR
 0068 assigns v11 to a different incompatible format, graph records replacing
-`__manifest` (`docs/rfcs/0068-graph-commit-record.md`), and one stamp cannot
+`__manifest` (`docs/adr/0068-graph-commit-record.md`), and one stamp cannot
 fence two formats: a binary that accepts v11 would accept a graph written for
 the other and misread it. The allocation is sequential. Whichever of the two
 is accepted first takes v11 and the other takes v12, and both RFCs are
@@ -649,7 +649,7 @@ binary; history and branches are lost.
   manifests: it does not trace their references (probe 3), and the keep set
   it builds with `tracked_files` silently omits them, because Lance 11.0.0
   maps a `d{id}.manifest` it cannot parse as a linear version to nothing;
-  upstream `main` refuses a detached dataset outright (Lance PR #8097). RFC
+  upstream `main` refuses a detached dataset outright (Lance PR #8097). ADR
   0067 already ships a second collector for that reason. This RFC replaces
   two collectors with one and keeps the upstream ask that would make it
   thin: include referenced detached manifests in `tracked_files`.
@@ -674,7 +674,7 @@ binary; history and branches are lost.
 - 7 (physical acceleration is derived): promotion was derived state and is
   gone; change discovery's replacement is judged against this invariant in
   its own section.
-- 11 (bounded, observable failure): the blocked state, the only RFC 0067
+- 11 (bounded, observable failure): the blocked state, the only ADR 0067
   condition with no resolution, is removed. Unpublished staging is retained
   only while it can still publish. On a branch that keeps publishing that is
   the in-flight window of Garbage collection; on an idle branch a crashed
@@ -729,15 +729,15 @@ other side: this RFC deletes a reconciler and adds no queue.
   those physical targets as well. A conversion that remapped every retained
   pin and its history and rebuilt independent native lineages, with
   round-trip evidence, is uncommitted future work. Export and rebuild is more
-  expensive than RFC 0067's reversal, which is a stated cost of this
+  expensive than ADR 0067's reversal, which is a stated cost of this
   decision.
 
 ## Alternatives
 
 - **Do nothing (keep promotion).** Works today. Carries the reconciler, the
   twin proof, the staging rule, GC deferral and a blocked state with no
-  resolution, and carries them into RFC 0068's format.
-- **Lazy promotion (draft RFC 0068's position).** Draft RFC 0068 states it
+  resolution, and carries them into ADR 0068's format.
+- **Lazy promotion (draft ADR 0068's position).** Draft ADR 0068 states it
   twice: its Summary runs promotion lazily, by the next writer or by
   `cleanup`, and its Publication step 6 keeps a best-effort promotion of
   pins inside the publisher after the conditional create. Either way it
@@ -752,7 +752,7 @@ other side: this RFC deletes a reconciler and adds no queue.
   reach the published target of a merge chain (Compatibility and
   reversibility). Decided by the engine
   maintainers at the first operator request for Lance-readable tables.
-- **One Lance dataset per graph (RFC 0067's Alternatives).** RFC 0067
+- **One Lance dataset per graph (ADR 0067's Alternatives).** ADR 0067
   records it as the stronger end state on both simplicity and latency. A
   graph commit becomes one Lance commit, which removes the linear chain, the
   collector, the version columns and the unpublished-staging question
@@ -760,22 +760,22 @@ other side: this RFC deletes a reconciler and adds no queue.
   RFC; this RFC is a step toward it rather than away from it, because it
   leaves `__manifest` as the one lineage of a table.
 - **Collector without the published-set proof (age horizon).** Simpler
-  sweep, reclaims abandoned staging. Rejected for RFC 0067's reason: a
+  sweep, reclaims abandoned staging. Rejected for ADR 0067's reason: a
   writer can outlive any age horizon between staging and publication.
 - **Wait for upstream `tracked_files` over detached manifests.** Would let
   stock cleanup keep the delete decision. No upstream movement is recorded in
-  RFC 0067's survey; this RFC keeps the ask and does not wait on it.
+  ADR 0067's survey; this RFC keeps the ask and does not wait on it.
 
 ## Evidence and tests
 
-Evidence already in `main` that this RFC relies on, from RFC 0067's probe
+Evidence already in `main` that this RFC relies on, from ADR 0067's probe
 table: a second detached commit chains from a detached version and reopens
 by id; a keyed merge-insert `Update`, a `Delete` and a `CreateIndex` each
 commit detached from the previous detached version and the BTree index is
 used there (probe 4); stock `cleanup_old_versions` deletes a data file that
 only a detached manifest references (probe 3); compaction stages detached
 (probe 13, which staged a `ReserveFragments` and a `Rewrite`; the shipped
-step is the one `Rewrite` of RFC 0067's Optimize row).
+step is the one `Rewrite` of ADR 0067's Optimize row).
 
 New evidence, each an entry in `blocked_on`:
 
@@ -811,7 +811,7 @@ New evidence, each an entry in `blocked_on`:
   reclamation of unpublished staging that is dead under the staging rule, and
   reclamation of published, expired
   manifests. In the tree, report-only, at the second rollout step: the
-  collector (`db/omnigraph/collector.rs`, run by `cleanup` before the RFC
+  collector (`db/omnigraph/collector.rs`, run by `cleanup` before the ADR
   0067 reaper and alone by `Omnigraph::cleanup_plan`), the staging witness in
   every detached commit's transaction properties, the four collector fields
   on the `cleanup` rows and the CLI's `--json`, the `CollectorInvariant` DST
@@ -822,14 +822,14 @@ New evidence, each an entry in `blocked_on`:
   publication after the snapshot and the interrupted pass, in
   `failpoints.rs`, because the seams are process-wide and only that binary
   runs serially. One v10 fact the fixtures forced into the collector: the
-  RFC 0067 reaper reclaims a promoted pin's proven copy even while the pin is
+  ADR 0067 reaper reclaims a promoted pin's proven copy even while the pin is
   current, so a root absent from the listing resolves through its linear
   twin (`published_dataset_version`) and is an error only when both are
   absent; the rule disappears with the reaper. Two facts the oracle found in
   the DST's substrate: the harness's `StorageAdapter` is a store of its own
   (`ObjectStorageAdapter::in_memory()`) beside the shared-memory store Lance
   writes to, so a probe of a table's files goes through that table's Lance
-  object store (`Omnigraph::cleanup_plan_missing_paths`), and the RFC 0067
+  object store (`Omnigraph::cleanup_plan_missing_paths`), and the ADR 0067
   reaper's delete of a proven copy went through the adapter and so never
   reclaimed one in any DST universe; it now deletes through the table's
   object store, which every sweep of this RFC will use too. `lance_surface_guards.rs` for: a detached commit never triggers
@@ -886,7 +886,7 @@ New evidence, each an entry in `blocked_on`:
 ### Acceptance thresholds
 
 - A write without promotion costs no more object-store operations per
-  touched table than the same write under RFC 0067 minus its promotion
+  touched table than the same write under ADR 0067 minus its promotion
   commit, on a warm handle and on a cold one; `write_cost.rs` and
   `write_cost_s3` hold the ceilings.
 - The change feed and merge cost owners are flat against today's promoted
@@ -915,7 +915,7 @@ New evidence, each an entry in `blocked_on`:
    and `detached_manifest_path` for the collector and resolution, delete the
    twin proof and reaper (`settle_pin_before_cleanup`,
    `reap_detached_manifests`), GC deferral and the blocked outcome. Amend
-   RFC 0067 under README rule 4 (its Promotion, Garbage collection,
+   ADR 0067 under README rule 4 (its Promotion, Garbage collection,
    Branches, Format and migration and Invariants sections and its `repair`
    and `cleanup` bullets), and update `writes.md`, `recovery.md`,
    `maintenance.md`, `troubleshooting.md`, `invariants.md` sections 2 and 5
@@ -926,7 +926,7 @@ New evidence, each an entry in `blocked_on`:
    what `--keep` retains on each; the release notes of this stamp carry the
    `--keep` behavior change and the one-release deprecation, and the removal
    of the two retained fields is scheduled for the next release boundary. The
-   stamp number is settled against RFC 0068 before this step, and the cluster
+   stamp number is settled against ADR 0068 before this step, and the cluster
    conversion route named in Format and migration is decided here with its
    owner.
    `supersedes` stays empty, because detached staging and the pin are
@@ -959,16 +959,16 @@ New evidence, each an entry in `blocked_on`:
 - Whether the table's last linear version is kept as readable history or
   dropped by an export and rebuild. Decided by the engine maintainers at the
   first operator request for a Lance-readable table.
-- Whether this RFC lands before draft RFC 0068 or is folded into its
-  rollout. Decided by the engine maintainers when RFC 0068 leaves draft,
+- Whether this RFC lands before draft ADR 0068 or is folded into its
+  rollout. Decided by the engine maintainers when ADR 0068 leaves draft,
   together with the stamp allocation of Format and migration. The protocol
   written here is `__manifest`-specific: the published set is read from
   append-only registration rows at a `__manifest` HEAD, the staging witness
   names a graph head that `__manifest` carries, and the upgrade rewrites
-  registration rows, while RFC 0068 prunes records and deletes `__manifest`
-  (`docs/rfcs/0068-graph-commit-record.md`). The root definition in Garbage
+  registration rows, while ADR 0068 prunes records and deletes `__manifest`
+  (`docs/adr/0068-graph-commit-record.md`). The root definition in Garbage
   collection names the graph authority rather than `__manifest` alone, which
-  is necessary and not sufficient. A combined rollout is conditional on RFC
+  is necessary and not sufficient. A combined rollout is conditional on ADR
   0068 defining a stream witness in place of the graph head recorded here,
   retained-publication discovery in place of the historical registration
   rows, and preservation of the staging properties, with the collector's two
@@ -984,7 +984,7 @@ New evidence, each an entry in `blocked_on`:
   interrupted sweep from exposing a version with missing files. Orphan
   collection can recover the space later without copying manifests.
 
-- 2026-09-21: drafted from RFC 0067 as implemented at `ed145db4`.
+- 2026-09-21: drafted from ADR 0067 as implemented at `ed145db4`.
 - 2026-09-22: change discovery re-decided. Supersedes the sentence
   "Recommended for this RFC: the version columns, because they keep the six
   consumers unchanged and leave recorded change sets free to replace them
@@ -1041,7 +1041,7 @@ New evidence, each an entry in `blocked_on`:
 - 2026-09-25: the storage implementation uses stamp v11 and the upgrade
   step `detached-only-v10-to-v11`
   (`db/manifest/upgrade.rs`, `db/manifest/upgrade/detached_only.rs`), so
-  the provisional allocation of Format and migration is settled and RFC 0068
+  the provisional allocation of Format and migration is settled and ADR 0068
   takes the next number. Where the code differs from the body, the code
   wins and each sentence is named here. Compatibility and reversibility,
   Wire: "`deferred` remains and is always false on a v11 graph". The
@@ -1064,7 +1064,7 @@ New evidence, each an entry in `blocked_on`:
   upgrade step, for every pending v10 pin; the promoters, the twin proof,
   the reaper, GC deferral, the blocked outcome and the `*.post_publish_pre_promotion`,
   `fork.post_create_pre_open`, `cleanup.pre_reap`, `cleanup.reap_delete` and
-  `promotion.pre_replay` seams are deleted. RFC 0067 is amended under README
+  `promotion.pre_replay` seams are deleted. ADR 0067 is amended under README
   rule 4 in its own Decision log.
 - 2026-09-25, collector snapshots and pin identity: the collector derives each
   branch view from one pinned dataset and validates all captured versions,

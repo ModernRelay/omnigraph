@@ -396,7 +396,7 @@ Removing tags only removes proposals; it does not reverse the storage stamp or
 reclaim all artifacts. Reversion uses the supported export/rebuild path after
 proposals are published or discarded. No raw downgrade is promised.
 
-[RFC 0068](0068-graph-commit-record.md) proposes a different catalog substrate.
+[ADR 0068](../adr/0068-graph-commit-record.md) proposes a different catalog substrate.
 Its reverse sequence paths and sequence-bearing records require a separate
 adaptation for proposals without an allocated published sequence. That work
 must preserve snapshot identity, exact-parent publication, input retention

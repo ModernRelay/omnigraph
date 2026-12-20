@@ -27,7 +27,7 @@ until then a rows step under a server route fails preflight with
 steps on the real process: kill or restart the server process, request
 shutdown and a physical assertion after containment. Engine-DST already has
 ordered concurrent blocks; server concurrency controls (named clients, holds,
-joins) require a later amendment to RFC 0045. Rows that need those controls
+joins) require a later amendment to ADR 0045. Rows that need those controls
 are listed here with that prerequisite. Authors will not configure
 a connection profile or start a server.
 
@@ -55,7 +55,7 @@ still parses a declared `target` field, recognizes both server names there
 and admits only the ordinary engine route on local filesystem storage without
 seams or concurrent blocks and engine-DST on in-memory storage when built with
 `tokio_unstable`;
-RFC 0045's route derivation replaces that field with the API each step names. Its
+ADR 0045's route derivation replaces that field with the API each step names. Its
 [concurrent block](../../crates/omnigraph-gqt/README.md#concurrent-block), landed
 in PR #797, runs two to four parameterless query or mutation declarations on
 one handle under engine-DST. It orders session starts, completions and named
@@ -99,7 +99,7 @@ GQT and DST are defined in the Summary; the terms below are new to this RFC.
   whose implementation and evidence are qualified for the selected environment.
 - A ***storage decoration*** is the wrapper each storage realm puts around its
   object-store calls: adapter `FailingStorage` or Lance `LanceFaultDecorator`
-  (RFC 0066 §Design, Store places).
+  (ADR 0066 §Design, Store places).
 - The runner is the GQT process that executes cases; the supervisor is its
   role that owns worker, server and helper processes.
 
@@ -140,7 +140,7 @@ The step's `via http` derives the `omnigraph-server` route
 starts an owned server on loopback, verifies readiness and sends the query
 through HTTP. It compares executed types and rows, then settles and contains
 the execution before deleting its resources. Provisioning and readiness count
-against the `timeout_ms` file budget, which starts before case reading (RFC 0045
+against the `timeout_ms` file budget, which starts before case reading (ADR 0045
 §Explicit execution environments). A file mixing `via http`, `via mcp` and `--- cli` steps runs them
 all against that one server process, and a `--- query` naming several server APIs
 compares each against the same expectation.
@@ -158,10 +158,10 @@ This RFC defers server concurrency controls: named clients, the Start, Hold, Wai
 Release and Join controls, the operation registry, identities beyond the
 server epoch, retained-write ownership, a control channel into a running
 server process, relational receipt assertions and per-client principals. That
-work extends RFC 0045's existing engine concurrent blocks; their scheduling
+work extends ADR 0045's existing engine concurrent blocks; their scheduling
 alone supplies none of these server capabilities. Coverage rows in this RFC
 that need overlapping server work carry the prerequisite "Server concurrent controls
-(separate RFC amending RFC 0045)". The sequential lifecycle steps on the real
+(separate RFC amending ADR 0045)". The sequential lifecycle steps on the real
 process (process kill or restart, request shutdown and physical assertion after
 containment) are in scope here. Modeled server restart and virtual-time advance
 belong to the Deterministic server execution proposal, which also lands
@@ -200,8 +200,8 @@ component tests use the same declared operation contract as composition.
 
 ### Execution routes
 
-> RFC 0045 designed this section and the next one, and this draft depends on
-> them. They moved here when RFC 0045 was archived. Neither is built: today an
+> ADR 0045 designed this section and the next one, and this draft depends on
+> them. They moved here when ADR 0045 was archived. Neither is built: today an
 > environment has a `target` field and a step cannot name its route
 > ([the `.gqt` format](../../crates/omnigraph-gqt/FORMAT.md)).
 
@@ -212,7 +212,7 @@ the path from the case file to the engine and back:
 |---|---|
 | `engine` | Direct `Omnigraph` calls in the runner process. |
 | `http` | The server's HTTP API through the runner's HTTP client. |
-| `mcp` | The server's MCP surface at `/mcp` (`crates/omnigraph-server/src/mcp.rs`, streamable HTTP, mounted only when an OIDC resource is configured). Its shipped tools invoke stored reads only, so `via mcp` is refused before fixture effects as `unsupported_capability: mcp` until a tool that executes an authored GQ read exists ([RFC 0003](0003-mcp-server-surface.md) or its amendment); `via mcp` is admitted on `--- query` only. |
+| `mcp` | The server's MCP surface at `/mcp` (`crates/omnigraph-server/src/mcp.rs`, streamable HTTP, mounted only when an OIDC resource is configured). Its shipped tools invoke stored reads only, so `via mcp` is refused before fixture effects as `unsupported_capability: mcp` until a tool that executes an authored GQ read exists ([ADR 0003](../adr/0003-mcp-server-surface.md) or its amendment); `via mcp` is admitted on `--- query` only. |
 
 The CLI is a fourth path, spelled as its own step kind, `--- cli`, because
 its result is an exit code and two streams rather than rows. For route
@@ -340,14 +340,14 @@ before a restart step is refused at preflight.
 
 Every query, mutate and CLI step names its API in its header, the path it takes from the case file
 to the engine and back; each environment's execution route is derived from
-the set of APIs the file names and that environment's `seeds` (RFC 0045
+the set of APIs the file names and that environment's `seeds` (ADR 0045
 §Execution routes). Evidence is worth exactly
 that path.
 
 | Step header | Where the step goes under the `omnigraph-server` route |
 |---|---|
 | `via http` | The runner's real HTTP client, kernel TCP on loopback, the real server process and its listener, `axum::serve`, router, authorization, handler, the embedded engine, and the response back over the same socket. |
-| `via mcp` | The server's MCP surface at `/mcp` (`crates/omnigraph-server/src/mcp.rs`, streamable HTTP, mounted only when an OIDC resource is configured). A `--- query` step runs its authored GQ read through the `query` tool with source ([RFC 0003](0003-mcp-server-surface.md)); `via mcp` is admitted on `--- query` only. |
+| `via mcp` | The server's MCP surface at `/mcp` (`crates/omnigraph-server/src/mcp.rs`, streamable HTTP, mounted only when an OIDC resource is configured). A `--- query` step runs its authored GQ read through the `query` tool with source ([ADR 0003](../adr/0003-mcp-server-surface.md)); `via mcp` is admitted on `--- query` only. |
 | `--- cli` | The `omnigraph` binary spawned by the runner in served mode against the same listener, so the CLI's own HTTP client crosses the same socket path; its evidence is exit code, stdout and stderr. |
 | `via engine` | On a `--- query`, a read-only `Omnigraph` open of the owned root, admitted only after a lifecycle step has contained the serving process: the physical read. `--- mutate via engine` in such a file is refused as `invalid_case`. |
 
@@ -444,7 +444,7 @@ the namespace and evidence, report cleanup failure and prohibit its reuse.
 The initial route uses local filesystem storage; an external backend requires
 its own containment qualification.
 
-Apply RFC 0045's continuation rules unchanged: completed assertion failures can
+Apply ADR 0045's continuation rules unchanged: completed assertion failures can
 receive fresh replay and later seeds while isolation and deadline permit; an
 incomplete worker report stops that environment; other environments run only
 after confirmed containment. Deadline exhaustion or uncontained cleanup stops
@@ -521,7 +521,7 @@ The server decision owns the v0.13 wire contract: CLI, server and cluster tools
 upgrade together; unsupported or unidentified contracts refuse before admission.
 No mixed-version execution, fallback or legacy error alias is qualified here.
 The exact contract discriminator and CLI discovery/response checks are owned by
-[the accepted HTTP admission decision](2026-09-30-v012-http-admission.md); qualifying
+[the accepted HTTP admission decision](../adr/2026-09-30-v012-http-admission.md); qualifying
 that transport does not provide this runner's missing server controls. `/healthz` reports package `version` and separate storage
 `internal_schema_version`; neither proves the required wire behavior. v0.13 names
 the release/wire line, not a manifest stamp. Normal serving requires format 13;
@@ -572,7 +572,7 @@ those patterns.
 
 A required assertion qualifies only when its capability is admitted, its case
 executes, every required step effect is observed, its independent oracle passes,
-fresh replay matches where the environment requires it (RFC 0045 §Seeds and
+fresh replay matches where the environment requires it (ADR 0045 §Seeds and
 reproducibility; for server-DST, the Deterministic server execution
 proposal), and containment/cleanup are qualified. Missing
 capabilities, zero execution, absent events, unresolved cleanup or missing
@@ -652,16 +652,16 @@ totals alone cannot prove atomic publication.
 
 | Assertion ID | Scope | Required control and assertion | Independent oracle and sensitivity failure | Required evidence / prerequisite |
 |---|---|---|---|---|
-| T1.receipt | H + D + E | Hold changing merge A after publication, or no-op A after its outcome is established, before response construction; publish B; release A. Cover no-op, fast-forward and three-way through `POST /mutate` with a `branch merge` statement; the `/branches/merge` route stays with the server route suites. | For a changing merge, expect A's own outcome, parents, actor and manifest version; substituting B's receipt fails. For no-op, an independent held outcome observation and protected history bound to A prove that A published nothing; the wire result is `already_up_to_date` with `commit: null`. Fabricating a receipt for that no-op fails. | Identified v0.13 contract, harness operation identity, established outcome, reached hold, protected history and wire response; publication identity only where a publication exists. Prerequisite: Server concurrent controls (separate RFC amending RFC 0045); [exact outcomes](2026-09-29-server-runtime-and-online-deployment.md#exact-outcomes). No additional no-op wire identity is required. |
-| T2.delivery | H + E | Suppress/truncate an already successful response; separately proxy 504 and caller timeout. | CLI request census proves one submission; accepted graph state proves effects despite delivery loss. Deliberate automatic resubmission must fail. | Actual CLI/server/proxy processes, identified v0.13 CLI/server contract, wire attempts and final content; no inferred idempotency. Prerequisite: a transport control (response truncation, proxy 504, caller timeout) spelled in a later RFC 0045 amendment; until then the row's evidence stays with the CLI Rust owner. |
-| T2.compound | H + E | Permit merge but deny optional source deletion under the v0.13 contract. | Independently verify the merged target and retained source. Require exit 0, the merge's own receipt, `branch_deleted: false` and `branch_delete_error_details` as `ErrorOutput`; no legacy error alias or automatic merge replay. Missing structured failure or a lost receipt fails. | Per-action authorization/outcomes and publication evidence. Prerequisite: a case-declared policy and receipt-field expect (format additions owned by RFC 0045); until then the existing CLI/server Rust owners retain these assertions. |
-| T3.retry | H + E | Exercise v0.13 typed pre-admission 429 with caller-backoff `Retry-After`, generic 409/503, [`RecoveryRequired`](../dev/writes.md#failure-outcomes), malformed success, precondition failure and earlier compound effects. Present unsupported or unidentified request contracts and an incompatible response after dispatch. | Whole-command exits/actions follow [exact outcomes](2026-09-29-server-runtime-and-online-deployment.md#exact-outcomes), checked against request/effect census. Unknown effects, a generic status or a retry header alone never permit replay. Unsupported/unidentified request contracts refuse before admission with no effects or fallback; response incompatibility after dispatch reports unknown effects. Structured output preserves admission backoff without requiring a scheduled server retry. | Exit/output, headers, identified contract and admission/effect census. The explicit contract discriminator and proposed exits/classifications are product prerequisites; current health version fields and v0.11 behavior are not their qualification. Prerequisite: refusal/malformed-response fixtures and Server concurrent controls (separate RFC amending RFC 0045) for held pre-admission 429. |
+| T1.receipt | H + D + E | Hold changing merge A after publication, or no-op A after its outcome is established, before response construction; publish B; release A. Cover no-op, fast-forward and three-way through `POST /mutate` with a `branch merge` statement; the `/branches/merge` route stays with the server route suites. | For a changing merge, expect A's own outcome, parents, actor and manifest version; substituting B's receipt fails. For no-op, an independent held outcome observation and protected history bound to A prove that A published nothing; the wire result is `already_up_to_date` with `commit: null`. Fabricating a receipt for that no-op fails. | Identified v0.13 contract, harness operation identity, established outcome, reached hold, protected history and wire response; publication identity only where a publication exists. Prerequisite: Server concurrent controls (separate RFC amending ADR 0045); [exact outcomes](2026-09-29-server-runtime-and-online-deployment.md#exact-outcomes). No additional no-op wire identity is required. |
+| T2.delivery | H + E | Suppress/truncate an already successful response; separately proxy 504 and caller timeout. | CLI request census proves one submission; accepted graph state proves effects despite delivery loss. Deliberate automatic resubmission must fail. | Actual CLI/server/proxy processes, identified v0.13 CLI/server contract, wire attempts and final content; no inferred idempotency. Prerequisite: a transport control (response truncation, proxy 504, caller timeout) spelled in a later ADR 0045 amendment; until then the row's evidence stays with the CLI Rust owner. |
+| T2.compound | H + E | Permit merge but deny optional source deletion under the v0.13 contract. | Independently verify the merged target and retained source. Require exit 0, the merge's own receipt, `branch_deleted: false` and `branch_delete_error_details` as `ErrorOutput`; no legacy error alias or automatic merge replay. Missing structured failure or a lost receipt fails. | Per-action authorization/outcomes and publication evidence. Prerequisite: a case-declared policy and receipt-field expect (format additions owned by ADR 0045); until then the existing CLI/server Rust owners retain these assertions. |
+| T3.retry | H + E | Exercise v0.13 typed pre-admission 429 with caller-backoff `Retry-After`, generic 409/503, [`RecoveryRequired`](../dev/writes.md#failure-outcomes), malformed success, precondition failure and earlier compound effects. Present unsupported or unidentified request contracts and an incompatible response after dispatch. | Whole-command exits/actions follow [exact outcomes](2026-09-29-server-runtime-and-online-deployment.md#exact-outcomes), checked against request/effect census. Unknown effects, a generic status or a retry header alone never permit replay. Unsupported/unidentified request contracts refuse before admission with no effects or fallback; response incompatibility after dispatch reports unknown effects. Structured output preserves admission backoff without requiring a scheduled server retry. | Exit/output, headers, identified contract and admission/effect census. The explicit contract discriminator and proposed exits/classifications are product prerequisites; current health version fields and v0.11 behavior are not their qualification. Prerequisite: refusal/malformed-response fixtures and Server concurrent controls (separate RFC amending ADR 0045) for held pre-admission 429. |
 | T4.visibility | E + D | Fault mutation, multi-table load, schema apply, merge and optimize around detached effects and graph publication, including acknowledgment loss and named branches where supported. | Exact authored rows/types, table pins, accepted contract and lineage; unpublished artifacts stay unreachable. A visible participant prefix, mixed pin/contract view or duplicate publication fails. | Reached phase, raw outcome and exact accepted-state evidence. Existing `schema_apply`, `failpoints` and `detached_commit_matrix` owners retain E; D remains separately qualified. One-graph atomicity, no cross-graph transaction. |
 | T4.progress | E + D | Remove supported transient capture/publication faults; issue a traversal and follow-up write on the same live engine, then repeat handle reopen twice. Include schema apply before publication and after an acknowledgment loss. | The accepted contract and pins agree without file installation or a sentinel. Proven outcomes permit supported progress without duplicate publication; uncertain work retains authority and refuses reuse. Reopen-only success cannot prove same-engine progress. | Engine/process identity, exact publication outcome and schema/table evidence. Existing `schema_apply`, `failpoints` and `detached_commit_matrix` owners retain E; native settlement and D remain separately gated. |
-| T4.foreign | E + H | Introduce a foreign linear version above the registration's `omnigraph.last_linear_version`. | Reads/writes use published pins; `repair` reports `foreign_drift` without adoption; cleanup preserves foreign manifests/files. Substituting foreign rows fails. | Before/after accepted-pin and foreign-artifact census under current detached-only semantics. Prerequisite: a fixture that constructs a foreign linear version (later RFC 0045 amendment; schema and JSONL seed cannot); until then its Rust owner `crates/omnigraph/tests/maintenance.rs` keeps it. |
-| T4.legacy | E + H | Present legacy graph sidecars to current read-write open/upgrade; inspect read-only behavior separately. | Evidence remains unchanged; writable paths refuse and name originating-build recovery. Deleting or interpreting legacy evidence as current repair fails. | Before/after artifact census and typed diagnostics; cluster recovery remains separate. Prerequisite: a fixture that constructs legacy graph sidecars (later RFC 0045 amendment; schema and JSONL seed cannot); until then its Rust owner `crates/omnigraph/tests/recovery.rs` keeps it. |
-| T5.disconnect | H + D + E | Close an incomplete body, then disconnect admitted mutations/merges at each relevant T4 boundary. | No effects for incomplete pre-admission requests; admitted work stays counted. Known settled outcomes permit a same-PID follow-up write; uncertain work retains containment. Freeing a disconnected write's capacity early fails. | Real HTTP/1 close; actual HTTP/2 reset for that claim once HTTP/2 is a declared server capability (product prerequisite); request/admission/settlement evidence. D modeled disconnect is additional evidence. Prerequisite: Server concurrent controls (separate RFC amending RFC 0045); HTTP/2 reset additionally needs HTTP/2 as a declared server capability. |
-| T6.pending | D + E; H where required for ordinary behavior | The storage decoration owns an accepted pending write after caller cancellation, returned error or contained panic; attempt drain, replacement and teardown before explicit release. | Pending storage owner is independent of server status. Early permit release, drain proof, duplicate execution or namespace deletion must fail. After release, verify the actual backing-store effect and permitted graph visibility, then settlement; deliberately dropping the retained write must fail. | Acceptance and completion events, original/registered-successor attribution, reservations, publication identity where present and unresolved effects. An engine-call hold alone is insufficient. Prerequisite: Server concurrent controls (separate RFC amending RFC 0045); [accepted-I/O ownership](2026-09-29-server-runtime-and-online-deployment.md#operation-ownership) and retained-write ownership in the storage decoration (part of the separate RFC). |
+| T4.foreign | E + H | Introduce a foreign linear version above the registration's `omnigraph.last_linear_version`. | Reads/writes use published pins; `repair` reports `foreign_drift` without adoption; cleanup preserves foreign manifests/files. Substituting foreign rows fails. | Before/after accepted-pin and foreign-artifact census under current detached-only semantics. Prerequisite: a fixture that constructs a foreign linear version (later ADR 0045 amendment; schema and JSONL seed cannot); until then its Rust owner `crates/omnigraph/tests/maintenance.rs` keeps it. |
+| T4.legacy | E + H | Present legacy graph sidecars to current read-write open/upgrade; inspect read-only behavior separately. | Evidence remains unchanged; writable paths refuse and name originating-build recovery. Deleting or interpreting legacy evidence as current repair fails. | Before/after artifact census and typed diagnostics; cluster recovery remains separate. Prerequisite: a fixture that constructs legacy graph sidecars (later ADR 0045 amendment; schema and JSONL seed cannot); until then its Rust owner `crates/omnigraph/tests/recovery.rs` keeps it. |
+| T5.disconnect | H + D + E | Close an incomplete body, then disconnect admitted mutations/merges at each relevant T4 boundary. | No effects for incomplete pre-admission requests; admitted work stays counted. Known settled outcomes permit a same-PID follow-up write; uncertain work retains containment. Freeing a disconnected write's capacity early fails. | Real HTTP/1 close; actual HTTP/2 reset for that claim once HTTP/2 is a declared server capability (product prerequisite); request/admission/settlement evidence. D modeled disconnect is additional evidence. Prerequisite: Server concurrent controls (separate RFC amending ADR 0045); HTTP/2 reset additionally needs HTTP/2 as a declared server capability. |
+| T6.pending | D + E; H where required for ordinary behavior | The storage decoration owns an accepted pending write after caller cancellation, returned error or contained panic; attempt drain, replacement and teardown before explicit release. | Pending storage owner is independent of server status. Early permit release, drain proof, duplicate execution or namespace deletion must fail. After release, verify the actual backing-store effect and permitted graph visibility, then settlement; deliberately dropping the retained write must fail. | Acceptance and completion events, original/registered-successor attribution, reservations, publication identity where present and unresolved effects. An engine-call hold alone is insufficient. Prerequisite: Server concurrent controls (separate RFC amending ADR 0045); [accepted-I/O ownership](2026-09-29-server-runtime-and-online-deployment.md#operation-ownership) and retained-write ownership in the storage decoration (part of the separate RFC). |
 | T7.shutdown | H + D | Park a write, query worker, accepted native I/O and stream producer; race shutdown with activation and cleanup, then attempt new admission. | One absolute deadline; no admission after closure, reopened old epoch, premature drain, activation or namespace deletion. Uncertain work stays owned until qualified settlement or bounded fail-stop. Omitting a child or renewing the deadline fails. | Actual signal/grace/exit under H; D orders transitions. Extend existing server lifecycle and native-pending owners. Prerequisite: Server concurrent controls and qualified native settlement; worker watchdog expiry is harness failure. |
 | T7.restart | H + E | Kill the actual process between completed requests; restart the same owned root twice. | Reads resolve exact published detached versions and transaction identities; no table promotion is performed. Duplicate publication fails. | Distinct boot/process identity, preserved root, exact durable census and readiness. Handle reopen cannot discharge this row. Prerequisite: none. |
 | T7.boundary | H + E | Kill the actual process between detached effects, atomic pin/contract publication and response or serving activation; restart the same owned root. | The old complete graph or new complete graph is visible; no schema installation or table promotion occurs. Exact outcome reconciliation prevents duplicate publication; mixed schema/query readiness fails. | Reached boundary, distinct process identity, preserved root and durable census. Until an in-process server crash trigger is qualified, `detached_commit_matrix` retains engine crash evidence; activation needs T8.live. |
@@ -766,7 +766,7 @@ owners and follow [the Lance reading protocol](../dev/lance.md).
 
 | Phase | Deliverable and independent stopping point | Gate |
 |---|---|---|
-| Local HTTP | Automatically provisioned ordinary server and existing sequential comparisons. Prerequisite: executed result-type witness on the HTTP read response (additive `ReadOutput` field; owner RFC 0051 or its amendment). Move the cluster-boot lifecycle into a library test-support module both `omnigraph-cli` tests and `omnigraph-gqt` depend on; convergence through `omnigraph_cluster::apply_config_dir`, not the CLI binary, unless the case is a CLI scenario. Preflight resolves the server (and CLI) executable, records path and digest in the immutable input; the worker receives them through the input. | Executed result column types over HTTP, isolation, guarded partial setup and whole-process containment; refusal messages name the route, the step's API and storage, never a mode |
+| Local HTTP | Automatically provisioned ordinary server and existing sequential comparisons. Prerequisite: executed result-type witness on the HTTP read response (additive `ReadOutput` field; owner ADR 0051 or its amendment). Move the cluster-boot lifecycle into a library test-support module both `omnigraph-cli` tests and `omnigraph-gqt` depend on; convergence through `omnigraph_cluster::apply_config_dir`, not the CLI binary, unless the case is a CLI scenario. Preflight resolves the server (and CLI) executable, records path and digest in the immutable input; the worker receives them through the input. | Executed result column types over HTTP, isolation, guarded partial setup and whole-process containment; refusal messages name the route, the step's API and storage, never a mode |
 | Sequential lifecycle steps | Process kill/restart, request shutdown and physical assertion after containment as step kinds; syntax owned by this RFC | Parser and admission tests, distinct evidence for handle reopen and real process restart, process-group containment |
 | Sequential lifecycle coverage | Process restart between requests (T7.restart) | Rows without any prerequisite |
 | Coverage expansion | Deployment identity, feeds, generators and additional protocols; server-DST and server concurrent controls arrive with their own proposals | Product prerequisites plus independent evidence for each selected assertion; historical-serving extensions remain outside scope |
@@ -790,9 +790,9 @@ the maintainer who confirms or reverses it and the event that forces that call.
 - Numeric limits for processes and buffers: the server lifecycle maintainer
   sets and records each bound at the Sequential-lifecycle-steps gate.
 - Result-type witness on the HTTP read response as the Local HTTP prerequisite:
-  RFC 0051 owner; Local HTTP phase.
+  ADR 0051 owner; Local HTTP phase.
 - Server concurrency controls (clients, holds, joins, registry): an amendment
-  extending RFC 0045's engine concurrent blocks; GQT maintainer; before any
+  extending ADR 0045's engine concurrent blocks; GQT maintainer; before any
   server-overlap prerequisite row is claimed.
 - Deterministic server execution: separate proposal; server maintainer; before
   any D-scope row is claimed.
@@ -808,7 +808,7 @@ the maintainer who confirms or reverses it and the event that forces that call.
   decision; implementation and qualification gates remain with that owner.
 
 
-- 2026-09-26: drafted at `52ae6391`; amends RFC 0045 the same day.
+- 2026-09-26: drafted at `52ae6391`; amends ADR 0045 the same day.
 - 2026-09-29: production ownership moves to [Server runtime and online deployment](2026-09-29-server-runtime-and-online-deployment.md); record the landed engine-DST concurrent subset, retain unqualified server controls, bind T9 to ledger revisions and distinguish E1 activation from E2 historical serving.
 - 2026-09-30: Link `RecoveryRequired` to current write failure outcomes; qualify submission-only deployment, cluster-root writer admission, achieved-result successor bases, unavailable-graph status and the distinct admission/supervision retry hints. These remain product and harness gates, not implemented server coverage.
 - 2026-09-30: Narrow server qualification to the v0.12 release/wire line, structured compound errors and one outstanding deployment per cluster. Remove mixed-version execution and supersession requirements; reserve T8.history/T8.retention and historical-overlap benchmarks for an accepted follow-up. Keep original-result reconciliation, bounded transient startup retry and one authorized inventory. Storage-version support is unchanged.
@@ -823,6 +823,6 @@ the maintainer who confirms or reverses it and the event that forces that call.
 
 - 2026-10-07: Replaced the body's v0.12 release/wire qualification sentences,
   rollout labels and evidence cells with the single current v0.13 contract.
-  The [HTTP admission decision](2026-09-30-v012-http-admission.md) owns the
+  The [HTTP admission decision](../adr/2026-09-30-v012-http-admission.md) owns the
   discriminator change and refusal rules; historical decision-log entries retain
   their original release scope. No storage-format change follows from the wire bump.

@@ -1,7 +1,7 @@
 //! The gates that make one operation wait for another inside this process.
 //!
 //! Every handle on one graph root shares them. They are not what makes a write
-//! safe: a write becomes visible only through the manifest CAS (RFC 0067), which
+//! safe: a write becomes visible only through the manifest CAS (ADR 0067), which
 //! also decides between processes. The gates keep a second writer on one
 //! `(table_key, branch)` from doing work that would be thrown away, and keep ref
 //! deletion and fork creation away from live writers.

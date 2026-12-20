@@ -28,7 +28,7 @@ path, or a query-execution fork.
 
 (This RFC absorbs and supersedes the scratch test-harness library survey of
 2026-07-28. That survey's streaming-module targets did not survive the
-RFC 0026 removal (#449); they are retargeted here.)
+ADR 0026 removal (#449); they are retargeted here.)
 
 ---
 
@@ -435,7 +435,7 @@ emerges that merits exhaustive checking; none is planned.
   are object-store CAS, crash windows, and schedules; the cluster protocol is
   conditional-put on blobs, not a network protocol. Wrong failure model.
 - **stateright** (spec-level model checking of recovery) — the current ordinary
-  writer envelope is recovery-v9, while the removed RFC 0026 experiment alone
+  writer envelope is recovery-v9, while the removed ADR 0026 experiment alone
   advanced through several private recovery shapes in weeks. A model that lags
   the implemented writer truth tables is a second source of truth for exactly
   the thing we least want two of. Revisit only for a closed, stable subprotocol.

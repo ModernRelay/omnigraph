@@ -41,7 +41,7 @@ pub struct DatasetEntry {
     pub entity_count: u64,
     pub version_metadata: TableVersionMetadata,
     /// The `__manifest` version whose publish wrote this registration: the
-    /// clock the projection orders registrations by (RFC 0062).
+    /// clock the projection orders registrations by (ADR 0062).
     pub manifest_version: u64,
 }
 

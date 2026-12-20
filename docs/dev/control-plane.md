@@ -584,7 +584,7 @@ gate requires applied Cedar policy for protected operations, with no token-deriv
 graph/action ceiling. Static credential authority remains unchanged. Issuer
 reachability is outside the serving request path. Why the
 credential carries no permissions is in
-[Identity credentials and applied policy authorization](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md).
+[Identity credentials and applied policy authorization](../adr/2026-09-09-identity-credentials-and-applied-policy.md).
 
 `GET /graphs/discovery` accepts only the verified identity profile and returns IDs and display names for every graph in the current
 serving registry (loading, ready, transitioning or blocked), as last installed
@@ -715,7 +715,7 @@ writers/controls, and never reclaims old inputs. Native accepted-I/O settlement,
 protected completion capacity, generic engine reuse and a process-RSS bound
 remain unqualified. Why the server owns
 an admitted write is in
-[Owned server operations](../rfcs/2026-09-30-owned-server-operations.md); the [workload module](../../crates/omnigraph-server/src/workload.rs)
+[Owned server operations](../adr/2026-09-30-owned-server-operations.md); the [workload module](../../crates/omnigraph-server/src/workload.rs)
 owns admission limits.
 
 ### Public embedding APIs

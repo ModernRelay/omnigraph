@@ -620,7 +620,7 @@ decide_seam! {
     /// publisher acknowledges it: the graph is already published and visible,
     /// only the caller's acknowledgement is at risk (the lost-ack window). A
     /// failure here models a dropped acknowledgement of a durable commit; the
-    /// publisher's ambiguity read-back must recognize it as success (RFC 0067).
+    /// publisher's ambiguity read-back must recognize it as success (ADR 0067).
     pub static PUBLISH_POST_MERGE_PRE_ACK = ("publish.post_merge_pre_ack", AnyWrite, [Fail]);
 }
 
@@ -1460,7 +1460,7 @@ impl GraphNamespacePublisher {
         fail(&PUBLISH_PRE_MERGE).map_err(PublishAttemptFailure::BeforeAck)?;
         let (new_dataset, batch) = commit.await.map_err(PublishAttemptFailure::BeforeAck)?;
         // The commit is durable and the graph is published; a failure here
-        // models the acknowledgement being lost after that (RFC 0067), so
+        // models the acknowledgement being lost after that (ADR 0067), so
         // the publish loop's ambiguity arm reads the manifest back rather
         // than reporting failure.
         fail(&PUBLISH_POST_MERGE_PRE_ACK).map_err(PublishAttemptFailure::AfterAck)?;
@@ -1535,7 +1535,7 @@ pub fn map_lance_publish_error(err: LanceError) -> OmniError {
 /// commit is durable is genuinely unknown. Distinct from an opaque storage
 /// error so a caller does not blindly retry a possibly-durable write; kind
 /// Internal, so the server surfaces it as a server-side unknown rather than a
-/// definitive conflict (RFC 0067).
+/// definitive conflict (ADR 0067).
 fn publish_outcome_in_doubt(
     original: &OmniError,
     graph_commit_id: &str,
@@ -2280,7 +2280,7 @@ impl GraphNamespacePublisher {
                     });
                 }
                 Err(failure) => {
-                    // Ambiguity resolution (RFC 0067). Before the store
+                    // Ambiguity resolution (ADR 0067). Before the store
                     // acknowledged the version, the error says what the
                     // manifest request established: a typed conflict and
                     // `Unpublished` evidence are definite, and an opaque

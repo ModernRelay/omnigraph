@@ -1,6 +1,6 @@
 //! Seam admission, arming and delivery: what a case's `seam:` directive
 //! selects in the engine catalog or the store-place table, how it is armed
-//! around one step, and what proves it was delivered (RFC 0066).
+//! around one step, and what proves it was delivered (ADR 0066).
 
 use omnigraph_dst::store_places;
 

@@ -3586,7 +3586,7 @@ fn adopt_advances_head(
 }
 
 /// Classify a table whose target still equals the base: proven inserts that main
-/// replays, a delta that main applies, or a pointer switch (RFC 0062 orders the
+/// replays, a delta that main applies, or a pointer switch (ADR 0062 orders the
 /// switch). `None` when a publish would change nothing.
 async fn classify_adopt(
     target_db: &Omnigraph,
@@ -4343,7 +4343,7 @@ mod chain_limit_tests {
     }
 }
 
-/// One table's detached chunk commits, oldest first. The pin names the last one (RFC
+/// One table's detached chunk commits, oldest first. The pin names the last one (ADR
 /// 0067). Until the manifest publish nothing names any of them, so a failure leaves
 /// only garbage that `cleanup` collects.
 struct MergeChain {

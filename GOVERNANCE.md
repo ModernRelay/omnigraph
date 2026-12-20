@@ -82,10 +82,10 @@ statuses, and the template live in
   design is wrong is normal and welcome — stop, amend, then continue. A code
   PR that rewrites an accepted RFC on the way through is rejected regardless
   of the code's quality.
-- **A finished RFC is archived.** Once it is built, rejected or replaced, it is
-  cut to one or two pages and never edited again. A later change to that decision
-  is a new RFC. The rules are in
-  [docs/rfcs/README.md](docs/rfcs/README.md#archive).
+- **A decided RFC becomes an ADR.** Once it is built, rejected or replaced, an
+  architecture decision record of one or two pages replaces it and is never
+  edited. A later change to that decision is a new RFC. The rules are in
+  [docs/adr/README.md](docs/adr/README.md).
 
 ## Pull requests
 
@@ -101,8 +101,12 @@ draft means unfinished, not unreviewed.
 ### A ready PR must
 
 - reference its `accepted` issue or an accepted RFC — or be size S;
-- keep to one kind of content: an RFC PR touches only `docs/rfcs/`; a
-  contributor code PR does not modify RFC documents (amend first, then code);
+- keep to one kind of content: an RFC PR touches only `docs/rfcs/` and
+  `docs/adr/`, except that the PR which replaces a decided RFC with its ADR
+  also makes the mechanical link and citation updates elsewhere that the
+  move requires, with any documentation generated from them, and changes no
+  behavior; a contributor code PR does not modify RFC documents (amend
+  first, then code);
 - be green on CI (build, `fmt`, `clippy`, tests, and the repo's drift
   checks);
 - describe its blast radius and what was tested beyond the happy path.

@@ -1681,7 +1681,7 @@ async fn repeat_warm_read_reuses_table_handles() {
         let db = init_and_load(&dir).await;
         // Deep history: the win must hold regardless of commit count.
         commit_many(&db, 10).await;
-        // A writer holds the version it landed (RFC 0067), so the cold read
+        // A writer holds the version it landed (ADR 0067), so the cold read
         // is measured on a fresh handle.
         let db = helpers::session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
 

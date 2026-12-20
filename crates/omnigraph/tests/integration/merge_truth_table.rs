@@ -626,7 +626,7 @@ fn build_case(left: OpVariant, right: OpVariant) -> MergeCase {
             InsertAliceCarol,
             Expected::Merged(GraphAssert {
                 persons: 4,
-                knows_edges: 3, // Independent ULIDs retain both unkeyed edges (RFC 0044).
+                knows_edges: 3, // Independent ULIDs retain both unkeyed edges (ADR 0044).
                 alice_age: Some(30),
                 eve_present: false,
             }),

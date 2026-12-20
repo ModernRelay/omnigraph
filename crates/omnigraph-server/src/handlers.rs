@@ -1071,7 +1071,7 @@ pub(crate) async fn server_query(
     Ok(Json(output))
 }
 
-/// A result the JSON writer refuses to render answers 500 (RFC 0051), never 400.
+/// A result the JSON writer refuses to render answers 500 (ADR 0051), never 400.
 fn render_error(err: impl std::fmt::Display) -> ApiError {
     ApiError::internal(err.to_string())
 }

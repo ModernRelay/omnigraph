@@ -1343,7 +1343,7 @@ fn dst_lance_realm_faults_bite_and_oracles_hold() {
 
 /// Availability panel under a short, harsh fault plan (issue #554's
 /// descendant). The 13 seeds once wedged a live handle on its own failed
-/// attempt's recovery sidecar; since RFC 0067 no writer arms a recovery
+/// attempt's recovery sidecar; since ADR 0067 no writer arms a recovery
 /// operation, so nothing can wedge and every seed must run green under the
 /// same weather — any red here is a genuine availability or oracle
 /// regression. ops is deliberately SHORT and error_pct HIGH so retry
@@ -1376,7 +1376,7 @@ fn dst_availability_panel_survives_harsh_faults_issue_554() {
 
 // The arbitration-widening regression pin
 // (`dst_keep_serving_widened_arbitration_no_false_reds` and its seed
-// search) retired with RFC 0067's last sidecar writer: a keep-serving
+// search) retired with ADR 0067's last sidecar writer: a keep-serving
 // deferral needs a live handle refused on a pending recovery operation,
 // and no writer the workload reaches arms one any more (the 0..60 search
 // found no seed entering the shape). The keep-serving machinery itself
@@ -1423,7 +1423,7 @@ fn dst_ack_loss_bite_and_replay() {
     assert!(
         a.acks_lost > 0,
         "acknowledgements should actually be lost (acks_lost={}); the adapter realm's routine \
-         writes are Optimize's CSR persist since RFC 0067 removed the sidecars and the reaper \
+         writes are Optimize's CSR persist since ADR 0067 removed the sidecars and the reaper \
          moved to the Lance realm, so every one of them loses its ack here",
         a.acks_lost
     );
@@ -1431,7 +1431,7 @@ fn dst_ack_loss_bite_and_replay() {
 }
 
 // The ack-loss client-retry pin (`dst_ack_loss_client_retry` and its seed
-// search) retired with RFC 0067's last sidecar writer: the standard
+// search) retired with ADR 0067's last sidecar writer: the standard
 // workload's only adapter-realm write whose lost acknowledgement failed an
 // op was the recovery sidecar, so no fault seed can exercise a client
 // retry any more (the search enumerated 80 schedules with zero retries).
@@ -1444,7 +1444,7 @@ fn dst_ack_loss_bite_and_replay() {
 /// Write-class calls of Lance's own table IO — data files, txn files, and
 /// the `__manifest` dataset's commit puts, the graph-publication door
 /// itself — have their acknowledgement lost AFTER the store applied them.
-/// Under RFC 0067 nothing becomes graph-visible before the manifest
+/// Under ADR 0067 nothing becomes graph-visible before the manifest
 /// commit, a failed attempt is presumed aborted, and a promotion replay is
 /// refused over its own twin, so every schedule must land in a state the
 /// arbitration accepts ("reconcile arbitrates which picture holds"): an
@@ -2214,7 +2214,7 @@ fn dst_sensitivity_maintenance_rerun_failure_is_red() {
 /// engine ACCEPTED. Rerun exactly those census cells with the prediction
 /// reason log on (`DST_PREDICT_LOG`), so every disagreement names its
 /// rejecting rule (both-changed-differently / H-B referential; the H-A
-/// born-on-both rule is retired, RFC 0044) and its evidence — engine bug
+/// born-on-both rule is retired, ADR 0044) and its evidence — engine bug
 /// XOR wrong model belief, and the reason decides which.
 #[test]
 #[serial]
@@ -6250,7 +6250,7 @@ fn dst_reborn_branch_cache_poison_minimal_shape_probe() {
 /// (edge duplication) widened to node rows under a declared `@key` —
 /// engine wrong-accept. One row = the engine resolves equal-content
 /// born-on-both exactly as the plain three-way arms predict (the H-A edge
-/// rule, since retired entirely by RFC 0044, never applied to persons).
+/// rule, since retired entirely by ADR 0044, never applied to persons).
 #[test]
 #[serial]
 #[ignore = "instrument: law-8 deciding probe — run explicitly"]
@@ -6884,7 +6884,7 @@ fn dst_v11_conservation_transfers() {
 
 /// DOUBLE-FAULT lever — CRASH-DURING-REOPEN: die in a workload window after a
 /// detached table commit, then die AGAIN inside the reopen, then let a clean
-/// reopen finish. Since RFC 0067 the reopen runs no recovery sweep over table
+/// reopen finish. Since ADR 0067 the reopen runs no recovery sweep over table
 /// effects (the unpublished detached commit is garbage), so the second fault
 /// lands on the open path itself, which every reopen crosses. Must still land
 /// atomically and replay identically.
@@ -7240,7 +7240,7 @@ fn dst_merge_duplicates_born_on_both_edge() {
                     bound_dup, 2,
                     "multiset default: an unkeyed born-on-both edge merges \
                      into two physical rows. If this is 1, unkeyed edges \
-                     started converging — a contract change beyond RFC 0044 \
+                     started converging — a contract change beyond ADR 0044 \
                      (which scopes convergence to @key(@src, @dst) types)."
                 );
                 println!(
