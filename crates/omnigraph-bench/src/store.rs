@@ -1,6 +1,6 @@
 //! The benchmark store: frozen bases, per-repetition clone roots, archived
 //! records and per-commit binaries under one local path or one `s3://` prefix
-//! (ADR 0039 §The store). A base is built where it lives and never written
+//! (ADR 0039). A base is built where it lives and never written
 //! again; a repetition reads it through an empty clone root the engine opens
 //! with `Omnigraph::open_clone`; a record is one immutable object; a binary is
 //! keyed by the commit it was built from and its target triple.

@@ -33,10 +33,12 @@ its `main` branch.
   table by table from a position it can resume. It stops starting tables at a
   time limit, `max_gate_hold`, or a byte budget for the run, and skips a table
   over a size limit without writing it.
-- Every table gets one outcome: `optimized`, `unchanged`, `deferred` with a
-  reason, or `failed`. A table's failure fails only that table. Later amended:
-  an index step that fails after the table's rewrite committed keeps the
-  rewrite, marked `index_failed`.
+- Each table reports `optimized`, `unchanged`, `deferred` with a reason, or
+  `failed`. Only a definite failure stays with its table. An uncertain
+  outcome fails the run. A later amendment covers a definite failure of
+  index maintenance or a coverage read after a table commit. The graph
+  publication keeps all committed links for that table and the report
+  marks it `index_failed`.
 - The shared publish helper takes an optional callback, called once before the
   first manifest request. Optimize uses it to record the commit's nonce, a
   random id the commit will carry, and the head it builds on. Other writers
@@ -50,10 +52,11 @@ its `main` branch.
 - A new control object per cluster, `__cluster/operations.json`, written only by
   the lock holder, always conditionally. The record is generic: `optimize` is
   its first kind.
-- The caller chooses the operation id. The same id with the same request
-  returns the existing operation and never runs the work twice. A run writes the
-  record four times: at acceptance, before any effect; at start; before its
-  first manifest request; and at the end.
+- The caller chooses the operation id. While the record is retained, the
+  same id and request return the existing operation. A submission with an
+  expired id is refused, so eviction never permits replay.
+- A run writes the record at acceptance before any effect, at start, before
+  its first manifest request and at the end.
 - A run whose publication is in doubt stays `publishing` until `main`'s head
   moves. Then a bounded walk of `main`'s history looks for the commit with the
   recorded nonce. A restart resolves records the same way and never reruns them.
@@ -91,9 +94,8 @@ its `main` branch.
 
 ## Consequences
 
-- Direct `optimize` changed too. One table's failure no longer fails the
-  command, the report lists every table, and `--datasets`, `--max-gate-hold` and
-  `--start-at` are new.
+- Direct `optimize` follows the same failure rules and lists every table in
+  its report. It gains `--datasets`, `--max-gate-hold` and `--start-at`.
 - It amended ADR 0011 for `optimize`: the serving owner runs it, not a separate
   process. It also amended Server runtime and online deployment, which had ruled
   out a second durable record.

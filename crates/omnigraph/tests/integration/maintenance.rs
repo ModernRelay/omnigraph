@@ -1584,7 +1584,7 @@ node Doc {
 // History: Lance 8 fixed the first blob-v2 compaction failure, but Lance 9 still
 // misclassified a valid empty inline blob at the start of a fragment as null
 // during compaction (lance#7965), with a blob-v1 form that could damage a
-// neighbouring payload. Lance 10 is therefore the RFC-033 prerequisite. This
+// neighbouring payload. Lance 10 is therefore the ADR 0033 prerequisite. This
 // graph-level twin of `lance_surface_guards.rs::compact_files_succeeds_on_blob_columns`
 // proves `optimize` publishes the fixed result atomically with a plain table and
 // preserves Arrow validity plus exact bytes, not merely row count.
@@ -5795,7 +5795,7 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
     );
 }
 
-/// The `cleanup` consumer fixture on a detached-only graph (RFC Rollout 4):
+/// The `cleanup` consumer fixture on a detached-only graph (ADR "Detached-only tables"):
 /// `--keep N` counts content publications. Both removal fields carry the
 /// manifests removed, nothing is deferred or GC'd by Lance, a rerun finds nothing.
 #[tokio::test]
@@ -5907,7 +5907,7 @@ async fn cleanup_on_a_detached_only_graph_counts_content_publications_for_keep()
     );
 }
 
-/// The detached-only collector's two ceilings (RFC Acceptance thresholds), on
+/// The detached-only collector's two cost ceilings, on
 /// its own cost counters over two live branches and a forked table.
 #[tokio::test]
 async fn collector_cost_is_bounded_by_retained_versions_and_garbage_examined() {

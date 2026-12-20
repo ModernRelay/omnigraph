@@ -120,7 +120,7 @@ reloads and refuses before writing a tree. Once the row lands, the engine
 installs the native ref and writes a shallow clone at the registered fork
 point (`install_branch_ref`, `create_branch_tree`). It checks `main` again
 in case a delete overtook creation. Cleanup owns trees with no live row
-(RFC 2026-11-19, "Branch existence in the catalog").
+([Branch existence in the catalog](../adr/2026-11-19-branch-row-in-the-catalog.md)).
 
 For a captured main source at a canonical attached V2 manifest, the clone
 handler reuses the known location, size and ETag while the clone call is
@@ -302,8 +302,7 @@ Detached candidate versions (an unpublished commit or an unattached snapshot
 before publication) carry the row and assert nothing. Other writes outside
 the publisher also carry no epoch assertion. These include `optimize`'s
 configuration commit.
-Branch control is three publications (RFC 2026-11-19,
-"Branch existence in the catalog"): the branch row a create publishes on
+Branch control is three publications ([Branch existence in the catalog](../adr/2026-11-19-branch-row-in-the-catalog.md)): the branch row a create publishes on
 `main` and the retired row a delete publishes there assert `main`'s epoch, so
 `branch create` and `branch delete` are refused `writer_fenced` beside a
 process that claimed `main`; the tombstone a delete publishes on the branch's
@@ -328,7 +327,7 @@ physical-effect proofs:
 
 Branch creation and deletion publish control facts through the catalog
 publisher. The `branch` row on `main` determines whether a branch exists
-(RFC 2026-11-19, "Branch existence in the catalog"). Deletion publishes
+([Branch existence in the catalog](../adr/2026-11-19-branch-row-in-the-catalog.md)). Deletion publishes
 a tombstone on the branch when it has a head, then retires the row on
 `main`. Each lifetime has a unique native name `{logical}.{ULID}`
 (see [ADR 0042](../adr/0042-incarnation-suffixed-branch-refs.md)).
@@ -646,7 +645,7 @@ and replacement contract row. A competing stale attempt cannot delete an
 existing table path; the final CAS decides publication. A pre-publication
 failure leaves the previous contract and graph visible. After publication,
 both are complete and only the disposable in-memory view may need refresh.
-See [Schema contract in the manifest](../adr/2026-09-30-schema-contract-in-manifest.md).
+See [Schema contract in the manifest](../rfcs/2026-09-30-schema-contract-in-manifest.md).
 
 `prepare_schema_apply_as` binds the canonical root and schema identity domain,
 exact main-branch authority, numeric manifest base, desired contract, actor and

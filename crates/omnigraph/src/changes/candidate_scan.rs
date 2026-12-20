@@ -1,5 +1,5 @@
 //! Finds the changed rows of one interval from Lance fragment metadata, so the change
-//! enumerator can skip the full merge (RFC-030 §4.2 and §4.3).
+//! enumerator can skip the full merge (ADR 0030).
 //!
 //! [`super::enumerate`] can always derive the changes between two pinned versions by an
 //! ordered merge of both, at a cost of the whole dataset. This module decides, per
@@ -44,7 +44,7 @@ const DELETE_ID_FILTER_MAX: usize = 1024;
 /// or re-stamp a logical id.
 ///
 /// The match has no wildcard arm, so a new Lance `Operation` does not compile until
-/// someone classifies it (RFC-030 §9).
+/// someone classifies it (ADR 0030).
 pub(crate) fn operation_is_row_set_preserving(operation: &Operation) -> bool {
     match operation {
         Operation::Append { .. } => true,

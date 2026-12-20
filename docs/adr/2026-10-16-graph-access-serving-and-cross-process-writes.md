@@ -72,11 +72,16 @@ discontinued on 2026-10-20, before acceptance.
   registration on `main`, and a proposal's drop record on its target branch.
   Every publish attempt reads them and refuses with `branch_deleted`,
   `branch_exists` or `commit_dropped`.
-- Delete publishes the tombstone first. Create registers the branch before it
-  writes any file. Cleanup reclaims only files no registration names, with no
-  age limit. Drop publishes its record before it releases any tag.
-- Each operation records an attempt id on its fact, to know its own fact after
-  a lost answer.
+- Create registers the branch on `main` before writing its tree. Delete
+  tombstones a ready branch on its own chain, then retires the registration
+  on `main`. If creation stopped before writing the tree, deletion only
+  needs to retire the registration.
+- Cleanup can reclaim an unregistered graph tree regardless of age once no
+  retained data depends on it. Table files have separate retention rules.
+- A proposal drop publishes its record before releasing any tag.
+- Each fact carries an attempt id so the publisher can recognize its own
+  work after a lost answer. The retired row is the exception. Its value is
+  `-`, with no id, because concurrent deletes converge on the same row.
 - The gates inside one process stay, only to save wasted work. Control facts
   need a new storage format, and the one-writer boundary stays until this part
   passes its own evidence.
@@ -105,9 +110,8 @@ discontinued on 2026-10-20, before acceptance.
 - Some parts shipped in another form. Static tokens moved to the OS secure
   store, so there is no `credential get`. Studio's link names the graph by its
   address. The bridge also relays managed targets (#1179).
-- The branch part of the engine shipped through the drafts Writer epoch fence
-  and Branch existence in the catalog, as rows on `main` and a tombstone on the
-  branch, at storage format 18. Downgrade is export and load.
+- The branch changes shipped in storage format 18 through Writer epoch fence
+  and Branch existence in the catalog. Downgrade is export and load.
 
 ### Left out
 

@@ -30,8 +30,8 @@ The implementation showed what promotion cost:
 - Every write paid one more commit per touched table, and a writer after a
   crash paid for the promotion its predecessor had not finished.
 
-Draft ADR 0068 planned to keep promotion and run it later. Deciding first kept
-the promotion machinery out of a second storage format.
+The draft recorded in ADR 0068 proposed delaying promotion. Retiring it
+first kept that machinery out of a second storage format.
 
 ## Decision
 
@@ -48,12 +48,21 @@ the promotion machinery out of a second storage format.
   the table's last linear version, and every writer carries it forward.
 - A branch merge's chain of detached commits publishes one table version, at
   its tip.
-- `cleanup` no longer calls Lance's cleanup on graph tables. It traces from
-  roots: the pins of every retained `__manifest` version on every live branch,
-  each branch's oldest version, tagged versions and the merge bases still
-  needed. It deletes what was published and is no longer retained, and staging
-  that was never published and is provably dead. Age alone proves nothing.
-  `--keep N` counts `__manifest` versions on each live branch.
+- The graph collector replaces Lance's cleanup on graph tables. It traces
+  pins from retained `__manifest` versions on every live branch, each
+  branch's oldest version, tags and the merge bases still needed.
+  `--keep N` counts `__manifest` versions per live branch. Cleanup preserves
+  independent native table branches and the files they borrow.
+- All handles on a graph in one process protect the available versions and
+  native branch captured by a read until the last snapshot, Blob reader or
+  scan stream releases them. This grants no new right to fork or merge.
+  Readers in other processes must stop before cleanup.
+- Cleanup removes unretained published versions and staging that can no
+  longer publish. Age alone cannot prove that staging is dead. At each table
+  location, cleanup removes all selected manifests before deleting any
+  files they reference. If interrupted, it leaves each version readable or
+  identifiable as reclaimed. A later pass can reclaim orphaned files once
+  they are more than seven days old.
 - Row stamps are not in order on detached commits, so change discovery reads
   the change set each commit carries: inserts and updates from its transaction
   file, and deletes from ids the writer stores in the commit's transaction
@@ -79,7 +88,7 @@ the promotion machinery out of a second storage format.
 
 - **Keep promotion.** It keeps the reconciler, the proof, the staging rule,
   deferred cleanup and a blocked state that nothing resolves.
-- **Promote later, as draft ADR 0068 did.** It keeps every mechanism, and while
+- **Delay promotion, as proposed in ADR 0068.** It keeps every mechanism, and while
   a pin waits, the change feed falls back to a comparison with no bound.
 - **Promote only to export a table.** Possible later work. Cleanup removes the
   chain that replay needs, and replay cannot rebuild a merge chain's version.

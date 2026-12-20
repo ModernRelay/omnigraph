@@ -43,9 +43,10 @@ times the per-table limit.
 - Named mutations and keyed loads share one 32 MiB allowance for retained
   batches across all touched tables, on top of the per-table limits. Keyed
   parsing and the collection of removed IDs, for deletes, cascades and
-  overwrite loads, have their own 32 MiB allowances for the whole operation. A
-  write over a limit is refused before its effects. There is no setting to
-  raise them.
+  overwrite loads, have their own 32 MiB allowances for the whole operation.
+  Exceeding a limit stops the write before it changes any table or publishes
+  rows. A load may already have created its target branch, which survives
+  the refusal. There is no setting to raise these limits.
 
 ### Required before an engine is reused
 

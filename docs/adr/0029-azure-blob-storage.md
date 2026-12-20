@@ -40,8 +40,9 @@ Azure, conditional writes included.
 - Conditional writes use Blob ETags. A lost condition is an ordinary lost race;
   every other failure is a loud storage error. There is no fallback that reads
   and then overwrites.
-- On every backend that claims conditional writes, a read or write that returns
-  no ETag is a storage error. A content hash is never used in its place.
+- On backends that support conditional updates, versioned reads and successful
+  conditional writes must return the backend's ETag. A missing ETag is a
+  storage error. A content hash cannot replace it.
 - A rename on Azure is a read, a write and a delete. It is not atomic, so
   recovery must accept both names. Azure's copy operation was not used, because
   it finishes later than it answers.

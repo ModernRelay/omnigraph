@@ -1,5 +1,5 @@
-//! The tracing collector of the detached-only tables RFC (§Garbage
-//! collection). `plan_collection` computes what a run deletes and deletes
+//! The tracing collector of the detached-only tables ADR.
+//! `plan_collection` computes what a run deletes and deletes
 //! nothing; `sweep_table` performs one location's plan. `cleanup` runs both
 //! under its gates on the detached-only path and copies the counts onto its
 //! rows; `Omnigraph::cleanup_plan` runs the plan alone for tests and the DST
@@ -599,7 +599,7 @@ pub struct CollectorReport {
     /// destructive cleanup after planning. Inspection never mutates storage.
     pub(crate) expired_merge_input_tags: Vec<String>,
     /// Proposal tags whose unpublished commit can no longer be published
-    /// (RFC "Unpublished graph commits"), released beside the merge-input
+    /// (ADR "Unpublished graph commits"), released beside the merge-input
     /// tags by destructive cleanup.
     pub(crate) expired_unpublished_tags: Vec<String>,
     /// Candidate tags of expired unattached snapshots, released by
@@ -1676,7 +1676,7 @@ async fn fork_point_snapshot(
 /// Plan one run over `branches` (every live graph branch), deleting nothing
 /// and writing nothing: `clock` dates unreferenced objects, and only a sweep
 /// hands in one that reads the store ([`OrphanClock`]). A not-ready row names no tree, so its branch contributes its fork point
-/// alone (RFC "Branch existence in the catalog" §The collector).
+/// alone (ADR "Branch existence in the catalog" §The collector).
 pub(crate) async fn plan_collection(
     db: &Omnigraph,
     keep_versions: Option<u32>,

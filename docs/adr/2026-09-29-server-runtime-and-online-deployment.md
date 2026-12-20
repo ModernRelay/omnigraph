@@ -42,9 +42,11 @@ exactly what a failed deployment had done.
   converted, with writers stopped and data kept.
 - One deployment can be outstanding per cluster. A second one is refused as
   busy, never queued.
-- A deployment ID is printed before acceptance and never reused. A lost answer
-  is settled by looking up that ID. Sending the same ID and input again returns
-  the first record and runs nothing.
+- A deployment ID is printed before acceptance and never reused. After a
+  lost answer, the caller looks up that ID. The same ID and input return
+  the original record while the ledger retains it. Once it expires,
+  `result_expired` reports both acceptance and outcome as unknown.
+  Missing or expired evidence never authorizes replay.
 - Each graph's effect is recorded as started just before the engine runs it,
   and runs at most once. An uncertain effect stops the deployment and keeps its
   slot. Recovery marks what never started as not attempted and never runs the
@@ -82,8 +84,9 @@ exactly what a failed deployment had done.
 ### Availability and restart
 
 - The listener starts before graphs open, and at most four open at once. One
-  inventory reports loading, ready, blocked and transitioning graphs. A known
-  but unavailable graph answers 503, and an unknown graph 404.
+  inventory reports loading, ready, blocked and transitioning graphs. An
+  unavailable graph answers 503 only to callers allowed to know it exists.
+  Others receive the same 404 as for an unknown graph.
 - A graph that fails to open for a passing reason under unchanged settings is
   retried by its owner a bounded number of times, with capped backoff.
 - A clean shutdown drains all work and waits for every storage write the
@@ -110,12 +113,13 @@ exactly what a failed deployment had done.
 
 ## Consequences
 
-- During a deployment the affected graphs answer 503, historical reads
-  included. Only one deployment runs at a time.
+- During a deployment the affected graphs answer 503 to callers allowed to
+  know they exist, even for historical reads. Other callers get 404. Only
+  one deployment runs at a time.
 - Operators must keep old binaries, raw writers and outside maintenance away.
   The lock orders supported entry points only.
-- Intended wire breaks: structured deletion errors, one inventory with no
-  `quarantined` list, and 503 for a known unavailable graph.
+- The wire contract adds structured deletion errors and replaces the
+  separate `quarantined` list with one inventory.
 - Later decisions changed parts of it. Storage outcomes per operation and
   restartable ownership keeps the server running after most unknown storage
   outcomes. Server state transitions and recovery fences late requests instead

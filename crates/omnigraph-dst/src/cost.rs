@@ -1,10 +1,5 @@
-//! BENCH HARNESS v1 (design authority RFC-031) —
-//! the COUNTING PASS: deterministic seam-event tallies, per op kind, both
-//! storage realms. The profile-independent half of benchmarking: the sim
-//! cannot measure wall clock, but it counts storage actions EXACTLY, so
-//! "merge's PUT count went 12 -> 17" becomes a named regression in a
-//! golden diff instead of a number nobody re-checks
-//! (`QueryIoProbes`/`assert_flat` lineage engine-side).
+//! Deterministic storage call counts by operation (ADR 0037).
+//! The cost golden makes changes to these counts visible across runs.
 //!
 //! Slot-armed and default-None: zero draws, zero behavior change, near
 //! zero cost for every other test. Verbs are prefixed by realm —

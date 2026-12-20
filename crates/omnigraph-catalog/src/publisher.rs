@@ -342,7 +342,7 @@ pub trait ManifestBatchPublisher: Send + Sync {
     async fn rekey_image(&self, _dataset: &Dataset) {}
 
     /// The publisher of main on `root_uri` a branch-bound coordinator writes
-    /// its control facts through (RFC "Branch existence in the catalog"
+    /// its control facts through (ADR "Branch existence in the catalog"
     /// §Readers), holding the writer epochs this publisher's process holds.
     fn main_publisher(
         &self,
@@ -753,7 +753,7 @@ impl GraphNamespacePublisher {
 
     /// Hold `batch`, the hot fragment's rows read from `dataset`, as the
     /// acknowledged image, so the next load of this image serves from it: one
-    /// hot-fragment read per foreign version (RFC "Branch existence in the catalog" §Readers).
+    /// hot-fragment read per foreign version (ADR "Branch existence in the catalog" §Readers).
     async fn remember(&self, dataset: &Dataset, batch: RecordBatch) {
         let cached = PublishedRows::new(dataset, batch).await;
         if cached.is_some() {
@@ -764,7 +764,7 @@ impl GraphNamespacePublisher {
         }
     }
 
-    /// RFC "Branch existence in the catalog" §Readers: an ordinary publication
+    /// ADR "Branch existence in the catalog" §Readers: an ordinary publication
     /// on a chain whose loaded head carries a tombstone is refused
     /// `branch_deleted`; a tombstone intent settles on it instead.
     fn refuse_tombstoned_chain(&self, branch_rows: &crate::BranchRows) -> Result<()> {
@@ -777,8 +777,8 @@ impl GraphNamespacePublisher {
     }
 
     /// A publish's writer epoch check on the bound branch with no
-    /// publication: `writer_fenced` when another process claimed it (RFC
-    /// "Branch existence in the catalog" §Delete step 1).
+    /// publication: `writer_fenced` when another process claimed it (ADR
+    /// "Branch existence in the catalog" §Delete).
     async fn refuse_if_fenced_inner(&self) -> Result<()> {
         let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
         let LoadedPublishState { dataset, rows, .. } = self.load_publish_state().await?;
@@ -2661,7 +2661,7 @@ impl GraphNamespacePublisher {
     }
 }
 
-/// What a branch-row publication carries across its attempts (RFC "Branch
+/// What a branch-row publication carries across its attempts (ADR "Branch
 /// existence in the catalog" §The publication): the identity of its control
 /// fact, the entries it writes, built from the loaded version on every attempt
 /// so a create's row forks from the version it lands beside and its name
@@ -2689,7 +2689,7 @@ enum RowKind {
 }
 
 /// What one attempt of a branch row's publication loaded from main, for the
-/// create's checks and its row (RFC "Branch existence in the catalog" §Create).
+/// create's checks and its row (ADR "Branch existence in the catalog" §Create).
 pub struct RowAttempt<'a> {
     /// The cleanup decision at the exact loaded main version.
     pub release: &'a crate::cleanup_release::CleanupRelease,

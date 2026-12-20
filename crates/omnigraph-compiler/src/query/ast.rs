@@ -359,7 +359,7 @@ impl QueryFile {
 }
 
 /// A top-level branch statement: a control write, `branch list`, or a
-/// control read that compares or previews branches (ADR 0030 §8). Only a
+/// control read that compares or previews branches (ADR 0030). Only a
 /// control write changes a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchStmt {

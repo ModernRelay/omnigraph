@@ -1472,7 +1472,7 @@ impl Omnigraph {
             && coord.held_head() == Some(latest.version))
     }
 
-    /// Open a write on the unattached snapshot `base` (RFC "Unattached graph
+    /// Open a write on the unattached snapshot `base` (ADR "Unattached graph
     /// branches"). Table opens, validation and expected versions read `base`. The
     /// authority is the live head of `target`, the branch the chain's root captured.
     /// Refused when that head, the branch lifetime or the schema has changed since: the
@@ -2765,7 +2765,7 @@ impl Omnigraph {
         .await
     }
 
-    /// One page of a graph diff (ADR 0030 §8): the net entity changes between two read
+    /// One page of a graph diff (ADR 0030): the net entity changes between two read
     /// targets, or between the merge base of two branches and the source's head.
     /// Changes have the shape and order of a commit diff, without a cause.
     ///
@@ -2983,7 +2983,7 @@ impl Omnigraph {
     }
 
     /// The commit a merge of `source` into `target` would compare against, by the rule
-    /// a merge uses, with the two heads it was computed from (ADR 0030 §8.4). Reads no
+    /// a merge uses, with the two heads it was computed from (ADR 0030). Reads no
     /// table rows.
     pub async fn merge_base(
         &self,
@@ -4306,7 +4306,7 @@ impl Omnigraph {
         Ok(())
     }
 
-    /// Main at its latest version, where `branch`'s row is resolved (RFC "Branch
+    /// Main at its latest version, where `branch`'s row is resolved (ADR "Branch
     /// existence in the catalog" §Delete, step 1).
     async fn main_control_for_delete(
         &self,
@@ -4537,7 +4537,7 @@ impl Omnigraph {
     }
 
     /// The live unattached snapshots whose recorded target is `branch` (`None` is
-    /// main), newest first (RFC "Unattached graph branches"). Costs one tag listing,
+    /// main), newest first (ADR "Unattached graph branches"). Costs one tag listing,
     /// one read per candidate tag and one target scan per distinct chain.
     pub async fn list_unattached_commits(&self, branch: Option<&str>) -> Result<Vec<GraphCommit>> {
         self.ensure_schema_state_valid().await?;
@@ -5357,7 +5357,7 @@ pub struct BranchDetail {
     pub from_lifetime_id: Option<String>,
     /// The commit a read of the branch sees: its newest, or the one it started at while
     /// it has written none. `None` while the branch has no tree to read: its create
-    /// wrote the row and no tree (RFC "Branch existence in the catalog" §Readers), or
+    /// wrote the row and no tree (ADR "Branch existence in the catalog" §Readers), or
     /// its retirement is pending.
     pub head: Option<GraphCommit>,
     /// The branch this one started from, as that branch was named then; it

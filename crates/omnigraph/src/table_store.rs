@@ -540,7 +540,7 @@ pub(crate) fn has_no_by_source_delete_marker(transaction: &Transaction) -> bool 
         })
 }
 
-/// The ids a delete commit removed, recorded at staging for change discovery (RFC
+/// The ids a delete commit removed, recorded at staging for change discovery (ADR
 /// "Detached-only tables"): a JSON array, inline up to [`DELETED_IDS_INLINE_MAX_BYTES`]
 /// and above that in the table-relative object [`DELETED_IDS_PATH_PROPERTY`] names.
 pub(crate) const DELETED_IDS_PROPERTY: &str = "omnigraph.deleted_ids";

@@ -37,7 +37,8 @@ differently, and some gave answers that looked right and were wrong:
   the entity kind, type, id and property. A read takes a branch or a commit; a
   write takes a branch. Lance types are not exposed, and the old read that
   returned Lance's handle was removed with no wrapper.
-- A read call returns at most 4 MiB. Larger values take several calls.
+- Each engine read returns at most 4 MiB. One HTTP response can stream a
+  larger value in several chunks.
 - Each managed value has a strong ETag derived from the table version it was
   read from.
 - A historical read that cannot prove a property's or branch's identity is
@@ -46,8 +47,10 @@ differently, and some gave answers that looked right and were wrong:
 - HTTP gets `GET` and `HEAD` with one byte range and the conditional headers,
   `PUT` of raw bytes, and `DELETE` to clear a nullable cell. A write changes an
   existing cell only, can require the cell's ETag, and returns the commit.
-- For an external reference, a read redirects to the stored URI. The server
-  never opens, proxies or signs the external object.
+- For a whole external object, `GET` and `HEAD` redirect to the stored URI
+  with HTTP 302. If the stored reference names a range, the server returns
+  500 without a redirect. A redirect would expose bytes outside the cell.
+  The server never opens, proxies or signs the external object.
 - The CLI gets `blob get`, `blob stat`, `blob put` and `blob clear`, with the
   same results embedded and remote.
 - A Blob write goes through the ordinary mutation staging and one publication.

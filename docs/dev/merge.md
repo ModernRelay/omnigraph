@@ -62,7 +62,8 @@ An optimization miss is not a merge failure. Missing transaction history,
 unknown certificate fields, or an unfamiliar Lance shape
 falls back to the general route.
 
-A dry run (`Session::branch_merge_dry_run`, ADR 0030 §8.4) takes the same
+A [dry run](https://github.com/ModernRelay/omnigraph/blob/5b7ab1c27e0203f6ee9323bb61b7efa25c3a5c92/docs/rfcs/0030-cdc-time-travel.md#L769-L785)
+(`Session::branch_merge_dry_run`, ADR 0030) takes the same
 path through base resolution, classification and constraint validation, then
 returns before the queue guards and the first detached commit. It is a read:
 it takes neither the schema permit nor the branch gates, pins no merge-input

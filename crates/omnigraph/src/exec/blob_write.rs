@@ -1,4 +1,4 @@
-//! Blob cell writes (ADR 0033 Phase 3): replace one cell with managed bytes,
+//! Blob cell writes (ADR 0033): replace one cell with managed bytes,
 //! or clear it, on an existing node or edge addressed by exact id.
 //!
 //! A cell write is not a new writer kind. It stages the row's replacement

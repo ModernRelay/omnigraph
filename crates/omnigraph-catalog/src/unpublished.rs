@@ -1,6 +1,6 @@
 //! Unpublished graph commits: one write's complete result, readable by its
 //! graph commit id and invisible to every branch read, published or dropped
-//! later (RFC "Unpublished graph commits").
+//! later (ADR "Unpublished graph commits").
 //!
 //! The proposal is a detached version `D` of the target branch's `__manifest`
 //! holding the candidate rows: the result `table` rows, a head row whose id is

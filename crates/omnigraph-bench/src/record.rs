@@ -258,7 +258,7 @@ pub enum EvidenceStrengthV1 {
     DistributionSupported,
 }
 
-/// Explicit presence statements for each layer and each RFC-0039 operand.
+/// Whether each measurement is present in each layer (ADR 0039).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeasurementLayerPresenceV1 {

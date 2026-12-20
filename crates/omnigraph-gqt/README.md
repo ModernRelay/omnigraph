@@ -84,19 +84,20 @@ Direct-engine memory storage and cloud fixture initialization fail admission
 explicitly.
 
 `--base <URI>` beside `--store` opens the store root as a shallow clone of the
-graph at the base (`Omnigraph::open_clone`, the graph shallow clone RFC): the
+graph at the base with `Omnigraph::open_clone`
+([Graph shallow clone](../../docs/adr/2026-11-10-graph-shallow-clone.md)). The
 root starts empty, or as the clone an earlier run left there, every read of an
 object it does not hold falls through to the base, every write and every
 delete marker lands under the root, and the base is never written. Both are
 roots of one backend, `file://` directories or `s3://` prefixes of one
 endpoint. The root is the caller's to get right: a root that holds another
-graph, or a clone root built over another base, is not detected (the RFC,
-What a caller observes) and answers from what it holds. It is admitted on the
+graph, or a clone root built over another base, goes undetected and answers
+from what it holds. It is admitted on the
 direct engine only: `--base` without `--store`,
 beside `--server`, or with a DST environment selected is refused. A
 `--- restart` reopens the root over the same base. The cases under
-`tests/fixtures/runner/clone/` are the RFC's first four observations run with
-both options over a base that holds a branch beside `main` (the first case,
+`tests/fixtures/runner/clone/` exercise both options over a base that holds
+a branch beside `main` (the first case,
 run with `--store` alone, gives it that branch): a clone reads the branch,
 deletes it, and after a restart still lacks it, while the base and a second
 clone keep it; `runner_dispatch` runs them over a local base and, with
@@ -184,8 +185,9 @@ cluster-backed server by
 fixture recipe may end in the step: the optimized store is then a fixture of
 its own ([benchmarks](../../benchmarks/README.md)).
 
-A write's commit id can be bound for the rest of the case (RFC "Unpublished
-graph commits"): `--- bind commit $name`, an empty section directly after the
+A write's commit id can be bound for the rest of the case
+([Unpublished graph commits](../../docs/adr/2026-10-10-unpublished-graph-commits.md)).
+`--- bind commit $name`, an empty section directly after the
 `--- expect` of a mutation declaration, a `branch merge` or a `commit publish`
 expected to succeed, binds the receipt's commit id to `$name`
 (`$[a-z][a-z0-9_]*`); a write that published no commit fails the step. A
@@ -195,7 +197,8 @@ and a commit statement whose whole quoted operand is the name,
 bound id, as is a `branch create <branch> from commit "${name}"` whose
 commit is the whole quoted operand; these are the places `${` may appear in a statement
 body, and the engine receives an ordinary literal. A mutation declaration
-`as unattached branch on "${name}"` (RFC "Unattached graph branches") is
+`as unattached branch on "${name}"`
+([Unattached graph branches](../../docs/adr/2026-10-11-unattached-graph-branches.md)) is
 substituted the same way, and a `--- params` body may spell a bound name,
 `{"base": "${name}"}`, beside the loop variable; a `--- mutate` header without
 `branch:` sends no request branch on the served path, so a child write
@@ -203,7 +206,8 @@ inherits its base's recorded target. A name is bound once, before every use,
 outside a loop, and survives `--- restart`; the served path binds from the
 `ChangeOutput.commit` the route answered and sends `snapshot` on the read.
 
-A `--- query` step may hold a branch control read (ADR 0030 §8.5):
+A `--- query` step may hold a [branch control read](https://github.com/ModernRelay/omnigraph/blob/5b7ab1c27e0203f6ee9323bb61b7efa25c3a5c92/docs/rfcs/0030-cdc-time-travel.md#L787-L807)
+from ADR 0030. The supported forms are
 `branch diff <source> [into <target>]`, `branch diff <from> to <to>`,
 `branch merge-base <source> [into <target>]` or
 `branch merge <source> [into <target>] dry run`. It takes `unordered`,

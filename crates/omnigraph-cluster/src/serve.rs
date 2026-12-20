@@ -171,7 +171,7 @@ pub async fn admit_serving_snapshot(
 }
 
 /// [`admit_serving_snapshot`] for the storage root `cluster` read through the
-/// applied cluster root `base` (the graph shallow clone RFC): the lock and
+/// applied cluster root `base` (ADR "Graph shallow clone"): the lock and
 /// the admission stamps land under `cluster`, the serving input is the base's
 /// applied revision, and the base is never written. `cluster` is a storage
 /// root's URI: a clone root holds no declaration, so a config directory is

@@ -849,7 +849,8 @@ repetition: a restored working copy opened on Lance's direct local file path.
 `object-store` opens the same restored copy with every read and write through
 the object store, as a handle opened with an I/O scope does. `read-through`
 opens an empty clone root over the frozen fixture through read-through storage
-(the graph shallow clone RFC), under the same I/O scope; nothing is restored.
+([Graph shallow clone](../../docs/adr/2026-11-10-graph-shallow-clone.md))
+under the same I/O scope. Nothing is restored.
 The frozen fixture's metadata is checked before every repetition, as on every
 route, and after the last repetition of a successful run every byte of it is
 read again: a change caught before a repetition fails as `template metadata

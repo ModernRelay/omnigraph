@@ -1896,7 +1896,7 @@ fn local_cli_actor_flag_records_explicit_actor() {
     assert_eq!(result["actor_id"], "act-bruno");
 }
 
-/// "Applied means serving" (RFC-005): converge a cluster with the
+/// "Applied means serving" (ADR 0005): converge a cluster with the
 /// CLI, boot the real omnigraph-server binary with --cluster, and serve the
 /// applied stored query over HTTP with zero omnigraph.yaml involvement.
 #[test]

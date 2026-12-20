@@ -182,9 +182,7 @@ fn settings_from_snapshot_inner(
             .map(|query| queries::RegistrySpec {
                 name: query.name.clone(),
                 source: query.source.clone(),
-                // The §D5 bridge: the cluster registry has no expose flag
-                // (exposure becomes a policy decision in ADR 0005, Phase 6) — cluster
-                // mode lists every stored query.
+                // The cluster registry has no per-query exposure flag (ADR 0005).
                 expose: true,
                 tool_name: None,
             })

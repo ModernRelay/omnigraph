@@ -7,7 +7,7 @@
 - **Proposed:** 2026-08-05, as RFC 0030
 - **Outcome:** accepted. The commit diff, the change feed with its baseline, the
   graph diff, branch review and the merge dry run shipped. Entity history, a
-  publication time and crossing a schema change were not built.
+  publication time and crossing a schema boundary were not built.
 
 ## Context
 
@@ -34,9 +34,10 @@ table versions it published.
   present with different values an update, present then absent a delete, equal
   values nothing. Values compare by type, so null is not empty. Lance's row
   stamps and transactions only narrow down which rows to compare.
-- A schema change never becomes row changes. When two commits differ in a type's
-  schema, or one of them adds or removes a type that holds rows, the diff is
-  refused with a typed schema-boundary error. A filter does not avoid it.
+- Adding or removing an empty type emits no changes. Adding or removing a type
+  that holds rows, or changing the user schema of a type present on both sides,
+  stops the diff with a schema-boundary error. This check covers every changed
+  type, even those outside the filter.
 - Nothing new is stored: no change log, delete tombstone, cursor registry or
   retention mark. One advisory mark on a keyed update, saying it deleted
   nothing, lets a diff skip the full delete comparison.
@@ -79,7 +80,7 @@ table versions it published.
 - There is no selection by time. A commit's stored time is when its author
   started it, so it is named `authored_at`. A derived publication time was a
   later, optional phase.
-- Crossing a schema change was a later phase too: read each side under its own
+- Crossing a schema boundary was also deferred. Each side would use its own
   stored schema, starting with added properties and types. The format of its
   schema record, how a consumer opts in, renames, drops, enum and nullability
   changes, the baseline and retention were left undecided.
@@ -106,8 +107,8 @@ table versions it published.
 
 ## Consequences
 
-- Any schema change, even an added property on another type, stops every feed,
-  and consumers must take a new baseline (#1048).
+- A feed that reaches a schema boundary stops and requires a new baseline.
+  Even an added property on a type outside the filter can stop it (#1048).
 - A full comparison costs as much as the table is large. The fast path covered
   one write apart, until ADR Change discovery by fragment and row identity
   covered wider windows.
@@ -120,5 +121,5 @@ table versions it published.
 
 - Entity history: an entity's changes newest first (#1472).
 - A derived publication time. It was optional.
-- Crossing a schema change. #1048 asks for the added-property case and for a
+- Crossing a schema boundary. #1048 asks for the added-property case and for a
   boundary limited to the filtered types.

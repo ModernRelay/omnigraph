@@ -39,9 +39,9 @@ a single request does closes the process.
   read back. Only the commit's own record of its request may tell Lance that a
   version is absent, so Lance never deletes the transaction file of a request
   that may still land.
-- A mutable request with an unknown outcome blocks later requests to that key
-  only. Past 4,096 such keys new writes are refused, and a clean release needs
-  none.
+- A mutable request with an unknown outcome blocks further mutations of that
+  key. Beyond 4,096 unsettled keys the scope refuses all new writes. Clean
+  release requires that every key be settled.
 
 ### Writes and the server
 
@@ -61,10 +61,11 @@ a single request does closes the process.
   (`OMNIGRAPH_CLUSTER_LEASE_SECONDS`, 2 to 600). The lock record carries the
   value, so a successor uses the owner's.
 - The owner writes a new heartbeat object every third of a lease. It fences
-  when it cannot renew within two intervals, or finds a successor's claim or a
-  lock that is no longer its own: its storage refuses every later request and
-  cancels running ones. The storage layer holds the deadline itself, so a paused
-  process sends nothing after it.
+  its storage scope when it cannot renew within two intervals, finds a
+  successor's claim or loses the lock. The scope refuses new mutations and
+  cancels running writes. Reads continue. A write already sent may still
+  land, so cancellation leaves its outcome uncertain. The storage layer
+  enforces the deadline even if the process pauses and resumes.
 - A successor waits for a lease and a half of silence that it observed itself,
   writes a claim, then replaces the lock only if it is unchanged. The claim only
   warns the owner. The conditional replace alone decides the next owner.

@@ -116,9 +116,9 @@ the decision's current status. Implementation says how much of it was built.
 | [0026](0026-memwal-streaming-ingest.md) | MemWAL streaming ingest | rejected | removed | `59816a45a25e8a33` |
 | [0027](0027-lineage-merge-deltas.md) | Lineage-based merge deltas | accepted | complete | `d9c45d1a732aa5af` |
 | [0028](0028-stable-schema-identity.md) | Stable schema identity and table incarnation | accepted | complete | `812b46406e7faee9` |
-| [0029](0029-azure-blob-storage.md) | Native Azure Blob storage | accepted | partial | `e5804f819c76e068` |
-| [0030](0030-cdc-time-travel.md) | Graph diffs, change feeds and retained history | accepted | partial | `bd2f455f8e8fc863` |
-| [0033](0033-blob-management.md) | Blob management | accepted | partial | `14cda9909752a324` |
+| [0029](0029-azure-blob-storage.md) | Native Azure Blob storage | accepted | partial | `90e28ded23a95bae` |
+| [0030](0030-cdc-time-travel.md) | Graph diffs, change feeds and retained history | accepted | partial | `d974e3e7de84255e` |
+| [0033](0033-blob-management.md) | Blob management | accepted | partial | `c425cc3f38b61dcf` |
 | [0034](0034-durable-recovery-authority.md) | Durable recovery authority and outcomes | superseded | not-started | `305b8de27936f337` |
 | [0035](0035-served-operation-ownership.md) | Served operation ownership | superseded | not-started | `274e60cd97cd97ff` |
 | [0036](0036-atomic-runtime-activation.md) | Atomic runtime activation and graph availability supervision | superseded | not-started | `bd6ce193dfe04006` |
@@ -153,29 +153,29 @@ the decision's current status. Implementation says how much of it was built.
 | [2026-09-10](2026-09-10-server-lifecycle-and-online-deployment.md) | Server lifecycle and online deployment | superseded | not-started | `de9640f735cc9849` |
 | [2026-09-16](2026-09-16-session-settings.md) | Session settings | accepted | complete | `2ad2576c2faf00a4` |
 | [2026-09-18](2026-09-18-shared-schema-gate.md) | Shared schema gate and the write critical section | accepted | complete | `e4f7a2bb0061387d` |
-| [2026-09-21](2026-09-21-detached-only-tables.md) | Detached-only tables | accepted | complete | `a4b01dfe88056924` |
+| [2026-09-21](2026-09-21-detached-only-tables.md) | Detached-only tables | accepted | complete | `befbe6902905ca47` |
 | [2026-09-24](2026-09-24-shared-expression-model.md) | Shared expression model | accepted | complete | `b8d4a105bac6cc11` |
 | [2026-09-26](2026-09-26-self-contained-server-testing.md) | Self-contained server testing with GQT and DST | rejected | not-started | `c75a5dd730f7c92a` |
-| [2026-09-29](2026-09-29-server-runtime-and-online-deployment.md) | Server runtime and online deployment | accepted | partial | `a8eec7f5b5d71c10` |
+| [2026-09-29](2026-09-29-server-runtime-and-online-deployment.md) | Server runtime and online deployment | accepted | partial | `1504a783929cf2fc` |
 | [2026-09-30](2026-09-30-exact-merge-receipts.md) | Exact merge receipts | accepted | complete | `cc435127c8a07e7c` |
 | [2026-09-30](2026-09-30-owned-server-operations.md) | Owned server operations | accepted | complete | `4eaf6f70f8c1dbf5` |
-| [2026-09-30](2026-09-30-schema-contract-in-manifest.md) | Schema contract in the manifest | accepted | complete | `9cd4890c3b5d67b6` |
 | [2026-09-30](2026-09-30-typed-edge-alternation.md) | Typed edge alternation and bounded wildcard traversal | accepted | complete | `bd7d7cc9d389b5ae` |
 | [2026-09-30](2026-09-30-v012-http-admission.md) | HTTP contract admission | accepted | complete | `44e77dbe5e00cfa1` |
-| [2026-10-01](2026-10-01-engine-settlement-and-resource-bounds.md) | Engine settlement and resource bounds | accepted | partial | `f6d5df674d530e25` |
+| [2026-10-01](2026-10-01-engine-settlement-and-resource-bounds.md) | Engine settlement and resource bounds | accepted | partial | `5a558da70a4a5d9b` |
 | [2026-10-08](2026-10-08-index-facts-as-planner-input.md) | Index facts as planner input | accepted | complete | `5ee0131de32af402` |
 | [2026-10-10](2026-10-10-merge-base-block-registry.md) | Block registry for merge base lookup | accepted | complete | `5e959b608e51750c` |
 | [2026-10-10](2026-10-10-unpublished-graph-commits.md) | Unpublished graph commits | accepted | complete | `aa700876a7a088c2` |
 | [2026-10-11](2026-10-11-unattached-graph-branches.md) | Unattached graph branches | accepted | complete | `952dac04d551912b` |
 | [2026-10-16](2026-10-16-engine-catalogue.md) | Engine catalogue | accepted | complete | `7c1cde80541ab167` |
-| [2026-10-16](2026-10-16-graph-access-serving-and-cross-process-writes.md) | Graph access and cross-process writes | accepted | partial | `6addbea029aab7c1` |
+| [2026-10-16](2026-10-16-graph-access-serving-and-cross-process-writes.md) | Graph access and cross-process writes | accepted | partial | `40bed7c6dfb12e44` |
 | [2026-10-19](2026-10-19-http-api-conventions.md) | HTTP API conventions | accepted | complete | `aad21fd11ef2dedd` |
-| [2026-10-19](2026-10-19-storage-outcomes-and-restartable-ownership.md) | Storage outcomes per operation and restartable ownership | accepted | complete | `384aef4ca8f80423` |
+| [2026-10-19](2026-10-19-storage-outcomes-and-restartable-ownership.md) | Storage outcomes per operation and restartable ownership | accepted | complete | `a5794c3177ca7388` |
 | [2026-10-20](2026-10-20-operator-connections-and-credential-providers.md) | Operator profiles and credential providers | accepted | complete | `cd2ba9fed525e176` |
 | [2026-10-26](2026-10-26-change-discovery-by-fragment-identity.md) | Change discovery by fragment and row identity | accepted | complete | `328000c34689de7e` |
-| [2026-10-29](2026-10-29-remote-optimize-through-the-serving-owner.md) | Remote optimize through the serving owner | accepted | partial | `a0f16dc8b5776faf` |
+| [2026-10-29](2026-10-29-remote-optimize-through-the-serving-owner.md) | Remote optimize through the serving owner | accepted | partial | `838ec66d0332e85f` |
 | [2026-11-10](2026-11-10-graph-shallow-clone.md) | Graph shallow clone | accepted | complete | `6849f90ecb6a23a2` |
 | [2026-11-10](2026-11-10-writes-carried-over-row-preserving-publications.md) | Writes carried over row-preserving publications | accepted | complete | `b96df918c6b3dce3` |
+| [2026-11-19](2026-11-19-branch-row-in-the-catalog.md) | Branch existence in the catalog | accepted | complete | `b5109aaae5788f3d` |
 | [2026-11-25](2026-11-25-organization-m2m-applications.md) | Organization M2M applications in the CLI | accepted | complete | `ae5d8a3ec2cbe89a` |
 | [2026-11-29](2026-11-29-server-state-transitions-and-recovery.md) | Server state transitions and recovery | accepted | complete | `3fc7561cb5f306a2` |
 | [2026-12-03](2026-12-03-internal-format-registry.md) | Internal format registry | accepted | complete | `380f27c15581f456` |

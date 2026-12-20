@@ -188,9 +188,8 @@ impl ObjectStore for CountingStore {
         self.target.put_opts(location, payload, options).await
     }
 
-    /// Initiation is not a logical count: the vocabulary of RFC 0031 and
-    /// ADR 0039 starts with the uploaded parts and records completion or
-    /// abort, so the upload is wrapped and counted part by part.
+    /// The logical counters start with the first part and include completion
+    /// or abort. Wrapping the upload keeps those calls visible.
     async fn put_multipart_opts(
         &self,
         location: &Path,

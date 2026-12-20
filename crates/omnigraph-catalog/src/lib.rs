@@ -257,7 +257,7 @@ pub struct Snapshot {
     pub graph_heads: HashMap<String, String>,
     schema_contract: Option<SchemaContractHead>,
     /// The live branch set on a main-bound view. Empty on every other, whose
-    /// coordinator holds main only as of its last refresh (RFC "Branch existence in the
+    /// coordinator holds main only as of its last refresh (ADR "Branch existence in the
     /// catalog").
     branch_rows: Arc<BranchRows>,
     contract_source: ContractSource,
@@ -1327,7 +1327,7 @@ pub struct PreparedManifestOpen {
     dataset: Dataset,
 }
 
-/// What a refresh found at the branch's latest version (RFC "Branch existence in the
+/// What a refresh found at the branch's latest version (ADR "Branch existence in the
 /// catalog" §Readers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshOutcome {
@@ -1364,7 +1364,7 @@ pub struct ManifestCoordinator {
     /// source.
     branch_identifier: lance::dataset::refs::BranchIdentifier,
     /// The main `__manifest` a branch-bound coordinator resolved its branch through,
-    /// whose rows hold the branch's existence and identifier (RFC "Branch existence in
+    /// whose rows hold the branch's existence and identifier (ADR "Branch existence in
     /// the catalog" §Readers). `None` when main-bound.
     main: Option<Dataset>,
     publisher: Arc<dyn ManifestBatchPublisher>,
@@ -1474,7 +1474,7 @@ struct CreateRow {
 }
 
 impl CreateRow {
-    /// The row over what `attempt` loaded (RFC "Branch existence in the catalog"
+    /// The row over what `attempt` loaded (ADR "Branch existence in the catalog"
     /// §Create): this create's own row when an earlier put of it landed, else every
     /// check of the create over the loaded rows.
     fn row_for(&self, attempt: &RowAttempt<'_>) -> Result<BranchRow> {
@@ -2149,7 +2149,7 @@ impl ManifestCoordinator {
     }
 
     /// The publisher this coordinator's control facts go through, the branch row and
-    /// the retired row among them (RFC "Branch existence in the catalog" §Readers). Its
+    /// the retired row among them (ADR "Branch existence in the catalog" §Readers). Its
     /// epoch assertion reads the epochs this process holds.
     pub fn main_publisher(&self) -> Arc<dyn ManifestBatchPublisher> {
         match self.active_branch {
@@ -2214,7 +2214,7 @@ impl ManifestCoordinator {
 
     /// Whether `next` has the data files and the schema of `held`, whatever the
     /// fragment ids and version stamps. Then only its config map and version differ
-    /// (RFC "Branch existence in the catalog" §Readers).
+    /// (ADR "Branch existence in the catalog" §Readers).
     pub(crate) fn same_rows_image(
         held: &lance_table::format::Manifest,
         next: &lance_table::format::Manifest,
@@ -2947,7 +2947,7 @@ impl ManifestCoordinator {
             .await
     }
 
-    /// RFC "Branch existence in the catalog" §Create: the row on main, with every check
+    /// ADR "Branch existence in the catalog" §Create: the row on main, with every check
     /// run per attempt; the tree, a shallow clone of `source` at the fork point the
     /// landed row names; then one probe of main.
     async fn create_branch_by_row(
@@ -3021,7 +3021,7 @@ impl ManifestCoordinator {
         self.refuse_if_row_retired(&native, name).await
     }
 
-    /// RFC §Create step 4: refuse when a delete overtook the row. The tree is left to
+    /// Refuse when a delete overtook the row. The tree is left to
     /// the collector.
     async fn refuse_if_row_retired(&mut self, native: &str, name: &str) -> Result<()> {
         let main = self.main_manifest();
@@ -3085,7 +3085,7 @@ impl ManifestCoordinator {
             .await
     }
 
-    /// RFC "Branch existence in the catalog" §Delete: main's epoch checked up front,
+    /// ADR "Branch existence in the catalog" §Delete: main's epoch checked up front,
     /// the tombstone on the chain unless the row has no tree, the history settled, the
     /// retired row on main, the claim released.
     async fn delete_branch_by_row(
