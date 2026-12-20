@@ -320,19 +320,19 @@ included, follow Lance's seven-day rule on the storage's clock, as does each
 orphan Blob sidecar on its own; a write stalled past it is refused, unchanged,
 and can be sent again.
 
-Each table's result row (under `--json`) carries `bytes_removed`,
-`manifests_removed` (table versions deleted: published ones no retained graph
-commit names, and dead staging), `unpublished_manifests` and
-`unpublished_bytes` (the staging the run found, dead ones included),
-`foreign_versions` (Lance versions above the table's last linear version, which
-the run never deletes) and `error`. A row skipped because a trace failed
-explains the failure and reports zero removals. `old_versions_removed` stays for one
-release beside `manifests_removed` and carries the same number. A run that reclaims deleted branches adds a catalog row:
+With `--json`, `datasets[].manifests_removed` counts deleted table versions,
+including dead staging. Each row reports `bytes_removed`, `unpublished_manifests`
+and `unpublished_bytes` (all staging found, including dead staging), and
+`foreign_versions` (Lance versions above the table's last linear version,
+which cleanup preserves). If a failed trace skips a table, its row reports
+zero removals and explains the failure in `error`.
+
+A run that reclaims deleted branches adds a catalog row. It reports
 `manifest_trees_removed` (retired trees removed), `branch_entries_removed`
 (retired entries removed), `branch_entries_deferred` (entries a concurrent
-catalog write left for the next run) and `ref_files_unlinked` (native refs removed after their
-branch trees are reclaimable). When one is nonzero the text report prints their
-sums as `branches: N trees removed, N entries removed (N deferred), N refs unlinked`.
+catalog write left for the next run) and `ref_files_unlinked` (native refs
+removed after their branch trees are reclaimable). When one is nonzero the
+text report prints their sums as `branches: N trees removed, N entries removed (N deferred), N refs unlinked`.
 
 Exit 0 means every table was visited and that nothing a retained graph
 commit pins, and no file such a commit references, was removed. It does not mean every table was collected: read the result rows

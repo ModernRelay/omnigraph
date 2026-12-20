@@ -6241,11 +6241,11 @@ fn cleanup_against_local_scope_executes_with_confirm() {
     assert!(payload.get("tables").is_none());
     let datasets = payload["datasets"].as_array().unwrap();
     assert_eq!(datasets.len(), 4, "{payload}");
-    assert!(
-        datasets
-            .iter()
-            .all(|dataset| dataset["type_key"].is_string())
-    );
+    for dataset in datasets {
+        assert!(dataset["type_key"].is_string(), "{dataset}");
+        assert!(dataset["manifests_removed"].is_u64(), "{dataset}");
+        assert!(dataset.get("old_versions_removed").is_none(), "{dataset}");
+    }
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
         stderr.contains("(inline): direct graph "),

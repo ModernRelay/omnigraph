@@ -424,6 +424,10 @@ cleanup after taking the writer claim finishes the pending release or resumes
 its sweep. A fork or merge that returns `snapshot_released` needs a retained
 snapshot.
 
+With `--confirm --json`, read `datasets[].manifests_removed` for each table's
+deleted version count, including dead staging. Check each row's `error`
+even when the command exits 0.
+
 ## Stored Queries
 
 ```bash

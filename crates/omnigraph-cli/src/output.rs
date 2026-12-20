@@ -276,7 +276,6 @@ pub(crate) fn write_cleanup(
             "datasets": stats.iter().map(|s| serde_json::json!({
                 "type_key": s.type_key,
                 "bytes_removed": s.bytes_removed,
-                "old_versions_removed": s.old_versions_removed,
                 "error": s.error,
                 "manifests_removed": s.manifests_removed,
                 "unpublished_manifests": s.unpublished_manifests,
@@ -291,7 +290,7 @@ pub(crate) fn write_cleanup(
         write_json(&value, stdout)?;
     } else {
         let total_bytes: u64 = stats.iter().map(|s| s.bytes_removed).sum();
-        let total_versions: u64 = stats.iter().map(|s| s.old_versions_removed).sum();
+        let total_versions: u64 = stats.iter().map(|s| s.manifests_removed).sum();
         let failed: Vec<String> = stats
             .iter()
             .filter(|s| s.error.is_some())
@@ -2308,7 +2307,6 @@ mod tests {
             DatasetCleanupStats {
                 type_key: "node:Person".into(),
                 bytes_removed: 12,
-                old_versions_removed: 3,
                 error: None,
                 manifests_removed: 4,
                 unpublished_manifests: 5,
@@ -2322,7 +2320,6 @@ mod tests {
             DatasetCleanupStats {
                 type_key: "edge:Knows".into(),
                 bytes_removed: 2,
-                old_versions_removed: 1,
                 error: Some("access denied".into()),
                 manifests_removed: 0,
                 unpublished_manifests: 0,
@@ -2344,8 +2341,8 @@ mod tests {
             serde_json::json!({
                 "uri":"graph", "keep_versions":2,"older_than_secs":60,
                 "datasets":[
-                    {"type_key":"node:Person","bytes_removed":12,"old_versions_removed":3,"error":null,"manifests_removed":4,"unpublished_manifests":5,"unpublished_bytes":6,"foreign_versions":[7,8],"manifest_trees_removed":0,"branch_entries_removed":0,"branch_entries_deferred":0,"ref_files_unlinked":0},
-                    {"type_key":"edge:Knows","bytes_removed":2,"old_versions_removed":1,"error":"access denied","manifests_removed":0,"unpublished_manifests":0,"unpublished_bytes":0,"foreign_versions":[],"manifest_trees_removed":0,"branch_entries_removed":0,"branch_entries_deferred":0,"ref_files_unlinked":0},
+                    {"type_key":"node:Person","bytes_removed":12,"error":null,"manifests_removed":4,"unpublished_manifests":5,"unpublished_bytes":6,"foreign_versions":[7,8],"manifest_trees_removed":0,"branch_entries_removed":0,"branch_entries_deferred":0,"ref_files_unlinked":0},
+                    {"type_key":"edge:Knows","bytes_removed":2,"error":"access denied","manifests_removed":0,"unpublished_manifests":0,"unpublished_bytes":0,"foreign_versions":[],"manifest_trees_removed":0,"branch_entries_removed":0,"branch_entries_deferred":0,"ref_files_unlinked":0},
                 ],
             }),
             |json, writer| {

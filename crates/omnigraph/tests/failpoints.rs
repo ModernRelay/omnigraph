@@ -14252,9 +14252,8 @@ async fn branch_claim_is_required_of_every_writer_once_a_branch_is_claimed() {
     assert_eq!(version_main(&db).await.unwrap(), version);
     let rows = db.cleanup_as(keep_all, None).await.unwrap();
     assert!(
-        rows.iter().all(|row| row.error.is_none()
-            && row.old_versions_removed == 0
-            && row.bytes_removed == 0),
+        rows.iter()
+            .all(|row| row.error.is_none() && row.manifests_removed == 0 && row.bytes_removed == 0),
         "{rows:?}"
     );
     insert_person(&db, "main", "owner").await;
