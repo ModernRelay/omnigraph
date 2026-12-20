@@ -2720,7 +2720,7 @@ pub struct HealthOutput {
     pub source_version: Option<String>,
 }
 
-/// The readiness witness of one replica (`GET /readyz`, RFC 0049): whether
+/// The readiness witness of one replica (`GET /readyz`, ADR 0049): whether
 /// it is serving or draining, the applied revision it booted from, and how
 /// many graphs it does and does not serve. Unauthenticated, so it carries
 /// no graph id: those stay behind `GET /graphs`.

@@ -223,7 +223,7 @@ pub fn is_merge_input_tag(name: &str) -> bool {
     matches!(merge_input_owner(name), Ok(Some(_)))
 }
 
-/// The reserved prefix of an unpublished graph commit's tag (RFC
+/// The reserved prefix of an unpublished graph commit's tag (ADR
 /// "Unpublished graph commits"); the rest is the full `hb1` id it names.
 pub const UNPUBLISHED_TAG_PREFIX: &str = "unpublished_";
 

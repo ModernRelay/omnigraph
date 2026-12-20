@@ -5073,7 +5073,7 @@ impl Session {
     }
 
     /// [`Self::branch_merge_as`], which stores its result as an unpublished commit when
-    /// `as_commit` is set (RFC "Unpublished graph commits"). The target head does not
+    /// `as_commit` is set (ADR "Unpublished graph commits"). The target head does not
     /// move, and the proposal holds its merge inputs until it is published or dropped.
     /// An up-to-date merge has no commit.
     pub async fn branch_merge_as_with_options(
@@ -5130,10 +5130,10 @@ impl Session {
         result
     }
 
-    /// Run `branch merge` through classification and validation, then stop (RFC 0030
-    /// §8.4): the outcome or the conflicts that merging would give now. It is a read:
-    /// it takes no branch gate and no merge-input tag, stages only to local scratch and
-    /// publishes nothing, so `commit` is always `None`. Transports authorize it as a
+    /// Preview the outcome or conflicts by running `branch merge` through
+    /// classification and validation (ADR 0030). The preview takes no branch
+    /// gate or merge-input tag. It stages only to local scratch and publishes
+    /// nothing, so `commit` is always `None`. Transports authorize it as a
     /// read of both branches.
     pub async fn branch_merge_dry_run(&self, source: &str, target: &str) -> Result<MergeResult> {
         Box::pin(self.branch_merge_impl(

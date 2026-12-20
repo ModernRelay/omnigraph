@@ -44,7 +44,7 @@ pub struct ServingBlockedGraph {
     pub root: PathBuf,
 }
 
-/// Everything a server needs to boot from the cluster catalog (RFC 0005).
+/// Everything a server needs to boot from the cluster catalog (ADR 0005).
 #[derive(Debug, Clone)]
 pub struct ServingSnapshot {
     pub graphs: Vec<ServingGraph>,
@@ -52,7 +52,7 @@ pub struct ServingSnapshot {
     pub policies: Vec<ServingPolicy>,
     pub diagnostics: Vec<Diagnostic>,
     /// The applied revision's `config_digest`: what a server booted from
-    /// reports as its `booted_serving_digest` (RFC 0049).
+    /// reports as its `booted_serving_digest` (ADR 0049).
     pub config_digest: Option<String>,
     /// The ledger revision and CAS this snapshot was read from.
     pub state_revision: u64,
@@ -171,7 +171,7 @@ pub async fn admit_serving_snapshot(
 }
 
 /// [`admit_serving_snapshot`] for the storage root `cluster` read through the
-/// applied cluster root `base` (the graph shallow clone RFC): the lock and
+/// applied cluster root `base` (ADR "Graph shallow clone"): the lock and
 /// the admission stamps land under `cluster`, the serving input is the base's
 /// applied revision, and the base is never written. `cluster` is a storage
 /// root's URI: a clone root holds no declaration, so a config directory is

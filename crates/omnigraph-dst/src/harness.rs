@@ -1097,7 +1097,7 @@ const NOT_READY_SUFFIX: &str = " (not ready)";
 /// The same for [`BranchPhase::RetirementPending`].
 const RETIREMENT_PENDING_SUFFIX: &str = " (retirement pending)";
 
-/// Where a branch stands in the engine (RFC "Branch existence in the catalog"): its row
+/// Where a branch stands in the engine (ADR "Branch existence in the catalog"): its row
 /// and tree are live, a failed create left the row alone, or a delete tombstoned the
 /// tree and its retired row did not land. The last two refuse reads, and only a delete
 /// ends them.

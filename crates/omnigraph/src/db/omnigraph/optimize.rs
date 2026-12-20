@@ -819,7 +819,7 @@ pub struct DatasetCleanupStats {
     pub unpublished_bytes: u64,
     /// Linear versions above the newest pin any registration names.
     pub foreign_versions: Vec<u64>,
-    /// On the `__manifest` row at or above the branch-row stamp (RFC "Branch
+    /// On the `__manifest` row at or above the branch-row stamp (ADR "Branch
     /// existence in the catalog" §The collector): trees under
     /// `__manifest/tree/` that no live row names, removed.
     pub manifest_trees_removed: u64,
@@ -2312,7 +2312,7 @@ pub async fn cleanup_all_datasets(
     .await
 }
 
-/// The detached-only `cleanup` (RFC "Detached-only tables"): plan the collector
+/// The detached-only `cleanup` (ADR "Detached-only tables"): plan the collector
 /// under the gates held, sweep the tables and retire released catalog trees;
 /// an unfinished trace keeps its table whole and its row says why.
 async fn cleanup_detached_only(
@@ -2579,7 +2579,7 @@ fn native_tree_prefix(relative: &str) -> Result<String> {
         })
 }
 
-/// The rows arm's inventory (RFC "Branch existence in the catalog" §The
+/// The rows arm's inventory (ADR "Branch existence in the catalog" §The
 /// collector): the trees under `__manifest/tree/`, listed before main's latest
 /// rows so a create in flight is already a row; the rows, tags and ref files.
 struct ManifestTreeInventory {
@@ -2688,7 +2688,7 @@ fn tree_of_base_path<'a>(
         .max_by_key(|tree| tree.len())
 }
 
-/// The `__manifest` arm at or above the branch-row stamp (the RFC's §The
+/// The `__manifest` arm at or above the branch-row stamp (the ADR's §The
 /// collector): keep the live rows' trees, a not-ready row's fork point, the
 /// tagged and `retained` trees and what kept heads' `base_paths` reach.
 async fn collect_manifest_trees(

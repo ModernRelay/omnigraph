@@ -61,7 +61,7 @@ pub fn is_detached_version(version: u64) -> bool {
 }
 
 /// Transaction property naming the graph branch incarnation a detached
-/// commit was staged against (detached-only RFC §Garbage collection).
+/// commit was staged against (detached-only tables ADR).
 pub const STAGED_AGAINST_BRANCH_INCARNATION: &str = "omnigraph.staged_against_branch_incarnation";
 /// Transaction property naming the logical graph head a detached commit was
 /// staged against; empty when the branch had no materialized head.

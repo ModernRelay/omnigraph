@@ -16,7 +16,7 @@ use crate::types::{PropType, ScalarType};
 pub struct Catalog {
     pub node_types: HashMap<String, NodeType>,
     pub edge_types: HashMap<String, EdgeType>,
-    /// This graph's system column spellings (RFC 0040); consumers must not
+    /// This graph's system column spellings (ADR 0040); consumers must not
     /// hardcode any spelling.
     pub system_columns: schema_ir::SystemColumns,
     /// Maps normalized lowercase edge name -> EdgeType key (e.g. "knows" -> "Knows")

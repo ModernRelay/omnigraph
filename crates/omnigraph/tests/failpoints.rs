@@ -436,7 +436,7 @@ async fn unregistered_node_table_uri(db: &Omnigraph) -> String {
     format!("{root}/nodes/{}", orphans[0])
 }
 
-/// RFC "Branch existence in the catalog": a create failing after its row leaves
+/// ADR "Branch existence in the catalog": a create failing after its row leaves
 /// a listed, not-ready branch; a delete failing after its tombstone leaves it
 /// listed and refusing reads as deleted; after its retired row it has deleted.
 #[tokio::test]

@@ -108,7 +108,9 @@ head, list and control reads), decoded Arrow and managed Blob bytes,
 process peak RSS including priming, bytes spilled by ordered scans and
 counts of reused types, incremental reads and scan fallbacks. Cold and warm
 speedups divide the faster full-scan median by the respective median.
-Only the 5% workload evaluates the [RFC's 10× goal](../../docs/rfcs/2026-12-15-logical-graph-fingerprints.md#evidence-and-tests).
+Only the 5% workload evaluates the 10× goal that
+[ADR: Logical graph fingerprints](../../docs/adr/2026-12-15-logical-graph-fingerprints.md)
+records.
 Smoke runs omit speedups. Timing never determines success.
 
 ## Architecture
@@ -499,7 +501,7 @@ target/release/omnigraph-bench fixture verify fixture-source.json \
 Success returns the canonical typed `source_descriptor_sha256`, the canonical
 local path, and the observed physical identity. The local path and descriptor
 digest are transport/audit evidence, not the harness's stamped logical fixture
-manifest and, per RFC 0039, must not become `point_id` input.
+manifest and, per ADR 0039, must not become `point_id` input.
 
 Exercise the same-invocation binding and copy seam with a repeatable
 `ID=BUNDLE` mapping:
@@ -847,7 +849,8 @@ repetition: a restored working copy opened on Lance's direct local file path.
 `object-store` opens the same restored copy with every read and write through
 the object store, as a handle opened with an I/O scope does. `read-through`
 opens an empty clone root over the frozen fixture through read-through storage
-(the graph shallow clone RFC), under the same I/O scope; nothing is restored.
+([Graph shallow clone](../../docs/adr/2026-11-10-graph-shallow-clone.md))
+under the same I/O scope. Nothing is restored.
 The frozen fixture's metadata is checked before every repetition, as on every
 route, and after the last repetition of a successful run every byte of it is
 read again: a change caught before a repetition fails as `template metadata

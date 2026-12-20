@@ -66,7 +66,7 @@ fn is_implicit_edge_column_ref(col: &str, is_edge: bool) -> bool {
     is_edge && (col == META_SRC || col == META_DST)
 }
 
-/// Reserve the leading-underscore namespace for system columns (RFC 0040).
+/// Reserve the leading-underscore namespace for system columns (ADR 0040).
 fn validate_property_names(schema: &SchemaFile) -> Result<()> {
     for decl in &schema.declarations {
         let properties = match decl {

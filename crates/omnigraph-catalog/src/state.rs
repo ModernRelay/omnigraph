@@ -85,7 +85,7 @@ pub struct ManifestState {
     pub writer_epoch: u64,
     /// The branch rows of this SAME manifest version's config map: the live
     /// branch set when the version is main's, a tree's tombstone otherwise
-    /// (RFC "Branch existence in the catalog"); decoded once per version and
+    /// (ADR "Branch existence in the catalog"); decoded once per version and
     /// shared by every state and snapshot of it.
     pub branch_rows: Arc<BranchRows>,
 }

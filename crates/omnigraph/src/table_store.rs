@@ -540,7 +540,7 @@ pub(crate) fn has_no_by_source_delete_marker(transaction: &Transaction) -> bool 
         })
 }
 
-/// The ids a delete commit removed, recorded at staging for change discovery (RFC
+/// The ids a delete commit removed, recorded at staging for change discovery (ADR
 /// "Detached-only tables"): a JSON array, inline up to [`DELETED_IDS_INLINE_MAX_BYTES`]
 /// and above that in the table-relative object [`DELETED_IDS_PATH_PROPERTY`] names.
 pub(crate) const DELETED_IDS_PROPERTY: &str = "omnigraph.deleted_ids";
@@ -5285,7 +5285,7 @@ impl TableStore {
     }
 
     /// Stage a rename as an `Operation::Project` over the same field ids, with no
-    /// fragment written: the RFC 0040 system-column upgrade's effect on one table.
+    /// fragment written: the ADR 0040 system-column upgrade's effect on one table.
     /// Nullability is asserted preserved, as Lance's own `alter_columns` does for a
     /// rename.
     pub async fn stage_rename_columns(

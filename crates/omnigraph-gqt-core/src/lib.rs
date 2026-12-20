@@ -644,7 +644,7 @@ pub struct ShowStep {
 }
 
 /// A `--- query` step holding a branch control read (`branch diff`,
-/// `branch merge-base`, `branch merge … dry run`, RFC 0030 §8). Its rows are
+/// `branch merge-base`, `branch merge … dry run`, ADR 0030). Its rows are
 /// the statement's answer, compared as JSON; a side spelled `"${name}"`, and
 /// a `"${name}"` in an expected row, stand for the commit `--- bind commit
 /// $name` captured. Its shape is the statement's own, so the step carries no

@@ -1822,7 +1822,7 @@ pub(super) async fn commit_prepared_updates_on_branch_with_expected(
 pub(crate) enum Publication {
     /// Advance the branch head: the ordinary publish.
     Publish,
-    /// Write an unpublished commit (RFC "Unpublished graph commits"): the
+    /// Write an unpublished commit (ADR "Unpublished graph commits"): the
     /// branch head is unchanged, and a merge carries its held inputs.
     Propose(Option<crate::db::manifest::UnpublishedMergeInputs>),
     /// Write an unattached snapshot (RFC "Unattached graph branches"): a

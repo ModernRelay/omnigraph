@@ -169,7 +169,7 @@ make that entire entrypoint read-only.
 A graph branch exists as
 a `branch` row of `main`'s catalog, carried in `main`'s version file and
 published through the publisher as a strict zero-retry overwrite of `main`'s
-version (RFC 2026-11-19, "Branch existence in the catalog"). Create publishes
+version ([Branch existence in the catalog](../adr/2026-11-19-branch-row-in-the-catalog.md)). Create publishes
 the row, writes its native Lance ref with create-if-absent, then shallow-clones
 the fork point. A process that dies before the clone leaves a not-ready branch: listed by name,
 refusing reads and writes with `branch_not_ready`, retired by `branch delete`
@@ -225,7 +225,7 @@ and Lance ancestry no longer require a tree before removing it.
 The design rationale is [ADR 0067](../adr/0067-detached-table-commits.md),
 which supersedes the sidecar protocol of
 [ADR 0022](../adr/0022-unified-write-path.md), and
-[RFC: Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md),
+[ADR: Detached-only tables](../adr/2026-09-21-detached-only-tables.md),
 which removes ADR 0067's promotion. The
 [schema-contract RFC](../rfcs/2026-09-30-schema-contract-in-manifest.md)
 replaces its separate contract installation.
