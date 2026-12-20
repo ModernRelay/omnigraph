@@ -533,12 +533,11 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
     );
 }
 
-/// A sweep interrupted between data deletion and manifest deletion still
-/// leaves a completed release. A historical fork gets the same refusal
-/// before and after the successor finishes deletion.
+/// A fork after cleanup has removed the manifest but before it has removed
+/// any files gets the same refusal as a fork after the retry.
 #[tokio::test]
 #[serial]
-async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
+async fn branch_start_refuses_a_released_commit_before_its_files_are_deleted() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let db = helpers::init_and_load(&dir).await;
@@ -567,13 +566,20 @@ async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
         .expect("Eve's insert pins a detached Person version");
     let person_uri = node_table_uri(&db, "Person").await;
 
-    {
-        let _fp = catalog::CLEANUP_SWEEP_PRE_MANIFEST_DELETE.fire_always();
-        let _ = db.cleanup_as(keep_one(), None).await;
-    }
+    let interrupted = {
+        let _fp = catalog::CLEANUP_SWEEP_PRE_FILE_DELETE.fire_always();
+        db.cleanup_as(keep_one(), None).await.unwrap()
+    };
+    assert!(interrupted.iter().any(|row| {
+        row.type_key == "node:Person"
+            && row
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("cleanup.sweep_pre_file_delete"))
+    }));
     assert!(
-        detached_versions(&person_uri).await.contains(&eve_person),
-        "precondition: the interrupted sweep left Eve's Person manifest"
+        !detached_versions(&person_uri).await.contains(&eve_person),
+        "the interrupted sweep removed Eve's Person manifest"
     );
     let main_version = version_main(&db).await.unwrap();
     let assert_not_retained = |refused: OmniError| {
@@ -593,7 +599,7 @@ async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
     assert_not_retained(
         db.branch_create_from(at_eve.clone(), "at-eve")
             .await
-            .expect_err("a manifest whose objects are gone proves nothing"),
+            .expect_err("the release already forbids the fork"),
     );
     assert_eq!(db.branch_list().await.unwrap(), vec!["main".to_string()]);
     assert_eq!(version_main(&db).await.unwrap(), main_version);
@@ -606,7 +612,7 @@ async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
     assert!(person.error.is_none(), "the retry converges: {person:?}");
     assert!(
         !detached_versions(&person_uri).await.contains(&eve_person),
-        "the retry removes the half-swept manifest"
+        "the released manifest stays gone on retry"
     );
     assert_not_retained(
         db.branch_create_from(at_eve, "at-eve")
@@ -1727,8 +1733,8 @@ async fn insert_into_a_table_optimize_compacted_meanwhile_keeps_the_compaction_i
 /// An insert staged before an `optimize` publication cannot be carried once
 /// `cleanup` has collected a link of the run's chain: the links before the
 /// pinned tip are named by no `__manifest` version, so the collector deletes
-/// them (each link's files first, then its manifest), and the chain can no
-/// longer be read down to the insert's captured pin. The insert then treats
+/// their manifests and the chain can no longer be read down to the insert's
+/// captured pin. The insert then treats
 /// the table as changed and prepares again from the current pin, as it did
 /// before a chain was read, instead of failing with the missing link's
 /// storage error. A sweep interrupted before it deleted the manifests leaves
@@ -8196,6 +8202,114 @@ node Document {
     );
 }
 
+async fn collect_unretained_versions(db: &Session) {
+    let rows = db.cleanup_as(keep_one_at_any_age(), None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+}
+
+/// An overwrite removes the captured rows' last live references. An append
+/// would leave their data files reachable and could hide a missing read pin.
+async fn overwrite_during_read(db: &Session, park: &helpers::failpoint::Rendezvous) {
+    park.wait_until_reached().await;
+    db.load_jsonl(
+        r#"{"type":"Document","data":{"title":"replacement"}}"#,
+        LoadMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    collect_unretained_versions(db).await;
+    park.release();
+    assert!(!park.timed_out());
+}
+
+// contract: E1, read+reclaim, branch:2
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn cleanup_keeps_an_expired_proposal_through_the_last_blob_range_issue_958() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
+    let documents = table_uri(&db, "Document").await;
+    let proposal = db
+        .mutate_with_receipt(
+            "main",
+            r#"query propose($c: Blob) as commit { insert Document { title: "draft", content: $c } }"#,
+            "propose",
+            &params(&[("$c", "base64:T2xk")]),
+        )
+        .await
+        .unwrap()
+        .commit
+        .unwrap();
+    let target = ReadTarget::snapshot(SnapshotId::new(proposal.graph_commit_id));
+    let pin = db
+        .snapshot_of(target.clone())
+        .await
+        .unwrap()
+        .open_dataset("node:Document")
+        .await
+        .unwrap()
+        .published_dataset_version();
+    let reader = Omnigraph::open_read_only(db.uri()).await.unwrap();
+    let park = helpers::failpoint::Rendezvous::park_first(&catalog::BLOB_READ_POST_CAPTURE);
+    let captured = target.clone();
+    let read = tokio::spawn(async move {
+        reader
+            .read_blob_at(captured, node_blob_cell("Document", "draft", "content"))
+            .await
+    });
+    overwrite_during_read(&db, &park).await;
+
+    // Drop the resolved snapshot and the graph handle. The managed reader
+    // alone must keep the proposal's files until its caller is done.
+    let BlobContent::Managed { reader, .. } = read.await.unwrap().unwrap().content else {
+        panic!("expected managed Blob content");
+    };
+    let expired = db.snapshot_of(target).await.unwrap_err();
+    assert_eq!(manifest_kind(&expired), Some(ManifestErrorKind::NotFound));
+    collect_unretained_versions(&db).await;
+    assert_eq!(
+        reader.read_range(0..reader.len()).await.unwrap().as_ref(),
+        b"Old"
+    );
+    assert!(detached_versions(&documents).await.contains(&pin));
+    drop(reader);
+    collect_unretained_versions(&db).await;
+    assert!(!detached_versions(&documents).await.contains(&pin));
+}
+
+// contract: E1, read+reclaim
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn cleanup_keeps_the_snapshot_of_a_query_across_overwrite_issue_958() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
+    let documents = table_uri(&db, "Document").await;
+    let pin = pinned_version(&db, "main", "node:Document").await;
+    let reader = helpers::session(Omnigraph::open_read_only(db.uri()).await.unwrap());
+    let park = helpers::failpoint::Rendezvous::park_first(&catalog::QUERY_INDEX_FACTS_PRE_LOAD);
+    let read = tokio::spawn(async move {
+        reader
+            .query(
+                ReadTarget::branch("main"),
+                "query titles() { match { $d: Document } return { $d.title } }",
+                "titles",
+                &params(&[]),
+            )
+            .await
+    });
+    overwrite_during_read(&db, &park).await;
+
+    let result = read.await.unwrap().unwrap();
+    assert_eq!(
+        collect_column_strings(result.batches(), "d.title"),
+        ["readme"]
+    );
+    collect_unretained_versions(&db).await;
+    assert!(!detached_versions(&documents).await.contains(&pin));
+}
+
 /// A change-feed poll captures its cut, then reopens each commit's per-branch
 /// manifest snapshot lock-free. Deleting and recreating the polled branch in
 /// that window reuses the physical path and numeric manifest version, so the
@@ -12158,69 +12272,33 @@ async fn table_path_exists(db: &Omnigraph, table_uri: &str, path: &str) -> bool 
         .unwrap()
 }
 
-/// A pass stopped before the files of its sweep deletes nothing, and the next
-/// pass plans the same sweep. One stopped after its file deletions and before
-/// the manifest that names them leaves that manifest with an index directory
-/// already gone. The next pass plans the same manifest again; deleting a
-/// directory an earlier pass removed is already done, so it removes the
-/// manifest and converges.
-async fn assert_collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept(
-    uri: &str,
-) {
-    let db = helpers::init_and_load_at(uri, helpers::TEST_SCHEMA).await;
+/// A historical read succeeds until its manifest is removed, then returns
+/// a typed reclamation. GQT cannot interrupt a table sweep.
+async fn assert_collector_hides_manifests_before_files(uri: &str) {
+    let db = graph_with_unbuilt_indexes(uri).await;
     let person_uri = node_table_uri(&db, "Person").await;
-    let before = detached_versions(&person_uri).await;
-    insert_person(&db, "main", "swept-first").await;
-    let first = staged_since(&person_uri, &before).await;
-    insert_person(&db, "main", "swept-second").await;
+    let loaded = version_main(&db).await.unwrap();
+    let first = pinned_version(&db, "main", "node:Person").await;
+    db.ensure_indices_as(None).await.unwrap();
+    db.load_jsonl(
+        &format!("{}\n{}", helpers::TEST_DATA, person_row("Zoe")),
+        LoadMode::Overwrite,
+    )
+    .await
+    .unwrap();
     let rows = count_rows(&db, "node:Person").await;
-
     let report = db.cleanup_plan(keep_one()).await.unwrap();
     let plan = main_plan(&report, "node:Person");
     assert!(plan.sweep.contains(&first), "{:?}", plan.sweep);
-    let swept_indices: Vec<_> = plan
-        .sweep_paths
-        .iter()
-        .filter(|path| path.starts_with("_indices/"))
-        .cloned()
-        .collect();
     assert!(
-        !swept_indices.is_empty(),
-        "the fixture must sweep an index directory only the pruned pin names: {:?}",
         plan.sweep_paths
+            .iter()
+            .any(|path| path.starts_with("data/"))
     );
-
-    let stats = {
-        let _fp = catalog::CLEANUP_SWEEP_PRE_FILE_DELETE.fire_always();
-        db.cleanup_as(keep_one(), None).await.unwrap()
-    };
-    let row = stats
-        .iter()
-        .find(|row| row.type_key == "node:Person")
-        .unwrap();
     assert!(
-        row.error
-            .as_deref()
-            .is_some_and(|error| error.contains("cleanup.sweep_pre_file_delete")),
-        "the interrupted pass reports the window: {row:?}"
-    );
-    assert_eq!(
-        (row.manifests_removed, row.bytes_removed),
-        (0, 0),
-        "{row:?}"
-    );
-    for path in &swept_indices {
-        assert!(
-            table_path_exists(&db, &person_uri, path).await,
-            "the pass stopped before deleting {path}"
-        );
-    }
-    let replanned = db.cleanup_plan(keep_one()).await.unwrap();
-    let replanned = main_plan(&replanned, "node:Person");
-    assert_eq!(
-        (replanned.would_remove(), &replanned.sweep_paths),
-        (plan.would_remove(), &plan.sweep_paths),
-        "a pass stopped before its files leaves the next pass the same sweep"
+        plan.sweep_paths
+            .iter()
+            .any(|path| path.starts_with("_indices/"))
     );
 
     let stats = {
@@ -12235,61 +12313,137 @@ async fn assert_collector_retry_treats_an_index_directory_an_interrupted_pass_re
         row.error
             .as_deref()
             .is_some_and(|error| error.contains("cleanup.sweep_pre_manifest_delete")),
-        "the interrupted pass reports the window: {row:?}"
+        "{row:?}"
     );
-    assert_eq!(row.manifests_removed, 0, "{row:?}");
     assert!(detached_versions(&person_uri).await.contains(&first));
-    for path in &swept_indices {
-        assert!(
-            !table_path_exists(&db, &person_uri, path).await,
-            "the interrupted pass deleted the files before stopping: {path}"
-        );
-    }
+    let reader = Omnigraph::open(uri).await.unwrap();
+    assert!(
+        reader
+            .entity_at("node:Person", "Alice", loaded)
+            .await
+            .unwrap()
+            .is_some(),
+        "a visible version must still have its rows"
+    );
+    drop(reader);
+    assert_eq!(
+        (row.manifests_removed, row.bytes_removed),
+        (0, 0),
+        "{row:?}"
+    );
+    let replanned = db.cleanup_plan(keep_one()).await.unwrap();
+    let replanned = main_plan(&replanned, "node:Person");
+    assert_eq!(
+        (replanned.would_remove(), &replanned.sweep_paths),
+        (plan.would_remove(), &plan.sweep_paths)
+    );
 
-    let stats = db.cleanup_as(keep_one(), None).await.unwrap();
-    assert!(stats.iter().all(|row| row.error.is_none()), "{stats:?}");
+    let stats = {
+        let _fp = catalog::CLEANUP_SWEEP_PRE_FILE_DELETE.fire_always();
+        db.cleanup_as(keep_one(), None).await.unwrap()
+    };
     let row = stats
         .iter()
         .find(|row| row.type_key == "node:Person")
         .unwrap();
-    assert!(row.manifests_removed >= 1, "{row:?}");
     assert!(
-        !detached_versions(&person_uri).await.contains(&first),
-        "the retry removes the half-swept manifest"
+        row.error
+            .as_deref()
+            .is_some_and(|error| error.contains("cleanup.sweep_pre_file_delete")),
+        "{row:?}"
     );
-    let report = db.cleanup_plan(keep_one()).await.unwrap();
-    for plan in &report.tables {
-        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    assert_eq!(row.manifests_removed as usize, plan.would_remove().len());
+    let remaining = detached_versions(&person_uri).await;
+    assert!(plan.sweep.iter().all(|pin| !remaining.contains(pin)));
+    let reader = Omnigraph::open(uri).await.unwrap();
+    let error = reader
+        .entity_at("node:Person", "Alice", loaded)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, OmniError::HistoricalVersionReclaimed { published_dataset_version } if published_dataset_version == first),
+        "{error:?}"
+    );
+    assert_eq!(count_rows(&reader, "node:Person").await, rows);
+    drop(reader);
+
+    let stats = db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(
+        stats
+            .iter()
+            .all(|row| row.error.is_none() && row.manifests_removed == 0),
+        "{stats:?}"
+    );
+    for path in &plan.sweep_paths {
         assert!(
-            plan.would_remove().is_empty(),
-            "{}: {:?}",
-            plan.location,
-            plan.would_remove()
+            table_path_exists(&db, &person_uri, path).await,
+            "young orphan missing: {path}"
         );
     }
-    assert_eq!(
-        db.cleanup_plan_missing_paths(&report).await.unwrap(),
-        Vec::<(String, String)>::new(),
-        "every retained root's paths still exist"
+    let retry = db.cleanup_plan(keep_one()).await.unwrap();
+    for table in &retry.tables {
+        assert!(
+            table.errors.is_empty() && table.would_remove().is_empty(),
+            "{table:?}"
+        );
+    }
+    assert!(
+        db.cleanup_plan_missing_paths(&report)
+            .await
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(count_rows(&db, "node:Person").await, rows);
+
+    // Local storage lets us age the actual interrupted data, index and
+    // transaction files beyond the store's orphan threshold.
+    let base = std::path::Path::new(&person_uri);
+    if base.is_absolute() {
+        fn age(path: &std::path::Path) {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    age(&entry.unwrap().path());
+                }
+            } else {
+                std::fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
+        }
+        for path in &plan.sweep_paths {
+            age(&base.join(path));
+        }
+        let stats = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(stats.iter().all(|row| row.error.is_none()), "{stats:?}");
+        for path in &plan.sweep_paths {
+            assert!(
+                !table_path_exists(&db, &person_uri, path).await,
+                "aged orphan remains: {path}"
+            );
+        }
+        assert!(
+            db.cleanup_plan_missing_paths(&report)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(count_rows(&db, "node:Person").await, rows);
+    }
 }
 
 #[tokio::test]
 #[serial]
-async fn collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept() {
+async fn collector_retry_hides_manifests_before_files_issue_1094() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
-    assert_collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept(
-        dir.path().to_str().unwrap(),
-    )
-    .await;
+    assert_collector_hides_manifests_before_files(dir.path().to_str().unwrap()).await;
 }
 
-/// A pass stopped between two manifests of its sweep has deleted every file
-/// the sweep frees, index directories included, and its first manifest only.
-/// The manifests it left still name those directories, so the next pass plans
-/// them again; it finds them gone, removes the rest and converges.
+/// A pass stopped between two manifests has deleted just the first
+/// manifest. Even files shared by several swept versions must still exist.
 async fn assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_the_sweep(
     uri: &str,
     scoped: bool,
@@ -12356,10 +12510,10 @@ async fn assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_
             "{version} outlives the interrupted pass: {remaining:?}"
         );
     }
-    for path in &swept_indices {
+    for path in &plan.sweep_paths {
         assert!(
-            !table_path_exists(&db, &person_uri, path).await,
-            "the interrupted pass deleted the files before stopping: {path}"
+            table_path_exists(&db, &person_uri, path).await,
+            "a visible manifest can still name {path}"
         );
     }
 
@@ -12376,7 +12530,7 @@ async fn assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_
         swept_indices
             .iter()
             .any(|path| plan.sweep_paths.contains(path)),
-        "the next pass deletes again an index directory the interrupted one removed: {:?}",
+        "the next pass must still reclaim an index directory: {:?}",
         plan.sweep_paths
     );
 
@@ -12387,6 +12541,12 @@ async fn assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_
         .find(|row| row.type_key == "node:Person")
         .unwrap();
     assert_eq!(row.manifests_removed as usize, swept.len() - 1, "{row:?}");
+    for path in &plan.sweep_paths {
+        assert!(
+            !table_path_exists(&db, &person_uri, path).await,
+            "retry left {path}"
+        );
+    }
     let remaining = detached_versions(&person_uri).await;
     for version in &swept {
         assert!(!remaining.contains(version), "{version} is gone");
@@ -12423,10 +12583,8 @@ async fn collector_retry_after_a_pass_stopped_between_manifests_finishes_the_swe
     }
 }
 
-/// A dead staging's files are deleted before its manifest as well. A pass
-/// stopped in between leaves the dead manifest with its index directory gone;
-/// the next pass judges the staging dead again, finds the directory gone,
-/// removes the manifest and converges.
+/// A dead staging must keep its files while its manifest is still visible.
+/// A retry can still trace it and remove its private index directories.
 async fn assert_collector_retry_after_a_pass_stopped_before_the_dead_manifests_removes_them(
     uri: &str,
 ) {
@@ -12489,10 +12647,10 @@ async fn assert_collector_retry_after_a_pass_stopped_before_the_dead_manifests_r
         stranded.is_subset(&detached_versions(&person_uri).await),
         "the dead manifests outlive the interrupted pass"
     );
-    for path in &dead_indices {
+    for path in &plan.dead_paths {
         assert!(
-            !table_path_exists(&db, &person_uri, path).await,
-            "the interrupted pass deleted the files before stopping: {path}"
+            table_path_exists(&db, &person_uri, path).await,
+            "a visible manifest can still name {path}"
         );
     }
 
@@ -12510,7 +12668,7 @@ async fn assert_collector_retry_after_a_pass_stopped_before_the_dead_manifests_r
         dead_indices
             .iter()
             .any(|path| plan.dead_paths.contains(path)),
-        "the next pass deletes again an index directory the interrupted one removed: {:?}",
+        "the next pass must still reclaim an index directory: {:?}",
         plan.dead_paths
     );
 
@@ -12528,6 +12686,12 @@ async fn assert_collector_retry_after_a_pass_stopped_before_the_dead_manifests_r
     let remaining = detached_versions(&person_uri).await;
     for version in &stranded {
         assert!(!remaining.contains(version), "{version} is gone");
+    }
+    for path in &plan.dead_paths {
+        assert!(
+            !table_path_exists(&db, &person_uri, path).await,
+            "retry left {path}"
+        );
     }
     let report = db.cleanup_plan(keep_one()).await.unwrap();
     for plan in &report.tables {
@@ -12560,9 +12724,7 @@ async fn collector_retry_after_a_pass_stopped_before_the_dead_manifests_removes_
 }
 
 /// The sweep's crash windows on RustFS/S3, when its test bucket is
-/// configured: each file fixture above on a fresh graph root. An absent
-/// `_indices/` prefix lists empty there, so a retry's directory delete
-/// removes nothing and succeeds.
+/// configured. Each file fixture above runs on a fresh graph root.
 #[tokio::test]
 #[serial]
 async fn s3_collector_retry_converges_after_every_sweep_window() {
@@ -12579,10 +12741,7 @@ async fn s3_collector_retry_converges_after_every_sweep_window() {
         return;
     };
     let _scenario = FailScenario::setup();
-    assert_collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept(
-        &before_manifests,
-    )
-    .await;
+    assert_collector_hides_manifests_before_files(&before_manifests).await;
     assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_the_sweep(
         &between, false,
     )
@@ -12590,9 +12749,8 @@ async fn s3_collector_retry_converges_after_every_sweep_window() {
     assert_collector_retry_after_a_pass_stopped_before_the_dead_manifests_removes_them(&dead).await;
 }
 
-/// The sweep's crash windows on configured Azure/Azurite, where an absent
-/// `_indices/` prefix lists empty as on S3: each file fixture above on a
-/// fresh graph root, followed by fixture cleanup.
+/// The sweep's crash windows on configured Azure/Azurite. Each file
+/// fixture above runs on a fresh graph root, followed by fixture cleanup.
 #[tokio::test]
 #[serial]
 async fn azure_collector_retry_converges_after_every_sweep_window() {
@@ -12602,10 +12760,7 @@ async fn azure_collector_retry_converges_after_every_sweep_window() {
         return;
     };
     let _scenario = FailScenario::setup();
-    assert_collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept(
-        &before_manifests,
-    )
-    .await;
+    assert_collector_hides_manifests_before_files(&before_manifests).await;
     assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_the_sweep(
         &between, false,
     )

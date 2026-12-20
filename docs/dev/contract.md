@@ -367,7 +367,7 @@ and where a wait is long today is in `D7` and `D8`.
 | Pair | One side is refused when |
 |---|---|
 | `read+schema`, `read+branch`, `read+maintain`, `read+reclaim` | An export, `fingerprint` or `changes baseline` and a schema apply, a branch create or delete, `optimize` or `cleanup` refuse each other. Only one of those three reads can run at a time on a root in one process `D7` |
-| `read+reclaim` | The read names a commit that `cleanup` removes `G5` |
+| `read+reclaim` | Cleanup has already reclaimed the version the read needs. An admitted read keeps its captured data through completion, including later ranges and batches from the same reader |
 | `write+schema` | The write selects rows and was prepared on the old schema `D8` |
 | `write+branch` | The write lands after its branch was deleted |
 | `write+maintain` | A write lands on the branch before an `index build` finishes: the build is refused |
@@ -644,7 +644,9 @@ Full rules: [schema](../user/schema/index.md).
    consumer behind the keep rule is refused and installs a new baseline.
    Cleanup leaves independent native table branches and their borrowed files
    intact. Neither a branch name nor its absence from the catalog grants
-   permission to delete it.
+   permission to delete it. An interrupted cleanup leaves each affected table
+   version readable or reports it as reclaimed. Files left without a version
+   may remain until a later cleanup after their seven-day retention window.
 2. `reclaim:2` `cleanup` asks for consent in the CLI only.
 3. `reclaim:3` Removing a graph from a cluster deployment deletes its whole
    root.
@@ -709,7 +711,6 @@ statement. "See" names the invariant or the design that bears on it.
 | `G2` | Boundary, Processes | One writing server or program per cluster is supported. Across two, a `write`, `merge`, `schema` or `maintain` that loses the race for a head is checked against the new head or refused; branch create and delete, schema apply, dropping a proposal and `cleanup` are safe from one only. Writers through one server are served in arrival order; across two, a writer that keeps losing the race is refused after five attempts and nothing keeps it from starving. A writer that was displaced while it was stalled can no longer publish over a head that moved; it can still delete a branch or finish a `cleanup` whose authority check already passed. On a claimed `main`, a new cleanup from a displaced writer or a writer that never held the claim refuses before the first delete. On v20, a delayed sweep can remove historical pins only after a completed release has excluded their snapshots from future forks and merges | [#1758](https://github.com/ModernRelay/omnigraph/issues/1758): qualify branch control, schema apply and cleanup across writer processes |
 | `G3` | `E7`, `maintain.changes` | Building a full-text index can change `bm25` scores, their order and a limited result | Invariant 7 |
 | `G4` | Boundary, The store | Azure writes are a preview, and need a separate guard that admits one writer | [#1749](https://github.com/ModernRelay/omnigraph/issues/1749): the live-Azure qualification tests |
-| `G5` | `read+reclaim` | Nothing coordinates `cleanup` with a running read. A read of a commit the keep rule drops is refused as reclaimed if the removal came first, and can fail with an untyped error if the removal lands while it runs. No test covers it | Invariant 3 |
 | `G6` | `write.changes` | A write that changes no value still publishes a commit, and so does a load with no rows; a `skip` load that rejected every record publishes none (`write:8`) | No design yet |
 | `G7` | `E4` | Graph writes carry no request identity. Only a write with a named head or a keyed upsert is safe to send again, the second at the cost of a commit. Recorded operations do carry one | No design yet |
 | `G8` | `write:4` | There is no revert. Undo is a hand-written inverse commit, or a branch started at the earlier commit | No design yet |

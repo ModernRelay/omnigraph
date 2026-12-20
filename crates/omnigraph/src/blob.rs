@@ -169,11 +169,12 @@ impl fmt::Display for RangedExternalBlob {
 ///
 /// The Lance dataset and Blob handle remain private so callers cannot recover
 /// a writable dataset or substrate-specific API from this graph-level facade.
-/// Pinning prevents retargeting; it is not a durable lease, so branch-tree or
-/// version reclamation may make an uncached later range fail loudly.
+/// A reader keeps the captured version through cleanup in this process.
+/// A separate process must coordinate cleanup with readers externally.
 #[derive(Clone)]
 pub struct BlobReader {
     _dataset: Arc<Dataset>,
+    _pin: Option<Arc<crate::db::write_queue::ReadPin>>,
     file: Arc<BlobFile>,
     length: u64,
 }
@@ -1678,6 +1679,7 @@ impl Omnigraph {
                     etag,
                     reader: BlobReader {
                         _dataset: Arc::clone(&dataset),
+                        _pin: resolved_target.snapshot.read_pin(),
                         file: Arc::new(file),
                         length,
                     },

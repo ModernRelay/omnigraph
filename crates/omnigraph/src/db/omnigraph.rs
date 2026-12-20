@@ -1680,48 +1680,6 @@ impl Omnigraph {
         ))
     }
 
-    pub(crate) async fn resolved_branch_target(
-        &self,
-        branch: Option<&str>,
-    ) -> Result<ResolvedTarget> {
-        let resolved = self.resolved_branch_target_unchecked(branch).await?;
-        let (catalog, _) = self
-            .accepted_catalog_for_snapshot(&resolved.snapshot)
-            .await?;
-        validate_bound_catalog_against_snapshot(&catalog, &resolved.snapshot)?;
-        Ok(resolved)
-    }
-
-    async fn resolved_branch_target_unchecked(
-        &self,
-        branch: Option<&str>,
-    ) -> Result<ResolvedTarget> {
-        let requested = ReadTarget::Branch(branch.unwrap_or("main").to_string());
-        let normalized = normalize_branch_name(branch.unwrap_or("main"))?;
-        let coord = self.coordinator.load_full();
-        if normalized.as_deref() == coord.current_branch() {
-            let graph_commit_id = coord.effective_graph_head().await?;
-            let snapshot_id = graph_commit_id
-                .as_deref()
-                .map(SnapshotId::new)
-                .unwrap_or_else(|| {
-                    SnapshotId::synthetic(
-                        coord.current_branch(),
-                        coord.version(),
-                        coord.manifest_incarnation().e_tag.as_deref(),
-                    )
-                });
-            return Ok(ResolvedTarget {
-                requested,
-                branch: coord.current_branch().map(str::to_string),
-                snapshot_id,
-                graph_commit_id,
-                snapshot: coord.snapshot(),
-            });
-        }
-        coord.resolve_target(&requested).await
-    }
-
     /// With `fresh`, a held coordinator is used only after it proves to be current.
     async fn write_authority_for_known_branch(
         &self,
@@ -2180,12 +2138,6 @@ impl Omnigraph {
         Ok(())
     }
 
-    pub(crate) async fn snapshot_for_branch(&self, branch: Option<&str>) -> Result<Snapshot> {
-        self.resolved_branch_target(branch)
-            .await
-            .map(|resolved| resolved.snapshot)
-    }
-
     /// The branch's live snapshot, read from storage and never from a warm cache, with
     /// the branch's effective head at that version.
     ///
@@ -2227,9 +2179,10 @@ impl Omnigraph {
     }
 
     pub async fn snapshot_of(&self, target: impl Into<ReadTarget>) -> Result<Snapshot> {
-        self.resolved_target(target)
-            .await
-            .map(|resolved| resolved.snapshot)
+        let capture = self.write_queue.capture_read().await?;
+        let mut snapshot = self.resolved_target(target).await?.snapshot;
+        snapshot.protect(&capture);
+        Ok(snapshot)
     }
 
     pub async fn graph_manifest_version_of(&self, target: impl Into<ReadTarget>) -> Result<u64> {
@@ -2445,6 +2398,14 @@ impl Omnigraph {
     ) -> Result<(ResolvedTarget, Arc<Catalog>)> {
         let target = target.into();
         let _schema_permit = self.write_queue().acquire_schema_shared().await?;
+        self.capture_read_under_schema_gate(target).await
+    }
+
+    async fn capture_read_under_schema_gate(
+        &self,
+        target: ReadTarget,
+    ) -> Result<(ResolvedTarget, Arc<Catalog>)> {
+        let capture = self.write_queue.capture_read().await?;
         let mut resolved = self.resolve_target_after_schema_validation(target).await?;
         let catalog = match &resolved.requested {
             ReadTarget::Branch(_) => {
@@ -2460,6 +2421,8 @@ impl Omnigraph {
                 catalog
             }
         };
+        // Enroll only the caller's copy, never the schema or coordinator cache.
+        resolved.snapshot.protect(&capture);
         Ok((resolved, catalog))
     }
 
@@ -2471,14 +2434,8 @@ impl Omnigraph {
             .current_branch()
             .unwrap_or("main")
             .to_string();
-        let resolved = self
-            .resolve_target_after_schema_validation(ReadTarget::branch(current_branch))
-            .await?;
-        let (catalog, _) = self
-            .accepted_catalog_for_snapshot(&resolved.snapshot)
-            .await?;
-        validate_bound_catalog_against_snapshot(&catalog, &resolved.snapshot)?;
-        Ok((resolved, catalog))
+        self.capture_read_under_schema_gate(ReadTarget::branch(current_branch))
+            .await
     }
 
     pub(crate) async fn capture_historical_read_view(
@@ -2486,6 +2443,7 @@ impl Omnigraph {
         version: u64,
     ) -> Result<(Snapshot, Arc<Catalog>)> {
         let _schema_permit = self.write_queue().acquire_schema_shared().await?;
+        let capture = self.write_queue.capture_read().await?;
         let (catalog, live) = self.load_accepted_view_with_schema_gate_held().await?;
         let branch = self
             .coordinator
@@ -2502,6 +2460,7 @@ impl Omnigraph {
             .await?,
         );
         Self::bind_historical_catalog(&mut snapshot, &catalog, &live).await?;
+        snapshot.protect(&capture);
         Ok((snapshot, catalog))
     }
 
@@ -2614,6 +2573,7 @@ impl Omnigraph {
             error => error,
         };
 
+        let capture = self.write_queue.capture_read().await?;
         let coord = self.coordinator.load_full();
         let commit = coord.resolve_commit(&SnapshotId::new(commit_id)).await?;
         let Some(parent_id) = commit.parent_commit_id.clone() else {
@@ -2621,18 +2581,21 @@ impl Omnigraph {
                 graph_commit_id: commit.graph_commit_id,
             });
         };
-        let child = coord
+        let mut child = coord
             .resolve_target(&ReadTarget::Snapshot(SnapshotId::new(
                 commit.graph_commit_id.clone(),
             )))
             .await
             .map_err(&map_gap)?;
-        let parent = coord
+        let mut parent = coord
             .resolve_target(&ReadTarget::Snapshot(SnapshotId::new(parent_id)))
             .await
             .map_err(&map_gap)?;
         drop(coord);
 
+        child.snapshot.protect(&capture);
+        parent.snapshot.protect(&capture);
+        drop(capture);
         let graph_identity = self.schema_view.load().schema_identity_domain.clone();
         let filter_digest = token::filter_digest(scope);
         let resume = page_token
@@ -2743,6 +2706,9 @@ impl Omnigraph {
         can_read: &mut ReadCheck<'_>,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::ChangeFeedPage> {
+        // A page can resolve more commits up to its budget. Protect that
+        // interval only. Neither a cached cut nor a cursor retains history.
+        let _page = self.write_queue.capture_read().await?;
         let branch = request
             .branch
             .as_deref()
@@ -2880,7 +2846,8 @@ impl Omnigraph {
         let graph_identity = self.schema_view.load().schema_identity_domain.clone();
         let filter_digest = token::filter_digest(&request.scope);
         let sides_digest = token::sides_digest(&request.sides);
-        let (endpoints, resume) = match request.page_token.as_deref() {
+        let capture = self.write_queue.capture_read().await?;
+        let (mut endpoints, resume) = match request.page_token.as_deref() {
             None => (
                 self.resolve_diff_endpoints(&request.sides, can_read, lineage)
                     .await?,
@@ -2918,6 +2885,8 @@ impl Omnigraph {
                 (endpoints, Some(resume))
             }
         };
+        endpoints.from_snapshot.protect(&capture);
+        endpoints.to_snapshot.protect(&capture);
         Ok(PreparedDiffPage {
             scope: request.scope.clone(),
             max_changes,
@@ -3522,11 +3491,15 @@ impl Omnigraph {
         &self,
         graph_manifest_version: u64,
     ) -> Result<Snapshot> {
+        let capture = self.write_queue.capture_read().await?;
         self.ensure_schema_state_valid().await?;
-        self.coordinator
+        let mut snapshot = self
+            .coordinator
             .load_full()
             .snapshot_at_graph_manifest_version(graph_manifest_version)
-            .await
+            .await?;
+        snapshot.protect(&capture);
+        Ok(snapshot)
     }
 
     pub async fn export_jsonl(&self, branch: &str, type_names: &[String]) -> Result<String> {
@@ -3655,6 +3628,7 @@ impl Omnigraph {
             self,
             branch.as_deref(),
             snapshot,
+            &self.catalog(),
             only,
             table_ops::TrainabilityProbe::Skip,
         )
@@ -4118,10 +4092,9 @@ impl Omnigraph {
                 BranchStartRefusal::SchemaChanged,
             ));
         }
-        // A pin the head also holds is safe: the collector never deletes a root's
-        // files. Any other pin may belong to a version that an interrupted cleanup
-        // already emptied. A sweep deletes a version's files before its manifest, so an
-        // open manifest proves nothing about them, and each object is probed.
+        // The source head already relies on its pins. For every additional pin,
+        // verify the physical objects before committing a new branch that would
+        // depend on them. A manifest open alone cannot detect missing data.
         //
         // This runs under the exclusive schema gate, which every write in the process
         // waits on. So the probes run together, up to a limit, and stop at the first
@@ -6497,7 +6470,7 @@ edge WorksAt: Person -> Company
         owner.apply_schema(&desired).await.unwrap();
         owner.branch_create("dev").await.unwrap();
         let reader = Omnigraph::open(uri).await.unwrap();
-        let current = reader.snapshot_for_branch(Some("dev")).await.unwrap();
+        let current = reader.snapshot_of(ReadTarget::branch("dev")).await.unwrap();
         let current_identity = snapshot_contract_identity(&current).unwrap();
         assert_eq!(
             old.graph_manifest_version(),

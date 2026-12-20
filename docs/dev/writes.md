@@ -103,18 +103,12 @@ before any effect, a version above the captured head, a schema contract
 other than the accepted one, an unsupported or released version, a
 version whose head row is another commit, and any pinned table version that
 no longer opens (cleanup reclaimed it) or misses an object its manifest
-references. The collector's sweep deletes a version's files before its
-manifest, so a manifest that opens proves nothing after an interrupted run:
-every object of every pin the captured head does not also hold (the head's
-pins are roots, whose files the collector never deletes) is probed, as the
-collector oracle probes retained roots. The probe runs under the exclusive
-schema permit every write waits on, so it opens the pins and probes their
-objects with bounded concurrency and stops at the first missing object; it
-still sends one request per object of those pins. The probe stands in for a
-property the collector does not yet give every reader: a manifest that is
-present names only objects that are present. A sweep that deleted a version's
-manifest before its files would give it, and the probe would then reduce to
-opening each pin. Collection keeps the new branch's base version, and with
+references. Cleanup removes all selected manifests of one table location
+before deleting their files. This keeps a stopped sweep from damaging any
+version that still opens. A branch start also checks for independently
+missing objects. It probes every object of each pin the captured head does
+not hold. The probe runs under the exclusive schema permit with bounded
+concurrency and stops at the first missing object. Collection keeps the new branch's base version, and with
 it the commit's pins, while the branch lives.
 An unpublished commit and an unattached snapshot are detached `__manifest`
 versions that no branch history holds, and are refused.

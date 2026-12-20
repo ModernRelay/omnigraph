@@ -612,7 +612,12 @@ table versions can be reclaimed across datasets.
 The engine collector discovers canonical registrations,
 including tombstoned table lifetimes. Roots include retained graph snapshots,
 selected merge bases, exact tagged graph snapshots and exact tagged table
-versions. It marks base and overlay data files, deletion files, index
+versions. Within one process cleanup also marks each still-present pin
+held by an active read and protects its native graph branch. Reader pins
+cannot extend the durable right to fork or merge. A missing pin of a
+retained snapshot still stops cleanup. A historical read may capture a
+partly reclaimed snapshot to read a surviving table.
+The collector marks base and overlay data files, deletion files, index
 directories, transaction files and Blob sidecars, preserving borrowed physical
 origins. Graph branch tree candidates are frozen before graph capture; after table
 inventories, unchanged branches, identities, heads and tag inventories must
@@ -633,7 +638,10 @@ the manifest's (`collector::verify_staged_objects`). The proof assumes a
 store dates an object no earlier than it becomes listable; a gap there
 (the PUT's duration on S3) is milliseconds against seven days. A failed trace
 keeps its table, and incomplete origin tracing prevents physical-file
-deletion across the run.
+deletion across the run. Each table location loses all selected manifests
+before any files they reference, including files shared by several swept
+versions. If interrupted, the next run applies the orphan age rule to any
+files left without a manifest.
 
 `--keep N` retains the newest N `__manifest` versions per live branch, which is
 N graph commits, and every table version they pin; it never counts Lance

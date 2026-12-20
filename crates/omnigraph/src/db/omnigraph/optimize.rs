@@ -1542,13 +1542,19 @@ async fn prepare_graph_index_artifact(
         );
         return Ok(Err(ArtifactRefresh::Unchanged));
     }
+    fail(&OPTIMIZE_ARTIFACT_SCAN)?;
+    // The writer gates are gone. Resolve both the schema and the pins again
+    // so a concurrent change cannot leave this scan on reclaimed versions.
+    let (resolved, catalog) = db.capture_read_view(ReadTarget::branch("main")).await?;
+    if catalog.edge_types.is_empty() {
+        return Ok(Err(ArtifactRefresh::Skipped(ArtifactSkip::NoEdgeTypes)));
+    }
+    let snapshot = resolved.snapshot;
     let edge_types: std::collections::HashMap<String, (String, String)> = catalog
         .edge_types
         .iter()
         .map(|(name, et)| (name.clone(), (et.from_type.clone(), et.to_type.clone())))
         .collect();
-    fail(&OPTIMIZE_ARTIFACT_SCAN)?;
-    let snapshot = db.snapshot_for_branch(None).await?;
     // `save` refuses a partially-materialized store (no complete identity to
     // stamp); check that BEFORE paying the full-catalog edge scan.
     if edge_types
@@ -1599,7 +1605,7 @@ async fn prepare_graph_index_artifact(
     let build = crate::graph_index::GraphIndex::build_counted(
         &snapshot,
         &edge_types,
-        db.catalog().system_columns,
+        catalog.system_columns,
         count.as_mut(),
     );
     let Some(index) = build.await? else {
@@ -2293,6 +2299,9 @@ pub async fn cleanup_all_datasets(
 
     db.revalidate_write_txn(&authority_txn).await?;
 
+    // From the first root inventory through the last delete, no new read
+    // can capture a view that this plan has not had a chance to protect.
+    let _sweep = db.write_queue.acquire_sweep().await?;
     cleanup_detached_only(
         db,
         options.keep_versions,
