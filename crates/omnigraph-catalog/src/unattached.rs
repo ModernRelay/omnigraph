@@ -35,7 +35,7 @@ use crate::publisher::{
 };
 use crate::retention::{ManifestTagInventory, list_native_tag_names, read_native_tag};
 use crate::seams::{decide_seam, fail};
-use crate::state::{GraphLineageRow, read_manifest_rows_projected};
+use crate::state::GraphLineageRow;
 use crate::unpublished::{
     UNPUBLISHED_COMMIT_PROPERTY, UNPUBLISHED_PROPERTY_VERSION, UnpublishedCommitProperty,
     resolve_recorded_target,
@@ -581,7 +581,9 @@ async fn judge_unattached_lifetime(
             UnattachedExpiry::IncarnationRetired,
         ));
     };
-    let rows = read_manifest_rows_projected(&target).await?;
+    let reader = crate::reader_seam::reader_for(&target);
+    let at = reader.opened_at(&target).await?;
+    let rows = reader.rows_projected(&target, at).await?;
     let head = rows.head.graph_commit_id.clone();
     let captured = property.captured_head_commit_id.as_str();
     if head == captured {
@@ -752,7 +754,9 @@ impl ManifestCoordinator {
                 property.root_commit_id, property.graph_commit_id
             )));
         }
-        let rows = read_manifest_rows_projected(&detached).await?;
+        let rows = crate::reader_seam::reader_for(&detached)
+            .rows_projected(&detached, detached.version().version)
+            .await?;
         property.validate(&rows.head, tag, tag.version)?;
         if !rows.buffer.commits().is_empty() {
             return Err(OmniError::manifest_internal(format!(

@@ -1653,26 +1653,6 @@ async fn open_inventory_branch(db: &Omnigraph, branch: Option<&str>) -> Result<C
     })
 }
 
-/// A not-ready branch has no tree to inspect yet. Its row identifies the
-/// exact parent snapshot even if that parent has since been retired.
-async fn fork_point_snapshot(
-    db: &Omnigraph,
-    main: &CollectorBranch,
-    logical: &str,
-) -> Result<crate::db::manifest::retention::PinnedGraphManifest> {
-    let rows = crate::db::manifest::BranchRows::decode(main.dataset().manifest())?;
-    let row = rows.by_logical(logical).ok_or_else(|| {
-        OmniError::manifest_conflict(format!("collector lost the fork point of '{logical}'"))
-    })?;
-    let dataset = crate::db::manifest::retention::open_exact_manifest_version(
-        main.dataset(),
-        (!row.parent_is_main()).then_some(row.parent.as_str()),
-        row.parent_version,
-    )
-    .await?;
-    crate::db::manifest::retention::PinnedGraphManifest::from_dataset(db.root_uri(), dataset).await
-}
-
 /// Plan one run over `branches` (every live graph branch), deleting nothing
 /// and writing nothing: `clock` dates unreferenced objects, and only a sweep
 /// hands in one that reads the store ([`OrphanClock`]). A not-ready row names no tree, so its branch contributes its fork point
@@ -1718,7 +1698,7 @@ pub(crate) async fn plan_collection(
             Some(logical) => match open_inventory_branch(db, Some(logical.as_str())).await {
                 Ok(opened) => opened,
                 Err(OmniError::BranchNotReady { .. }) => {
-                    let fork_point = fork_point_snapshot(db, &registry, logical).await?;
+                    let fork_point = registry.fork_point_snapshot(db.root_uri(), logical).await?;
                     if let Some(release) = &mut report.release {
                         let graph = fork_point.commit_graph(db.root_uri(), &db.history).await?;
                         let coordinate = ReleaseSnapshot::from_commit(graph.head())?;
@@ -1736,7 +1716,7 @@ pub(crate) async fn plan_collection(
                     report.cost.manifest_snapshots += 1;
                     report
                         .protected_manifest_branches
-                        .extend(fork_point.dataset.manifest().branch.iter().cloned());
+                        .extend(fork_point.native_branch().map(str::to_owned));
                     record_roots(db, &fork_point.snapshot, &mut roots, &mut tables)?;
                     continue;
                 }
@@ -1974,7 +1954,7 @@ pub(crate) async fn plan_collection(
         .await?;
         report
             .protected_manifest_branches
-            .extend(pinned.dataset.manifest().branch.iter().cloned());
+            .extend(pinned.native_branch().map(str::to_owned));
         report.cost.manifest_snapshots += 1;
         record_roots(db, &pinned.snapshot, &mut roots, &mut tables)?;
     }
