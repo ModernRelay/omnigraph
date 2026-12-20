@@ -13,7 +13,7 @@ supersedes: []
 superseded_by: []
 blocked_on:
   - "Inventory: the everything-blocked run. Under a `no-promotion` cargo feature on `omnigraph-engine`, where `promote_pin` returns the blocked outcome at every call site and `cleanup_all_datasets` sets `deferred` on every graph table, run `cargo test -p omnigraph-gqt`, `cargo test -p omnigraph-engine --features failpoints,no-promotion`, the DST scenarios, and the change-feed and merge cost owners. A red test is a dependency on the linear chain unless it asserts promotion itself; those are listed separately in this RFC as deleted with the promoters."
-  - "Storage: the tracing collector with its DST oracle, two predicates over a run's inputs. Safety: for every `__manifest` version the run's `--keep` and `--older-than` policy retains on every live branch, every `staged_version` it registers opens and every path its manifest lists exists. Progress: every manifest in the published set that no retained `__manifest` version names is absent after a run with `--older-than 0`. Fixtures: a pin published then pruned by `--keep 1`; an unpublished staging left by the mutation pre-publication failpoint window; a merge whose chain has three chunks with only the tip pinned; a fork branch created after a pin, with the pin pruned on main and retained on the branch; a publication that lands between the collector's scan of a branch and its sweep; a repeat run after a pass that already reclaimed a chain tip; a crash inside a pass followed by a retry of the same run."
+  - "Storage: the tracing collector with its DST oracle, two predicates over a run's inputs. Safety: for every `__manifest` version the run's `--keep` and `--older-than` policy retains on every live branch, every `staged_version` it registers opens and every path its manifest lists exists. Progress: every manifest in the published set that no retained snapshot or active reader needs is absent after a run with `--older-than 0`. Fixtures: a pin published then pruned by `--keep 1`; an unpublished staging left by the mutation pre-publication failpoint window; a merge whose chain has three chunks with only the tip pinned; a fork branch created after a pin, with the pin pruned on main and retained on the branch; a publication that lands between the collector's scan of a branch and its sweep; a repeat run after a pass that already reclaimed a chain tip; a crash inside a pass followed by a retry of the same run."
   - "Change discovery: the replacement for the row-lineage stamp windows chosen from measured candidates, with the change-feed cost owner `tests/changes_cost.rs` and a merge cost owner still to be created, both flat against today's promoted path."
   - "Cost: `write_cost.rs` and `write_cost_s3` ceilings for a write without promotion, on a warm and on a cold handle, checked in with the thresholds under Evidence and tests."
   - "Compatibility: the format stamp, provisionally v11 until its order against ADR 0068 is decided, resolution of v10 rows under it, the refusal fence for older binaries, and the `cleanup` consumer fixture over the JSON result and `--keep` on a v10 and a v11 graph."
@@ -320,23 +320,34 @@ traces in this order:
    tag protects its version even when no graph commit published it. Graph
    snapshots are opened at their exact native branch and version, without
    resolving a recreated logical name.
+
+   In one process every handle on a graph root shares a read capture gate
+   with cleanup. Readers enter before resolving a view. They register the
+   captured table pins and native graph tree before leaving the gate. A feed
+   page holds the gate while discovering its commits. Cleanup enters
+   exclusively before capturing roots and leaves after sweeping. A managed
+   Blob reader, snapshot or scan stream can outlive the original call, so
+   its last copy releases the registration. A later cleanup can then reclaim
+   the data. Reader holds protect only available versions and grant no
+   rights to start a fork, merge or new proposal read. Previously reclaimed
+   pins in a historical view stay unavailable. Other processes must stop
+   reading before cleanup. There is no persistent reader state.
 3. **Mark.** Open each root manifest and mark every base and overlay data
    file from `referenced_lance_files()`, deletion files, index directories
    (`load_indices()`, one extra read per root) and transaction file. A Lance
    manifest lists every fragment of its version (`lance-table`,
    `Manifest.fragments`), so marking needs no chain walk.
-4. **Sweep.** For each manifest in the published set that is not a root,
-   delete first every file it references that is unmarked and that no
-   manifest outside the published set references, and then the manifest
-   itself. A member of the set the listing no longer shows was swept by an
-   earlier pass and is skipped. A pass that stops early leaves a non-root
-   manifest the next pass sweeps again, and strands no file. The swept objects include that
-   manifest's `_transactions/{read_version}-{uuid}.txn` file and the
-   `_indices/{uuid}/` directories nothing else references, both of which
-   stock cleanup used to delete. The test against manifests outside the
-   published set is bounded by caching the file set of each frozen linear
-   manifest, which cannot change. ADR 0067's reaper order, a chain's links
-   oldest first and its tip last, is unchanged.
+4. **Sweep.** At each table location first delete all selected
+   non-root manifests, with each chain's links oldest first and its tip
+   last, then the manifests of dead staging. Only then remove unmarked
+   files that no surviving version needs, including transaction files
+   and index directories. Several selected versions can reference the
+   same file, so deleting files between manifest removals is unsafe.
+   A stopped pass leaves every remaining version readable. An absent
+   manifest tells readers that the version was reclaimed. Files left
+   without a manifest follow the existing seven-day orphan rule on a
+   later run. This accepts delayed space recovery after interruption
+   without a second durable inventory.
 5. **Linear versions.** The last linear version is a permanent root. A
    linear version below it is a root while a retained graph snapshot or native
    tag pins it, and follows the same sweep rule otherwise. A linear version
@@ -851,31 +862,17 @@ New evidence, each an entry in `blocked_on`:
   three opens per pin. The merge half waits for the fork shape of Branches.
 - Cold-open cost of a detached pin against a linear pin (one direct GET by
   id against a version lookup).
-- `detached_commit_matrix.rs` and `failpoints.rs`: promotion windows
-  deleted; the windows `cleanup.sweep_pre_manifest_delete`,
-  `cleanup.sweep_between_manifests` and `cleanup.sweep_pre_file_delete`
-  added, each reached by the `cleanup` milestone recipe, and
-  `cleanup.sweep_pre_dead_manifest_delete` between the dead stagings' files
-  and their manifests, reached by its own recipe after its setup crash
-  strands an index build before its manifest commit; the reach census, the
-  hunt and the fleet schedule both
-  (`dst_dead_staging_sweep_window_is_reached_and_retried`). A window inside
-  the sweep defers its table rather than failing `cleanup`; the DST judges
-  that table's retry like a crashed cleanup's, a rerun that must finish it
-  under the collector oracle. `failpoints.rs` stops a pass at
-  `cleanup.sweep_pre_file_delete`, which deletes nothing, and at
-  `cleanup.sweep_pre_manifest_delete`, `cleanup.sweep_between_manifests`
-  and `cleanup.sweep_pre_dead_manifest_delete` with an index directory
-  already deleted; the retry reports no error, removes the remaining
-  manifests and leaves every retained root's paths present. The same three
-  fixtures run on the file backend, where Lance reports an absent index
-  directory as `NotFound`, and on S3 and Azure, where Lance lists the absent
-  prefix empty (`s3_collector_retry_converges_after_every_sweep_window` in
-  the RustFS failpoints job and
-  `azure_collector_retry_converges_after_every_sweep_window` in the Azurite
-  job). The between-manifests file fixture also reopens through
-  `open_with_io_scope`, the served `file-object-store` path; its final
-  directory removal can return `NotFound` after listing an absent prefix.
+- `detached_commit_matrix.rs` and `failpoints.rs` stop a pass before the
+  first manifest, between manifests, before deleting a dead staging and
+  before deleting files. At each window all remaining manifests must
+  still have their files. A cold historical read succeeds before removal
+  and reports `HistoricalVersionReclaimed` afterwards. Retry removes
+  remaining versions and protects young orphans. After aging the orphans,
+  another pass reclaims their data, transactions and indexes. The storage
+  fixtures also run under `s3_collector_retry_converges_after_every_sweep_window`
+  and `azure_collector_retry_converges_after_every_sweep_window`. The DST
+  recipe `dst_dead_staging_sweep_window_is_reached_and_retried` exercises
+  a dead index build. The collector oracle checks a retry after deferral.
   DST's shared-memory store lists it empty too. The active DST pin exercises
   the shared hunt constructor at seed 9/skip 0, its probe pass and the fleet
   constructor, requiring the target's own `Deferred` verdict and a clean
@@ -979,6 +976,14 @@ New evidence, each an entry in `blocked_on`:
 
 ## Decision log
 
+- 2026-12-19, read lifetime and sweep order. The roots rule now includes
+  in-process reads through their last use. This closes the gap in
+  `read+reclaim` without granting new history access. The sweep and evidence
+  sections supersede the files-first order and immediate retry guarantee
+  recorded on 2026-09-24. Hiding all selected manifests first prevents an
+  interrupted sweep from exposing a version with missing files. Orphan
+  collection can recover the space later without copying manifests.
+
 - 2026-09-21: drafted from ADR 0067 as implemented at `ed145db4`.
 - 2026-09-22: change discovery re-decided. Supersedes the sentence
   "Recommended for this RFC: the version columns, because they keep the six
@@ -1019,9 +1024,8 @@ New evidence, each an entry in `blocked_on`:
   evidence for it and the collector leaves it, as it leaves foreign
   versions. Every table version a promoting writer ever published is named,
   so the case is a maintenance commit from before registration, and its
-  files stay until a later rule. The sweep runs the files of a location
-  before its manifests and each chain's links before its tip, so a pass
-  that stops early strands nothing; `unpublished_manifests` counts the
+  files stay until a later rule. The sweep removes each chain’s links before
+  its tip. `unpublished_manifests` counts the
   stagings the run found, dead ones included, and a dead staging reclaimed
   also counts in `manifests_removed`. Pruning each branch's `__manifest`
   history remains separate: the run computes what the policy retains,

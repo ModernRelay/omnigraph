@@ -3045,6 +3045,7 @@ edge WorksAt: Human -> Company
     assert_eq!(after.dataset_path, before.dataset_path);
     assert!(after.published_dataset_version > before.published_dataset_version);
     assert!(after_snapshot.dataset("node:Person").is_none());
+    drop(before_snapshot);
     reclaim_dropped_history(&db).await;
     assert!(
         db.snapshot_at_graph_manifest_version(before_manifest_version)
@@ -3547,9 +3548,11 @@ async fn apply_schema_property_drop_is_reclaimed_by_cleanup_not_apply() {
         "before cleanup, the pre-drop snapshot must still read the dropped 'age' values"
     );
 
-    // After `cleanup --keep 1` the pre-drop manifest version is no longer
-    // retained, so its table version is reclaimed and the snapshot's
-    // entry points at a version that no longer opens.
+    // The policy cannot reclaim an active historical read. Once every
+    // reader is gone, the same policy must reclaim the old version.
+    reclaim_dropped_history(&db).await;
+    assert!(pre_drop.open_dataset("node:Person").await.is_ok());
+    drop((scanner, pre_drop_ds, pre_drop));
     reclaim_dropped_history(&db).await;
     let pre_drop = db
         .snapshot_at_graph_manifest_version(before_version)
@@ -3557,9 +3560,16 @@ async fn apply_schema_property_drop_is_reclaimed_by_cleanup_not_apply() {
         .unwrap();
     let open_result = pre_drop.open_dataset("node:Person").await;
     assert!(
-        open_result.is_err(),
-        "after the drop + cleanup, pre-drop snapshot.open_dataset() must fail (prior version was reclaimed); got {open_result:?}",
+        matches!(
+            open_result,
+            Err(OmniError::HistoricalVersionReclaimed { .. })
+        ),
+        "the pre-drop Person version was reclaimed, got {open_result:?}",
     );
+    // A new historical view of a surviving table cannot resurrect an
+    // already missing pin or cause the next cleanup to report corruption.
+    reclaim_dropped_history(&db).await;
+    assert!(pre_drop.open_dataset("node:Company").await.is_ok());
 }
 
 // Schema apply records index intent but

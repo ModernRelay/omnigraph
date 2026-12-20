@@ -68,12 +68,15 @@ five more changes like this one?**
    remains. There is no side record to classify. The collector holds two properties
    on every run: safety, that every pin of every retained `__manifest`
    version on every live branch still opens and every path its manifest
-   lists still exists after the run; and progress, that a table version no
-   retained `__manifest` version names is gone after a run that retains
-   nothing else, except unpublished staging whose recorded publication
+   lists still exists after the run. Cleanup also protects the available pins
+   of reads admitted in this process through the last use of the captured view.
+   For progress, a table version no retained snapshot or active reader needs
+   is gone after a run that retains nothing else, except unpublished staging whose recorded publication
    authority is still current at the run's cut, which a write in flight may
-   yet publish. A staged file that no manifest names yet is the one effect
-   reclaimed by age: once the store dates it more than the unverified-object
+   yet publish. Cleanup removes all selected manifests of one location before
+   any of their files. Files left without a manifest by a stopped sweep follow
+   the same age rule as uncommitted files. Both become eligible when the store
+   dates them more than the unverified-object
    age before the store time the run read ahead of listing the table's
    manifests. Age alone still never makes a publishable effect unreachable: a
    write proves, after its detached commit lands and before it publishes,

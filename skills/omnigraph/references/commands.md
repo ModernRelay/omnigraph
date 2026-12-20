@@ -405,7 +405,10 @@ merge bases and natively tagged snapshots are always retained. `--keep` alone
 reads only the commits it keeps and the merge bases, so an unreadable commit it
 drops does not stop it; `--older-than` reads every other commit's time and
 stops on one it cannot read. Without `--confirm`, cleanup only echoes the
-policy and exits 0 without listing candidates. Cleanup reclaims retired graph
+policy and exits 0 without listing candidates. Stop readers in other processes before cleanup.
+Embedded cleanup protects active reads on the same root in its process.
+An interrupted sweep can leave files until a later run finds them more than
+seven days old. Cleanup reclaims retired graph
 branches' refs and trees once nothing needs them. It preserves independent
 native table branches and the files they borrow. Branch deletion and
 `optimize` leave this reclamation to `cleanup`. On a cluster

@@ -432,8 +432,7 @@ async fn list_dated(
 }
 
 decide_seam! {
-    /// Before the first manifest of a table's sweep is deleted (recorded, on
-    /// the report-only path).
+    /// Before the first delete in a table's sweep.
     pub static CLEANUP_SWEEP_PRE_MANIFEST_DELETE = ("cleanup.sweep_pre_manifest_delete", Unreachable, [Fail]);
 }
 
@@ -443,14 +442,12 @@ decide_seam! {
 }
 
 decide_seam! {
-    /// Before the files a table's sweep frees are deleted (recorded, on the
-    /// report-only path).
+    /// After the last manifest deletion and before any file deletion.
     pub static CLEANUP_SWEEP_PRE_FILE_DELETE = ("cleanup.sweep_pre_file_delete", Unreachable, [Fail]);
 }
 
 decide_seam! {
-    /// After the files only a table's dead stagings reference are deleted and
-    /// before the first of their manifests is.
+    /// After the published manifests and before the first dead staging.
     pub static CLEANUP_SWEEP_PRE_DEAD_MANIFEST_DELETE = ("cleanup.sweep_pre_dead_manifest_delete", Unreachable, [Fail]);
 }
 
@@ -701,10 +698,11 @@ pub struct SweepStats {
     pub unpublished_removed: u64,
 }
 
-/// Perform one location's plan into `stats`: the freed files, then the
-/// published manifests oldest first, then the dead stagings' files and
-/// manifests, then the orphans. A plan that did not finish is refused; an
-/// error leaves `stats` at what was deleted before it.
+/// Delete every swept manifest before any of their files. Multiple versions
+/// may share a file, so interleaving the deletes could leave a visible
+/// version pointing at missing data. Delete chain links before their tips
+/// so a retry can discover the remaining links. Unreferenced files left by
+/// an interruption are subject to the usual orphan age on the next pass.
 pub(crate) async fn sweep_table(
     db: &Omnigraph,
     plan: &TableCollectionPlan,
@@ -733,9 +731,6 @@ pub(crate) async fn sweep_table(
         .map_err(OmniError::storage)?;
     let naming = dataset.manifest_location().naming_scheme;
     let base = location_base(dataset);
-    fail(&CLEANUP_SWEEP_PRE_FILE_DELETE)?;
-    stats.bytes_removed +=
-        delete_paths(&store, &base, &plan.sweep_paths, &plan.listed_sizes).await?;
     fail(&CLEANUP_SWEEP_PRE_MANIFEST_DELETE)?;
     for (index, version) in plan.would_remove().iter().enumerate() {
         if index > 0 {
@@ -748,8 +743,6 @@ pub(crate) async fn sweep_table(
     }
     let dead = plan.dead_stagings();
     if !dead.is_empty() {
-        stats.bytes_removed +=
-            delete_paths(&store, &base, &plan.dead_paths, &plan.listed_sizes).await?;
         fail(&CLEANUP_SWEEP_PRE_DEAD_MANIFEST_DELETE)?;
     }
     for version in dead {
@@ -759,8 +752,10 @@ pub(crate) async fn sweep_table(
         stats.manifests_removed += 1;
         stats.unpublished_removed += 1;
     }
-    stats.bytes_removed +=
-        delete_paths(&store, &base, &plan.orphan_paths, &plan.listed_sizes).await?;
+    fail(&CLEANUP_SWEEP_PRE_FILE_DELETE)?;
+    for paths in [&plan.sweep_paths, &plan.dead_paths, &plan.orphan_paths] {
+        stats.bytes_removed += delete_paths(&store, &base, paths, &plan.listed_sizes).await?;
+    }
     Ok(())
 }
 
@@ -775,10 +770,8 @@ fn location_base(dataset: &lance::Dataset) -> object_store::path::Path {
 /// Delete the location-relative `paths` (never an inherited `base:` file),
 /// an `_indices/<uuid>` entry as a directory; returns the bytes freed, a
 /// file at the size the plan's listing gave (`sizes`), with a file an
-/// earlier pass already removed counting nothing. A pass
-/// that stops between these files and their manifest plans the manifest
-/// again, so an absent index directory is already deleted, not an error
-/// (the local store reports one as `NotFound`; object stores list it empty).
+/// earlier pass already removed counting nothing. The local store reports
+/// an absent index directory as `NotFound`; object stores list it empty.
 async fn delete_paths(
     store: &lance::io::ObjectStore,
     base: &object_store::path::Path,
@@ -813,9 +806,8 @@ async fn delete_paths(
 
 /// Delete `files` through one delete stream of the table's store, which S3
 /// sends as `DeleteObjects` requests of up to 1,000 keys and other stores
-/// delete concurrently, in no order: these files belong only to manifests
-/// the sweep removes after them, so any subset a stopped pass leaves is
-/// planned again. Returns the bytes of the files the store reported removed,
+/// delete concurrently. No visible manifest still needs any of these files.
+/// Returns the bytes of the files the store reported removed,
 /// at each file's `(path, size)`. An absent file counts nothing only on a
 /// store that reports it absent: S3 `DeleteObjects` and the read-through
 /// store report it removed, so its listed size counts.
@@ -1986,6 +1978,15 @@ pub(crate) async fn plan_collection(
         report.cost.manifest_snapshots += 1;
         record_roots(db, &pinned.snapshot, &mut roots, &mut tables)?;
     }
+    // Active reads affect only physical reachability. Never feed these
+    // coordinates into release floors, merge eligibility or tag lifetimes.
+    let mut readers = PinRoots::new();
+    for snapshot in db.write_queue.active_reads() {
+        report
+            .protected_manifest_branches
+            .extend(snapshot.native_branch().map(str::to_owned));
+        record_roots(db, &snapshot, &mut readers, &mut tables)?;
+    }
     fail(&CLEANUP_COLLECTOR_POST_SNAPSHOT)?;
 
     for (location, (table_key, full_path, table_branch)) in tables {
@@ -2002,6 +2003,7 @@ pub(crate) async fn plan_collection(
             table_branch.as_deref(),
             &table_rows,
             roots.remove(&location).unwrap_or_default(),
+            readers.remove(&location).unwrap_or_default(),
             &mut views,
             &registry,
             &mut table_tags,
@@ -2129,6 +2131,7 @@ async fn trace_table(
     table_branch: Option<&str>,
     rows: &[DatasetEntry],
     mut pins: TablePins,
+    readers: TablePins,
     views: &mut [BranchView],
     registry: &CollectorBranch,
     table_tags: &mut HashMap<String, TableTagInventory>,
@@ -2166,6 +2169,18 @@ async fn trace_table(
         .filter_map(|entry| entry.version_metadata.last_linear_version())
         .max();
     resolve_roots(plan, &pins);
+    // A historical read can use one surviving table even when another
+    // pin was reclaimed in a previous run. Missing durable roots above
+    // are still an error. Protect every reader pin that is still present.
+    for (version, uuid) in readers.detached {
+        if present.contains_key(&version) {
+            pins.check_transaction(version, &uuid)?;
+            pins.detached.insert(version, uuid);
+            plan.roots.insert(version);
+        }
+    }
+    plan.linear_roots
+        .extend(readers.linear.intersection(&linear_present));
     // Historical registrations prove which manifests are ours to sweep.
     // Only the retained registrations above are roots.
     for row in rows {
@@ -3343,6 +3358,9 @@ mod borrowed_origin_tests {
             })
             .collect();
         assert!(!company_old.is_empty());
+        // Leave the native fork as the only borrower. An SDK snapshot
+        // would also keep the unrelated table version alive.
+        drop(company_snapshot);
         load_company(&db, "unrelated-current").await;
         load_person(&db, "main-current", 99).await;
         db.ensure_indices_as(None).await.unwrap();
@@ -3376,7 +3394,7 @@ mod borrowed_origin_tests {
                 "unrelated garbage survived: {path}"
             );
         }
-        drop((db, source, company, company_snapshot));
+        drop((db, source, company));
         let reopened = Omnigraph::open(uri).await.unwrap();
         let snapshot = reopened
             .snapshot_of(ReadTarget::branch("legacy"))
@@ -4075,6 +4093,8 @@ mod native_table_tag_tests {
         } else {
             source.clone()
         };
+        // Test the tag alone, without an active reader of the old version.
+        drop(snapshot);
         let version = tagged.version().version;
         let native_branch = tagged.manifest().branch.clone();
         let manifest_path = tagged.manifest_location().path.clone();

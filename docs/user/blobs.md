@@ -298,9 +298,9 @@ separately; see [Optimize](operations/maintenance.md#optimize).
 ## Lifecycle
 
 Blob readers stay pinned to the snapshot selected when they were opened. They
-never switch to newer bytes when a branch advances. Branch deletion and
-destructive cleanup can remove storage needed by a long-running reader; quiesce
-those readers first when they must finish reliably.
+never switch to newer bytes when a branch advances. Embedded cleanup on the same
+graph protects managed bytes until the last reader and snapshot in that
+process release them. Stop readers in other processes before cleanup.
 
 Historical reads are fail-closed. Type renames remain addressable through the
 current type name, but a historical property rename, drop/re-add, or branch
