@@ -801,7 +801,6 @@ mod tests {
         let cases: &[(&[&str], bool)] = &[
             (&["mutate", "-e", "q"], true),
             (&["load", "--data", "d.jsonl", "--mode", "insert"], true),
-            (&["rebuild-full-text-indexes"], true),
             (&["index", "build"], true),
             (&["index", "rebuild", "--kind", "full-text"], true),
             (&["access"], true),

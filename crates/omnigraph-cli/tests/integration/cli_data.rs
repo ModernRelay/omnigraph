@@ -1899,14 +1899,18 @@ fn index_rebuild_json_noops_without_full_text_properties_issue_840() {
     assert_eq!(rebuilt["graph_commit_id"], Value::Null);
     assert_eq!(rebuilt["rebuilt_indexes"], serde_json::json!([]));
     assert_eq!(rebuilt["warnings"], serde_json::json!([]));
-    let retired = output_failure(
-        cli()
-            .arg("rebuild-full-text-indexes")
-            .arg("--target")
-            .arg(&graph),
-    );
-    assert_eq!(retired.status.code(), Some(64));
-    assert!(retired.stdout.is_empty());
+    for actor in [&[][..], &["--as", "act-writer"]] {
+        let retired = output_failure(
+            cli()
+                .arg("rebuild-full-text-indexes")
+                .arg("--target")
+                .arg(&graph)
+                .args(actor),
+        );
+        assert_eq!(retired.status.code(), Some(64));
+        assert!(retired.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&retired.stderr).contains("unrecognized subcommand"));
+    }
     let human_output = output_success(
         cli()
             .args(["index", "rebuild", "--kind", "full-text", "--target"])

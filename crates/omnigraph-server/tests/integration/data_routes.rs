@@ -7400,8 +7400,11 @@ node Doc {
 "#;
     const EMBED_QUERY: &str = r#"
 query vector_search_string($q: String) {
-    match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, $q, k: 3) as $distance }
-    return { $d.slug, $d.title }
+    match {
+        let $pop = { match { $d: Doc } return { $d, $d.title as $label } },
+        from nearest($pop, $d.embedding, $q, k: 3) as $distance
+    }
+    return { $d.slug, $d.title, $label }
     order { $distance }
     limit 3
 }
@@ -7457,6 +7460,7 @@ query vector_search_string($q: String) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["row_count"], 3);
     assert_eq!(body["rows"][0]["d.slug"], "alpha-doc");
+    assert_eq!(body["rows"][0]["label"], "alpha guide");
     // The ranking carries no trace of the text it embedded, and no column
     // returns the distance. Three unindexed rows are scored flat.
     assert_eq!(
@@ -7479,9 +7483,13 @@ async fn query_envelope_reports_its_ranking() {
     const SCHEMA: &str = "node Doc {\n    slug: String @key\n    title: String @index\n}\n";
     const QUERIES: &str = r#"
 query fused($a: String) {
-    match { let $all = { match { $d: Doc } return { $d } }, from bm25($all, $d.title, $a) as $score }
+    match {
+        let $all = { match { $d: Doc } return { $d, $d.slug as $original } },
+        from bm25($all, $d.title, $a) as $score
+    }
     return {
         $d.slug,
+        $original,
         $score as $fused,
         $score as $again
     }
@@ -7521,6 +7529,12 @@ query unranked() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert!(row["d.slug"].is_string());
+        assert_eq!(row["original"], row["d.slug"]);
+    }
     assert_eq!(
         body["ranking"],
         json!({
