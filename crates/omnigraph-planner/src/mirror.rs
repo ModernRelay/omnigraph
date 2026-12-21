@@ -23,7 +23,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::aggregate::AggregateSpec;
 use crate::bound::{BoundPlan, ValueTable};
-use crate::cost::{AccessPath, AntiJoinStrategy, ExpandMode, ExpandPolicy, ValidateRemoval};
+use crate::cost::{
+    AccessPath, AntiJoinStrategy, EstimateRecord, ExpandMode, ExpandPolicy, ValidateRemoval,
+};
 use crate::error::PlanError;
 use crate::logical::{
     ColumnRef, CsvSourceSpec, DeltaSourceSpec, FragmentWriteSpec, GqFilter, KeyJoinKind, Predicate,
@@ -2257,6 +2259,7 @@ pub struct PropertiesMirror {
     pub work_bytes: Estimate,
     pub retained_limit: Option<u64>,
     pub sources: Vec<StatisticSourceMirror>,
+    pub estimate: Option<EstimateRecord>,
 }
 
 impl From<&Properties> for PropertiesMirror {
@@ -2281,6 +2284,7 @@ impl From<&Properties> for PropertiesMirror {
                 .iter()
                 .map(StatisticSourceMirror::from)
                 .collect(),
+            estimate: properties.estimate.clone(),
         }
     }
 }
@@ -2308,6 +2312,7 @@ impl TryFrom<PropertiesMirror> for Properties {
                 .into_iter()
                 .map(StatisticSource::from)
                 .collect(),
+            estimate: mirror.estimate,
         })
     }
 }

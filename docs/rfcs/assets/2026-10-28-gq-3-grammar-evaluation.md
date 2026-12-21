@@ -310,7 +310,7 @@ Comparators:
 
 **Verdict.** Keep, and this is GQ's clearest advantage over the graph
 incumbents. The declared-parameter list with nullability is the feature that
-makes stored queries into typed tools (RFC 0003, MCP) and makes #1191
+makes stored queries into typed tools (ADR 0003, MCP) and makes #1191
 (codegen) straightforward. The one typing wart is that `limit` takes an
 integer *literal* only, so page size cannot be a parameter (2.9).
 
@@ -2821,7 +2821,7 @@ that drove it.
 | R7 | Speculation as a first-class mode: fork, propose, roll back, merge, with isolation of background rewrites | agent-first paper (20× branches, 50× rollbacks, "roll back all but one"), sleep-time compute |
 | R8 | Declared cost and accuracy per query; explicit, never silent, partial answers | Palimpzest, LOTUS, agent-first "satisfice", invariant 11 |
 | R9 | Growth by declaration, not grammar: views, functions, interfaces, annotations; editions for the rare break | Felleisen, Steele, LogicBlox, Froid; Elasticsearch's second language as the counterexample |
-| R10 | One language for schema, derived relations, reads, writes, control and introspection | RFC 0055's wider direction, Berkeley's "holistic source of truth", Datomic's schema-as-data |
+| R10 | One language for schema, derived relations, reads, writes, control and introspection | ADR 0055's wider direction, Berkeley's "holistic source of truth", Datomic's schema-as-data |
 
 ### 9.2 What stays exactly as it is
 
@@ -3113,14 +3113,14 @@ typed-IR equality.
 
 ## 10. The repository's RFCs: what to adopt, what to change, what is missing
 
-Read for this section, in full or in their design sections: RFC 0047 (search
+Read for this section, in full or in their design sections: ADR 0047 (search
 plan truth, merged, in progress), RFC 0048 (search contracts, PR #793), the
 analyzed lexical search RFC (PR #792), the shared expression model and its
-operator-vocabulary amendment (PR #805), typed edge alternation, RFC 0055
+operator-vocabulary amendment (PR #805), typed edge alternation, ADR 0055
 (branch statements) and RFC 0056 (one language, PR #670), the engine
-catalogue, session settings, compatibility surfaces, bulk load as a plan, RFC
-0041 and RFC 0003 (stored queries, MCP), RFC 0045 (GQT), RFC 0043, 0046 and
-the index-facts and incremental-reconciliation RFCs (PR #1156), RFC 0012 and
+catalogue, session settings, compatibility surfaces, bulk load as a plan, ADR
+0041 and ADR 0003 (stored queries, MCP), ADR 0045 (GQT), ADR 0043, 0046 and
+the index-facts and incremental-reconciliation RFCs (PR #1156), ADR 0012 and
 0015 (embeddings), the polymorphic types RFC with its integer-identity
 dependency (PR #884), schema namespaces (PR #1015), GQP query contracts (PR
 #1197), actor views (PR #951) and branch operations v2 (PR #677). The
@@ -3130,7 +3130,7 @@ decision no RFC makes.
 
 ### 10.1 Search: 0047, 0048, the lexical RFC, and the index RFCs
 
-**RFC 0047, search plan validation and result guarantees. Adopt, nearly
+**ADR 0047, search plan validation and result guarantees. Adopt, nearly
 whole.** Its seven items are the correctness contracts §4.2 keeps: the
 four-field diagnostic with frozen codes and machine-applicable suggestions
 (now shipped and measured), `T27` and `FullTextIndexRequired` (no silent
@@ -3217,18 +3217,18 @@ declared on the interface property". Second, the RFC retires `search`,
 language major"; that is exactly the migration an edition pragma (§7.7)
 exists for, and the RFC should name it rather than a boot-time quarantine.
 
-**RFC 0043, 0046, index facts as planner input, incremental reconciliation
+**ADR 0043, 0046, index facts as planner input, incremental reconciliation
 (PR #1156). Adopt.** These are the engine's side of "indexes are derived":
 analyzer certificates bound to artifacts, a read-only index status surface
 that observes and never builds, access paths decided from pinned index facts
 and stated in the plan, and appended-row segments with a Lance 13 fence for
 moved rows. The language consequence they share is already in §9: coverage is
-a planning fact the envelope reports, never a semantics. One request: RFC
+a planning fact the envelope reports, never a semantics. One request: ADR
 0046's `index status` should be a catalogue type (`@Index` with `state`,
 `coverage`, `reason`) rather than a verb, so an agent asks it in GQ with the
 rest.
 
-**RFC 0012 and 0015, embeddings. Adopt; make the lag visible.** Provider-
+**ADR 0012 and 0015, embeddings. Adopt; make the lag visible.** Provider-
 independent configuration with the embedding identity recorded in the schema
 and a typed refusal of a mismatched query space is the right contract. 0015's
 decision that an embedding is derived state materialised by a reconciler, not
@@ -3270,7 +3270,7 @@ every member pin: this RFC is the model every later kernel operator in §7.7
 tier 3 should follow, and §9.8's "unbounded recursion only with a declared
 work budget and a typed `exhausted` outcome" is its rule generalised.
 
-**RFC 0055 and RFC 0056, branch statements and one language. Adopt the
+**ADR 0055 and RFC 0056, branch statements and one language. Adopt the
 direction; change two rules.** Every operation as a GQ statement, classified
 by the compiler and entering through the door its classification names, is
 the one-language requirement (R10) and the reason the GQT corpus can test
@@ -3281,7 +3281,7 @@ declarations typed `$branch`/`$commit` parameters instead. Second, 0056's
 raw block `$$ … $$` for inline payloads is fine for schema text, but a load's
 rows belong in a typed `load` statement with a source, as the shipped `load
 csv` already does; the one-language RFC predates that statement and should
-cite it. Its maintenance-as-job decision (RFC 0011 Decision 11) and the new
+cite it. Its maintenance-as-job decision (ADR 0011 Decision 11) and the new
 `maintain` Cedar action are right and overdue.
 
 **Engine catalogue. Adopt; extend to the schema.** Registry-derived `@` types
@@ -3303,10 +3303,10 @@ grammars coexist. The lexical, operator-vocabulary and polymorphism RFCs each
 schedule a "GQ language major"; without an edition pragma each is a boot-time
 quarantine of every graph with a stored query that used the old spelling.
 
-**Bulk load as a query plan, RFC 0041 and RFC 0003, RFC 0045. Adopt.** A load
+**Bulk load as a query plan, ADR 0041 and ADR 0003, ADR 0045. Adopt.** A load
 with an `explain`able plan is the right shape; stored queries as typed tools
 with `@description`/`@instruction` projected through MCP are the agent door
-§8.2 wants; and RFC 0045's amendment making "agent experience … the format's
+§8.2 wants; and ADR 0045's amendment making "agent experience … the format's
 design priority" is the right ordering. The one gap in 0041/0003 is the one
 §2.13 names: a stored query is callable, not bindable; views are the missing
 declaration kind.
@@ -3431,7 +3431,7 @@ kind in the one GQ file (§9.4), sharing the grammar, type checker and
 registry, which the RFC's own "GQ language family" phrasing almost says. Second,
 its initial fragment ("one concrete node binding"; no traversals, blocks,
 negation or search) is too small for a graph: the planner's requirements
-(RFC 0047) already retain every predicate, traversal and block, so guard
+(ADR 0047) already retain every predicate, traversal and block, so guard
 preservation can be checked over the kernel, not a sub-fragment; the fragment
 should be the kernel minus retrieval. Third, its row scope is a guard the
 author must write (`$ticket.tenant_id = $auth.tenant_id`) and the checker must
@@ -3872,7 +3872,7 @@ of that". What it costs:
    orders statements *inside* a `match`, not stages. GQ's one shape
    (`match → retrieve → return → having → order → limit`) is the shape the
    planner reorders freely under a declared result; that is what plan truth
-   and the replay contract (§2.17, RFC 0047) rest on. A stage pipeline moves
+   and the replay contract (§2.17, ADR 0047) rest on. A stage pipeline moves
    the planner's job into the author's hands, which is the SQL `WITH` trade
    GQ refused in §4.4.
 2. **Rows multiply.** A stage's output is its input "augmented": two input
@@ -3923,7 +3923,7 @@ own documentation states as behaviour.
   set and one spelling per meaning (§14) are the answers.
 - **Retries beat first-try accuracy, and visible errors beat silent ones.**
   TypeDB's 24.8% to 92% with a skill plus four retries, and 23% visible versus
-  2% silent wrong, are the same shape as §8.3 and RFC 0047's 45-of-45 with
+  2% silent wrong, are the same shape as §8.3 and ADR 0047's 45-of-45 with
   8 refusals: optimise the diagnostic and the loop, and spend the prior on
   the few spellings that matter.
 - **Annotations as documentation for agents.** `@doc` and `@meta` on types,
@@ -4040,7 +4040,7 @@ one-spelling test of §14 reversed that on 2026-10-30. Four rules remain.
    `$a -subsidiaryOf-> $b`. It is a decoration on the one spelling, and its
    two justifications did not survive: `$p worksAt $c` reads in
    source-to-target order as a sentence does, and the only in-context
-   measurement GQ has is on the triple (RFC 0047: 45 of 45 correct, 8 of 45
+   measurement GQ has is on the triple (ADR 0047: 45 of 45 correct, 8 of 45
    first attempts refused, all for a missing `()`; it reports no direction
    result) while CypherBench shows the arrow form does not prevent reversals
    (9 of 55 gpt-4o error marks). Dropping it also removes the break's
@@ -4191,7 +4191,7 @@ keywords, GQL's wrong-arrow behaviour, CyDRA's categories).
 Omnigraph, at `ea895066`: `crates/omnigraph-compiler/src/query/query.pest`,
 `src/schema/schema.pest`, `src/query/codes.rs`; `docs/user/queries/*`,
 `docs/user/schema/index.md`, `docs/user/search/*`, `docs/user/mutations/*`,
-`docs/user/branching/index.md`; RFCs 0041, 0045, 0047, 0055,
+`docs/user/branching/index.md`; ADRs 0041, 0045, 0047, 0055,
 2026-09-14 (compatibility surfaces), 2026-09-16 (session settings),
 2026-09-24 (shared expression model), 2026-09-30 (typed edge alternation),
 2026-10-15 (bulk load), 2026-10-16 (engine catalogue); `docs/dev/execution.md`,

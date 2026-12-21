@@ -5,9 +5,9 @@
 //! that engine-layer enforcement works for embedded callers and CLI
 //! direct-engine writes, not just server requests.
 //!
-//! The same `enforce()` call guards `apply_schema_as` and the other six
+//! The same `enforce()` call guards `apply_schema_as` and the other
 //! writers — `mutate_as`, `load_as`,
-//! `ingest_as`, `branch_create_as` / `branch_create_from_as`,
+//! `branch_create_as` / `branch_create_from_as`,
 //! `branch_delete_as`, `branch_merge_as`. The maintenance entry points —
 //! `optimize_as`, `ensure_indices_as` / `ensure_indices_on_as`,
 //! `rebuild_full_text_indices_on_as` (`maintain`) and `cleanup_as`
@@ -18,6 +18,7 @@
 //! actor — and both together pin the action × scope shape to match the
 //! HTTP-layer authorize_request convention so engine and HTTP fire the
 //! same Cedar decision.
+#![recursion_limit = "512"]
 
 mod helpers;
 
@@ -119,7 +120,7 @@ async fn init_with_policy_and_feature_branch(
 // — reuse it rather than redefining one here, so this test exercises the
 // same surface the engine integration tests do.
 
-/// One JSONL record for `load_as` / `ingest_as` exercises.
+/// One JSONL record for `load_as` exercises.
 const ONE_PERSON_JSONL: &str = r#"{"type": "Person", "data": {"name": "Eve"}}"#;
 
 /// Every directory and file under `root`, with file bytes: what a refused
@@ -664,41 +665,6 @@ async fn load_file_as_allows_when_policy_permits_actor() {
     )
     .await
     .expect("act-allowed should be able to load_file_as on main");
-}
-
-#[tokio::test]
-#[allow(deprecated)]
-async fn ingest_as_denies_when_policy_rejects_actor() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, _engine) = init_with_policy(&dir).await;
-
-    let result = db
-        .ingest_as(
-            "main",
-            Some("main"),
-            ONE_PERSON_JSONL,
-            LoadMode::Replace,
-            Some("act-denied"),
-        )
-        .await;
-    assert_denied(result, "ingest_as");
-}
-
-#[tokio::test]
-#[allow(deprecated)]
-async fn ingest_as_allows_when_policy_permits_actor() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, _engine) = init_with_policy(&dir).await;
-
-    db.ingest_as(
-        "main",
-        Some("main"),
-        ONE_PERSON_JSONL,
-        LoadMode::Replace,
-        Some("act-allowed"),
-    )
-    .await
-    .expect("act-allowed should be able to ingest on main");
 }
 
 #[tokio::test]

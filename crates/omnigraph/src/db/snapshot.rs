@@ -9,6 +9,7 @@ use lance::datatypes::{BlobHandling, Schema as LanceSchema};
 use lance_table::format::IndexMetadata;
 use omnigraph_compiler::catalog::Catalog;
 
+use super::write_queue::{ReadCapture, ReadPin};
 use crate::db::DatasetEntry;
 use crate::db::schema_state::SchemaContractIdentity;
 use crate::error::Result;
@@ -19,7 +20,8 @@ use crate::error::Result;
 /// Snapshot to guarantee cross-type consistency.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    inner: omnigraph_catalog::Snapshot,
+    inner: Arc<omnigraph_catalog::Snapshot>,
+    pin: Option<Arc<ReadPin>>,
     /// Opened through a branch incarnation that was already retired, by its
     /// exact commit, while a live branch retained the commit.
     retired_incarnation: bool,
@@ -49,6 +51,7 @@ const HIDDEN_LIFETIME_PREFIX: &str = "\u{1f}omnigraph_hidden_lifetime_";
 #[derive(Debug, Clone)]
 pub struct SnapshotDataset {
     inner: omnigraph_catalog::SnapshotDataset,
+    pin: Option<Arc<ReadPin>>,
 }
 
 /// Read-only scan builder for a [`SnapshotDataset`].
@@ -59,13 +62,10 @@ pub struct SnapshotDataset {
 /// writable handle and bypass graph publication.
 pub struct SnapshotScanner {
     inner: omnigraph_catalog::SnapshotScanner,
+    pin: Option<Arc<ReadPin>>,
 }
 
 impl SnapshotScanner {
-    pub(crate) fn wrap(inner: omnigraph_catalog::SnapshotScanner) -> Self {
-        Self { inner }
-    }
-
     /// Select the output columns.
     pub fn project<T: AsRef<str>>(&mut self, columns: &[T]) -> Result<&mut Self> {
         self.inner.project(columns)?;
@@ -131,18 +131,33 @@ impl SnapshotScanner {
 
     /// Execute the configured read without exposing its physical plan.
     pub async fn try_into_stream(&self) -> Result<DatasetRecordBatchStream> {
-        self.inner.try_into_stream().await
+        use datafusion::physical_plan::{
+            SendableRecordBatchStream, stream::RecordBatchStreamAdapter,
+        };
+        use futures::StreamExt;
+        let stream = self.inner.try_into_stream().await?;
+        let Some(pin) = self.pin.clone() else {
+            return Ok(stream);
+        };
+        // A stream may be polled after both scanner and snapshot have gone.
+        let stream: SendableRecordBatchStream = stream.into();
+        let schema = stream.schema();
+        let pinned = stream.inspect(move |_| {
+            let _ = &pin;
+        });
+        Ok(DatasetRecordBatchStream::new(Box::pin(
+            RecordBatchStreamAdapter::new(schema, pinned),
+        )))
     }
 }
 
 impl SnapshotDataset {
-    pub(crate) fn wrap(inner: omnigraph_catalog::SnapshotDataset) -> Self {
-        Self { inner }
-    }
-
     /// Build a read-only scanner over this pinned dataset version.
     pub fn scan(&self) -> SnapshotScanner {
-        SnapshotScanner::wrap(self.inner.scan())
+        SnapshotScanner {
+            inner: self.inner.scan(),
+            pin: self.pin.clone(),
+        }
     }
 
     /// Count physical rows in this pinned dataset version, optionally with a filter.
@@ -268,10 +283,19 @@ impl Snapshot {
 
     pub(crate) fn wrap(inner: omnigraph_catalog::Snapshot) -> Self {
         Self {
-            inner,
+            inner: Arc::new(inner),
+            pin: None,
             retired_incarnation: false,
             property_views: None,
         }
+    }
+
+    pub(crate) fn protect(&mut self, capture: &ReadCapture) {
+        self.pin = Some(capture.pin(&self.inner));
+    }
+
+    pub(crate) fn read_pin(&self) -> Option<Arc<ReadPin>> {
+        self.pin.clone()
     }
 
     /// Mark this view as opened through an already retired incarnation. Its
@@ -288,7 +312,7 @@ impl Snapshot {
 
     #[cfg(test)]
     pub(crate) fn raw_mut(&mut self) -> &mut omnigraph_catalog::Snapshot {
-        &mut self.inner
+        Arc::make_mut(&mut self.inner)
     }
 
     /// Load the contract at this snapshot's captured native branch and version.
@@ -351,7 +375,7 @@ impl Snapshot {
         catalog: &Catalog,
         live: &Snapshot,
     ) -> Result<()> {
-        self.inner.bind_catalog_aliases(catalog, &live.inner)
+        Arc::make_mut(&mut self.inner).bind_catalog_aliases(catalog, &live.inner)
     }
 
     /// Whether the accepted contract was published with the version this view
@@ -367,7 +391,10 @@ impl Snapshot {
         self.inner
             .open_dataset(type_key)
             .await
-            .map(SnapshotDataset::wrap)
+            .map(|inner| SnapshotDataset {
+                inner,
+                pin: self.pin.clone(),
+            })
     }
 
     pub(crate) async fn open_lance_dataset(&self, type_key: &str) -> Result<Dataset> {
@@ -405,7 +432,7 @@ impl Snapshot {
     }
 
     pub(crate) fn set_read_caches(&mut self, caches: omnigraph_catalog::SnapshotReadCaches) {
-        self.inner.set_read_caches(caches);
+        Arc::make_mut(&mut self.inner).set_read_caches(caches);
     }
 
     pub fn graph_manifest_version(&self) -> u64 {

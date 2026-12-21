@@ -211,7 +211,7 @@ pub async fn open_pinned_dataset_for_test(
         .unwrap()
 }
 
-/// Whether a Lance version number is a detached version (RFC 0067).
+/// Whether a Lance version number is a detached version (ADR 0067).
 pub fn is_detached_version(version: u64) -> bool {
     version & lance_table::format::DETACHED_VERSION_MASK != 0
 }

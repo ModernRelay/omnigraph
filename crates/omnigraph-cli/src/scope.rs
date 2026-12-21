@@ -378,7 +378,6 @@ pub(crate) fn command_write_scope(command: &Command) -> Option<WriteScope<'_>> {
             // A read of index state names no write scope.
             IndexCommand::Status(_) => None,
         },
-        Command::RebuildFullTextIndexes(args) => Some(WriteScope::Branch(&args.branch)),
         Command::Init(_)
         | Command::Schema {
             command: SchemaCommand::Apply { .. },
@@ -718,7 +717,6 @@ defaults: {target: local, profile: work}
                 "1",
                 "--confirm",
             ],
-            vec!["rebuild-full-text-indexes", "--graph", "knowledge"],
         ] {
             let mut args = args;
             args.extend(["--target", root]);

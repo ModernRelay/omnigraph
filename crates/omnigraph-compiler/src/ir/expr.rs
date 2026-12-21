@@ -559,7 +559,15 @@ impl IRExpr {
                 | Self::Literal(_, _)
                 | Self::AliasRef(_, _) => {}
                 Self::Nearest { query, .. } => pending.push(query),
-                Self::Aggregate { arg, fraction, .. } => {
+                Self::Aggregate {
+                    func,
+                    arg,
+                    fraction,
+                    ..
+                } => {
+                    if func.reduction_can_fail(arg.ty()) {
+                        return true;
+                    }
                     pending.push(arg);
                     pending.extend(fraction.as_deref());
                 }

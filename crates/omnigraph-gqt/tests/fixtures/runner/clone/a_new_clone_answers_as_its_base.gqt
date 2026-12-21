@@ -1,5 +1,5 @@
 # issue: none
-# notes: A new clone answers as its base does (the graph shallow clone RFC, What a caller observes). Run with --store <clone root> --base <base>; the base holds alice on main and dave on its branch feature.
+# notes: A new clone answers as its base does (the graph shallow clone ADR). Run with --store <clone root> --base <base>; the base holds alice on main and dave on its branch feature.
 --- runner
 timeout_ms: 10000
 environments:

@@ -691,7 +691,7 @@ pub struct ShowStep {
 }
 
 /// A `--- query` step holding a branch control read (`branch diff`,
-/// `branch merge-base`, `branch merge … dry run`, RFC 0030 §8). Its rows are
+/// `branch merge-base`, `branch merge … dry run`, ADR 0030). Its rows are
 /// the statement's answer, compared as JSON; a side spelled `"${name}"`, and
 /// a `"${name}"` in an expected row, stand for the commit `--- bind commit
 /// $name` captured. Its shape is the statement's own, so the step carries no
@@ -699,6 +699,8 @@ pub struct ShowStep {
 #[derive(Debug)]
 pub struct BranchReadStep {
     ordinal: usize,
+    /// The section's `set` and `reset` lines, scoped to this one read.
+    prefix: Vec<SettingStmt>,
     read: BranchRead,
     /// The statement text, for the served path, which sends it with its
     /// bound names replaced.
@@ -766,6 +768,7 @@ fn substitute_bound(text: &str, bindings: &Bindings) -> String {
 /// may appear in the expected rows.
 fn complete_branch_read_step(
     ordinal: usize,
+    prefix: Vec<SettingStmt>,
     read: BranchRead,
     source: String,
     mode: &ExpectHeader,
@@ -814,6 +817,7 @@ fn complete_branch_read_step(
     };
     Ok(BranchReadStep {
         ordinal,
+        prefix,
         read,
         source,
         expect,
@@ -2018,6 +2022,7 @@ enum Pending {
     },
     BranchRead {
         ordinal: usize,
+        prefix: Vec<SettingStmt>,
         read: BranchRead,
         source: String,
     },
@@ -3412,6 +3417,7 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                                     }
                                     Pending::BranchRead {
                                         ordinal,
+                                        prefix: file.settings,
                                         read,
                                         source: source.clone(),
                                     }
@@ -3891,10 +3897,12 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                         }
                         Some(Pending::BranchRead {
                             ordinal,
+                            prefix,
                             read,
                             source,
                         }) => Step::BranchRead(complete_branch_read_step(
                             ordinal,
+                            prefix,
                             read,
                             source,
                             &mode,
@@ -5537,9 +5545,9 @@ async fn run_list_step(
     )
 }
 
-/// Runs a branch control read through `Session::branch_read`, its bound
-/// operands replaced, and holds its rows (rendered as the read door renders
-/// them) or its error against the expect.
+/// Runs a branch control read through `Session::branch_read` under the step's
+/// prefix, its bound operands replaced, and holds its rows (rendered as the
+/// read door renders them) or its error against the expect.
 async fn run_branch_read_step(
     observer: &impl Observer,
     session: &Session,
@@ -5555,7 +5563,8 @@ async fn run_branch_read_step(
         bless_lines: None,
     };
     let read = resolve_branch_read(&step.read, bindings).map_err(&fail)?;
-    let outcome = operation(observer, step.ordinal, session.branch_read(&read))
+    let scoped = scoped_session(session, &step.prefix).map_err(&fail)?;
+    let outcome = operation(observer, step.ordinal, scoped.branch_read(&read))
         .await
         .map_err(&fail)?;
     match &step.expect {
@@ -6947,7 +6956,7 @@ fn bless_rewrite(
 impl Case {
     /// Keep only what holds on any data: a read expect of rows becomes "the
     /// read succeeds", an `affected:` count and a merge `outcome:` become
-    /// `ok`, and the plan, shape, expand and reference-engine checks are
+    /// `ok`, and the plan, shape and expand checks are
     /// dropped; an `error:` expect stays. For a run that proves a workload
     /// parses, compiles, plans and executes on an empty graph.
     pub fn relax_data_expectations(&mut self) {

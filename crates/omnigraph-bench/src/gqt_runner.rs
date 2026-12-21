@@ -160,8 +160,7 @@ pub struct GqtRepObservation {
     /// The digest of the `omnigraph-server` binary a repetition ran against
     /// when the run started it; absent on the other routes. On that route
     /// `peak_rss_bytes` is the server's, over its whole life in the
-    /// repetition (under `rebuild`, the records before the clone level, the
-    /// fixture load included).
+    /// repetition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_executable_sha256: Option<String>,
     /// The measured block's run, when the measured step is a `--- concurrent
@@ -1384,12 +1383,8 @@ fn validate_evidence(
     let paired = match (input, bound.identity.environment.target) {
         (PreparationProofV2::Embedded { .. }, Target::Engine) => reset != ResetMode::Clone,
         (PreparationProofV2::Clone { .. }, Target::Engine) => reset == ResetMode::Clone,
-        (PreparationProofV2::Served { .. }, Target::Server) => {
-            !crate::gqt_case::started_server(Target::Server, reset)
-        }
-        (PreparationProofV2::OwnedServer { .. }, Target::Server) => {
-            crate::gqt_case::started_server(Target::Server, reset)
-        }
+        (PreparationProofV2::Served { .. }, Target::Server) => reset == ResetMode::None,
+        (PreparationProofV2::OwnedServer { .. }, Target::Server) => reset == ResetMode::Clone,
         _ => false,
     };
     if !paired {
@@ -1584,7 +1579,7 @@ pub async fn execute_suite(
     options: &RunOptions,
 ) -> RunnerResult<SuiteExecution> {
     for run in &suite.runs {
-        validate_run_options(run.case.gqt().map_err(failure)?, options)?;
+        validate_run_options(&run.case, options)?;
     }
     let mut runs = Vec::new();
     let mut identities = std::collections::BTreeSet::new();
@@ -1763,11 +1758,11 @@ pub async fn execute_run(
     options: &RunOptions,
 ) -> RunnerResult<RunExecution> {
     crate::runner::enforce_release_build().map_err(|mut error| {
-        error.context.case_id = Some(run.case.id().to_owned());
+        error.context.case_id = Some(run.case.definition.id.clone());
         error
     })?;
     crate::runner::refuse_unmodeled_runtime_overrides()?;
-    let plan = run.case.gqt().map_err(failure)?.clone();
+    let plan = run.case.clone();
     plan.revalidate().map_err(failure)?;
     validate_run_options(&plan, options)?;
     if run.repetitions == 0 || run.repetitions > crate::suite::MAX_REPETITIONS_PER_CASE {
@@ -2016,11 +2011,6 @@ pub fn validate_run_options(plan: &PlannedGqt, options: &RunOptions) -> RunnerRe
             }
         }
         (Target::Server, None) => {
-            if plan.definition.protocol.reset == ResetMode::Rebuild {
-                return Err(failure(
-                    "reset: rebuild is the level of records written before a started server ran at reset: clone; no run plans it",
-                ));
-            }
             let clone = plan.definition.protocol.reset == ResetMode::Clone;
             let Some(store) = options.store.as_deref().filter(|_| clone) else {
                 return Err(failure(

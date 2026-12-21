@@ -1529,6 +1529,7 @@ enum Step {
     /// `optional { p }`: the inner term, its new columns, and the outer
     /// columns it reads (its `Env`, which the padding arm keeps).
     Optional {
+        count: String,
         inner: Term,
         new_cols: Vec<Col>,
         env: Vec<Col>,
@@ -3939,6 +3940,7 @@ impl Ctx<'_> {
             .collect();
         sc.push_binder(
             Step::Optional {
+                count: self.fresh(FreshRole::Guard),
                 inner: term,
                 new_cols: new_cols.clone(),
                 env,
@@ -5939,7 +5941,12 @@ impl Ctx<'_> {
             .catalog
             .node_types
             .get(endpoint)
-            .and_then(|n| n.key_property().and_then(|k| n.properties.get(k)).cloned())
+            .and_then(|n| {
+                n.key.as_deref().and_then(|key| match key {
+                    [k] => n.properties.get(k).cloned(),
+                    _ => None,
+                })
+            })
             .unwrap_or_else(|| PropType::scalar(ScalarType::String, false));
         if let Expr::Variable(v) = value
             && let Some(ty) = sc.col(v)
@@ -6377,9 +6384,6 @@ impl Ctx<'_> {
                         ));
                     }
                     let col = self.fresh(FreshRole::Block);
-                    // The block evaluates its inner term and, over its rows, its
-                    // aggregate's argument; either can fail.
-                    let can_fail = term.can_fail() || arg.as_ref().is_some_and(|a| a.can_fail);
                     let (agg, value) = match b.func {
                         BlockFunc::Exists => (count_rows(), exists_col(&col)),
                         BlockFunc::Agg(func) => {
@@ -6416,7 +6420,11 @@ impl Ctx<'_> {
                     // once where it was written, is computed as a column of the
                     // outer row and the block's input keeps the rows where it
                     // holds.
-                    let guard = if can_fail { self.block_guard(sc) } else { None };
+                    let guard = if term.can_fail() || agg.can_fail() {
+                        self.block_guard(sc)
+                    } else {
+                        None
+                    };
                     sc.block_buf.push(BlockAgg {
                         inner: term,
                         col: col.clone(),
@@ -7577,6 +7585,7 @@ fn apply_counted(acc: Option<Term>, step: Step, memo: &mut FailMemo) -> (Term, B
             }
         }
         Step::Optional {
+            count: col,
             inner,
             new_cols,
             env,
@@ -7588,7 +7597,6 @@ fn apply_counted(acc: Option<Term>, step: Step, memo: &mut FailMemo) -> (Term, B
             // linearly, and p is stored once, shared by the two arms, so
             // nesting optionals does too.
             let inner = inner.boxed();
-            let col = "_opt".to_string();
             let row = if env.is_empty() {
                 Term::Unit
             } else {
@@ -7692,10 +7700,8 @@ struct BlockGuard {
 }
 
 impl BlockAgg {
-    /// The block can fail where it is evaluated: its inner term or its
-    /// aggregate's argument.
     fn can_fail(&self, memo: &mut FailMemo) -> bool {
-        memo.term(&self.inner) || self.agg.arg.as_ref().is_some_and(IRExpr::can_fail)
+        memo.term(&self.inner) || self.agg.can_fail()
     }
 }
 

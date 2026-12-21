@@ -1,4 +1,4 @@
-//! Artifact-scoped full-text analyzer compatibility (RFC 0043).
+//! Artifact-scoped full-text analyzer compatibility (ADR 0043).
 //!
 //! Lance's immutable index UUID and file inventory are the storage identity;
 //! neither the table's writer version nor the posting format proves which
@@ -522,7 +522,7 @@ mod tests {
 
     /// The analyzer's dependencies are pinned to the audited versions. This
     /// pins versions; `fts_analysis::tests::measured_fingerprints_are_the_golden`
-    /// pins behavior. Updating a pin requires the RFC 0043 audit; neither a
+    /// pins behavior. Updating a pin requires the ADR 0043 audit; neither a
     /// manifest edit nor a lockfile refresh grants that approval.
     #[test]
     fn analyzer_dependencies_are_the_audited_resolved_set() {

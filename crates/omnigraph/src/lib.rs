@@ -32,7 +32,7 @@ pub use omnigraph_core::dst_ids;
 pub(crate) use omnigraph_core::dst_ids;
 /// Each analyzer profile's measured fingerprints in this engine: with the
 /// certificate format, the terms of the storage format a frozen benchmark
-/// fixture is keyed by (RFC 0039 §Fixture), beside the internal schema version
+/// fixture is keyed by (ADR 0039 §Fixture), beside the internal schema version
 /// it writes, since a full-text index certificate records them.
 pub use omnigraph_core::fts_analysis::measured as fts_measured_analysis;
 /// The format of the full-text index certificate this engine writes.
@@ -52,6 +52,8 @@ pub mod loader;
 pub(crate) mod ordered_cursor;
 #[cfg(feature = "dst")]
 pub mod publisher_seam;
+#[cfg(feature = "dst")]
+pub mod reader_seam;
 pub(crate) mod runtime_cache;
 pub mod seams;
 pub mod session;

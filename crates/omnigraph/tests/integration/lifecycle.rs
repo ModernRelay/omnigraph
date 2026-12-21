@@ -480,7 +480,7 @@ async fn init_creates_graph() {
 
     assert!(
         !dir.path().join("_stream_tokens.lance").exists(),
-        "fresh v6 roots must not create the abandoned token-authority dataset"
+        "fresh roots must not create the abandoned token-authority dataset"
     );
     let mut pending = vec![dir.path().to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -490,7 +490,7 @@ async fn init_creates_graph() {
             assert_ne!(
                 entry.file_name().to_string_lossy(),
                 "_mem_wal",
-                "fresh v6 roots must not create MemWAL storage"
+                "fresh roots must not create MemWAL storage"
             );
             if path.is_dir() {
                 pending.push(path);
@@ -501,8 +501,8 @@ async fn init_creates_graph() {
     assert_eq!(db.catalog().node_types.len(), 2);
     assert_eq!(db.catalog().edge_types.len(), 2);
     assert_eq!(
-        db.catalog().node_types["Person"].key_property(),
-        Some("name")
+        db.catalog().node_types["Person"].key,
+        Some(vec!["name".to_owned()])
     );
 }
 
@@ -1209,8 +1209,9 @@ mod local_create_if_absent_probe {
 
     use async_trait::async_trait;
     use omnigraph::db::Omnigraph;
-    use omnigraph::error::{OmniError, Result};
-    use omnigraph::storage::{ListDirBounds, StorageAdapter, storage_for_uri};
+    use omnigraph::storage::{
+        ListDirBounds, StorageAdapter, StorageError, StorageResult, storage_for_uri,
+    };
 
     use crate::helpers;
 
@@ -1255,11 +1256,11 @@ mod local_create_if_absent_probe {
 
     #[async_trait]
     impl StorageAdapter for ProbeRefusingAdapter {
-        async fn read_text(&self, uri: &str) -> Result<String> {
+        async fn read_text(&self, uri: &str) -> StorageResult<String> {
             self.inner.read_text(uri).await
         }
 
-        async fn read_text_if_exists(&self, uri: &str) -> Result<Option<String>> {
+        async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
             self.inner.read_text_if_exists(uri).await
         }
 
@@ -1267,7 +1268,7 @@ mod local_create_if_absent_probe {
             &self,
             uri: &str,
             max_bytes: u64,
-        ) -> Result<Option<String>> {
+        ) -> StorageResult<Option<String>> {
             self.inner.read_text_if_exists_bounded(uri, max_bytes).await
         }
 
@@ -1275,47 +1276,47 @@ mod local_create_if_absent_probe {
             &self,
             uri: &str,
             max_bytes: u64,
-        ) -> Result<Option<Vec<u8>>> {
+        ) -> StorageResult<Option<Vec<u8>>> {
             self.inner
                 .read_bytes_if_exists_bounded(uri, max_bytes)
                 .await
         }
 
-        async fn write_text(&self, uri: &str, contents: &str) -> Result<()> {
+        async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
             self.inner.write_text(uri, contents).await
         }
 
-        async fn write_bytes(&self, uri: &str, contents: &[u8]) -> Result<()> {
+        async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
             self.inner.write_bytes(uri, contents).await
         }
 
-        async fn write_text_if_absent(&self, uri: &str, contents: &str) -> Result<bool> {
+        async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
             if Self::is_probe(uri) {
                 let attempt = self.probe_attempts.fetch_add(1, Ordering::Relaxed);
                 if self.collide_once && attempt == 0 {
                     return Ok(false);
                 }
-                return Err(OmniError::manifest_internal(SENTINEL));
+                return Err(StorageError::Internal(SENTINEL.into()));
             }
             self.inner.write_text_if_absent(uri, contents).await
         }
 
-        async fn exists(&self, uri: &str) -> Result<bool> {
+        async fn exists(&self, uri: &str) -> StorageResult<bool> {
             self.inner.exists(uri).await
         }
 
-        async fn rename_text(&self, from_uri: &str, to_uri: &str) -> Result<()> {
+        async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
             self.inner.rename_text(from_uri, to_uri).await
         }
 
-        async fn delete(&self, uri: &str) -> Result<()> {
+        async fn delete(&self, uri: &str) -> StorageResult<()> {
             if Self::is_probe(uri) {
                 self.deleted_probe.store(true, Ordering::Relaxed);
             }
             self.inner.delete(uri).await
         }
 
-        async fn list_dir(&self, dir_uri: &str) -> Result<Vec<String>> {
+        async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
             self.inner.list_dir(dir_uri).await
         }
 
@@ -1324,14 +1325,24 @@ mod local_create_if_absent_probe {
             dir_uri: &str,
             matching_suffix: &str,
             bounds: ListDirBounds,
-        ) -> Result<Vec<String>> {
+        ) -> StorageResult<Vec<String>> {
             self.inner
                 .list_dir_bounded(dir_uri, matching_suffix, bounds)
                 .await
         }
 
-        async fn read_text_versioned(&self, uri: &str) -> Result<(String, String)> {
+        async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
             self.inner.read_text_versioned(uri).await
+        }
+
+        async fn read_text_versioned_if_exists_bounded(
+            &self,
+            uri: &str,
+            max_bytes: u64,
+        ) -> StorageResult<Option<(String, String)>> {
+            self.inner
+                .read_text_versioned_if_exists_bounded(uri, max_bytes)
+                .await
         }
 
         async fn write_text_if_match(
@@ -1339,13 +1350,13 @@ mod local_create_if_absent_probe {
             uri: &str,
             contents: &str,
             expected_version: &str,
-        ) -> Result<Option<String>> {
+        ) -> StorageResult<Option<String>> {
             self.inner
                 .write_text_if_match(uri, contents, expected_version)
                 .await
         }
 
-        async fn delete_prefix(&self, prefix_uri: &str) -> Result<()> {
+        async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
             self.inner.delete_prefix(prefix_uri).await
         }
     }

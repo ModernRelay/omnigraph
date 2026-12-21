@@ -85,9 +85,10 @@ the CLI, server and HTTP clients together.
 There is no schema-apply route: change a served graph's schema with
 `cluster plan`/`cluster apply`.
 
-Canonical `/query` JSON includes the graph commit pinned with its rows when the
-read snapshot has an effective graph head; a fresh pre-commit graph can omit it. Exact
-write receipts and conditional semantics are summarized in
+Canonical `/query` JSON reports `columns` in projection order and includes the graph commit
+pinned with its rows when the read snapshot has an effective graph head. The CLI rejects
+responses with a mismatched `row_count` or row fields outside `columns`. Null fields may
+be omitted. Exact write receipts and conditional semantics are summarized in
 [commit changes and feeds](changes.md). Blob delivery is in [Blob values](blobs.md).
 
 Canonical `/query` accepts `branch list` and the branch reads `branch diff`,
@@ -95,8 +96,8 @@ Canonical `/query` accepts `branch list` and the branch reads `branch diff`,
 create`, `branch delete`, `branch merge`, `commit publish` and `commit drop`
 with no request target, name or params, and `load csv` with the request
 `branch` as its target. Branch and commit statements return branch outcomes, not ordinary data-mutation receipts; see
-[branch statements](changes.md#branch-statements). `/schema` reports the graph's
-physical `system_columns`; GQ uses `@id`/`@src`/`@dst`.
+[branch statements](changes.md#branch-statements). `/schema` reports `schema_source`,
+physical `system_columns` and read-only `catalogue_source`. GQ uses `@id`/`@src`/`@dst`.
 
 `/readyz` is unauthenticated and contains no graph names. It identifies the
 applied revision this process booted from, reports `ready: false`/HTTP 503 while

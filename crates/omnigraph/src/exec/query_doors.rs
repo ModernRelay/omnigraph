@@ -74,7 +74,7 @@ impl Session {
             return Ok((rows, head));
         }
         let result = self
-            .execute_on_route(
+            .execute_compiled_query(
                 &settings,
                 compiled.query(),
                 params,
@@ -105,7 +105,7 @@ impl Session {
         if let CompiledRead::Explain(query) = &compiled {
             return engine::explain_rows(query, params, Some(&snapshot), &catalog, &settings).await;
         }
-        self.execute_on_route(&settings, compiled.query(), params, &snapshot, &catalog)
+        self.execute_compiled_query(&settings, compiled.query(), params, &snapshot, &catalog)
             .await
     }
 
@@ -225,27 +225,7 @@ impl Session {
             matches!(&resolved.requested, ReadTarget::Snapshot(_)),
             ir.has_wildcard_traversal(),
         )?;
-        let traverses = ir.pipeline.iter().any(|op| {
-            matches!(
-                op,
-                PatternStep::Expand { .. }
-                    | PatternStep::AntiJoin { .. }
-                    | PatternStep::Optional { .. }
-                    | PatternStep::Union { .. }
-                    | PatternStep::Correlate { .. }
-                    | PatternStep::Fuse { .. }
-            )
-        });
-        let graph_index = if traverses {
-            engine::GraphIndexHandle::cached(
-                Arc::clone(&**self),
-                resolved.snapshot.clone(),
-                engine::referenced_edge_types(&ir.pipeline, &catalog),
-                catalog.system_columns,
-            )
-        } else {
-            engine::GraphIndexHandle::none()
-        };
+        let graph_index = self.query_graph_index(ir, &resolved.snapshot, &catalog);
         engine::execute_query_inspected(
             &query,
             params,
@@ -335,17 +315,14 @@ impl Session {
         engine::execute(accepted, &context).await
     }
 
-    /// One compiled query through the engine. The lazy graph-index handle
-    /// means an index-served query with no `AntiJoin` never builds the CSR.
-    async fn execute_on_route(
+    /// Both read paths use a lazy graph index so an index-served traversal
+    /// can avoid constructing the CSR.
+    fn query_graph_index(
         &self,
-        settings: &SessionSettings,
-        query: &CompiledQuery,
-        params: &ParamMap,
+        ir: &ReadShape,
         snapshot: &Snapshot,
-        catalog: &Arc<Catalog>,
-    ) -> Result<QueryResult> {
-        let ir: &ReadShape = &query.ir;
+        catalog: &Catalog,
+    ) -> engine::GraphIndexHandle {
         let needs_graph = ir.pipeline.iter().any(|op| {
             matches!(
                 op,
@@ -357,7 +334,7 @@ impl Session {
                     | PatternStep::Fuse { .. }
             )
         });
-        let graph_index = if needs_graph {
+        if needs_graph {
             engine::GraphIndexHandle::cached(
                 Arc::clone(&**self),
                 snapshot.clone(),
@@ -366,7 +343,18 @@ impl Session {
             )
         } else {
             engine::GraphIndexHandle::none()
-        };
+        }
+    }
+
+    async fn execute_compiled_query(
+        &self,
+        settings: &SessionSettings,
+        query: &CompiledQuery,
+        params: &ParamMap,
+        snapshot: &Snapshot,
+        catalog: &Arc<Catalog>,
+    ) -> Result<QueryResult> {
+        let graph_index = self.query_graph_index(&query.ir, snapshot, catalog);
         engine::execute_query(
             query,
             params,

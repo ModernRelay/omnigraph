@@ -93,6 +93,7 @@ crates/omnigraph-planner/src/logical.rs ConsultedImage.version CsvSourceSpec.ver
 crates/omnigraph-planner/src/mirror.rs ScanSpecMirror.version
 crates/omnigraph-planner/src/physical.rs DatasetPin.version
 crates/omnigraph-planner/src/validate/subset.rs ChainNode.Scan.version
+crates/omnigraph/src/db/omnigraph/collector.rs protect_native_branches::manifest.version==0
 crates/omnigraph/src/db/omnigraph/prepared_create.rs GraphCreateReconciliation.Created.graph_manifest_version
 crates/omnigraph/src/db/omnigraph/prepared_create.rs settle_prepared_graph_create_after_quiescence_with_storage::dataset.version().version==1
 crates/omnigraph/src/db/omnigraph/schema_apply.rs apply_schema_with_lock::crate::db::manifest::TableVersionExpectation.table_version:0

@@ -71,9 +71,10 @@ with another owner or anonymous access blocks the request before discovery;
 the CLI never switches credentials to match the nested route.
 
 Public `/healthz`, `/readyz` and `/openapi.json` return the header without requiring it. Before each protected request,
-the CLI sends an uncached `HEAD /healthz` without credentials or body consumption. This adds a round trip with its own
-five-second deadline. Failure prevents dispatch. Neither request follows redirects or retries automatically.
-Older clients and servers without this contract are unsupported. MCP and OAuth metadata omit this header. Managed control-plane APIs use their own protocol.
+the CLI sends an uncached, credential-free `HEAD /healthz` with a five-second deadline. Failure prevents dispatch.
+Neither request follows redirects or retries automatically. MCP and OAuth metadata omit this header. Managed control-plane APIs use their own protocol.
+
+Read responses include `columns` in projection order. Schema responses include `system_columns` and `catalogue_source`.
 
 ### Request fields
 
@@ -272,12 +273,12 @@ curl -sS http://localhost:8080/graphs/knowledge/queries/find_person \
   -H 'Omnigraph-Http-Api: 0.15' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
-  -d '{"params":{"name":"Ada"}}'
+  -d '{"expect_mutation":false,"params":{"name":"Ada"}}'
 ```
 
-The body takes `params`, `branch`, `snapshot` and `expect_mutation`; any other field returns `400`.
-Only declared names are valid inside `params`, including on conditional calls. Omitting a nullable parameter
-binds null. Misspelling one returns `400`. Invocation denials return `404` to prevent registry probing.
+Every JSON body requires `expect_mutation` (`false` for reads, `true` for mutations). Missing or mismatched intent returns `400` before execution.
+The only optional fields are `params`, `branch` and `snapshot`.
+Only declared names are valid inside `params`, including on conditional calls. Omitting a parameter uses its declared default. Without a default, an omitted nullable parameter binds null. Misspelling one returns `400`. Invocation denials return `404` to prevent registry probing.
 The normal `read` or `change` authorization check still applies to the body.
 
 ## Conditional mutations
@@ -295,7 +296,7 @@ curl -sS http://localhost:8080/graphs/knowledge/mutate/if-graph-commit \
 ```
 
 Stored mutations use `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit` with
-that header. Ordinary `/mutate` and `/queries/{query_name}` reject it rather than
+that header and `"expect_mutation": true` in the JSON body. Ordinary `/mutate` and `/queries/{query_name}` reject it rather than
 ignore the condition. Never fall back to an unconditional route after a conditional request fails.
 
 The header must contain one raw commit id; wildcard, quoted, weak-ETag, and
@@ -304,8 +305,8 @@ If its effective head differs, the server returns `412` with
 `precondition_failure { expected, actual? }` and writes nothing. Re-read and
 decide again.
 
-A published mutation or load returns its exact `commit` receipt. A mutation with
-no matches, a checked load or a load that rejects every record returns `"commit": null`.
+A published mutation or load returns its exact `commit` receipt with `"kind":"published"` and `"published":true`.
+A mutation with no matches, a checked load or a load that rejects every record returns `"commit": null`.
 
 ## Load NDJSON
 
@@ -316,10 +317,10 @@ before acknowledging the batch upstream. HTTP defaults to `mode=replace` and bra
 `main`. A missing target requires `from`. The CLI requires `--mode`.
 For [CSV statements](../mutations/index.md#csv-loading), use `/mutate`.
 
-For validation, append `/check` to the NDJSON or JSON load path. Proxies must
-preserve that suffix. Removing it can publish the batch. **Upgrade the CLI and
-server before remote checks.** The 0.18.0 and 0.18.1 CLIs can publish the batch
-on servers older than 0.18.0.
+For validation, append `/check` to the NDJSON or JSON load path. Proxies must preserve that suffix.
+Removing it can publish the batch. Omit the `check` parameter or field on every HTTP load route.
+**Upgrade the CLI and server before [remote checks](../mutations/load-check-and-report.md#check-a-load-without-writing).**
+The 0.18.0 and 0.18.1 CLIs can publish the batch on servers older than 0.18.0.
 
 ## Deliver Blob values
 

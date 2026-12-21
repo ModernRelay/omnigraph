@@ -1165,7 +1165,7 @@ impl GraphCoordinator {
     }
 
     /// Write `changes` as an unpublished commit under the exact `authority`
-    /// (RFC "Unpublished graph commits"): the head and this coordinator's
+    /// (ADR "Unpublished graph commits"): the head and this coordinator's
     /// view stay as captured. The commit reports the detached version it
     /// lives at and `published: false`.
     pub(crate) async fn propose_changes(

@@ -1,6 +1,6 @@
 # issue: 681
 # red_on: 2026-09-07, main @ 5f94a741, under the expectation the issue filed (no rows after the b0 merge): the final read returned {"a.name":"alice","b.name":"bob"}; ruled the multiset default the same day, and that row is the claim below
-# notes: unkeyed edge type (RFC 0044): b0's re-insert of a pair main holds is a fresh row, b1's delete
+# notes: unkeyed edge type (ADR 0044): b0's re-insert of a pair main holds is a fresh row, b1's delete
 # notes: removes the inherited row; merge b1 empties main, merge b0 adopts the fresh row. DST nightly seed 221206.
 
 --- runner

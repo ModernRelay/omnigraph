@@ -113,6 +113,20 @@ pub enum AggFunc {
 }
 
 impl AggFunc {
+    /// With at most u64::MAX finite inputs, only F64 sums and sample
+    /// deviations can exceed F64's range. An exact mean stays between
+    /// the extrema, even when the undivided total is out of range.
+    pub(crate) fn reduction_can_fail(self, arg: &ExprType) -> bool {
+        matches!(self, Self::Sum | Self::Stddev)
+            && matches!(
+                arg,
+                ExprType::Value {
+                    scalar: ScalarType::F64,
+                    ..
+                }
+            )
+    }
+
     /// The aggregate's signature result for an accepted argument: nullable,
     /// since position determines nullability (`count` and `collect` are never
     /// null where they are read).

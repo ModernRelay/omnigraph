@@ -41,8 +41,9 @@ use crate::physical::{NodeId, PhysicalPlan};
 /// its `list` accumulator. Version 18 adds to version 17 the `stddev` and
 /// `percentile` aggregates and an aggregate's `fraction`. Version 19 adds
 /// to version 18 an exact `Score`'s `fallback`, the `two_pass` side a
-/// `bm25` may finish by.
-pub const BOUND_PLAN_VERSION: u32 = omnigraph_formats::engine::bound::V19;
+/// `bm25` may finish by. Version 20 records each physical node’s row
+/// estimate, its precision and the inputs to its derivation.
+pub const BOUND_PLAN_VERSION: u32 = omnigraph_formats::engine::bound::V20;
 
 /// The envelope omits top-level `plan` and `values` so unversioned readers reject it.
 #[derive(Serialize, Deserialize)]

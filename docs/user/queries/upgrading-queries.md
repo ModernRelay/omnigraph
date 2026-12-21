@@ -9,9 +9,11 @@ when one set of edits suffices ([Diagnostics](diagnostics.md)). Use
 omnigraph lint --query queries.gq --schema schema.pg --json
 ```
 
-Lint leaves the file unchanged. Review the suggestions, edit the source,
-then lint it again. Check keyed `insert` statements even if they compile.
-The old release treated them as `replace` (see the map below).
+Lint leaves the file unchanged. Edit the source and lint again. Even if it
+compiles, compare results at a fixed snapshot, including inner limits.
+For `L221`, keep GQ 2 placement with `nulls first` ascending or `nulls last`
+descending. Give a bare `limit` an explicit order if the choice of rows
+matters. Compare writes on disposable copies, especially keyed `insert`.
 
 Review literal changes against the intended range. For example, comparing
 an `I64` property with `9223372036854775808` gives `T3`. Its suggested edit
@@ -30,8 +32,9 @@ binary:
    applied registry and schemas and reports every stored query that fails,
    parse and type refusals together, each with its code, position, fix and
    byte-range edits; byte offsets count into the stored query's own source.
-2. **Edit the failing queries in the configuration bundle.** Check each file
-   against its graph's schema. Review any changes to the rows selected by
+2. **Review every query in the configuration bundle.** Lint each file
+   against its graph's schema, edit failing queries and check the cases
+   above even if registry validation succeeded. Review any changes to the rows selected by
    writes and validate the whole bundle with the new binary
    (`omnigraph cluster validate --config <bundle>`).
 3. **Apply the rewritten registry with the binary switch.** Stop the old

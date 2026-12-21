@@ -192,6 +192,15 @@ pub struct Agg {
     pub ty: Ty,
 }
 
+impl Agg {
+    pub(crate) fn can_fail(&self) -> bool {
+        self.arg
+            .as_ref()
+            .is_some_and(|arg| self.func.reduction_can_fail(arg.ty()) || arg.can_fail())
+            || self.fraction.as_ref().is_some_and(IRExpr::can_fail)
+    }
+}
+
 /// A `Cut`'s or a window's row count: a literal or a parameter (`limit $k`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Count {
@@ -377,10 +386,7 @@ impl Term {
             | Self::Project { fails, .. }
             | Self::Correlate { fails, .. } => *fails,
             Self::Group { keys, aggs, .. } => {
-                keys.iter().any(|(_, e)| e.can_fail())
-                    || aggs
-                        .iter()
-                        .any(|(_, agg)| agg.arg.as_ref().is_some_and(IRExpr::can_fail))
+                keys.iter().any(|(_, e)| e.can_fail()) || aggs.iter().any(|(_, agg)| agg.can_fail())
             }
             Self::Order { keys, .. } => keys.iter().any(|k| k.expr.can_fail()),
             _ => false,

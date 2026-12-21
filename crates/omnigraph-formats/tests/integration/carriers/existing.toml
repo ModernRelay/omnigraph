@@ -220,7 +220,7 @@ location = 'Artifact("saved bound plan")'
 locator = 'Json("bound_plan_version")'
 lifetime = 'Immutable'
 width = 'u32'
-readers.19 = ["load"]
+readers.20 = ["load"]
 
 ["plan.replay"]
 location = 'Artifact("replay envelope")'

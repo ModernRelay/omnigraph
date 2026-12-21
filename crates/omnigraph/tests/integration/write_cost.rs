@@ -132,7 +132,7 @@ async fn ensure_indices_manifest_reads_are_flat_in_history() {
     .await;
 }
 
-/// RFC 0067: the index writer arms no recovery sidecar either. A pass with
+/// ADR 0067: the index writer arms no recovery sidecar either. A pass with
 /// work on one table writes and deletes no control object.
 #[tokio::test]
 async fn ensure_indices_writes_no_control_object() {
@@ -209,7 +209,7 @@ async fn schema_apply_writes_no_control_object() {
     );
 }
 
-/// RFC 0067: a branch merge arms no recovery sidecar either. A fast-forward
+/// ADR 0067: a branch merge arms no recovery sidecar either. A fast-forward
 /// merge with one table effect writes and deletes no control object.
 #[tokio::test]
 async fn branch_merge_writes_no_control_object() {
@@ -250,7 +250,7 @@ async fn branch_merge_writes_no_control_object() {
     );
 }
 
-/// RFC 0067: Optimize with compaction work on one table stages the rewrite
+/// ADR 0067: Optimize with compaction work on one table stages the rewrite
 /// detached, publishes its pin, and writes or deletes no control object (the
 /// adjacency artifact is written only when an edge table advances).
 #[tokio::test]
@@ -428,7 +428,7 @@ async fn data_table_reads_split_into_flat_opener_and_scan_flat_with_session() {
         curve.push((d, io));
     }
 
-    // RFC 0067: a write on a warm handle opens nothing. The writer stages on
+    // ADR 0067: a write on a warm handle opens nothing. The writer stages on
     // the handle the previous write landed in the read-handle cache, so the
     // opener term is zero at every depth; the flat assertion below therefore
     // pins zero, and a non-zero opener read here means a write-side open
@@ -677,7 +677,7 @@ async fn write_schema_io_is_bounded_to_capture_fence_and_effect_gate() {
     assert_eq!(exists_delta, 0, "a write probes no schema contract file",);
     assert_eq!(
         write_text_delta, 0,
-        "a detached write arms no recovery sidecar (RFC 0067): no control-object write",
+        "a detached write arms no recovery sidecar (ADR 0067): no control-object write",
     );
     assert_eq!(
         delete_delta, 0,

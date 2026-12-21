@@ -863,16 +863,16 @@ impl GraphClient {
                 let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 Ok(SchemaOutput {
                     schema_source: db.schema_source().to_string(),
-                    system_columns: Some(db.catalog().system_columns.into()),
-                    catalogue_source: Some(omnigraph_compiler::catalogue_declarations()),
+                    system_columns: db.catalog().system_columns.into(),
+                    catalogue_source: omnigraph_compiler::catalogue_declarations(),
                 })
             }
             GraphClient::Catalogue => {
                 let scope = Self::catalogue_scope(&[])?;
                 Ok(SchemaOutput {
                     schema_source: String::new(),
-                    system_columns: Some(scope.catalog().system_columns.into()),
-                    catalogue_source: Some(scope.schema_source()),
+                    system_columns: scope.catalog().system_columns.into(),
+                    catalogue_source: scope.schema_source(),
                 })
             }
         }
@@ -2463,7 +2463,7 @@ impl GraphClient {
                     params: params_json.cloned(),
                     branch,
                     snapshot,
-                    expect_mutation: Some(expect_mutation),
+                    expect_mutation,
                 };
                 remote_json_bounded(
                     http,
@@ -4603,7 +4603,8 @@ mod tests {
                 "graph_commit_id": "head-after", "graph_branch": "main",
                 "graph_manifest_version": 7, "parent_commit_id": "head-before",
                 "merged_parent_commit_id": null,
-                "actor_id": "principal:alice", "created_at": 12345
+                "actor_id": "principal:alice", "created_at": 12345,
+                "published": true, "kind": "published", "root_commit_id": null
             }
         });
         let merged = json!({
@@ -4612,7 +4613,8 @@ mod tests {
                 "graph_commit_id": "merge", "graph_branch": null,
                 "graph_manifest_version": 8, "parent_commit_id": "target",
                 "merged_parent_commit_id": "source",
-                "actor_id": "principal:alice", "created_at": 12345
+                "actor_id": "principal:alice", "created_at": 12345,
+                "published": true, "kind": "published", "root_commit_id": null
             }
         });
         let server = IntentApiFixture::graph(vec![

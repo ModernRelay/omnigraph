@@ -9558,8 +9558,8 @@
         "tags": [
           "mutations"
         ],
-        "summary": "Compatibility-load NDJSON data through a JSON envelope.",
-        "description": "`data` is NDJSON with one record per line. `mode` controls behavior on\nexisting entities: `replace` writes each record as the whole entity (default),\n`upsert` sets the properties a record names, `insert` creates and refuses\nan existing id with `key_conflict`, and `overwrite` replaces type data;\n`append` and `merge` are refused with their fix. Branch creation is opt-in by\npresence of `from`: with `from` set, a missing `branch` is created from\nit; without `from`, `branch` must already exist — a missing branch is a\n404, never an implicit fork. **Destructive** when `mode` is `overwrite`\nor when the load produces conflicting writes.\n\nFor validation use `POST /load/check`. Older servers can ignore the\ncompatibility flag `check: true` on this route and publish.",
+        "summary": "Load NDJSON data through a JSON envelope.",
+        "description": "`data` is NDJSON with one record per line. `mode` controls behavior on\nexisting entities: `replace` writes each record as the whole entity (default),\n`upsert` sets the properties a record names, `insert` creates and refuses\nan existing id with `key_conflict`, and `overwrite` replaces type data;\n`append` and `merge` are refused with their fix. Branch creation is opt-in by\npresence of `from`: with `from` set, a missing `branch` is created from\nit; without `from`, `branch` must already exist — a missing branch is a\n404, never an implicit fork. **Destructive** when `mode` is `overwrite`\nor when the load produces conflicting writes.\n\nFor validation use `POST /load/check`. A `check` field is rejected.",
         "operationId": "load",
         "parameters": [
           {
@@ -9936,7 +9936,7 @@
           "mutations"
         ],
         "summary": "Check a JSON load without creating a branch or publishing a commit.",
-        "description": "Applies the same permissions, limits, validation and resolution as\n`POST /load`. A missing target with `from` is checked against its base.\nThe route always checks, even if `check` is omitted or false. If the\nserver lacks this route, never retry through `POST /load`.",
+        "description": "Applies the same permissions, limits, validation and resolution as\n`POST /load`. A missing target with `from` is checked against its base.\nOmit the `check` field. If the server lacks this route, never retry\nthrough `POST /load`.",
         "operationId": "loadCheck",
         "parameters": [
           {
@@ -10313,7 +10313,7 @@
           "mutations"
         ],
         "summary": "Load one strict, bounded graph-level NDJSON batch.",
-        "description": "Bearer authentication runs in middleware. This handler completes both\nbranch authorization checks before polling the raw body. The report\ndescribes logical schema declarations and names the commit if published.\n\nFor validation use `POST /load/ndjson/check`. Older servers can ignore\nthe compatibility parameter `check=true` on this route and publish.",
+        "description": "Bearer authentication runs in middleware. This handler completes both\nbranch authorization checks before polling the raw body. The report\ndescribes logical schema declarations and names the commit if published.\n\nFor validation use `POST /load/ndjson/check`. A `check` parameter is rejected.",
         "operationId": "loadNdjson",
         "parameters": [
           {
@@ -10350,15 +10350,6 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/LoadMode"
-            }
-          },
-          {
-            "name": "check",
-            "in": "query",
-            "description": "On `POST /load/ndjson`, `true` asks for validation only (default `false`).\nOlder servers can ignore this flag and publish. Use `POST /load/ndjson/check`,\nwhich always validates without writing, regardless of this parameter.",
-            "required": false,
-            "schema": {
-              "type": "boolean"
             }
           },
           {
@@ -10403,7 +10394,7 @@
           }
         ],
         "requestBody": {
-          "description": "Strict raw graph-level NDJSON. Each nonblank line is exactly one node envelope {\"type\":\"<Node>\",\"id\":\"<entity-id>\",\"data\":{...}} or edge envelope {\"edge\":\"<Edge>\",\"id\":\"<entity-id>\",\"from\":\"<src-id>\",\"to\":\"<dst-id>\",\"data\":{...}}. `data` defaults to {} and holds user properties; the optional top-level `id` follows ordinary ID semantics. Legacy-vintage graphs also accept `data.id` as identity when top-level `id` is absent and refuse both placements together. Duplicate, unknown, reserved physical, and noncanonical supplied entity-ID members are refused.",
+          "description": "Strict raw graph-level NDJSON. Each nonblank line is exactly one node envelope {\"type\":\"<Node>\",\"id\":\"<entity-id>\",\"data\":{...}} or edge envelope {\"edge\":\"<Edge>\",\"id\":\"<entity-id>\",\"from\":\"<src-id>\",\"to\":\"<dst-id>\",\"data\":{...}}. `data` defaults to {} and holds user properties; the optional top-level `id` follows ordinary ID semantics. The `id` property inside `data` is an ordinary user property. Duplicate, unknown, reserved physical, and noncanonical supplied entity-ID members are refused.",
           "content": {
             "application/x-ndjson": {
               "schema": {
@@ -10767,7 +10758,7 @@
           "mutations"
         ],
         "summary": "Check a strict NDJSON load without creating a branch or publishing a commit.",
-        "description": "Applies the same permissions, limits, validation and resolution as\n`POST /load/ndjson`. A missing target with `from` is checked against its\nbase. Authorization precedes reading the body. The route always checks,\neven if `check` is omitted or false. If the server lacks this route,\nnever retry through `POST /load/ndjson`.",
+        "description": "Applies the same permissions, limits, validation and resolution as\n`POST /load/ndjson`. A missing target with `from` is checked against its\nbase. Authorization precedes reading the body. Omit the `check` parameter.\nIf the server lacks this route, never retry through `POST /load/ndjson`.",
         "operationId": "loadNdjsonCheck",
         "parameters": [
           {
@@ -10804,15 +10795,6 @@
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/LoadMode"
-            }
-          },
-          {
-            "name": "check",
-            "in": "query",
-            "description": "On `POST /load/ndjson`, `true` asks for validation only (default `false`).\nOlder servers can ignore this flag and publish. Use `POST /load/ndjson/check`,\nwhich always validates without writing, regardless of this parameter.",
-            "required": false,
-            "schema": {
-              "type": "boolean"
             }
           },
           {
@@ -13309,7 +13291,7 @@
           "queries"
         ],
         "summary": "Invoke a curated, server-side stored query by name.",
-        "description": "The query source comes from the graph's `queries:` registry, not the\nrequest body — callers send only runtime inputs (`params`, `branch`,\n`snapshot`). Gated by the `invoke_query` Cedar action at the boundary;\na stored *mutation* additionally passes the engine's `change` gate\n(double-gated). An actor **without** `invoke_query` cannot tell a denied\nquery from a missing one — both return the same 404, so the catalog\ncan't be probed without the grant. Once `invoke_query` is held, the\ninner `read`/`change` gate may surface a 403 for an existing query the\nactor can't run (the intended double-gate signal).",
+        "description": "Send `expect_mutation` as `false` for a read or `true` for a mutation.\nThe graph's `queries:` registry supplies the source. Callers may supply\n`params`, `branch` or `snapshot`. The boundary checks `invoke_query` and\na stored *mutation* additionally passes the engine's `change` gate\n(double-gated). An actor **without** `invoke_query` cannot tell a denied\nquery from a missing one — both return the same 404, so the catalog\ncan't be probed without the grant. Once `invoke_query` is held, the\ninner `read`/`change` gate may surface a 403 for an existing query the\nactor can't run (the intended double-gate signal).",
         "operationId": "queryInvoke",
         "parameters": [
           {
@@ -13356,17 +13338,11 @@
           "content": {
             "application/json": {
               "schema": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/InvokeStoredQueryRequest"
-                  }
-                ]
+                "$ref": "#/components/schemas/InvokeStoredQueryRequest"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -13391,7 +13367,7 @@
             }
           },
           "400": {
-            "description": "Bad request (param type error; snapshot on a stored mutation); api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
+            "description": "Invalid invocation, including missing or mismatched expect_mutation; api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13591,6 +13567,27 @@
               }
             }
           },
+          "415": {
+            "description": "Request body must use application/json",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.15"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
           "424": {
             "description": "A stored mutation could not probe or read an allowed external Blob source",
             "headers": {
@@ -13701,7 +13698,7 @@
           "queries"
         ],
         "summary": "Invoke one stored mutation with a required graph-head precondition.",
-        "description": "A distinct path makes support observable before any mutation runs; older\nservers return 404 instead of ignoring an unknown conditional header.",
+        "description": "Set `expect_mutation` to `true`. The conditional route requires the\n`Omnigraph-If-Graph-Commit` header.",
         "operationId": "queryInvokeIfGraphCommit",
         "parameters": [
           {
@@ -13757,17 +13754,11 @@
           "content": {
             "application/json": {
               "schema": {
-                "oneOf": [
-                  {
-                    "type": "null"
-                  },
-                  {
-                    "$ref": "#/components/schemas/InvokeStoredQueryRequest"
-                  }
-                ]
+                "$ref": "#/components/schemas/InvokeStoredQueryRequest"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -13973,6 +13964,27 @@
           },
           "413": {
             "description": "Stored keyed mutation exceeds the per-commit entity or byte ceiling; payload_too_large when the request body exceeds its route limit before operation admission",
+            "headers": {
+              "Omnigraph-Http-Api": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "0.15"
+                  ]
+                },
+                "description": "Supported Omnigraph HTTP API contract."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorOutput"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Request body must use application/json",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -15147,7 +15159,7 @@
         "tags": [
           "health"
         ],
-        "summary": "Readiness witness (RFC 0049).",
+        "summary": "Readiness witness (ADR 0049).",
         "description": "Unauthenticated, and therefore minimal: it reports whether this replica\nis serving or draining, the applied `config_digest` it booted from, the\nledger revision and CAS it read, and registry/ready/loading/blocked counts. Graph\nids stay behind authenticated catalog endpoints. Partial availability is\nready but degraded after loading finishes; loading, no available graph or\nshutdown returns 503. A valid\nempty registry is ready. `/healthz` reports liveness independently.",
         "operationId": "readiness",
         "responses": {
@@ -16377,6 +16389,7 @@
           "graph_commit_id",
           "graph_manifest_version",
           "created_at",
+          "published",
           "kind"
         ],
         "properties": {
@@ -16408,7 +16421,7 @@
           },
           "kind": {
             "$ref": "#/components/schemas/CommitKind",
-            "description": "Which kind of commit this is. Required on the wire; a legacy receipt\nwithout it derives `published` or `unpublished` from `published`."
+            "description": "The commit kind determines whether this receipt is published."
           },
           "merged_parent_commit_id": {
             "type": [
@@ -16491,7 +16504,7 @@
       },
       "DiagnosticOutput": {
         "type": "object",
-        "description": "The diagnostics contract for a refused query (RFC 0047): a stable code\n(`Q…` parse, `T…` typecheck, `P…` plan, `E…` execution); where the failure is, as a source position\nor as the stage and expression when it is post-parse; what was expected or\nviolated; and one concrete fix, absent when `expected` names the decision.\nRides `ErrorOutput.diagnostic` as an additive detail because\n[`ErrorCode`] is a closed compatibility contract.",
+        "description": "The diagnostics contract for a refused query (ADR 0047): a stable code\n(`Q…` parse, `T…` typecheck, `P…` plan, `E…` execution); where the failure is, as a source position\nor as the stage and expression when it is post-parse; what was expected or\nviolated; and one concrete fix, absent when `expected` names the decision.\nRides `ErrorOutput.diagnostic` as an additive detail because\n[`ErrorCode`] is a closed compatibility contract.",
         "required": [
           "code",
           "expected"
@@ -17318,13 +17331,6 @@
             ],
             "description": "Target branch. Defaults to `main`. Without `from`, the branch must\nalready exist — a missing branch is a 404, never an implicit fork."
           },
-          "check": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "On `POST /load`, `true` asks for validation only (default `false`).\nOlder servers can ignore this flag and publish. Use `POST /load/check`,\nwhich always validates without writing, regardless of this field."
-          },
           "data": {
             "type": "string",
             "description": "NDJSON payload: one record per line, each shaped\n`{\"type\": \"<TypeName>\", \"data\": {...}}`.",
@@ -17358,6 +17364,9 @@
       "InvokeStoredQueryRequest": {
         "type": "object",
         "description": "Body for `POST /queries/{name}` — invokes the server-side stored query\nnamed in the path. The query source and name come from the registry,\nnever the body; only the runtime inputs are supplied here.",
+        "required": [
+          "expect_mutation"
+        ],
         "properties": {
           "branch": {
             "type": [
@@ -17367,11 +17376,8 @@
             "description": "Branch to run against. Defaults to `main`; for a stored mutation the\nwrite targets this branch."
           },
           "expect_mutation": {
-            "type": [
-              "boolean",
-              "null"
-            ],
-            "description": "The kind the caller expects: `Some(false)` for\n`omnigraph query <name>`, `Some(true)` for `omnigraph mutate <name>`.\nWhen set and it disagrees with the stored query's actual kind, the\nserver rejects the call (400) so the verb asserts the kind. `None`\n(the default) skips the check — preserving older clients and aliases."
+            "type": "boolean",
+            "description": "Required even for a parameterless query. Use `false` for a read or\n`true` for a mutation. A mismatch returns 400 before execution."
           },
           "params": {
             "description": "JSON object keyed by declared parameter name. Unknown names are\nrejected even when the omitted parameter is nullable."
@@ -18152,6 +18158,7 @@
           "query_name",
           "target",
           "row_count",
+          "columns",
           "rows"
         ],
         "properties": {
@@ -18159,7 +18166,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "Projection order, including columns omitted from every row because all values are null."
           },
           "graph_commit_id": {
             "type": [
@@ -18277,7 +18285,7 @@
       },
       "ReadinessOutput": {
         "type": "object",
-        "description": "The readiness witness of one replica (`GET /readyz`, RFC 0049): whether\nit is serving or draining, the applied revision it booted from, and how\nmany graphs it does and does not serve. Unauthenticated, so it carries\nno graph id: those stay behind `GET /graphs`.",
+        "description": "The readiness witness of one replica (`GET /readyz`, ADR 0049): whether\nit is serving or draining, the applied revision it booted from, and how\nmany graphs it does and does not serve. Unauthenticated, so it carries\nno graph id: those stay behind `GET /graphs`.",
         "required": [
           "ready",
           "status",
@@ -18438,29 +18446,21 @@
       "SchemaOutput": {
         "type": "object",
         "required": [
-          "schema_source"
+          "schema_source",
+          "system_columns",
+          "catalogue_source"
         ],
         "properties": {
           "catalogue_source": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The engine catalogue's built-in `@` types as `.pg`-style\ndeclarations, listed beside the graph's own schema: read-only rows\nthe binary derives from its registries, never part of the schema\nsource above. Optional for compatibility with servers predating it."
+            "type": "string",
+            "description": "Read-only declarations of the engine catalogue's built-in `@` types."
           },
           "schema_source": {
             "type": "string"
           },
           "system_columns": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/SystemColumnsOutput",
-                "description": "The graph's physical system column spellings: `__id`/`__src`/`__dst`\non current-vintage graphs, `id`/`src`/`dst` on legacy ones. This is\nstorage discovery for loaders, exports and raw readers of mixed\nvintages; query results address identity and endpoints through the\nmeta-fields `@id`, `@src` and `@dst` on every vintage. Optional for\ncompatibility with servers predating the field."
-              }
-            ]
+            "$ref": "#/components/schemas/SystemColumnsOutput",
+            "description": "Physical system columns (`__id`, `__src`, `__dst`). Queries use\nthe meta-fields `@id`, `@src` and `@dst`."
           }
         }
       },

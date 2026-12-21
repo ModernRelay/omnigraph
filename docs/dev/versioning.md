@@ -73,7 +73,7 @@ root and use its writer to resolve unfinished work.
 ## Recovery sidecars
 
 There is no recovery sidecar protocol to version. Builds up to the 0.11 line
-wrote recovery sidecar schema v9 under `__recovery/`; since RFC 0067 no writer
+wrote recovery sidecar schema v9 under `__recovery/`; since ADR 0067 no writer
 arms one and no build interprets one. A read-write open refuses a graph that
 still carries a sidecar until the build that wrote it has resolved it. See
 [recovery.md](recovery.md).
@@ -130,7 +130,7 @@ without credentials and with a five-second discovery bound, then validates the
 actual response header before consuming its body. Discovery failure means that
 request was not sent; a response mismatch after dispatch leaves effects unknown.
 Graph HTTP requests follow no redirects and retry nothing automatically. See the
-[HTTP admission decision](../rfcs/2026-09-30-v012-http-admission.md) and
+[HTTP admission decision](../adr/2026-09-30-v012-http-admission.md) and
 [operator guidance](../user/operations/server.md).
 
 Upgrade CLI, server and integrations together. The shared contract identifier is
@@ -233,7 +233,9 @@ definition.
 1. A change to what a pin or a schema-contract row records is a manifest
    format change: it takes a stamp or contract version and the
    graph-storage checklist above.
-2. A new detached transaction kind needs its twin-replay surface guard first.
+2. Guard each new detached transaction kind with a test that reopens its
+   exact detached version and verifies the transaction UUID. A logical
+   version number cannot identify an alternative linear copy.
 3. Never infer missing lifetime identity from aliases.
 
 ### Lance

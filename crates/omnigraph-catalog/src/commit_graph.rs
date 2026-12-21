@@ -12,7 +12,7 @@ use crate::history;
 use crate::state::{BlockRun, LineageRegistry, MergeEdge};
 
 /// What a graph commit is on the wire: a commit of a branch's lineage, a
-/// publishable proposal (RFC "Unpublished graph commits"), or an unattached
+/// publishable proposal (ADR "Unpublished graph commits"), or an unattached
 /// snapshot that is never published (RFC "Unattached graph branches").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -206,7 +206,12 @@ impl HistoryCache {
                 Some(rows) => rows,
                 None => {
                     let rows = Arc::new(
-                        crate::state::read_cold_registry(dataset, std::slice::from_ref(fragment))
+                        crate::reader_seam::reader_for(dataset)
+                            .cold_registry(
+                                dataset,
+                                dataset.version().version,
+                                std::slice::from_ref(fragment),
+                            )
                             .await?,
                     );
                     self.cold

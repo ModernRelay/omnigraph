@@ -79,7 +79,7 @@ pub(super) async fn ensure_indices_on_as(
 /// physical acceleration changes cost, never an answer), from the same
 /// enumeration (`declared_indexes`) and the same segment rules `index build`
 /// plans with, so report and build cannot drift.
-/// RFC 0046's `degraded` is `Lagging`. No state says an index refuses a query:
+/// ADR 0046's `degraded` is `Lagging`. No state says an index refuses a query:
 /// no query reads a full-text index, so none can refuse one.
 ///
 /// Every state but `Current` and `Unsupported` is one an Omnigraph command
@@ -688,8 +688,10 @@ pub(super) async fn index_status_on_branch(
     only: Option<&std::collections::BTreeSet<String>>,
     probe: TrainabilityProbe,
 ) -> Result<IndexStatusReport> {
-    let snapshot = db.snapshot_for_branch(branch).await?;
-    index_status_on_snapshot(db, branch, snapshot, only, probe).await
+    let (resolved, catalog) = db
+        .capture_read_view(ReadTarget::branch(branch.unwrap_or("main")))
+        .await?;
+    index_status_on_snapshot(db, branch, resolved.snapshot, &catalog, only, probe).await
 }
 
 /// [`index_status_on_branch`] over a snapshot the caller already holds, so a
@@ -699,10 +701,10 @@ pub(super) async fn index_status_on_snapshot(
     db: &Omnigraph,
     branch: Option<&str>,
     snapshot: crate::db::Snapshot,
+    catalog: &Catalog,
     only: Option<&std::collections::BTreeSet<String>>,
     probe: TrainabilityProbe,
 ) -> Result<IndexStatusReport> {
-    let catalog = db.catalog();
     let mut table_keys: Vec<String> = catalog
         .node_types
         .keys()
@@ -724,7 +726,7 @@ pub(super) async fn index_status_on_snapshot(
             .load_indices()
             .await
             .map_err(OmniError::storage)?;
-        for declared in declared_indexes(&catalog, &table_key) {
+        for declared in declared_indexes(catalog, &table_key) {
             let facts = index_facts(db, &ds, &declared, total, &inventory, probe).await?;
             indexes.push(classify_index(&table_key, &declared, &facts));
         }
@@ -890,7 +892,9 @@ pub(super) async fn failpoint_publish_table_head_without_index_rebuild_for_test(
     table_branch: Option<&str>,
 ) -> Result<u64> {
     let branch = normalize_branch_name(branch)?;
-    let snapshot = db.snapshot_for_branch(branch.as_deref()).await?;
+    let snapshot = db
+        .snapshot_of(ReadTarget::branch(branch.as_deref().unwrap_or("main")))
+        .await?;
     let entry = snapshot
         .dataset(table_key)
         .ok_or_else(|| OmniError::manifest(missing_graph_type_at_snapshot(table_key)))?;
@@ -921,7 +925,7 @@ pub(super) async fn failpoint_publish_table_head_without_index_rebuild_for_test(
             .table_fork_owner()
             .map(str::to_string)
     } else {
-        // A first-touch fork carries no intent record (RFC 0067); ownership
+        // A first-touch fork carries no intent record (ADR 0067); ownership
         // of a fork the entry does not name yet is proven by ref equality.
         None
     };
@@ -940,7 +944,7 @@ pub(super) async fn failpoint_publish_table_head_without_index_rebuild_for_test(
         version_metadata: state
             .version_metadata
             .with_table_fork_owner(table_fork_owner.as_deref())
-            .with_last_linear_version(entry.version_metadata.last_linear_version()),
+            .with_last_linear_version(Some(state.version)),
     };
     let mut expected = crate::db::manifest::ExpectedTableVersions::new();
     expected.insert(
@@ -1650,22 +1654,8 @@ pub(super) struct IndexWorkStatus {
     pub(super) pending: Vec<PendingIndex>,
 }
 
-/// Returns the declared scalar/vector index work that
-/// `build_indices_on_dataset_for_catalog` would build, plus pending-only work,
-/// for one operation-local accepted catalog and one selected dataset snapshot.
-/// The table must have at least one row (the ensure_indices loop has
-/// `if row_count > 0 { build_indices(...) }`, so empty tables produce
-/// zero commits and must NOT become publication targets).
-///
-/// Per `build_indices_on_dataset_for_catalog`, nodes get BTree (id) plus, for
-/// each one-column `@index`/`@key` property, the indexes
-/// `PropType::index_kinds` assigns its declaration: a BITMAP for enums and
-/// `Bool`, a LABEL_LIST for lists, for free-text Strings a BTREE (a `@key`
-/// alone), NGRAM and BTREE (`@index`) or FTS, NGRAM and BTREE
-/// (`@index(fulltext, ...)`), a BTREE for the other orderable scalars
-/// (DateTime/Date/numeric), or a Vector index. Edges get BTree only (id, src,
-/// dst). This helper and the builder share `PropType::index_kinds` so they
-/// cannot drift — see its doc comment.
+/// Index work for one pinned table under the accepted catalog. A declaration
+/// that cannot be built yet is reported without advancing the table.
 #[derive(Default)]
 pub(super) struct PlannedIndexWork {
     pub(super) specs: Vec<crate::storage_layer::IndexBuildSpec>,
@@ -1913,179 +1903,8 @@ pub(super) async fn index_work_status_on_dataset_for_catalog(
     })
 }
 
-/// Result of opening a sub-table for mutation. `handle` is `None` only when a
-/// non-strict (Insert/Merge) op on the WriteTxn's own branch skipped the
-/// accumulation open (RFC-013 step 3b collapse #1) — there the caller needs just
-/// `expected_version`. It is always `Some` for strict operations, the fork
-/// path, and the test-only non-transactional opener.
-#[derive(Debug)]
-pub(crate) struct OpenedForMutation {
-    /// Immutable logical table lifetime captured from the same manifest entry
-    /// as `expected_version`. Writers carry this through staging and publish;
-    /// the mutable alias is never used as OCC identity.
-    pub(crate) identity: crate::db::manifest::TableIdentity,
-    /// The opened dataset, or `None` on the non-strict-txn open-skip path.
-    pub(crate) handle: Option<SnapshotHandle>,
-    /// The publisher's CAS fence: the opened handle's version, or — when the open
-    /// was skipped — the pinned base entry's version (equal absent uncovered drift).
-    pub(crate) expected_version: u64,
-    pub(crate) full_path: String,
-    pub(crate) table_branch: Option<String>,
-    /// The ref the pin was read on, see `NativeRefPin`.
-    pub(crate) pinned_native_ref: Option<String>,
-    /// The manifest registration the pin was read from (RFC 0067), which the
-    /// staging reopen resolves.
-    pub(crate) entry: crate::db::DatasetEntry,
-}
-
 decide_seam! {
     pub static FORK_BEFORE_CLASSIFY = ("fork.before_classify", AnyWrite, [Fail]);
-}
-
-#[cfg(test)]
-impl OpenedForMutation {
-    /// Raw-write fixtures use the no-transaction path, which must open a handle.
-    pub(crate) fn require_handle(self, ctx: &str) -> (SnapshotHandle, String, Option<String>) {
-        let handle = self.handle.unwrap_or_else(|| {
-            panic!("{ctx}: open_for_mutation returned no handle on a path that requires one")
-        });
-        (handle, self.full_path, self.table_branch)
-    }
-}
-
-/// Open a sub-table for mutation. The `op_kind` selects the strict-vs-relaxed
-/// pre-stage version-check policy — see [`crate::db::MutationOpKind`] for the
-/// rationale per kind. Insert / Merge skip the strict
-/// `ensure_expected_version` check (Lance's natural conflict resolver +
-/// per-(table, branch) queue + publisher CAS handle drift); Update / Delete /
-/// SchemaRewrite keep it (read-modify-write SI).
-pub(super) async fn open_for_mutation_on_branch(
-    db: &Omnigraph,
-    branch: Option<&str>,
-    table_key: &str,
-    op_kind: crate::db::MutationOpKind,
-    txn: Option<&crate::db::WriteTxn>,
-) -> Result<OpenedForMutation> {
-    // Source the resolved (snapshot, branch). With a `WriteTxn` the contract was
-    // validated once at capture, so use the pinned base + resolved branch instead
-    // of `resolved_branch_target` (which re-runs `ensure_schema_state_valid`). The
-    // base is the same fresh per-branch manifest read the no-txn path would have
-    // resolved — only the redundant schema re-validation is dropped. Without a txn
-    // this is byte-identical to the prior `resolved_branch_target` call.
-    let (snapshot, resolved_branch) = match txn {
-        Some(txn) => (txn.base.clone(), txn.branch.clone()),
-        None => {
-            let resolved = db.resolved_branch_target(branch).await?;
-            (resolved.snapshot, resolved.branch)
-        }
-    };
-    let entry = snapshot
-        .dataset(table_key)
-        .ok_or_else(|| OmniError::manifest(missing_graph_type_at_snapshot(table_key)))?;
-    let full_path = format!("{}/{}", db.root_uri, entry.dataset_path);
-    let native_active = match resolved_branch.as_deref() {
-        Some(branch) => Some(match snapshot.native_branch() {
-            Some(native) => native.to_string(),
-            None => db.native_branch_for(branch).await?,
-        }),
-        None => None,
-    };
-
-    // Collapse #1 (RFC-013 step 3b): a non-strict op (Insert/Merge) on the txn's
-    // own branch needs no dataset open for ACCUMULATION — the only thing the
-    // caller reads from this handle on the non-strict path is `.version()` (the
-    // publisher's CAS fence), which is exactly the pinned base version. The base
-    // already validated the schema contract once, and the staging reopen
-    // (`reopen_for_mutation`) plus the publisher CAS in `commit_all` are the real
-    // drift guards. So skip `open_dataset_head` entirely and source the
-    // expected version from the pinned entry.
-    //
-    // Gated on `txn.is_some()`: callers without an accumulation transaction
-    // always open a handle. STRICT ops (Update/Delete/
-    // SchemaRewrite) always open live HEAD + run `ensure_expected_version`
-    // (read-modify-write SI), and any write that must FORK (the table isn't yet on
-    // the resolved branch) opens too (the fork is a real Lance state advance the
-    // manifest snapshot can't substitute for).
-    if txn.is_some() && !op_kind.strict_pre_stage_version_check() {
-        match resolved_branch.as_deref() {
-            // Non-strict, table already on the active branch → no open, no fork.
-            Some(_) => {
-                return Ok(OpenedForMutation {
-                    identity: entry.identity,
-                    entry: entry.clone(),
-                    handle: None,
-                    expected_version: entry.published_dataset_version,
-                    full_path,
-                    table_branch: entry.native_dataset_branch.clone(),
-                    pinned_native_ref: entry.native_dataset_branch.clone(),
-                });
-            }
-            // Main branch, non-strict → no open. (Main never forks.)
-            None => {
-                return Ok(OpenedForMutation {
-                    identity: entry.identity,
-                    entry: entry.clone(),
-                    handle: None,
-                    expected_version: entry.published_dataset_version,
-                    full_path,
-                    table_branch: None,
-                    pinned_native_ref: entry.native_dataset_branch.clone(),
-                });
-            }
-        }
-    }
-
-    match resolved_branch.as_deref() {
-        None => {
-            // RFC 0067: the pinned image, never HEAD. The manifest CAS at
-            // publication is the read-set fence for every op kind.
-            let ds = db.open_pinned_for_write(&full_path, entry).await?;
-            Ok(OpenedForMutation {
-                identity: entry.identity,
-                entry: entry.clone(),
-                handle: Some(ds),
-                expected_version: entry.published_dataset_version,
-                full_path,
-                table_branch: None,
-                pinned_native_ref: entry.native_dataset_branch.clone(),
-            })
-        }
-        Some(active_branch) => {
-            // RFC-022-enrolled mutation/load adapters create a per-table Lance
-            // branch ref only under the final gates. Read and stage from the
-            // inherited source entry now; `commit_all` creates the target ref,
-            // then commits this transaction detached on the new ref. Legacy
-            // writers retain the eager fork path below.
-            native_active.as_deref().ok_or_else(|| {
-                OmniError::manifest_internal(format!(
-                    "branch '{active_branch}' resolved without a native ref"
-                ))
-            })?;
-            let (ds, table_branch) =
-                open_owned_dataset_for_branch_write(db, entry, &full_path).await?;
-            Ok(OpenedForMutation {
-                identity: entry.identity,
-                entry: entry.clone(),
-                handle: Some(ds),
-                expected_version: entry.published_dataset_version,
-                full_path,
-                table_branch,
-                pinned_native_ref: entry.native_dataset_branch.clone(),
-            })
-        }
-    }
-}
-
-/// A branch write stages detached on the dataset and native ref the
-/// inherited registration names, from that registration's pin (RFC
-/// "Detached-only tables", Branches: no table fork).
-pub(super) async fn open_owned_dataset_for_branch_write(
-    db: &Omnigraph,
-    entry: &crate::db::DatasetEntry,
-    full_path: &str,
-) -> Result<(SnapshotHandle, Option<String>)> {
-    let ds = db.open_pinned_for_write(full_path, entry).await?;
-    Ok((ds, entry.native_dataset_branch.clone()))
 }
 
 /// Index work deferred on this pass. A vector property without trainable
@@ -2097,146 +1916,6 @@ pub struct PendingIndex {
     pub type_key: String,
     pub property: String,
     pub reason: String,
-}
-
-pub(super) async fn build_indices_on_dataset(
-    db: &Omnigraph,
-    table_key: &str,
-    ds: &mut SnapshotHandle,
-) -> Result<Vec<PendingIndex>> {
-    let catalog = db.catalog();
-    build_indices_on_dataset_for_catalog(db, &catalog, table_key, ds).await
-}
-
-pub(super) async fn build_indices_on_dataset_for_catalog(
-    db: &Omnigraph,
-    catalog: &Catalog,
-    table_key: &str,
-    ds: &mut SnapshotHandle,
-) -> Result<Vec<PendingIndex>> {
-    let work = plan_index_work_on_dataset_for_catalog(db, catalog, table_key, ds).await?;
-    if work.specs.is_empty() {
-        return Ok(work.pending);
-    }
-
-    // A legacy single-table call: it owns its own budget.
-    let staged = db
-        .storage()
-        .stage_create_indices(
-            ds,
-            &work.specs,
-            &crate::table_store::MaintenanceBudget::default(),
-        )
-        .await
-        .map_err(|error| {
-            error.with_context(format!(
-                "stage index batch on {table_key} ({:?})",
-                work.specs
-            ))
-        })?;
-    // Retain the established test seam at the now-batched stage/commit
-    // boundary. EnsureIndices itself stages existing targets before its gates;
-    // legacy callers of this shared helper still exercise the same no-HEAD-
-    // movement guarantee.
-    fail(&ENSURE_INDICES_POST_STAGE_PRE_COMMIT_BTREE)?;
-    let new_ds = db
-        .storage()
-        .commit_staged(ds.clone(), staged)
-        .await
-        .map_err(|error| {
-            error.with_context(format!(
-                "commit index batch on {table_key} ({:?})",
-                work.specs
-            ))
-        })?;
-    *ds = new_ds;
-    Ok(work.pending)
-}
-
-async fn prepare_updates_for_commit(
-    db: &Omnigraph,
-    branch: Option<&str>,
-    updates: &[crate::db::DatasetUpdate],
-    txn: Option<&crate::db::WriteTxn>,
-) -> Result<Vec<crate::db::DatasetUpdate>> {
-    if updates.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // RFC-022 mutation/load adapter: the published pin names exactly one
-    // detached logical-data transaction per table. Building missing indexes
-    // here would add an extra CreateIndex commit that pin does not name.
-    // Indexes are derived state: enrolled mutation/load writes publish the
-    // exact data-table result and leave declared-index materialization to the
-    // existing ensure_indices/optimize reconciler. Legacy test/merge callers
-    // retain the shared rebuild tail below.
-    if txn.is_some() {
-        return Ok(updates.to_vec());
-    }
-
-    // Enrolled mutation/load returned above: derived-index work is deliberately
-    // outside their exact physical effect envelope. Legacy callers retain the
-    // historical reopen/build path.
-    let snapshot = db.snapshot_for_branch(branch).await?;
-    let mut prepared = Vec::with_capacity(updates.len());
-
-    for update in updates {
-        let Some(entry) = snapshot.dataset(&update.type_key) else {
-            return Err(OmniError::manifest(missing_graph_type_at_snapshot(
-                &update.type_key,
-            )));
-        };
-
-        let mut prepared_update = update.clone();
-        if prepared_update.entity_count > 0 {
-            let full_path = format!("{}/{}", db.root_uri, entry.dataset_path);
-            // A legacy caller committed linearly on HEAD, so HEAD is the
-            // version its update names; the strict check is a defense-in-depth
-            // assertion that the dataset state matches what it just committed.
-            let mut ds = db
-                .storage()
-                .open_dataset_head(&full_path, prepared_update.native_dataset_branch.as_deref())
-                .await?;
-            db.storage().ensure_expected_version(
-                &ds,
-                &prepared_update.type_key,
-                prepared_update.published_dataset_version,
-            )?;
-            // Any column not yet buildable (e.g. a vector column whose rows
-            // have null embeddings) is deferred and logged inside
-            // build_indices; a later ensure_indices/optimize materializes it.
-            // Legacy merge/test callers must not fail on it; enrolled
-            // mutation/load callers returned before this block.
-            let _pending = build_indices_on_dataset(db, &prepared_update.type_key, &mut ds).await?;
-            let state = db.storage().table_state(&full_path, &ds).await?;
-            prepared_update.published_dataset_version = state.version;
-            prepared_update.entity_count = state.row_count;
-            prepared_update.version_metadata = state
-                .version_metadata
-                .with_table_fork_owner(prepared_update.version_metadata.table_fork_owner())
-                .with_last_linear_version(entry.version_metadata.last_linear_version());
-        }
-
-        prepared.push(prepared_update);
-    }
-
-    Ok(prepared)
-}
-
-#[cfg(test)]
-async fn commit_prepared_updates(
-    db: &Omnigraph,
-    updates: &[crate::db::DatasetUpdate],
-    actor_id: Option<&str>,
-) -> Result<u64> {
-    let (installed, mut next) = db.installed_coordinator_copy();
-    let outcome = next.commit_updates_with_actor(updates, actor_id).await;
-    db.install_coordinator(next, &installed);
-    let PublishedSnapshot {
-        graph_manifest_version: manifest_version,
-        ..
-    } = outcome?;
-    Ok(manifest_version)
 }
 
 #[cfg(feature = "failpoints")]
@@ -2294,27 +1973,11 @@ pub(super) async fn commit_prepared_updates_on_branch_with_expected(
     Ok(manifest_version)
 }
 
-// Used only by in-tree tests (`#[cfg(test)]`); the runtime path now uses
-// `commit_updates_on_branch_with_expected` exclusively.
-#[cfg(test)]
-pub(super) async fn commit_updates(
-    db: &mut Omnigraph,
-    updates: &[crate::db::DatasetUpdate],
-) -> Result<u64> {
-    let current_branch = db
-        .coordinator
-        .load_full()
-        .current_branch()
-        .map(str::to_string);
-    let prepared = prepare_updates_for_commit(db, current_branch.as_deref(), updates, None).await?;
-    commit_prepared_updates(db, &prepared, None).await
-}
-
 /// Where a prepared write's publication lands.
 pub(crate) enum Publication {
     /// Advance the branch head: the ordinary publish.
     Publish,
-    /// Write an unpublished commit (RFC "Unpublished graph commits"): the
+    /// Write an unpublished commit (ADR "Unpublished graph commits"): the
     /// branch head is unchanged, and a merge carries its held inputs.
     Propose(Option<crate::db::manifest::UnpublishedMergeInputs>),
     /// Write an unattached snapshot (RFC "Unattached graph branches"): a
@@ -2413,13 +2076,6 @@ pub(super) async fn commit_updates_on_branch_with_expected(
             "publication branch differs from its captured write transaction",
         ));
     }
-    // Every step before `publish_prepared` reads; the detached effects the
-    // updates name are unreachable until the publisher's one CAS, so a failure
-    // here is definite.
-    let prepared = prepare_updates_for_commit(db, branch, updates, Some(txn))
-        .await
-        .map_err(OmniError::unpublished)?;
-
     // Once, not per attempt: every attempt reads the same head and carries
     // the same nonce, so another call would record no new fact. The hook runs
     // before the coordinator lock, and the publisher has not been called, so
@@ -2440,7 +2096,7 @@ pub(super) async fn commit_updates_on_branch_with_expected(
     }
 
     debug_assert_eq!(lineage_intent.actor_id.as_deref(), actor_id);
-    let changes = prepared
+    let changes = updates
         .iter()
         .cloned()
         .map(ManifestChange::Update)

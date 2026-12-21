@@ -1,7 +1,7 @@
 # issue: 583
 # red_on: 2026-09-07, main @ ad425c68 (no edge keys yet): the schema is refused at parse, "@key constraint is not supported on edges (edge Knows)"; with that line removed the same fork returned the a->c edge TWICE from the bound traversal and count($w.since) was 2, one physical row per side of the fork (the #583 shape).
 # notes: Both branches insert the same keyed edge. Merge must keep one row and count 1.
-# notes: The unkeyed counterpart keeps both rows (RFC 0044).
+# notes: The unkeyed counterpart keeps both rows (ADR 0044).
 
 --- runner
 timeout_ms: 10000

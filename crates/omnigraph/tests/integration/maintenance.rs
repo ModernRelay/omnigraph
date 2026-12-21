@@ -1471,7 +1471,7 @@ async fn optimize_preserves_versions_under_stale_auto_cleanup_config_on_data_tab
 // appended after it was built (build_indices is existence-gated), so those
 // rows are scanned unindexed. `optimize` must fold them back in via Lance's
 // incremental `optimize_indices`, restoring BTREE coverage. Full-text coverage
-// is refreshed only by an explicit rebuild (RFC 0043).
+// is refreshed only by an explicit rebuild (ADR 0043).
 #[tokio::test]
 async fn optimize_reindexes_fragments_appended_after_index_build() {
     const SCHEMA: &str = r#"
@@ -1592,7 +1592,7 @@ node Doc {
 // History: Lance 8 fixed the first blob-v2 compaction failure, but Lance 9 still
 // misclassified a valid empty inline blob at the start of a fragment as null
 // during compaction (lance#7965), with a blob-v1 form that could damage a
-// neighbouring payload. Lance 10 is therefore the RFC-033 prerequisite. This
+// neighbouring payload. Lance 10 is therefore the ADR 0033 prerequisite. This
 // graph-level twin of `lance_surface_guards.rs::compact_files_succeeds_on_blob_columns`
 // proves `optimize` publishes the fixed result atomically with a plain table and
 // preserves Arrow validity plus exact bytes, not merely row count.
@@ -3716,6 +3716,65 @@ async fn cleanup_keep_one_preserves_head_and_table_remains_readable() {
     );
 }
 
+// contract: E1, read+reclaim
+#[tokio::test]
+async fn cleanup_keeps_a_snapshot_until_its_last_scan_stream_drops_issue_958() {
+    // Reopen on every sweep so no graph handle spans two steps.
+    async fn sweep(uri: &str, person: &str) -> BTreeSet<u64> {
+        let db = Omnigraph::open(uri).await.unwrap();
+        let rows = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+        detached_versions(person).await
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = init_and_load(&dir).await;
+    insert_person(&db, "main", "before").await;
+    let person = node_table_uri(&db, "Person").await;
+    let pin = helpers::pinned_version(&db, "main", "node:Person").await;
+    let snapshot = snapshot_main(&db).await.unwrap();
+    db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+    drop(db);
+
+    assert!(sweep(uri, &person).await.contains(&pin), "snapshot");
+    let dataset = snapshot.open_dataset("node:Person").await.unwrap();
+    drop(snapshot);
+    assert!(sweep(uri, &person).await.contains(&pin), "dataset");
+    let scanner = dataset.scan();
+    drop(dataset);
+    assert!(sweep(uri, &person).await.contains(&pin), "scanner");
+    let stream = scanner.try_into_stream().await.unwrap();
+    drop(scanner);
+    assert!(sweep(uri, &person).await.contains(&pin), "stream");
+
+    let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert!(
+        helpers::collect_column_strings(&batches, "name")
+            .iter()
+            .any(|name| name == "before")
+    );
+    assert!(!sweep(uri, &person).await.contains(&pin), "stream dropped");
+
+    // An idle handle holds no read. A new index report must capture the live
+    // branch, even after a different handle has swept its old table version.
+    let idle = Omnigraph::open(uri).await.unwrap();
+    let stale = helpers::pinned_version(&idle, "main", "node:Person").await;
+    let writer = helpers::session(Omnigraph::open(uri).await.unwrap());
+    insert_person(&writer, "main", "after").await;
+    drop(writer);
+    assert!(!sweep(uri, &person).await.contains(&stale), "idle handle");
+    // Cleanup can itself publish a release decision. Compare with a cold open
+    // after the sweep, before the idle handle has done any other work.
+    let fresh = Omnigraph::open(uri).await.unwrap();
+    let head = snapshot_main(&fresh)
+        .await
+        .unwrap()
+        .graph_manifest_version();
+    let report = idle.index_status("main", None).await.unwrap();
+    assert_eq!(report.graph_manifest_version, head);
+}
+
 #[tokio::test]
 async fn cleanup_keep_exceeding_history_preserves_every_available_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -3955,6 +4014,12 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
 
     db.branch_create("feature").await.unwrap();
     let feature_pin = helpers::pinned_version(&db, "feature", "node:Person").await;
+    let published = snapshot_main(&db)
+        .await
+        .unwrap()
+        .dataset("node:Person")
+        .unwrap()
+        .published_dataset_version;
     add_person_fragments(&db).await;
     assert_ne!(
         helpers::pinned_version(&db, "main", "node:Person").await,
@@ -3962,6 +4027,11 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
         "precondition: main advanced"
     );
 
+    // Put different data at exactly the lazy branch's logical counter.
+    // A matching linear version must never authorize deletion.
+    let foreign =
+        helpers::forge_linear_head_from_pin(&db, "main", "node:Person", published - 1).await;
+    assert_eq!(foreign, published);
     let person_uri = node_table_uri(&db, "Person").await;
     std::fs::remove_file(
         std::path::Path::new(&person_uri)
@@ -4005,7 +4075,9 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
         company
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("another table")),
+            .is_some_and(|error| error.contains("another table")
+                && error.contains("node:Person")
+                && error.contains(&feature_pin.to_string())),
         "a failed capture cannot authorize a graph-wide release: {company:?}"
     );
     assert_eq!(company.manifests_removed, 0);
@@ -4245,19 +4317,16 @@ async fn cleanup_then_optimize_preserves_rows_and_table_remains_writable() {
 }
 
 #[tokio::test]
-async fn cleanup_reconciles_orphaned_branch_forks() {
-    // An incomplete prior `branch_delete` can leave a per-table Lance branch
-    // that the manifest no longer references (a "zombie" fork). It is
-    // unreachable through any snapshot but pins its `tree/{branch}/` storage.
-    // `cleanup` must reconcile it away: drop every Lance branch absent from the
-    // manifest authority, without touching `main`.
+async fn cleanup_preserves_unowned_native_table_branches() {
+    // Neither absence from the graph catalog nor a generated-looking name
+    // proves that Omnigraph owns a table branch. Exercise both and a child.
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
     let people_before = count_rows(&db, "node:Person").await;
     assert!(people_before > 0, "fixture should seed Person rows");
 
-    // Forge an orphaned fork the manifest never knew about.
+    let lookalike = "fork.01ARZ3NDEKTSV4RRFFQ69G5FAV.m42.01ARZ3NDEKTSV4RRFFQ69G5FAW";
     let person_uri = node_table_uri(&db, "Person").await;
     let tagged_ref =
         std::path::Path::new(&person_uri).join("_refs/branches/protected%2Fdata%2Ftopic.json");
@@ -4265,6 +4334,7 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
         let mut ds = Dataset::open(&person_uri).await.unwrap();
         let base = ds.version().version;
         ds.create_branch("ghost", base, None).await.unwrap();
+        ds.create_branch(lookalike, base, None).await.unwrap();
         let mut parent = ds
             .create_branch("long-orphan-parent", base, None)
             .await
@@ -4345,36 +4415,21 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
     .await
     .unwrap();
 
-    // Orphan reclaimed; main untouched.
-    {
-        let ds = Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            !ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "ghost")),
-            "cleanup should reconcile the orphaned 'ghost' fork away"
-        );
-    }
-    for branch in [
-        "ghost",
-        "long-orphan-parent",
-        "z",
-        "zombie",
-        "partial",
-        "team",
-    ] {
-        assert!(
-            !std::path::Path::new(&person_uri)
-                .join("tree")
-                .join(branch)
-                .exists(),
-            "cleanup must reclaim native tree {branch}"
-        );
-    }
     let ds = Dataset::open(&person_uri).await.unwrap();
-    assert!(ds.list_branches().await.unwrap().contains_key("tagged"));
+    let refs = ds.list_branches().await.unwrap();
+    for name in ["ghost", lookalike, "long-orphan-parent", "z", "tagged"] {
+        assert!(refs.contains_key(name), "lost native table ref {name}");
+        ds.checkout_branch(name).await.unwrap();
+    }
+    for name in ["zombie", "partial", "team"] {
+        assert!(
+            std::path::Path::new(&person_uri)
+                .join("tree")
+                .join(name)
+                .exists(),
+            "a missing ref does not confer ownership of {name}"
+        );
+    }
     ds.tags().delete("keep").await.unwrap();
     assert!(
         std::path::Path::new(&person_uri)
@@ -4386,37 +4441,21 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
     assert_eq!(
         count_rows(&db, "node:Person").await,
         people_before,
-        "cleanup must not disturb main while reconciling orphans"
+        "cleanup must preserve main"
     );
 
-    // Idempotent: a second cleanup with the orphan already gone is a no-op.
-    db.cleanup_as(
-        CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(
-        !std::path::Path::new(&person_uri)
-            .join("tree/tagged")
-            .exists()
-    );
-    assert!(
-        !std::path::Path::new(&person_uri)
-            .join("tree/protected")
-            .exists(),
-        "removing the last tag must let cleanup converge on the ambiguous root"
-    );
+    // Removing tags releases the tag pins, not ownership of their branches.
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    let ds = Dataset::open(&person_uri).await.unwrap();
+    for name in ["ghost", lookalike, "tagged", "protected/data/topic"] {
+        ds.checkout_branch(name).await.unwrap();
+    }
 }
 
-/// cleanup reclaims a manifest-unreferenced native ref named for a live
-/// branch, while that branch's own writes, staged on the inherited location
-/// with no fork, keep their registration and rows.
+/// The graph's own write uses the inherited table location. A native table
+/// ref with the exact same name as the live graph ref still has its own owner.
 #[tokio::test]
-async fn cleanup_reconciles_live_branch_orphan_fork_and_keeps_the_branch_write() {
+async fn cleanup_preserves_the_branch_write_and_a_same_named_native_ref() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
@@ -4433,9 +4472,7 @@ async fn cleanup_reconciles_live_branch_orphan_fork_and_keeps_the_branch_write()
     .await
     .unwrap();
 
-    // Forge a manifest-unreferenced Person fork on the SAME live branch: the
-    // manifest's `feature` snapshot still places Person on main (Person was
-    // never written on feature), so this ref is an origin-2 orphan.
+    // The feature branch has never written Person.
     let person_uri = node_table_uri(&db, "Person").await;
     {
         let mut ds = Dataset::open(&person_uri).await.unwrap();
@@ -4482,15 +4519,14 @@ async fn cleanup_reconciles_live_branch_orphan_fork_and_keeps_the_branch_write()
     .await
     .unwrap();
 
-    // Origin-2 orphan reclaimed...
     {
         let ds = Dataset::open(&person_uri).await.unwrap();
         assert!(
-            !ds.list_branches()
+            ds.list_branches()
                 .await
                 .unwrap()
                 .contains_key(&feature_native),
-            "cleanup must reclaim the manifest-unreferenced Person fork on the live branch"
+            "a graph ref cannot authorize deletion of a table ref"
         );
     }
     assert!(
@@ -4539,6 +4575,8 @@ async fn cleanup_age_window_preserves_a_recent_snapshot_across_a_pointer_switch(
         saved.dataset("node:Company").unwrap().native_dataset_branch,
         None
     );
+    // Exercise the policy alone, without a running reader.
+    drop(saved);
     let saved_pin = helpers::pinned_version(&db, "feature", "node:Company").await;
     let company_uri = node_table_uri(&db, "Company").await;
     assert_eq!(
@@ -4665,8 +4703,8 @@ async fn cleanup_age_window_preserves_recent_ref_absent_descendant() {
     .await
     .unwrap();
     assert!(
-        !grouped.exists(),
-        "expired ref-absent residue must still converge"
+        old_file.exists() && recent_file.exists(),
+        "age alone cannot authorize deleting unowned table files"
     );
 }
 
@@ -4674,7 +4712,7 @@ async fn cleanup_age_window_preserves_recent_ref_absent_descendant() {
 /// the tree no live row names, then the retired entry, and counts both on the
 /// `__manifest` row. The directory layout and the row set need the Rust owner.
 #[tokio::test]
-async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
+async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry_after_the_last_reader_issue_958() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
@@ -4708,6 +4746,8 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
         Some(native.as_str())
     );
     std::fs::write(&native_ref, bytes).unwrap();
+    insert_person(&db, "feature", "held").await;
+    let read = db.snapshot_of(ReadTarget::branch("feature")).await.unwrap();
     db.branch_delete("feature").await.unwrap();
     assert!(
         helpers::native_ref_for(&manifest, "feature")
@@ -4725,6 +4765,23 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
         tree.exists() && native_ref.exists(),
         "the retired tree stays addressable until cleanup"
     );
+    let held = db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(held.iter().all(|row| row.error.is_none()), "{held:?}");
+    assert!(
+        tree.exists() && native_ref.exists(),
+        "reader lost its branch"
+    );
+    assert_eq!(
+        read.open_dataset("node:Person")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        5
+    );
+    drop(read);
+
     let rows = db.cleanup_as(keep_one(), None).await.unwrap();
     assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
     let manifest_row = rows
@@ -4954,8 +5011,8 @@ async fn cleanup_age_window_preserves_recent_native_mutation_and_aged_parent() {
         .list_branches()
         .await
         .unwrap();
-    assert!(!branches.contains_key("aged-child"));
-    assert!(!branches.contains_key("aged-parent"));
+    assert!(branches.contains_key("aged-child"));
+    assert!(branches.contains_key("aged-parent"));
 }
 
 /// A child branch created from `feature` keeps reading its Company pin after
@@ -5077,10 +5134,10 @@ async fn cleanup_preserves_the_pin_a_lazy_child_reads_after_its_parent_retires()
     }
 }
 
-/// Reclaims dead table forks across branch retirement and type drop/re-add.
+/// Preserve unowned native branches across graph retirement and type drop/re-add.
 /// Requires native ref and path inspection beyond GQT's observable results.
 #[tokio::test]
-async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
+async fn cleanup_preserves_unowned_table_trees_across_drop_and_readd() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
@@ -5123,8 +5180,8 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
         .await
         .unwrap();
     assert!(
-        !branches.contains_key(&dead_native),
-        "cleanup must reclaim a dead incarnation's fork while the logical branch is live"
+        branches.contains_key(&dead_native),
+        "an incarnation-shaped suffix is not proof of ownership"
     );
     assert_eq!(
         count_rows_branch(&db, "feature", "node:Company").await,
@@ -5141,6 +5198,8 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
         companies_before
     );
 
+    // Release both graph handles' reads before testing physical reclamation.
+    drop((published, after));
     db.branch_delete("feature").await.unwrap();
     let dropped_versions = detached_versions(&company_uri).await;
     assert!(!dropped_versions.is_empty());
@@ -5188,8 +5247,8 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
     .await
     .unwrap();
     assert!(
-        !old_tree.exists(),
-        "cleanup must discover forks of a dropped table incarnation"
+        old_tree.exists(),
+        "dropping a type does not transfer ownership of its native branches"
     );
     assert!(
         detached_versions(&company_uri).await.is_empty(),
@@ -5550,12 +5609,6 @@ async fn collector_sweeps_the_pin_that_only_a_pruned_manifest_version_names() {
         plan.sweep.len(),
         "the cleanup row carries the would-remove count: {row:?}"
     );
-    let twin = snapshot_main(&db)
-        .await
-        .unwrap()
-        .dataset("node:Person")
-        .unwrap()
-        .published_dataset_version;
     let report = db.cleanup_plan(keep_one()).await.unwrap();
     let plan = main_plan(&report, "node:Person");
     assert!(
@@ -5564,10 +5617,9 @@ async fn collector_sweeps_the_pin_that_only_a_pruned_manifest_version_names() {
         plan.errors
     );
     assert!(
-        plan.roots.contains(&second) || plan.linear_roots.contains(&twin),
-        "the retained pin is a root by its copy or its twin: {:?} / {:?}",
-        plan.roots,
-        plan.linear_roots
+        plan.roots.contains(&second),
+        "the retained detached pin must remain a root: {:?}",
+        plan.roots
     );
     for plan in &report.tables {
         assert!(
@@ -5790,7 +5842,7 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
         );
         assert!(
             plan.would_remove().is_empty(),
-            "{}: today's cleanup (the RFC 0067 reaper, or the collector under the detached-only switch) left nothing to remove: {:?}",
+            "{}: today's cleanup (the ADR 0067 reaper, or the collector under the detached-only switch) left nothing to remove: {:?}",
             plan.location,
             plan.would_remove()
         );
@@ -5806,7 +5858,7 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
     );
 }
 
-/// The `cleanup` consumer fixture on a detached-only graph (RFC Rollout 4):
+/// The `cleanup` consumer fixture on a detached-only graph (ADR "Detached-only tables"):
 /// `--keep N` counts content publications. Both removal fields carry the
 /// manifests removed, nothing is deferred or GC'd by Lance, a rerun finds nothing.
 #[tokio::test]
@@ -5918,7 +5970,7 @@ async fn cleanup_on_a_detached_only_graph_counts_content_publications_for_keep()
     );
 }
 
-/// The detached-only collector's two ceilings (RFC Acceptance thresholds), on
+/// The detached-only collector's two cost ceilings, on
 /// its own cost counters over two live branches and a forked table.
 #[tokio::test]
 async fn collector_cost_is_bounded_by_retained_versions_and_garbage_examined() {
@@ -6002,8 +6054,8 @@ async fn collector_cost_is_bounded_by_retained_versions_and_garbage_examined() {
         .len() as u64;
     assert_eq!(
         report.cost.listings,
-        2 * (report.tables.len() as u64 + physical_tables),
-        "discovery lists manifests and objects per location, and captures and revalidates tags per physical table"
+        2 * report.tables.len() as u64 + 3 * physical_tables,
+        "list manifests and objects per location, then native trees and both tag inventories per physical table"
     );
     let examined: u64 = report
         .tables

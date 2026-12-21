@@ -72,7 +72,7 @@ BULLETS = {
     "language.accepted-order-key-not-returned": "Language: an order key that is not a return item (`T42`) is accepted.",
     "language.accepted-item-beside-aggregates": "Language: a Boolean or property item beside aggregates (`T9`, `T58`) is accepted.",
     "language.accepted-lexical-under-not-or": "Language: a lexical predicate under `not` or `or` (`T38`) is accepted.",
-    "language.diagnostic": "Language: no GQ 2 text compiles after the break; it fails with its diagnostic, whose printed fix an agent applies.",
+    "language.diagnostic": "Language: removed GQ 2 forms fail with a diagnostic. Text that still compiles can change results.",
     "schema.reserved-edge-renamed": "Schema: an edge named with a reserved word, `edge In`, is refused in a schema being admitted and respelled once under `@rename_from`, which keeps its identity and data; a row naming the edge's type names the new one.",
     "results.index-state": "Results: rows change where GQ 2's answer depended on index state.",
     "results.letter-case": "Results: rows change where GQ 2's answer depended on letter case.",

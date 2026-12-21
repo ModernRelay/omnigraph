@@ -236,8 +236,7 @@ pub struct PlanChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// True for a policy change whose file digest is unchanged but whose
-    /// `applies_to` bindings differ from the applied revision (including the
-    /// pre-5A backfill case).
+    /// `applies_to` bindings differ from the applied revision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub binding_change: bool,
     /// Metadata-only updates whose resource content digest is unchanged but
@@ -245,7 +244,7 @@ pub struct PlanChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_change: Option<PlanMetadataChange>,
     /// For schema updates: the engine's migration plan against the live
-    /// graph (RFC 0004). Absent when the preview is
+    /// graph (ADR 0004). Absent when the preview is
     /// unavailable (error `schema_preview_unavailable`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub migration: Option<SchemaMigrationPlan>,
@@ -322,7 +321,7 @@ pub enum StateSyncOperation {
     Observe,
 }
 
-/// Under which authority a command read the ledger (RFC 0049).
+/// Under which authority a command read the ledger (ADR 0049).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LedgerAuthority {
@@ -513,7 +512,7 @@ impl From<ExternalBlobScopeConfig> for omnigraph::ExternalBlobExecutionScope {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddingProviderConfig {
-    #[serde(default, alias = "provider", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
@@ -659,7 +658,6 @@ pub(crate) struct ClusterState {
     pub(crate) outstanding: Option<crate::deployment::OutstandingDeployment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) deployment_results: Option<Vec<crate::deployment::DeploymentResult>>,
-    #[serde(default)]
     pub(crate) state_revision: u64,
     pub(crate) applied_revision: AppliedRevisionState,
     #[serde(default)]
@@ -697,11 +695,8 @@ pub(crate) struct AppliedRevisionState {
 #[serde(deny_unknown_fields)]
 pub(crate) struct StateResource {
     pub(crate) digest: String,
-    /// Policy resources only: the applied `applies_to` bindings, normalized
-    /// to typed refs (`cluster` | `graph.<id>`). Recorded so the state
-    /// ledger is serving-sufficient for the Phase-5 server boot (RFC-005
-    /// §D3). Absent on pre-5A entries (backfilled by the next apply) and on
-    /// non-policy resources.
+    /// Every policy resource records its applied `applies_to` bindings as
+    /// typed refs (`cluster` or `graph.<id>`). Other resources omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) applies_to: Option<Vec<String>>,
     /// Graph resources only: the applied `provider.embedding.<name>` binding.
@@ -714,9 +709,8 @@ pub(crate) struct StateResource {
     /// once at boot and injects the resulting engine config into the graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) embedding_profile: Option<EmbeddingProviderConfig>,
-    /// Graph resources only: the normalized policy for admitting new external
-    /// Blob references. Missing on older ledgers means the secure default,
-    /// [`omnigraph::ExternalBlobPolicy::Deny`].
+    /// The graph's policy for admitting new external Blob references.
+    /// An omitted policy defaults to [`omnigraph::ExternalBlobPolicy::Deny`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
 }
@@ -755,6 +749,17 @@ mod embedding_provider_config_tests {
             model: Some("m".to_string()),
             api_key: Some("${OG_TEST_EMBED_KEY_A}".to_string()),
         };
+        // The ledger and captured config persist the canonical name and
+        // the unresolved reference, regardless of the process environment.
+        let stored = serde_json::to_value(&profile).unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({
+                "kind": "openai-compatible",
+                "model": "m",
+                "api_key": "${OG_TEST_EMBED_KEY_A}",
+            })
+        );
         let config = profile.resolve().unwrap();
         assert_eq!(config.api_key, "secret-x");
         assert_eq!(config.model, "m");

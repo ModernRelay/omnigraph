@@ -208,9 +208,8 @@ one of its parts. The refusal names every such part.
 | `--- csv` sections, and a `load csv` source that is not a URI | yes | yes | no |
 | `# traversal:`, `# csv_slice_bytes:`, `# overwrite_chunk_rows:`, `# writer:` | yes | yes | no |
 
-Against a server, two sections are read and not checked: `--- expect shape`, and
-`--- expect plan` on a mutation or `branch merge` step. `--- optimize` needs a
-server that has the operation routes.
+Against a server, one section is read and not checked: `--- expect shape`.
+`--- optimize` needs a server that has the operation routes.
 
 ## Schema, seed and other fixtures
 
@@ -342,10 +341,12 @@ session accepts, the `order:` script and how each target runs a block.
 
 - A `--- mutate` step of only `set` and `reset` lines changes the case's session
   for every later step, also across `--- restart`. Its expectation is `ok`.
-- `set` and `reset` lines above a declaration, a write statement, `load csv` or
-  `show` apply to that step only.
-- Above `branch list`, `branch diff`, `branch merge-base` or a dry run, such
-  lines are read and have no effect when the engine runs in the runner.
+- `set` and `reset` lines above a declaration, a write statement, `load csv`,
+  `show`, `branch diff`, `branch merge-base` or a dry run apply to that step
+  only. Against a server, the lines above a declaration travel in the step's
+  request. The lines above one of those three branch reads travel too, and the
+  server runs the read without them.
+- Above `branch list`, such lines are read and have no effect.
 - `show <name>;` and `show all;` return rows with the `String` columns `name`,
   `value`, `default`, `source` and `scope`.
 - A setting with `process` scope is refused in a `set` or `reset`.
@@ -369,7 +370,7 @@ failed restart or optimize fails the step by itself.
 An `ok` on a `branch merge` also passes when there was nothing to merge. Use
 `outcome:` to state which merge happened.
 
-Four more sections add to a step's expectation. They follow it in this order:
+Three sections can extend a step's expectation in this order.
 
 | Section | Follows |
 |---|---|
@@ -733,8 +734,8 @@ mistake there shows when the case runs.
 | Branches in `--- branches` | 10000 |
 | Generated rows | [Generated fixtures](README.md#generated-fixtures-and-loads) |
 
-The format has a version, which `--version` prints. The file
-`crates/omnigraph-gqt-core/tests/grammar/v1.txt` pins the output of `--grammar`.
+`--version` reports [format 2](README.md#updating-cases-to-format-2).
+`crates/omnigraph-gqt-core/tests/grammar/v2.txt` pins the output of `--grammar`.
 A change that breaks existing cases gets a new version.
 
 ## A longer example

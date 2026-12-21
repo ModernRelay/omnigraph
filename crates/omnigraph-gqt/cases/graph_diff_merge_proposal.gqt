@@ -1,5 +1,5 @@
 # issue: none
-# notes: A merge proposal under review (RFC 0030 §8): the diff from its parent is the branch's changes, a
+# notes: A merge proposal under review (ADR 0030): the diff from its parent is the branch's changes, a
 # notes: diff from main to the proposal names it by commit id, and once published the branch has nothing left to
 # notes: merge and nothing left to review.
 

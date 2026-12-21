@@ -39,19 +39,20 @@ pub use dst_runner::{
 pub const CASE_TIMEOUT_ENV: &str = "OMNIGRAPH_GQ_CASE_TIMEOUT_SECS";
 pub const DEFAULT_CASE_TIMEOUT_SECS: u64 = 10;
 pub const BLESS_ENV: &str = "OMNIGRAPH_GQ_BLESS";
-/// The runner's input for the engine's publisher seam: a worker installs this
-/// [`SecondPublisher`] before it opens a graph.
+/// The runner's input for the engine's publisher and reader seams: a worker
+/// installs this [`SecondPublisher`] before it opens a graph.
 pub const SECOND_PUBLISHER_ENV: &str = "OMNIGRAPH_GQ_SECOND_PUBLISHER";
 
-/// What a worker installs on the engine's publisher seam.
+/// What a worker installs on the engine's publisher seam and, with it, on the
+/// reader seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecondPublisher {
     /// Nothing: a coordinator holds the `__manifest` publisher alone.
     Off,
-    /// The forwarder (`omnigraph::publisher_seam::Forwarder`): it
-    /// hands every call to the `__manifest` publisher it wraps, so the store
-    /// is written as under `Off`.
+    /// The forwarder (`omnigraph::publisher_seam::Forwarder`) and the reader's
+    /// (`omnigraph::reader_seam::ReadForwarder`): each hands every call to
+    /// what it wraps, so the store is written and read as under `Off`.
     Forwarder,
 }
 

@@ -371,7 +371,7 @@ impl CapturedStorageBinding {
 
     pub fn adapter(&self, scope: Option<StorageIoScope>) -> Result<ObjectStorageAdapter> {
         self.validate_environment()?;
-        match &self.destination {
+        let mut adapter = match &self.destination {
             StorageDestination::Local => Ok(match scope {
                 Some(scope) => ObjectStorageAdapter::local_scoped(scope),
                 None => ObjectStorageAdapter::local(),
@@ -398,7 +398,9 @@ impl CapturedStorageBinding {
                 ObjectStorageAdapter::s3_from_builder(builder, location.bucket, &self.uri, scope)
                 .map_err(|_| binding_error("failed to initialize the captured S3 destination; verify its native credentials and transport options"))
             }
-        }
+        }?;
+        adapter.binding = Some(Box::new(self.clone()));
+        Ok(adapter)
     }
 }
 
@@ -565,6 +567,12 @@ mod tests {
             let adapter = binding
                 .adapter(Some(StorageIoScope::new()))
                 .expect("scoped captured adapter");
+            let captured = adapter.binding().expect("S3 provider retained");
+            assert_eq!(captured.identity(), binding.identity());
+            assert_eq!(captured.lance_options(), binding.lance_options());
+            let debug = format!("{adapter:?}");
+            assert!(!debug.contains("test-access-key"));
+            assert!(!debug.contains("test-secret-key"));
             assert!(
                 adapter
                     .exists("s3://test-bucket/root/object")
@@ -749,7 +757,9 @@ mod tests {
                 .map(String::as_str),
             Some("http://127.0.0.1:12345/devstoreaccount1")
         );
-        assert!(root.adapter(None).is_ok());
+        let adapter = storage_handle_for_binding(&root, None).unwrap().adapter();
+        assert_eq!(adapter.binding().unwrap().identity(), root.identity());
+        assert!(adapter.io_scope().is_none());
         assert!(root.for_uri("az://other/cluster").is_err());
     }
 
@@ -776,6 +786,23 @@ mod tests {
         );
         std::fs::remove_file(&alias).unwrap();
         std::fs::create_dir(&alias).unwrap();
+        let scope = StorageIoScope::new();
+        let adapter = storage_handle_for_binding(&bound, Some(scope.clone()))
+            .unwrap()
+            .adapter();
+        let captured = adapter
+            .binding()
+            .expect("the handle retains the frozen root");
+        assert_eq!(captured.uri(), bound.uri());
+        assert_eq!(captured.requested_uri(), bound.requested_uri());
+        scope.fence();
+        assert!(adapter.io_scope().unwrap().is_fenced());
+        assert!(
+            storage_for_uri(bound.requested_uri())
+                .unwrap()
+                .binding()
+                .is_none()
+        );
         assert_eq!(
             bound.for_uri(bound.requested_uri()).unwrap().uri(),
             bound.uri()

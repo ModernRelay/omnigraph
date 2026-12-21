@@ -67,6 +67,22 @@ Other graph commands take their destination through `--target`.
 For a stored query, omit `--query`; the positional name selects the query from
 the selected backend's registry.
 
+## List stored queries
+
+`omnigraph queries list --target ./cluster` lists stored queries by graph ID
+and query name. Two graphs can register the same name. Each entry starts with
+the graph ID in brackets, such as `[north] read  find_person($name: String)`.
+With `--json`, use the pair `graph_id` and `name` to identify each entry in
+`queries`.
+
+Use `--graph north` to list just that applied graph. Each entry still includes
+the graph ID. A graph with no stored queries returns an empty list. An unknown
+graph makes the command exit with an error.
+
+For a server or managed target, `--graph` or the target's `default_graph`
+selects one graph. Here `--json` prints the response body of
+`GET /graphs/{id}/queries`.
+
 ## Work with branches
 
 ```bash

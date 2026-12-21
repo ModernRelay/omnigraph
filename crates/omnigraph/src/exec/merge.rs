@@ -3593,7 +3593,7 @@ fn adopt_advances_head(
 }
 
 /// Classify a table whose target still equals the base: proven inserts that main
-/// replays, a delta that main applies, or a pointer switch (RFC 0062 orders the
+/// replays, a delta that main applies, or a pointer switch (ADR 0062 orders the
 /// switch). `None` when a publish would change nothing.
 async fn classify_adopt(
     target_db: &Omnigraph,
@@ -4078,17 +4078,17 @@ fn plan_merge_chain_length(table_key: &str, candidate: &CandidateTableState) -> 
 #[cfg(test)]
 mod chain_limit_tests {
     use super::*;
-    use omnigraph_compiler::SYSTEM_COLUMNS_LEGACY;
+    use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 
     fn delete_only_candidate(chunk_count: usize) -> CandidateTableState {
-        let filter_bytes = delete_filter_fixed_bytes(SYSTEM_COLUMNS_LEGACY.id).unwrap()
+        let filter_bytes = delete_filter_fixed_bytes(SYSTEM_COLUMNS_V3.id).unwrap()
             + escaped_delete_literal_bytes("id").unwrap();
         CandidateTableState::RewriteMerged(StagedMergeResult {
             inserts: None,
             updates: None,
             deleted_ids: DeleteIdChunks {
                 write_budget: WriteBudget::default(),
-                id_col: SYSTEM_COLUMNS_LEGACY.id,
+                id_col: SYSTEM_COLUMNS_V3.id,
                 chunks: (0..chunk_count)
                     .map(|_| IdChunk {
                         ids: vec!["id".to_string()],
@@ -4220,7 +4220,7 @@ mod chain_limit_tests {
 
     #[test]
     fn branch_merge_delete_ids_split_on_row_and_escaped_byte_bounds() {
-        let mut row_bounded = DeleteIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default());
+        let mut row_bounded = DeleteIdChunks::new(SYSTEM_COLUMNS_V3.id, WriteBudget::default());
         for row in 0..=KEYED_WRITE_MAX_ROWS {
             row_bounded
                 .push(format!("id-{row}"), 1_000 + row as u64)
@@ -4230,7 +4230,7 @@ mod chain_limit_tests {
         assert_eq!(row_bounded.chunks[0].ids.len(), KEYED_WRITE_MAX_ROWS);
         assert_eq!(row_bounded.chunks[1].ids.len(), 1);
         for chunk in &row_bounded.chunks {
-            let filter = chunk.filter(SYSTEM_COLUMNS_LEGACY.id).unwrap();
+            let filter = chunk.filter(SYSTEM_COLUMNS_V3.id).unwrap();
             assert_eq!(filter.len() as u64, chunk.filter_bytes);
             assert!(filter.len() as u64 <= KEYED_WRITE_MAX_BYTES);
         }
@@ -4248,44 +4248,39 @@ mod chain_limit_tests {
             Some((&"id-7".to_string(), &1_007))
         );
 
-        // The escaped literal `'a''b'` takes 6 bytes and `id IN (` with `)` takes 8, so
-        // one id fills the 14-byte limit.
-        let mut byte_bounded =
-            CandidateIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default());
+        // The escaped literal `'a''b'` takes 6 bytes and `__id IN (` with `)` takes 10, so
+        // one id fills the 16-byte limit.
+        let mut byte_bounded = CandidateIdChunks::new(SYSTEM_COLUMNS_V3.id, WriteBudget::default());
         byte_bounded
-            .push_bounded("a'b".to_string(), KEYED_WRITE_MAX_ROWS, 14)
+            .push_bounded("a'b".to_string(), KEYED_WRITE_MAX_ROWS, 16)
             .unwrap();
         byte_bounded
-            .push_bounded("x".to_string(), KEYED_WRITE_MAX_ROWS, 14)
+            .push_bounded("x".to_string(), KEYED_WRITE_MAX_ROWS, 16)
             .unwrap();
         assert_eq!(byte_bounded.chunk_count(), 2);
         assert_eq!(
-            byte_bounded.chunks[0]
-                .filter(SYSTEM_COLUMNS_LEGACY.id)
-                .unwrap(),
-            "id IN ('a''b')"
+            byte_bounded.chunks[0].filter(SYSTEM_COLUMNS_V3.id).unwrap(),
+            "__id IN ('a''b')"
         );
         assert_eq!(
-            byte_bounded.chunks[1]
-                .filter(SYSTEM_COLUMNS_LEGACY.id)
-                .unwrap(),
-            "id IN ('x')"
+            byte_bounded.chunks[1].filter(SYSTEM_COLUMNS_V3.id).unwrap(),
+            "__id IN ('x')"
         );
 
-        let error = CandidateIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default())
-            .push_bounded("a''b".to_string(), KEYED_WRITE_MAX_ROWS, 14)
+        let error = CandidateIdChunks::new(SYSTEM_COLUMNS_V3.id, WriteBudget::default())
+            .push_bounded("a''b".to_string(), KEYED_WRITE_MAX_ROWS, 16)
             .unwrap_err();
         assert!(matches!(
             error,
             OmniError::ResourceLimitExceeded {
                 ref resource,
-                limit: 14,
-                actual: 16,
+                limit: 16,
+                actual: 18,
             } if resource == "branch-merge delete filter bytes"
         ));
 
         let mut retained_bounded =
-            CandidateIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default());
+            CandidateIdChunks::new(SYSTEM_COLUMNS_V3.id, WriteBudget::default());
         retained_bounded
             .push_with_bounds("a".to_string(), (), KEYED_WRITE_MAX_ROWS, 1024, 256)
             .unwrap();
@@ -4313,7 +4308,7 @@ mod chain_limit_tests {
 
     #[test]
     fn branch_merge_delete_chunks_chain_one_link_each() {
-        let mut deleted_ids = DeleteIdChunks::new(SYSTEM_COLUMNS_LEGACY.id, WriteBudget::default());
+        let mut deleted_ids = DeleteIdChunks::new(SYSTEM_COLUMNS_V3.id, WriteBudget::default());
         for row in 0..=KEYED_WRITE_MAX_ROWS {
             deleted_ids.push(format!("id-{row}"), row as u64).unwrap();
         }
@@ -4355,7 +4350,7 @@ mod chain_limit_tests {
     }
 }
 
-/// One table's detached chunk commits, oldest first. The pin names the last one (RFC
+/// One table's detached chunk commits, oldest first. The pin names the last one (ADR
 /// 0067). Until the manifest publish nothing names any of them, so a failure leaves
 /// only garbage that `cleanup` collects.
 struct MergeChain {
@@ -5097,7 +5092,7 @@ impl Session {
     }
 
     /// [`Self::branch_merge_as`], which stores its result as an unpublished commit when
-    /// `as_commit` is set (RFC "Unpublished graph commits"). The target head does not
+    /// `as_commit` is set (ADR "Unpublished graph commits"). The target head does not
     /// move, and the proposal holds its merge inputs until it is published or dropped.
     /// An up-to-date merge has no commit.
     pub async fn branch_merge_as_with_options(
@@ -5154,10 +5149,10 @@ impl Session {
         result
     }
 
-    /// Run `branch merge` through classification and validation, then stop (RFC 0030
-    /// §8.4): the outcome or the conflicts that merging would give now. It is a read:
-    /// it takes no branch gate and no merge-input tag, stages only to local scratch and
-    /// publishes nothing, so `commit` is always `None`. Transports authorize it as a
+    /// Preview the outcome or conflicts by running `branch merge` through
+    /// classification and validation (ADR 0030). The preview takes no branch
+    /// gate or merge-input tag. It stages only to local scratch and publishes
+    /// nothing, so `commit` is always `None`. Transports authorize it as a
     /// read of both branches.
     pub async fn branch_merge_dry_run(&self, source: &str, target: &str) -> Result<MergeResult> {
         Box::pin(self.branch_merge_impl(
@@ -5311,10 +5306,7 @@ impl Omnigraph {
         }
 
         let witness = target_txn.authority.staging_witness()?;
-        let mut input_guard = crate::db::manifest::retention::MergeInputGuard::new(
-            source_txn.manifest_probe.dataset(),
-            &witness,
-        );
+        let mut input_guard = source_txn.manifest_probe.merge_input_guard(&witness);
         let preparation = async {
             // Check eligibility from lineage before opening a historical base. A
             // released version is refused even if it still happens to open.

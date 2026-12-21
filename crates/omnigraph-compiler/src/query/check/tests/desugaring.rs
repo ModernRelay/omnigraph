@@ -336,8 +336,8 @@ fn every_surface_form_lowers_to_the_term_the_table_names() {
                         right: Term::Project {
                             fails: false,
                             input: filter(
-                                block(env(&[("p", node("Person"))]), works(), "_opt"),
-                                not(exists("_opt")),
+                                block(env(&[("p", node("Person"))]), works(), "Guard2"),
+                                not(exists("Guard2")),
                             )
                             .boxed(),
                             items: vec![
