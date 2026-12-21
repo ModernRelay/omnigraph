@@ -3873,7 +3873,7 @@ edge Shared: Endpoint -> Endpoint { label: String }
             assert_eq!(retained, &target);
             let mut staging = MutationStaging::default();
             let result = db
-                .execute_named_mutation(&ir, &ParamMap::new(), None, &mut staging, &txn, &reader)
+                .execute_named_mutation(&ir, &ParamMap::new(), &mut staging, &txn, &reader)
                 .await
                 .unwrap();
             assert_eq!((result.affected_nodes, result.affected_edges), (0, 1));
@@ -3912,7 +3912,7 @@ edge Shared: Endpoint -> Endpoint { label: String }
         // An update takes the edge type too, and writes only its table.
         let mut staging = MutationStaging::default();
         let result = db
-            .execute_named_mutation(&ir, &ParamMap::new(), None, &mut staging, &txn, &reader)
+            .execute_named_mutation(&ir, &ParamMap::new(), &mut staging, &txn, &reader)
             .await
             .unwrap();
         assert_eq!((result.affected_nodes, result.affected_edges), (0, 1));

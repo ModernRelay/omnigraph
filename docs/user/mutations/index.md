@@ -127,9 +127,9 @@ value and an explicit `null` clears it. For `replace` and `overwrite`, provide
 stable ids on unkeyed types when retrying. A generated id changes on every
 submission, so a repeated `replace` can add a second edge. The old modes
 `append` and `merge` are refused with `insert` and `replace` as fixes.
-For a keyed edge the existing-id
-column applies to its derived id, and a supplied top-level `id` must equal the
-derivation exactly.
+For keyed nodes and edges, omit `id` or supply the exact id derived from the full key.
+Use those same ids for edge endpoints. JSON loads reject duplicate field names,
+unknown properties and values of the wrong type, including on nullable properties.
 
 ```bash
 omnigraph load --data batch.jsonl --mode replace --target ./graph.omni

@@ -4655,7 +4655,7 @@ node Doc {
                 .expect_err(case);
             assert!(error.to_string().contains(expected), "{case}: {error}");
             for mode in [
-                LoadMode::Append,
+                LoadMode::Insert,
                 LoadMode::Replace,
                 LoadMode::Overwrite,
                 LoadMode::Upsert,
@@ -4689,7 +4689,7 @@ node Doc {
         // the streaming reader accepts whitespace between records.
         let pair = r#"{"type":"Person","id":"Alice","data":{"name":"Alice"}} {"type":"Person","id":"Bob","data":{"name":"Bob"}}"#;
         let error = db
-            .load_graph_batch("main", pair, LoadMode::Append)
+            .load_graph_batch("main", pair, LoadMode::Insert)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("invalid strict JSON"), "{error}");
@@ -4697,7 +4697,7 @@ node Doc {
             db.snapshot().await.graph_manifest_version(),
             before.graph_manifest_version()
         );
-        let result = db.load_jsonl(pair, LoadMode::Append).await.unwrap();
+        let result = db.load_jsonl(pair, LoadMode::Insert).await.unwrap();
         assert_eq!(result.nodes_loaded["Person"], 2);
     }
 
@@ -4953,8 +4953,7 @@ node Doc {
     }
 
     #[tokio::test]
-    #[allow(deprecated)]
-    async fn test_ingest_creates_branch_and_reports_tables() {
+    async fn load_creates_branch_and_reports_tables() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let db = Session::from_defaults(
@@ -4963,34 +4962,26 @@ node Doc {
         );
 
         let result = db
-            .ingest("feature", Some("main"), TEST_DATA, LoadMode::Overwrite)
+            .load_as(
+                "feature",
+                Some("main"),
+                TEST_DATA,
+                LoadMode::Overwrite,
+                None,
+            )
             .await
             .unwrap();
 
         assert_eq!(result.branch, "feature");
-        assert_eq!(result.base_branch, "main");
+        assert_eq!(result.base_branch.as_deref(), Some("main"));
         assert!(result.branch_created);
-        assert_eq!(result.mode, LoadMode::Overwrite);
         assert_eq!(
-            result.declarations,
-            vec![
-                IngestDeclarationResult {
-                    type_key: "edge:Knows".to_string(),
-                    entities_loaded: 1
-                },
-                IngestDeclarationResult {
-                    type_key: "edge:WorksAt".to_string(),
-                    entities_loaded: 1
-                },
-                IngestDeclarationResult {
-                    type_key: "node:Company".to_string(),
-                    entities_loaded: 1
-                },
-                IngestDeclarationResult {
-                    type_key: "node:Person".to_string(),
-                    entities_loaded: 2
-                },
-            ]
+            result.nodes_loaded,
+            HashMap::from([("Company".to_string(), 1), ("Person".to_string(), 2)])
+        );
+        assert_eq!(
+            result.edges_loaded,
+            HashMap::from([("Knows".to_string(), 1), ("WorksAt".to_string(), 1)])
         );
         assert!(
             db.branch_list()
@@ -5001,8 +4992,7 @@ node Doc {
     }
 
     #[tokio::test]
-    #[allow(deprecated)]
-    async fn test_ingest_existing_branch_ignores_from_and_merges_data() {
+    async fn load_on_existing_branch_ignores_base_and_replaces_data() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let db = Session::from_defaults(

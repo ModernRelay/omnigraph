@@ -135,6 +135,7 @@ b.slug: String
 
 --- expect plan
 scan Doc as $a: rows 2 at_most
+scan Doc as $a: access index_probe slug btree
 expand $a Cites $b: rows 2 estimate
 
 --- query

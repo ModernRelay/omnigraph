@@ -12353,18 +12353,10 @@ async fn table_path_exists(db: &Omnigraph, table_uri: &str, path: &str) -> bool 
         .unwrap()
 }
 
-/// A pass stopped before the files of its sweep deletes nothing, and the next
-/// pass plans the same sweep. One stopped after its file deletions and before
-/// the manifest that names them leaves that manifest with an index directory
-/// already gone. The next pass plans the same manifest again; deleting a
-/// directory an earlier pass removed is already done, so it removes the
-/// manifest and converges.
-async fn assert_collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept(
-    uri: &str,
-) {
-    // Every write declares `Person.name`'s full-text index with an untrained
-    // segment, so each pruned pin names an index directory of its own.
-    let db = helpers::init_and_load_at(uri, &helpers::full_text_test_schema()).await;
+/// A historical read succeeds until its manifest is removed, then returns
+/// a typed reclamation. GQT cannot interrupt a table sweep.
+async fn assert_collector_hides_manifests_before_files(uri: &str) {
+    let db = graph_with_unbuilt_indexes(uri).await;
     let person_uri = node_table_uri(&db, "Person").await;
     let loaded = version_main(&db).await.unwrap();
     let first = pinned_version(&db, "main", "node:Person").await;

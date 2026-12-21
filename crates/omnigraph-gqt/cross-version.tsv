@@ -109,7 +109,7 @@ issue_640_search_score_projection.gqt	10	requests	open:full-text-call-as-a-value
 issue_659_compiler_scopes.gqt	11	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 accepts and runs it.
 issue_659_compiler_scopes.gqt	12	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 accepts and runs it.
 issue_659_compiler_scopes.gqt	13	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 accepts and runs it.
-issue_659_compiler_scopes.gqt	27	requests	open:pushed-filter-late-materializes	The respelled text tests `$p.name = "p"` at the top level, where it is pushed into the Person scan, and Lance fetches the scan's `__id` after the filter column, a second GET of the one-fragment data file; GQ 2's text tested it inside the nested block, in memory.
+issue_659_compiler_scopes.gqt	29	requests	open:pushed-filter-late-materializes	The respelled text tests `$p.name = "p"` at the top level, where it is pushed into the Person scan, and Lance fetches the scan's `__id` after the filter column, a second GET of the one-fragment data file; GQ 2's text tested it inside the nested block, in memory.
 issue_659_edge_selection_contract.gqt	4	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 accepts and runs it.
 issue_747_full_text_calls_need_a_full_text_index.gqt	6	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 issue_787_rrf_order_keys_after_fused_score.gqt	2	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
@@ -154,6 +154,7 @@ planner/key_narrowing_only_on_a_top_level_equality.gqt	1	requests	open:concurren
 planner/nearest_pushes_every_grammar_filter_shape_into_the_scan.gqt	7	requests	open:concurrent-index-searches-reread-a-page	An index search of this filter rereads a page that its concurrent sub-searches both missed in Lance's cache; GQ 2 read no such index for this text.
 planner/ranked_access_on_the_scan.gqt	3	requests	open:concurrent-index-searches-reread-a-page	An index search of this filter rereads a page that its concurrent sub-searches both missed in Lance's cache; GQ 2 read no such index for this text.
 planner/ranked_access_on_the_scan.gqt	4	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
+planner/row_estimates_in_the_explain_document.gqt	4	requests	open:index-probe-where-gq-2-scanned	The two-key `in` filter on `Doc.slug` probes the String key BTREE. On this one-fragment table, three index GETs replace one data GET from the GQ 2 sequential scan, raising requests from 6 to 8.
 projection_returns_a_bare_node_and_typed_literals.gqt	3	error	open:empty-list-without-context	GQ 2 returned `[] as empty` as a `[String]` column; nothing fixes the empty list's element type in a bare return item, so GQ 3 refuses it with T7.
 rank_call_nested_in_a_boolean_projection.gqt	5	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 rank_call_nested_in_a_boolean_projection.gqt	6	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.

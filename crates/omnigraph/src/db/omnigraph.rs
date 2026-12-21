@@ -6442,7 +6442,7 @@ edge WorksAt: Person -> Company
 
     async fn seed_person_row(db: &crate::Session, name: &str) {
         let row = serde_json::json!({"type": "Person", "data": {"name": name, "age": 30}});
-        db.load_jsonl(&row.to_string(), crate::loader::LoadMode::Append)
+        db.load_jsonl(&row.to_string(), crate::loader::LoadMode::Insert)
             .await
             .unwrap();
     }
