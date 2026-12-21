@@ -2715,9 +2715,7 @@ impl Ctx<'_> {
             let mut post_items = Vec::new();
             for (n, e) in post {
                 let e = key_columns(e.to_ir(), &keys);
-                let mut read = Vec::new();
-                e.columns(&mut read);
-                if let Some(c) = read.iter().find(|c| {
+                if let Some((c, property)) = e.column_reads().find(|(c, _)| {
                     !self.made_up.is(c, FreshRole::Item) && !keys.iter().any(|(k, _)| k == *c)
                 }) {
                     // A refused item may be the key that groups by it.
@@ -2725,10 +2723,14 @@ impl Ctx<'_> {
                     if !refused_items.is_empty() {
                         continue;
                     }
+                    let missing = match property {
+                        Some(p) => format!("${c}.{p}"),
+                        None => format!("${c}"),
+                    };
                     let refused = Err(err(
                         T9,
                         format!(
-                            "`{}` reads `${c}` beside an aggregate, and no return item groups by it; return the column as an item, or aggregate it",
+                            "`{}` reads `{missing}` beside an aggregate. Return `{missing}` as a group key or aggregate it",
                             n.trim_start_matches('^')
                         ),
                     ));

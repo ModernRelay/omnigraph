@@ -205,7 +205,7 @@ query property_beside_aggregate() {
     return { $f.title, count($p) >= $f.min_members as $big }
 }
 
---- expect error: T9: `big` reads `$f` beside an aggregate, and no return item groups by it; return the column as an item, or aggregate it
+--- expect error: T9: `big` reads `$f.min_members` beside an aggregate. Return `$f.min_members` as a group key or aggregate it
 
 --- query
 query missing_alias() {
