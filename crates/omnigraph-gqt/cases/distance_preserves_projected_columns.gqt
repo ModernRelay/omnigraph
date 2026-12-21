@@ -1,0 +1,45 @@
+# issue: none
+# notes: Exact distance carries both values computed for one target through
+# notes: the direct and HTTP paths without an index build.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    embedding: Vector(2) @index
+}
+node Tag {
+    name: String @key
+    n: I32
+}
+edge Tagged: Doc -> Tag
+
+--- seed
+{"type":"Doc","data":{"slug":"a","embedding":[1.0,0.0]}}
+{"type":"Tag","data":{"name":"x","n":10}}
+{"type":"Tag","data":{"name":"y","n":20}}
+{"edge":"Tagged","from":"a","to":"x"}
+{"edge":"Tagged","from":"a","to":"y"}
+
+--- query
+query exact() {
+    match {
+        let $pop = { match { $d: Doc, $t: Tag, $d tagged $t } return { $d, $t.n + 1 as $n } },
+        from distance($pop, $d.embedding, [1.0, 0.0]) as $s
+    }
+    return { $d.slug, $n }
+}
+
+--- expect unordered
+{"d.slug":"a","n":11}
+{"d.slug":"a","n":21}
+--- expect shape
+d.slug: String
+n: I32

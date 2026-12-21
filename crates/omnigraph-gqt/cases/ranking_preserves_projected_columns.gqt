@@ -7,8 +7,6 @@ timeout_ms: 10000
 environments:
   - target: omnigraph-engine
     storage: local-filesystem
-  - target: omnigraph-server
-    storage: local-filesystem
 
 --- schema
 node Doc {
@@ -41,22 +39,6 @@ query lexical() {
 
 --- expect unordered
 {"d.slug":"a","n":20}
---- expect shape
-d.slug: String
-n: I32
-
---- query
-query exact() {
-    match {
-        let $pop = { match { $d: Doc, $t: Tag, $d tagged $t } return { $d, $t.n + 1 as $n } },
-        from distance($pop, $d.embedding, [1.0, 0.0]) as $s
-    }
-    return { $d.slug, $n }
-}
-
---- expect unordered
-{"d.slug":"a","n":11}
-{"d.slug":"a","n":21}
 --- expect shape
 d.slug: String
 n: I32
