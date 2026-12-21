@@ -169,7 +169,9 @@ admission snapshot `503` with `Retry-After`; signing in again fixes neither.
 
 Logs go to stdout (`OMNIGRAPH_LOG_FORMAT=json` for JSON, level from
 `RUST_LOG`). OTLP trace export is off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is
-set; JSON logs carry `trace_id`/`span_id`. A publication with an unknown
+set; JSON logs carry `trace_id`/`span_id`. Even on HTTP 200, check
+`event=mcp_tool_completed` for `mcp_tool`, `outcome` and `error_type`.
+Reconcile an uncertain write before retrying. A publication with an unknown
 outcome is logged with its graph commit in a `publication` field. See
 [MCP](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/mcp.md) and
 [logs and traces](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/observability.md).

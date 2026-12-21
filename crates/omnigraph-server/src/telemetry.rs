@@ -344,6 +344,49 @@ pub(crate) fn operation_finished(kind: &'static str, succeeded: bool, uncertain:
     tracing::info!(target: TARGET, operation_kind = kind, operation_outcome = outcome, "native operation completed");
 }
 
+/// Observe the MCP response independently of its HTTP status and any
+/// still-running native operation. Only registry values may reach telemetry.
+pub(crate) fn mcp_tool_completed(
+    name: &'static str,
+    elapsed: Duration,
+    result: omnigraph_mcp::ToolOutcome<'_>,
+) {
+    use crate::api::{DispositionAction, DispositionEffects, DispositionOutput, ErrorCode};
+    use omnigraph_mcp::ToolOutcome;
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Refusal {
+        code: ErrorCode,
+        disposition: DispositionOutput,
+    }
+    let (outcome, error_type, mcp_effects, mcp_action) = match result {
+        ToolOutcome::Succeeded => ("succeeded", None, None, None),
+        ToolOutcome::UnknownTool => ("failed", Some("unknown_tool"), None, None),
+        ToolOutcome::Refused(body) => match Refusal::deserialize(body) {
+            Ok(Refusal { code, disposition }) => {
+                let (outcome, effects) = match disposition.effects {
+                    DispositionEffects::None => ("failed", "none"),
+                    DispositionEffects::Partial => ("failed", "partial"),
+                    DispositionEffects::Unknown => ("uncertain", "unknown"),
+                };
+                let action = match disposition.action {
+                    DispositionAction::Fix => "fix",
+                    DispositionAction::Refresh => "refresh",
+                    DispositionAction::Retry => "retry",
+                    DispositionAction::Recover => "recover",
+                    DispositionAction::Reconcile => "reconcile",
+                };
+                (outcome, Some(code.as_str()), Some(effects), Some(action))
+            }
+            Err(_) => ("failed", Some("invalid_result"), None, None),
+        },
+    };
+    tracing::info!(target: TARGET, event = "mcp_tool_completed", mcp_tool = name,
+        outcome, error_type, mcp_effects, mcp_action, duration_ms = elapsed.as_secs_f64() * 1000.0,
+        "mcp tool completed");
+}
+
 pub(crate) fn deployment_id(id: &str) {
     if !id.is_empty()
         && id.len() <= 75
@@ -592,6 +635,177 @@ mod tests {
             assert!(!format!("{spans:?}").contains(private));
         }
         provider.shutdown().unwrap();
+    }
+
+    // contract: E4, E6
+    #[tokio::test]
+    async fn mcp_reports_one_safe_tool_result_per_call_even_when_http_succeeds() {
+        use serde_json::{Value, json};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let uri = temp.path().join("graph").to_string_lossy().into_owned();
+        let db = omnigraph::db::Omnigraph::init(&uri, "node Person { name: String @key }\n")
+            .await
+            .unwrap();
+        let app = crate::build_app(crate::AppState::new_with_bearer_token(
+            uri,
+            db,
+            Some("PRIVATE_TOKEN".into()),
+        ));
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let captured = Capture::default();
+        let writer = captured.clone();
+        let _guard = tracing::subscriber::set_default(subscriber(
+            EnvFilter::new("info"),
+            move || writer.clone(),
+            true,
+            Some(provider.tracer("test")),
+        ));
+        for (name, arguments) in [
+            ("health", json!({})),
+            (
+                "query",
+                json!({"graph":"default", "query":"query PRIVATE_QUERY() { match { $p: Person } return { $p.name } }"}),
+            ),
+            (
+                "mutate",
+                json!({"graph":"default", "query":"query add($name: String) { insert Person { name: $name } }", "params":{"name":"PRIVATE_ARGUMENT"}}),
+            ),
+            ("PRIVATE_TOOL", json!({})),
+        ] {
+            let offset = captured.output().len();
+            let request = Request::post("/mcp")
+                .header("host", "localhost")
+                .header("authorization", "Bearer PRIVATE_TOKEN")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2025-11-25")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                        "params":{"name":name, "arguments":arguments}
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            let logs = captured.output();
+            assert!(!logs.contains("PRIVATE_"), "sensitive MCP field in logs");
+            let calls: Vec<_> = logs[offset..]
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .collect();
+            let http = calls
+                .iter()
+                .find(|l| l["message"] == "http request completed")
+                .unwrap();
+            let tools: Vec<_> = calls
+                .iter()
+                .filter(|l| l["event"] == "mcp_tool_completed")
+                .collect();
+            assert_eq!(tools.len(), 1, "{logs}");
+            let tool = tools[0];
+            assert_eq!(tool["message"], "mcp tool completed");
+            assert_eq!(tool["target"], TARGET);
+            assert!(tool["duration_ms"].is_number());
+            assert!(http["trace_id"].is_string());
+            assert_eq!(tool["trace_id"], http["trace_id"]);
+            // Ingress observes the MCP handler in a child of the HTTP span.
+            assert!(exporter.get_finished_spans().unwrap().iter().any(|span| {
+                span.span_context.span_id().to_string() == tool["span_id"]
+                    && span.parent_span_id.to_string() == http["span_id"]
+            }));
+            match name {
+                "health" => {
+                    assert_eq!(tool["mcp_tool"], name);
+                    assert_eq!(tool["outcome"], "succeeded");
+                    assert!(tool.get("error_type").is_none());
+                }
+                "query" | "mutate" => {
+                    let error = &reply["result"]["structuredContent"]["error"];
+                    assert_eq!(reply["result"]["isError"], true);
+                    assert_eq!(error["code"], "forbidden");
+                    assert_eq!(tool["mcp_tool"], name);
+                    assert_eq!(tool["outcome"], "failed");
+                    assert_eq!(tool["error_type"], error["code"]);
+                    assert_eq!(tool["mcp_effects"], "none");
+                    assert_eq!(tool["mcp_action"], error["disposition"]["action"]);
+                }
+                _ => {
+                    assert!(reply["error"].is_object());
+                    assert_eq!(tool["outcome"], "failed");
+                    assert_eq!(tool["mcp_tool"], "unknown");
+                    assert_eq!(tool["error_type"], "unknown_tool");
+                }
+            }
+        }
+        assert!(!format!("{:?}", exporter.get_finished_spans().unwrap()).contains("PRIVATE_"));
+        provider.shutdown().unwrap();
+    }
+
+    // contract: E4, E6
+    #[test]
+    fn mcp_refusals_record_only_recognized_codes_and_dispositions() {
+        use omnigraph_mcp::ToolOutcome;
+        use serde_json::{Value, json};
+
+        for (body, outcome, code) in [
+            (
+                json!({"code":"outcome_unknown","message":"PRIVATE_DETAIL",
+                "disposition":{"effects":"unknown","action":"reconcile"}}),
+                "uncertain",
+                "outcome_unknown",
+            ),
+            (
+                json!({"code":"bad_request","message":"PRIVATE_DETAIL",
+                "disposition":{"effects":"partial","action":"refresh"}}),
+                "failed",
+                "bad_request",
+            ),
+            (
+                json!({"code":"PRIVATE_CODE",
+                "disposition":{"effects":"none","action":"fix"}}),
+                "failed",
+                "invalid_result",
+            ),
+            (
+                json!({"code":"bad_request",
+                "disposition":{"effects":"none","action":"PRIVATE_ACTION"}}),
+                "failed",
+                "invalid_result",
+            ),
+            (Value::Null, "failed", "invalid_result"),
+        ] {
+            let captured = Capture::default();
+            tracing::subscriber::with_default(captured.json_subscriber("info"), || {
+                mcp_tool_completed(
+                    "load",
+                    Duration::from_millis(5),
+                    ToolOutcome::Refused(&body),
+                );
+            });
+            let logs = captured.output();
+            assert!(!logs.contains("PRIVATE_"));
+            let event: Value = serde_json::from_str(&logs).unwrap();
+            assert_eq!(event["outcome"], outcome);
+            assert_eq!(event["error_type"], code);
+            assert_eq!(event["duration_ms"], 5.0);
+            if code == "invalid_result" {
+                assert!(event.get("mcp_effects").is_none());
+                assert!(event.get("mcp_action").is_none());
+            } else {
+                assert_eq!(event["mcp_effects"], body["disposition"]["effects"]);
+                assert_eq!(event["mcp_action"], body["disposition"]["action"]);
+            }
+        }
     }
 
     #[tokio::test]
