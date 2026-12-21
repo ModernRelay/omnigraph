@@ -92,3 +92,18 @@ query grouped() {
 --- expect shape
 d.slug: String
 n: I64
+
+--- query
+query renamed_target() {
+    match {
+        let $pop = { match { $d: Doc, optional { $t: Tag, $d tagged $t } } return { $d as $doc } },
+        from nearest($pop, $doc.embedding, [1.0, 0.0], k: 1) as $s
+    }
+    return { $doc.slug }
+    order { $s }
+    limit 1
+}
+--- expect ordered
+{"doc.slug":"a"}
+--- expect shape
+doc.slug: String
