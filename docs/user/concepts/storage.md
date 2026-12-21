@@ -64,8 +64,8 @@ name is reused.
 `omnigraph optimize` rewrites physical layout without deleting history.
 `omnigraph cleanup` is different: it permanently removes old storage versions,
 which can make earlier commits unreadable. Review the retention policy and
-backups before confirming it, and quiesce long-lived historical or Blob readers
-first. An unconfirmed cleanup echoes the policy but does not inspect candidates.
+backups before confirming it. Stop readers in other processes first. Embedded
+cleanup protects active reads in the same process, including Blob readers. An unconfirmed cleanup echoes the policy but does not inspect candidates.
 
 Cleanup reclaims table versions, not the graph's own catalog. Every graph
 commit adds a version of the branch's catalog, and no command removes the

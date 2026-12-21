@@ -4,12 +4,9 @@ GQ describes operations; GQT describes the scenario and expectations; DST
 controls execution. This private test package is not shipped in release builds.
 Every `.gqt` file under `cases/`, including subdirectories, is one test
 in the complete corpus. Test names retain the path relative to `cases/`.
-Shared cases live directly under `cases/`; v2-specific cases live under
-`cases/v2/`, with plan assertions under `cases/v2/planner/`.
-These directories organize the corpus. Every case runs on engine v2, the one
-engine; a case's `set engine = v2;` line changes nothing, and discovery never
-selects an engine.
-The reference for the file format is [FORMAT.md](FORMAT.md).
+All cases run on engine v2. For examples of plan assertions, see
+[`cases/v2/planner/`](cases/v2/planner/). The syntax is in
+[FORMAT.md](FORMAT.md).
 
 ## Slow cases
 
@@ -87,19 +84,20 @@ Direct-engine memory storage and cloud fixture initialization fail admission
 explicitly.
 
 `--base <URI>` beside `--store` opens the store root as a shallow clone of the
-graph at the base (`Omnigraph::open_clone`, the graph shallow clone RFC): the
+graph at the base with `Omnigraph::open_clone`
+([Graph shallow clone](../../docs/adr/2026-11-10-graph-shallow-clone.md)). The
 root starts empty, or as the clone an earlier run left there, every read of an
 object it does not hold falls through to the base, every write and every
 delete marker lands under the root, and the base is never written. Both are
 roots of one backend, `file://` directories or `s3://` prefixes of one
 endpoint. The root is the caller's to get right: a root that holds another
-graph, or a clone root built over another base, is not detected (the RFC,
-What a caller observes) and answers from what it holds. It is admitted on the
+graph, or a clone root built over another base, goes undetected and answers
+from what it holds. It is admitted on the
 direct engine only: `--base` without `--store`,
 beside `--server`, or with a DST environment selected is refused. A
 `--- restart` reopens the root over the same base. The cases under
-`tests/fixtures/runner/clone/` are the RFC's first four observations run with
-both options over a base that holds a branch beside `main` (the first case,
+`tests/fixtures/runner/clone/` exercise both options over a base that holds
+a branch beside `main` (the first case,
 run with `--store` alone, gives it that branch): a clone reads the branch,
 deletes it, and after a restart still lacks it, while the base and a second
 clone keep it; `runner_dispatch` runs them over a local base and, with
@@ -128,7 +126,7 @@ capability tables `omnigraph-gqt --grammar` prints (each route offers a set of
 capabilities, each section, pin and flag needs one; the server offers none
 beyond the statements it serves): `--- restart`,
 `--- concurrent`, seam directives, settings steps and settings prefixes on a
-control or `show` step, `--- expect plan`, `--- expect requests`, `--- expect same as v1`, the
+control or `show` step, `--- expect plan`, `--- expect requests`, the
 `# traversal:` pin, the `# writer:` pin, and queries that need indices (`search`, `fuzzy`,
 `nearest`, `rrf`). The `--- expect shape` section is not judged under a
 server target: it holds the executor's Arrow schema against the compiler's,
@@ -187,8 +185,9 @@ cluster-backed server by
 fixture recipe may end in the step: the optimized store is then a fixture of
 its own ([benchmarks](../../benchmarks/README.md)).
 
-A write's commit id can be bound for the rest of the case (RFC "Unpublished
-graph commits"): `--- bind commit $name`, an empty section directly after the
+A write's commit id can be bound for the rest of the case
+([Unpublished graph commits](../../docs/adr/2026-10-10-unpublished-graph-commits.md)).
+`--- bind commit $name`, an empty section directly after the
 `--- expect` of a mutation declaration, a `branch merge` or a `commit publish`
 expected to succeed, binds the receipt's commit id to `$name`
 (`$[a-z][a-z0-9_]*`); a write that published no commit fails the step. A
@@ -198,7 +197,8 @@ and a commit statement whose whole quoted operand is the name,
 bound id, as is a `branch create <branch> from commit "${name}"` whose
 commit is the whole quoted operand; these are the places `${` may appear in a statement
 body, and the engine receives an ordinary literal. A mutation declaration
-`as unattached branch on "${name}"` (RFC "Unattached graph branches") is
+`as unattached branch on "${name}"`
+([Unattached graph branches](../../docs/adr/2026-10-11-unattached-graph-branches.md)) is
 substituted the same way, and a `--- params` body may spell a bound name,
 `{"base": "${name}"}`, beside the loop variable; a `--- mutate` header without
 `branch:` sends no request branch on the served path, so a child write
@@ -206,7 +206,8 @@ inherits its base's recorded target. A name is bound once, before every use,
 outside a loop, and survives `--- restart`; the served path binds from the
 `ChangeOutput.commit` the route answered and sends `snapshot` on the read.
 
-A `--- query` step may hold a branch control read (RFC 0030 §8.5):
+A `--- query` step may hold a [branch control read](https://github.com/ModernRelay/omnigraph/blob/5b7ab1c27e0203f6ee9323bb61b7efa25c3a5c92/docs/rfcs/0030-cdc-time-travel.md#L787-L807)
+from ADR 0030. The supported forms are
 `branch diff <source> [into <target>]`, `branch diff <from> to <to>`,
 `branch merge-base <source> [into <target>]` or
 `branch merge <source> [into <target>] dry run`. It takes `unordered`,
@@ -477,7 +478,7 @@ scope: next_step
 
 The four fields `at`, `occurrence`, `action` and `scope` are required, and
 `subject` is optional. `at` names a decision seam in the engine's catalog
-(`omnigraph::seams::catalog`, RFC 0066) or a store place in `STORE_PLACES`
+(`omnigraph::seams::catalog`, ADR 0066) or a store place in `STORE_PLACES`
 (`omnigraph-dst`); a store place requires `subject`, a glob over the object's
 root-relative name (`Subject` in `crates/omnigraph-core/src/seams/store.rs`), and a block whose catalog
 entry or row declares no subject refuses it; a decision seam that declares a
@@ -578,7 +579,7 @@ block's pass count, a smaller block cycling its own orders. A session's authorit
 times its write prepared again after `ReadSetChanged`, the engine's
 pre-effect reprepares plus the host's own retries (up to 32): a measurement
 in the block's detail beside the grants and wall times, not replay-compared
-(two replays of one DST seed can differ) and named by no expect line.
+and named by no expect line.
 Every session is a `Session` over the case handle, so the
 sessions share its in-process locks the way a server's requests do.
 `order:` closes a scripted block: comma-separated entries,
@@ -606,10 +607,16 @@ does not determine report order.
 
 Nothing drives the paused clock while a session waits on the script: the runtime idles and tokio moves the
 clock only to the earliest pending timer, never while a task of its own
-blocking pool runs, so a session's work on a foreign thread takes no
-virtual time; Lance's CPU pool is a second runtime the paused clock does
-not see, so a hop onto it that overlaps another session's modeled sleep
-wakes before or after that one jump, a one-tick window Lance owns. A
+blocking pool runs. Lance's CPU pool is a second runtime that rule does
+not cover, so the universe covers it itself (`omnigraph-dst`,
+`environment/lance_cpu.rs`): the runner's worker is alone in its process,
+so its universe keeps a job of its own on each thread of that pool, so a
+job of Lance's can only queue, runs the queue only while its own thread is
+stopped (before it parks and around every poll, once its own blocking pool,
+where a query operator's body is polled, is quiet), and polls a session a
+job woke again at once. A call onto the pool is therefore
+atomic under the paused clock: it takes no virtual time, and its caller
+goes on before any other session is polled. A
 timer farther than the block's work fires the moment a session parks with
 nothing nearer pending, so the engine's commits run without Lance's commit
 timeout under simulation (`lance_commit::commit_builder`) and any other
@@ -870,7 +877,12 @@ not say (a consumer that stopped early leaves a floor, not a count). A line
 that fails is the step's failure, which no `expect` form pins, so the failing
 directions live in the crate's unit test. It is the one line that
 sees a scan reading a whole type for an answer that needed a few rows, which
-the rows and the plan shape both hide. A `scan <Type>[ as $var]: ranked
+the rows and the plan shape both hide. A `scan <Type>[ as $var]: rows <n>
+<exact|at_most|estimate>` or `expand $src <Edge> $dst: rows <n> <kind>` line
+claims the planner's own row estimate of the node, read from the explain
+document's `properties.estimate` (its `rows` and its `kind`, both; `<n>` is
+digits alone, no sign); it fails when the node carries none or states another
+number or kind. A `scan <Type>[ as $var]: ranked
 <nearest|bm25>[ fetch <n>][ nprobes <n>][ eligibility <placement>]` line
 claims the ranked access path of the scan, the candidates it asks the index
 for, on a `nearest` scan the probe cap the plan carries (`0` spells no cap,
@@ -1051,30 +1063,14 @@ table_data.put = 1
 manifest_* <= 8
 ```
 
-## Reference comparison
+## Updating cases to format 2
 
-A query step may end with `--- expect same as v1`, directly after its
-`--- expect shape` or `--- expect plan`; the section has no body. The runner
-runs the step's query again on a copy of the case session carrying the frozen
-engine v1 (`omnigraph_reference_engine::ReferenceEngine`, the crate
-`omnigraph-reference-engine`, installed through `Session::with_read_executor`)
-and compares its rows with v2's, ordered or unordered as the step's
-`--- expect` says. The step's own rows expect still applies; the comparison is
-added to it.
-
-```text
---- expect unordered
---- expect shape
-p.name: String
---- expect same as v1
-```
-
-A v1 error, a v1 gate refusal included, or a row difference fails the step.
-The section is refused on a mutate step, an error expect, `show` and
-`branch list`. The DST runner skips the comparison. The reference answers
-`not { ... }` blocks only among the correlated blocks, and refuses count
-predicates and a string `nearest` argument, so a step using those carries no
-`expect same as v1`.
+Format 2 removes the comparison with the retired engine. Delete the
+`--- expect same as v1` line from each affected query step. Keep the expected rows,
+their ordering mode, `--- expect shape` and any `--- expect plan` or
+`--- expect requests` sections. Run `omnigraph-gqt --check <path>` to
+validate the file, then run the case to check the results. Generated
+fixtures still use `generate: v1`.
 
 ## Run and reproduce
 
@@ -1430,18 +1426,15 @@ unset, empty, or `0` leaves it disabled. Other values, including non-UTF-8
 values, produce an `invalid_case` report before execution or rewriting.
 Replay ignores this variable and refuses saved blessing invocations.
 
-`OMNIGRAPH_GQ_ENGINE` names the initial `engine` setting for direct and
-DST case sessions, the baseline `reset engine` restores. It accepts only `v2`,
-empty or unset, all three meaning engine v2, the setting's one value; engine
-v1 is reached only through `--- expect same as v1`, never through this
-variable.
+`OMNIGRAPH_GQ_ENGINE` sets the initial `engine` for direct and DST case
+sessions. Leave it unset or empty, or set it to `v2`. All three select
+the same plan runner, including after `reset engine`.
 
-Invocation reports freeze the engine in the worker input before clearing the
-worker environment, and replay uses the recorded value. An input without the
-field means `v2`. Engine input is covered by the report's input digest, and
-the executable and source identity checks still apply. Any other value, `v1`
-and non-UTF-8 values included, produces an `invalid_case` report before
-workers start, including on replay.
+Invocation reports capture the engine in the worker input and its digest.
+Replay uses the recorded value. A missing field means `v2`. Any other
+value, including non-UTF-8 input, produces an `invalid_case` report before
+workers start, including on replay. Executable and source identity checks
+still apply.
 
 `OMNIGRAPH_GQ_SECOND_PUBLISHER` names the second publisher a direct or DST
 worker installs on the engine's publisher seam before it opens a graph: `off`,
@@ -1483,8 +1476,7 @@ retired name from lingering. A case that must run one value writes it in a
 `omnigraph-gqt-core` owns the format, ordinary execution and expectation checks.
 It runs over a supplied `Session` and uses an explicit host for observations
 and operation boundaries. The GQT runner owns process isolation, discovery,
-DST scheduling, reference comparisons and measurement reports. Core has no
-build script or engine `test-util` dependency.
+DST scheduling and measurement reports.
 
 Run both packages to include the shared format and executor tests:
 

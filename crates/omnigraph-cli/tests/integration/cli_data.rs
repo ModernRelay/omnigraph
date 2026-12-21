@@ -1141,6 +1141,19 @@ fn embed_seed_fills_missing_and_preserves_existing_vectors_by_default() {
     ));
     assert!(human.contains("embedded 1 records (selected 2, cleaned 0)"));
     assert!(!human.contains("embedded 1 rows"));
+
+    let output = temp.path().join("build/seed.embedded.jsonl");
+    let before = fs::read(&output).unwrap();
+    let old = fs::read_to_string(&seed)
+        .unwrap()
+        .replace("sources:\n  raw_seed:", "seed:\n  data:");
+    fs::write(&seed, old).unwrap();
+    let refusal = output_failure(cli().args(["embed", "--clean", "--seed"]).arg(&seed));
+    assert!(
+        String::from_utf8_lossy(&refusal.stderr).contains("sources"),
+        "{refusal:?}"
+    );
+    assert_eq!(fs::read(output).unwrap(), before);
 }
 
 #[test]
@@ -1710,7 +1723,6 @@ fn maintenance_refuses_server_targets_before_network() {
     for command in [
         &["index", "build"][..],
         &["index", "rebuild", "--kind", "full-text"],
-        &["rebuild-full-text-indexes"],
         &["cleanup"],
     ] {
         let output = output_failure(
@@ -1836,7 +1848,6 @@ fn maintenance_positional_address_is_removed() {
         &["optimize"][..],
         &["index", "build"],
         &["index", "rebuild", "--kind", "full-text"],
-        &["rebuild-full-text-indexes"],
     ] {
         let output = output_failure(cli().args(command).arg("https://graph.example.invalid"));
         assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
@@ -1873,22 +1884,14 @@ fn index_rebuild_json_noops_without_full_text_properties_issue_840() {
     assert_eq!(rebuilt["graph_commit_id"], Value::Null);
     assert_eq!(rebuilt["rebuilt_indexes"], serde_json::json!([]));
     assert_eq!(rebuilt["warnings"], serde_json::json!([]));
-    // The retired spelling still runs the same operation for one release and
-    // says so on stderr, leaving stdout the same JSON.
-    let alias = output_success(
+    let retired = output_failure(
         cli()
             .arg("rebuild-full-text-indexes")
             .arg("--target")
-            .arg(&graph)
-            .arg("--json"),
+            .arg(&graph),
     );
-    assert_eq!(parse_stdout_json(&alias), rebuilt);
-    let alias_stderr = String::from_utf8(alias.stderr).unwrap();
-    assert!(
-        alias_stderr.contains("`rebuild-full-text-indexes` is deprecated")
-            && alias_stderr.contains("omnigraph index rebuild --kind full-text"),
-        "{alias_stderr}"
-    );
+    assert_eq!(retired.status.code(), Some(64));
+    assert!(retired.stdout.is_empty());
     let human_output = output_success(
         cli()
             .args(["index", "rebuild", "--kind", "full-text", "--target"])
@@ -5055,6 +5058,7 @@ fn ordinary_client_setup_keeps_one_operator_config_across_discovery() {
                 "query_name": "q",
                 "target": {"branch": "main"},
                 "row_count": 1,
+                "columns": ["p.name"],
                 "rows": [{"p.name": "original-server"}]
             })
         };
@@ -6417,7 +6421,7 @@ fn remote_merge_requires_consistent_receipts_without_replay() {
         "graph_commit_id": "merge-a", "graph_manifest_version": 9,
         "graph_branch": null, "parent_commit_id": "target-before",
         "merged_parent_commit_id": "source-before", "actor_id": "alice",
-        "created_at": 1234567
+        "created_at": 1234567, "published": true, "kind": "published", "root_commit_id": null
     });
     let mut matrix = Vec::new();
     for statement in [false, true] {
@@ -6437,6 +6441,7 @@ fn remote_merge_requires_consistent_receipts_without_replay() {
             ("parent_commit_id", Value::Null),
             ("merged_parent_commit_id", Value::Null),
             ("actor_id", json!("somebody-else")),
+            ("kind", json!("unpublished")),
         ] {
             let mut bad_commit = commit.clone();
             bad_commit[field] = value;
@@ -6479,13 +6484,7 @@ fn remote_merge_requires_consistent_receipts_without_replay() {
                 "{body}: {output:?}"
             );
             if valid {
-                let mut shown = body.clone();
-                if let Some(commit) = shown.get_mut("commit").filter(|commit| commit.is_object()) {
-                    commit["published"] = json!(true);
-                    commit["kind"] = json!("published");
-                    commit["root_commit_id"] = json!(null);
-                }
-                assert_eq!(parse_stdout_json(&output), shown);
+                assert_eq!(parse_stdout_json(&output), body);
             } else {
                 assert!(
                     !stdout_string(&output).contains("graph_commit_id"),
@@ -8487,6 +8486,7 @@ fn remote_catalogue_reads_preserve_optional_targets() {
                         "query_name": "engine",
                         "target": {"branch": null, "snapshot": null},
                         "row_count": 1,
+                        "columns": ["e.version"],
                         "rows": [{"e.version": "catalogue-reply"}]
                     })
                 };

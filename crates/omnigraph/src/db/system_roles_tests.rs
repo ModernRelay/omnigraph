@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::changes::row_compare::{RawRow, rows_equal_across_vintages, user_schema_fingerprint};
+use crate::changes::row_compare::{RawRow, rows_equal, user_schema_fingerprint};
 use arrow_array::{RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
@@ -83,8 +83,8 @@ async fn system_roles_require_the_current_spelling_on_every_pin() {
         assert_eq!(from_columns, SYSTEM_COLUMNS_V3);
         assert_eq!(to_columns, SYSTEM_COLUMNS_V3);
         assert_eq!(
-            user_schema_fingerprint(&pinned, from_columns, is_edge),
-            user_schema_fingerprint(&dataset, to_columns, is_edge),
+            user_schema_fingerprint(&pinned),
+            user_schema_fingerprint(&dataset),
         );
         let before = pinned
             .scan()
@@ -106,61 +106,21 @@ async fn system_roles_require_the_current_spelling_on_every_pin() {
             .unwrap();
         let left = RawRow::single(&pinned, &before, 0, from_columns.id).unwrap();
         let right = RawRow::single(&dataset, &after, 0, to_columns.id).unwrap();
-        assert!(
-            rows_equal_across_vintages(
-                &pinned,
-                &left,
-                &dataset,
-                &right,
-                from_columns,
-                to_columns,
-                is_edge
-            )
-            .await
-            .unwrap()
-        );
-        assert!(
-            rows_equal_across_vintages(
-                &dataset,
-                &right,
-                &pinned,
-                &left,
-                to_columns,
-                from_columns,
-                is_edge
-            )
-            .await
-            .unwrap()
-        );
+        assert!(rows_equal(&pinned, &left, &dataset, &right,).await.unwrap());
+        assert!(rows_equal(&dataset, &right, &pinned, &left,).await.unwrap());
         let mut changed_columns = after.columns().to_vec();
         changed_columns[3] = Arc::new(UInt64Array::from(vec![2_u64]));
         let changed = RecordBatch::try_new(after.schema(), changed_columns).unwrap();
         let changed = RawRow::single(&dataset, &changed, 0, to_columns.id).unwrap();
         assert!(
-            !rows_equal_across_vintages(
-                &pinned,
-                &left,
-                &dataset,
-                &changed,
-                from_columns,
-                to_columns,
-                is_edge
-            )
-            .await
-            .unwrap()
+            !rows_equal(&pinned, &left, &dataset, &changed,)
+                .await
+                .unwrap()
         );
         assert!(
-            !rows_equal_across_vintages(
-                &dataset,
-                &changed,
-                &pinned,
-                &left,
-                to_columns,
-                from_columns,
-                is_edge
-            )
-            .await
-            .unwrap()
+            !rows_equal(&dataset, &changed, &pinned, &left,)
+                .await
+                .unwrap()
         );
     }
 }

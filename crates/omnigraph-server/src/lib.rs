@@ -250,11 +250,11 @@ pub struct ServerConfig {
     /// When true, any quarantined or failed graph aborts startup.
     pub require_all_graphs: bool,
     /// What `GET /readyz` and `GET /graphs` report about the revision this
-    /// process booted from (RFC 0049).
+    /// process booted from (ADR 0049).
     pub witness: BootWitness,
     /// The bound on graceful shutdown: readiness turns off at the signal,
     /// in-flight requests drain, and at this deadline the process exits 2
-    /// (RFC 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
+    /// (ADR 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
     pub shutdown_grace: std::time::Duration,
     /// Root-wide stamped admission captured before the serving snapshot. It is
     /// retained through startup and serving, including failed startup/shutdown;
@@ -306,7 +306,7 @@ pub const DEFAULT_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::fro
 pub const SHUTDOWN_GRACE_ENV: &str = "OMNIGRAPH_SHUTDOWN_GRACE_SECONDS";
 
 /// The shutdown grace: the `--shutdown-grace-seconds` flag when given, else
-/// `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, else 25 seconds (RFC 0049). A
+/// `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, else 25 seconds (ADR 0049). A
 /// malformed environment value is an error only when the flag is absent.
 pub fn resolve_shutdown_grace(flag_seconds: Option<u64>) -> Result<std::time::Duration> {
     resolve_shutdown_grace_from(
@@ -335,7 +335,7 @@ fn resolve_shutdown_grace_from(
     }
 }
 
-/// The boot facts `GET /readyz` and `GET /graphs` report (RFC 0049), fixed
+/// The boot facts `GET /readyz` and `GET /graphs` report (ADR 0049), fixed
 /// for the life of the process.
 #[derive(Debug, Clone, Default)]
 pub struct BootWitness {
@@ -458,7 +458,7 @@ pub struct AppState {
     /// Bounded process-wide ownership for queued served-export bytes. The
     /// response body and detached producer jointly retain each reservation.
     export_transport: export_transport::ExportTransport,
-    /// What `/readyz` and `/graphs` report about the boot (RFC 0049).
+    /// What `/readyz` and `/graphs` report about the boot (ADR 0049).
     witness: Arc<BootWitness>,
     /// The index-coverage figure `/readyz` reports (a derived view).
     index_coverage: Arc<index_coverage::IndexCoverageView>,
@@ -1001,7 +1001,7 @@ impl AppState {
     }
 
     /// Attach the boot witness `/readyz` reports and the flag shutdown sets
-    /// (RFC 0049). `serve` calls this; a test may build its own.
+    /// (ADR 0049). `serve` calls this; a test may build its own.
     #[must_use]
     pub fn with_boot_witness(
         mut self,
@@ -4041,7 +4041,7 @@ mod log_filter_tests {
                         super::api::HTTP_API_CONTRACT,
                     )
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from("{}"))
+                    .body(axum::body::Body::from(r#"{"expect_mutation":false}"#))
                     .unwrap(),
             )
             .await
@@ -4258,7 +4258,7 @@ async fn serve_config(
     oidc_identity_trust: Option<Arc<oidc_identity::OidcIdentityTrust>>,
     mcp: McpSettings,
 ) -> Result<()> {
-    // RFC 0049: the signal listener is installed before anything else, so
+    // ADR 0049: the signal listener is installed before anything else, so
     // the shutdown bound covers startup. On the signal it sets `draining`,
     // arms the watchdog thread, and releases the graceful shutdown.
     let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5126,7 +5126,7 @@ async fn shutdown_signal() {
     info!("shutdown signal received");
 }
 
-/// One absolute deadline on graceful shutdown (RFC 0049): in-flight work
+/// One absolute deadline on graceful shutdown (ADR 0049): in-flight work
 /// may finish until `grace` after the signal; then the process exits 2
 /// without claiming success. A zero grace is an immediate cutoff. The
 /// watchdog is an operating-system thread, not a task: a blocked executor,

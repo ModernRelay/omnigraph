@@ -220,6 +220,12 @@ search that widens its scan after a short answer lowers it again. An
 (a `nearest()` whose query is a string), the tree is left out and one `plan`
 row `datafusion` reads `unavailable: …` with the reason.
 
+## Row estimates
+
+Every physical row's `properties` carries `estimate`, the node's
+[row estimate](cost-decisions.md#row-estimates), the number every cost decision
+below it read; `properties.rows` is that number, known above the scans too.
+
 ## Profile
 
 The run's `profile` describes each plan node in the explain row schema
@@ -233,6 +239,7 @@ and its operator's JSON report in `detail`:
 | `operator` | the operator's name (`ScanExec`, `HashJoinExec`, `SortExec`, …) |
 | `status` | `executed` (a stream of the operator was polled) or `skipped` (in the tree, never polled) |
 | `attempts` | one entry per pass: `rung` (0 the first pass, then the overfetch rung taken), `ran`, `actual_rows` (the operator's output rows) and `drained` (whether `actual_rows` is complete, defined in [execution.md](../../dev/execution.md#v2-plan-lowering-one-node-one-operator)) |
+| `estimate` | the node's [row estimate](#row-estimates) as the plan's `properties` hold it (`rows`, `kind`, `rule`, `inputs`), beside the `actual_rows` of its attempts; `null` on a node that carries none. Nothing is computed: the quotient and the first departing node are the reader's |
 
 `ran` is `true` or `false` on an operator without a choice, and on the
 operator of a declared switch it is the side that ran: `hash_join` or
@@ -257,7 +264,7 @@ documents only before it) carry a pipeline `id` and `depends_on`, with
 `physical_plan` node ids; an operator's emission is set by the shape wrapper
 the engine builds its stream through, the one the planner's cut names, so the
 printed pipelines are the executed ones. Saved physical
-plans use a `bound_plan_version: 11` envelope whose `body` contains `plan` and
+plans use a `bound_plan_version: 12` envelope whose `body` contains `plan` and
 `values`. Unversioned plans and other versions are refused with a regeneration
 instruction, including plans without traversal nodes.
 

@@ -25,70 +25,55 @@ fn expand_inputs(plan: &PhysicalPlan) -> &omnigraph_planner::ExpandCostInputs {
 
 #[test]
 fn coverage_requires_every_endpoint_and_every_candidate_to_be_complete() {
-    for columns in [SYSTEM_COLUMNS_V3, omnigraph_compiler::SYSTEM_COLUMNS_LEGACY] {
-        let mut ty = node_type("T", Some(1));
-        ty.columns = columns;
-        let fields: Vec<Field> = ty
-            .schema
-            .fields()
-            .iter()
-            .map(|f| {
-                if f.name() == SYSTEM_COLUMNS_V3.id {
-                    Field::new(columns.id, DataType::Utf8, false)
-                } else {
-                    f.as_ref().clone()
-                }
-            })
-            .collect();
-        ty.schema = Arc::new(Schema::new(fields));
-        for direction in [Direction::Out, Direction::In, Direction::Both] {
-            let src = btree(columns.src, 2);
-            let dst = btree(columns.dst, 2);
-            let mut duplicate = src.clone();
-            duplicate.name = "other_src".into();
-            duplicate.coverage.as_mut().unwrap().covered = 1;
-            let mut unknown = src.clone();
-            unknown.coverage = None;
-            let mut unusable = src.clone();
-            unusable.kind = IndexKind::Btree { usable: false };
-            for (facts, expected) in [
-                (vec![], false),
-                (vec![src.clone()], direction == Direction::Out),
-                (vec![dst.clone()], direction == Direction::In),
-                (vec![src.clone(), dst.clone()], true),
-                (
-                    vec![btree(columns.src, 1), dst.clone()],
-                    direction == Direction::In,
-                ),
-                (vec![unknown, dst.clone()], direction == Direction::In),
-                (vec![unusable, dst.clone()], direction == Direction::In),
-                (vec![src, duplicate, dst], direction == Direction::In),
-            ] {
-                let mut hop = expand("a", "b", vec![]);
-                let IROp::Expand { edges, .. } = &mut hop else {
-                    unreachable!()
-                };
-                *edges = EdgeSelection::Named(EdgeMember {
-                    edge_type: "knows".into(),
-                    direction,
-                });
-                let op = ir(vec![scan("a"), hop], vec![prop("b", "slug")], vec![]);
-                let source = MemorySource::default()
-                    .with_node_type("T", ty.clone())
-                    .with_expand_statistics("knows", direction, knows_statistics(1))
-                    .with_index_facts("edge:knows", facts.clone());
-                let (plan, _) = physical(&op, &source);
-                let inputs = expand_inputs(&plan);
-                assert_eq!(
-                    inputs.coverage == IndexCoverage::Indexed,
-                    expected,
-                    "{columns:?} {direction:?} {facts:?}"
-                );
-                assert_eq!(
-                    inputs.coverage_provenance,
-                    CoverageProvenance::PinnedIndexFacts
-                );
-            }
+    let ty = node_type("T", Some(1));
+    let columns = ty.columns;
+    for direction in [Direction::Out, Direction::In, Direction::Both] {
+        let src = btree(columns.src, 2);
+        let dst = btree(columns.dst, 2);
+        let mut duplicate = src.clone();
+        duplicate.name = "other_src".into();
+        duplicate.coverage.as_mut().unwrap().covered = 1;
+        let mut unknown = src.clone();
+        unknown.coverage = None;
+        let mut unusable = src.clone();
+        unusable.kind = IndexKind::Btree { usable: false };
+        for (facts, expected) in [
+            (vec![], false),
+            (vec![src.clone()], direction == Direction::Out),
+            (vec![dst.clone()], direction == Direction::In),
+            (vec![src.clone(), dst.clone()], true),
+            (
+                vec![btree(columns.src, 1), dst.clone()],
+                direction == Direction::In,
+            ),
+            (vec![unknown, dst.clone()], direction == Direction::In),
+            (vec![unusable, dst.clone()], direction == Direction::In),
+            (vec![src, duplicate, dst], direction == Direction::In),
+        ] {
+            let mut hop = expand("a", "b", vec![]);
+            let IROp::Expand { edges, .. } = &mut hop else {
+                unreachable!()
+            };
+            *edges = EdgeSelection::Named(EdgeMember {
+                edge_type: "knows".into(),
+                direction,
+            });
+            let op = ir(vec![scan("a"), hop], vec![prop("b", "slug")], vec![]);
+            let source = MemorySource::default()
+                .with_node_type("T", ty.clone())
+                .with_expand_statistics("knows", direction, knows_statistics(1))
+                .with_index_facts("edge:knows", facts.clone());
+            let (plan, _) = physical(&op, &source);
+            let inputs = expand_inputs(&plan);
+            assert_eq!(
+                inputs.coverage == IndexCoverage::Indexed,
+                expected,
+                "{columns:?} {direction:?} {facts:?}"
+            );
+            assert_eq!(
+                inputs.coverage_provenance,
+                CoverageProvenance::PinnedIndexFacts
+            );
         }
     }
 }

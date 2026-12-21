@@ -126,9 +126,9 @@ Every load and validation request requires a mode, including over HTTP.
 | `replace` | Clears omitted nullable properties | Replay complete records by id, including exports that omit nulls. |
 | `overwrite` | Replaces every node or edge type represented in the batch; types absent from the batch remain unchanged | Rebuild from a complete export or seed. |
 
-For a keyed edge the existing-id column applies to its derived id: `append`
-reports `key_conflict` on an already-committed pair, `upsert` edits it, and
-a supplied top-level `id` must equal the derivation exactly.
+For keyed nodes and edges, omit the top-level `id` or supply the exact string derived from the complete key.
+For example, the numeric key `42` gives `"42"`. An id of `"00042"` fails. Use the exact ids in `from` and `to`.
+All JSON loads reject duplicate members, unknown fields and mistyped values, even for nullable properties.
 
 ```bash
 omnigraph load --data batch.jsonl --mode replace --target ./graph.omni
@@ -256,9 +256,10 @@ touched types. Blob payloads have a separate allowance of the same size,
 including inline bytes, copied external bytes and carried update values.
 A later write of an entity in one mutation replaces its pending version, so it
 counts once; an update's scan holds both, so rewriting N of them needs 2 × N.
-Keyed loads also bound their parser estimate independently. A strict JSONL
-load retains its projected input check, `strict_input_arrow_bytes`.
-A vector counts its full width (dimension × 4 bytes), present or null: 12 KiB for `Vector(3072)`.
+Keyed loads bound their parser estimate independently. Every NDJSON load and every incremental
+JSON load also bounds projected Arrow bytes per type (`strict_input_arrow_bytes`).
+Every JSON load bounds each vector column by `write_max_bytes`, including streamed overwrites.
+A null vector still uses dimension × 4 bytes (12 KiB for `Vector(3072)`).
 A CSV load has no whole-statement input check; it applies `write_max_bytes` to each staged-write input instead.
 An overwrite stages the reader's 8,192-row batches, and a batch over the
 allowance refuses as `staged_write_input_bytes`.

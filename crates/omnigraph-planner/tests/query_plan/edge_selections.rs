@@ -464,7 +464,7 @@ fn literal_order_keys_keep_the_sort_and_remaining_identity_order() {
 }
 
 /// Whether the plan's `Sort` leads with `<binding>._rrf desc`, the fused
-/// score column a `RankFuse` appends (RFC 0047 §Total order).
+/// score column a `RankFuse` appends (ADR 0047 §Total order).
 fn leads_with_fused_score(plan: &omnigraph_planner::PhysicalPlan, binding: &str) -> bool {
     plan.live().any(|(_, node)| match node {
         PhysicalNode::Sort { order_by, .. } => order_by.first().is_some_and(|key| {
@@ -853,6 +853,122 @@ fn issue_659_union_estimate_does_not_use_one_members_fanout() {
     assert_eq!(
         omnigraph_planner::estimate_rows(&logical, id, &source),
         None
+    );
+}
+
+/// Twenty nodes, twenty `knows` edges, one hop: the scan's record is the manifest
+/// count, exact, under `scan`; the expand's is twenty rows, an estimate, under
+/// `fanout` with the arm's numbers; the serde form prints rows, kind, rule, inputs.
+#[test]
+fn estimate_records_carry_the_rule_its_inputs_and_the_kind() {
+    use omnigraph_planner::{EstimateKind, EstimateRule, Estimator};
+    let source = source_with_rows(Some(20)).with_expand_statistics(
+        "knows",
+        Direction::Out,
+        ExpandStatistics {
+            edge_count: 20,
+            src_node_count: 20,
+            dst_node_count: 20,
+            max_frontier_cap: 100,
+            max_hops_cap: 6,
+        },
+    );
+    let op = ir(
+        vec![scan("a"), expand("a", "b", vec![])],
+        vec![prop("b", "slug")],
+        vec![],
+    );
+    let logical = resolve(&op, &source).unwrap();
+    let (scan_id, _) = logical
+        .live()
+        .find(|(_, node)| {
+            matches!(node, LogicalNode::TableScan { spec, .. } if spec.binding.as_deref() == Some("a"))
+        })
+        .unwrap();
+    let (expand_id, _) = logical
+        .live()
+        .find(|(_, node)| matches!(node, LogicalNode::Expand { .. }))
+        .unwrap();
+    let mut estimator = Estimator::new(&logical, &source);
+
+    let scanned = estimator.record(scan_id).unwrap().clone();
+    assert_eq!(scanned.rows, 20);
+    assert_eq!(scanned.kind(), EstimateKind::Exact);
+    assert_eq!(
+        scanned.rule,
+        EstimateRule::Scan {
+            table_rows: 20,
+            key_bound: None,
+            unique_bound: None,
+            factors: vec![],
+            unbounded_filters: 0,
+        }
+    );
+
+    let expanded = estimator.record(expand_id).unwrap().clone();
+    assert_eq!(expanded.rows, 20);
+    assert_eq!(expanded.kind(), EstimateKind::Estimate);
+    assert_eq!(
+        expanded.rule,
+        EstimateRule::Fanout {
+            input_rows: 20,
+            edge_count: 20,
+            src_node_count: 20,
+            dst_node_count: 20,
+            fanout: 1,
+            hops: 1,
+            ceiling: 20,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&expanded).unwrap(),
+        serde_json::json!({
+            "rows": 20,
+            "kind": "estimate",
+            "rule": "fanout",
+            "inputs": {
+                "input_rows": 20,
+                "edge_count": 20,
+                "src_node_count": 20,
+                "dst_node_count": 20,
+                "fanout": 1,
+                "hops": 1,
+                "ceiling": 20,
+            },
+        })
+    );
+    assert_eq!(estimator.recorded(expand_id), Some(&expanded));
+    assert_eq!(
+        omnigraph_planner::estimate_rows(&logical, expand_id, &source),
+        Some(20)
+    );
+}
+
+/// A correlated block's chain is costed under each outer row count, so the record
+/// is keyed by node and outer rows: the same `OuterReference` answers three under
+/// three, seven under seven, and nothing outside a block.
+#[test]
+fn estimator_keeps_a_record_per_node_and_outer_row_count() {
+    use omnigraph_planner::{EstimateRule, Estimator};
+    let source = source();
+    let mut plan = LogicalPlan::new();
+    let outer = plan.add(
+        LogicalNode::OuterReference {
+            outer_var: "a".to_string(),
+        },
+        schema(),
+    );
+    let mut estimator = Estimator::new(&plan, &source);
+    assert_eq!(estimator.rows_under(outer, Some(3)), Some(3));
+    assert_eq!(estimator.rows_under(outer, Some(7)), Some(7));
+    assert_eq!(estimator.rows_under(outer, Some(3)), Some(3));
+    assert_eq!(estimator.rows(outer), None);
+    assert_eq!(estimator.recorded(outer), None);
+    assert_eq!(
+        estimator
+            .record_under(outer, Some(7))
+            .map(|record| &record.rule),
+        Some(&EstimateRule::OuterRows { rows: 7 })
     );
 }
 

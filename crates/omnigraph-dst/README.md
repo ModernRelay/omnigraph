@@ -18,7 +18,7 @@ override machinery out entirely (the non-default `dst` feature; a
 lints the `-p` shape — release artifacts build with `-p` and stay clean). The
 one residual default-build footprint is the write queue's release-epoch
 bookkeeping — the per-release counter that orders lock releases for the
-scheduler seam (TODO(#527), a v2 issue).
+scheduler seam.
 
 ## Run
 
@@ -155,14 +155,11 @@ seams and must be serialized within a test process.
 
 ## Deferred work (#527 review)
 
-Known limits raised in the PR #527 review are deferred deliberately.
-Three carry an in-repo mechanism that fires if their premise breaks: a
-tripwire test (multipart bypass), a typed exclusion
-(`write_census::CUT_COVERAGE_EXCLUSIONS`), and a source guard
-(process-env mutation). The rest — instance-owned entropy/ID/clock
-sources, full-trace replay comparison, logical turns for finish/timeout
-edges, a compile-fail guard on the `dst` feature boundary — are tracked
-by issue only; until those land, strict-replay claims are scoped to the
-report projection and the labeled deterministic arms. The full gap index
-is the "Deferred to v2" table in
-`docs/rfcs/0037-deterministic-simulation-harness.md`.
+Three checks guard the limits identified in the review. A tripwire test
+detects multipart bypass, `write_census::CUT_COVERAGE_EXCLUSIONS` lists
+unsupported crash cuts, and a source guard checks process environment
+mutation. Strict replay covers the report projection in the deterministic
+arms. [ADR 0037](../../docs/adr/0037-deterministic-simulation-harness.md#left-out)
+summarizes what was left out. The original
+[review table](https://github.com/ModernRelay/omnigraph/blob/5b7ab1c27e0203f6ee9323bb61b7efa25c3a5c92/docs/rfcs/0037-deterministic-simulation-harness.md#L809-L828)
+records the proposed follow-ups.

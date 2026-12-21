@@ -119,9 +119,6 @@ pub struct PreparedFixtureTree {
     limits: TraversalLimits,
 }
 
-/// Backward-compatible name for a clonefile-restored fixture tree.
-pub type PreparedClone = PreparedFixtureTree;
-
 /// Compute the physical identity of a quiescent fixture root.
 ///
 /// The SHA-256 input is domain-separated and contains every descendant in

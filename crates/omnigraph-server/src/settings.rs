@@ -7,7 +7,7 @@ use std::io::Read;
 use std::path::Path;
 
 /// Build serving settings from a cluster directory's applied revision
-/// (RFC 0005): graphs at their recorded roots, stored queries from verified
+/// (ADR 0005): graphs at their recorded roots, stored queries from verified
 /// catalog blob content, policy bundles from blob paths with their applied
 /// bindings. Always multi-graph routing.
 pub(crate) async fn load_cluster_settings(
@@ -182,9 +182,7 @@ fn settings_from_snapshot_inner(
             .map(|query| queries::RegistrySpec {
                 name: query.name.clone(),
                 source: query.source.clone(),
-                // The §D5 bridge: the cluster registry has no expose flag
-                // (exposure becomes a policy decision in RFC 0005, Phase 6) — cluster
-                // mode lists every stored query.
+                // The cluster registry has no per-query exposure flag (ADR 0005).
                 expose: true,
                 tool_name: None,
             })

@@ -184,6 +184,13 @@ fn require_push_node(node: &PhysicalNode) -> Result<()> {
         ))),
         PhysicalNode::Scan {
             source: ScanInput::Table,
+            spec,
+            ..
+        } if spec.columns != omnigraph_compiler::SYSTEM_COLUMNS_V3 => Err(ExecError::internal(
+            "change and merge scans require the current physical system columns",
+        )),
+        PhysicalNode::Scan {
+            source: ScanInput::Table,
             ..
         }
         | PhysicalNode::SortMergeJoin { .. }
@@ -463,8 +470,6 @@ mod tests {
             schema: Arc::new(Schema::new(vec![Field::new("__id", DataType::Utf8, false)])),
             table: "node:Doc".to_string(),
             role,
-            columns: SYSTEM_COLUMNS_V3,
-            is_edge: false,
         };
         ExecContext {
             operation: "test",
@@ -734,6 +739,24 @@ mod tests {
             hooks.scans.lock().unwrap().is_empty(),
             "a refused parent must not open its build or probe scan"
         );
+
+        // Validate every side before opening the build side. An unchanged
+        // identity spelling must not hide mismatched endpoints.
+        plan.set_root(join);
+        let PhysicalNode::Scan { spec, .. } = plan.node_mut(parent).unwrap() else {
+            unreachable!()
+        };
+        spec.columns.dst = "dst";
+        let Err(error) = build(&plan, &ctx).await else {
+            panic!("a mixed physical column set must refuse");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("current physical system columns"),
+            "{error}"
+        );
+        assert!(hooks.scans.lock().unwrap().is_empty());
     }
 
     /// A read node keeps its refusal under the spec-driven build.

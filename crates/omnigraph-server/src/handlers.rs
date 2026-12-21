@@ -75,7 +75,7 @@ pub(crate) async fn server_health() -> Json<HealthOutput> {
     })
 }
 
-/// Readiness witness (RFC 0049).
+/// Readiness witness (ADR 0049).
 ///
 /// Unauthenticated, and therefore minimal: it reports whether this replica
 /// is serving or draining, the applied `config_digest` it booted from, the
@@ -1071,7 +1071,7 @@ pub(crate) async fn server_query(
     Ok(Json(output))
 }
 
-/// A result the JSON writer refuses to render answers 500 (RFC 0051), never 400.
+/// A result the JSON writer refuses to render answers 500 (ADR 0051), never 400.
 fn render_error(err: impl std::fmt::Display) -> ApiError {
     ApiError::internal(err.to_string())
 }
@@ -2261,19 +2261,6 @@ pub(crate) struct QueryNamePath {
     pub(crate) query_name: String,
 }
 
-pub(crate) fn parse_optional_invoke_body(
-    body: Bytes,
-) -> std::result::Result<InvokeStoredQueryRequest, ApiError> {
-    if body.is_empty() {
-        return Ok(InvokeStoredQueryRequest::default());
-    }
-    serde_json::from_slice::<Option<InvokeStoredQueryRequest>>(&body)
-        .map(|request| request.unwrap_or_default())
-        .map_err(|err| {
-            ApiError::bad_request(format!("invalid stored-query invocation body: {err}"))
-        })
-}
-
 #[utoipa::path(
     post,
     path = "/queries/{query_name}",
@@ -2281,15 +2268,16 @@ pub(crate) fn parse_optional_invoke_body(
     params(
         ("query_name" = String, Path, description = "Stored query name (the registry key)"),
     ),
-    request_body = Option<InvokeStoredQueryRequest>,
+    request_body = InvokeStoredQueryRequest,
     responses(
         (status = 200, description = "Read envelope (ReadOutput) or mutation envelope (ChangeOutput), serialized untagged", body = InvokeStoredQueryOutput),
-        (status = 400, description = "Bad request (param type error; snapshot on a stored mutation)", body = ErrorOutput),
+        (status = 400, description = "Invalid invocation, including missing or mismatched expect_mutation", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden (the inner `change` gate for a stored mutation)", body = ErrorOutput),
         (status = 404, description = "Unknown stored query, or `invoke_query` denied — indistinguishable to a caller without the grant", body = ErrorOutput),
         (status = 409, description = "Stored mutation write-authority conflict, or a full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required), neither cleared by retrying; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
         (status = 413, description = "Stored keyed mutation exceeds the per-commit entity or byte ceiling", body = ErrorOutput),
+        (status = 415, description = "Request body must use application/json", body = ErrorOutput),
         (status = 424, description = "A stored mutation could not probe or read an allowed external Blob source", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
@@ -2299,9 +2287,9 @@ pub(crate) fn parse_optional_invoke_body(
 )]
 /// Invoke a curated, server-side stored query by name.
 ///
-/// The query source comes from the graph's `queries:` registry, not the
-/// request body — callers send only runtime inputs (`params`, `branch`,
-/// `snapshot`). Gated by the `invoke_query` Cedar action at the boundary;
+/// Send `expect_mutation` as `false` for a read or `true` for a mutation.
+/// The graph's `queries:` registry supplies the source. Callers may supply
+/// `params`, `branch` or `snapshot`. The boundary checks `invoke_query` and
 /// a stored *mutation* additionally passes the engine's `change` gate
 /// (double-gated). An actor **without** `invoke_query` cannot tell a denied
 /// query from a missing one — both return the same 404, so the catalog
@@ -2315,10 +2303,10 @@ pub(crate) async fn server_invoke_query(
     actor: Option<Extension<AuthenticatedActor>>,
     ApiPath(QueryNamePath { query_name: name }): ApiPath<QueryNamePath>,
     headers: axum::http::HeaderMap,
-    body: Bytes,
+    ApiJson(req): ApiJson<InvokeStoredQueryRequest>,
 ) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
     reject_graph_commit_expected_head(&headers, &format!("/queries/{name}/if-graph-commit"))?;
-    invoke_stored_query(state, handle, ingress, actor, name, body, None).await
+    invoke_stored_query(state, handle, ingress, actor, name, req, None).await
 }
 
 #[utoipa::path(
@@ -2329,7 +2317,7 @@ pub(crate) async fn server_invoke_query(
         ("query_name" = String, Path, description = "Stored mutation name (the registry key)"),
         ("Omnigraph-If-Graph-Commit" = String, Header, description = "Required raw graph-head commit id. The stored mutation runs only while the branch's effective head still equals it."),
     ),
-    request_body = Option<InvokeStoredQueryRequest>,
+    request_body = InvokeStoredQueryRequest,
     responses(
         (status = 200, description = "Stored conditional mutation result", body = ChangeOutput),
         (status = 400, description = "Missing, duplicate, malformed, read-only, or invalid invocation", body = ErrorOutput),
@@ -2339,6 +2327,7 @@ pub(crate) async fn server_invoke_query(
         (status = 409, description = "Stored mutation write-authority conflict, or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
         (status = 412, description = "Stored mutation graph-commit precondition failed; the write had no effect", body = ErrorOutput),
         (status = 413, description = "Stored keyed mutation exceeds the per-commit entity or byte ceiling", body = ErrorOutput),
+        (status = 415, description = "Request body must use application/json", body = ErrorOutput),
         (status = 424, description = "A stored mutation could not probe or read an allowed external Blob source", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
@@ -2348,8 +2337,8 @@ pub(crate) async fn server_invoke_query(
 )]
 /// Invoke one stored mutation with a required graph-head precondition.
 ///
-/// A distinct path makes support observable before any mutation runs; older
-/// servers return 404 instead of ignoring an unknown conditional header.
+/// Set `expect_mutation` to `true`. The conditional route requires the
+/// `Omnigraph-If-Graph-Commit` header.
 pub(crate) async fn server_invoke_query_if_graph_commit(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2357,7 +2346,7 @@ pub(crate) async fn server_invoke_query_if_graph_commit(
     actor: Option<Extension<AuthenticatedActor>>,
     ApiPath(QueryNamePath { query_name: name }): ApiPath<QueryNamePath>,
     headers: axum::http::HeaderMap,
-    body: Bytes,
+    ApiJson(req): ApiJson<InvokeStoredQueryRequest>,
 ) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
     let expected_head = require_graph_commit_expected_head(&headers)?;
     invoke_stored_query(
@@ -2366,7 +2355,7 @@ pub(crate) async fn server_invoke_query_if_graph_commit(
         ingress,
         actor,
         name,
-        body,
+        req,
         Some(expected_head),
     )
     .await
@@ -2378,10 +2367,9 @@ async fn invoke_stored_query(
     ingress: IngressLease,
     actor: Option<Extension<AuthenticatedActor>>,
     name: String,
-    body: Bytes,
+    req: InvokeStoredQueryRequest,
     expected_head: Option<String>,
 ) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
-    let req = parse_optional_invoke_body(body)?;
     // `GraphGrant::authorize` refuses with this same text, so a caller without
     // `invoke_query` cannot tell a denied query from a missing one.
     const NOT_FOUND: &str = "stored query not found";
@@ -2411,19 +2399,15 @@ async fn invoke_stored_query(
     let query_name = stored.name.clone();
     let is_mutation = stored.is_mutation();
 
-    // RFC-011 D3: the CLI sends the kind its verb names, so `query` on a stored
-    // mutation is refused instead of run.
-    if let Some(expected) = req.expect_mutation {
-        if expected != is_mutation {
-            let (actual, verb) = if is_mutation {
-                ("mutation", "mutate")
-            } else {
-                ("read", "query")
-            };
-            return Err(ApiError::bad_request(format!(
-                "'{query_name}' is a {actual} — use omnigraph {verb} {query_name}"
-            )));
-        }
+    if req.expect_mutation != is_mutation {
+        let (actual, verb) = if is_mutation {
+            ("mutation", "mutate")
+        } else {
+            ("read", "query")
+        };
+        return Err(ApiError::bad_request(format!(
+            "'{query_name}' is a {actual} — use omnigraph {verb} {query_name}"
+        )));
     }
 
     info!(
@@ -2561,8 +2545,8 @@ pub(crate) async fn server_schema_get(
     };
     Ok(Json(SchemaOutput {
         schema_source,
-        system_columns: Some(system_columns.into()),
-        catalogue_source: Some(omnigraph_compiler::catalogue_declarations()),
+        system_columns: system_columns.into(),
+        catalogue_source: omnigraph_compiler::catalogue_declarations(),
     }))
 }
 
@@ -2616,23 +2600,13 @@ async fn authorize_load_scope(
     Ok(())
 }
 
-/// A check route always checks. Only the original routes read the request's `check`
-/// flag.
-enum LoadRoute {
-    Standard,
+/// The endpoint fixes the load's effect before decoding any input.
+pub(crate) enum LoadRoute {
+    Write,
     Check,
 }
 
-impl LoadRoute {
-    fn check_only(self, requested: Option<bool>) -> bool {
-        match self {
-            Self::Standard => requested.unwrap_or(false),
-            Self::Check => true,
-        }
-    }
-}
-
-async fn run_json_load(
+pub(crate) async fn run_json_load(
     route: LoadRoute,
     state: AppState,
     handle: GraphRequest,
@@ -2662,7 +2636,7 @@ async fn run_json_load(
         .map_err(ApiError::from_workload_reject)?;
     let actor_id = actor_id.map(str::to_owned);
     let options = omnigraph::loader::LoadOptions {
-        check: route.check_only(request.check),
+        check: matches!(route, LoadRoute::Check),
         on_error: omnigraph::loader::OnError::Fail,
     };
     owned_write(&state, admission, ingress, handle.clone(), async move {
@@ -2708,7 +2682,7 @@ async fn run_json_load(
     ),
     security(("bearer_token" = [])),
 )]
-/// Compatibility-load NDJSON data through a JSON envelope.
+/// Load NDJSON data through a JSON envelope.
 ///
 /// `data` is NDJSON with one record per line. Choose a `mode` explicitly.
 /// `append` refuses existing ids. `replace` writes each node or edge in full,
@@ -2720,8 +2694,7 @@ async fn run_json_load(
 /// 404, never an implicit fork. **Destructive** when `mode` is `overwrite`
 /// or when the load produces conflicting writes.
 ///
-/// For validation use `POST /load/check`. Older servers can ignore the
-/// compatibility flag `check: true` on this route and publish.
+/// For validation use `POST /load/check`. A `check` field is rejected.
 pub(crate) async fn server_load(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2731,7 +2704,7 @@ pub(crate) async fn server_load(
 ) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     Ok(Json(
         run_json_load(
-            LoadRoute::Standard,
+            LoadRoute::Write,
             state,
             handle,
             ingress,
@@ -2766,8 +2739,8 @@ pub(crate) async fn server_load(
 ///
 /// Applies the same permissions, limits, validation and resolution as
 /// `POST /load`. A missing target with `from` is checked against its base.
-/// The route always checks, even if `check` is omitted or false. If the
-/// server lacks this route, never retry through `POST /load`.
+/// Omit the `check` field. If the server lacks this route, never retry
+/// through `POST /load`.
 pub(crate) async fn server_load_check(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2827,7 +2800,7 @@ async fn collect_graph_batch_body(
     request_body(
         content = String,
         content_type = "application/x-ndjson",
-        description = "Strict raw graph-level NDJSON. Each nonblank line is exactly one node envelope {\"type\":\"<Node>\",\"id\":\"<entity-id>\",\"data\":{...}} or edge envelope {\"edge\":\"<Edge>\",\"id\":\"<entity-id>\",\"from\":\"<src-id>\",\"to\":\"<dst-id>\",\"data\":{...}}. `data` defaults to {} and holds user properties; the optional top-level `id` follows ordinary ID semantics. Legacy-vintage graphs also accept `data.id` as identity when top-level `id` is absent and refuse both placements together. Duplicate, unknown, reserved physical, and noncanonical supplied entity-ID members are refused."
+        description = "Strict raw graph-level NDJSON. Each nonblank line is exactly one node envelope {\"type\":\"<Node>\",\"id\":\"<entity-id>\",\"data\":{...}} or edge envelope {\"edge\":\"<Edge>\",\"id\":\"<entity-id>\",\"from\":\"<src-id>\",\"to\":\"<dst-id>\",\"data\":{...}}. `data` defaults to {} and holds user properties; the optional top-level `id` follows ordinary ID semantics. The `id` property inside `data` is an ordinary user property. Duplicate, unknown, reserved physical, and noncanonical supplied entity-ID members are refused."
     ),
     responses(
         (status = 200, description = "Graph-batch load report", body = LoadReportOutput),
@@ -2851,8 +2824,7 @@ async fn collect_graph_batch_body(
 /// branch authorization checks before polling the raw body. The report
 /// describes logical schema declarations and names the commit if published.
 ///
-/// For validation use `POST /load/ndjson/check`. Older servers can ignore
-/// the compatibility parameter `check=true` on this route and publish.
+/// For validation use `POST /load/ndjson/check`. A `check` parameter is rejected.
 pub(crate) async fn server_load_ndjson(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2861,7 +2833,7 @@ pub(crate) async fn server_load_ndjson(
     request: Request,
 ) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     run_ndjson_load(
-        LoadRoute::Standard,
+        LoadRoute::Write,
         state,
         handle,
         actor.as_ref().map(|Extension(actor)| actor),
@@ -2901,9 +2873,8 @@ pub(crate) async fn server_load_ndjson(
 ///
 /// Applies the same permissions, limits, validation and resolution as
 /// `POST /load/ndjson`. A missing target with `from` is checked against its
-/// base. Authorization precedes reading the body. The route always checks,
-/// even if `check` is omitted or false. If the server lacks this route,
-/// never retry through `POST /load/ndjson`.
+/// base. Authorization precedes reading the body. Omit the `check` parameter.
+/// If the server lacks this route, never retry through `POST /load/ndjson`.
 pub(crate) async fn server_load_ndjson_check(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2939,7 +2910,7 @@ async fn run_ndjson_load(
     let from = query.from;
     let mode = query.mode;
     let options = omnigraph::loader::LoadOptions {
-        check: route.check_only(query.check),
+        check: matches!(route, LoadRoute::Check),
         on_error: match query.on_error.unwrap_or(api::LoadOnError::Fail) {
             api::LoadOnError::Fail => omnigraph::loader::OnError::Fail,
             api::LoadOnError::Skip => omnigraph::loader::OnError::Skip {

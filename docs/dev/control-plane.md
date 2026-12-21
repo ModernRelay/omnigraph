@@ -149,9 +149,11 @@ deployment's drain of the graph.
 
 ## Deployment ledger
 
-Fresh apply creates ledger v5 under its bootstrap lock. Each new writer
-admission records its lock ID and advances the admission generation by a
-conditional ledger replacement. Stamping preserves the deployment revision,
+Fresh apply creates ledger v5 under its bootstrap lock at `state_revision` 1.
+Every persisted ledger requires a positive revision, including an empty
+cluster's. A successful status read reports zero only when no ledger exists.
+Each new writer admission records its lock ID and advances the admission
+generation by a conditional ledger replacement. Stamping preserves the deployment revision,
 inputs and results. Only a definite version conflict permits another logical
 stamp attempt, up to six submissions per object per admission. An unresolved
 response requires read-back or recovery. When a served deployment or operation-record
@@ -247,9 +249,9 @@ Schema effects and recovery also require affected graph `Read` and
 Deployment status requires current deployment authority, independently
 of data access on unrelated graphs.
 Original authority stays immutable; recovery records the current executor while
-preserving the authored engine receipt. The accepted
-[server runtime RFC](../rfcs/2026-09-29-server-runtime-and-online-deployment.md)
-owns the protocol rationale and qualification limits.
+preserving the authored engine receipt.
+[ADR: Server runtime and online deployment](../adr/2026-09-29-server-runtime-and-online-deployment.md)
+records the protocol rationale.
 
 ## Concurrency
 
@@ -471,7 +473,7 @@ the claim, or the replaced record, stops it at its next beat. A clean release st
 beating, deletes the lease directory, then releases as above. The lease
 coordinates liveness only; requests a dead owner sent before it fenced are
 fresh keys, conditional publications or audited mutable keys, which the
-storage-outcomes RFC (2026-10-19) argues cannot corrupt state. Local roots
+storage-outcomes ADR (2026-10-19) argues cannot corrupt state. Local roots
 have no conditional update, so a successor could not replace `lock.json`
 without racing an exact-owner delete the old owner already sent; local
 locks, Azure locks and version-1 locks from older binaries carry no lease and
@@ -494,7 +496,7 @@ I/O settlement. Azure writers also acquire the external admission lease through
 
 A directory lets the server resolve the storage root from `cluster.yaml`; a URI reads the applied deployment artifact directly. There is no single-graph positional boot, `--target`, or independent graph add/remove API; inventory additions and destructive removals use deployment.
 
-`--base <URI>` beside a URI `--cluster` reads that root through a base cluster root (the [graph shallow clone RFC](../rfcs/2026-11-10-graph-shallow-clone.md)). The cluster store's storage is then read-through storage: the lock, both stamps and every graph write land under `--cluster`, the base's objects are never written, and each graph opens through a mount of its own under `graphs/`. The lease keeps the root's own unscoped adapter. Such a server refuses deployment planning and apply and reads deployment status through its admitted store, since the catalog payloads are the base's. An ordinary start refuses a root that holds `__clone/created`, before it takes the lock.
+`--base <URI>` beside a URI `--cluster` reads that root through a base cluster root (the [graph shallow clone ADR](../adr/2026-11-10-graph-shallow-clone.md)). The cluster store's storage is then read-through storage: the lock, both stamps and every graph write land under `--cluster`, the base's objects are never written, and each graph opens through a mount of its own under `graphs/`. The lease keeps the root's own unscoped adapter. Such a server refuses deployment planning and apply and reads deployment status through its admitted store, since the catalog payloads are the base's. An ordinary start refuses a root that holds `__clone/created`, before it takes the lock.
 
 Serving captures ledger/resource digests, graph identity, expected contracts and validated policies before binding the listener. The captured registry initially contains loading or preflight-blocked entries, with the same captured policy later installed on the engine. One process-owned startup batch opens at most four graphs concurrently, checks accepted contracts, projects external-Blob policy, and validates stored queries. Each completed graph becomes ready or blocked through the process/registry admission boundary; shutdown prevents late activation and drains entered opens. Default startup admits healthy graphs individually. `--require-all-graphs` installs successful handles atomically only when every graph succeeds; any failure stops startup. A nonempty inventory with zero healthy graphs fails after the batch finishes. There is no attempt timeout, startup retry, reopen or native-settlement proof.
 
@@ -582,7 +584,7 @@ gate requires applied Cedar policy for protected operations, with no token-deriv
 graph/action ceiling. Static credential authority remains unchanged. Issuer
 reachability is outside the serving request path. Why the
 credential carries no permissions is in
-[Identity credentials and applied policy authorization](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md).
+[Identity credentials and applied policy authorization](../adr/2026-09-09-identity-credentials-and-applied-policy.md).
 
 `GET /graphs/discovery` accepts only the verified identity profile and returns IDs and display names for every graph in the current
 serving registry (loading, ready, transitioning or blocked), as last installed
@@ -609,7 +611,7 @@ Both managed and standalone targets request the
 ordinary graph catalog unless `graphs list --discovery` is requested; the CLI never
 infers routing from an arbitrary bearer token's unverified shape.
 
-A replica reports what it booted from on `GET /readyz` (RFC 0049): the
+A replica reports what it booted from on `GET /readyz` (ADR 0049): the
 applied `config_digest` as `booted_serving_digest`, the ledger revision and
 CAS, and registry, ready, loading and blocked graph counts. `served_graph_count`
 counts every registry entry; closed transitions contribute to the blocked count.
@@ -713,7 +715,7 @@ writers/controls, and never reclaims old inputs. Native accepted-I/O settlement,
 protected completion capacity, generic engine reuse and a process-RSS bound
 remain unqualified. Why the server owns
 an admitted write is in
-[Owned server operations](../rfcs/2026-09-30-owned-server-operations.md); the [workload module](../../crates/omnigraph-server/src/workload.rs)
+[Owned server operations](../adr/2026-09-30-owned-server-operations.md); the [workload module](../../crates/omnigraph-server/src/workload.rs)
 owns admission limits.
 
 ### Public embedding APIs

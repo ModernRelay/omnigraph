@@ -25,7 +25,7 @@ use super::schema_shape::{
     SchemaShape, ShapePropertyRef, constraint_sort_key, schema_shape_hash,
 };
 
-/// The scalar's last value (RFC 0040): an IR at this number carries
+/// The scalar's last value (ADR 0040): an IR at this number carries
 /// `features`, a set of feature names, and every later schema feature adds a
 /// name, never a number.
 pub const SCHEMA_IR_VERSION_FEATURES: u32 = omnigraph_formats::engine::schema_ir::V5;
@@ -34,7 +34,7 @@ pub const SCHEMA_IR_VERSION_FEATURES: u32 = omnigraph_formats::engine::schema_ir
 /// leaving `id`, `src` and `dst` free for user properties.
 pub const FEATURE_SYSTEM_COLUMNS: &str = "system-columns";
 
-/// Feature name: the schema declares an edge `@key` (RFC 0044). Derived from
+/// Feature name: the schema declares an edge `@key` (ADR 0044). Derived from
 /// the declarations at every accept.
 pub const FEATURE_EDGE_KEYS: &str = "edge-keys";
 
@@ -52,20 +52,26 @@ pub const SYSTEM_COLUMNS_META: SystemColumns = SystemColumns {
     dst: "@dst",
 };
 
-/// Bare spellings are user fields. Keep these names for diagnostics that
-/// direct a missing system reference to its `@` spelling.
-pub const SYSTEM_COLUMNS_LEGACY: SystemColumns = SystemColumns {
-    id: "id",
-    src: "src",
-    dst: "dst",
-};
-
 /// Spellings for graphs whose feature set carries [`FEATURE_SYSTEM_COLUMNS`].
 pub const SYSTEM_COLUMNS_V3: SystemColumns = SystemColumns {
     id: "__id",
     src: "__src",
     dst: "__dst",
 };
+
+/// Only suggest a system field when the schema declares no such property.
+/// A bare `id`, `src` or `dst` can be a user property.
+pub(crate) fn system_field_hint(name: &str, is_edge: bool) -> Option<&'static str> {
+    if name == "id" || name == SYSTEM_COLUMNS_V3.id {
+        Some(SYSTEM_COLUMNS_META.id)
+    } else if is_edge && (name == "src" || name == SYSTEM_COLUMNS_V3.src) {
+        Some(SYSTEM_COLUMNS_META.src)
+    } else if is_edge && (name == "dst" || name == SYSTEM_COLUMNS_V3.dst) {
+        Some(SYSTEM_COLUMNS_META.dst)
+    } else {
+        None
+    }
+}
 
 /// Whether this build can validate an IR at this version.
 pub fn is_supported_ir_version(version: u32) -> bool {
@@ -207,7 +213,7 @@ identity_newtype!(TableIncarnationId, "table incarnation id");
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaIR {
     pub ir_version: u32,
-    /// The feature names this graph requires (RFC 0040).
+    /// The feature names this graph requires (ADR 0040).
     pub features: BTreeSet<String>,
     pub schema_identity_domain: SchemaIdentityDomain,
     /// The next value to consume.  Type, property, and incarnation IDs share
@@ -216,13 +222,6 @@ pub struct SchemaIR {
     pub interfaces: Vec<InterfaceIR>,
     pub nodes: Vec<NodeIR>,
     pub edges: Vec<EdgeIR>,
-}
-
-impl SchemaIR {
-    /// All accepted IRs require the system-columns feature.
-    pub fn system_columns(&self) -> SystemColumns {
-        SYSTEM_COLUMNS_V3
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1010,25 +1009,12 @@ fn field_ref(
             role,
         }));
     }
-    if !properties.contains_key(&(owner_type_id, name.to_string())) {
-        let meta = if name == SYSTEM_COLUMNS_LEGACY.id || name == SYSTEM_COLUMNS_V3.id {
-            Some(SYSTEM_COLUMNS_META.id)
-        } else if kind == TypeKind::Edge
-            && (name == SYSTEM_COLUMNS_LEGACY.src || name == SYSTEM_COLUMNS_V3.src)
-        {
-            Some(SYSTEM_COLUMNS_META.src)
-        } else if kind == TypeKind::Edge
-            && (name == SYSTEM_COLUMNS_LEGACY.dst || name == SYSTEM_COLUMNS_V3.dst)
-        {
-            Some(SYSTEM_COLUMNS_META.dst)
-        } else {
-            None
-        };
-        if let Some(meta) = meta {
-            return resolution_error(format!(
-                "unknown property reference '{owner_name}.{name}'; the system field is '{meta}'"
-            ));
-        }
+    if !properties.contains_key(&(owner_type_id, name.to_string()))
+        && let Some(meta) = system_field_hint(name, kind == TypeKind::Edge)
+    {
+        return resolution_error(format!(
+            "unknown property reference '{owner_name}.{name}'; the system field is '{meta}'"
+        ));
     }
     Ok(FieldRefIR::Property(property_ref(
         owner_type_id,
@@ -2096,7 +2082,10 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
             resolved.features,
             features(&[FEATURE_EDGE_KEYS, FEATURE_SYSTEM_COLUMNS])
         );
-        assert_eq!(resolved.system_columns(), SYSTEM_COLUMNS_V3);
+        assert_eq!(
+            build_catalog_from_ir(&resolved).unwrap().system_columns,
+            SYSTEM_COLUMNS_V3
+        );
     }
 
     #[test]
@@ -2266,7 +2255,10 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
             catalog.property_id("Person", "name"),
             Some(ir.nodes[0].properties[0].property_id)
         );
-        assert_eq!(catalog.node_types["Person"].key_property(), Some("name"));
+        assert_eq!(
+            catalog.node_types["Person"].key,
+            Some(vec!["name".to_owned()])
+        );
     }
 
     #[test]

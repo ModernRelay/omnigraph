@@ -4182,7 +4182,7 @@ rules:
         polled.send(()).unwrap();
         body_released.await.unwrap();
         Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
-            br#"{"params":{"name":"Alice"}}"#,
+            br#"{"expect_mutation":false,"params":{"name":"Alice"}}"#,
         ))
     }));
     let request = Request::post("/graphs/knowledge/queries/find_person")

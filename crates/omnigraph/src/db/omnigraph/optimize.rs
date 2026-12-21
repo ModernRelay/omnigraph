@@ -56,9 +56,9 @@ fn maint_concurrency() -> usize {
 #[derive(Debug, Clone, Default)]
 pub struct CleanupPolicyOptions {
     /// Keep this many most-recent versions when pruning retained datasets.
-    /// This count does not retain wholly unused forks or count graph commits.
+    /// This counts manifest versions on each live graph branch.
     pub keep_versions: Option<u32>,
-    /// Only remove versions and unused fork objects older than this duration.
+    /// Only remove versions older than this duration.
     pub older_than: Option<Duration>,
 }
 
@@ -819,7 +819,7 @@ pub struct DatasetCleanupStats {
     pub unpublished_bytes: u64,
     /// Linear versions above the newest pin any registration names.
     pub foreign_versions: Vec<u64>,
-    /// On the `__manifest` row at or above the branch-row stamp (RFC "Branch
+    /// On the `__manifest` row at or above the branch-row stamp (ADR "Branch
     /// existence in the catalog" §The collector): trees under
     /// `__manifest/tree/` that no live row names, removed.
     pub manifest_trees_removed: u64,
@@ -1542,13 +1542,19 @@ async fn prepare_graph_index_artifact(
         );
         return Ok(Err(ArtifactRefresh::Unchanged));
     }
+    fail(&OPTIMIZE_ARTIFACT_SCAN)?;
+    // The writer gates are gone. Resolve both the schema and the pins again
+    // so a concurrent change cannot leave this scan on reclaimed versions.
+    let (resolved, catalog) = db.capture_read_view(ReadTarget::branch("main")).await?;
+    if catalog.edge_types.is_empty() {
+        return Ok(Err(ArtifactRefresh::Skipped(ArtifactSkip::NoEdgeTypes)));
+    }
+    let snapshot = resolved.snapshot;
     let edge_types: std::collections::HashMap<String, (String, String)> = catalog
         .edge_types
         .iter()
         .map(|(name, et)| (name.clone(), (et.from_type.clone(), et.to_type.clone())))
         .collect();
-    fail(&OPTIMIZE_ARTIFACT_SCAN)?;
-    let snapshot = db.snapshot_for_branch(None).await?;
     // `save` refuses a partially-materialized store (no complete identity to
     // stamp); check that BEFORE paying the full-catalog edge scan.
     if edge_types
@@ -1599,7 +1605,7 @@ async fn prepare_graph_index_artifact(
     let build = crate::graph_index::GraphIndex::build_counted(
         &snapshot,
         &edge_types,
-        db.catalog().system_columns,
+        catalog.system_columns,
         count.as_mut(),
     );
     let Some(index) = build.await? else {
@@ -1842,7 +1848,7 @@ async fn source_file_bytes(
 
 decide_seam! {
     /// After one table's detached rewrite or index link committed, before the
-    /// next link or table (RFC 0067). Nothing is published yet.
+    /// next link or table (ADR 0067). Nothing is published yet.
     pub static OPTIMIZE_POST_TABLE_EFFECT = ("optimize.post_table_effect", Unreachable, [Fail]);
 }
 
@@ -1853,7 +1859,7 @@ decide_seam! {
 decide_seam! {
     /// At the start of each of one table's index links, the fold and the
     /// index build, after the links before it, if any, committed detached
-    /// (RFC 0067). A failure here is that index link's: a table with a
+    /// (ADR 0067). A failure here is that index link's: a table with a
     /// committed link still publishes it.
     pub static OPTIMIZE_BEFORE_INDEX_LINK = ("optimize.before_index_link", Unreachable, [Fail]);
 }
@@ -2293,6 +2299,9 @@ pub async fn cleanup_all_datasets(
 
     db.revalidate_write_txn(&authority_txn).await?;
 
+    // From the first root inventory through the last delete, no new read
+    // can capture a view that this plan has not had a chance to protect.
+    let _sweep = db.write_queue.acquire_sweep().await?;
     cleanup_detached_only(
         db,
         options.keep_versions,
@@ -2303,8 +2312,8 @@ pub async fn cleanup_all_datasets(
     .await
 }
 
-/// The detached-only `cleanup` (RFC "Detached-only tables"): plan the collector
-/// under the gates held, reconcile orphaned forks, perform each table's plan;
+/// The detached-only `cleanup` (ADR "Detached-only tables"): plan the collector
+/// under the gates held, sweep the tables and retire released catalog trees;
 /// an unfinished trace keeps its table whole and its row says why.
 async fn cleanup_detached_only(
     db: &Omnigraph,
@@ -2313,10 +2322,25 @@ async fn cleanup_detached_only(
     graph_branches: &[Option<String>],
     table_tasks: &[(String, String)],
 ) -> Result<Vec<DatasetCleanupStats>> {
-    let native_plan = prepare_native_fork_reconciliation(db, cutoff).await?;
+    // Freeze the catalog candidates before the collector captures its roots.
+    // A concurrent publication can add protection, never a new candidate.
+    let manifest_path = crate::db::manifest::manifest_uri(db.root_uri());
+    let inventory = manifest_tree_inventory(db, &manifest_path).await;
     let plan =
         super::collector::authorize_collection(db, keep_versions, cutoff, graph_branches).await?;
-    if plan.release.is_some() && plan.tables.iter().any(|table| !table.errors.is_empty()) {
+    if plan.release.is_some()
+        && let Some((blocker, cause)) = plan.tables.iter().find_map(|table| {
+            table
+                .errors
+                .first()
+                .map(|reason| (&table.table_key, reason))
+        })
+    {
+        // A failed trace prevents a graph-wide release. Preserve one cause on
+        // each deferred table even when its own trace finished successfully.
+        let deferred = format!(
+            "cleanup stopped because another table ({blocker}) could not be verified: {cause}"
+        );
         let mut errors = std::collections::BTreeMap::<String, Vec<String>>::new();
         for table in &plan.tables {
             errors
@@ -2324,15 +2348,21 @@ async fn cleanup_detached_only(
                 .or_default()
                 .extend_from_slice(&table.errors);
         }
-        return Ok(errors.into_iter().map(|(type_key, errors)| DatasetCleanupStats {
-            type_key,
-            error: Some(if errors.is_empty() {
-                "cleanup did not sweep because another table's retained roots could not be verified".to_string()
-            } else {
-                format!("the collector's trace did not finish: {}", errors.join("; "))
-            }),
-            ..DatasetCleanupStats::default()
-        }).collect());
+        return Ok(errors
+            .into_iter()
+            .map(|(type_key, errors)| DatasetCleanupStats {
+                type_key,
+                error: Some(if errors.is_empty() {
+                    deferred.clone()
+                } else {
+                    format!(
+                        "the collector's trace did not finish: {}",
+                        errors.join("; ")
+                    )
+                }),
+                ..DatasetCleanupStats::default()
+            })
+            .collect());
     }
     let mut table_tasks = table_tasks.to_vec();
     let mut scheduled_paths = table_tasks
@@ -2441,30 +2471,45 @@ async fn cleanup_detached_only(
             "cleanup released the expired unattached branch tags"
         );
     }
-    let reconciled = reconcile_frozen_native_forks(db, native_plan, plan).await?;
+    let mut reconciled = BranchReconcileStats::default();
+    let outcome = match inventory {
+        Ok(inventory) => {
+            collect_manifest_trees(
+                db,
+                &manifest_path,
+                inventory,
+                plan.protected_manifest_branches.clone(),
+                &mut reconciled,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = outcome {
+        reconciled.failures.push(error.to_string());
+    }
     if !reconciled.reclaimed.is_empty() {
         tracing::info!(
             count = reconciled.reclaimed.len(),
             reclaimed = ?reconciled.reclaimed,
-            "cleanup reconciled orphaned branch forks"
+            "cleanup reclaimed retired graph branches"
         );
     }
     if !reconciled.failures.is_empty() {
         tracing::warn!(
             count = reconciled.failures.len(),
             failures = ?reconciled.failures,
-            "cleanup could not reconcile some orphaned forks; will retry next cleanup"
+            "cleanup deferred graph branch reclamation until the next run"
         );
     }
-    if reconciled.manifest_trees_removed
-        + reconciled.branch_entries_removed
-        + reconciled.branch_entries_deferred
-        + reconciled.ref_files_unlinked
-        > 0
+    if !reconciled.reclaimed.is_empty()
+        || reconciled.branch_entries_removed > 0
+        || reconciled.branch_entries_deferred > 0
+        || reconciled.ref_files_unlinked > 0
     {
         results.push(DatasetCleanupStats {
             type_key: "__manifest".to_string(),
-            manifest_trees_removed: reconciled.manifest_trees_removed,
+            manifest_trees_removed: reconciled.reclaimed.len() as u64,
             branch_entries_removed: reconciled.branch_entries_removed,
             branch_entries_deferred: reconciled.branch_entries_deferred,
             ref_files_unlinked: reconciled.ref_files_unlinked,
@@ -2474,32 +2519,14 @@ async fn cleanup_detached_only(
     Ok(results)
 }
 
-/// Outcome of [`reconcile_orphaned_branches`]: the `(owner, branch)` pairs
-/// reclaimed and the `(owner, error)` pairs that failed, where `owner` is a
-/// table key (e.g. `node:Person`). Per-owner failures are isolated and
-/// recorded here, not propagated — the next reconcile converges.
-#[derive(Debug, Clone, Default)]
-pub struct BranchReconcileStats {
-    pub reclaimed: Vec<(String, String)>,
-    pub failures: Vec<(String, String)>,
-    /// The `__manifest` arm's four counts at or above the branch-row stamp
-    /// (RFC "Branch existence in the catalog" §The collector).
-    pub manifest_trees_removed: u64,
-    pub branch_entries_removed: u64,
-    pub branch_entries_deferred: u64,
-    pub ref_files_unlinked: u64,
-}
-
-/// Collect unreferenced table forks under cleanup's complete writer gates.
-#[cfg(all(test, feature = "failpoints"))]
-pub async fn reconcile_orphaned_branches(db: &Omnigraph) -> Result<BranchReconcileStats> {
-    let _schema = db.write_queue().acquire_schema_shared().await?;
-    let catalog = db.catalog();
-    let graph_branches = cleanup_graph_branches(db).await?;
-    let _branches = db.write_queue().acquire_branches(&graph_branches).await?;
-    let table_keys = db.table_queue_keys_for_branches(&graph_branches, &catalog);
-    let _tables = db.write_queue().acquire_many(&table_keys).await?;
-    reconcile_orphaned_branches_under_control_gates(db, None).await
+/// Isolate individual failures so the next cleanup can retry each retired graph branch.
+#[derive(Default)]
+struct BranchReconcileStats {
+    reclaimed: Vec<String>,
+    failures: Vec<String>,
+    branch_entries_removed: u64,
+    branch_entries_deferred: u64,
+    ref_files_unlinked: u64,
 }
 
 pub(crate) async fn cleanup_graph_branches(db: &Omnigraph) -> Result<Vec<Option<String>>> {
@@ -2515,55 +2542,6 @@ pub(crate) async fn cleanup_graph_branches(db: &Omnigraph) -> Result<Vec<Option<
     branches.sort();
     branches.dedup();
     Ok(branches)
-}
-
-struct NativeForkInventory {
-    refs: std::collections::HashMap<String, lance::dataset::refs::BranchContents>,
-    trees: std::collections::BTreeSet<String>,
-    tagged: std::collections::HashSet<String>,
-    age_retained: std::collections::HashSet<String>,
-}
-
-impl NativeForkInventory {
-    fn depends_on(&self, child: &str, ancestor: &str) -> bool {
-        if child == ancestor {
-            return false;
-        }
-        if child
-            .strip_prefix(ancestor)
-            .is_some_and(|suffix| suffix.starts_with('/'))
-        {
-            return true;
-        }
-        let Some(child_ref) = self.refs.get(child) else {
-            return false;
-        };
-        child_ref.parent_branch.as_deref() == Some(ancestor)
-            || self.refs.get(ancestor).is_some_and(|ancestor_ref| {
-                child_ref
-                    .identifier
-                    .find_referenced_version(&ancestor_ref.identifier)
-                    .is_some()
-            })
-    }
-
-    fn retain_dependencies(&self, retained: &mut std::collections::HashSet<String>) {
-        loop {
-            let ancestors = self
-                .trees
-                .iter()
-                .filter(|candidate| {
-                    !retained.contains(*candidate)
-                        && retained.iter().any(|root| self.depends_on(root, candidate))
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if ancestors.is_empty() {
-                break;
-            }
-            retained.extend(ancestors);
-        }
-    }
 }
 
 fn is_native_layout_directory(part: &str) -> bool {
@@ -2601,7 +2579,7 @@ fn native_tree_prefix(relative: &str) -> Result<String> {
         })
 }
 
-/// The rows arm's inventory (RFC "Branch existence in the catalog" §The
+/// The rows arm's inventory (ADR "Branch existence in the catalog" §The
 /// collector): the trees under `__manifest/tree/`, listed before main's latest
 /// rows so a create in flight is already a row; the rows, tags and ref files.
 struct ManifestTreeInventory {
@@ -2710,7 +2688,7 @@ fn tree_of_base_path<'a>(
         .max_by_key(|tree| tree.len())
 }
 
-/// The `__manifest` arm at or above the branch-row stamp (the RFC's §The
+/// The `__manifest` arm at or above the branch-row stamp (the ADR's §The
 /// collector): keep the live rows' trees, a not-ready row's fork point, the
 /// tagged and `retained` trees and what kept heads' `base_paths` reach.
 async fn collect_manifest_trees(
@@ -2797,14 +2775,9 @@ async fn collect_manifest_trees(
         match remove_manifest_tree(&store, &tree_root, native, descendant_lives).await {
             Ok(()) => {
                 removed.insert(native.clone());
-                stats
-                    .reclaimed
-                    .push(("__manifest".to_string(), native.clone()));
-                stats.manifest_trees_removed += 1;
+                stats.reclaimed.push(native.clone());
             }
-            Err(error) => stats
-                .failures
-                .push(("__manifest".to_string(), format!("{native}: {error}"))),
+            Err(error) => stats.failures.push(format!("{native}: {error}")),
         }
     }
     let keys: Vec<String> = inventory
@@ -2845,9 +2818,7 @@ async fn collect_manifest_trees(
         }
         match crate::branch_control::unlink_branch_ref(&dataset, name).await {
             Ok(()) => stats.ref_files_unlinked += 1,
-            Err(error) => stats
-                .failures
-                .push(("__manifest".to_string(), format!("ref '{name}': {error}"))),
+            Err(error) => stats.failures.push(format!("ref '{name}': {error}")),
         }
     }
     Ok(())
@@ -2885,433 +2856,6 @@ async fn remove_manifest_tree(
         }
     }
     Ok(())
-}
-
-async fn native_fork_inventory(
-    dataset: &lance::Dataset,
-    before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<NativeForkInventory> {
-    let refs = crate::branch_control::list_all_branch_contents(dataset).await?;
-    let active_refs = refs
-        .keys()
-        .cloned()
-        .collect::<std::collections::HashSet<_>>();
-    let tagged = dataset
-        .tags()
-        .list()
-        .await
-        .map_err(OmniError::storage)?
-        .into_values()
-        .filter_map(|tag| tag.branch)
-        .collect();
-    let root = dataset
-        .branch_location()
-        .find_main()
-        .map_err(OmniError::storage)?
-        .path;
-    let tree = root.clone().join("tree");
-    let prefix = format!("{tree}/");
-    let store = dataset
-        .object_store(None)
-        .await
-        .map_err(OmniError::storage)?;
-    let mut files = store.read_dir_all(&tree, None);
-    let mut trees = refs
-        .keys()
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut age_retained = std::collections::HashSet::new();
-    while let Some(file) = files.next().await {
-        let file = file.map_err(OmniError::storage)?;
-        let relative = file
-            .location
-            .as_ref()
-            .strip_prefix(&prefix)
-            .ok_or_else(|| {
-                OmniError::manifest_conflict(format!(
-                    "cleanup listed native tree object outside '{tree}'"
-                ))
-            })?;
-        let matching_refs = refs
-            .keys()
-            .filter(|branch| {
-                relative
-                    .strip_prefix(branch.as_str())
-                    .is_some_and(|suffix| {
-                        suffix.strip_prefix('/').is_some_and(|path| {
-                            path.split('/')
-                                .next()
-                                .is_some_and(is_native_layout_directory)
-                        })
-                    })
-            })
-            .collect::<Vec<_>>();
-        let recent = before_timestamp.is_some_and(|cutoff| file.last_modified >= cutoff);
-        if !matching_refs.is_empty() {
-            if recent {
-                age_retained.extend(matching_refs.into_iter().cloned());
-            }
-            continue;
-        }
-        let branch = native_tree_prefix(relative)?;
-        if recent {
-            age_retained.insert(branch.clone());
-        }
-        trees.insert(branch);
-    }
-    if let Some(cutoff) = before_timestamp {
-        let mut observed_refs = std::collections::HashSet::new();
-        {
-            let directory = root.clone().join("_refs").join("branches");
-            let expected = active_refs
-                .iter()
-                .map(|name| {
-                    (
-                        lance::dataset::refs::branch_contents_path(&root, name),
-                        name,
-                    )
-                })
-                .collect::<std::collections::HashMap<_, _>>();
-            let mut objects = store.read_dir_all(&directory, None);
-            while let Some(object) = objects.next().await {
-                let object = object.map_err(OmniError::storage)?;
-                if !object.location.as_ref().ends_with(".json") {
-                    continue;
-                }
-                let name = expected.get(&object.location).ok_or_else(|| {
-                    OmniError::manifest_conflict(format!(
-                        "cleanup age census found an unclassified native ref '{}'",
-                        object.location
-                    ))
-                })?;
-                observed_refs.insert((*name).clone());
-                if object.last_modified >= cutoff {
-                    age_retained.insert((*name).clone());
-                }
-            }
-        }
-        if let Some(missing) = active_refs
-            .iter()
-            .find(|name| !observed_refs.contains(*name))
-        {
-            return Err(OmniError::manifest_conflict(format!(
-                "cleanup age census cannot locate native ref '{missing}'"
-            )));
-        }
-    }
-    Ok(NativeForkInventory {
-        refs,
-        trees,
-        tagged,
-        age_retained,
-    })
-}
-
-decide_seam! {
-    pub static CLASSIFY_FRESH_READ = ("classify.fresh_read", Unreachable, [Fail]);
-}
-
-decide_seam! {
-    pub static CLEANUP_RESOLVE_BRANCH_SNAPSHOT = ("cleanup.resolve_branch_snapshot", Unreachable, [Fail]);
-}
-
-struct NativeForkReconciliationPlan {
-    manifest: Option<ManifestTreeInventory>,
-    tables: Vec<(String, String, String, NativeForkInventory)>,
-    stats: BranchReconcileStats,
-}
-
-/// Inventory before the collector's root cut. A later publication can only
-/// add roots for these candidates, never introduce a new deletion candidate.
-async fn prepare_native_fork_reconciliation(
-    db: &Omnigraph,
-    before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<NativeForkReconciliationPlan> {
-    let resolved = db.resolved_branch_target(None).await?;
-    let live_identities = resolved
-        .snapshot
-        .datasets()
-        .map(|entry| entry.identity)
-        .collect::<std::collections::HashSet<_>>();
-    let mut registrations =
-        crate::db::manifest::ManifestCoordinator::table_registrations_under_control_gates(
-            db.root_uri(),
-            &db.control_session(),
-        )
-        .await?;
-    registrations.sort_by_key(|registration| registration.identity);
-    let mut plan = NativeForkReconciliationPlan {
-        manifest: None,
-        tables: Vec::new(),
-        stats: BranchReconcileStats::default(),
-    };
-    let full_path = crate::db::manifest::manifest_uri(db.root_uri());
-    let manifest_inventory = manifest_tree_inventory(db, &full_path).await;
-    match manifest_inventory {
-        Ok(inventory) => plan.manifest = Some(inventory),
-        Err(error) => plan
-            .stats
-            .failures
-            .push(("__manifest".to_string(), error.to_string())),
-    }
-    for registration in registrations {
-        let full_path = format!("{}/{}", db.root_uri, registration.table_path);
-        let inventory = async {
-            let handle = match db.storage().open_dataset_head(&full_path, None).await {
-                Ok(handle) => handle,
-                Err(error)
-                    if !live_identities.contains(&registration.identity)
-                        && error.storage_failure().is_some_and(|failure| {
-                            failure.kind == omnigraph_storage::StorageFailureKind::NotFound
-                        }) =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            };
-            let object_base = handle.dataset().branch_location().path.to_string();
-            native_fork_inventory(handle.dataset(), before_timestamp)
-                .await
-                .map(|inventory| Some((object_base, inventory)))
-        }
-        .await;
-        match inventory {
-            Ok(Some((object_base, inventory))) => {
-                plan.tables
-                    .push((registration.table_key, full_path, object_base, inventory))
-            }
-            Ok(None) => {}
-            Err(error) => plan
-                .stats
-                .failures
-                .push((registration.table_key, error.to_string())),
-        }
-    }
-    Ok(plan)
-}
-
-/// Roots, unreadable locations and live staging from one validated collector
-/// plan protect complete native trees, including their dependency ancestors.
-fn collector_retains_native_tree(
-    plan: &super::collector::CollectorReport,
-    full_path: &str,
-    object_base: &str,
-    native: &str,
-) -> bool {
-    if plan.tables.iter().any(|table| !table.errors.is_empty()) {
-        return true;
-    }
-    let mut physical = object_store::path::Path::from(object_base).join("tree");
-    for segment in native.split('/') {
-        physical = physical.join(segment);
-    }
-    if plan
-        .tables
-        .iter()
-        .flat_map(|table| &table.borrowed_origins)
-        .chain(plan.auxiliary_file_origins.iter())
-        .any(|origin| {
-            origin == physical.as_ref()
-                || origin
-                    .strip_prefix(physical.as_ref())
-                    .is_some_and(|suffix| suffix.starts_with('/'))
-        })
-    {
-        return true;
-    }
-    let tree = super::promotion::table_location(full_path, Some(native));
-    plan.tables
-        .iter()
-        .filter(|table| table.full_path == full_path)
-        .any(|table| {
-            let retained = !table.roots.is_empty()
-                || !table.linear_roots.is_empty()
-                || !table.foreign_versions.is_empty()
-                || table.unpublished.iter().any(|manifest| {
-                    !matches!(manifest.verdict, super::collector::StagingVerdict::Dead(_))
-                });
-            retained
-                && (table.location == tree
-                    || table
-                        .location
-                        .strip_prefix(&tree)
-                        .is_some_and(|suffix| suffix.starts_with('/')))
-        })
-}
-
-fn native_table_retention_roots(
-    inventory: &NativeForkInventory,
-    plan: &super::collector::CollectorReport,
-    full_path: &str,
-    object_base: &str,
-) -> std::collections::HashSet<String> {
-    let mut retained = inventory.tagged.clone();
-    retained.extend(
-        inventory
-            .trees
-            .iter()
-            .filter(|native| {
-                native.as_str() == "main"
-                    || collector_retains_native_tree(plan, full_path, object_base, native)
-                    || crate::branch_names::retain_unpublished_table_fork(native, |incarnation| {
-                        plan.live_branch_incarnations.contains(incarnation)
-                    })
-            })
-            .cloned(),
-    );
-    retained.extend(inventory.age_retained.iter().cloned());
-    inventory.retain_dependencies(&mut retained);
-    retained
-}
-
-/// Auxiliary files are retained only by native trees with an independent root.
-pub(crate) async fn auxiliary_native_tree_roots(
-    dataset: &lance::Dataset,
-    full_path: &str,
-    plan: &super::collector::CollectorReport,
-    before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<std::collections::HashSet<String>> {
-    let inventory = native_fork_inventory(dataset, before_timestamp).await?;
-    let base = dataset.branch_location().path.to_string();
-    Ok(native_table_retention_roots(
-        &inventory, plan, full_path, &base,
-    ))
-}
-
-async fn reconcile_frozen_native_forks(
-    db: &Omnigraph,
-    frozen: NativeForkReconciliationPlan,
-    plan: &super::collector::CollectorReport,
-) -> Result<BranchReconcileStats> {
-    let mut stats = frozen.stats;
-    let mut classification_checked = false;
-    for (table_key, full_path, object_base, inventory) in frozen.tables {
-        if inventory.trees.is_empty() {
-            continue;
-        }
-        if !classification_checked {
-            classification_checked = true;
-            if let Err(error) =
-                fail(&CLEANUP_RESOLVE_BRANCH_SNAPSHOT).and_then(|()| fail(&CLASSIFY_FRESH_READ))
-            {
-                stats
-                    .failures
-                    .push(("__manifest".to_string(), error.to_string()));
-                return Ok(stats);
-            }
-        }
-        let retained = native_table_retention_roots(&inventory, plan, &full_path, &object_base);
-        collect_native_forks(db, &full_path, &table_key, inventory, retained, &mut stats).await;
-    }
-    let full_path = crate::db::manifest::manifest_uri(db.root_uri());
-    if let Some(inventory) = frozen.manifest {
-        if let Err(error) = collect_manifest_trees(
-            db,
-            &full_path,
-            inventory,
-            plan.protected_manifest_branches.clone(),
-            &mut stats,
-        )
-        .await
-        {
-            stats
-                .failures
-                .push(("__manifest".to_string(), error.to_string()));
-        }
-    }
-    Ok(stats)
-}
-
-#[cfg(all(test, feature = "failpoints"))]
-async fn reconcile_orphaned_branches_under_control_gates(
-    db: &Omnigraph,
-    before_timestamp: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<BranchReconcileStats> {
-    let frozen = prepare_native_fork_reconciliation(db, before_timestamp).await?;
-    let branches = cleanup_graph_branches(db).await?;
-    let mut clock = super::collector::OrphanClock::advisory(crate::dst_clock::now_utc());
-    let plan = super::collector::plan_collection(db, Some(1), None, &branches, &mut clock).await?;
-    reconcile_frozen_native_forks(db, frozen, &plan).await
-}
-
-decide_seam! {
-    pub static CLEANUP_RECONCILE_FORK = ("cleanup.reconcile_fork", Unreachable, [Fail]);
-}
-
-async fn collect_native_forks(
-    db: &Omnigraph,
-    full_path: &str,
-    table_key: &str,
-    mut inventory: NativeForkInventory,
-    mut retained: std::collections::HashSet<String>,
-    stats: &mut BranchReconcileStats,
-) {
-    retained.extend(inventory.age_retained.iter().cloned());
-    inventory.retain_dependencies(&mut retained);
-    let protected_zombie_roots = retained
-        .iter()
-        .filter(|branch| !inventory.refs.contains_key(*branch))
-        .filter_map(|branch| branch.split('/').next().map(str::to_string))
-        .collect::<std::collections::HashSet<_>>();
-    retained.extend(
-        inventory
-            .trees
-            .iter()
-            .filter(|branch| {
-                branch
-                    .split('/')
-                    .next()
-                    .is_some_and(|root| protected_zombie_roots.contains(root))
-            })
-            .cloned(),
-    );
-    inventory.retain_dependencies(&mut retained);
-    let mut candidates = inventory
-        .trees
-        .iter()
-        .filter(|branch| !retained.contains(*branch))
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>();
-    loop {
-        let leaves = candidates
-            .iter()
-            .filter(|candidate| {
-                !inventory
-                    .trees
-                    .iter()
-                    .any(|other| inventory.depends_on(other, candidate))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        if leaves.is_empty() {
-            break;
-        }
-        for branch in leaves {
-            candidates.remove(&branch);
-            let outcome = match fail(&CLEANUP_RECONCILE_FORK) {
-                Ok(()) => db.storage().force_delete_branch(full_path, &branch).await,
-                Err(injected) => Err(injected),
-            };
-            match outcome {
-                Ok(()) => {
-                    inventory.trees.remove(&branch);
-                    inventory.refs.remove(&branch);
-                    stats.reclaimed.push((table_key.to_string(), branch));
-                }
-                Err(error) => {
-                    stats
-                        .failures
-                        .push((table_key.to_string(), format!("{branch}: {error}")));
-                }
-            }
-        }
-    }
-    for branch in candidates {
-        stats.failures.push((
-            table_key.to_string(),
-            format!("cleanup retained '{branch}' because a native dependency remains"),
-        ));
-    }
 }
 
 pub(super) fn all_table_keys(catalog: &omnigraph_compiler::catalog::Catalog) -> Vec<String> {
@@ -3457,80 +3001,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_caches_live_branch_snapshot_resolution_failure() {
-        let _scenario = crate::seams::FailScenario::setup();
-        let dir = tempfile::tempdir().unwrap();
-        let uri = dir.path().to_str().unwrap();
-        let schema = "node Person { name: String @key }\nnode Company { name: String @key }\n";
-        let db = crate::Session::from_defaults(
-            std::sync::Arc::new(Omnigraph::init(uri, schema).await.unwrap()),
-            omnigraph_compiler::settings::SessionSettings::default(),
-        );
-        db.load_jsonl(
-            "{\"type\":\"Person\",\"data\":{\"name\":\"Alice\"}}\n\
-             {\"type\":\"Company\",\"data\":{\"name\":\"Acme\"}}",
-            LoadMode::Replace,
-        )
-        .await
-        .unwrap();
-        db.branch_create("feature").await.unwrap();
-        let feature_native = db.native_branch_for("feature").await.unwrap();
-
-        for type_name in ["Person", "Company"] {
-            let table_uri = node_table_uri(&db, type_name).await;
-            // forbidden-api-allow: test synthesizes a branch ref directly on the Lance dataset.
-            let mut ds = lance::Dataset::open(&table_uri).await.unwrap();
-            let base = ds.version().version;
-            ds.create_branch(&feature_native, base, None).await.unwrap();
-        }
-
-        let _fp = CLEANUP_RESOLVE_BRANCH_SNAPSHOT.fire_always();
-        let stats = reconcile_orphaned_branches(&db).await.unwrap();
-
-        assert_eq!(
-            stats.failures.len(),
-            1,
-            "one live-branch snapshot resolution failure should be reported once, \
-             not once per table: {:?}",
-            stats.failures
-        );
-        assert!(
-            stats.failures[0]
-                .1
-                .contains("cleanup.resolve_branch_snapshot"),
-            "the recorded failure should be the branch-snapshot resolution failure: {:?}",
-            stats.failures
-        );
-        assert!(
-            stats.reclaimed.is_empty(),
-            "unreadable live-branch refs must be left for the next cleanup run"
-        );
-
-        drop(_fp);
-        db.branch_delete("feature").await.unwrap();
-        let stats = reconcile_orphaned_branches(&db).await.unwrap();
-        assert!(stats.failures.is_empty(), "{stats:?}");
-        assert!(
-            stats
-                .reclaimed
-                .iter()
-                .any(|(table, native)| table == "__manifest" && native == &feature_native),
-            "an unreferenced retired tree is reclaimable: {stats:?}"
-        );
-        assert!(
-            !dir.path()
-                .join("__manifest/_refs/branches")
-                .join(format!("{feature_native}.json"))
-                .exists()
-        );
-        assert!(
-            !dir.path()
-                .join("__manifest/tree")
-                .join(feature_native)
-                .exists()
-        );
-    }
-    #[tokio::test]
     async fn incomplete_origin_trace_preserves_other_tables_native_trees() {
         use object_store::ObjectStoreExt;
         let _scenario = crate::seams::FailScenario::setup();
@@ -3605,8 +3075,8 @@ mod tests {
             .unwrap();
         assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
         assert!(
-            !tree.exists(),
-            "complete origin evidence allows orphan reclamation"
+            tree.exists(),
+            "a complete trace still does not establish ownership of this branch"
         );
     }
 }

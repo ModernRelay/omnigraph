@@ -1669,7 +1669,6 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     let (temp, app) = app_for_loaded_graph_with_auth_tokens(&[("act-andrew", "token-one")]).await;
     let graph = graph_path(temp.path());
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature-ingest".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -1725,7 +1724,6 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     // The fork publishes before the rows, so a typed refusal of the rows
     // follows effects: the body says so, and the branch is there.
     let refused = IngestRequest {
-        check: None,
         branch: Some("feature-refused".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Append,
@@ -1761,7 +1759,6 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     // Onto a branch that exists, `from` forks nothing: the refused rows were
     // the load's one publication, and it did not happen.
     let unforked = IngestRequest {
-        check: None,
         branch: Some("feature-ingest".to_string()),
         ..refused
     };
@@ -1958,7 +1955,6 @@ async fn ingest_existing_branch_skips_branch_create_policy_check() {
     .unwrap();
     let app = build_app(state);
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("other-base".to_string()),
         mode: LoadMode::Replace,
@@ -1988,7 +1984,6 @@ async fn ingest_without_from_returns_404_for_missing_branch_and_creates_nothing(
     let (temp, app) = app_for_loaded_graph().await;
     let graph = graph_path(temp.path());
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature-typo".to_string()),
         from: None,
         mode: LoadMode::Replace,
@@ -2031,7 +2026,6 @@ async fn ingest_without_from_loads_into_existing_branch() {
             .unwrap();
     }
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: None,
         mode: LoadMode::Replace,
@@ -2063,7 +2057,6 @@ async fn ingest_denies_missing_branch_without_branch_create_permission() {
     )
     .await;
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -2098,7 +2091,6 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
     )
     .await;
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -2129,7 +2121,6 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
 async fn ingest_rejects_payloads_over_32_mib() {
     let (_temp, app) = app_for_loaded_graph().await;
     let oversize = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -4051,7 +4042,11 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
     .await;
     let (status, body) = json_response(
         &app,
-        invoke_request("sprout_root", "t-full", json!({"params": {"name": "Root"}})),
+        invoke_request(
+            "sprout_root",
+            "t-full",
+            json!({"expect_mutation":true,"params": {"name": "Root"}}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -4067,7 +4062,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Child", "base": root_id}}),
+            json!({"expect_mutation":true,"params": {"name": "Child", "base": root_id}}),
         ),
     )
     .await;
@@ -4086,7 +4081,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Grandchild", "base": child_id}}),
+            json!({"expect_mutation":true,"params": {"name": "Grandchild", "base": child_id}}),
         ),
     )
     .await;
@@ -4099,7 +4094,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Astray", "base": root_id}, "branch": "feature"}),
+            json!({"expect_mutation":true,"params": {"name": "Astray", "base": root_id}, "branch": "feature"}),
         ),
     )
     .await;
@@ -4109,7 +4104,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Lost"}}),
+            json!({"expect_mutation":true,"params": {"name": "Lost"}}),
         ),
     )
     .await;
@@ -5158,8 +5153,36 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
     let ndjson = |query: &str, body: &str| ndjson_post(&format!("/load/ndjson?{query}"), body);
     let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}"#;
 
+    // Never interpret a request to validate as a write. The route alone
+    // selects the effect, including for a load that could create a branch.
+    for suffix in ["", "/check"] {
+        for check in [true, false] {
+            for request in [
+                json_post(
+                    &format!("/load{suffix}"),
+                    &json!({"branch":"planned","from":"main","mode":"replace","data":valid,"check":check}),
+                ),
+                ndjson_post(
+                    &format!(
+                        "/load/ndjson{suffix}?branch=planned&from=main&mode=replace&check={check}"
+                    ),
+                    valid,
+                ),
+            ] {
+                let (status, error) = json_response(&app, request).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+                assert_eq!(error["disposition"]["effects"], "none", "{error}");
+                assert!(
+                    error["error"].as_str().unwrap().contains("check"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
     // Strict door, check: no commit, the would-be counts, the report fields.
-    let (status, report) = json_response(&app, ndjson("mode=replace&check=true", valid)).await;
+    let (status, report) =
+        json_response(&app, ndjson_post("/load/ndjson/check?mode=replace", valid)).await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["status"], "checked", "{report}");
     assert!(report["commit"].is_null(), "{report}");
@@ -5173,13 +5196,11 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         "a check publishes nothing"
     );
 
+    let strict_report = report;
     // JSON door, check: the same shape.
     let (status, report) = json_response(
         &app,
-        json_post(
-            "/load",
-            &json!({"mode": "replace", "data": valid, "check": true}),
-        ),
+        json_post("/load/check", &json!({"mode": "replace", "data": valid})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{report}");
@@ -5193,7 +5214,6 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         keys.sort();
         keys
     };
-    let (_, strict_report) = json_response(&app, ndjson("mode=replace&check=true", valid)).await;
     assert_eq!(keys(&report), keys(&strict_report));
     assert!(report["uri"].is_string() && strict_report.get("uri").is_none());
     for field in [
@@ -5206,21 +5226,17 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         assert!(report.get(field).is_some(), "the JSON door reports {field}");
     }
 
-    // A dedicated check never publishes, even when the legacy flag is false.
     // Check both an existing target and a load that would first create a branch.
     let mixed = format!("{valid}\nnot json");
     let edge = r#"{"edge":"Knows","from":"Diana","to":"Alice"}"#;
     for (request, branch, rejected) in [
         (
-            json_post(
-                "/load/check",
-                &json!({"data": edge, "mode": "overwrite", "check": false}),
-            ),
+            json_post("/load/check", &json!({"data": edge, "mode": "overwrite"})),
             "main",
             0,
         ),
         (
-            ndjson_post("/load/ndjson/check?mode=overwrite&check=false", edge),
+            ndjson_post("/load/ndjson/check?mode=overwrite", edge),
             "main",
             0,
         ),
@@ -5887,7 +5903,6 @@ async fn load_endpoint_loads_into_existing_branch() {
     // The canonical bulk-load endpoint (RFC-009), with no deprecation signal.
     let (_temp, app) = app_for_loaded_graph().await;
     let request = IngestRequest {
-        check: None,
         branch: Some("main".to_string()),
         from: None,
         mode: LoadMode::Replace,
@@ -7893,7 +7908,6 @@ async fn ingest_per_actor_admission_cap_returns_429() {
             barrier.wait().await;
 
             let body = serde_json::to_vec(&IngestRequest {
-                check: None,
                 data: format!(
                     "{{\"type\":\"Person\",\"data\":{{\"name\":\"flooder-{i}\",\"age\":{i}}}}}\n"
                 ),
@@ -8780,7 +8794,6 @@ async fn merge_dry_run_conflict_matches_the_merge_409() {
 
 async fn load_commit(app: &axum::Router, ndjson: &str) -> String {
     let request = IngestRequest {
-        check: None,
         branch: Some("main".to_string()),
         from: None,
         mode: LoadMode::Replace,

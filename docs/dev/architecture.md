@@ -117,8 +117,7 @@ alias is reused. See [invariants.md](invariants.md) and
 | `omnigraph-mcp` | MCP SDK integration, boot settings, tool and resource catalog, argument decoding, result formatting and response deadlines. The server supplies execution through its adapter. |
 | `omnigraph-server` | HTTP authentication, read authorization, admission control, routing, OpenAPI, multi-graph serving and live deployment activation. |
 | `omnigraph-azure-admission` | Azure deployment wrapper that admits one mutation-capable process (a server or a job) through the root-derived Blob lease. It is not a storage backend. |
-| `omnigraph-gqt-core` | GQT format, embedded and served execution, and expectation checks shared by the GQT runner and benchmark harness. It has no build script or test-only engine dependency. |
-| `omnigraph-reference-engine` | Engine v1, frozen (`publish = false`, hash-pinned by its `tests/frozen.rs`): the reference executor a GQT step's `--- expect same as v1` compares engine v2 against. Its input is the pinned `omnigraph_compiler::ir::untyped` read IR, produced by one-way erasure only at the test reference door. It depends only on `omnigraph-compiler`, `omnigraph-core`, `omnigraph-catalog` and third-party crates; `omnigraph-gqt` is the only crate that may depend on it (`forbidden_apis.rs` guards both), and no production door reaches it. |
+| `omnigraph-gqt-core` | GQT format, embedded and served execution, and expectation checks shared by the GQT runner and benchmark harness. |
 | `omnigraph-seams` | The one seam type for test-time behavior substitution: a named slot a test fills and the engine, core, catalog and cluster consult. |
 | `omnigraph-gqt`, `omnigraph-gqt-served` | The `.gqt` logic-test corpus and its runner, one named test per case, and the same corpus run against an in-process `omnigraph-server`. |
 | `omnigraph-dst` | Deterministic simulation testing. |
@@ -200,7 +199,7 @@ not inherit either. Version 1 rejects custom destination CA combined with an
 HTTPS proxy; HTTP CONNECT proxies support custom destination CAs. Workload federation, cloud-direct
 schemas, BYOC private-route attestation and additional transports are not implied
 by the config rewrite. See the
-[operator RFC](../rfcs/2026-10-20-operator-connections-and-credential-providers.md)
+[operator ADR](../adr/2026-10-20-operator-connections-and-credential-providers.md)
 for rationale and [user reference](../user/cli/targets.md) for the supported contract.
 
 `commands/query` owns `query`, `mutate` and alias execution. Its
@@ -344,7 +343,7 @@ instead of flattening Lance, `object_store`, or filesystem failures into
 strings. `StorageFailure::is_transient()` is true only for positive transient
 evidence; it is not permission to replay an operation. The operation that owns
 the effect boundary still decides whether a retry is safe, and unknown evidence
-stays unknown. [RFC 0038](../rfcs/0038-typed-storage-failures.md) records the
+stays unknown. [ADR 0038](../adr/0038-typed-storage-failures.md) records the
 rationale and compatibility change.
 
 ## Storage backends
@@ -366,7 +365,7 @@ version, including correlated inner reads. `PlanSource` exposes one fact per
 index name and keyed column. Coverage unions same-name segments and intersects
 current fragments; missing bitmaps remain unknown. The planner prices Expand
 as fully indexed only when every required endpoint has complete usable BTREE
-coverage across its candidates. See the [index-facts decision](../rfcs/2026-10-08-index-facts-as-planner-input.md).
+coverage across its candidates. See the [index-facts decision](../adr/2026-10-08-index-facts-as-planner-input.md).
 
 Saved Expand cost inputs require pinned index facts. Missing or assumed
 coverage provenance prevents replay.

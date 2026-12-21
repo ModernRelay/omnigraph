@@ -4,7 +4,7 @@ use pest::Parser;
 use pest::error::InputLocation;
 use pest_derive::Parser;
 
-use crate::catalog::schema_ir::{SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_META, SYSTEM_COLUMNS_V3};
+use crate::catalog::schema_ir::{SYSTEM_COLUMNS_META, system_field_hint};
 use crate::error::{
     CompilerError, ParseDiagnostic, Result, SourceSpan, decode_string_literal, render_span,
 };
@@ -66,7 +66,7 @@ fn is_implicit_edge_column_ref(col: &str, is_edge: bool) -> bool {
     is_edge && (col == META_SRC || col == META_DST)
 }
 
-/// Reserve the leading-underscore namespace for system columns (RFC 0040).
+/// Reserve the leading-underscore namespace for system columns (ADR 0040).
 fn validate_property_names(schema: &SchemaFile) -> Result<()> {
     for decl in &schema.declarations {
         let properties = match decl {
@@ -978,25 +978,12 @@ fn validate_type_constraints(
                     "constraint on {type_name} cannot reference '@id'; the identity is already the row key"
                 )));
             }
-            if !prop_names.contains_key(member.as_str()) {
-                let meta = if member == SYSTEM_COLUMNS_V3.id || member == SYSTEM_COLUMNS_LEGACY.id {
-                    Some(SYSTEM_COLUMNS_META.id)
-                } else if is_edge
-                    && (member == SYSTEM_COLUMNS_V3.src || member == SYSTEM_COLUMNS_LEGACY.src)
-                {
-                    Some(META_SRC)
-                } else if is_edge
-                    && (member == SYSTEM_COLUMNS_V3.dst || member == SYSTEM_COLUMNS_LEGACY.dst)
-                {
-                    Some(META_DST)
-                } else {
-                    None
-                };
-                if let Some(meta) = meta {
-                    return Err(CompilerError::Parse(format!(
-                        "constraint on {type_name} references storage column '{member}'; the system field is '{meta}'"
-                    )));
-                }
+            if !prop_names.contains_key(member.as_str())
+                && let Some(meta) = system_field_hint(member, is_edge)
+            {
+                return Err(CompilerError::Parse(format!(
+                    "constraint on {type_name} references storage column '{member}'; the system field is '{meta}'"
+                )));
             }
         }
         match constraint {

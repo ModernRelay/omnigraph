@@ -9,6 +9,8 @@ use omnigraph::error::OmniError;
 use omnigraph::publisher_seam;
 use omnigraph_compiler::QueryResult;
 use omnigraph_compiler::settings::Engine;
+#[cfg(tokio_unstable)]
+pub(crate) use omnigraph_dst::atomic_lance_cpu;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -58,8 +60,7 @@ struct Observations {
     lifecycle: Option<[std::sync::Arc<std::sync::atomic::AtomicU64>; 2]>,
 }
 
-/// Whether this task runs under the DST runner, whose replay evidence and
-/// seam crossings a second, unrecorded query would perturb.
+/// Whether the DST runner is recording this task.
 pub(crate) fn active() -> bool {
     #[cfg(tokio_unstable)]
     {

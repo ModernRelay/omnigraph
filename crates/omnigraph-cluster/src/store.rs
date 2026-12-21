@@ -43,7 +43,7 @@ pub(crate) struct ClusterStore {
     storage: StorageHandle,
     binding: Option<omnigraph_storage::CapturedStorageBinding>,
     /// The canonical root of the base cluster this root is read through (the
-    /// graph shallow clone RFC); none for an ordinary root.
+    /// graph shallow clone ADR); none for an ordinary root.
     base: Option<String>,
     /// Normalized storage-root URI, no trailing slash: `file:///abs/dir`
     /// (the default config-dir layout), `s3://bucket/prefix`, or
@@ -112,7 +112,7 @@ fn decode_ledger(text: &str, purpose: Purpose) -> Result<ClusterState, Diagnosti
 }
 
 /// The object read-through storage writes into a clone root at its first
-/// build (the graph shallow clone RFC); a root that holds it is a clone root.
+/// build (the graph shallow clone ADR); a root that holds it is a clone root.
 const CLONE_ROOT_MARKER: &str = "__clone/created";
 
 impl ClusterStore {

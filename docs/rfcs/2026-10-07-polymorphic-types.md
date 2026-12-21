@@ -149,7 +149,7 @@ shape and multiplicity rules. It is a different operation from a type union.
 
 Read a property through an interface only if that interface declares it or
 inherits it. For a union, every alternative must provide it. Apply the
-common-property rules of [typed edge alternation](2026-09-30-typed-edge-alternation.md)
+common-property rules of [typed edge alternation](../adr/2026-09-30-typed-edge-alternation.md)
 to the declared property types. Require compatible scalar and list shapes,
 take the nullable result if any arm is nullable, combine enum domains and
 widen an enum with String to String. Refuse incompatible property types.
