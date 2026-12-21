@@ -19,7 +19,7 @@ use super::metadata::TableVersionMetadata;
 use super::migrations::{guard_stamp, stamp_entry, stamp_for_system_columns};
 use super::state::{
     GraphLineageRow, ManifestRows, ManifestState, TablePin, TableRow, TableState,
-    read_manifest_state_and_rows,
+    read_manifest_state, read_manifest_state_and_rows,
 };
 use super::{TableIdentity, TableRegistration, table_path_for_identity};
 use crate::record::{compact_to_storage, manifest_storage_schema};
