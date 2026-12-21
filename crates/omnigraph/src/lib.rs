@@ -49,6 +49,8 @@ pub mod loader;
 pub(crate) mod ordered_cursor;
 #[cfg(feature = "dst")]
 pub mod publisher_seam;
+#[cfg(feature = "dst")]
+pub mod reader_seam;
 pub(crate) mod runtime_cache;
 pub mod seams;
 pub mod session;

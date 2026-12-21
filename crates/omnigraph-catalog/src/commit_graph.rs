@@ -206,7 +206,12 @@ impl HistoryCache {
                 Some(rows) => rows,
                 None => {
                     let rows = Arc::new(
-                        crate::state::read_cold_registry(dataset, std::slice::from_ref(fragment))
+                        crate::reader_seam::reader_for(dataset)
+                            .cold_registry(
+                                dataset,
+                                dataset.version().version,
+                                std::slice::from_ref(fragment),
+                            )
                             .await?,
                     );
                     self.cold

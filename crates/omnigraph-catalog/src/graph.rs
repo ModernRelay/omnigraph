@@ -339,7 +339,10 @@ pub(crate) async fn open_manifest_graph(
         native_branch,
         main,
     } = opened;
-    let (known_state, rows) = read_manifest_state_and_rows(&dataset).await?;
+    let reader = crate::reader_seam::reader_for(&dataset);
+    let at = reader.opened_at(&dataset).await?;
+    let rows = reader.rows_projected(&dataset, at).await?;
+    let known_state = rows.state(at, native_branch.as_deref())?;
     Ok(OpenedManifest {
         dataset,
         known_state,

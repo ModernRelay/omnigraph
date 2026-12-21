@@ -1448,7 +1448,14 @@ replay uses the recorded value; an input without the field means `off`, so the
 input digest of an `off` run is unchanged. Under `forwarder` each worker report
 carries one `second_publisher` evidence row with the value and the count of
 graph publications made through the forwarder, and a case whose inline seed
-loaded rows fails with `environment_changed` when that count is zero. A served
+loaded rows fails with `environment_changed` when that count is zero. Under
+`forwarder` a worker also installs a forwarding reader on the engine's reader
+seam, the one place the coordinator's reads of catalog rows get their reader,
+so every such read and every freshness probe is counted; a case whose rows all
+come from the publisher's acknowledged image reads no row through it, so the
+count is evidence and not a verdict, and it rides the report's measurements,
+outside the replay comparison, since how many scans the coordinators of a
+free-running block make follows their interleaving. A served
 case is refused: its executions reach the engine through a server's routes,
 and no count is defined for them. So is a case run in process. Any other
 value, non-UTF-8 values included, produces an `invalid_case` report before

@@ -34,9 +34,12 @@ impl ReleaseSnapshot {
     /// fork that still carries its parent's head or a control-only successor.
     pub async fn from_dataset(dataset: &Dataset) -> Result<Self> {
         Self::from_lineage(
-            &crate::state::read_manifest_rows_projected(dataset)
-                .await?
-                .head,
+            &{
+                let reader = crate::reader_seam::reader_for(dataset);
+                let at = reader.opened_at(dataset).await?;
+                reader.rows_projected(dataset, at).await?
+            }
+            .head,
         )
     }
     pub fn from_lineage(row: &GraphLineageRow) -> Result<Self> {

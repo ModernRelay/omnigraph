@@ -20,6 +20,7 @@
 //! process-global, so every writer × window point is one serial `#[test]`,
 //! which nextest runs as its own process.
 #![cfg(feature = "failpoints")]
+#![recursion_limit = "512"]
 
 mod helpers;
 
