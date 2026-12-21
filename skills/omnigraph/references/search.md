@@ -225,7 +225,9 @@ line, `POST /query`, stored-query calls):
 or fused score. `exhaustive: false` means the `ann_nprobes` cap left
 partitions unsearched, so a nearer row may exist (raise `ann_nprobes`); `bm25`
 is always exhaustive, and `rrf` is when every `nearest` arm searched
-everything over its own population (its exact arms always are). `score_columns`
+everything over its own population (its exact arms always are). A `nearest`
+window over exact distances reports an exhaustive ranking. Sorting and limiting
+`distance` alone does not create a `nearest` ranking. `score_columns`
 lists the returned columns that hold the ranking's own score, by the names
 the read returns them under (`["score"]` above for `$score`). A read that
 draws from no ranking has no `ranking`.

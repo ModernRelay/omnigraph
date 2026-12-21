@@ -48,12 +48,10 @@ impl PlannedRanking {
 }
 
 /// The ranking `plan` orders by, `None` when its order is no search.
-/// Acceptance admits one ranked scan in the query's order or drawn as a
-/// window, or one fusion (its arms nested fusions or not), and nothing
-/// else. A fusion's ranking is exhaustive when every `nearest` scan of its
+/// A `nearest` window can rank a scan or rows carrying exact distances.
+/// A fusion's ranking is exhaustive when every `nearest` scan of its
 /// arms searched everything over its population; its exact arms always
-/// are. A plan with neither ranks by its exact `bm25`, a `Score` node the
-/// exact lexical scan answers, which is always exhaustive.
+/// are. An exact `bm25` is always exhaustive.
 ///
 /// # Errors
 ///
@@ -62,11 +60,15 @@ impl PlannedRanking {
 pub fn planned_ranking(plan: &PhysicalPlan) -> Result<Option<PlannedRanking>, PlanError> {
     let mut fused = None;
     let mut ordered = Vec::new();
+    let mut windows = Vec::new();
     let mut exact_bm25 = Vec::new();
     for (id, node) in plan.live() {
         match node {
             // Nested fusions rank one target, under one name.
             PhysicalNode::Fuse { target, .. } => fused = Some(target.as_str()),
+            // A bare distance and an exact nearest both score every row.
+            // Only nearest cuts the result by distinct target identity.
+            PhysicalNode::TargetCut { binding, .. } => windows.push(binding.as_str()),
             PhysicalNode::Score {
                 binding,
                 kind: omnigraph_compiler::ir::core::ScoreKind::Bm25,
@@ -87,8 +89,14 @@ pub fn planned_ranking(plan: &PhysicalPlan) -> Result<Option<PlannedRanking>, Pl
             RRF_COLUMN,
             scans.iter().map(|(id, ..)| *id).collect(),
         ),
-        (None, []) => match exact_bm25.as_slice() {
-            [binding] => (
+        (None, []) => match (windows.as_slice(), exact_bm25.as_slice()) {
+            ([binding], _) => (
+                SearchFunction::Nearest,
+                *binding,
+                omnigraph_compiler::query::value::DISTANCE_COLUMN,
+                Vec::new(),
+            ),
+            ([], [binding]) => (
                 SearchFunction::Bm25,
                 *binding,
                 omnigraph_compiler::query::value::SCORE_COLUMN,

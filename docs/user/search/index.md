@@ -293,7 +293,9 @@ or returned every row it admitted. It is `false` when the `ann_nprobes` cap
 left partitions unsearched, so a nearer row may exist; raising the cap
 searches more. An `rrf` is exhaustive when every `nearest` arm searched
 everything over its own population; its `distance` and `bm25` arms always
-are.
+are. When `nearest` ranks rows from a projection by exact distance, it
+reports an exhaustive search. Sorting the output of `distance` and applying
+a row limit does not create a `nearest` ranking.
 
 `score_columns` lists the returned columns that hold the ranking's own
 score, in return order. Two columns that return one score both appear; a
