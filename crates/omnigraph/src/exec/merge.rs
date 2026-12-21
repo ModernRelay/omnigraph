@@ -5306,10 +5306,7 @@ impl Omnigraph {
         }
 
         let witness = target_txn.authority.staging_witness()?;
-        let mut input_guard = crate::db::manifest::retention::MergeInputGuard::new(
-            source_txn.manifest_probe.dataset(),
-            &witness,
-        );
+        let mut input_guard = source_txn.manifest_probe.merge_input_guard(&witness);
         let preparation = async {
             // Check eligibility from lineage before opening a historical base. A
             // released version is refused even if it still happens to open.

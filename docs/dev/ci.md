@@ -151,8 +151,9 @@ time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=forwarder`, so every direct and DST
 worker installs a second publisher on the publisher seam before it opens a
 graph: the forwarder, which hands each call to the `__manifest` publisher. A
 worker whose seed loaded rows and that counts no publication through it fails
-its case, so the job cannot pass with the variable unread. It selects the
-packages `GQT (dst)` selects.
+its case, so the job cannot pass with the variable unread. The worker also
+installs a forwarding reader on the reader seam and reports the catalog reads
+and freshness probes through it as a measurement. It selects the packages `GQT (dst)` selects.
 `GQT (served)` runs `crates/omnigraph-gqt-served/tests/gqt_served_conformance.rs`:
 every corpus case that declares the `omnigraph-server` target runs again
 through an in-process server, its in-process verdict must be green and its

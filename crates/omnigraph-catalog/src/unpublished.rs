@@ -32,9 +32,7 @@ use crate::retention::{
     ManifestTagInventory, list_native_tag_names, read_native_tag, release_merge_input_tags,
 };
 use crate::seams::{decide_seam, fail};
-use crate::state::{
-    BranchRecords, GraphLineageRow, TablePin, TableRow, TableState, read_manifest_rows_projected,
-};
+use crate::state::{BranchRecords, GraphLineageRow, TablePin, TableRow, TableState};
 use crate::{
     CommitOutcome, DatasetUpdate, ExpectedTableVersions, HistoryReleaseBytes, ManifestChange,
     ManifestCoordinator, NativeRefPin, TableIdentity, TableRename, TableTombstone,
@@ -573,7 +571,9 @@ async fn judge_lifetime(
             UnpublishedExpiry::IncarnationRetired,
         ));
     };
-    let rows = read_manifest_rows_projected(&target).await?;
+    let reader = crate::reader_seam::reader_for(&target);
+    let at = reader.opened_at(&target).await?;
+    let rows = reader.rows_projected(&target, at).await?;
     let head = rows.head.graph_commit_id.clone();
     if head == property.parent_commit_id {
         return Ok(UnpublishedLifetime::Live);
@@ -693,7 +693,9 @@ impl ManifestCoordinator {
                 property.graph_commit_id
             )));
         }
-        let rows = read_manifest_rows_projected(&detached).await?;
+        let rows = crate::reader_seam::reader_for(&detached)
+            .rows_projected(&detached, detached.version().version)
+            .await?;
         property.validate(&rows.head, tag, tag.version)?;
         if !rows.buffer.commits().is_empty() {
             return Err(OmniError::manifest_internal(format!(
@@ -822,7 +824,9 @@ impl ManifestCoordinator {
             ))
             .await
             .map_err(OmniError::storage)?;
-        let rows = read_manifest_rows_projected(&source).await?;
+        let rows = crate::reader_seam::reader_for(&source)
+            .rows_projected(&source, merge.source_manifest_version)
+            .await?;
         if rows.head.graph_commit_id != merge.source_head_commit_id {
             return Err(OmniError::manifest_internal(format!(
                 "held source version {} of branch '{}' holds head '{}', not the captured '{}'",

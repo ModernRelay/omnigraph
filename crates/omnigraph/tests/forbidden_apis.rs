@@ -1158,7 +1158,7 @@ durable_calls! {
     ("table_store.rs", ".execute_uncommitted(", 13, WriteProtocol::Composed("staged physical primitive, and the branch-merge scratch append's write")),
     ("table_store.rs", ".delete(", 1, WriteProtocol::Composed("discard of a refused overwrite's own uncommitted fragment files under the dataset's `data/`, named by the finished writers' transactions and referenced by no manifest; a file that stays is logged and left to cleanup, the refusal still wins")),
     ("exec/merge.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("ADR 0067 detached merge chain")),
-    ("exec/merge.rs", ".dataset()", 2, WriteProtocol::Composed("record deleted IDs against the held table snapshot and bind merge-input tags to the captured manifest store")),
+    ("exec/merge.rs", ".dataset()", 1, WriteProtocol::Composed("record deleted IDs against the held table snapshot; the merge-input tags are bound through the captured manifest probe, which hands out no dataset")),
     ("db/omnigraph/schema_apply.rs", ".commit_staged_create_exact(", 1, SCHEMA_V9),
     ("db/omnigraph/schema_apply.rs", ".commit_staged_detached(", 3, WriteProtocol::Exact("detached metadata-only schema evolution + #721 promotion fragment rewrite + incompatible original-empty-table retry")),
     ("db/omnigraph/table_ops.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("ADR 0067 detached index batch")),
@@ -1224,7 +1224,7 @@ durable_calls! {
     // candidate scan + parent before-image probe and the full-merge fallback.
     // Read-only — it stages and publishes nothing.
     ("changes/candidate_scan.rs", ".dataset()", 5, WriteProtocol::ReadOnlyAccess),
-    ("db/omnigraph/collector.rs", ".dataset()", 22, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/collector.rs", ".dataset()", 20, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".put(", 1, WriteProtocol::Composed("a store's clock for the orphan rule, read by a sweep only (a plan takes an advisory clock and writes nothing): one fixed object per store, `_omnigraph/collector_clock` beside `main`'s `__manifest` (or beside a table location on another store), overwritten when the run first needs that store's time and read back for the time the store gives it; outside every table's own files, so nothing collects, reconciles or ages it, and no reader reads its content")),
     ("db/omnigraph/collector.rs", ".delete(", 1, WriteProtocol::Composed("detached-only sweep through the table's own Lance store: unretained manifests (links before tips), then dead staging manifests, then their files. A stopped pass leaves unreferenced files subject to the orphan age")),
     ("db/omnigraph/schema_apply.rs", ".dataset()", 1, SCHEMA_V9),
@@ -3573,6 +3573,8 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "lib.rs: omnigraph_core::fts_compat::CERTIFICATE_FORMAT_VERSION as FTS_CERTIFICATE_FORMAT_VERSION",
     "publisher_seam.rs: omnigraph_catalog::publisher_seam::Forwarder",
     "publisher_seam.rs: omnigraph_catalog::publisher_seam::PUBLISHER",
+    "reader_seam.rs: omnigraph_catalog::reader_seam::READER",
+    "reader_seam.rs: omnigraph_catalog::reader_seam::ReadForwarder",
     "seams.rs: omnigraph_core::seams::Behavior",
     "seams.rs: omnigraph_core::seams::Counted",
     "seams.rs: omnigraph_core::seams::Decide",
@@ -6281,22 +6283,225 @@ struct ModuleSites {
     sites: &'static [(&'static str, usize)],
 }
 
-/// The modules a second publisher is built in or reached through. The first
-/// entry holds the publisher seam and the forwarder, which the engine
-/// re-exports for the harness to install.
-const SECOND_PUBLISHER_MODULES: &[ModuleSites] = &[ModuleSites {
-    module: "publisher_seam",
-    home: "omnigraph-catalog/publisher_seam.rs",
-    sites: &[
-        ("lib.rs", 1),
-        ("omnigraph-catalog/lib.rs", 2),
-        ("publisher_seam.rs", 1),
-    ],
-}];
+/// The modules a second publisher or reader is built in or reached through:
+/// the publisher seam with its forwarder, the reader seam with its forwarding
+/// reader. The engine re-exports both for the harness to install.
+const SECOND_MODULES: &[ModuleSites] = &[
+    ModuleSites {
+        module: "publisher_seam",
+        home: "omnigraph-catalog/publisher_seam.rs",
+        sites: &[
+            ("lib.rs", 1),
+            ("omnigraph-catalog/lib.rs", 2),
+            ("publisher_seam.rs", 1),
+        ],
+    },
+    ModuleSites {
+        module: "reader_seam",
+        home: "omnigraph-catalog/reader_seam.rs",
+        sites: &[
+            ("lib.rs", 1),
+            ("omnigraph-catalog/branch_detail.rs", 3),
+            ("omnigraph-catalog/cleanup_release.rs", 1),
+            ("omnigraph-catalog/commit_graph.rs", 1),
+            ("omnigraph-catalog/graph.rs", 1),
+            ("omnigraph-catalog/lib.rs", 17),
+            ("omnigraph-catalog/retention.rs", 3),
+            ("omnigraph-catalog/schema_publication.rs", 1),
+            ("omnigraph-catalog/state.rs", 2),
+            ("omnigraph-catalog/unattached.rs", 2),
+            ("omnigraph-catalog/unpublished.rs", 3),
+            ("reader_seam.rs", 1),
+        ],
+    },
+];
 
 /// Every second implementation of the publisher trait, by file and type.
 const SECOND_PUBLISHER_IMPLS: &[(&str, &str)] =
     &[("omnigraph-catalog/publisher_seam.rs", "ForwardingPublisher")];
+
+/// Every second implementation of the reader trait, by file and type.
+const SECOND_READER_IMPLS: &[(&str, &str)] =
+    &[("omnigraph-catalog/reader_seam.rs", "ForwardingReader")];
+
+/// The row readers. Outside tests only the files of `ROW_READER_MENTIONS` name
+/// one; every other file reads a served version's rows through the reader
+/// seam's chooser.
+const ROW_READERS: &[&str] = &[
+    "read_manifest_rows",
+    "read_manifest_rows_and_batch",
+    "read_manifest_rows_projected",
+    "read_manifest_rows_with_contract",
+    "read_manifest_rows_with_contract_and_batch",
+    "read_schema_contract_row",
+    "read_cold_registry",
+];
+const FIRST_READER_FILE: &str = "omnigraph-catalog/state.rs";
+
+/// How often each file that names a row reader does, tests aside: the first
+/// writer's two, whose reads are steps of a publication, and the first reader's
+/// (seven definitions, five `ChainReader` methods, one read built on another).
+const ROW_READER_MENTIONS: &[(&str, usize)] = &[
+    ("omnigraph-catalog/commit.rs", 1),
+    ("omnigraph-catalog/publisher.rs", 7),
+    (FIRST_READER_FILE, 13),
+];
+
+/// The scans under the row readers, private to the first reader's file, with
+/// Lance's own `scan`, and how often that file names one: each definition and
+/// each reader or scan built on one.
+const SCANS_UNDER_THE_ROW_READERS: &[&str] = &[
+    "scan_manifest_rows",
+    "scan_rows_and_batches",
+    "hot_scanner",
+    "scan",
+];
+const SCAN_MENTIONS_IN_THE_FIRST_READER: usize = 12;
+
+/// How often `ast` names each of `names` outside test-only items. A macro's
+/// arguments are read as expressions when they parse as a list of them and as
+/// words otherwise, so a name inside a macro is never missed.
+fn mentions(ast: &syn::File, names: &[&str]) -> BTreeMap<String, usize> {
+    struct Mentions<'n> {
+        names: &'n [&'n str],
+        found: BTreeMap<String, usize>,
+    }
+    impl Mentions<'_> {
+        fn record(&mut self, word: &str) {
+            if self.names.contains(&word) {
+                *self.found.entry(word.to_string()).or_default() += 1;
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Mentions<'_> {
+        fn visit_ident(&mut self, identifier: &'ast syn::Ident) {
+            self.record(&identifier.to_string());
+        }
+
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_item_mod(self, node);
+            }
+        }
+
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_item_fn(self, node);
+            }
+        }
+
+        fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_item_impl(self, node);
+            }
+        }
+
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_impl_item_fn(self, node);
+            }
+        }
+
+        fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_item_use(self, node);
+            }
+        }
+
+        fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_item_macro(self, node);
+            }
+        }
+
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            match Punctuated::<Expr, Token![,]>::parse_terminated.parse2(node.tokens.clone()) {
+                Ok(arguments) => arguments
+                    .iter()
+                    .for_each(|argument| self.visit_expr(argument)),
+                Err(_) => node
+                    .tokens
+                    .to_string()
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .for_each(|word| self.record(word)),
+            }
+        }
+    }
+    let mut walk = Mentions {
+        names,
+        found: BTreeMap::new(),
+    };
+    walk.visit_file(ast);
+    walk.found
+}
+
+#[test]
+fn a_catalog_read_outside_the_first_reader_passes_the_reader_seam() {
+    let src = engine_src_root();
+    let mut readers = BTreeMap::new();
+    let mut scans = BTreeMap::new();
+    for (relative, file) in labeled_scan_files(&src, true) {
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        let ast = parse_rust_source(&contents, &relative);
+        if relative == FIRST_READER_FILE {
+            scans = mentions(&ast, SCANS_UNDER_THE_ROW_READERS);
+        }
+        let named = mentions(&ast, ROW_READERS);
+        if !named.is_empty() {
+            readers.insert(relative, named);
+        }
+    }
+    let per_file = readers
+        .iter()
+        .map(|(file, named)| (file.as_str(), named.values().sum::<usize>()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        per_file,
+        ROW_READER_MENTIONS
+            .iter()
+            .copied()
+            .collect::<BTreeMap<_, _>>(),
+        "a read of catalog rows goes through `reader_seam::reader_for`: outside tests only the \
+         first reader's file and the first writer's two name a row reader, each as often as \
+         registered; found by file and reader:\n{readers:#?}"
+    );
+    assert_eq!(
+        scans.values().sum::<usize>(),
+        SCAN_MENTIONS_IN_THE_FIRST_READER,
+        "the first reader's file names a scan where it defines one and where a row reader or a \
+         scan is built on one; a helper of that file that reads rows asks \
+         `reader_seam::reader_for`:\n{scans:#?}"
+    );
+}
+
+#[test]
+fn the_reader_rule_counts_a_name_in_code_and_not_in_text_or_tests() {
+    let source = r#"
+        use crate::state::read_manifest_rows;
+        fn as_a_value() {
+            let read = read_manifest_rows;
+            let _ = futures::join!(read_cold_registry(a, b));
+        }
+        fn as_text() {
+            let _ = "read_manifest_rows(";
+            /* read_manifest_rows( */
+        }
+        #[cfg(test)]
+        mod tests {
+            fn on_a_fixture() {
+                read_manifest_rows();
+            }
+        }
+    "#;
+    assert_eq!(
+        mentions(&parse_rust_source(source, "fixture"), ROW_READERS),
+        BTreeMap::from([
+            ("read_cold_registry".to_string(), 1),
+            ("read_manifest_rows".to_string(), 2),
+        ])
+    );
+}
 
 /// The first publisher's files: `publisher.rs`, `commit.rs` and the modules
 /// only those two use.
@@ -6335,9 +6540,9 @@ fn identifier_count(ast: &syn::File, expected: &str) -> usize {
 }
 
 #[test]
-fn a_second_publisher_module_is_named_at_its_registered_sites_alone() {
+fn a_second_module_is_named_at_its_registered_sites_alone() {
     let src = engine_src_root();
-    for registered in SECOND_PUBLISHER_MODULES {
+    for registered in SECOND_MODULES {
         let mut observed = BTreeMap::new();
         for (relative, file) in labeled_scan_files(&src, false) {
             if relative == registered.home {
@@ -6394,6 +6599,221 @@ fn impl_blocks(items: &[Item]) -> Vec<&syn::ItemImpl> {
 
 #[test]
 fn a_second_publisher_names_every_method_of_the_publisher_trait() {
+    every_method_named(
+        "omnigraph-catalog/publisher.rs",
+        "ManifestBatchPublisher",
+        SECOND_PUBLISHER_IMPLS,
+    );
+}
+
+#[test]
+fn a_second_reader_names_every_method_of_the_reader_trait() {
+    every_method_named(
+        "omnigraph-catalog/reader_seam.rs",
+        "ManifestRowsReader",
+        SECOND_READER_IMPLS,
+    );
+}
+
+/// The handles the catalog hands the engine for a graph's manifest: structs
+/// of the catalog crate, whose every file is read for what they hand out.
+const MANIFEST_HANDLE_TYPES: &[&str] = &["CapturedManifestProbe", "PinnedGraphManifest"];
+const MANIFEST_HANDLE_CRATE: &str = "omnigraph-catalog/";
+
+/// Whether `node`, visited by `visit`, names the identifier `expected`.
+fn names_identifier(expected: &str, visit: impl FnOnce(&mut dyn FnMut(&syn::Ident))) -> bool {
+    let mut found = false;
+    visit(&mut |identifier| {
+        if identifier == expected {
+            found = true;
+        }
+    });
+    found
+}
+
+/// A visitor that hands every identifier it meets to its closure.
+struct Identifiers<'a>(&'a mut dyn FnMut(&syn::Ident));
+
+impl<'ast> Visit<'ast> for Identifiers<'_> {
+    fn visit_ident(&mut self, identifier: &'ast syn::Ident) {
+        (self.0)(identifier);
+    }
+}
+
+fn type_names(ty: &Type, expected: &str) -> bool {
+    names_identifier(expected, |on_ident| Identifiers(on_ident).visit_type(ty))
+}
+
+fn signature_names(signature: &syn::Signature, expected: &str) -> bool {
+    names_identifier(expected, |on_ident| {
+        Identifiers(on_ident).visit_signature(signature)
+    })
+}
+
+fn path_names(path: &syn::Path, expected: &str) -> bool {
+    names_identifier(expected, |on_ident| Identifiers(on_ident).visit_path(path))
+}
+
+/// Whether a trait impl carries `expected` where a caller reaches it through
+/// the trait: the trait's path, the type, an associated type, a signature.
+fn trait_impl_surface_names(implementation: &syn::ItemImpl, expected: &str) -> bool {
+    implementation
+        .trait_
+        .as_ref()
+        .is_some_and(|(_, path, _)| path_names(path, expected))
+        || type_names(&implementation.self_ty, expected)
+        || implementation.items.iter().any(|item| match item {
+            syn::ImplItem::Type(associated) => type_names(&associated.ty, expected),
+            syn::ImplItem::Fn(function) => signature_names(&function.sig, expected),
+            _ => false,
+        })
+}
+
+/// What `files` call `Dataset`: the name, every `use … as` rename of a name
+/// already in the set and every type alias whose target names one.
+fn dataset_names(files: &[(String, syn::File)]) -> BTreeSet<String> {
+    struct Aliases<'n> {
+        known: &'n BTreeSet<String>,
+        found: BTreeSet<String>,
+    }
+    impl<'ast> Visit<'ast> for Aliases<'_> {
+        fn visit_use_rename(&mut self, node: &'ast syn::UseRename) {
+            if self.known.contains(&node.ident.to_string()) {
+                self.found.insert(node.rename.to_string());
+            }
+        }
+
+        fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+            if self.known.iter().any(|name| type_names(&node.ty, name)) {
+                self.found.insert(node.ident.to_string());
+            }
+        }
+    }
+    let mut names = BTreeSet::from(["Dataset".to_string()]);
+    loop {
+        let mut aliases = Aliases {
+            known: &names,
+            found: BTreeSet::new(),
+        };
+        for (_, ast) in files {
+            aliases.visit_file(ast);
+        }
+        let found = aliases.found;
+        if found.is_subset(&names) {
+            return names;
+        }
+        names.extend(found);
+    }
+}
+
+#[test]
+fn a_rename_or_an_alias_of_the_dataset_is_one_of_its_names() {
+    let source = "use lance::Dataset as Anchor; type Opened = Arc<Anchor>; type Count = u64;";
+    let files = [("fixture".to_string(), parse_rust_source(source, "fixture"))];
+    assert_eq!(
+        dataset_names(&files),
+        BTreeSet::from(["Anchor", "Dataset", "Opened"].map(String::from))
+    );
+}
+
+/// A manifest handle's public surface names no `Dataset`, by that name or an
+/// alias of it: the engine reads a number and a branch from it and asks the
+/// catalog for the rest, so a format with no `__manifest` serves the same handle.
+#[test]
+fn a_manifest_handle_hands_the_engine_no_dataset() {
+    let src = engine_src_root();
+    let mut defined = BTreeSet::new();
+    let mut leaks = Vec::new();
+    let files = labeled_scan_files(&src, false)
+        .into_iter()
+        .map(|(file, source)| {
+            let contents = std::fs::read_to_string(&source)
+                .unwrap_or_else(|error| panic!("failed to read {file}: {error}"));
+            let ast = parse_rust_source(&contents, &file);
+            (file, ast)
+        })
+        .collect::<Vec<_>>();
+    let dataset = dataset_names(&files);
+    let handed_out = |names: &dyn Fn(&str) -> bool| dataset.iter().find(|name| names(name));
+    for (file, ast) in &files {
+        if !file.starts_with(MANIFEST_HANDLE_CRATE) {
+            continue;
+        }
+        for item in &ast.items {
+            let Item::Struct(definition) = item else {
+                continue;
+            };
+            let owner = definition.ident.to_string();
+            if !MANIFEST_HANDLE_TYPES.contains(&owner.as_str()) {
+                continue;
+            }
+            defined.insert(owner.clone());
+            for field in &definition.fields {
+                if matches!(field.vis, Visibility::Public(_))
+                    && let Some(named) = handed_out(&|name| type_names(&field.ty, name))
+                {
+                    let field = field
+                        .ident
+                        .as_ref()
+                        .map_or_else(String::new, ToString::to_string);
+                    leaks.push(format!(
+                        "{file}: public field `{field}` of {owner} names `{named}`"
+                    ));
+                }
+            }
+        }
+        for implementation in impl_blocks(&ast.items) {
+            if let Some((_, path, _)) = &implementation.trait_ {
+                let handle = MANIFEST_HANDLE_TYPES.iter().find(|handle| {
+                    type_names(&implementation.self_ty, handle) || path_names(path, handle)
+                });
+                if let Some(handle) = handle
+                    && let Some(named) =
+                        handed_out(&|name| trait_impl_surface_names(implementation, name))
+                {
+                    leaks.push(format!("{file}: a trait impl on {handle} names `{named}`"));
+                }
+                continue;
+            }
+            let Some(owner) = type_final_ident(&implementation.self_ty) else {
+                continue;
+            };
+            if !MANIFEST_HANDLE_TYPES.contains(&owner.to_string().as_str()) {
+                continue;
+            }
+            for item in &implementation.items {
+                if let syn::ImplItem::Fn(function) = item
+                    && matches!(function.vis, Visibility::Public(_))
+                    && let Some(named) = handed_out(&|name| signature_names(&function.sig, name))
+                {
+                    leaks.push(format!(
+                        "{file}: `{owner}::{}` names `{named}`",
+                        function.sig.ident
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        defined,
+        MANIFEST_HANDLE_TYPES
+            .iter()
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>(),
+        "every manifest handle is a top-level struct of the catalog crate"
+    );
+    assert!(
+        leaks.is_empty(),
+        "a manifest handle's public surface carries the catalog's dataset, under one of the names \
+         {dataset:?}; the engine takes a number and a branch and asks the catalog for the \
+         rows:\n{}",
+        leaks.join("\n")
+    );
+}
+
+/// Every `impl <trait> for <type>` in `impls` names every method the trait
+/// declared in `trait_file` declares, each under the trait's own `cfg`.
+fn every_method_named(trait_file: &str, trait_name: &str, impls: &[(&str, &str)]) {
     let src = engine_src_root();
     let parsed = |label: &str| {
         let file = guarded_path(&src, label);
@@ -6401,11 +6821,11 @@ fn a_second_publisher_names_every_method_of_the_publisher_trait() {
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
         parse_rust_source(&contents, label)
     };
-    let declared = parsed("omnigraph-catalog/publisher.rs")
+    let declared = parsed(trait_file)
         .items
         .iter()
         .find_map(|item| match item {
-            Item::Trait(definition) if definition.ident == "ManifestBatchPublisher" => Some(
+            Item::Trait(definition) if definition.ident == trait_name => Some(
                 definition
                     .items
                     .iter()
@@ -6420,17 +6840,19 @@ fn a_second_publisher_names_every_method_of_the_publisher_trait() {
             ),
             _ => None,
         })
-        .expect("publisher.rs declares the publisher trait");
-    for (file, owner) in SECOND_PUBLISHER_IMPLS {
+        .unwrap_or_else(|| panic!("{trait_file} declares the trait {trait_name}"));
+    for (file, owner) in impls {
         let source = parsed(file);
         let named = impl_blocks(&source.items)
             .into_iter()
             .find(|implementation| {
-                implementation.trait_.as_ref().is_some_and(|(_, path, _)| {
-                    syn_path_ends_with(path, &["ManifestBatchPublisher"])
-                }) && type_final_ident(&implementation.self_ty).is_some_and(|name| name == owner)
+                implementation
+                    .trait_
+                    .as_ref()
+                    .is_some_and(|(_, path, _)| syn_path_ends_with(path, &[trait_name]))
+                    && type_final_ident(&implementation.self_ty).is_some_and(|name| name == owner)
             })
-            .unwrap_or_else(|| panic!("{file} implements the publisher trait for {owner}"))
+            .unwrap_or_else(|| panic!("{file} implements {trait_name} for {owner}"))
             .items
             .iter()
             .filter_map(|item| match item {
@@ -6443,7 +6865,7 @@ fn a_second_publisher_names_every_method_of_the_publisher_trait() {
             .collect::<BTreeSet<_>>();
         assert_eq!(
             named, declared,
-            "a trait method `{owner}` leaves out runs its default body, which answers for no second publisher"
+            "a method of {trait_name} that `{owner}` leaves out runs its default body, which answers for no second implementation"
         );
     }
 }

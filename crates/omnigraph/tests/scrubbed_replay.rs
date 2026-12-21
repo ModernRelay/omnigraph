@@ -3,6 +3,7 @@
 //! stated reason: the claim is about the process environment (a source grep,
 //! an ambient variable, an ambient task-local limit), or about a `process`
 //! scope setting no case may `set`.
+#![recursion_limit = "512"]
 
 mod helpers;
 

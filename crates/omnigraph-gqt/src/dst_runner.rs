@@ -2463,6 +2463,11 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     let _installed = forwarder
         .clone()
         .map(|forwarder| publisher_seam::PUBLISHER.install(forwarder));
+    let read_forwarder = (input.second_publisher == Some(SecondPublisher::Forwarder))
+        .then(|| std::sync::Arc::new(omnigraph::reader_seam::ReadForwarder::default()));
+    let _reads_installed = read_forwarder
+        .clone()
+        .map(|forwarder| omnigraph::reader_seam::READER.install(forwarder));
     let mut report = match input.seed {
         None => {
             let settings::TokioRuntime::MultiThread {
@@ -2498,7 +2503,10 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
         let publications = forwarder
             .as_ref()
             .map_or(0, |forwarder| forwarder.publications());
-        record_second_publisher(&mut report, &case, value, publications);
+        let reads = read_forwarder
+            .as_ref()
+            .map_or(0, |forwarder| forwarder.reads());
+        record_second_publisher(&mut report, &case, value, publications, reads);
     }
     if !case.csv_sections.is_empty() {
         let dir = csv_dir
@@ -2527,11 +2535,16 @@ fn record_second_publisher(
     case: &crate::Case,
     value: SecondPublisher,
     publications: u64,
+    reads: u64,
 ) {
     report.evidence.push(serde_json::json!({
         "kind": "second_publisher",
         "operation": null,
         "value": {"value": value.spelling(), "publications": publications},
+    }));
+    report.measurements.push(serde_json::json!({
+        "kind": "second_publisher_reads",
+        "reads": reads,
     }));
     let seeded = matches!(
         case.fixture.as_ref().map(|fixture| &fixture.seed),
@@ -3437,7 +3450,13 @@ mod action_tests {
                 measurements: Vec::new(),
                 documents_failed: Vec::new(),
             };
-            record_second_publisher(&mut report, &case, SecondPublisher::Forwarder, publications);
+            record_second_publisher(
+                &mut report,
+                &case,
+                SecondPublisher::Forwarder,
+                publications,
+                0,
+            );
             assert_eq!(
                 report.evidence,
                 [serde_json::json!({
@@ -3457,6 +3476,39 @@ mod action_tests {
             );
             assert_eq!(report.code, result_code(&report.result));
         }
+    }
+
+    #[test]
+    fn a_case_that_read_nothing_through_the_second_reader_keeps_its_result() {
+        use super::*;
+
+        let text = include_str!("../cases/dst_restart_preserves_rows.gqt");
+        let case = parse_case("second_publisher", text)
+            .map_err(String::from)
+            .unwrap();
+        let mut report = WorkerReport {
+            code: result_code(&Ok(())).into(),
+            phase: "execution".into(),
+            input_digest: String::new(),
+            result: Ok(()),
+            observations: Vec::new(),
+            evidence: Vec::new(),
+            measurements: Vec::new(),
+            documents_failed: Vec::new(),
+        };
+        record_second_publisher(&mut report, &case, SecondPublisher::Forwarder, 2, 0);
+        assert_eq!(
+            report.result,
+            Ok(()),
+            "a zero read count is evidence, not a verdict"
+        );
+        assert_eq!(report.code, "passed");
+        assert_eq!(report.evidence.len(), 1);
+        assert_eq!(
+            report.measurements,
+            [serde_json::json!({"kind": "second_publisher_reads", "reads": 0})],
+            "the read count is a measurement, outside the replay comparison"
+        );
     }
 
     #[test]

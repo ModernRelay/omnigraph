@@ -22,6 +22,7 @@
 //!
 //! Functions decorated `#[tokio::test]` actually run; they construct real
 //! values and assert field shapes / types.
+#![recursion_limit = "512"]
 
 mod helpers;
 

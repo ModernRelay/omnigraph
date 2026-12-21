@@ -12,7 +12,7 @@ use crate::layout::{
 };
 use crate::retention::incarnation_digest;
 use crate::staging::StagingWitness;
-use crate::state::{GraphLineageRow, exact_head, read_manifest_rows_projected};
+use crate::state::{GraphLineageRow, exact_head};
 use futures::StreamExt;
 use lance::Dataset;
 use lance::dataset::refs::BranchIdentifier;
@@ -164,7 +164,9 @@ pub async fn list_graph_branches_detailed_for_admission(
         .collect();
     let mut details = Vec::with_capacity(named.len() + 1);
     if can_read("main") {
-        let rows = read_manifest_rows_projected(&main).await?;
+        let reader = crate::reader_seam::reader_for(&main);
+        let at = reader.opened_at(&main).await?;
+        let rows = reader.rows_projected(&main, at).await?;
         let (writer_epoch, held) =
             current_claim(root, None, None, rows.writer_epoch.as_ref(), admission)?;
         let head = rows.head;
@@ -320,7 +322,9 @@ async fn read_branch(
     {
         return Ok(TreeRead::RetirementPending);
     }
-    let rows = read_manifest_rows_projected(&branch).await?;
+    let reader = crate::reader_seam::reader_for(&branch);
+    let at = reader.opened_at(&branch).await?;
+    let rows = reader.rows_projected(&branch, at).await?;
     let (writer_epoch, held) = current_claim(
         root,
         Some(logical),
@@ -343,7 +347,10 @@ async fn read_branch(
         .checkout_version(lifetime.parent_version)
         .await
         .map_err(OmniError::storage)?;
-    let started_at = read_manifest_rows_projected(&created).await?.head;
+    let started_at = crate::reader_seam::reader_for(&created)
+        .rows_projected(&created, lifetime.parent_version)
+        .await?
+        .head;
     Ok(TreeRead::Ready(Box::new(ReadyTree {
         writer_epoch,
         held,

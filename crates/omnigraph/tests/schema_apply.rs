@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 mod helpers;
 
 #[path = "../../omnigraph-formats/tests/specimen/mod.rs"]

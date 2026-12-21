@@ -226,7 +226,9 @@ jobs:
       # before it opens a graph (OMNIGRAPH_GQ_SECOND_PUBLISHER in
       # crates/omnigraph-gqt/README.md): the forwarder, which hands every call
       # to the first. A worker that seeded its case and counts no publication
-      # through it fails the case.
+      # through it fails the case. The worker installs a forwarding reader on
+      # the reader seam as well and reports the catalog reads and freshness
+      # probes through it.
       - name: Run the case corpus through a second publisher
         if: needs.classify_changes.outputs.run_gqt == 'true' && matrix.mode == 'second'
         env:
