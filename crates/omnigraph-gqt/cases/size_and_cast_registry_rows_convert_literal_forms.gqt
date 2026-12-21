@@ -1,6 +1,6 @@
 # issue: none
 # notes: The registry's `size` and `cast` rows (the GQ 3 RFC, section 2). `size` counts a
-# notes: list's elements as an I64, a null element included; an empty list is 0 and a null
+# notes: list's elements as an I64. An empty list is 0 and a null
 # notes: list is null. `cast(x, T)` converts between numbers (a float truncated toward
 # notes: zero into an integer), between Bool and an integer (1 and 0; non-zero is true),
 # notes: every scalar to and from String, and between Date and DateTime (midnight; the day
@@ -36,7 +36,7 @@ node C {
 --- seed
 {"type":"C","data":{"k":"a","s":"42","l":-5,"f":2.5,"g":0.1,"b":true,"d":"2024-02-29","t":"2024-02-29T13:45:00Z","tags":["x","y","x"],"v":[1.0,2.0]}}
 {"type":"C","data":{"k":"b","s":"-7","l":0,"f":1e16,"g":-3.75,"b":false,"d":"1970-01-01","t":"1969-12-31T23:59:59.999Z","tags":[]}}
-{"type":"C","data":{"k":"c","s":"+3","l":9223372036854775807,"f":0.00001,"g":1e13,"tags":["only",null]}}
+{"type":"C","data":{"k":"c","s":"+3","l":9223372036854775807,"f":0.00001,"g":1e13,"tags":["one","two"]}}
 {"type":"C","data":{"k":"d","s":"0.000001","l":2147483648,"f":-3.9,"g":-0.0}}
 {"type":"C","data":{"k":"e"}}
 

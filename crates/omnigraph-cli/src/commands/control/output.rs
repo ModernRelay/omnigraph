@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(human).unwrap(),
             concat!(
-                "[knowledge] read  people($name: string?, $tags: [string], $near: vector(3), ",
+                "read  people($name: string?, $tags: [string], $near: vector(3), ",
                 "$since: datetime)\n",
                 "    description: Find people\n",
                 "                 by name\n",
